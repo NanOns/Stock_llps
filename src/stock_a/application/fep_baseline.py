@@ -120,6 +120,15 @@ def _endpoint_fact(forward: Mapping[str, Any] | None, *, due: bool) -> dict[str,
             "path_quality": "NOT_DUE",
             "path_reasons": ["OFFICIAL_ENDPOINT_AFTER_RESEARCH_CUTOFF"],
             "path_values": {},
+            "metric_qualities": {
+                "mfe": "NOT_DUE",
+                "mae": "NOT_DUE",
+                "mdd": "NOT_DUE",
+            },
+            "metric_reasons": {
+                key: "OFFICIAL_ENDPOINT_AFTER_RESEARCH_CUTOFF"
+                for key in ("mfe", "mae", "mdd")
+            },
         }
     if forward is None:
         return {
@@ -134,6 +143,14 @@ def _endpoint_fact(forward: Mapping[str, Any] | None, *, due: bool) -> dict[str,
             "path_quality": "NOT_COMPUTED",
             "path_reasons": ["DUE_FORWARD_FACT_MISSING"],
             "path_values": {},
+            "metric_qualities": {
+                "mfe": "NOT_COMPUTED",
+                "mae": "NOT_COMPUTED",
+                "mdd": "NOT_COMPUTED",
+            },
+            "metric_reasons": {
+                key: "DUE_FORWARD_FACT_MISSING" for key in ("mfe", "mae", "mdd")
+            },
         }
     endpoint_quality = forward["endpoint_quality"]
     endpoint_value = None
@@ -144,21 +161,38 @@ def _endpoint_fact(forward: Mapping[str, Any] | None, *, due: bool) -> dict[str,
             raise ValueError("OBSERVED Forward端点缺少精确分数")
         endpoint_value = {"exact": str(Fraction(int(numerator), int(denominator)))}
     endpoint_reason = forward["endpoint_reason"] or endpoint_quality
-    if forward["path_quality"] not in {"OBSERVED", "UNKNOWN", "NOT_COMPUTED"}:
+    if forward["path_quality"] not in {
+        "OBSERVED",
+        "PARTIAL",
+        "UNKNOWN",
+        "NOT_COMPUTED",
+        "INCOMPLETE",
+    }:
         raise ResearchFactConflict("Forward路径质量状态不在现役合同内")
-    path_values = {
-        "mfe": _stored_fraction(forward["mfe_numerator"], forward["mfe_denominator"]),
-        "mae": _stored_fraction(forward["mae_numerator"], forward["mae_denominator"]),
-        "mdd": _stored_fraction(forward["mdd_numerator"], forward["mdd_denominator"]),
-    }
-    if forward["path_quality"] == "OBSERVED" and any(
-        value is None for value in path_values.values()
-    ):
-        raise ResearchFactConflict("OBSERVED Forward路径缺少MFE/MAE/MDD数值")
-    if forward["path_quality"] != "OBSERVED" and any(
-        value is not None for value in path_values.values()
-    ):
-        raise ResearchFactConflict("非OBSERVED Forward路径携带可评价路径数值")
+    path_values = {}
+    metric_qualities = {}
+    metric_reasons = {}
+    for name in ("mfe", "mae", "mdd"):
+        numerator = forward[f"{name}_numerator"]
+        denominator = forward[f"{name}_denominator"]
+        quality = forward.get(f"{name}_quality")
+        if quality is None:
+            quality = (
+                "OBSERVED"
+                if numerator is not None and denominator is not None
+                else "UNKNOWN"
+            )
+        if quality not in {"OBSERVED", "UNKNOWN", "NOT_DUE"}:
+            raise ResearchFactConflict(f"Forward {name.upper()}质量状态无效")
+        value = _stored_fraction(numerator, denominator)
+        if quality == "OBSERVED" and value is None:
+            raise ResearchFactConflict(f"OBSERVED Forward {name.upper()}缺少精确值")
+        if quality != "OBSERVED" and value is not None:
+            raise ResearchFactConflict(f"非OBSERVED Forward {name.upper()}携带可评价值")
+        metric_qualities[name] = quality
+        metric_reasons[name] = forward.get(f"{name}_reason")
+        if quality == "OBSERVED":
+            path_values[name] = value
     return {
         "maturity": forward["maturity"],
         "due": True,
@@ -171,7 +205,9 @@ def _endpoint_fact(forward: Mapping[str, Any] | None, *, due: bool) -> dict[str,
         },
         "path_quality": forward["path_quality"],
         "path_reasons": list(forward["path_reasons"] or ()),
-        "path_values": path_values if forward["path_quality"] == "OBSERVED" else {},
+        "path_values": path_values,
+        "metric_qualities": metric_qualities,
+        "metric_reasons": metric_reasons,
     }
 
 
@@ -223,9 +259,9 @@ def _daily_rows(
             metric = group["endpoint"] if key == "endpoint" else group["path"][key]
             observed_count = int(metric["count"])
             member_count = int(group["count"])
-            not_due_count = int(group["not_due_count"])
             due_count = int(group["due_count"])
             if key == "endpoint":
+                not_due_count = int(group["not_due_count"])
                 reasons = group["endpoint_reasons"]
                 not_computed_count = sum(
                     count
@@ -239,10 +275,12 @@ def _daily_rows(
                 positive_count = int(metric["positive"])
                 non_positive_count = int(metric["non_positive"])
             else:
-                reasons = group["path_reasons"]
+                metric_quality = group["path_metric_quality"][key]
+                not_due_count = int(metric_quality.get("NOT_DUE", 0))
+                reasons = group["path_metric_reasons"][key]
                 not_computed_count = sum(
                     count
-                    for quality, count in group["path_quality"].items()
+                    for quality, count in metric_quality.items()
                     if quality in {"NOT_COMPUTED", "INCOMPLETE"}
                 )
                 unknown_count = max(
@@ -736,6 +774,15 @@ def _prepare_fep_from_contexts(
                             "path_quality": "NOT_COMPUTED",
                             "path_reasons": ["DUE_FORWARD_SOURCE_POOL_INCOMPLETE"],
                             "path_values": {},
+                            "metric_qualities": {
+                                "mfe": "NOT_COMPUTED",
+                                "mae": "NOT_COMPUTED",
+                                "mdd": "NOT_COMPUTED",
+                            },
+                            "metric_reasons": {
+                                key: "DUE_FORWARD_SOURCE_POOL_INCOMPLETE"
+                                for key in ("mfe", "mae", "mdd")
+                            },
                         }
 
             market = context["market"]

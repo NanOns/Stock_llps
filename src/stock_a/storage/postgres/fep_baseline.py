@@ -298,7 +298,9 @@ def read_fep_source_contexts(
                           endpoint_quality,endpoint_reason,endpoint_numerator,
                           endpoint_denominator,path_quality,path_reasons,
                           mfe_numerator,mfe_denominator,mae_numerator,mae_denominator,
-                          mdd_numerator,mdd_denominator,price_coordinate,scope,
+                          mdd_numerator,mdd_denominator,
+                          mfe_quality,mfe_reason,mae_quality,mae_reason,
+                          mdd_quality,mdd_reason,price_coordinate,scope,
                           path_rule_version,calendar_revision
                    FROM source_forward_path_facts
                    WHERE target_session=%s AND source_capture_id=%s
@@ -341,6 +343,12 @@ def read_fep_source_contexts(
                     mae_denominator,
                     mdd_numerator,
                     mdd_denominator,
+                    mfe_quality,
+                    mfe_reason,
+                    mae_quality,
+                    mae_reason,
+                    mdd_quality,
+                    mdd_reason,
                     coordinate,
                     scope,
                     path_version,
@@ -382,6 +390,12 @@ def read_fep_source_contexts(
                     "mae_denominator": mae_denominator,
                     "mdd_numerator": mdd_numerator,
                     "mdd_denominator": mdd_denominator,
+                    "mfe_quality": mfe_quality,
+                    "mfe_reason": mfe_reason,
+                    "mae_quality": mae_quality,
+                    "mae_reason": mae_reason,
+                    "mdd_quality": mdd_quality,
+                    "mdd_reason": mdd_reason,
                     "valid_forward_identity": (
                         coordinate == "FORWARD_ADJUSTED"
                         and scope == "NON_PIT_EXPLORATORY"

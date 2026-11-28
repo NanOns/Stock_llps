@@ -151,11 +151,17 @@ def _qfq_row_metric_field(
             str(row.get("qfq_bar_reason") or "QFQ_TARGET_BAR_MISSING"),
         )
 
-    # 检查已有非空OHLC是否存在包络冲突或非正数
+    # 仅用有OBSERVED字段质量的OHLC成员证明包络；任何缺失字段都不阻止已知字段形成矛盾。
     present_vals: dict[str, Fraction] = {}
     for name in ("open", "high", "low", "close"):
         raw_val = row.get(f"qfq_{name}")
-        if raw_val is not None:
+        quality_column = f"qfq_{name}_quality"
+        quality = (
+            row.get(quality_column)
+            if quality_column in row
+            else row.get("qfq_price_quality")
+        )
+        if raw_val is not None and quality == "OBSERVED":
             try:
                 num = exact_number(raw_val)
             except (TypeError, ValueError, ZeroDivisionError, OverflowError):
@@ -163,14 +169,21 @@ def _qfq_row_metric_field(
             if num <= 0:
                 return None, "BAD_VALUE", "QFQ_PRICE_NON_POSITIVE"
             present_vals[name] = num
-    if len(present_vals) == 4:
-        if present_vals["low"] > min(
-            present_vals["open"], present_vals["close"]
-        ) or present_vals["high"] < max(present_vals["open"], present_vals["close"]):
-            return None, "BAD_VALUE", "QFQ_OHLC_ENVELOPE_INVALID"
-    elif "high" in present_vals and "low" in present_vals:
-        if present_vals["high"] < present_vals["low"]:
-            return None, "BAD_VALUE", "QFQ_OHLC_ENVELOPE_INVALID"
+    known_open_close = [
+        present_vals[name] for name in ("open", "close") if name in present_vals
+    ]
+    if (
+        "high" in present_vals
+        and known_open_close
+        and present_vals["high"] < max(known_open_close)
+        or "low" in present_vals
+        and known_open_close
+        and present_vals["low"] > min(known_open_close)
+        or "high" in present_vals
+        and "low" in present_vals
+        and present_vals["high"] < present_vals["low"]
+    ):
+        return None, "BAD_VALUE", "QFQ_OHLC_ENVELOPE_INVALID"
 
     field_quality_col = f"qfq_{field}_quality"
     field_reason_col = f"qfq_{field}_reason"
@@ -183,10 +196,10 @@ def _qfq_row_metric_field(
 
     if quality == "OBSERVED" and field in present_vals:
         return present_vals[field], "OBSERVED", None
+    if quality == "OBSERVED":
+        return None, "BAD_VALUE", "QFQ_OBSERVED_FIELD_VALUE_MISSING"
     if quality not in ("OBSERVED", None):
         return None, "UNKNOWN", str(reason or f"QFQ_{field.upper()}_UNKNOWN")
-    if field in present_vals and row.get("qfq_price_quality") in ("OBSERVED", None):
-        return present_vals[field], "OBSERVED", None
     return None, "UNKNOWN", str(reason or f"QFQ_{field.upper()}_MISSING")
 
 

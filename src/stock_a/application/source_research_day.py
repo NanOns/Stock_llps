@@ -170,9 +170,28 @@ def persist_source_t1_forward_from_saved(
             "seed_recalculated": False,
         }
 
-    target_calendar, _, target_revision_chain, _ = _load_calendar(target_session)
-    endpoint_calendar, _, endpoint_revision_chain, _ = _load_calendar(endpoint_session)
+    target_calendar, _, _, _ = _load_calendar(target_session)
+    (
+        _,
+        endpoint_calendar_metadata,
+        _,
+        _,
+    ) = _load_calendar(endpoint_session)
     _, _, cutoff_revision_chain, _ = _load_calendar(research_cutoff)
+    endpoint_revisions = {
+        int(item["year"]): item["revision"] for item in endpoint_calendar_metadata
+    }
+    required_calendar_years = tuple(
+        range(target_session.year, endpoint_session.year + 1)
+    )
+    if any(year not in endpoint_revisions for year in required_calendar_years):
+        raise SourceResearchDayError(
+            "T1_FORWARD_CALENDAR_REVISION_MISMATCH",
+            "T0至后继端点的年度官方日历身份未完整覆盖",
+        )
+    path_calendar_revision = "+".join(
+        f"{year}:{endpoint_revisions[year]}" for year in required_calendar_years
+    )
     from stock_a.research.source_forward_path import (
         forward_calendar_revision_compatible,
     )
@@ -181,7 +200,7 @@ def persist_source_t1_forward_from_saved(
         target_session,
         endpoint_session,
         rule_revision=target_calendar["revision"],
-        path_revision=endpoint_calendar["revision"],
+        path_revision=path_calendar_revision,
         official_revision_chain=cutoff_revision_chain,
     ):
         raise SourceResearchDayError(
@@ -363,7 +382,7 @@ def persist_source_t1_forward_from_saved(
     paths = prepare_forward_path_rows(
         target=target_session,
         source=source,
-        calendar_revision=seed_scope["calendar_revision"],
+        calendar_revision=path_calendar_revision,
         session_versions=session_versions,
         outcomes=outcomes,
         source_capture_id=source_capture_id,

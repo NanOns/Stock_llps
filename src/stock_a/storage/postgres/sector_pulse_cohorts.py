@@ -29,7 +29,7 @@ _AXIS_STATES = {
         "NO_STORED_TRANSITION",
     ),
 }
-_HORIZONS = (1, 3, 5)
+_HORIZONS = (1, 3, 5, 10, 20)
 _GROUP_COLUMNS = (
     "t0_session",
     "research_cutoff",
@@ -85,6 +85,14 @@ _GROUP_KEY = (
     "cohort_state",
     "horizon_sessions",
 )
+
+
+def _expected_group_row_count() -> int:
+    return (
+        len(_KINDS)
+        * sum(len(states) for states in _AXIS_STATES.values())
+        * len(_HORIZONS)
+    )
 
 
 class SectorPulseCohortPgError(ValueError):
@@ -273,7 +281,7 @@ def prepare_sector_pulse_cohort_rows(
                     "board_relation_count": item["board_relation_count"],
                 }
             )
-    if len(group_rows) != 54:
+    if len(group_rows) != _expected_group_row_count():
         raise SectorPulseCohortPgError(
             "PULSE_COHORT_BATCH_INCOMPLETE",
             "分组行未覆盖两类目录、两轴、全部状态与三期限",
@@ -338,7 +346,10 @@ def persist_sector_pulse_cohort_rows(
         ): row
         for row in group_rows
     }
-    if len(expected_by_key) != len(group_rows) or len(group_rows) != 54:
+    if (
+        len(expected_by_key) != len(group_rows)
+        or len(group_rows) != _expected_group_row_count()
+    ):
         raise SectorPulseCohortPgError(
             "PULSE_COHORT_TYPED_KEY_DUPLICATE", "分组统计typed业务键重复或批次不完整"
         )

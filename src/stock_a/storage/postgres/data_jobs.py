@@ -150,6 +150,8 @@ _MODULE_PROGRESS_TABLES = {
     ),
     "FORMAL_BENCHMARK_M5": frozenset(
         {
+            "stock.formal_forward_benchmark_members",
+            "stock.formal_forward_target_outcomes",
             "stock.formal_forward_benchmarks",
             "stock.formal_m5_matched_controls",
             "stock.formal_m5_control_outcomes",
@@ -386,6 +388,16 @@ _CLEANUP_MODULES = {
             "stock.d2_parent_peak_events",
             "stock.d2_episodes",
             "stock.d0_parent_scenario_detail_facts",
+            "stock.formal_focus_episode_day_facts",
+            "stock.formal_structure_first_events",
+            "stock.formal_m5_control_outcomes",
+            "stock.formal_m5_matched_controls",
+            "stock.formal_forward_target_outcomes",
+            "stock.formal_forward_benchmarks",
+            "stock.formal_forward_benchmark_members",
+            "stock.formal_research_observations",
+            "stock.formal_cohort_event_subrows",
+            "stock.formal_cohort_evaluations",
         ),
         "progress_tables": (
             "stock.d2_episode_day_states",
@@ -552,6 +564,85 @@ _CLEANUP_MODULES = {
         ),
         "algorithm_column": "producer_version",
         "algorithm_label": "市场成交参与生产者版本",
+    },
+    "FORMAL_FOCUS": {
+        "parent_table": "stock.formal_focus_episode_day_facts",
+        "child_table": None,
+        "cleanup_tables": ("stock.formal_focus_episode_day_facts",),
+        "progress_tables": ("stock.formal_focus_episode_day_facts",),
+        "algorithm_column": None,
+        "algorithm_label": "正式Focus队列",
+    },
+    "FORMAL_COHORT": {
+        "parent_table": "stock.formal_cohort_evaluations",
+        "child_table": "stock.formal_cohort_event_subrows",
+        "cleanup_tables": (
+            "stock.formal_structure_first_events",
+            "stock.formal_m5_control_outcomes",
+            "stock.formal_m5_matched_controls",
+            "stock.formal_forward_target_outcomes",
+            "stock.formal_forward_benchmarks",
+            "stock.formal_forward_benchmark_members",
+            "stock.formal_research_observations",
+            "stock.formal_cohort_event_subrows",
+            "stock.formal_cohort_evaluations",
+        ),
+        "progress_tables": (
+            "stock.formal_cohort_evaluations",
+            "stock.formal_cohort_event_subrows",
+            "stock.formal_research_observations",
+        ),
+        "required_relations": (
+            ("stock.formal_cohort_evaluations", "stock.formal_cohort_event_subrows"),
+            ("stock.formal_research_observations", "stock.formal_m5_matched_controls"),
+            ("stock.formal_research_observations", "stock.formal_m5_control_outcomes"),
+            (
+                "stock.formal_research_observations",
+                "stock.formal_forward_target_outcomes",
+            ),
+            (
+                "stock.formal_research_observations",
+                "stock.formal_structure_first_events",
+            ),
+        ),
+        "algorithm_column": None,
+        "algorithm_label": "正式Cohort评价与T0登记",
+    },
+    "FORMAL_BENCHMARK_M5": {
+        "parent_table": "stock.formal_forward_benchmark_members",
+        "child_table": "stock.formal_forward_benchmarks",
+        "cleanup_tables": (
+            "stock.formal_m5_control_outcomes",
+            "stock.formal_m5_matched_controls",
+            "stock.formal_forward_target_outcomes",
+            "stock.formal_forward_benchmarks",
+            "stock.formal_forward_benchmark_members",
+        ),
+        "progress_tables": (
+            "stock.formal_forward_benchmark_members",
+            "stock.formal_forward_target_outcomes",
+            "stock.formal_forward_benchmarks",
+            "stock.formal_m5_matched_controls",
+            "stock.formal_m5_control_outcomes",
+        ),
+        "required_relations": (
+            ("stock.formal_research_observations", "stock.formal_m5_matched_controls"),
+            ("stock.formal_research_observations", "stock.formal_m5_control_outcomes"),
+            (
+                "stock.formal_research_observations",
+                "stock.formal_forward_target_outcomes",
+            ),
+        ),
+        "algorithm_column": None,
+        "algorithm_label": "正式固定基准与M5结算",
+    },
+    "FORMAL_STRUCTURE_EVENTS": {
+        "parent_table": "stock.formal_structure_first_events",
+        "child_table": None,
+        "cleanup_tables": ("stock.formal_structure_first_events",),
+        "progress_tables": ("stock.formal_structure_first_events",),
+        "algorithm_column": None,
+        "algorithm_label": "正式T0结构首事件",
     },
 }
 
@@ -1115,6 +1206,14 @@ _FACT_DATE_COUNT_QUERIES: dict[str, tuple[str, bool]] = {
     ),
     "stock.formal_research_observations": (
         "SELECT t0_session, count(*)::bigint FROM stock.formal_research_observations WHERE t0_session<=%s GROUP BY t0_session",
+        True,
+    ),
+    "stock.formal_forward_benchmark_members": (
+        "SELECT t0_session, count(*)::bigint FROM stock.formal_forward_benchmark_members WHERE t0_session<=%s GROUP BY t0_session",
+        True,
+    ),
+    "stock.formal_forward_target_outcomes": (
+        "SELECT t0_session, count(*)::bigint FROM stock.formal_forward_target_outcomes WHERE t0_session<=%s GROUP BY t0_session",
         True,
     ),
     "stock.formal_forward_benchmarks": (
@@ -1898,6 +1997,37 @@ def _cleanup_scope(
     return _CLEANUP_MODULES[module_code], tuple(sorted(sessions))
 
 
+def _formal_cohort_cleanup_rules(
+    module_code: str, rule_ids: Sequence[str] | None
+) -> tuple[str, ...] | None:
+    if module_code != "FORMAL_COHORT":
+        if rule_ids is not None:
+            raise DataJobPgError(
+                "DATA_JOB_FORMAL_COHORT_RULE_SCOPE_INVALID",
+                "正式Cohort规则范围只能用于FORMAL_COHORT清理",
+            )
+        return None
+    from stock_a.storage.postgres.formal_cohort import ALL_FORMAL_COHORT_RULES
+
+    if rule_ids is None:
+        return tuple(sorted(ALL_FORMAL_COHORT_RULES))
+    if (
+        isinstance(rule_ids, (str, bytes))
+        or not isinstance(rule_ids, Sequence)
+        or not rule_ids
+        or any(
+            not isinstance(item, str) or item not in ALL_FORMAL_COHORT_RULES
+            for item in rule_ids
+        )
+        or len(set(rule_ids)) != len(rule_ids)
+    ):
+        raise DataJobPgError(
+            "DATA_JOB_FORMAL_COHORT_RULE_SCOPE_INVALID",
+            "正式Cohort清理规则必须是注册规则的非空唯一子集",
+        )
+    return tuple(sorted(rule_ids))
+
+
 def _forward_path_cleanup_details(
     cursor: Any,
     *,
@@ -2672,8 +2802,194 @@ def _cleanup_version_rows(
     module_code: str,
     target_sessions: tuple[date, ...],
     cutoff: date,
+    *,
+    formal_cohort_rule_ids: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """按目标会话与普通业务键盘点现役派生结果和其真实下游依赖。"""
+    if module_code == "FORMAL_FOCUS":
+        cursor.execute(
+            """SELECT target_session,count(*)::bigint
+               FROM stock.formal_focus_episode_day_facts
+               WHERE target_session=ANY(%s::date[]) AND target_session<=%s
+               GROUP BY target_session ORDER BY target_session""",
+            (list(target_sessions), cutoff),
+        )
+        return [
+            {
+                "target_session": row[0],
+                "source_version": {},
+                "algorithm_version": "TRACKING_COHORT_R1",
+                "parent_rows": int(row[1]),
+                "child_rows": 0,
+                "dependent_rows": {},
+                "dependent_target_sessions": (),
+                "version_key": {"target_session": row[0].isoformat()},
+            }
+            for row in cursor.fetchall()
+        ]
+
+    if module_code == "FORMAL_COHORT":
+        rules = formal_cohort_rule_ids or ()
+        versions: list[dict[str, Any]] = []
+        for target_session in target_sessions:
+            cursor.execute(
+                """SELECT id FROM stock.formal_cohort_evaluations
+                   WHERE target_session=%s AND rule_id=ANY(%s::text[])
+                   ORDER BY id""",
+                (target_session, list(rules)),
+            )
+            evaluation_ids = tuple(int(row[0]) for row in cursor.fetchall())
+            cursor.execute(
+                """SELECT id FROM stock.formal_research_observations
+                   WHERE t0_session=%s AND rule_id=ANY(%s::text[])
+                   ORDER BY id""",
+                (target_session, list(rules)),
+            )
+            observation_ids = tuple(int(row[0]) for row in cursor.fetchall())
+            cursor.execute(
+                """SELECT count(*)::bigint FROM stock.formal_cohort_event_subrows
+                   WHERE evaluation_id=ANY(%s::bigint[])""",
+                (list(evaluation_ids),),
+            )
+            subrow_count = int(cursor.fetchone()[0] or 0)
+            dependent_rows: dict[str, int] = {}
+            for table, query in (
+                (
+                    "stock.formal_structure_first_events",
+                    "SELECT count(*) FROM stock.formal_structure_first_events WHERE observation_id=ANY(%s::bigint[])",
+                ),
+                (
+                    "stock.formal_m5_control_outcomes",
+                    "SELECT count(*) FROM stock.formal_m5_control_outcomes WHERE observation_id=ANY(%s::bigint[])",
+                ),
+                (
+                    "stock.formal_m5_matched_controls",
+                    "SELECT count(*) FROM stock.formal_m5_matched_controls WHERE observation_id=ANY(%s::bigint[])",
+                ),
+                (
+                    "stock.formal_forward_target_outcomes",
+                    "SELECT count(*) FROM stock.formal_forward_target_outcomes WHERE observation_id=ANY(%s::bigint[])",
+                ),
+                (
+                    "stock.formal_forward_benchmarks",
+                    "SELECT count(*) FROM stock.formal_forward_benchmarks WHERE t0_session=%s AND target_key=ANY(%s::text[])",
+                ),
+            ):
+                cursor.execute(
+                    query,
+                    (target_session, [f"OBS:{item}" for item in observation_ids])
+                    if table == "stock.formal_forward_benchmarks"
+                    else (list(observation_ids),),
+                )
+                dependent_rows[table] = int(cursor.fetchone()[0] or 0)
+            from stock_a.storage.postgres.formal_cohort import ALL_FORMAL_COHORT_RULES
+
+            if rules == tuple(sorted(ALL_FORMAL_COHORT_RULES)):
+                cursor.execute(
+                    """SELECT count(*)::bigint
+                       FROM stock.formal_forward_benchmark_members
+                       WHERE t0_session=%s""",
+                    (target_session,),
+                )
+                dependent_rows["stock.formal_forward_benchmark_members"] = int(
+                    cursor.fetchone()[0] or 0
+                )
+            versions.append(
+                {
+                    "target_session": target_session,
+                    "source_version": {},
+                    "algorithm_version": "TRACKING_COHORT_R1",
+                    "parent_rows": len(evaluation_ids),
+                    "child_rows": subrow_count,
+                    "dependent_rows": {
+                        **dependent_rows,
+                        "stock.formal_research_observations": len(observation_ids),
+                    },
+                    "dependent_target_sessions": (),
+                    "dependent_ids": {
+                        "evaluation_ids": evaluation_ids,
+                        "observation_ids": observation_ids,
+                    },
+                    "version_key": {"rule_ids": list(rules)},
+                }
+            )
+        return versions
+
+    if module_code == "FORMAL_BENCHMARK_M5":
+        versions: list[dict[str, Any]] = []
+        for target_session in target_sessions:
+            cursor.execute(
+                """SELECT id FROM stock.formal_research_observations
+                   WHERE t0_session=%s ORDER BY id""",
+                (target_session,),
+            )
+            observation_ids = tuple(int(row[0]) for row in cursor.fetchall())
+            dependent_rows: dict[str, int] = {}
+            for table, query in (
+                (
+                    "stock.formal_forward_target_outcomes",
+                    "SELECT count(*) FROM stock.formal_forward_target_outcomes WHERE t0_session=%s",
+                ),
+                (
+                    "stock.formal_m5_matched_controls",
+                    "SELECT count(*) FROM stock.formal_m5_matched_controls WHERE t0_session=%s",
+                ),
+                (
+                    "stock.formal_m5_control_outcomes",
+                    "SELECT count(*) FROM stock.formal_m5_control_outcomes o JOIN stock.formal_research_observations ob ON ob.id=o.observation_id WHERE ob.t0_session=%s",
+                ),
+            ):
+                cursor.execute(query, (target_session,))
+                dependent_rows[table] = int(cursor.fetchone()[0] or 0)
+            cursor.execute(
+                """SELECT count(*)::bigint FROM stock.formal_forward_benchmarks
+                   WHERE t0_session=%s""",
+                (target_session,),
+            )
+            benchmark_count = int(cursor.fetchone()[0] or 0)
+            cursor.execute(
+                """SELECT count(*)::bigint FROM stock.formal_forward_benchmark_members
+                   WHERE t0_session=%s""",
+                (target_session,),
+            )
+            member_count = int(cursor.fetchone()[0] or 0)
+            versions.append(
+                {
+                    "target_session": target_session,
+                    "source_version": {},
+                    "algorithm_version": "FORWARD_COMPARISON_R1",
+                    "parent_rows": member_count,
+                    "child_rows": benchmark_count,
+                    "dependent_rows": dependent_rows,
+                    "dependent_target_sessions": (),
+                    "dependent_ids": {"observation_ids": observation_ids},
+                    "version_key": {"t0_session": target_session.isoformat()},
+                }
+            )
+        return versions
+
+    if module_code == "FORMAL_STRUCTURE_EVENTS":
+        cursor.execute(
+            """SELECT t0_session,count(*)::bigint
+               FROM stock.formal_structure_first_events
+               WHERE t0_session=ANY(%s::date[]) AND t0_session<=%s
+               GROUP BY t0_session ORDER BY t0_session""",
+            (list(target_sessions), cutoff),
+        )
+        return [
+            {
+                "target_session": row[0],
+                "source_version": {},
+                "algorithm_version": "FORWARD_COMPARISON_R1",
+                "parent_rows": int(row[1]),
+                "child_rows": 0,
+                "dependent_rows": {},
+                "dependent_target_sessions": (),
+                "version_key": {"t0_session": row[0].isoformat()},
+            }
+            for row in cursor.fetchall()
+        ]
+
     if module_code == "CORE_PROFILE":
         cursor.execute(
             """SELECT target_session,max(source_capture_id),
@@ -3684,7 +4000,54 @@ def _cleanup_version_rows(
             (min_sess, cutoff) * 6,
         )
         all_d2_dates = [row[0] for row in cursor.fetchall()]
-        if not all_d2_dates:
+        cursor.execute(
+            """SELECT target_session FROM stock.formal_focus_episode_day_facts
+               WHERE target_session >= %s AND target_session <= %s
+               UNION SELECT target_session FROM stock.formal_cohort_evaluations
+               WHERE target_session >= %s AND target_session <= %s
+               UNION SELECT target_session FROM stock.formal_cohort_event_subrows
+               WHERE target_session >= %s AND target_session <= %s
+               UNION SELECT t0_session FROM stock.formal_research_observations
+               WHERE t0_session >= %s AND t0_session <= %s
+               UNION SELECT t0_session FROM stock.formal_forward_benchmark_members
+               WHERE t0_session >= %s AND t0_session <= %s
+               UNION SELECT t0_session FROM stock.formal_forward_target_outcomes
+               WHERE t0_session >= %s AND t0_session <= %s
+               UNION SELECT t0_session FROM stock.formal_forward_benchmarks
+               WHERE t0_session >= %s AND t0_session <= %s
+               UNION SELECT t0_session FROM stock.formal_m5_matched_controls
+               WHERE t0_session >= %s AND t0_session <= %s
+               UNION SELECT ob.t0_session FROM stock.formal_m5_control_outcomes o
+               JOIN stock.formal_research_observations ob ON ob.id=o.observation_id
+               WHERE ob.t0_session >= %s AND ob.t0_session <= %s
+               UNION SELECT t0_session FROM stock.formal_structure_first_events
+               WHERE t0_session >= %s AND t0_session <= %s
+               UNION SELECT p.target_session FROM stock.data_job_progress p
+               WHERE p.target_session >= %s AND p.target_session <= %s
+                 AND p.business_table=ANY(%s::text[])
+                 AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+               ORDER BY 1""",
+            (min_sess, cutoff) * 10
+            + (
+                min_sess,
+                cutoff,
+                [
+                    "stock.formal_focus_episode_day_facts",
+                    "stock.formal_cohort_evaluations",
+                    "stock.formal_cohort_event_subrows",
+                    "stock.formal_research_observations",
+                    "stock.formal_forward_benchmark_members",
+                    "stock.formal_forward_target_outcomes",
+                    "stock.formal_forward_benchmarks",
+                    "stock.formal_m5_matched_controls",
+                    "stock.formal_m5_control_outcomes",
+                    "stock.formal_structure_first_events",
+                ],
+            ),
+        )
+        r05_dates = [row[0] for row in cursor.fetchall()]
+        all_affected_dates = sorted(set(all_d2_dates) | set(r05_dates))
+        if not all_affected_dates:
             return []
         cursor.execute(
             """SELECT
@@ -3704,12 +4067,26 @@ def _cleanup_version_rows(
                           SELECT 1 FROM stock.d2_episode_day_states s
                           WHERE s.episode_id = e.episode_id AND s.session_date < %s
                       )),
-                   (SELECT count(*) FROM stock.d0_parent_scenario_detail_facts WHERE target_session >= %s)""",
-            (min_sess,) * 11,
+                   (SELECT count(*) FROM stock.d0_parent_scenario_detail_facts WHERE target_session >= %s),
+                   (SELECT count(*) FROM stock.formal_focus_episode_day_facts WHERE target_session >= %s),
+                   (SELECT count(*) FROM stock.formal_cohort_evaluations WHERE target_session >= %s),
+                   (SELECT count(*) FROM stock.formal_cohort_event_subrows WHERE target_session >= %s),
+                   (SELECT count(*) FROM stock.formal_research_observations WHERE t0_session >= %s),
+                   (SELECT count(*) FROM stock.formal_forward_benchmark_members WHERE t0_session >= %s),
+                   (SELECT count(*) FROM stock.formal_forward_target_outcomes WHERE t0_session >= %s),
+                   (SELECT count(*) FROM stock.formal_forward_benchmarks WHERE t0_session >= %s),
+                   (SELECT count(*) FROM stock.formal_m5_matched_controls WHERE t0_session >= %s),
+                   (SELECT count(*) FROM stock.formal_m5_control_outcomes o
+                    JOIN stock.formal_research_observations ob ON ob.id=o.observation_id
+                    WHERE ob.t0_session >= %s),
+                   (SELECT count(*) FROM stock.formal_structure_first_events WHERE t0_session >= %s)""",
+            (min_sess,) * 21,
         )
         cnt_row = cursor.fetchone()
         rule_ver = str(cnt_row[0] or "STOCK_A_D2_REDUCER_R1")
-        req_dates = [d for d in all_d2_dates if d in set(target_sessions)] or [min_sess]
+        req_dates = [d for d in all_affected_dates if d in set(target_sessions)] or [
+            min_sess
+        ]
         out_versions = []
         for idx, d_sess in enumerate(req_dates):
             if idx == 0:
@@ -3729,8 +4106,18 @@ def _cleanup_version_rows(
                             "stock.d2_parent_peak_events": int(cnt_row[7]),
                             "stock.d2_episodes": int(cnt_row[8]),
                             "stock.d0_parent_scenario_detail_facts": int(cnt_row[9]),
+                            "stock.formal_focus_episode_day_facts": int(cnt_row[10]),
+                            "stock.formal_cohort_evaluations": int(cnt_row[11]),
+                            "stock.formal_cohort_event_subrows": int(cnt_row[12]),
+                            "stock.formal_research_observations": int(cnt_row[13]),
+                            "stock.formal_forward_benchmark_members": int(cnt_row[14]),
+                            "stock.formal_forward_target_outcomes": int(cnt_row[15]),
+                            "stock.formal_forward_benchmarks": int(cnt_row[16]),
+                            "stock.formal_m5_matched_controls": int(cnt_row[17]),
+                            "stock.formal_m5_control_outcomes": int(cnt_row[18]),
+                            "stock.formal_structure_first_events": int(cnt_row[19]),
                         },
-                        "dependent_target_sessions": tuple(all_d2_dates),
+                        "dependent_target_sessions": tuple(all_affected_dates),
                         "version_key": {"rule_identity": rule_ver},
                     }
                 )
@@ -4245,15 +4632,52 @@ def _cleanup_preview_in_cursor(
     module_code: str,
     target_sessions: tuple[date, ...],
     cutoff: date,
+    formal_cohort_rule_ids: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     spec, sessions = _cleanup_scope(module_code, target_sessions, cutoff)
+    cohort_rules = _formal_cohort_cleanup_rules(module_code, formal_cohort_rule_ids)
     blockers = _cleanup_fk_blockers(cursor, spec)
     versions = _cleanup_version_rows(
         cursor,
         module_code,
         sessions,
         cutoff,
+        formal_cohort_rule_ids=cohort_rules,
     )
+    if module_code == "FORMAL_COHORT" and cohort_rules is not None:
+        cursor.execute(
+            """SELECT count(*)::bigint
+               FROM stock.formal_research_observations child
+               JOIN stock.formal_research_observations parent
+                 ON parent.id=child.parent_observation_id
+               WHERE parent.t0_session=ANY(%s::date[])
+                 AND parent.rule_id=ANY(%s::text[])
+                 AND child.t0_session<=%s
+                 AND NOT (
+                     child.t0_session=ANY(%s::date[])
+                     AND child.rule_id=ANY(%s::text[])
+                 )""",
+            (
+                list(sessions),
+                list(cohort_rules),
+                cutoff,
+                list(sessions),
+                list(cohort_rules),
+            ),
+        )
+        unselected_children = int(cursor.fetchone()[0] or 0)
+        if unselected_children:
+            blockers.append(
+                {
+                    "referenced_table": "stock.formal_research_observations",
+                    "dependent_table": "stock.formal_research_observations",
+                    "constraint": "未纳入本次清理的父观察后继引用",
+                    "reason": (
+                        f"选中规则的T0观察仍被{unselected_children}条未纳入日期/规则范围的观察引用；"
+                        "避免将后继父键静默置空，当前范围不能安全清理。"
+                    ),
+                }
+            )
     if module_code == "CROSS_SECTION" and versions:
         selected_scope_sessions = tuple(
             sorted({version["target_session"] for version in versions})
@@ -4639,6 +5063,9 @@ def _cleanup_preview_in_cursor(
         versions_for_key.append(serialized_version)
     key_document = {
         "module_code": module_code,
+        "formal_cohort_rule_ids": list(cohort_rules)
+        if cohort_rules is not None
+        else None,
         "target_sessions": [session.isoformat() for session in sessions],
         "affected_target_sessions": [
             session.isoformat() for session in ordered_affected_sessions
@@ -4685,15 +5112,19 @@ def preview_derived_cleanup(
     module_code: str,
     target_sessions: Sequence[date],
     cutoff: date,
+    *,
+    formal_cohort_rule_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """预览一个已登记派生模块的日期、行数与外键依赖。"""
     _spec, sessions = _cleanup_scope(module_code, target_sessions, cutoff)
+    cohort_rules = _formal_cohort_cleanup_rules(module_code, formal_cohort_rule_ids)
     with source_raw._transaction(config, write=False) as (_connection, cursor, _scope):
         preview = _cleanup_preview_in_cursor(
             cursor,
             module_code=module_code,
             target_sessions=sessions,
             cutoff=cutoff,
+            formal_cohort_rule_ids=cohort_rules,
         )
     return preview
 
@@ -4724,9 +5155,16 @@ def clear_derived_module(
     *,
     expected_preview_key: str | None = None,
     current_job_id: UUID | None = None,
+    formal_cohort_rule_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """在单一PG事务内按目标会话删除派生事实并失效旧进度。"""
     spec, sessions = _cleanup_scope(module_code, target_sessions, cutoff)
+    cohort_rules = _formal_cohort_cleanup_rules(module_code, formal_cohort_rule_ids)
+    scoped_cohort_clear = False
+    if module_code == "FORMAL_COHORT":
+        from stock_a.storage.postgres.formal_cohort import ALL_FORMAL_COHORT_RULES
+
+        scoped_cohort_clear = cohort_rules != tuple(sorted(ALL_FORMAL_COHORT_RULES))
     if not isinstance(expected_preview_key, str) or len(expected_preview_key) != 64:
         raise DataJobPgError(
             "DATA_JOB_CLEANUP_PREVIEW_REQUIRED", "执行清理前必须提交完整预览键"
@@ -4737,6 +5175,7 @@ def clear_derived_module(
             module_code=module_code,
             target_sessions=sessions,
             cutoff=cutoff,
+            formal_cohort_rule_ids=cohort_rules,
         )
         if not preview["complete"]:
             raise DataJobPgError(
@@ -4752,7 +5191,18 @@ def clear_derived_module(
             dict.fromkeys((*spec["cleanup_tables"], *spec["progress_tables"]))
         )
         busy_scope_sql = "target_session=ANY(%s)"
-        busy_scope_parameters: tuple[Any, ...] = (list(sessions),)
+        busy_sessions = tuple(
+            sorted(
+                {
+                    *sessions,
+                    *(
+                        _cleanup_preview_date(item)
+                        for item in preview.get("affected_target_sessions", ())
+                    ),
+                }
+            )
+        )
+        busy_scope_parameters: tuple[Any, ...] = (list(busy_sessions),)
         cursor.execute(
             f"""SELECT count(*) FROM stock.data_job_progress AS p
                WHERE {busy_scope_sql} AND p.business_table=ANY(%s)
@@ -4774,10 +5224,178 @@ def clear_derived_module(
             session.isoformat(): {table: 0 for table in cleanup_count_tables}
             for session in sessions
         }
+        deleted_by_rule_session: dict[str, dict[str, dict[str, int]]] = {}
+
+        def record_r05_delete(table: str, target_session: date, count: int) -> None:
+            if not count:
+                return
+            deleted_rows[table] += count
+            day_counts = deleted_by_session.setdefault(
+                target_session.isoformat(),
+                {name: 0 for name in cleanup_count_tables},
+            )
+            day_counts[table] += count
+
+        def record_r05_rule_deletes(
+            table: str, target_session: date, rows: Sequence[tuple[Any, ...]]
+        ) -> None:
+            for (rule_id,) in rows:
+                record_r05_delete(table, target_session, 1)
+                per_session = deleted_by_rule_session.setdefault(
+                    target_session.isoformat(), {}
+                )
+                per_rule = per_session.setdefault(str(rule_id), {})
+                per_rule[table] = per_rule.get(table, 0) + 1
+
         for version in preview["versions"]:
             target_session = date.fromisoformat(version["target_session"])
             key = version["version_key"]
-            if module_code == "CORE_PROFILE":
+            if module_code == "FORMAL_FOCUS":
+                cursor.execute(
+                    """DELETE FROM stock.formal_focus_episode_day_facts
+                       WHERE target_session=%s""",
+                    (target_session,),
+                )
+                record_r05_delete(
+                    "stock.formal_focus_episode_day_facts",
+                    target_session,
+                    cursor.rowcount,
+                )
+            elif module_code == "FORMAL_COHORT":
+                dependent_ids = version.get("dependent_ids", {})
+                observation_ids = list(dependent_ids.get("observation_ids", ()))
+                evaluation_ids = list(dependent_ids.get("evaluation_ids", ()))
+                target_keys = [f"OBS:{item}" for item in observation_ids]
+                for table, query, params in (
+                    (
+                        "stock.formal_structure_first_events",
+                        "DELETE FROM stock.formal_structure_first_events WHERE observation_id=ANY(%s::bigint[])",
+                        (observation_ids,),
+                    ),
+                    (
+                        "stock.formal_m5_control_outcomes",
+                        "DELETE FROM stock.formal_m5_control_outcomes WHERE observation_id=ANY(%s::bigint[])",
+                        (observation_ids,),
+                    ),
+                    (
+                        "stock.formal_m5_matched_controls",
+                        "DELETE FROM stock.formal_m5_matched_controls WHERE observation_id=ANY(%s::bigint[])",
+                        (observation_ids,),
+                    ),
+                    (
+                        "stock.formal_forward_target_outcomes",
+                        "DELETE FROM stock.formal_forward_target_outcomes WHERE observation_id=ANY(%s::bigint[])",
+                        (observation_ids,),
+                    ),
+                    (
+                        "stock.formal_forward_benchmarks",
+                        "DELETE FROM stock.formal_forward_benchmarks WHERE t0_session=%s AND target_key=ANY(%s::text[])",
+                        (target_session, target_keys),
+                    ),
+                ):
+                    if not observation_ids:
+                        continue
+                    cursor.execute(query, params)
+                    record_r05_delete(table, target_session, cursor.rowcount)
+                if observation_ids:
+                    cursor.execute(
+                        """DELETE FROM stock.formal_research_observations
+                           WHERE id=ANY(%s::bigint[])
+                           RETURNING rule_id""",
+                        (observation_ids,),
+                    )
+                    record_r05_rule_deletes(
+                        "stock.formal_research_observations",
+                        target_session,
+                        cursor.fetchall(),
+                    )
+                if evaluation_ids:
+                    cursor.execute(
+                        """DELETE FROM stock.formal_cohort_event_subrows
+                           WHERE evaluation_id=ANY(%s::bigint[])
+                           RETURNING rule_id""",
+                        (evaluation_ids,),
+                    )
+                    record_r05_rule_deletes(
+                        "stock.formal_cohort_event_subrows",
+                        target_session,
+                        cursor.fetchall(),
+                    )
+                    cursor.execute(
+                        """DELETE FROM stock.formal_cohort_evaluations
+                           WHERE id=ANY(%s::bigint[])
+                           RETURNING rule_id""",
+                        (evaluation_ids,),
+                    )
+                    record_r05_rule_deletes(
+                        "stock.formal_cohort_evaluations",
+                        target_session,
+                        cursor.fetchall(),
+                    )
+                from stock_a.storage.postgres.formal_cohort import (
+                    ALL_FORMAL_COHORT_RULES,
+                )
+
+                if cohort_rules == tuple(sorted(ALL_FORMAL_COHORT_RULES)):
+                    cursor.execute(
+                        """DELETE FROM stock.formal_forward_benchmark_members
+                           WHERE t0_session=%s""",
+                        (target_session,),
+                    )
+                    record_r05_delete(
+                        "stock.formal_forward_benchmark_members",
+                        target_session,
+                        cursor.rowcount,
+                    )
+            elif module_code == "FORMAL_BENCHMARK_M5":
+                dependent_ids = version.get("dependent_ids", {})
+                observation_ids = list(dependent_ids.get("observation_ids", ()))
+                for table, query, params in (
+                    (
+                        "stock.formal_m5_control_outcomes",
+                        "DELETE FROM stock.formal_m5_control_outcomes WHERE observation_id=ANY(%s::bigint[])",
+                        (observation_ids,),
+                    ),
+                    (
+                        "stock.formal_m5_matched_controls",
+                        "DELETE FROM stock.formal_m5_matched_controls WHERE t0_session=%s",
+                        (target_session,),
+                    ),
+                    (
+                        "stock.formal_forward_target_outcomes",
+                        "DELETE FROM stock.formal_forward_target_outcomes WHERE t0_session=%s",
+                        (target_session,),
+                    ),
+                    (
+                        "stock.formal_forward_benchmarks",
+                        "DELETE FROM stock.formal_forward_benchmarks WHERE t0_session=%s",
+                        (target_session,),
+                    ),
+                    (
+                        "stock.formal_forward_benchmark_members",
+                        "DELETE FROM stock.formal_forward_benchmark_members WHERE t0_session=%s",
+                        (target_session,),
+                    ),
+                ):
+                    if (
+                        table == "stock.formal_m5_control_outcomes"
+                        and not observation_ids
+                    ):
+                        continue
+                    cursor.execute(query, params)
+                    record_r05_delete(table, target_session, cursor.rowcount)
+            elif module_code == "FORMAL_STRUCTURE_EVENTS":
+                cursor.execute(
+                    """DELETE FROM stock.formal_structure_first_events
+                       WHERE t0_session=%s""",
+                    (target_session,),
+                )
+                record_r05_delete(
+                    "stock.formal_structure_first_events",
+                    target_session,
+                    cursor.rowcount,
+                )
+            elif module_code == "CORE_PROFILE":
                 cursor.execute(
                     """DELETE FROM stock.source_symbol_price_profiles
                        WHERE target_session=%s""",
@@ -5349,6 +5967,101 @@ def clear_derived_module(
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_sector_pulse_cohort_group_facts"
                 ] += cursor.rowcount
+
+        if module_code == "D2_LIFECYCLE" and preview["versions"]:
+            min_day = min(sessions)
+            cursor.execute(
+                """SELECT target_session FROM stock.formal_focus_episode_day_facts
+                   WHERE target_session >= %s AND target_session <= %s
+                   UNION SELECT target_session FROM stock.formal_cohort_evaluations
+                   WHERE target_session >= %s AND target_session <= %s
+               UNION SELECT target_session FROM stock.formal_cohort_event_subrows
+               WHERE target_session >= %s AND target_session <= %s
+                   UNION SELECT t0_session FROM stock.formal_research_observations
+                   WHERE t0_session >= %s AND t0_session <= %s
+               UNION SELECT t0_session FROM stock.formal_forward_benchmark_members
+               WHERE t0_session >= %s AND t0_session <= %s
+               UNION SELECT t0_session FROM stock.formal_forward_target_outcomes
+               WHERE t0_session >= %s AND t0_session <= %s
+               UNION SELECT t0_session FROM stock.formal_forward_benchmarks
+               WHERE t0_session >= %s AND t0_session <= %s
+               UNION SELECT t0_session FROM stock.formal_m5_matched_controls
+               WHERE t0_session >= %s AND t0_session <= %s
+               UNION SELECT ob.t0_session FROM stock.formal_m5_control_outcomes o
+               JOIN stock.formal_research_observations ob ON ob.id=o.observation_id
+               WHERE ob.t0_session >= %s AND ob.t0_session <= %s
+               UNION SELECT t0_session FROM stock.formal_structure_first_events
+               WHERE t0_session >= %s AND t0_session <= %s
+                   ORDER BY 1""",
+                (min_day, cutoff) * 9,
+            )
+            r05_t0_sessions = [row[0] for row in cursor.fetchall()]
+            for t0_session in r05_t0_sessions:
+                for table, query in (
+                    (
+                        "stock.formal_structure_first_events",
+                        "DELETE FROM stock.formal_structure_first_events WHERE t0_session=%s",
+                    ),
+                    (
+                        "stock.formal_m5_control_outcomes",
+                        "DELETE FROM stock.formal_m5_control_outcomes o USING stock.formal_research_observations ob WHERE ob.id=o.observation_id AND ob.t0_session=%s",
+                    ),
+                    (
+                        "stock.formal_m5_matched_controls",
+                        "DELETE FROM stock.formal_m5_matched_controls WHERE t0_session=%s",
+                    ),
+                    (
+                        "stock.formal_forward_target_outcomes",
+                        "DELETE FROM stock.formal_forward_target_outcomes WHERE t0_session=%s",
+                    ),
+                    (
+                        "stock.formal_forward_benchmarks",
+                        "DELETE FROM stock.formal_forward_benchmarks WHERE t0_session=%s",
+                    ),
+                    (
+                        "stock.formal_forward_benchmark_members",
+                        "DELETE FROM stock.formal_forward_benchmark_members WHERE t0_session=%s",
+                    ),
+                ):
+                    cursor.execute(query, (t0_session,))
+                    record_r05_delete(table, t0_session, cursor.rowcount)
+                for table, query in (
+                    (
+                        "stock.formal_cohort_event_subrows",
+                        "DELETE FROM stock.formal_cohort_event_subrows WHERE target_session=%s",
+                    ),
+                    (
+                        "stock.formal_cohort_evaluations",
+                        "DELETE FROM stock.formal_cohort_evaluations WHERE target_session=%s",
+                    ),
+                    (
+                        "stock.formal_research_observations",
+                        "DELETE FROM stock.formal_research_observations WHERE t0_session=%s",
+                    ),
+                    (
+                        "stock.formal_focus_episode_day_facts",
+                        "DELETE FROM stock.formal_focus_episode_day_facts WHERE target_session=%s",
+                    ),
+                ):
+                    cursor.execute(query, (t0_session,))
+                    record_r05_delete(table, t0_session, cursor.rowcount)
+
+            # D2移除会令受影响日之后的活动Focus队列整体失效，即使当日恰无D2行。
+            for version in preview["versions"]:
+                for dependent_day in version.get("dependent_target_sessions", ()):
+                    target_day = _cleanup_preview_date(dependent_day)
+                    if target_day in r05_t0_sessions:
+                        continue
+                    cursor.execute(
+                        """DELETE FROM stock.formal_focus_episode_day_facts
+                           WHERE target_session=%s""",
+                        (target_day,),
+                    )
+                    record_r05_delete(
+                        "stock.formal_focus_episode_day_facts",
+                        target_day,
+                        cursor.rowcount,
+                    )
 
         if module_code == "R03_SECTOR_NATIVE" and preview["versions"]:
             day_set: set[date] = set()
@@ -5944,7 +6657,7 @@ def clear_derived_module(
             r04_cascade_inv_rows.extend(cursor.fetchall())
 
         invalidated_rows: list[tuple[Any, str]] = list(r04_cascade_inv_rows)
-        if invalidated_sessions and cleanup_count_tables:
+        if invalidated_sessions and cleanup_count_tables and not scoped_cohort_clear:
             cursor.execute(
                 """UPDATE stock.data_job_progress AS p
                    SET status='NOT_COMPUTED',completed_units=0,expected_rows=NULL,
@@ -5993,6 +6706,7 @@ def clear_derived_module(
             "status": "CLEARED" if preview["affected_rows"] else "NO_CHANGE",
             "deleted_rows_by_table": deleted_rows,
             "deleted_rows_by_session": deleted_by_session,
+            "deleted_rows_by_rule_session": deleted_by_rule_session,
             "downstream_invalidated_tables": downstream_invalidated_tables,
             "downstream_invalidated_progress_count": downstream_invalidated_progress_count,
             "downstream_existing_fact_counts": downstream_existing_fact_counts,
@@ -6264,6 +6978,1444 @@ def check_d2_lifecycle_day_completion_in_cursor(
     }
 
 
+def read_formal_maturation_work_scope(
+    config: Mapping[str, Any],
+    *,
+    cutoff: date,
+    official_sessions: Sequence[date],
+    target_sessions: Sequence[date] | None = None,
+) -> dict[str, Any]:
+    """从T0观察、冻结篮子及后继结果键判定成熟补缺与合法空总体。"""
+    from fractions import Fraction
+
+    if (
+        type(cutoff) is not date
+        or not isinstance(official_sessions, Sequence)
+        or isinstance(official_sessions, (str, bytes))
+        or tuple(sorted(set(official_sessions))) != tuple(official_sessions)
+        or any(type(day) is not date or day > cutoff for day in official_sessions)
+        or target_sessions is not None
+        and (
+            not isinstance(target_sessions, Sequence)
+            or isinstance(target_sessions, (str, bytes))
+            or any(type(day) is not date or day > cutoff for day in target_sessions)
+        )
+    ):
+        raise DataJobPgError(
+            "FORMAL_MATURITY_SCOPE_INVALID",
+            "正式后继补缺范围必须绑定截止内有序官方会话",
+        )
+    horizons = (1, 3, 5, 10, 20)
+    variants = ("ITT", "CLEAN_SENSITIVITY")
+    incomplete_forward_reasons = {
+        "RELATIVE_RETURN_INPUT_UNKNOWN_OR_INCOMPLETE",
+        "TARGET_ENDPOINT_UNKNOWN_EXCESS_NOT_COMPUTED",
+        "STRICT_CLOSE_PATH_INCOMPLETE",
+    }
+
+    def _forward_output_is_complete(
+        quality: str, reasons: Sequence[str] | None
+    ) -> bool:
+        reason_set = set(reasons or ())
+        if quality in {"OBSERVED", "MARKED_ESTIMATE", "PARTIAL_UNVALUED"}:
+            return not (reason_set & incomplete_forward_reasons)
+        if quality != "UNKNOWN":
+            return False
+        return (
+            "T0_FIXED_MEMBER_SET_UNKNOWN" in reason_set
+            or "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT" in reason_set
+            or any(str(reason).startswith("COMPLETE_UNKNOWN_") for reason in reason_set)
+        )
+
+    mature_kinds = {
+        "ENTRY",
+        "DAILY_LANDMARK",
+        "REENTRY",
+        "FIRST_OBSERVED_LEFT_CENSORED",
+    }
+    session_index = {day: index for index, day in enumerate(official_sessions)}
+
+    def _expected_endpoints(t0: date) -> dict[int, date | None]:
+        index = session_index.get(t0)
+        if index is None:
+            return {horizon: None for horizon in horizons}
+        return {
+            horizon: official_sessions[index + horizon]
+            if index + horizon < len(official_sessions)
+            else None
+            for horizon in horizons
+        }
+
+    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+        _connection,
+        cursor,
+        _identity,
+    ):
+        cursor.execute(
+            """SELECT id,t0_session,enrollment_kind,rule_id,entity_type,entity_id,
+                      t0_industry_id,episode_id,event_id
+               FROM stock.formal_research_observations
+               WHERE t0_session<=%s
+               ORDER BY t0_session,id""",
+            (cutoff,),
+        )
+        observations_by_t0: dict[date, list[tuple[Any, ...]]] = {}
+        for (
+            observation_id,
+            t0_session,
+            enrollment_kind,
+            rule_id,
+            entity_type,
+            entity_id,
+            industry_id,
+            episode_id,
+            event_id,
+        ) in cursor.fetchall():
+            observations_by_t0.setdefault(t0_session, []).append(
+                (
+                    int(observation_id),
+                    str(enrollment_kind),
+                    str(rule_id),
+                    str(entity_type),
+                    str(entity_id),
+                    str(industry_id) if industry_id is not None else None,
+                    str(episode_id) if episode_id is not None else None,
+                    str(event_id) if event_id is not None else None,
+                )
+            )
+        selected_t0_sessions = set(observations_by_t0)
+        selected_t0_sessions.update(target_sessions or ())
+        selected_t0_sessions = {day for day in selected_t0_sessions if day <= cutoff}
+        if not selected_t0_sessions:
+            return {
+                "status": "AVAILABLE",
+                "formal_benchmark_m5_work_sessions": (),
+                "formal_structure_events_work_sessions": (),
+                "by_session": {},
+                "database_write_attempted": False,
+            }
+
+        t0_list = sorted(selected_t0_sessions)
+        t0_array = t0_list
+        cursor.execute(
+            """SELECT observation_id,t0_session,horizon,endpoint_session,
+                      outcome_quality,reason_codes
+               FROM stock.formal_forward_target_outcomes
+               WHERE t0_session=ANY(%s::date[])""",
+            (t0_array,),
+        )
+        target_rows: dict[
+            date, dict[tuple[int, int], tuple[date | None, str, list[str]]]
+        ] = {}
+        for (
+            observation_id,
+            t0,
+            horizon,
+            endpoint,
+            quality,
+            reasons,
+        ) in cursor.fetchall():
+            target_rows.setdefault(t0, {})[(int(observation_id), int(horizon))] = (
+                endpoint,
+                str(quality),
+                list(reasons or ()),
+            )
+
+        cursor.execute(
+            """SELECT t0_session,target_key,horizon,benchmark_kind,benchmark_ref_id,
+                      endpoint_session,basket_member_count,outcome_quality
+               FROM stock.formal_forward_benchmarks
+               WHERE t0_session=ANY(%s::date[])""",
+            (t0_array,),
+        )
+        benchmark_rows: dict[
+            date, list[tuple[str, int, str, str, date | None, int, str]]
+        ] = {}
+        for (
+            t0,
+            target_key,
+            horizon,
+            kind,
+            ref,
+            endpoint,
+            member_count,
+            quality,
+        ) in cursor.fetchall():
+            benchmark_rows.setdefault(t0, []).append(
+                (
+                    str(target_key),
+                    int(horizon),
+                    str(kind),
+                    str(ref),
+                    endpoint,
+                    int(member_count),
+                    str(quality),
+                )
+            )
+
+        cursor.execute(
+            """SELECT t0_session,benchmark_kind,benchmark_ref_id,count(*)::bigint
+               FROM stock.formal_forward_benchmark_members
+               WHERE t0_session=ANY(%s::date[])
+               GROUP BY t0_session,benchmark_kind,benchmark_ref_id""",
+            (t0_array,),
+        )
+        benchmark_member_counts: dict[date, dict[tuple[str, str], int]] = {}
+        for t0, kind, ref, count in cursor.fetchall():
+            benchmark_member_counts.setdefault(t0, {})[(str(kind), str(ref))] = int(
+                count
+            )
+
+        cursor.execute(
+            """SELECT observation_id,t0_session,control_rank,control_entity_id,
+                      control_symbol,match_status,match_k,weight_num,weight_den
+               FROM stock.formal_m5_matched_controls
+               WHERE t0_session=ANY(%s::date[])
+               ORDER BY t0_session,observation_id,control_rank""",
+            (t0_array,),
+        )
+        controls_by_t0: dict[date, dict[int, list[tuple[Any, ...]]]] = {}
+        for row in cursor.fetchall():
+            (
+                obs_id,
+                t0,
+                rank,
+                entity_id,
+                symbol,
+                status,
+                match_k,
+                weight_num,
+                weight_den,
+            ) = row
+            controls_by_t0.setdefault(t0, {}).setdefault(int(obs_id), []).append(
+                (
+                    int(rank),
+                    entity_id,
+                    symbol,
+                    str(status),
+                    int(match_k),
+                    weight_num,
+                    weight_den,
+                )
+            )
+
+        cursor.execute(
+            """SELECT o.observation_id,ob.t0_session,o.horizon,o.variant,
+                      o.outcome_quality,o.reason_codes
+               FROM stock.formal_m5_control_outcomes o
+               JOIN stock.formal_research_observations ob ON ob.id=o.observation_id
+               WHERE ob.t0_session=ANY(%s::date[])""",
+            (t0_array,),
+        )
+        m5_rows: dict[date, dict[tuple[int, int, str], tuple[str, list[str]]]] = {}
+        for obs_id, t0, horizon, variant, quality, reasons in cursor.fetchall():
+            m5_rows.setdefault(t0, {})[(int(obs_id), int(horizon), str(variant))] = (
+                str(quality),
+                list(reasons or ()),
+            )
+
+        cursor.execute(
+            """SELECT observation_id,t0_session,horizon,first_exit_quality
+               FROM stock.formal_structure_first_events
+               WHERE t0_session=ANY(%s::date[])""",
+            (t0_array,),
+        )
+        structure_rows: dict[date, dict[tuple[int, int], str]] = {}
+        for obs_id, t0, horizon, quality in cursor.fetchall():
+            structure_rows.setdefault(t0, {})[(int(obs_id), int(horizon))] = str(
+                quality
+            )
+
+        from stock_a.storage.postgres.formal_cohort import (
+            FORMAL_STOCK_RULES,
+            _formal_cohort_output_status_in_cursor,
+        )
+
+        by_session: dict[str, dict[str, Any]] = {}
+        benchmark_work: list[date] = []
+        structure_work: list[date] = []
+        for t0 in t0_list:
+            t0_observations = observations_by_t0.get(t0, ())
+            all_observation_ids = {
+                row[0] for row in t0_observations if row[1] in mature_kinds
+            }
+            benchmark_observation_ids = {
+                row[0] for row in t0_observations if row[1] in mature_kinds
+            }
+            m5_observation_ids = {
+                row[0]
+                for row in t0_observations
+                if row[1] in mature_kinds and row[3] == "STOCK"
+            }
+            target_outcome_observation_ids = m5_observation_ids
+            endpoints = _expected_endpoints(t0)
+            due = {
+                horizon: endpoint
+                for horizon, endpoint in endpoints.items()
+                if endpoint is not None and endpoint <= cutoff
+            }
+            cohort_status, cohort_reason = _formal_cohort_output_status_in_cursor(
+                cursor, target_session=t0
+            )
+            cursor.execute(
+                """SELECT count(*) FILTER (WHERE universe_status='UNMAPPED_UNKNOWN')::bigint
+                   FROM stock.formal_cohort_evaluations
+                   WHERE target_session=%s AND entity_type='STOCK'
+                     AND rule_id=ANY(%s::text[])""",
+                (t0, list(FORMAL_STOCK_RULES)),
+            )
+            unknown_stock_scope_rows = int(cursor.fetchone()[0] or 0)
+
+            benchmark_incomplete: list[str] = []
+            structure_incomplete: list[str] = []
+            if t0 not in session_index:
+                benchmark_incomplete.append("T0_NOT_IN_OFFICIAL_CALENDAR")
+                structure_incomplete.append("T0_NOT_IN_OFFICIAL_CALENDAR")
+            benchmark_expected = {
+                "stock.formal_forward_benchmark_members": 0,
+                "stock.formal_forward_target_outcomes": 0,
+                "stock.formal_forward_benchmarks": 0,
+                "stock.formal_m5_matched_controls": 0,
+                "stock.formal_m5_control_outcomes": 0,
+            }
+            structure_expected = {"stock.formal_structure_first_events": 0}
+
+            if not benchmark_observation_ids:
+                if cohort_status != "AVAILABLE":
+                    benchmark_incomplete.append(
+                        cohort_reason or "FORMAL_COHORT_UPSTREAM_NOT_COMPLETE"
+                    )
+                if unknown_stock_scope_rows:
+                    benchmark_incomplete.append(
+                        "FORMAL_COHORT_EMPTY_SCOPE_HAS_UNMAPPED_STOCKS"
+                    )
+                    structure_incomplete.append(
+                        "FORMAL_COHORT_EMPTY_SCOPE_HAS_UNMAPPED_STOCKS"
+                    )
+                if (
+                    target_rows.get(t0)
+                    or benchmark_rows.get(t0)
+                    or controls_by_t0.get(t0)
+                    or m5_rows.get(t0)
+                    or benchmark_member_counts.get(t0)
+                ):
+                    benchmark_incomplete.append(
+                        "FORMAL_BENCHMARK_STALE_FACTS_WITH_EMPTY_OBSERVATION_SCOPE"
+                    )
+            else:
+                expected_target_keys = {
+                    (obs_id, horizon)
+                    for obs_id in target_outcome_observation_ids
+                    for horizon in horizons
+                }
+                benchmark_expected["stock.formal_forward_target_outcomes"] = len(
+                    expected_target_keys
+                )
+                actual_target = target_rows.get(t0, {})
+                if set(actual_target) != expected_target_keys:
+                    benchmark_incomplete.append("TARGET_OUTCOME_KEYSET_INCOMPLETE")
+                for (obs_id, horizon), expected_endpoint in (
+                    (key, endpoints[key[1]]) for key in expected_target_keys
+                ):
+                    actual = actual_target.get((obs_id, horizon))
+                    is_due = (
+                        expected_endpoint is not None and expected_endpoint <= cutoff
+                    )
+                    if actual is None:
+                        continue
+                    endpoint, quality, reasons = actual
+                    if is_due and (
+                        endpoint != expected_endpoint
+                        or not _forward_output_is_complete(quality, reasons)
+                    ):
+                        benchmark_incomplete.append("TARGET_OUTCOME_DUE_KEY_NOT_MATURE")
+                    if not is_due and (endpoint is not None or quality != "NOT_DUE"):
+                        benchmark_incomplete.append(
+                            "TARGET_OUTCOME_FUTURE_KEY_STATE_INVALID"
+                        )
+
+                expected_scopes_by_observation: dict[int, set[tuple[str, str]]] = {
+                    obs_id: set() for obs_id in benchmark_observation_ids
+                }
+                stock_observation_rows = [
+                    row
+                    for row in t0_observations
+                    if row[0] in benchmark_observation_ids and row[3] == "STOCK"
+                ]
+                stock_entity_ids = sorted({row[4] for row in stock_observation_rows})
+                support_ref_by_entity: dict[str, str] = {}
+                if stock_entity_ids:
+                    cursor.execute(
+                        """SELECT f.target_entity_id,f.algorithm_support_board_id,
+                                  f.support_status,f.candidate_count,
+                                  count(c.id)::bigint,
+                                  count(*) FILTER (WHERE c.is_selected_support)::bigint,
+                                  max(c.board_id) FILTER (WHERE c.is_selected_support)
+                           FROM stock.r03_sector_loo_support_facts f
+                           LEFT JOIN stock.r03_sector_loo_candidate_facts c
+                             ON c.loo_fact_id=f.id
+                           WHERE f.trade_date=%s AND f.board_kind='CONCEPT'
+                             AND f.target_entity_id=ANY(%s::text[])
+                           GROUP BY f.id,f.target_entity_id,f.algorithm_support_board_id,
+                                    f.support_status,f.candidate_count
+                           ORDER BY f.target_entity_id""",
+                        (t0, stock_entity_ids),
+                    )
+                    for (
+                        entity_id,
+                        support_id,
+                        support_status,
+                        expected_count,
+                        actual_count,
+                        selected_count,
+                        selected_id,
+                    ) in cursor.fetchall():
+                        valid_selected = (
+                            support_status == "SELECTED"
+                            and support_id is not None
+                            and expected_count is not None
+                            and int(expected_count) == int(actual_count or 0)
+                            and int(selected_count or 0) == 1
+                            and str(selected_id) == str(support_id)
+                        )
+                        support_ref_by_entity[str(entity_id)] = (
+                            str(support_id) if valid_selected else "UNRESOLVED"
+                        )
+                rotation_observations = [
+                    row
+                    for row in t0_observations
+                    if row[0] in benchmark_observation_ids
+                    and row[3] in {"INDUSTRY", "CONCEPT"}
+                    and row[2].startswith("ROTATION_")
+                ]
+                rotation_ids = sorted(
+                    {
+                        int(row[6])
+                        for row in rotation_observations
+                        if row[6] and row[6].isdigit()
+                    }
+                )
+                rotation_key_by_id: dict[int, tuple[str, str, str]] = {}
+                if rotation_ids:
+                    cursor.execute(
+                        """SELECT id,episode_key,board_kind,board_id
+                           FROM stock.r03_sector_rotation_episodes
+                           WHERE id=ANY(%s::bigint[]) AND t0_session=%s""",
+                        (rotation_ids, t0),
+                    )
+                    rotation_key_by_id = {
+                        int(row[0]): (str(row[1]), str(row[2]), str(row[3]))
+                        for row in cursor.fetchall()
+                    }
+                for row in t0_observations:
+                    (
+                        obs_id,
+                        _enrollment_kind,
+                        rule_id,
+                        entity_type,
+                        entity_id,
+                        industry_id,
+                        episode_id,
+                        event_id,
+                    ) = row
+                    if obs_id not in benchmark_observation_ids:
+                        continue
+                    if entity_type == "STOCK":
+                        expected_scopes_by_observation[obs_id] = {
+                            ("MARKET", "MARKET_UNIVERSE"),
+                            ("PRIMARY_INDUSTRY", industry_id or "UNRESOLVED"),
+                            (
+                                "SUPPORT_CONCEPT",
+                                support_ref_by_entity.get(entity_id, "UNRESOLVED"),
+                            ),
+                        }
+                    elif entity_type in {"INDUSTRY", "CONCEPT"}:
+                        if rule_id.startswith("ROTATION_"):
+                            rotation = (
+                                rotation_key_by_id.get(int(episode_id))
+                                if episode_id and episode_id.isdigit()
+                                else None
+                            )
+                            if (
+                                rotation
+                                and rotation[0] == str(event_id)
+                                and rotation[1:]
+                                == (
+                                    entity_type,
+                                    entity_id.split(":", 1)[-1],
+                                )
+                            ):
+                                self_ref = f"ROTATION_EPISODE:{rotation[0]}"
+                            else:
+                                self_ref = "ROTATION_UNRESOLVED"
+                        else:
+                            self_ref = f"{entity_type}:{entity_id.split(':', 1)[-1]}"
+                        expected_scopes_by_observation[obs_id] = {
+                            ("SELF_BASKET", self_ref)
+                        }
+
+                benchmark_by_key: dict[
+                    tuple[int, int, str, str], tuple[date | None, int, str]
+                ] = {}
+                scope_member_counts: dict[tuple[str, str], set[int]] = {}
+                for (
+                    target_key,
+                    horizon,
+                    kind,
+                    ref,
+                    endpoint,
+                    member_count,
+                    quality,
+                ) in benchmark_rows.get(t0, ()):
+                    if horizon not in horizons:
+                        benchmark_incomplete.append("BENCHMARK_HORIZON_INVALID")
+                        continue
+                    if not target_key.startswith("OBS:"):
+                        benchmark_incomplete.append("BENCHMARK_TARGET_KEY_INVALID")
+                        continue
+                    try:
+                        obs_id = int(target_key[4:])
+                    except ValueError:
+                        benchmark_incomplete.append("BENCHMARK_TARGET_KEY_INVALID")
+                        continue
+                    if obs_id not in benchmark_observation_ids:
+                        continue
+                    scope = (kind, ref)
+                    benchmark_by_key[(obs_id, horizon, kind, ref)] = (
+                        endpoint,
+                        member_count,
+                        quality,
+                    )
+                    scope_member_counts.setdefault(scope, set()).add(member_count)
+
+                expected_benchmark_keys = {
+                    (obs_id, horizon, kind, ref)
+                    for obs_id, scopes in expected_scopes_by_observation.items()
+                    for horizon in horizons
+                    for kind, ref in scopes
+                }
+                benchmark_expected["stock.formal_forward_benchmarks"] = len(
+                    expected_benchmark_keys
+                )
+                if set(benchmark_by_key) != expected_benchmark_keys:
+                    benchmark_incomplete.append("BENCHMARK_KEYSET_INCOMPLETE")
+                for (obs_id, horizon, kind, ref), (
+                    endpoint,
+                    member_count,
+                    quality,
+                ) in benchmark_by_key.items():
+                    expected_endpoint = endpoints[horizon]
+                    is_due = (
+                        expected_endpoint is not None and expected_endpoint <= cutoff
+                    )
+                    if is_due and (
+                        endpoint != expected_endpoint or quality == "NOT_DUE"
+                    ):
+                        benchmark_incomplete.append("BENCHMARK_DUE_KEY_NOT_MATURE")
+                    if not is_due and (endpoint is not None or quality != "NOT_DUE"):
+                        benchmark_incomplete.append(
+                            "BENCHMARK_FUTURE_KEY_STATE_INVALID"
+                        )
+                for scope, counts in scope_member_counts.items():
+                    if len(counts) != 1:
+                        benchmark_incomplete.append(
+                            "BENCHMARK_T0_MEMBER_COUNT_CONFLICT"
+                        )
+                    expected_member_count = next(iter(counts), 0)
+                    actual_member_count = benchmark_member_counts.get(t0, {}).get(
+                        scope, 0
+                    )
+                    if actual_member_count != expected_member_count:
+                        benchmark_incomplete.append(
+                            "BENCHMARK_FIXED_MEMBER_KEYSET_INCOMPLETE"
+                        )
+                    if actual_member_count > 0:
+                        benchmark_incomplete.append(
+                            "BENCHMARK_FIXED_MEMBER_IDS_NOT_INDEPENDENTLY_VERIFIED"
+                        )
+                    benchmark_expected["stock.formal_forward_benchmark_members"] += (
+                        expected_member_count
+                    )
+
+                controls_by_obs = controls_by_t0.get(t0, {})
+                frozen_control_rows = 0
+                if any(obs_id not in m5_observation_ids for obs_id in controls_by_obs):
+                    benchmark_incomplete.append(
+                        "M5_CONTROL_PRESENT_FOR_NON_STOCK_OBSERVATION"
+                    )
+                for obs_id in m5_observation_ids:
+                    rows = controls_by_obs.get(obs_id, ())
+                    if not rows:
+                        benchmark_incomplete.append("M5_T0_CONTROL_FREEZE_MISSING")
+                        continue
+                    statuses = {row[3] for row in rows}
+                    match_counts = {row[4] for row in rows}
+                    ranks = {row[0] for row in rows}
+                    if (
+                        len(statuses) != 1
+                        or len(match_counts) != 1
+                        or len(ranks) != len(rows)
+                    ):
+                        benchmark_incomplete.append("M5_T0_CONTROL_FREEZE_CONFLICT")
+                        continue
+                    status = next(iter(statuses))
+                    match_k = next(iter(match_counts))
+                    if status != "UNKNOWN":
+                        benchmark_incomplete.append(
+                            "M5_CONTROL_MEMBERS_NOT_INDEPENDENTLY_REBUILT_FROM_T0_CANDIDATES"
+                        )
+                    if status == "MATCHED":
+                        weights: list[Fraction] = []
+                        for rank, entity_id, symbol, _status, _k, num, den in rows:
+                            if (
+                                rank < 1
+                                or rank > 5
+                                or entity_id is None
+                                or symbol is None
+                                or num is None
+                                or den is None
+                                or Fraction(str(den)) <= 0
+                            ):
+                                benchmark_incomplete.append(
+                                    "M5_T0_CONTROL_MEMBER_INVALID"
+                                )
+                                break
+                            weights.append(Fraction(str(num)) / Fraction(str(den)))
+                        if (
+                            match_k not in {3, 4, 5}
+                            or ranks != set(range(1, match_k + 1))
+                            or len(rows) != match_k
+                            or sum(weights, Fraction()) != Fraction(1)
+                        ):
+                            benchmark_incomplete.append(
+                                "M5_T0_CONTROL_WEIGHT_OR_RANK_INCOMPLETE"
+                            )
+                    elif status in {"INSUFFICIENT_MATCH", "UNKNOWN"}:
+                        if (
+                            len(rows) != 1
+                            or ranks != {0}
+                            or rows[0][1] is not None
+                            or rows[0][2] is not None
+                            or rows[0][5] is not None
+                            or rows[0][6] is not None
+                        ):
+                            benchmark_incomplete.append("M5_T0_EMPTY_MARKER_INVALID")
+                    else:
+                        benchmark_incomplete.append("M5_T0_CONTROL_STATUS_INVALID")
+                    frozen_control_rows += len(rows)
+                benchmark_expected["stock.formal_m5_matched_controls"] = (
+                    frozen_control_rows
+                )
+
+                expected_m5_keys = {
+                    (obs_id, horizon, variant)
+                    for obs_id in m5_observation_ids
+                    for horizon in due
+                    for variant in variants
+                }
+                actual_m5 = m5_rows.get(t0, {})
+                actual_stock_m5 = {
+                    key for key in actual_m5 if key[0] in m5_observation_ids
+                }
+                non_stock_m5 = {
+                    key for key in actual_m5 if key[0] not in m5_observation_ids
+                }
+                if actual_stock_m5 != expected_m5_keys or non_stock_m5:
+                    benchmark_incomplete.append("M5_OUTCOME_KEYSET_INCOMPLETE")
+                for obs_id, horizon, _variant in expected_m5_keys:
+                    outcome = actual_m5.get((obs_id, horizon, _variant))
+                    is_due = (
+                        endpoints[horizon] is not None and endpoints[horizon] <= cutoff
+                    )
+                    quality = outcome[0] if outcome is not None else None
+                    reasons = outcome[1] if outcome is not None else ()
+                    if (
+                        quality is None
+                        or (
+                            is_due and not _forward_output_is_complete(quality, reasons)
+                        )
+                        or (not is_due and quality != "NOT_DUE")
+                    ):
+                        benchmark_incomplete.append(
+                            "M5_OUTCOME_MATURITY_SCOPE_INCOMPLETE"
+                        )
+                benchmark_expected["stock.formal_m5_control_outcomes"] = len(
+                    expected_m5_keys
+                )
+
+            structure_obs_ids = all_observation_ids
+            expected_structure_keys = {
+                (obs_id, horizon)
+                for obs_id in structure_obs_ids
+                for horizon, endpoint in due.items()
+                if endpoint <= cutoff
+            }
+            actual_structure = structure_rows.get(t0, {})
+            if set(actual_structure) != expected_structure_keys or any(
+                actual_structure.get(key) == "NOT_DUE"
+                for key in expected_structure_keys
+            ):
+                structure_incomplete.append("STRUCTURE_DUE_KEYSET_INCOMPLETE")
+            if cohort_status != "AVAILABLE":
+                structure_incomplete.append(
+                    cohort_reason or "FORMAL_COHORT_UPSTREAM_NOT_COMPLETE"
+                )
+            structure_expected["stock.formal_structure_first_events"] = len(
+                expected_structure_keys
+            )
+
+            if benchmark_incomplete:
+                benchmark_work.append(t0)
+            if structure_incomplete and due:
+                structure_work.append(t0)
+            by_session[t0.isoformat()] = {
+                "due_horizons": tuple(sorted(due)),
+                "observation_count": len(all_observation_ids),
+                "benchmark_observation_count": len(benchmark_observation_ids),
+                "cohort_status": cohort_status,
+                "cohort_reason": cohort_reason,
+                "formal_benchmark_m5_complete": not benchmark_incomplete,
+                "formal_benchmark_m5_reason_codes": sorted(set(benchmark_incomplete)),
+                "formal_benchmark_m5_expected_rows": benchmark_expected,
+                "formal_structure_events_complete": not structure_incomplete,
+                "formal_structure_events_reason_codes": sorted(
+                    set(structure_incomplete)
+                ),
+                "formal_structure_events_expected_rows": structure_expected,
+            }
+        return {
+            "status": "AVAILABLE",
+            "formal_benchmark_m5_work_sessions": tuple(benchmark_work),
+            "formal_structure_events_work_sessions": tuple(structure_work),
+            "by_session": by_session,
+            "database_write_attempted": False,
+        }
+
+
+def read_formal_focus_expected_keys_in_cursor(
+    cursor: Any,
+    *,
+    target_session: date,
+    calendar_id: str,
+    rule_identity: str,
+) -> dict[str, Any]:
+    """独立从完成D2 episode与既有活动Focus重建指定日应有队列键。"""
+    completion = check_d2_lifecycle_day_completion_in_cursor(
+        cursor,
+        target_session=target_session,
+        calendar_id=calendar_id,
+        rule_identity=rule_identity,
+    )
+    if not completion.get("is_complete"):
+        return {
+            "status": "NOT_COMPUTED",
+            "reason_code": completion.get("reason") or "D2_LIFECYCLE_NOT_COMPUTED",
+            "expected_episode_ids": (),
+            "actual_episode_ids": (),
+        }
+    cursor.execute(
+        """SELECT s.episode_id,s.display_maturity,s.effective_eligibility_value,
+                  s.effective_eligibility_quality,s.validity_value,s.validity_quality,
+                  s.health_quality,s.tracking,s.exit_ordinal,s.exit_reason
+           FROM stock.d2_episode_day_states s
+           JOIN stock.d2_episodes e USING (episode_id)
+           WHERE s.session_date=%s AND s.entity_type='STOCK'
+             AND e.entity_type='STOCK' AND s.calendar_id=%s AND s.rule_identity=%s
+           ORDER BY s.episode_id""",
+        (target_session, calendar_id, rule_identity),
+    )
+    current_rows = cursor.fetchall()
+    cursor.execute(
+        """SELECT DISTINCT ON (episode_id) episode_id,tracking_status
+           FROM stock.formal_focus_episode_day_facts
+           WHERE target_session<%s
+           ORDER BY episode_id,target_session DESC""",
+        (target_session,),
+    )
+    previous_status = {str(row[0]): str(row[1]) for row in cursor.fetchall()}
+    live_states = {"ACTIVE", "PAUSED_UNKNOWN", "PAUSED_NOT_QUALIFIED"}
+    expected: set[str] = set()
+    for row in current_rows:
+        (
+            episode_id,
+            maturity,
+            eligible,
+            eligible_quality,
+            validity,
+            validity_quality,
+            health_quality,
+            tracking,
+            exit_ordinal,
+            exit_reason,
+        ) = row
+        terminal = exit_ordinal is not None and exit_reason in {
+            "INVALIDATED",
+            "EXPIRED",
+            "EXITED",
+        }
+        if terminal and str(exit_reason).upper() == "INVALIDATED":
+            terminal = validity_quality == "OBSERVED" and validity == "INVALIDATED"
+        quality_known = (
+            eligible_quality == "OBSERVED"
+            and validity_quality == "OBSERVED"
+            and health_quality == "OBSERVED"
+        )
+        active = (
+            quality_known
+            and eligible is True
+            and maturity in {"WARM", "CONFIRMED"}
+            and tracking == "ACTIVE"
+        )
+        if terminal or active or previous_status.get(str(episode_id)) in live_states:
+            expected.add(str(episode_id))
+    cursor.execute(
+        """SELECT episode_id FROM stock.formal_focus_episode_day_facts
+           WHERE target_session=%s""",
+        (target_session,),
+    )
+    actual = {str(row[0]) for row in cursor.fetchall()}
+    return {
+        "status": "AVAILABLE" if expected == actual else "INCOMPLETE",
+        "reason_code": None
+        if expected == actual
+        else "FORMAL_FOCUS_EPISODE_KEYSET_MISMATCH",
+        "expected_episode_ids": tuple(sorted(expected)),
+        "actual_episode_ids": tuple(sorted(actual)),
+        "expected_rows": len(expected),
+        "actual_rows": len(actual),
+    }
+
+
+def read_formal_focus_expected_keys(
+    config: Mapping[str, Any],
+    *,
+    target_session: date,
+    calendar_id: str,
+    rule_identity: str,
+) -> dict[str, Any]:
+    """在单一只读快照中重建并核对指定Focus日期的episode短键集合。"""
+    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
+        return read_formal_focus_expected_keys_in_cursor(
+            cursor,
+            target_session=target_session,
+            calendar_id=calendar_id,
+            rule_identity=rule_identity,
+        )
+
+
+def read_formal_cohort_evaluation_keys(
+    config: Mapping[str, Any],
+    *,
+    target_session: date,
+    research_cutoff: date,
+    rule_ids: Sequence[str],
+) -> dict[str, Any]:
+    """以已完成BaoStock名录和TDX/R03板块目录重建Cohort评价短键。"""
+    from datetime import datetime, timezone
+
+    from stock_a.storage.postgres.formal_cohort import (
+        ALL_FORMAL_COHORT_RULES,
+        FORMAL_SECTOR_RULES,
+        FORMAL_STOCK_RULES,
+    )
+
+    if (
+        type(target_session) is not date
+        or type(research_cutoff) is not date
+        or target_session > research_cutoff
+        or not isinstance(rule_ids, Sequence)
+        or isinstance(rule_ids, (str, bytes))
+        or not rule_ids
+        or any(
+            not isinstance(rule, str) or rule not in ALL_FORMAL_COHORT_RULES
+            for rule in rule_ids
+        )
+        or len(set(rule_ids)) != len(rule_ids)
+    ):
+        raise DataJobPgError(
+            "FORMAL_COHORT_KEY_SCOPE_INVALID",
+            "Cohort评价键核验须绑定截止内目标日及唯一注册规则切片",
+        )
+    rules = tuple(sorted(rule_ids))
+    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
+        source_symbols: list[str] = []
+        stock_roster_error: str | None = None
+        if set(rules) & set(FORMAL_STOCK_RULES):
+            cursor.execute(
+                """SELECT DISTINCT ON (p.source_capture_id)
+                          p.source_capture_id,p.expected_rows,p.verified_rows,
+                          p.completed_at,c.validated_at,c.range_start_session,
+                          c.range_end_session
+                   FROM stock.data_job_progress p
+                   JOIN stock.data_jobs j ON j.job_id=p.job_id
+                   JOIN stock.source_captures c ON c.capture_id=p.source_capture_id
+                   WHERE p.target_session<=%s
+                     AND p.business_table='stock.source_baostock_session_directory'
+                     AND p.source_capture_id IS NOT NULL
+                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                     AND p.completed_at IS NOT NULL
+                     AND p.expected_rows IS NOT NULL
+                     AND p.verified_rows=p.expected_rows
+                     AND c.provider='BAOSTOCK'
+                     AND c.range_start_session<=%s
+                     AND c.range_end_session>=%s
+                     AND c.range_end_session<=%s
+                   ORDER BY p.source_capture_id,
+                            COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC""",
+                (research_cutoff, target_session, target_session, research_cutoff),
+            )
+            captures = cursor.fetchall()
+            candidates = sorted(
+                captures,
+                key=lambda row: (
+                    row[4] or datetime.min.replace(tzinfo=timezone.utc),
+                    row[3] or datetime.min.replace(tzinfo=timezone.utc),
+                ),
+                reverse=True,
+            )
+            selected_directory: list[tuple[Any, ...]] | None = None
+            selected_rank: tuple[Any, Any] | None = None
+            for (
+                capture_id,
+                expected,
+                verified,
+                completed_at,
+                validated_at,
+                *_,
+            ) in candidates:
+                if (
+                    expected is None
+                    or verified is None
+                    or int(expected) != int(verified)
+                    or completed_at is None
+                ):
+                    continue
+                cursor.execute(
+                    """SELECT count(*)::bigint
+                       FROM stock.source_baostock_session_directory
+                       WHERE source_capture_id=%s""",
+                    (capture_id,),
+                )
+                if int(cursor.fetchone()[0] or 0) != int(expected):
+                    continue
+                cursor.execute(
+                    """SELECT source_symbol,market,board,session_code_name,trade_status
+                       FROM stock.source_baostock_session_directory
+                       WHERE source_capture_id=%s AND session_date=%s
+                       ORDER BY source_symbol""",
+                    (capture_id, target_session),
+                )
+                candidate_rows = list(cursor.fetchall())
+                if not candidate_rows or len(
+                    {str(row[0]) for row in candidate_rows}
+                ) != len(candidate_rows):
+                    continue
+                rank = (validated_at, completed_at)
+                if (
+                    selected_rank is not None
+                    and rank == selected_rank
+                    and candidate_rows != selected_directory
+                ):
+                    stock_roster_error = "BAOSTOCK_SESSION_DIRECTORY_CAPTURE_AMBIGUOUS"
+                    selected_directory = None
+                    break
+                if selected_directory is None:
+                    selected_directory = candidate_rows
+                    selected_rank = rank
+            if selected_directory is None:
+                stock_roster_error = (
+                    stock_roster_error or "BAOSTOCK_SESSION_DIRECTORY_NOT_COMPLETE"
+                )
+            else:
+                source_symbols = [str(row[0]) for row in selected_directory]
+                if len(set(source_symbols)) != len(source_symbols):
+                    stock_roster_error = "BAOSTOCK_SESSION_DIRECTORY_DUPLICATE_SYMBOL"
+
+        board_keys: list[tuple[str, str]] = []
+        sector_roster_error: str | None = None
+        if set(rules) & set(FORMAL_SECTOR_RULES):
+            cursor.execute(
+                """SELECT p.industry_snapshot_id,p.concept_snapshot_id,
+                          p.expected_rows,p.verified_rows,p.completed_at
+                   FROM stock.data_job_progress p
+                   JOIN stock.data_jobs j ON j.job_id=p.job_id
+                   WHERE p.target_session=%s
+                     AND p.business_table='stock.tdx_sector_members'
+                     AND p.industry_snapshot_id IS NOT NULL
+                     AND p.concept_snapshot_id IS NOT NULL
+                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                     AND p.completed_at IS NOT NULL
+                     AND p.expected_rows IS NOT NULL
+                     AND p.verified_rows=p.expected_rows
+                   ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                   LIMIT 1""",
+                (target_session,),
+            )
+            sector_progress = cursor.fetchone()
+            if sector_progress is not None:
+                industry_id, concept_id, expected_rows, verified_rows, _completed = (
+                    sector_progress
+                )
+                snapshot_ids = [int(industry_id), int(concept_id)]
+                cursor.execute(
+                    """SELECT count(*) FROM stock.tdx_sector_members m
+                       JOIN stock.tdx_sector_catalog c ON c.id=m.catalog_id
+                       WHERE c.snapshot_id=ANY(%s::bigint[])""",
+                    (snapshot_ids,),
+                )
+                if int(cursor.fetchone()[0] or 0) != int(expected_rows):
+                    sector_roster_error = "TDX_SECTOR_ROSTER_READBACK_MISMATCH"
+                else:
+                    cursor.execute(
+                        """SELECT DISTINCT board_kind,board_native_id
+                           FROM stock.tdx_sector_catalog
+                           WHERE snapshot_id=ANY(%s::bigint[])
+                           ORDER BY board_kind,board_native_id""",
+                        (snapshot_ids,),
+                    )
+                    board_keys = [
+                        (str(row[0]), str(row[1])) for row in cursor.fetchall()
+                    ]
+                    if not board_keys:
+                        sector_roster_error = "R03_SECTOR_UNIVERSE_NOT_AVAILABLE"
+            else:
+                sector_roster_error = "COMPLETE_TDX_BOARD_CATALOG_NOT_PROVEN"
+
+        expected_by_rule: dict[str, tuple[tuple[str, str, str], ...]] = {}
+        status_by_rule: dict[str, str] = {}
+        reason_by_rule: dict[str, str | None] = {}
+        for rule_id in rules:
+            if rule_id in FORMAL_STOCK_RULES:
+                expected_by_rule[rule_id] = tuple(
+                    (rule_id, "STOCK", f"UNMAPPED:{symbol}")
+                    for symbol in source_symbols
+                )
+                if stock_roster_error:
+                    status_by_rule[rule_id] = "NOT_COMPUTED"
+                    reason_by_rule[rule_id] = stock_roster_error
+            else:
+                expected_by_rule[rule_id] = tuple(
+                    (
+                        rule_id,
+                        "INDUSTRY" if board_kind == "INDUSTRY" else "CONCEPT",
+                        board_id,
+                    )
+                    for board_kind, board_id in board_keys
+                )
+                if sector_roster_error:
+                    status_by_rule[rule_id] = "NOT_COMPUTED"
+                    reason_by_rule[rule_id] = sector_roster_error
+        cursor.execute(
+            """SELECT rule_id,entity_type,entity_id
+               FROM stock.formal_cohort_evaluations
+               WHERE target_session=%s AND rule_id=ANY(%s::text[])
+               ORDER BY rule_id,entity_type,entity_id""",
+            (target_session, list(rules)),
+        )
+        actual_by_rule: dict[str, list[tuple[str, str, str]]] = {
+            rule_id: [] for rule_id in rules
+        }
+        for rule_id, entity_type, entity_id in cursor.fetchall():
+            actual_by_rule[str(rule_id)].append(
+                (str(rule_id), str(entity_type), str(entity_id))
+            )
+        expected_normalized = {
+            rule_id: tuple(sorted(keys)) for rule_id, keys in expected_by_rule.items()
+        }
+        actual_normalized = {
+            rule_id: tuple(sorted(keys)) for rule_id, keys in actual_by_rule.items()
+        }
+        for rule_id in rules:
+            if rule_id in status_by_rule:
+                continue
+            status_by_rule[rule_id] = (
+                "AVAILABLE"
+                if actual_normalized[rule_id] == expected_normalized[rule_id]
+                else "INCOMPLETE"
+            )
+            reason_by_rule[rule_id] = (
+                None
+                if status_by_rule[rule_id] == "AVAILABLE"
+                else "FORMAL_COHORT_EVALUATION_KEYSET_MISMATCH"
+            )
+        available_count = sum(
+            status == "AVAILABLE" for status in status_by_rule.values()
+        )
+        return {
+            "status": "AVAILABLE"
+            if available_count == len(rules)
+            else "PARTIAL"
+            if available_count
+            else "NOT_COMPUTED",
+            "reason_code": None
+            if available_count == len(rules)
+            else "RULE_SLICE_INCOMPLETE",
+            "status_by_rule": status_by_rule,
+            "reason_by_rule": reason_by_rule,
+            "expected_keys_by_rule": expected_normalized,
+            "actual_keys_by_rule": actual_normalized,
+            "expected_rows_by_rule": {
+                rule_id: len(keys) for rule_id, keys in expected_normalized.items()
+            },
+            "actual_rows_by_rule": {
+                rule_id: len(keys) for rule_id, keys in actual_normalized.items()
+            },
+        }
+
+
+def read_formal_cohort_event_subrow_keys(
+    config: Mapping[str, Any],
+    *,
+    target_session: date,
+    research_cutoff: date,
+    rule_id: str,
+    calendar_id: str,
+    expected_evaluation_keys: Sequence[tuple[str, str, str]],
+) -> dict[str, Any]:
+    """从已闭合R04准入/父峰事实独立重建指定D0规则的子行短键。"""
+    from stock_a.storage.postgres.formal_cohort import ALL_FORMAL_COHORT_RULES
+
+    if (
+        type(target_session) is not date
+        or type(research_cutoff) is not date
+        or target_session > research_cutoff
+        or rule_id not in ALL_FORMAL_COHORT_RULES
+        or not isinstance(expected_evaluation_keys, Sequence)
+        or isinstance(expected_evaluation_keys, (str, bytes))
+        or any(
+            not isinstance(item, tuple) or len(item) != 3 or item[0] != rule_id
+            for item in expected_evaluation_keys
+        )
+    ):
+        raise DataJobPgError(
+            "FORMAL_COHORT_SUBROW_SCOPE_INVALID",
+            "Cohort子行核验须绑定截止内目标日、单一注册规则及独立评价键集",
+        )
+
+    expected_eval = set(expected_evaluation_keys)
+    expected_subrow_keys: set[tuple[str, str]] = set()
+    stock_rule_to_scenario = {
+        "STOCK_D0_LAUNCH_CONFIRM": "LAUNCH_CONFIRM",
+        "STOCK_D0_RECOVERY_TURN": "RECOVERY_TURN",
+        "STOCK_D0_STRONG_PULLBACK": "STRONG_PULLBACK",
+        "STOCK_D0_TREND_CONTINUE": "TREND_CONTINUE",
+    }
+    scenario = stock_rule_to_scenario.get(rule_id)
+
+    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
+        if rule_id in stock_rule_to_scenario:
+            expected_entities = {
+                str(key[2]) for key in expected_eval if key[1] == "STOCK"
+            }
+            if any(not entity.startswith("UNMAPPED:") for entity in expected_entities):
+                return {
+                    "status": "NOT_COMPUTED",
+                    "reason_code": "FORMAL_COHORT_STABLE_ID_SOURCE_LINK_UNAVAILABLE",
+                    "expected_keys": (),
+                    "actual_keys": (),
+                    "expected_rows": None,
+                    "actual_rows": None,
+                }
+            symbol_to_entity = {
+                entity.removeprefix("UNMAPPED:"): entity for entity in expected_entities
+            }
+            cursor.execute(
+                """SELECT entity_id,source_symbol,universe_status
+                   FROM stock.formal_cohort_evaluations
+                   WHERE target_session=%s AND rule_id=%s AND entity_type='STOCK'
+                   ORDER BY entity_id""",
+                (target_session, rule_id),
+            )
+            evaluation_rows = cursor.fetchall()
+            actual_eval = {(rule_id, "STOCK", str(row[0])) for row in evaluation_rows}
+            if actual_eval != expected_eval:
+                return {
+                    "status": "INCOMPLETE",
+                    "reason_code": "FORMAL_COHORT_EVALUATION_KEYS_CHANGED_DURING_SUBROW_READBACK",
+                    "expected_keys": (),
+                    "actual_keys": (),
+                    "expected_rows": None,
+                    "actual_rows": None,
+                }
+            entity_by_symbol: dict[str, tuple[str, str]] = {}
+            for entity, symbol, universe_status in evaluation_rows:
+                symbol_text = str(symbol) if symbol is not None else ""
+                if not symbol_text or symbol_to_entity.get(symbol_text) != str(entity):
+                    return {
+                        "status": "INCOMPLETE",
+                        "reason_code": "FORMAL_COHORT_EVALUATION_SOURCE_IDENTITY_MISMATCH",
+                        "expected_keys": (),
+                        "actual_keys": (),
+                        "expected_rows": None,
+                        "actual_rows": None,
+                    }
+                entity_by_symbol[symbol_text] = (str(entity), str(universe_status))
+
+            if scenario in {"LAUNCH_CONFIRM", "RECOVERY_TURN"}:
+                cursor.execute(
+                    """SELECT p.source_capture_id,p.expected_rows,p.verified_rows,
+                              p.status,p.completed_at,c.range_end_session
+                       FROM stock.data_job_progress p
+                       JOIN stock.data_jobs j ON j.job_id=p.job_id
+                       JOIN stock.source_captures c ON c.capture_id=p.source_capture_id
+                       WHERE p.target_session=%s
+                         AND p.business_table='stock.source_d0_formal_admission_day_facts'
+                         AND p.source_capture_id IS NOT NULL
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                         AND p.completed_at IS NOT NULL
+                         AND p.expected_rows IS NOT NULL
+                         AND p.verified_rows=p.expected_rows
+                         AND c.provider='BAOSTOCK'
+                         AND c.range_end_session<=%s
+                       ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                       LIMIT 1""",
+                    (target_session, research_cutoff),
+                )
+                progress = cursor.fetchone()
+                if progress is None:
+                    return {
+                        "status": "NOT_COMPUTED",
+                        "reason_code": "FORMAL_ADMISSION_SOURCE_PROGRESS_NOT_COMPLETE",
+                        "expected_keys": (),
+                        "actual_keys": (),
+                        "expected_rows": None,
+                        "actual_rows": None,
+                    }
+                (
+                    capture_id,
+                    expected_rows,
+                    verified_rows,
+                    _status,
+                    completed_at,
+                    _end,
+                ) = progress
+                cursor.execute(
+                    """SELECT count(*)::bigint,count(DISTINCT (source_symbol,scenario))::bigint
+                       FROM stock.source_d0_formal_admission_day_facts
+                       WHERE target_session=%s AND source_capture_id=%s
+                         AND scenario IN ('LAUNCH_CONFIRM','RECOVERY_TURN')""",
+                    (target_session, capture_id),
+                )
+                total_rows, distinct_rows = cursor.fetchone()
+                if (
+                    completed_at is None
+                    or int(expected_rows) != int(verified_rows)
+                    or int(total_rows) != int(expected_rows)
+                    or int(distinct_rows) != int(expected_rows)
+                ):
+                    return {
+                        "status": "INCOMPLETE",
+                        "reason_code": "FORMAL_ADMISSION_SOURCE_KEYSET_INCOMPLETE",
+                        "expected_keys": (),
+                        "actual_keys": (),
+                        "expected_rows": int(expected_rows),
+                        "actual_rows": int(total_rows),
+                    }
+                cursor.execute(
+                    """SELECT source_symbol,raw_role,raw_state,admission_status,event_id,
+                              calendar_id
+                       FROM stock.source_d0_formal_admission_day_facts
+                       WHERE target_session=%s AND source_capture_id=%s AND scenario=%s
+                       ORDER BY source_symbol""",
+                    (target_session, capture_id, scenario),
+                )
+                admission_rows = cursor.fetchall()
+                for (
+                    symbol,
+                    raw_role,
+                    raw_state,
+                    admission_status,
+                    event_id,
+                    admission_calendar_id,
+                ) in admission_rows:
+                    if admission_calendar_id != calendar_id:
+                        return {
+                            "status": "INCOMPLETE",
+                            "reason_code": "FORMAL_ADMISSION_CALENDAR_ID_MISMATCH",
+                            "expected_keys": (),
+                            "actual_keys": (),
+                            "expected_rows": None,
+                            "actual_rows": None,
+                        }
+                    symbol_text = str(symbol)
+                    mapped = entity_by_symbol.get(symbol_text)
+                    if mapped is None:
+                        return {
+                            "status": "INCOMPLETE",
+                            "reason_code": "FORMAL_ADMISSION_SYMBOL_OUTSIDE_CLOSED_ROSTER",
+                            "expected_keys": (),
+                            "actual_keys": (),
+                            "expected_rows": None,
+                            "actual_rows": None,
+                        }
+                    entity_id, universe_status = mapped
+                    if admission_status != "READY":
+                        continue
+                    if raw_role != "FORMAL" or raw_state != "TRUE" or event_id is None:
+                        return {
+                            "status": "INCOMPLETE",
+                            "reason_code": "FORMAL_ADMISSION_READY_EVENT_IDENTITY_INVALID",
+                            "expected_keys": (),
+                            "actual_keys": (),
+                            "expected_rows": None,
+                            "actual_rows": None,
+                        }
+                    if universe_status == "EXCLUDED":
+                        return {
+                            "status": "INCOMPLETE",
+                            "reason_code": "FORMAL_ADMISSION_READY_FOR_EXCLUDED_ENTITY",
+                            "expected_keys": (),
+                            "actual_keys": (),
+                            "expected_rows": None,
+                            "actual_rows": None,
+                        }
+                    expected_subrow_keys.add((entity_id, str(event_id)))
+            else:
+                cursor.execute(
+                    """SELECT p.status,p.expected_rows,p.verified_rows,p.completed_at
+                       FROM stock.data_job_progress p
+                       JOIN stock.data_jobs j ON j.job_id=p.job_id
+                       WHERE p.target_session=%s
+                         AND p.business_table='stock.d0_parent_scenario_detail_facts'
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                         AND p.completed_at IS NOT NULL
+                         AND p.expected_rows IS NOT NULL
+                         AND p.verified_rows=p.expected_rows
+                       ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                       LIMIT 1""",
+                    (target_session,),
+                )
+                detail_progress = cursor.fetchone()
+                if detail_progress is None:
+                    return {
+                        "status": "NOT_COMPUTED",
+                        "reason_code": "D0_PARENT_DETAIL_SOURCE_PROGRESS_NOT_COMPLETE",
+                        "expected_keys": (),
+                        "actual_keys": (),
+                        "expected_rows": None,
+                        "actual_rows": None,
+                    }
+                cursor.execute(
+                    """SELECT count(*)::bigint
+                       FROM stock.d0_parent_scenario_detail_facts
+                       WHERE target_session=%s""",
+                    (target_session,),
+                )
+                actual_detail_rows = int(cursor.fetchone()[0] or 0)
+                expected_detail_rows = int(detail_progress[1])
+                if (
+                    detail_progress[0]
+                    not in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+                    or detail_progress[3] is None
+                    or int(detail_progress[2]) != expected_detail_rows
+                    or actual_detail_rows != expected_detail_rows
+                ):
+                    return {
+                        "status": "INCOMPLETE",
+                        "reason_code": "D0_PARENT_DETAIL_SOURCE_KEYSET_INCOMPLETE",
+                        "expected_keys": (),
+                        "actual_keys": (),
+                        "expected_rows": expected_detail_rows,
+                        "actual_rows": actual_detail_rows,
+                    }
+                cursor.execute(
+                    """SELECT source_symbol,parent_episode_id,peak_ordinal_key,event_id
+                       FROM stock.d0_parent_scenario_detail_facts
+                       WHERE target_session=%s AND scenario=%s
+                       ORDER BY source_symbol,parent_episode_id,peak_ordinal_key,event_id""",
+                    (target_session, scenario),
+                )
+                detail_rows = cursor.fetchall()
+                for (
+                    symbol,
+                    parent_episode_id,
+                    peak_ordinal_key,
+                    event_id,
+                ) in detail_rows:
+                    symbol_text = str(symbol)
+                    mapped = entity_by_symbol.get(symbol_text)
+                    if mapped is None:
+                        return {
+                            "status": "INCOMPLETE",
+                            "reason_code": "D0_PARENT_DETAIL_SYMBOL_OUTSIDE_CLOSED_ROSTER",
+                            "expected_keys": (),
+                            "actual_keys": (),
+                            "expected_rows": None,
+                            "actual_rows": None,
+                        }
+                    entity_id, universe_status = mapped
+                    if universe_status == "EXCLUDED":
+                        return {
+                            "status": "INCOMPLETE",
+                            "reason_code": "D0_PARENT_DETAIL_FOR_EXCLUDED_ENTITY",
+                            "expected_keys": (),
+                            "actual_keys": (),
+                            "expected_rows": None,
+                            "actual_rows": None,
+                        }
+                    event_suffix = str(event_id) if event_id is not None else ""
+                    expected_subrow_keys.add(
+                        (
+                            entity_id,
+                            f"{parent_episode_id}:{int(peak_ordinal_key)}:{event_suffix}",
+                        )
+                    )
+
+        cursor.execute(
+            """SELECT s.entity_id,s.sub_event_key,e.rule_id,e.entity_type,e.entity_id
+               FROM stock.formal_cohort_event_subrows s
+               LEFT JOIN stock.formal_cohort_evaluations e ON e.id=s.evaluation_id
+               WHERE s.target_session=%s AND s.rule_id=%s
+               ORDER BY s.entity_id,s.sub_event_key""",
+            (target_session, rule_id),
+        )
+        actual_rows = cursor.fetchall()
+        if any(
+            row[2] != rule_id or row[3] != "STOCK" or str(row[4]) != str(row[0])
+            for row in actual_rows
+        ):
+            return {
+                "status": "INCOMPLETE",
+                "reason_code": "FORMAL_COHORT_SUBROW_EVALUATION_LINK_MISMATCH",
+                "expected_keys": tuple(sorted(expected_subrow_keys)),
+                "actual_keys": tuple(
+                    sorted((str(row[0]), str(row[1])) for row in actual_rows)
+                ),
+                "expected_rows": len(expected_subrow_keys),
+                "actual_rows": len(actual_rows),
+            }
+        actual_subrow_keys = {(str(row[0]), str(row[1])) for row in actual_rows}
+        if actual_subrow_keys != expected_subrow_keys:
+            return {
+                "status": "INCOMPLETE",
+                "reason_code": "FORMAL_COHORT_SUBROW_KEYSET_MISMATCH",
+                "expected_keys": tuple(sorted(expected_subrow_keys)),
+                "actual_keys": tuple(sorted(actual_subrow_keys)),
+                "expected_rows": len(expected_subrow_keys),
+                "actual_rows": len(actual_subrow_keys),
+            }
+    return {
+        "status": "AVAILABLE",
+        "reason_code": None,
+        "expected_keys": tuple(sorted(expected_subrow_keys)),
+        "actual_keys": tuple(sorted(actual_subrow_keys)),
+        "expected_rows": len(expected_subrow_keys),
+        "actual_rows": len(actual_subrow_keys),
+    }
+
+
 def read_business_table_count(
     cursor_or_conn: Any,
     *,
@@ -6509,16 +8661,19 @@ def read_business_table_count(
             lambda: (target_session,),
         ),
         "stock.formal_cohort_evaluations": (
-            "SELECT count(*) FROM stock.formal_cohort_evaluations WHERE target_session=%s",
-            lambda: (target_session,),
+            """SELECT count(*) FROM stock.formal_cohort_evaluations
+               WHERE target_session=%s AND (%s=false OR rule_id=ANY(%s::text[]))""",
+            lambda: (target_session, bool(rule_ids), list(rule_ids or ())),
         ),
         "stock.formal_cohort_event_subrows": (
-            "SELECT count(*) FROM stock.formal_cohort_event_subrows WHERE target_session=%s",
-            lambda: (target_session,),
+            """SELECT count(*) FROM stock.formal_cohort_event_subrows
+               WHERE target_session=%s AND (%s=false OR rule_id=ANY(%s::text[]))""",
+            lambda: (target_session, bool(rule_ids), list(rule_ids or ())),
         ),
         "stock.formal_research_observations": (
-            "SELECT count(*) FROM stock.formal_research_observations WHERE t0_session=%s",
-            lambda: (target_session,),
+            """SELECT count(*) FROM stock.formal_research_observations
+               WHERE t0_session=%s AND (%s=false OR rule_id=ANY(%s::text[]))""",
+            lambda: (target_session, bool(rule_ids), list(rule_ids or ())),
         ),
         "stock.formal_forward_benchmarks": (
             "SELECT count(*) FROM stock.formal_forward_benchmarks WHERE t0_session=%s",
@@ -7515,6 +9670,7 @@ def mark_progress_cleared(
     business_table: str,
     deleted_rows: int,
     regenerate: bool = False,
+    rule_ids: Sequence[str] | None = None,
 ) -> None:
     """读回派生表目标日期为零行后，记录清理任务的真实删除数。"""
     cleanup_tables = {
@@ -7528,12 +9684,56 @@ def mark_progress_cleared(
         or business_table not in cleanup_tables
         or type(deleted_rows) is not int
         or deleted_rows < 0
+        or rule_ids is not None
+        and (
+            business_table
+            not in {
+                "stock.formal_cohort_evaluations",
+                "stock.formal_cohort_event_subrows",
+                "stock.formal_research_observations",
+            }
+            or isinstance(rule_ids, (str, bytes))
+            or not isinstance(rule_ids, Sequence)
+            or not rule_ids
+            or any(not isinstance(item, str) or not item for item in rule_ids)
+            or len(set(rule_ids)) != len(rule_ids)
+        )
         or type(regenerate) is not bool
     ):
         raise DataJobPgError(
             "DATA_JOB_CLEANUP_PROGRESS_INVALID", "清理进度读回键或删除行数无效"
         )
     count_queries = {
+        "stock.formal_focus_episode_day_facts": (
+            "SELECT count(*) FROM stock.formal_focus_episode_day_facts WHERE target_session=%s AND target_session<=%s",
+        ),
+        "stock.formal_cohort_evaluations": (
+            "SELECT count(*) FROM stock.formal_cohort_evaluations WHERE target_session=%s AND target_session<=%s",
+        ),
+        "stock.formal_cohort_event_subrows": (
+            "SELECT count(*) FROM stock.formal_cohort_event_subrows WHERE target_session=%s AND target_session<=%s",
+        ),
+        "stock.formal_research_observations": (
+            "SELECT count(*) FROM stock.formal_research_observations WHERE t0_session=%s AND t0_session<=%s",
+        ),
+        "stock.formal_forward_benchmark_members": (
+            "SELECT count(*) FROM stock.formal_forward_benchmark_members WHERE t0_session=%s AND t0_session<=%s",
+        ),
+        "stock.formal_forward_target_outcomes": (
+            "SELECT count(*) FROM stock.formal_forward_target_outcomes WHERE t0_session=%s AND t0_session<=%s",
+        ),
+        "stock.formal_forward_benchmarks": (
+            "SELECT count(*) FROM stock.formal_forward_benchmarks WHERE t0_session=%s AND t0_session<=%s",
+        ),
+        "stock.formal_m5_matched_controls": (
+            "SELECT count(*) FROM stock.formal_m5_matched_controls WHERE t0_session=%s AND t0_session<=%s",
+        ),
+        "stock.formal_m5_control_outcomes": (
+            "SELECT count(*) FROM stock.formal_m5_control_outcomes o JOIN stock.formal_research_observations ob ON ob.id=o.observation_id WHERE ob.t0_session=%s AND ob.t0_session<=%s",
+        ),
+        "stock.formal_structure_first_events": (
+            "SELECT count(*) FROM stock.formal_structure_first_events WHERE t0_session=%s AND t0_session<=%s",
+        ),
         "stock.source_symbol_price_profiles": (
             "SELECT count(*) FROM stock.source_symbol_price_profiles WHERE target_session=%s AND target_session<=%s",
         ),
@@ -7689,7 +9889,11 @@ def mark_progress_cleared(
             "SELECT count(*) FROM stock.d0_parent_scenario_detail_facts WHERE target_session=%s AND target_session<=%s",
         ),
     }
-    status = "CLEARED" if deleted_rows > 0 or regenerate else "NO_CHANGE"
+    status = (
+        "CLEARED"
+        if deleted_rows > 0 or regenerate or rule_ids is not None
+        else "NO_CHANGE"
+    )
     quality_status = status
     error_code = "DERIVED_RESULT_CLEARED" if status == "CLEARED" else None
     error_message = (
@@ -7708,7 +9912,23 @@ def mark_progress_cleared(
                 "DATA_JOB_CLEANUP_PROGRESS_SCOPE_INVALID",
                 "清理进度任务未运行或目标会话超过任务截止；未登记完成",
             )
-        cursor.execute(count_queries[business_table][0], (target_session, job[1]))
+        count_sql = count_queries[business_table][0]
+        count_params: tuple[Any, ...] = (target_session, job[1])
+        if rule_ids is not None:
+            date_column = (
+                "t0_session"
+                if business_table == "stock.formal_research_observations"
+                else "target_session"
+            )
+            count_sql = (
+                f"SELECT count(*) FROM {business_table} WHERE {date_column}=%s "
+                f"AND {date_column}<=%s AND rule_id=ANY(%s::text[])"
+            )
+            if business_table == "stock.formal_cohort_event_subrows":
+                count_sql = """SELECT count(*) FROM stock.formal_cohort_event_subrows
+                    WHERE target_session=%s AND target_session<=%s AND rule_id=ANY(%s::text[])"""
+            count_params = (target_session, job[1], list(rule_ids))
+        cursor.execute(count_sql, count_params)
         rem_count = int(cursor.fetchone()[0])
         if rem_count != 0:
             raise DataJobPgError(
@@ -7724,6 +9944,7 @@ def mark_progress_cleared(
                    profile_revision=NULL,producer_version=NULL,
                    profile_history_session_count=NULL,d1_history_session_count=NULL,
                    calendar_revision=NULL,industry_snapshot_id=NULL,concept_snapshot_id=NULL,
+                   rule_ids=%s,
                    deleted_rows=%s,
                    quality_status=%s,error_code=%s,error_message=%s,
                    verified_at=clock_timestamp(),completed_at=clock_timestamp(),
@@ -7732,6 +9953,7 @@ def mark_progress_cleared(
                  AND business_table=%s AND status IN ('NOT_STARTED','RUNNING')""",
             (
                 status,
+                list(rule_ids) if rule_ids is not None else None,
                 deleted_rows,
                 quality_status,
                 error_code,
@@ -7993,6 +10215,7 @@ def mark_progress_unavailable(
     producer_version: str | None = None,
     industry_snapshot_id: int | None = None,
     concept_snapshot_id: int | None = None,
+    rule_ids: Sequence[str] | None = None,
 ) -> None:
     """将有局部输入缺口的表单元留为未计算。"""
     if status not in {"NOT_COMPUTED", "NOT_DUE", "BLOCKED", "INCOMPLETE"}:
@@ -8003,6 +10226,19 @@ def mark_progress_unavailable(
         raise DataJobPgError(
             "DATA_JOB_SOURCE_CAPTURE_INVALID", "未计算进度的来源捕获ID无效"
         )
+    if rule_ids is not None and (
+        isinstance(rule_ids, (str, bytes))
+        or not isinstance(rule_ids, Sequence)
+        or not rule_ids
+        or any(
+            not isinstance(rule_id, str) or not rule_id.strip() for rule_id in rule_ids
+        )
+        or len(set(rule_ids)) != len(rule_ids)
+    ):
+        raise DataJobPgError(
+            "DATA_JOB_OUTPUT_IDENTITY_INVALID",
+            "未计算进度规则范围必须为唯一非空规则ID集合",
+        )
     with source_raw._transaction(config, write=True) as (_connection, cursor, _scope):
         cursor.execute(
             """UPDATE stock.data_job_progress
@@ -8012,6 +10248,7 @@ def mark_progress_unavailable(
                    producer_version=coalesce(%s,producer_version),
                    profile_history_session_count=NULL,d1_history_session_count=NULL,
                    calendar_revision=NULL,
+                   rule_ids=%s,
                    industry_snapshot_id=coalesce(%s,industry_snapshot_id),
                    concept_snapshot_id=coalesce(%s,concept_snapshot_id),
                    updated_at=clock_timestamp(),completed_at=NULL
@@ -8024,6 +10261,7 @@ def mark_progress_unavailable(
                 source_capture_id,
                 profile_revision,
                 producer_version,
+                list(rule_ids) if rule_ids is not None else None,
                 industry_snapshot_id,
                 concept_snapshot_id,
                 job_id,
@@ -8539,6 +10777,16 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 (r04_min_day, r04_max_day),
             )
             cursor.execute(
+                """DELETE FROM stock.formal_focus_episode_day_facts
+                   WHERE target_session=ANY(%s::date[])""",
+                (d2_del_days,),
+            )
+            _mark(
+                "stock.formal_focus_episode_day_facts",
+                d2_del_days,
+                cursor.rowcount,
+            )
+            cursor.execute(
                 """DELETE FROM stock.source_d0_scenario_day_facts
                    WHERE target_session >= %s AND target_session <= %s
                      AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')""",
@@ -8699,6 +10947,228 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 prof_days | profile_sessions,
                 len(prof_days),
             )
+
+        # R05观察受D2后继状态递推影响：从最早变化会话起清理后续T0 Cohort/篮子；
+        # 更早T0仅按官方期限清理被价格路径覆盖的结果，保留未受影响的冻结控制组与成员。
+        if changed_set:
+            first_changed_session = min(changed_set)
+            cursor.execute(
+                """SELECT target_session FROM stock.formal_cohort_evaluations
+                   WHERE target_session >= %s AND target_session <= %s
+                   UNION SELECT target_session FROM stock.formal_cohort_event_subrows
+                   WHERE target_session >= %s AND target_session <= %s
+                   UNION SELECT t0_session FROM stock.formal_research_observations
+                   WHERE t0_session >= %s AND t0_session <= %s
+                   UNION SELECT t0_session FROM stock.formal_forward_benchmark_members
+                   WHERE t0_session >= %s AND t0_session <= %s
+                   UNION SELECT t0_session FROM stock.formal_forward_target_outcomes
+                   WHERE t0_session >= %s AND t0_session <= %s
+                   UNION SELECT t0_session FROM stock.formal_forward_benchmarks
+                   WHERE t0_session >= %s AND t0_session <= %s
+                   UNION SELECT t0_session FROM stock.formal_m5_matched_controls
+                   WHERE t0_session >= %s AND t0_session <= %s
+                   UNION SELECT t0_session FROM stock.formal_structure_first_events
+                   WHERE t0_session >= %s AND t0_session <= %s
+                   UNION SELECT ob.t0_session FROM stock.formal_m5_control_outcomes o
+                   JOIN stock.formal_research_observations ob ON ob.id=o.observation_id
+                   WHERE ob.t0_session >= %s AND ob.t0_session <= %s
+                   ORDER BY 1""",
+                (first_changed_session, cutoff) * 9,
+            )
+            t0_changed = sorted(
+                set(changed_set) | {row[0] for row in cursor.fetchall()}
+            )
+            cursor.execute(
+                """SELECT DISTINCT target_session
+                   FROM stock.data_job_progress
+                   WHERE target_session >= %s AND target_session <= %s
+                     AND business_table=ANY(%s::text[])
+                     AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                   ORDER BY target_session""",
+                (
+                    first_changed_session,
+                    cutoff,
+                    [
+                        "stock.formal_cohort_evaluations",
+                        "stock.formal_cohort_event_subrows",
+                        "stock.formal_research_observations",
+                        "stock.formal_forward_benchmark_members",
+                        "stock.formal_forward_target_outcomes",
+                        "stock.formal_forward_benchmarks",
+                        "stock.formal_m5_matched_controls",
+                        "stock.formal_m5_control_outcomes",
+                        "stock.formal_structure_first_events",
+                    ],
+                ),
+            )
+            t0_changed = sorted(set(t0_changed) | {row[0] for row in cursor.fetchall()})
+            cursor.execute(
+                """SELECT DISTINCT id,t0_session
+                   FROM stock.formal_research_observations
+                   WHERE t0_session=ANY(%s::date[]) ORDER BY t0_session,id""",
+                (t0_changed,),
+            )
+            changed_t0_observations = cursor.fetchall()
+            observation_ids_by_t0: dict[date, list[int]] = {}
+            for observation_id, t0_session in changed_t0_observations:
+                observation_ids_by_t0.setdefault(t0_session, []).append(
+                    int(observation_id)
+                )
+
+            for t0_session in t0_changed:
+                observation_ids = observation_ids_by_t0.get(t0_session, [])
+                if observation_ids:
+                    for table, query in (
+                        (
+                            "stock.formal_structure_first_events",
+                            "DELETE FROM stock.formal_structure_first_events WHERE observation_id=ANY(%s::bigint[])",
+                        ),
+                        (
+                            "stock.formal_m5_control_outcomes",
+                            "DELETE FROM stock.formal_m5_control_outcomes WHERE observation_id=ANY(%s::bigint[])",
+                        ),
+                        (
+                            "stock.formal_m5_matched_controls",
+                            "DELETE FROM stock.formal_m5_matched_controls WHERE observation_id=ANY(%s::bigint[])",
+                        ),
+                        (
+                            "stock.formal_forward_target_outcomes",
+                            "DELETE FROM stock.formal_forward_target_outcomes WHERE observation_id=ANY(%s::bigint[])",
+                        ),
+                    ):
+                        cursor.execute(query, (observation_ids,))
+                        _mark(
+                            table,
+                            [t0_session],
+                            cursor.rowcount,
+                        )
+                cursor.execute(
+                    """DELETE FROM stock.formal_cohort_event_subrows
+                       WHERE target_session=%s RETURNING target_session""",
+                    (t0_session,),
+                )
+                cursor.fetchall()
+                _mark(
+                    "stock.formal_cohort_event_subrows", [t0_session], cursor.rowcount
+                )
+                cursor.execute(
+                    """DELETE FROM stock.formal_cohort_evaluations
+                       WHERE target_session=%s RETURNING target_session""",
+                    (t0_session,),
+                )
+                cursor.fetchall()
+                _mark("stock.formal_cohort_evaluations", [t0_session], cursor.rowcount)
+                # FK cascade removes observation-keyed target/M5/structure outcomes.
+                cursor.execute(
+                    """DELETE FROM stock.formal_research_observations
+                       WHERE t0_session=%s RETURNING t0_session""",
+                    (t0_session,),
+                )
+                cursor.fetchall()
+                _mark(
+                    "stock.formal_research_observations", [t0_session], cursor.rowcount
+                )
+                cursor.execute(
+                    """DELETE FROM stock.formal_forward_benchmarks
+                       WHERE t0_session=%s""",
+                    (t0_session,),
+                )
+                _mark(
+                    "stock.formal_forward_benchmarks",
+                    [t0_session],
+                    cursor.rowcount,
+                )
+                cursor.execute(
+                    """DELETE FROM stock.formal_forward_benchmark_members
+                       WHERE t0_session=%s""",
+                    (t0_session,),
+                )
+                _mark(
+                    "stock.formal_forward_benchmark_members",
+                    [t0_session],
+                    cursor.rowcount,
+                )
+
+            horizon_by_t0: dict[date, set[int]] = {}
+            t0_for_endpoint_only: dict[date, set[int]] = {}
+            for changed_day in changed_sorted:
+                endpoint_index = sess_index.get(changed_day)
+                if endpoint_index is None:
+                    continue
+                for offset in range(1, 21):
+                    t0_index = endpoint_index - offset
+                    if t0_index < 0:
+                        break
+                    t0_session = official_sessions[t0_index]
+                    if t0_session in changed_set:
+                        continue
+                    horizon = offset
+                    t0_for_endpoint_only.setdefault(t0_session, set()).add(horizon)
+                    horizon_by_t0.setdefault(t0_session, set()).update(
+                        candidate
+                        for candidate in (1, 3, 5, 10, 20)
+                        if candidate >= offset
+                    )
+
+            for t0_session, horizons_at_t0 in horizon_by_t0.items():
+                cursor.execute(
+                    """SELECT id FROM stock.formal_research_observations
+                       WHERE t0_session=%s ORDER BY id""",
+                    (t0_session,),
+                )
+                observation_ids = [int(row[0]) for row in cursor.fetchall()]
+                if not observation_ids:
+                    continue
+                horizons = sorted(horizons_at_t0)
+                endpoint_horizons = sorted(t0_for_endpoint_only.get(t0_session, set()))
+                if endpoint_horizons:
+                    cursor.execute(
+                        """DELETE FROM stock.formal_forward_target_outcomes
+                           WHERE observation_id=ANY(%s::bigint[])
+                             AND horizon=ANY(%s::smallint[])""",
+                        (observation_ids, endpoint_horizons),
+                    )
+                    _mark(
+                        "stock.formal_forward_target_outcomes",
+                        [t0_session],
+                        cursor.rowcount,
+                    )
+                    cursor.execute(
+                        """DELETE FROM stock.formal_m5_control_outcomes
+                           WHERE observation_id=ANY(%s::bigint[])
+                             AND horizon=ANY(%s::smallint[])""",
+                        (observation_ids, endpoint_horizons),
+                    )
+                    _mark(
+                        "stock.formal_m5_control_outcomes",
+                        [t0_session],
+                        cursor.rowcount,
+                    )
+                target_keys = [
+                    f"OBS:{observation_id}" for observation_id in observation_ids
+                ]
+                cursor.execute(
+                    """DELETE FROM stock.formal_forward_benchmarks
+                       WHERE t0_session=%s AND target_key=ANY(%s::text[])
+                         AND horizon=ANY(%s::smallint[])""",
+                    (t0_session, target_keys, horizons),
+                )
+                _mark(
+                    "stock.formal_forward_benchmarks",
+                    [t0_session],
+                    cursor.rowcount,
+                )
+                cursor.execute(
+                    """DELETE FROM stock.formal_structure_first_events
+                       WHERE observation_id=ANY(%s::bigint[])
+                         AND horizon=ANY(%s::smallint[])""",
+                    (observation_ids, horizons),
+                )
+                _mark(
+                    "stock.formal_structure_first_events",
+                    [t0_session],
+                    cursor.rowcount,
+                )
 
         if symbol_list:
             cursor.execute(

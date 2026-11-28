@@ -132,25 +132,31 @@ def run_source_sector_pulse_followup_day(
     all_targets, due_targets = _horizon_targets(
         target_session, research_cutoff, tuple(calendar["sessions"])
     )
-    resolved_target_capture_ids = {
-        horizon: source_capture_id for horizon in due_targets
-    }
-    if target_capture_ids is not None and any(
-        target_capture_ids.get(horizon) != source_capture_id
-        for horizon in due_targets
-        if horizon in target_capture_ids
+    if target_capture_ids is not None and (
+        any(
+            type(horizon) is not int
+            or horizon not in due_targets
+            or type(capture_id) is not int
+            or capture_id <= 0
+            for horizon, capture_id in target_capture_ids.items()
+        )
     ):
         raise SourceSectorPulseFollowupError(
-            "PULSE_FOLLOWUP_CAPTURE_MISMATCH",
-            "本批后继会话必须复用覆盖完整窗口的paired capture",
+            "PULSE_FOLLOWUP_TARGET_CAPTURE_INVALID",
+            "后继会话捕获映射必须仅包含本次到期期限及正整数捕获ID",
         )
+    resolved_target_capture_ids = {
+        horizon: target_capture_ids[horizon]
+        for horizon in due_targets
+        if target_capture_ids is not None and horizon in target_capture_ids
+    }
     context = read_source_sector_pulse_followup_inputs(
         config,
         t0_session=target_session,
         research_cutoff=research_cutoff,
         source_capture_id=source_capture_id,
         due_targets=due_targets,
-        target_capture_ids=resolved_target_capture_ids,
+        target_capture_ids=resolved_target_capture_ids or None,
     )
     t0_source = context.get("t0_source_version")
     if (
@@ -168,7 +174,8 @@ def run_source_sector_pulse_followup_day(
         )
     for horizon, version in context.get("target_source_versions", {}).items():
         if (
-            version.get("source_capture_id") != source_capture_id
+            horizon in resolved_target_capture_ids
+            and version.get("source_capture_id") != resolved_target_capture_ids[horizon]
             or set(version.get("price_coordinates", ()))
             != {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
             or version.get("source_time_quality") != "NON_PIT_OBSERVED"

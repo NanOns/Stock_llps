@@ -1,25 +1,910 @@
-"""固定基准、五期限板块收盘路径、M5_R1 对照与 ITT 离线生产及 PG 读写（D01/D03）。"""
+"""R05 固定基准、M5_R1 对照与端点估值的正式生产和只读读取。"""
 
 from __future__ import annotations
 
 from datetime import date
 from fractions import Fraction
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from stock_a.domain.formal_forward_benchmarks import (
     M5Candidate,
     compute_fixed_basket_path,
+    evaluate_delisting_terminal_return,
     evaluate_market_benchmark_eligibility,
+    evaluate_suspension_marked_estimate,
     match_m5_controls_for_t0,
 )
 from stock_a.research.entry_context.sessions import _load_calendar
+from stock_a.storage.postgres.formal_cohort import FORMAL_STOCK_RULES
 from stock_a.storage.postgres.source_raw import _transaction
+
+_FORWARD_HORIZONS = (1, 3, 5, 10, 20)
+_MATURE_ENROLLMENT_KINDS = frozenset(
+    {
+        "ENTRY",
+        "DAILY_LANDMARK",
+        "REENTRY",
+        "FIRST_OBSERVED_LEFT_CENSORED",
+    }
+)
+_MARKET_REF = "MARKET_UNIVERSE"
+_T0_FIXED_UNKNOWN = "T0_FIXED_MEMBER_SET_UNKNOWN"
 
 
 def _to_fraction(num: Any, den: Any) -> Fraction | None:
-    if num is None or den is None or int(den) <= 0:
+    if num is None or den is None:
         return None
-    return Fraction(int(num), int(den))
+    try:
+        denominator = Fraction(str(den))
+        if denominator <= 0:
+            return None
+        return Fraction(str(num)) / denominator
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def _fraction_value(value: Any) -> Fraction | None:
+    if value is None:
+        return None
+    try:
+        return Fraction(str(value))
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def _pair(value: Fraction | None) -> tuple[int | None, int | None]:
+    if value is None:
+        return None, None
+    return value.numerator, value.denominator
+
+
+def _candidate_m5_state_is_unknown(target: M5Candidate, candidate: M5Candidate) -> bool:
+    """未知候选若仍可能通过硬门和卡尺，不能被当作不足匹配样本丢掉。"""
+    if candidate.entity_id == target.entity_id or candidate.rule_state == "TRUE":
+        return False
+    if candidate.safety_gate_passed is False:
+        return False
+    if candidate.board_type is not None and candidate.board_type != target.board_type:
+        return False
+    if candidate.is_st is not None and candidate.is_st != target.is_st:
+        return False
+    if (
+        candidate.industry_id is not None
+        and candidate.industry_id != target.industry_id
+    ):
+        return False
+    if candidate.p0 is not None and candidate.p0 <= 0:
+        return False
+    if candidate.amt20 is not None and candidate.amt20 <= 0:
+        return False
+    if candidate.rps20 is not None and target.rps20 is not None:
+        if abs(candidate.rps20 - target.rps20) > Fraction(10):
+            return False
+    if candidate.pos60 is not None and target.pos60 is not None:
+        if abs(candidate.pos60 - target.pos60) > Fraction(1, 5):
+            return False
+    if (
+        candidate.amt20 is not None
+        and candidate.amt20 > 0
+        and target.amt20 is not None
+        and target.amt20 > 0
+    ):
+        ratio = candidate.amt20 / target.amt20
+        if ratio < Fraction(1, 2) or ratio > Fraction(2):
+            return False
+    has_unknown_required_fact = (
+        candidate.rule_state != "FALSE"
+        or candidate.safety_gate_passed is not True
+        or candidate.board_type is None
+        or candidate.is_st is None
+        or candidate.industry_id is None
+        or candidate.p0 is None
+        or candidate.rps20 is None
+        or candidate.pos60 is None
+        or candidate.amt20 is None
+    )
+    return has_unknown_required_fact
+
+
+def _row_is_actual_qfq(
+    row: Mapping[str, Any], *, directory_trade_status: str | None
+) -> Fraction | None:
+    """只接受明确为BaoStock adjustflag=2且字段质量合法的实际QFQ收盘。"""
+    if (
+        row.get("qfq_bar_status") != "TARGET_PRESENT"
+        or row.get("qfq_price_quality") != "OBSERVED"
+        or str(row.get("qfq_adjustflag")) != "2"
+    ):
+        return None
+    has_trading_evidence = directory_trade_status == "TRADING"
+    if directory_trade_status is not None and directory_trade_status != "TRADING":
+        return None
+    trade_quality = row.get("qfq_tradestatus_quality")
+    trade_value = row.get("qfq_tradestatus_value")
+    raw_trade_quality = row.get("raw_tradestatus_quality")
+    raw_trade_value = row.get("raw_tradestatus_value")
+    if trade_quality == "OBSERVED" and str(trade_value) != "1":
+        return None
+    if trade_quality == "OBSERVED" and str(trade_value) == "1":
+        has_trading_evidence = True
+    if raw_trade_quality == "OBSERVED" and str(raw_trade_value) != "1":
+        return None
+    if raw_trade_quality == "OBSERVED" and str(raw_trade_value) == "1":
+        has_trading_evidence = True
+    if not has_trading_evidence:
+        return None
+    close = _fraction_value(row.get("qfq_close"))
+    return close if close is not None and close > 0 else None
+
+
+def _capture_covers(
+    capture: Mapping[str, Any] | None,
+    *,
+    start_session: date,
+    end_session: date,
+    require_qfq: bool = True,
+) -> bool:
+    if capture is None or capture.get("provider") != "BAOSTOCK":
+        return False
+    range_start = capture.get("range_start_session")
+    range_end = capture.get("range_end_session")
+    if (
+        range_start is None
+        or range_end is None
+        or range_start > start_session
+        or range_end < end_session
+    ):
+        return False
+    if require_qfq and "FORWARD_ADJUSTED" not in set(
+        capture.get("price_coordinates") or ()
+    ):
+        return False
+    return bool(capture.get("unit_contract_version")) if require_qfq else True
+
+
+def _t0_price_info(
+    *,
+    source_symbol: str,
+    t0_session: date,
+    qfq_rows_by_symbol_session: Mapping[tuple[str, date], Sequence[Mapping[str, Any]]],
+    capture_by_id: Mapping[int, Mapping[str, Any]],
+    trade_status_by_symbol_session: Mapping[tuple[str, date], set[str]],
+) -> dict[str, Any]:
+    directory_statuses = trade_status_by_symbol_session.get(
+        (source_symbol, t0_session), set()
+    )
+    if len(directory_statuses) > 1:
+        return {
+            "p0": None,
+            "p0_quality": "UNKNOWN",
+            "coordinate_id": None,
+            "coordinate_quality": "UNKNOWN",
+            "price_source_capture_id": None,
+            "reason_codes": ["T0_OFFICIAL_TRADE_STATUS_CONFLICT"],
+        }
+    directory_status = next(iter(directory_statuses)) if directory_statuses else None
+    candidates: list[tuple[Fraction, int, str]] = []
+    for row in qfq_rows_by_symbol_session.get((source_symbol, t0_session), ()):
+        close = _row_is_actual_qfq(
+            row,
+            directory_trade_status=directory_status,
+        )
+        capture_id = row.get("qfq_source_capture_id")
+        if close is None or type(capture_id) is not int or capture_id <= 0:
+            continue
+        capture = capture_by_id.get(capture_id)
+        if not _capture_covers(
+            capture,
+            start_session=t0_session,
+            end_session=t0_session,
+        ):
+            continue
+        unit = str(capture["unit_contract_version"])
+        candidates.append((close, capture_id, unit))
+    values = {item[0] for item in candidates}
+    units = {item[2] for item in candidates}
+    if len(values) != 1:
+        return {
+            "p0": None,
+            "p0_quality": "UNKNOWN",
+            "coordinate_id": None,
+            "coordinate_quality": "UNKNOWN",
+            "price_source_capture_id": None,
+            "reason_codes": [
+                "T0_QFQ_PRICE_MISSING"
+                if not values
+                else "T0_QFQ_PRICE_CAPTURE_CONFLICT"
+            ],
+        }
+    p0 = next(iter(values))
+    if len(units) != 1:
+        return {
+            "p0": p0,
+            "p0_quality": "OBSERVED",
+            "coordinate_id": None,
+            "coordinate_quality": "UNKNOWN",
+            "price_source_capture_id": None,
+            "reason_codes": ["T0_QFQ_UNIT_CONTRACT_AMBIGUOUS"],
+        }
+    # T0单日QFQ捕获只能证明该日价格已观测，不能在T0提前证明跨日经济basis。
+    capture_ids = {item[1] for item in candidates}
+    return {
+        "p0": p0,
+        "p0_quality": "OBSERVED",
+        "coordinate_id": None,
+        "coordinate_quality": "UNKNOWN",
+        "price_source_capture_id": next(iter(capture_ids))
+        if len(capture_ids) == 1
+        else None,
+        "reason_codes": ["T0_ECONOMIC_BASIS_REQUIRES_T0_TO_ENDPOINT_CAPTURE_PROOF"],
+    }
+
+
+def _verified_qfq_close(
+    *,
+    source_symbol: str,
+    session: date,
+    t0_session: date,
+    frozen_p0: Fraction | None,
+    coordinate_end_session: date | None = None,
+    qfq_rows_by_symbol_session: Mapping[tuple[str, date], Sequence[Mapping[str, Any]]],
+    capture_by_id: Mapping[int, Mapping[str, Any]],
+    trade_status_by_symbol_session: Mapping[tuple[str, date], set[str]],
+) -> tuple[Fraction | None, str | None]:
+    if frozen_p0 is None:
+        return None, "T0_PRICE_UNKNOWN"
+    coordinate_end = coordinate_end_session or session
+    endpoint_statuses = trade_status_by_symbol_session.get(
+        (source_symbol, session), set()
+    )
+    if len(endpoint_statuses) > 1:
+        return None, "OFFICIAL_SESSION_TRADE_STATUS_CONFLICT"
+    directory_status = next(iter(endpoint_statuses)) if endpoint_statuses else None
+    if directory_status is not None and directory_status != "TRADING":
+        return None, "OFFICIAL_SESSION_NOT_TRADING"
+    t0_rows = qfq_rows_by_symbol_session.get((source_symbol, t0_session), ())
+    t0_by_capture: dict[int, Fraction] = {}
+    for row in t0_rows:
+        t0_statuses = trade_status_by_symbol_session.get(
+            (source_symbol, t0_session), set()
+        )
+        if len(t0_statuses) > 1:
+            return None, "T0_OFFICIAL_TRADE_STATUS_CONFLICT"
+        t0_directory_status = next(iter(t0_statuses)) if t0_statuses else None
+        close = _row_is_actual_qfq(
+            row,
+            directory_trade_status=t0_directory_status,
+        )
+        capture_id = row.get("qfq_source_capture_id")
+        capture = capture_by_id.get(capture_id) if type(capture_id) is int else None
+        if (
+            close is not None
+            and close == frozen_p0
+            and capture is not None
+            and bool(capture.get("unit_contract_version"))
+            and _capture_covers(
+                capture,
+                start_session=t0_session,
+                end_session=coordinate_end,
+            )
+        ):
+            t0_by_capture[capture_id] = close
+    if not t0_by_capture:
+        return None, "NO_QFQ_CAPTURE_COVERS_T0_AND_ENDPOINT_WITH_FROZEN_T0_ANCHOR"
+
+    endpoint_values: set[Fraction] = set()
+    for row in qfq_rows_by_symbol_session.get((source_symbol, session), ()):
+        close = _row_is_actual_qfq(
+            row,
+            directory_trade_status=directory_status,
+        )
+        capture_id = row.get("qfq_source_capture_id")
+        capture = capture_by_id.get(capture_id) if type(capture_id) is int else None
+        if (
+            close is not None
+            and capture_id in t0_by_capture
+            and capture is not None
+            and _capture_covers(
+                capture,
+                start_session=t0_session,
+                end_session=coordinate_end,
+            )
+        ):
+            endpoint_values.add(close)
+    if len(endpoint_values) == 1:
+        return (
+            next(iter(endpoint_values)),
+            "QFQ2_CAPTURE_COVERS_T0_ENDPOINT_AND_MATCHES_FROZEN_T0_CLOSE",
+        )
+    return None, (
+        "QFQ_ENDPOINT_MISSING_OR_COORDINATE_UNPROVEN"
+        if not endpoint_values
+        else "QFQ_ENDPOINT_CAPTURE_CONFLICT"
+    )
+
+
+def _trade_status_for_session(
+    source_symbol: str,
+    session: date,
+    rows: Mapping[tuple[str, date], set[str]],
+) -> str | None:
+    statuses = rows.get((source_symbol, session), set())
+    return next(iter(statuses)) if len(statuses) == 1 else None
+
+
+def _terminal_fact_for_endpoint(
+    *,
+    entity_id: str,
+    endpoint_session: date,
+    supplied_facts: Mapping[str, Mapping[str, Any]] | None,
+    delisting_facts_by_entity: Mapping[str, Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    supplied = (supplied_facts or {}).get(entity_id)
+    if supplied is not None:
+        return supplied if supplied.get("delisted_by_endpoint") is True else None
+    derived = delisting_facts_by_entity.get(entity_id)
+    out_date = derived.get("out_date") if derived else None
+    if out_date is not None and out_date <= endpoint_session:
+        reasons = [
+            "DELISTING_TERMINAL_VALUE_MISSING",
+            "COMPLETE_UNKNOWN_DELISTING_TERMINAL_VALUE_MISSING",
+        ]
+        if derived.get("pit_status") != "OBSERVED_AT_CAPTURE":
+            reasons.append("DELISTING_DATE_NON_PIT_EVIDENCE")
+        return {
+            "delisted_by_endpoint": True,
+            "terminal_value": None,
+            "evidence_verified": False,
+            "reason_codes": reasons,
+        }
+    return None
+
+
+def _verified_full_qfq_path(
+    *,
+    source_symbol: str,
+    t0_session: date,
+    endpoint_session: date,
+    path_sessions: Sequence[date],
+    frozen_p0: Fraction | None,
+    qfq_rows_by_symbol_session: Mapping[tuple[str, date], Sequence[Mapping[str, Any]]],
+    capture_by_id: Mapping[int, Mapping[str, Any]],
+    trade_status_by_symbol_session: Mapping[tuple[str, date], set[str]],
+) -> dict[date, Fraction] | None:
+    """只用一份覆盖T0至端点且T0价等于冻结P0的完整QFQ响应形成严格路径。"""
+    if frozen_p0 is None:
+        return None
+    t0_capture_ids: set[int] = set()
+    t0_statuses = trade_status_by_symbol_session.get((source_symbol, t0_session), set())
+    if len(t0_statuses) > 1:
+        return None
+    t0_directory_status = next(iter(t0_statuses)) if t0_statuses else None
+    for row in qfq_rows_by_symbol_session.get((source_symbol, t0_session), ()):
+        close = _row_is_actual_qfq(
+            row,
+            directory_trade_status=t0_directory_status,
+        )
+        capture_id = row.get("qfq_source_capture_id")
+        capture = capture_by_id.get(capture_id) if type(capture_id) is int else None
+        if (
+            close == frozen_p0
+            and type(capture_id) is int
+            and _capture_covers(
+                capture,
+                start_session=t0_session,
+                end_session=endpoint_session,
+            )
+        ):
+            t0_capture_ids.add(capture_id)
+    candidate_paths: list[dict[date, Fraction]] = []
+    for capture_id in t0_capture_ids:
+        candidate: dict[date, Fraction] = {}
+        complete = True
+        for session in path_sessions:
+            session_statuses = trade_status_by_symbol_session.get(
+                (source_symbol, session), set()
+            )
+            if len(session_statuses) > 1:
+                complete = False
+                break
+            session_directory_status = (
+                next(iter(session_statuses)) if session_statuses else None
+            )
+            values = {
+                close
+                for row in qfq_rows_by_symbol_session.get((source_symbol, session), ())
+                if row.get("qfq_source_capture_id") == capture_id
+                and (
+                    close := _row_is_actual_qfq(
+                        row,
+                        directory_trade_status=session_directory_status,
+                    )
+                )
+                is not None
+            }
+            if len(values) != 1:
+                complete = False
+                break
+            candidate[session] = next(iter(values))
+        if complete:
+            candidate_paths.append(candidate)
+    if not candidate_paths:
+        return None
+    first = candidate_paths[0]
+    return first if all(item == first for item in candidate_paths[1:]) else None
+
+
+def _resolve_member_endpoint(
+    *,
+    member: Mapping[str, Any],
+    t0_session: date,
+    endpoint_session: date,
+    path_sessions: Sequence[date],
+    all_sessions: Sequence[date],
+    qfq_rows_by_symbol_session: Mapping[tuple[str, date], Sequence[Mapping[str, Any]]],
+    capture_by_id: Mapping[int, Mapping[str, Any]],
+    trade_status_by_symbol_session: Mapping[tuple[str, date], set[str]],
+    terminal_value_fact: Mapping[str, Any] | None = None,
+    delisting_facts_by_entity: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    symbol = str(member["source_symbol"])
+    p0 = member.get("p0")
+    if member.get("p0_quality") != "OBSERVED":
+        return {
+            "return_value": None,
+            "quality": "UNKNOWN",
+            "quote_age_sessions": None,
+            "terminal_value": None,
+            "terminal_quality": "NOT_APPLICABLE",
+            "reason_codes": list(member.get("reason_codes") or ())
+            or ["FROZEN_MEMBER_T0_PRICE_UNKNOWN"],
+        }
+    actual_endpoint, endpoint_reason = _verified_qfq_close(
+        source_symbol=symbol,
+        session=endpoint_session,
+        t0_session=t0_session,
+        frozen_p0=p0,
+        coordinate_end_session=endpoint_session,
+        qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
+        capture_by_id=capture_by_id,
+        trade_status_by_symbol_session=trade_status_by_symbol_session,
+    )
+    if actual_endpoint is not None:
+        return {
+            "return_value": actual_endpoint / p0 - 1,
+            "quality": "OBSERVED",
+            "quote_age_sessions": None,
+            "terminal_value": None,
+            "terminal_quality": "NOT_APPLICABLE",
+            "reason_codes": [
+                endpoint_reason
+                or "QFQ2_CAPTURE_COVERS_T0_ENDPOINT_AND_MATCHES_FROZEN_T0_CLOSE"
+            ],
+        }
+
+    resolved_terminal = terminal_value_fact
+    if resolved_terminal is None:
+        resolved_terminal = _terminal_fact_for_endpoint(
+            entity_id=str(member["entity_id"]),
+            endpoint_session=endpoint_session,
+            supplied_facts=None,
+            delisting_facts_by_entity=delisting_facts_by_entity or {},
+        )
+    if resolved_terminal and resolved_terminal.get("delisted_by_endpoint") is True:
+        terminal_value = _fraction_value(resolved_terminal.get("terminal_value"))
+        coordinate_verified = (
+            terminal_value == 0 or resolved_terminal.get("coordinate_verified") is True
+        )
+        evaluated = evaluate_delisting_terminal_return(
+            t0_close=p0,
+            terminal_value=terminal_value,
+            terminal_evidence_verified=(
+                resolved_terminal.get("evidence_verified") is True
+                and coordinate_verified
+            ),
+        )
+        terminal_quality = (
+            "OBSERVED" if evaluated.get("quality") == "OBSERVED" else "UNKNOWN"
+        )
+        return {
+            "return_value": evaluated.get("return_value"),
+            "quality": str(evaluated.get("quality") or "UNKNOWN"),
+            "quote_age_sessions": None,
+            "terminal_value": terminal_value
+            if terminal_quality == "OBSERVED"
+            else None,
+            "terminal_quality": terminal_quality,
+            "reason_codes": [
+                *list(resolved_terminal.get("reason_codes") or ()),
+                str(evaluated.get("reason") or "DELISTING_TERMINAL_VALUE_UNKNOWN"),
+            ],
+        }
+
+    endpoint_status = _trade_status_for_session(
+        symbol, endpoint_session, trade_status_by_symbol_session
+    )
+    if endpoint_status != "SUSPENDED":
+        return {
+            "return_value": None,
+            "quality": "UNKNOWN",
+            "quote_age_sessions": None,
+            "terminal_value": None,
+            "terminal_quality": "NOT_APPLICABLE",
+            "reason_codes": [endpoint_reason or "ENDPOINT_PRICE_UNKNOWN"],
+        }
+
+    end_index = all_sessions.index(endpoint_session)
+    t0_index = all_sessions.index(t0_session)
+    last_actual: tuple[date, Fraction, str | None] | None = None
+    for session in reversed(all_sessions[t0_index:end_index]):
+        value, proof = _verified_qfq_close(
+            source_symbol=symbol,
+            session=session,
+            t0_session=t0_session,
+            frozen_p0=p0,
+            coordinate_end_session=endpoint_session,
+            qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
+            capture_by_id=capture_by_id,
+            trade_status_by_symbol_session=trade_status_by_symbol_session,
+        )
+        if value is not None:
+            last_actual = (session, value, proof)
+            break
+    if last_actual is None:
+        return {
+            "return_value": None,
+            "quality": "UNKNOWN",
+            "quote_age_sessions": None,
+            "terminal_value": None,
+            "terminal_quality": "NOT_APPLICABLE",
+            "reason_codes": ["SUSPENSION_LAST_ACTUAL_QFQ_CLOSE_UNPROVEN"],
+        }
+    last_day, last_close, coordinate_proof = last_actual
+    last_index = all_sessions.index(last_day)
+    if (
+        _trade_status_for_session(symbol, last_day, trade_status_by_symbol_session)
+        != "TRADING"
+    ):
+        return {
+            "return_value": None,
+            "quality": "UNKNOWN",
+            "quote_age_sessions": None,
+            "terminal_value": None,
+            "terminal_quality": "NOT_APPLICABLE",
+            "reason_codes": ["LAST_ACTUAL_QUOTE_TRADE_STATUS_NOT_PROVED"],
+        }
+    if any(
+        _trade_status_for_session(symbol, day, trade_status_by_symbol_session)
+        != "SUSPENDED"
+        for day in all_sessions[last_index + 1 : end_index + 1]
+    ):
+        return {
+            "return_value": None,
+            "quality": "UNKNOWN",
+            "quote_age_sessions": None,
+            "terminal_value": None,
+            "terminal_quality": "NOT_APPLICABLE",
+            "reason_codes": ["SUSPENSION_INTERVAL_NOT_CONTINUOUSLY_PROVED"],
+        }
+    quote_age = end_index - last_index
+    estimate = evaluate_suspension_marked_estimate(
+        trade_status="CONFIRMED_SUSPENSION",
+        t0_close=p0,
+        last_actual_close=last_close,
+        quote_age_sessions=quote_age,
+        basis_verified=True,
+        adjustment_factor=Fraction(1),
+    )
+    if estimate.get("quality") != "MARKED_ESTIMATE":
+        return {
+            "return_value": None,
+            "quality": "UNKNOWN",
+            "quote_age_sessions": None,
+            "terminal_value": None,
+            "terminal_quality": "NOT_APPLICABLE",
+            "reason_codes": [
+                str(estimate.get("reason") or "SUSPENSION_ESTIMATE_UNKNOWN")
+            ],
+        }
+    return {
+        "return_value": estimate["return_value"],
+        "quality": "MARKED_ESTIMATE",
+        "quote_age_sessions": int(estimate["quote_age_sessions"]),
+        "terminal_value": None,
+        "terminal_quality": "NOT_APPLICABLE",
+        "reason_codes": [
+            str(estimate["reason"]),
+            coordinate_proof
+            or "QFQ2_CAPTURE_COVERS_T0_LAST_QUOTE_AND_MATCHES_FROZEN_T0_CLOSE",
+        ],
+    }
+
+
+def _basket_endpoint(
+    *,
+    members: Sequence[Mapping[str, Any]],
+    endpoint_session: date,
+    path_sessions: Sequence[date],
+    t0_session: date,
+    all_sessions: Sequence[date],
+    qfq_rows_by_symbol_session: Mapping[tuple[str, date], Sequence[Mapping[str, Any]]],
+    capture_by_id: Mapping[int, Mapping[str, Any]],
+    trade_status_by_symbol_session: Mapping[tuple[str, date], set[str]],
+    terminal_value_facts: Mapping[str, Mapping[str, Any]] | None = None,
+    delisting_facts_by_entity: Mapping[str, Mapping[str, Any]] | None = None,
+    freeze_reason_codes: Sequence[str] = (),
+) -> dict[str, Any]:
+    if not members or freeze_reason_codes:
+        return {
+            "outcome_quality": "UNKNOWN",
+            "basket_member_count": len(members),
+            "evaluable_member_count": 0,
+            "estimated_member_count": 0,
+            "max_quote_age_sessions": None,
+            "endpoint_return": None,
+            "mfe_close": None,
+            "mae_close": None,
+            "mdd_close": None,
+            "reason_codes": list(freeze_reason_codes)
+            or ["FIXED_BASKET_HAS_NO_MEMBERS"],
+        }
+    weight_total = sum((m["weight"] for m in members), Fraction(0))
+    if weight_total != Fraction(1):
+        return {
+            "outcome_quality": "UNKNOWN",
+            "basket_member_count": len(members),
+            "evaluable_member_count": 0,
+            "estimated_member_count": 0,
+            "max_quote_age_sessions": None,
+            "endpoint_return": None,
+            "mfe_close": None,
+            "mae_close": None,
+            "mdd_close": None,
+            "reason_codes": ["FIXED_T0_WEIGHTS_DO_NOT_SUM_TO_ONE"],
+        }
+
+    member_results: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    endpoint_sum = Fraction(0)
+    estimated_count = 0
+    quote_ages: list[int] = []
+    for member in members:
+        result = _resolve_member_endpoint(
+            member=member,
+            t0_session=t0_session,
+            endpoint_session=endpoint_session,
+            path_sessions=path_sessions,
+            all_sessions=all_sessions,
+            qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
+            capture_by_id=capture_by_id,
+            trade_status_by_symbol_session=trade_status_by_symbol_session,
+            terminal_value_fact=_terminal_fact_for_endpoint(
+                entity_id=str(member["entity_id"]),
+                endpoint_session=endpoint_session,
+                supplied_facts=terminal_value_facts,
+                delisting_facts_by_entity=delisting_facts_by_entity or {},
+            ),
+        )
+        member_results.append((member, result))
+        if result["return_value"] is not None:
+            endpoint_sum += member["weight"] * result["return_value"]
+            if result["quality"] == "MARKED_ESTIMATE":
+                estimated_count += 1
+                if result["quote_age_sessions"] is not None:
+                    quote_ages.append(int(result["quote_age_sessions"]))
+
+    evaluable_count = sum(
+        1 for _, result in member_results if result["return_value"] is not None
+    )
+    if evaluable_count == len(members):
+        endpoint_return: Fraction | None = endpoint_sum
+        quality = "MARKED_ESTIMATE" if estimated_count else "OBSERVED"
+    elif evaluable_count:
+        endpoint_return = None
+        quality = "PARTIAL_UNVALUED"
+    else:
+        endpoint_return = None
+        quality = "UNKNOWN"
+    reasons = sorted(
+        {
+            reason
+            for member, result in member_results
+            for reason in list(member.get("reason_codes") or ())
+            + list(result.get("reason_codes", ()))
+        }
+    )
+
+    # 严格路径指标只用每个会话均有同T0锚定坐标的实际收盘；估值不填造OHLC/close。
+    closes: dict[str, dict[date, tuple[Fraction | None, str | None, str]]] = {}
+    strict_path_complete = True
+    for member in members:
+        sym = str(member["source_symbol"])
+        close_map: dict[date, tuple[Fraction | None, str | None, str]] = {}
+        full_path = _verified_full_qfq_path(
+            source_symbol=sym,
+            t0_session=t0_session,
+            endpoint_session=endpoint_session,
+            path_sessions=path_sessions,
+            frozen_p0=member.get("p0"),
+            qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
+            capture_by_id=capture_by_id,
+            trade_status_by_symbol_session=trade_status_by_symbol_session,
+        )
+        anchor_token = f"T0_ANCHORED:{t0_session.isoformat()}:{sym}"
+        if full_path is None:
+            strict_path_complete = False
+            close_map[t0_session] = (member.get("p0"), anchor_token, "UNKNOWN")
+            for session in path_sessions:
+                close_map[session] = (None, anchor_token, "UNKNOWN")
+        else:
+            close_map[t0_session] = (member.get("p0"), anchor_token, "OBSERVED")
+            for session, close_value in full_path.items():
+                close_map[session] = (close_value, anchor_token, "OBSERVED")
+        closes[sym] = close_map
+
+    path_metrics = compute_fixed_basket_path(
+        member_weights={str(m["source_symbol"]): m["weight"] for m in members},
+        closes_by_symbol_session=closes,
+        t0_session=t0_session,
+        path_sessions=path_sessions,
+    )
+    if not strict_path_complete:
+        strict_mfe = strict_mae = strict_mdd = None
+    else:
+        strict_mfe = path_metrics.get("mfe_close")
+        strict_mae = path_metrics.get("mae_close")
+        strict_mdd = path_metrics.get("mdd_close")
+    if quality == "MARKED_ESTIMATE":
+        reasons.append("ESTIMATED_ENDPOINT_EXCLUDED_FROM_STRICT_CLOSE_PATH")
+    if strict_path_complete:
+        reasons.append(
+            "STRICT_PATH_QFQ2_RESPONSE_COVERS_T0_THROUGH_ENDPOINT_AND_MATCHES_FROZEN_T0_CLOSE"
+        )
+    elif quality != "MARKED_ESTIMATE":
+        reasons.append("STRICT_CLOSE_PATH_INCOMPLETE")
+    return {
+        "outcome_quality": quality,
+        "basket_member_count": len(members),
+        "evaluable_member_count": evaluable_count,
+        "estimated_member_count": estimated_count,
+        "max_quote_age_sessions": max(quote_ages) if quote_ages else None,
+        "endpoint_return": endpoint_return,
+        "mfe_close": strict_mfe,
+        "mae_close": strict_mae,
+        "mdd_close": strict_mdd,
+        "reason_codes": sorted(set(reasons)),
+    }
+
+
+def _read_frozen_members(
+    cursor: Any, *, t0_session: date
+) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    cursor.execute(
+        """SELECT benchmark_kind, benchmark_ref_id, member_entity_id, source_symbol,
+                  t0_p0_numerator, t0_p0_denominator, t0_p0_quality,
+                  coordinate_id, coordinate_quality, price_source_capture_id,
+                  weight_numerator, weight_denominator, reason_codes
+           FROM stock.formal_forward_benchmark_members
+           WHERE t0_session=%s
+           ORDER BY benchmark_kind, benchmark_ref_id, member_entity_id""",
+        (t0_session,),
+    )
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in cursor.fetchall():
+        grouped.setdefault((str(row[0]), str(row[1])), []).append(
+            {
+                "entity_id": str(row[2]),
+                "source_symbol": str(row[3]),
+                "p0": _to_fraction(row[4], row[5]),
+                "p0_quality": str(row[6]),
+                "coordinate_id": row[7],
+                "coordinate_quality": str(row[8]),
+                "price_source_capture_id": row[9],
+                "weight": _to_fraction(row[10], row[11]),
+                "reason_codes": list(row[12] or ()),
+            }
+        )
+    return grouped
+
+
+def _members_for_tdx_board(
+    *,
+    board_kind: str,
+    board_id: str,
+    members_by_snapshot_board: Mapping[tuple[int, str, str], set[str]],
+    verified_snapshots_by_kind: Mapping[str, Sequence[int]],
+    source_to_entity: Mapping[str, str],
+    price_info_by_symbol: Mapping[str, Mapping[str, Any]],
+    reason_prefix: str,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    snapshots = tuple(verified_snapshots_by_kind.get(board_kind, ()))
+    if not snapshots:
+        return [], [f"{reason_prefix}_NO_T0_EFFECTIVE_MEMBERSHIP_SNAPSHOT"]
+    observed_sets: list[set[str]] = []
+    for snapshot_id in snapshots:
+        if (snapshot_id, board_kind, board_id) not in members_by_snapshot_board:
+            return [], [f"{reason_prefix}_BOARD_ABSENT_FROM_T0_SNAPSHOT"]
+        observed_sets.append(
+            members_by_snapshot_board[(snapshot_id, board_kind, board_id)]
+        )
+    if any(member_set != observed_sets[0] for member_set in observed_sets[1:]):
+        return [], [f"{reason_prefix}_T0_MEMBERSHIP_SNAPSHOT_CONFLICT"]
+    source_symbols = sorted(observed_sets[0])
+    if not source_symbols:
+        return [], [f"{reason_prefix}_T0_BOARD_HAS_NO_MEMBERS"]
+    if any(symbol not in source_to_entity for symbol in source_symbols):
+        return [], [f"{reason_prefix}_T0_MEMBER_IDENTITY_UNKNOWN"]
+    weight = Fraction(1, len(source_symbols))
+    result: list[dict[str, Any]] = []
+    for symbol in source_symbols:
+        pinfo = dict(price_info_by_symbol.get(symbol) or {})
+        result.append(
+            {
+                "entity_id": source_to_entity[symbol],
+                "source_symbol": symbol,
+                "p0": pinfo.get("p0"),
+                "p0_quality": pinfo.get("p0_quality", "UNKNOWN"),
+                "coordinate_id": pinfo.get("coordinate_id"),
+                "coordinate_quality": pinfo.get("coordinate_quality", "UNKNOWN"),
+                "price_source_capture_id": pinfo.get("price_source_capture_id"),
+                "weight": weight,
+                "reason_codes": sorted(
+                    set(
+                        list(pinfo.get("reason_codes") or ())
+                        + ["T0_MEMBER_SOURCE_VALID_ON_DATE_REQUIRES_NON_PIT_READING"]
+                    )
+                ),
+            }
+        )
+    return result, []
+
+
+def _existing_unknown_freeze_markers(
+    cursor: Any, *, t0_session: date
+) -> set[tuple[str, str]]:
+    cursor.execute(
+        """SELECT benchmark_kind, benchmark_ref_id, reason_codes
+           FROM stock.formal_forward_benchmarks
+           WHERE t0_session=%s""",
+        (t0_session,),
+    )
+    frozen: set[tuple[str, str]] = set()
+    for kind, ref_id, reasons in cursor.fetchall():
+        if _T0_FIXED_UNKNOWN in set(reasons or ()):
+            frozen.add((str(kind), str(ref_id)))
+    return frozen
+
+
+def _output_is_complete(quality: Any, reason_codes: Sequence[str] | None) -> bool:
+    reasons = set(reason_codes or ())
+    if quality in {"OBSERVED", "MARKED_ESTIMATE"}:
+        return not any(
+            reason
+            in {
+                "RELATIVE_RETURN_INPUT_UNKNOWN_OR_INCOMPLETE",
+                "TARGET_ENDPOINT_UNKNOWN_EXCESS_NOT_COMPUTED",
+                "STRICT_CLOSE_PATH_INCOMPLETE",
+            }
+            for reason in reasons
+        )
+    if quality == "PARTIAL_UNVALUED":
+        # 固定原权重下已有部分成员到期价；这是合法的部分结算结果，
+        # 但未完成的相对收益或严格收盘路径仍须留在FILL范围。
+        return not any(
+            reason
+            in {
+                "RELATIVE_RETURN_INPUT_UNKNOWN_OR_INCOMPLETE",
+                "TARGET_ENDPOINT_UNKNOWN_EXCESS_NOT_COMPUTED",
+                "STRICT_CLOSE_PATH_INCOMPLETE",
+            }
+            for reason in reasons
+        )
+    if quality != "UNKNOWN":
+        return False
+    return (
+        _T0_FIXED_UNKNOWN in reasons
+        or "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT" in reasons
+        or any(str(reason).startswith("COMPLETE_UNKNOWN_") for reason in reasons)
+    )
 
 
 def produce_formal_benchmarks_and_m5_for_t0(
@@ -27,19 +912,28 @@ def produce_formal_benchmarks_and_m5_for_t0(
     *,
     t0_session: date,
     research_cutoff: date,
+    terminal_value_facts: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """为指定 T0 交易日的正式观察生成五期限固定基准、相对收益、M5 对照与 ITT/Clean 结果。"""
+    """为真实T0观察冻结成员/权重，只结算已到期会话，并保存独立估值质量。
+
+    `terminal_value_facts` 是供合法类型化事实验证使用的可选输入，键为稳定entity_id，
+    每项需含 `delisted_by_endpoint=True`、`terminal_value` 与 `evidence_verified=True`；
+    非零终值还须有 `coordinate_verified=True`。正常任务不传该参数；没有合法PG终值事实时不推断0，写UNKNOWN。
+    """
     if t0_session > research_cutoff:
         raise ValueError("T0不得晚于研究截止日")
     _, _, _, sessions = _load_calendar(research_cutoff)
     if t0_session not in sessions:
         raise ValueError("T0不在官方交易日历中")
     t0_idx = sessions.index(t0_session)
-    due_horizons = [
-        (h, sessions[t0_idx + h])
-        for h in (1, 3, 5, 10, 20)
+    due_horizons = {
+        h: sessions[t0_idx + h]
+        for h in _FORWARD_HORIZONS
         if t0_idx + h < len(sessions) and sessions[t0_idx + h] <= research_cutoff
-    ]
+    }
+    max_due = max(due_horizons, default=0)
+    window_sessions = tuple(sessions[t0_idx : t0_idx + max_due + 1])
+    all_path_sessions = tuple(sessions[t0_idx + 1 : t0_idx + max_due + 1])
 
     with _transaction(config, write=False, statement_timeout_ms=30000) as (
         _,
@@ -51,13 +945,17 @@ def produce_formal_benchmarks_and_m5_for_t0(
                       enrollment_kind, t0_p0_numerator, t0_p0_denominator,
                       t0_qfq_coordinate_id, t0_rps20_num, t0_rps20_den,
                       t0_pos60_num, t0_pos60_den, t0_amt20_num, t0_amt20_den,
-                      t0_industry_id, t0_board_type, t0_is_st, t0_safety_gate_passed
+                      t0_industry_id, t0_board_type, t0_is_st, t0_safety_gate_passed,
+                      episode_id, event_id, t0_p0_quality, t0_qfq_coordinate_quality,
+                      t0_rps20_quality, t0_pos60_quality, t0_amt20_quality,
+                      t0_industry_quality, t0_board_quality, t0_is_st_quality,
+                      t0_safety_gate_quality, t0_identity_quality
                FROM stock.formal_research_observations
                WHERE t0_session=%s
                ORDER BY id""",
             (t0_session,),
         )
-        obs_rows = cursor.fetchall()
+        obs_rows = [r for r in cursor.fetchall() if r[5] in _MATURE_ENROLLMENT_KINDS]
         if not obs_rows:
             return {
                 "status": "NO_OBSERVATIONS",
@@ -65,509 +963,1723 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 "benchmarks_inserted": 0,
                 "controls_inserted": 0,
                 "outcomes_inserted": 0,
+                "target_outcomes_inserted": 0,
+                "members_frozen": 0,
             }
-
-        # 读取当日完整股票评价（用于M5 NO_MATCH候选与市场基准分母）
         cursor.execute(
             """SELECT e.rule_id, e.entity_id, e.source_symbol, e.board_kind, e.is_st,
-                      e.universe_status, e.state,
-                      s.safety_state, r.qfq_close, r.qfq_price_quality, r.qfq_source_capture_id,
+                      e.universe_status, e.state, s.safety_state,
                       p.pos60_exact_numerator, p.pos60_exact_denominator,
-                      p.liquidity_mean20_exact_numerator, p.liquidity_mean20_exact_denominator,
-                      c.rps20_exact
+                      p.pos60_quality,
+                      p.liquidity_mean20_exact_numerator,
+                      p.liquidity_mean20_exact_denominator,
+                      p.liquidity_mean20_quality, c.rps20_exact, c.rps20_quality
                FROM stock.formal_cohort_evaluations e
                LEFT JOIN stock.source_pool_seed_day_facts s
                  ON s.target_session=e.target_session AND s.source_symbol=e.source_symbol
                 AND s.producer_version='SOURCE_POOL_SEED_CORE_PROFILE_R2'
-               LEFT JOIN stock.source_raw_daily r
-                 ON r.session_date=e.target_session AND r.source_symbol=e.source_symbol
                LEFT JOIN stock.source_symbol_price_profiles p
                  ON p.target_session=e.target_session AND p.source_symbol=e.source_symbol
                LEFT JOIN stock.source_cross_section_day_facts c
                  ON c.target_session=e.target_session AND c.source_symbol=e.source_symbol
-               WHERE e.target_session=%s AND e.entity_type='STOCK'""",
+               WHERE e.target_session=%s AND e.entity_type='STOCK'
+               ORDER BY e.rule_id, e.entity_id""",
             (t0_session,),
         )
-        eval_pool_rows = cursor.fetchall()
-
-        # 读取最新官方行业成员映射
+        evaluation_rows = cursor.fetchall()
         cursor.execute(
-            """SELECT m.source_symbol, m.board_native_id
-               FROM stock.tdx_sector_members m
-               JOIN stock.tdx_sector_catalog c ON c.id = m.catalog_id
-               WHERE m.board_kind = 'INDUSTRY'
-                 AND c.snapshot_id = (
-                     SELECT max(snapshot_id)
-                     FROM stock.tdx_sector_source_snapshots
-                     WHERE source_kind = 'TDX_TDXHY_CFG'
-                 )"""
+            """SELECT target_entity_id, board_kind, primary_industry_id,
+                      algorithm_support_board_id, support_status, reason_code,
+                      candidate_count, qualified_candidate_count
+               FROM stock.r03_sector_loo_support_facts
+               WHERE trade_date=%s
+                 AND recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')""",
+            (t0_session, research_cutoff),
         )
-        sym_to_ind: dict[str, str] = {}
-        ind_to_syms: dict[str, list[str]] = {}
-        for sym, ind_id in cursor.fetchall():
-            sym_to_ind.setdefault(sym, ind_id)
-            ind_to_syms.setdefault(ind_id, []).append(sym)
+        loo_rows = cursor.fetchall()
+        cursor.execute(
+            """SELECT f.target_entity_id, f.board_kind, f.algorithm_support_board_id,
+                      f.support_status, f.candidate_count,
+                      count(c.id)::bigint,
+                      count(*) FILTER (WHERE c.is_selected_support)::bigint,
+                      max(c.board_id) FILTER (WHERE c.is_selected_support)
+               FROM stock.r03_sector_loo_support_facts f
+               LEFT JOIN stock.r03_sector_loo_candidate_facts c ON c.loo_fact_id=f.id
+               WHERE f.trade_date=%s AND f.board_kind='CONCEPT'
+                 AND f.recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+               GROUP BY f.id, f.target_entity_id, f.board_kind,
+                        f.algorithm_support_board_id, f.support_status, f.candidate_count""",
+            (t0_session, research_cutoff),
+        )
+        loo_concept_quality_rows = cursor.fetchall()
+        cursor.execute(
+            """SELECT e.id,e.episode_key,e.board_kind,e.board_id,
+                      b.entity_id,b.weight,b.p_price
+               FROM stock.r03_sector_rotation_episodes e
+               JOIN stock.r03_sector_rotation_basket_members b ON b.episode_id=e.id
+               WHERE e.t0_session=%s
+                 AND e.recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+               ORDER BY e.board_kind,e.board_id,e.episode_key,b.entity_id""",
+            (t0_session, research_cutoff),
+        )
+        rotation_basket_rows = cursor.fetchall()
 
-        # 读取所需全窗口 QFQ 收盘价格
-        max_h = max((h for h, _ in due_horizons), default=0)
-        window_sessions = tuple(sessions[t0_idx : t0_idx + max_h + 1])
-        closes_by_sym_sess: dict[
-            str, dict[date, tuple[Fraction | None, str | None, str]]
-        ] = {}
-        if window_sessions:
+        cursor.execute(
+            """SELECT source_symbol, session_date, qfq_close, qfq_price_quality,
+                      qfq_bar_status, qfq_source_capture_id, qfq_adjustflag,
+                      qfq_tradestatus_value, qfq_tradestatus_quality,
+                      raw_tradestatus_value, raw_tradestatus_quality
+               FROM stock.source_raw_daily
+               WHERE session_date=ANY(%s)
+               ORDER BY source_symbol, session_date""",
+            (list(window_sessions),),
+        )
+        qfq_rows = cursor.fetchall()
+        qfq_rows_by_symbol_session: dict[tuple[str, date], list[dict[str, Any]]] = {}
+        capture_ids: set[int] = set()
+        for r in qfq_rows:
+            row = {
+                "source_symbol": str(r[0]),
+                "session_date": r[1],
+                "qfq_close": r[2],
+                "qfq_price_quality": r[3],
+                "qfq_bar_status": r[4],
+                "qfq_source_capture_id": r[5],
+                "qfq_adjustflag": r[6],
+                "qfq_tradestatus_value": r[7],
+                "qfq_tradestatus_quality": r[8],
+                "raw_tradestatus_value": r[9],
+                "raw_tradestatus_quality": r[10],
+            }
+            qfq_rows_by_symbol_session.setdefault(
+                (row["source_symbol"], r[1]), []
+            ).append(row)
+            if type(r[5]) is int and r[5] > 0:
+                capture_ids.add(r[5])
+
+        cursor.execute(
+            """SELECT source_capture_id, session_date, source_symbol, board, trade_status
+               FROM stock.source_baostock_session_directory
+               WHERE session_date=ANY(%s)
+               ORDER BY source_capture_id, source_symbol""",
+            (list(window_sessions),),
+        )
+        directory_rows = cursor.fetchall()
+        for r in directory_rows:
+            if type(r[0]) is int and r[0] > 0:
+                capture_ids.add(r[0])
+        cursor.execute(
+            """SELECT snapshot_id, source_kind, source_valid_on, source_available_at,
+                      clock_quality, source_quality, observed_at
+               FROM stock.tdx_sector_source_snapshots
+               WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
+                 AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                 AND observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                 AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
+               ORDER BY source_kind, snapshot_id""",
+            (t0_session, t0_session, research_cutoff),
+        )
+        snapshot_rows = cursor.fetchall()
+        verified_snapshot_ids: dict[str, list[int]] = {"INDUSTRY": [], "CONCEPT": []}
+        for (
+            snapshot_id,
+            source_kind,
+            _valid,
+            _available,
+            _clock,
+            source_quality,
+            _observed,
+        ) in snapshot_rows:
+            quality_parts = str(source_quality or "").split(";")
+            quality_name = quality_parts[0]
+            counts: dict[str, int] = {}
+            for part in quality_parts[1:]:
+                if "=" in part:
+                    name, value = part.split("=", 1)
+                    if value.isdecimal():
+                        counts[name.upper()] = int(value)
+            if (
+                not quality_name.startswith("COMPLETE")
+                or counts.get("UNMAPPED_SOURCE_ROWS", 0) != 0
+            ):
+                continue
+            kind = "INDUSTRY" if source_kind == "TDX_TDXHY_CFG" else "CONCEPT"
+            verified_snapshot_ids[kind].append(int(snapshot_id))
+        all_snapshot_ids = sorted(
+            set(verified_snapshot_ids["INDUSTRY"] + verified_snapshot_ids["CONCEPT"])
+        )
+        members_by_snapshot_board: dict[tuple[int, str, str], set[str]] = {}
+        tdx_source_symbols: set[str] = set()
+        if all_snapshot_ids:
             cursor.execute(
-                """SELECT source_symbol, session_date, qfq_close, qfq_price_quality,
-                          qfq_source_capture_id
-                   FROM stock.source_raw_daily
-                   WHERE session_date=ANY(%s)""",
-                (list(window_sessions),),
+                """SELECT snapshot_id, board_kind, board_native_id, source_symbol,
+                          membership_quality
+                   FROM stock.tdx_sector_members
+                   WHERE snapshot_id=ANY(%s::bigint[])
+                   ORDER BY snapshot_id, board_kind, board_native_id, source_symbol""",
+                (all_snapshot_ids,),
             )
-            for sym, s_date, q_close, q_qual, q_cap in cursor.fetchall():
-                c_val = (
-                    Fraction(str(q_close))
-                    if q_close is not None and q_qual == "OBSERVED"
-                    else None
-                )
-                coord = (
-                    f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{q_cap}:{sym}"
-                    if q_cap
-                    else None
-                )
-                closes_by_sym_sess.setdefault(sym, {})[s_date] = (
-                    c_val,
-                    coord,
-                    str(q_qual or "UNKNOWN"),
+            for snapshot_id, board_kind, board_id, symbol, quality in cursor.fetchall():
+                if quality != "OBSERVED_SOURCE_RELATION":
+                    continue
+                key = (int(snapshot_id), str(board_kind), str(board_id))
+                members_by_snapshot_board.setdefault(key, set()).add(str(symbol))
+                tdx_source_symbols.add(str(symbol))
+            cursor.execute(
+                """SELECT snapshot_id, board_kind, board_native_id
+                   FROM stock.tdx_sector_catalog
+                   WHERE snapshot_id=ANY(%s::bigint[])""",
+                (all_snapshot_ids,),
+            )
+            for snapshot_id, board_kind, board_id in cursor.fetchall():
+                members_by_snapshot_board.setdefault(
+                    (int(snapshot_id), str(board_kind), str(board_id)), set()
                 )
 
-        # 读取后继会话哪些对照转为 MATCH（用于 CLEAN_SENSITIVITY 口径）
-        later_sessions = [d for d in window_sessions[1:]]
-        later_matches: dict[tuple[str, str], date] = {}
-        if later_sessions:
+        all_source_symbols = set(tdx_source_symbols)
+        all_source_symbols.update(str(r[2]) for r in directory_rows)
+        all_source_symbols.update(str(r[2]) for r in evaluation_rows if r[2])
+        all_source_symbols.update(
+            symbol for symbol, _session in qfq_rows_by_symbol_session
+        )
+        # 当前PG没有可证明的稳定security_id签发关系表；不从source_symbol或UNMAPPED槽伪造实体。
+        basic_rows: list[tuple[Any, ...]] = []
+        if all_source_symbols:
             cursor.execute(
-                """SELECT rule_id, entity_id, min(target_session)
+                """SELECT source_symbol, listing_status, out_date, field_quality, pit_status
+                   FROM stock.source_baostock_stock_basic
+                   WHERE source_symbol=ANY(%s)
+                     AND captured_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                   ORDER BY source_symbol, source_capture_id""",
+                (sorted(all_source_symbols), research_cutoff),
+            )
+            basic_rows = cursor.fetchall()
+        if capture_ids:
+            cursor.execute(
+                """SELECT capture_id, provider, range_start_session, range_end_session,
+                          price_coordinates, unit_contract_version
+                   FROM stock.source_captures
+                   WHERE capture_id=ANY(%s) AND range_end_session<=%s""",
+                (sorted(capture_ids), research_cutoff),
+            )
+            capture_by_id = {
+                int(r[0]): {
+                    "provider": r[1],
+                    "range_start_session": r[2],
+                    "range_end_session": r[3],
+                    "price_coordinates": list(r[4] or ()),
+                    "unit_contract_version": r[5],
+                }
+                for r in cursor.fetchall()
+            }
+        else:
+            capture_by_id = {}
+        trade_status_by_symbol_session = {}
+        for cap_id, session, symbol, _board, status in directory_rows:
+            capture = capture_by_id.get(cap_id) if type(cap_id) is int else None
+            if not _capture_covers(
+                capture,
+                start_session=session,
+                end_session=session,
+                require_qfq=False,
+            ):
+                continue
+            trade_status_by_symbol_session.setdefault(
+                (str(symbol), session), set()
+            ).add(str(status))
+
+        cursor.execute(
+            """SELECT observation_id, control_rank, control_entity_id, control_symbol,
+                      match_status, match_k, distance_num, distance_den, weight_num, weight_den
+               FROM stock.formal_m5_matched_controls
+               WHERE t0_session=%s
+               ORDER BY observation_id, control_rank""",
+            (t0_session,),
+        )
+        existing_control_rows = cursor.fetchall()
+        cursor.execute(
+            """SELECT target_key, horizon, benchmark_kind, benchmark_ref_id,
+                      endpoint_session,outcome_quality,reason_codes
+               FROM stock.formal_forward_benchmarks
+               WHERE t0_session=%s
+                 AND (endpoint_session IS NULL OR endpoint_session<=%s)""",
+            (t0_session, research_cutoff),
+        )
+        existing_benchmark_rows = cursor.fetchall()
+        cursor.execute(
+            """SELECT observation_id,horizon,endpoint_session,outcome_quality,reason_codes,
+                      target_return_numerator,target_return_denominator,quote_age_sessions,
+                      terminal_value_numerator,terminal_value_denominator,terminal_value_quality
+               FROM stock.formal_forward_target_outcomes
+               WHERE t0_session=%s
+                 AND (endpoint_session IS NULL OR endpoint_session<=%s)""",
+            (t0_session, research_cutoff),
+        )
+        existing_target_rows = cursor.fetchall()
+        cursor.execute(
+            """SELECT o.observation_id,o.horizon,o.variant,o.outcome_quality,o.reason_codes
+               FROM stock.formal_m5_control_outcomes o
+               JOIN stock.formal_research_observations ob ON ob.id=o.observation_id
+               WHERE ob.t0_session=%s AND o.horizon=ANY(%s::smallint[])""",
+            (t0_session, sorted(due_horizons)),
+        )
+        existing_m5_outcome_rows = cursor.fetchall()
+        t0_stock_entity_ids = sorted(
+            {str(row[1]) for row in evaluation_rows if row[1] is not None}
+        )
+        later_evaluation_rows: list[tuple[Any, ...]] = []
+        if all_path_sessions and t0_stock_entity_ids:
+            cursor.execute(
+                """SELECT rule_id,entity_id,target_session,state
                    FROM stock.formal_cohort_evaluations
-                   WHERE target_session=ANY(%s) AND state='TRUE'
-                   GROUP BY 1, 2""",
-                (later_sessions,),
+                   WHERE target_session=ANY(%s::date[]) AND entity_type='STOCK'
+                     AND rule_id=ANY(%s::text[]) AND entity_id=ANY(%s::text[])
+                   ORDER BY rule_id,entity_id,target_session""",
+                (
+                    list(all_path_sessions),
+                    sorted(FORMAL_STOCK_RULES),
+                    t0_stock_entity_ids,
+                ),
             )
-            for r_id, e_id, m_date in cursor.fetchall():
-                later_matches[(r_id, e_id)] = m_date
+            later_evaluation_rows = cursor.fetchall()
 
-    # 组织 M5 候选池与市场基准成员
-    m5_pool_by_rule: dict[str, list[M5Candidate]] = {}
-    market_eligible_syms: set[str] = set()
-    known_universe_syms: set[str] = set()
-    for row in eval_pool_rows:
-        (
-            r_id,
-            e_id,
-            sym,
-            board,
-            is_st,
-            u_status,
-            st,
-            safety_st,
-            q_close,
-            q_qual,
-            q_cap,
-            pos_n,
-            pos_d,
-            amt_n,
-            amt_d,
-            rps20_ex,
-        ) = row
-        if u_status in ("ELIGIBLE", "EXCLUDED") and sym:
-            known_universe_syms.add(sym)
-        if (
-            u_status == "ELIGIBLE"
-            and safety_st == "TRUE"
-            and q_qual == "OBSERVED"
-            and q_close is not None
-        ):
-            market_eligible_syms.add(sym)
-        rps_val = Fraction(str(rps20_ex)) if rps20_ex is not None else None
-        cand = M5Candidate(
-            entity_id=e_id,
-            source_symbol=sym or "",
-            rule_state=st,
-            safety_gate_passed=(safety_st == "TRUE") if safety_st is not None else None,
-            board_type=board,
-            is_st=is_st,
-            industry_id=sym_to_ind.get(sym or ""),
-            p0=Fraction(str(q_close))
-            if q_close is not None and q_qual == "OBSERVED"
-            else None,
-            rps20=rps_val,
-            pos60=_to_fraction(pos_n, pos_d),
-            amt20=_to_fraction(amt_n, amt_d),
-        )
-        m5_pool_by_rule.setdefault(r_id, []).append(cand)
+    skip_benchmark_keys = {
+        (str(row[0]), int(row[1]), str(row[2]))
+        for row in existing_benchmark_rows
+        if due_horizons.get(int(row[1])) == row[4]
+        and _output_is_complete(row[5], row[6])
+    }
+    skip_target_keys = {
+        (int(row[0]), int(row[1]))
+        for row in existing_target_rows
+        if due_horizons.get(int(row[1])) == row[2]
+        and _output_is_complete(row[3], row[4])
+    }
+    skip_m5_keys = {
+        (int(row[0]), int(row[1]), str(row[2]))
+        for row in existing_m5_outcome_rows
+        if _output_is_complete(row[3], row[4])
+    }
+    skip_benchmark_not_due_keys = {
+        (str(row[0]), int(row[1]), str(row[2]))
+        for row in existing_benchmark_rows
+        if due_horizons.get(int(row[1])) is None
+        and row[4] is None
+        and row[5] == "NOT_DUE"
+    }
+    skip_target_not_due_keys = {
+        (int(row[0]), int(row[1]))
+        for row in existing_target_rows
+        if due_horizons.get(int(row[1])) is None
+        and row[2] is None
+        and row[3] == "NOT_DUE"
+    }
+    existing_target_by_key = {
+        (int(row[0]), int(row[1])): row for row in existing_target_rows
+    }
 
-    benchmark_rows: list[tuple[Any, ...]] = []
-    control_rows: list[tuple[Any, ...]] = []
-    outcome_rows: list[tuple[Any, ...]] = []
+    later_state_by_key: dict[tuple[str, str], dict[date, str]] = {}
+    for rule_id, entity_id, target_session, state in later_evaluation_rows:
+        later_state_by_key.setdefault((str(rule_id), str(entity_id)), {})[
+            target_session
+        ] = str(state)
 
-    # 计算市场基准（所有股票共享同一市场固定篮子）
-    mkt_ok, mkt_cov, mkt_err = evaluate_market_benchmark_eligibility(
-        known_research_universe_count=len(known_universe_syms),
-        eligible_basket_count=len(market_eligible_syms),
-    )
-    mkt_weights = (
-        {
-            s: Fraction(1, len(market_eligible_syms))
-            for s in sorted(market_eligible_syms)
+    # 把全体T0评价按证券聚合；只有所有正式股票规则均给出相同总体成员，才把分母视为闭合。
+    eval_by_rule_entity: dict[tuple[str, str], dict[str, Any]] = {}
+    eval_entities_by_symbol: dict[str, set[str]] = {}
+    eval_universe_by_symbol: dict[str, set[str]] = {}
+    rule_symbols: dict[str, set[str]] = {}
+    for r in evaluation_rows:
+        rule_id, entity_id, symbol, board, is_st, u_status, state, safety = r[:8]
+        if not symbol:
+            continue
+        symbol = str(symbol)
+        entity_id = str(entity_id)
+        eval_entities_by_symbol.setdefault(symbol, set()).add(entity_id)
+        eval_universe_by_symbol.setdefault(symbol, set()).add(str(u_status))
+        if u_status == "ELIGIBLE":
+            rule_symbols.setdefault(str(rule_id), set()).add(symbol)
+        pos = _to_fraction(r[8], r[9]) if r[10] == "OBSERVED" else None
+        amount = _to_fraction(r[11], r[12]) if r[13] == "OBSERVED" else None
+        rps = _fraction_value(r[14]) if r[15] == "OBSERVED" else None
+        key = (str(rule_id), entity_id)
+        candidate = {
+            "rule_id": str(rule_id),
+            "entity_id": entity_id,
+            "source_symbol": symbol,
+            "board_type": str(board) if board is not None else None,
+            "is_st": is_st,
+            "universe_status": str(u_status),
+            "state": str(state),
+            "safety_state": str(safety) if safety is not None else None,
+            "pos60": pos,
+            "amt20": amount,
+            "rps20": rps,
         }
-        if mkt_ok
-        else {}
+        old = eval_by_rule_entity.get(key)
+        if old is None:
+            eval_by_rule_entity[key] = candidate
+        elif old != candidate:
+            # 同一业务键出现冲突时，保留总体记录，但清空有冲突的匹配输入。
+            for field in (
+                "board_type",
+                "is_st",
+                "safety_state",
+                "pos60",
+                "amt20",
+                "rps20",
+            ):
+                if old.get(field) != candidate.get(field):
+                    old[field] = None
+            old["state"] = (
+                "UNKNOWN"
+                if old.get("state") != candidate.get("state")
+                else old["state"]
+            )
+
+    entity_by_symbol: dict[str, str] = {}
+    identity_conflicts: set[str] = set()
+    for symbol, entities in eval_entities_by_symbol.items():
+        if len(entities) != 1 or eval_universe_by_symbol.get(symbol) != {"ELIGIBLE"}:
+            identity_conflicts.add(symbol)
+            continue
+        entity = next(iter(entities))
+        if entity.startswith("UNMAPPED:"):
+            identity_conflicts.add(symbol)
+        else:
+            # 只承接正式Cohort的稳定实体键；其现役缺证占位UNMAPPED不可用。
+            entity_by_symbol[symbol] = entity
+    industry_membership_maps: list[dict[str, set[str]]] = []
+    for snapshot_id in verified_snapshot_ids["INDUSTRY"]:
+        symbol_boards: dict[str, set[str]] = {}
+        for (
+            candidate_snapshot,
+            kind,
+            board_id,
+        ), symbols in members_by_snapshot_board.items():
+            if candidate_snapshot == snapshot_id and kind == "INDUSTRY":
+                for symbol in symbols:
+                    symbol_boards.setdefault(symbol, set()).add(board_id)
+        industry_membership_maps.append(symbol_boards)
+    verified_industry_by_symbol: dict[str, str] = {}
+    if industry_membership_maps and all(
+        mapping == industry_membership_maps[0]
+        for mapping in industry_membership_maps[1:]
+    ):
+        verified_industry_by_symbol = {
+            symbol: next(iter(board_ids))
+            for symbol, board_ids in industry_membership_maps[0].items()
+            if len(board_ids) == 1
+        }
+
+    basic_facts_by_symbol: dict[str, set[tuple[Any, ...]]] = {}
+    for symbol, listing_status, out_date, quality, pit_status in basic_rows:
+        basic_facts_by_symbol.setdefault(str(symbol), set()).add(
+            (str(listing_status), out_date, str(quality), str(pit_status))
+        )
+    delisting_facts_by_entity: dict[str, dict[str, Any]] = {}
+    for symbol, fact_set in basic_facts_by_symbol.items():
+        if len(fact_set) != 1 or symbol not in entity_by_symbol:
+            continue
+        listing_status, out_date, quality, pit_status = next(iter(fact_set))
+        if (
+            listing_status == "DELISTED"
+            and out_date is not None
+            and quality == "OBSERVED"
+        ):
+            delisting_facts_by_entity[entity_by_symbol[symbol]] = {
+                "out_date": out_date,
+                "pit_status": pit_status,
+            }
+
+    directory_by_capture: dict[int, dict[str, str]] = {}
+    trade_status_by_symbol_session: dict[tuple[str, date], set[str]] = {}
+    for cap_id, session, symbol, board, status in directory_rows:
+        if type(cap_id) is not int or cap_id <= 0 or not symbol:
+            continue
+        directory_by_capture.setdefault(cap_id, {})[str(symbol)] = str(board)
+        trade_status_by_symbol_session.setdefault((str(symbol), session), set()).add(
+            str(status)
+        )
+    verified_directory_sets: list[dict[str, str]] = []
+    for cap_id, board_map in directory_by_capture.items():
+        cap = capture_by_id.get(cap_id)
+        if not _capture_covers(
+            cap,
+            start_session=t0_session,
+            end_session=t0_session,
+            require_qfq=False,
+        ):
+            continue
+        # 同一BaoStock捕获的目标日目录，作为该会话在市范围事实。
+        verified_directory_sets.append(board_map)
+    directory_consistent = bool(verified_directory_sets) and all(
+        item == verified_directory_sets[0] for item in verified_directory_sets[1:]
+    )
+    research_universe = {
+        symbol
+        for symbol, board in (
+            verified_directory_sets[0].items() if directory_consistent else ()
+        )
+        if board in {"MAIN_BOARD", "GEM"}
+    }
+    formal_universe_symbols = {
+        symbol
+        for symbol, statuses in eval_universe_by_symbol.items()
+        if "ELIGIBLE" in statuses
+    }
+    all_stock_rules_complete = (
+        bool(FORMAL_STOCK_RULES)
+        and set(rule_symbols) >= set(FORMAL_STOCK_RULES)
+        and all(
+            rule_symbols.get(rule, set()) == research_universe
+            for rule in FORMAL_STOCK_RULES
+        )
+    )
+    universe_complete = (
+        directory_consistent
+        and bool(research_universe)
+        and formal_universe_symbols == research_universe
+        and all_stock_rules_complete
+        and not identity_conflicts.intersection(research_universe)
+        and all(symbol in entity_by_symbol for symbol in research_universe)
     )
 
+    price_info_by_symbol: dict[str, dict[str, Any]] = {}
+    all_price_symbols = {symbol for symbol, _session in qfq_rows_by_symbol_session}
+    all_price_symbols.update(research_universe)
+    for symbol in all_price_symbols:
+        price_info_by_symbol[symbol] = _t0_price_info(
+            source_symbol=symbol,
+            t0_session=t0_session,
+            qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
+            capture_by_id=capture_by_id,
+            trade_status_by_symbol_session=trade_status_by_symbol_session,
+        )
+
+    source_symbol_by_entity = {
+        entity_id: symbol for symbol, entity_id in entity_by_symbol.items()
+    }
+    rotation_rows_by_board: dict[tuple[str, str], dict[str, list[tuple[Any, ...]]]] = {}
+    rotation_numeric_id_by_key: dict[str, int] = {}
+    for row in rotation_basket_rows:
+        episode_id, episode_key, board_kind, board_id = row[:4]
+        key = str(episode_key)
+        rotation_rows_by_board.setdefault(
+            (str(board_kind), str(board_id)), {}
+        ).setdefault(key, []).append(row)
+        rotation_numeric_id_by_key[key] = int(episode_id)
+    rotation_members_by_key: dict[str, tuple[list[dict[str, Any]], list[str]]] = {}
+    for episode_key, episode_id in rotation_numeric_id_by_key.items():
+        rows = [
+            row
+            for board_episodes in rotation_rows_by_board.values()
+            for key, episode_rows in board_episodes.items()
+            if key == episode_key
+            for row in episode_rows
+        ]
+        members: list[dict[str, Any]] = []
+        reasons: list[str] = []
+        for row in rows:
+            member_entity = str(row[4])
+            symbol = source_symbol_by_entity.get(member_entity)
+            price = _fraction_value(row[6])
+            weight = _fraction_value(row[5])
+            info = price_info_by_symbol.get(symbol or {}, {})
+            if (
+                not symbol
+                or price is None
+                or weight is None
+                or weight <= 0
+                or info.get("p0_quality") != "OBSERVED"
+                or info.get("p0") != price
+            ):
+                reasons.append("R03_ROTATION_MEMBER_ID_OR_T0_PRICE_NOT_VERIFIED")
+                continue
+            members.append(
+                {
+                    "entity_id": member_entity,
+                    "source_symbol": symbol,
+                    **info,
+                    "weight": weight,
+                    "reason_codes": sorted(
+                        set(
+                            list(info.get("reason_codes") or ())
+                            + [
+                                "R03_T0_ROTATION_BASKET_MEMBERSHIP_NON_PIT_UNLESS_SOURCE_PROVES_PIT"
+                            ]
+                        )
+                    ),
+                }
+            )
+        if (
+            not members
+            or reasons
+            or sum((member["weight"] for member in members), Fraction(0)) != Fraction(1)
+        ):
+            rotation_members_by_key[episode_key] = (
+                [],
+                reasons or ["R03_ROTATION_FIXED_WEIGHTS_OR_MEMBERS_INCOMPLETE"],
+            )
+        else:
+            rotation_members_by_key[episode_key] = (members, [])
+
+    rotation_ref_by_observation: dict[int, tuple[str, list[str]]] = {}
+    for obs in obs_rows:
+        obs_id, rule_id, entity_type, entity_id = (
+            int(obs[0]),
+            str(obs[1]),
+            str(obs[2]),
+            str(obs[3]),
+        )
+        if entity_type not in {"INDUSTRY", "CONCEPT"} or not rule_id.startswith(
+            "ROTATION_"
+        ):
+            continue
+        board_id = entity_id.split(":", 1)[-1]
+        board_episodes = rotation_rows_by_board.get((entity_type, board_id), {})
+        try:
+            source_episode_id = int(str(obs[19])) if obs[19] is not None else None
+        except (TypeError, ValueError):
+            source_episode_id = None
+        source_episode_key = str(obs[20]) if obs[20] is not None else ""
+        matching_keys = [
+            key
+            for key in board_episodes
+            if key == source_episode_key
+            and rotation_numeric_id_by_key.get(key) == source_episode_id
+        ]
+        if len(matching_keys) != 1:
+            rotation_ref_by_observation[obs_id] = (
+                "ROTATION_UNRESOLVED",
+                ["T0_ROTATION_EPISODE_ID_MISSING_OR_AMBIGUOUS"],
+            )
+        else:
+            key = matching_keys[0]
+            rotation_ref_by_observation[obs_id] = (
+                f"ROTATION_EPISODE:{key}",
+                list(
+                    rotation_members_by_key.get(
+                        key, ([], ["R03_ROTATION_BASKET_MISSING"])
+                    )[1]
+                ),
+            )
+
+    safety_by_symbol: dict[str, str | None] = {}
+    for symbol in research_universe:
+        facts = {
+            row["safety_state"]
+            for row in eval_by_rule_entity.values()
+            if row["source_symbol"] == symbol and row["safety_state"] is not None
+        }
+        safety_by_symbol[symbol] = next(iter(facts)) if len(facts) == 1 else None
+
+    eligible_market_symbols = sorted(
+        symbol
+        for symbol in research_universe
+        if safety_by_symbol.get(symbol) == "TRUE"
+        and price_info_by_symbol.get(symbol, {}).get("p0_quality") == "OBSERVED"
+        and symbol in entity_by_symbol
+    )
+    market_ok, market_coverage, market_reason = evaluate_market_benchmark_eligibility(
+        known_research_universe_count=len(research_universe)
+        if universe_complete
+        else None,
+        eligible_basket_count=len(eligible_market_symbols),
+    )
+    market_member_rows = []
+    if eligible_market_symbols:
+        weight = Fraction(1, len(eligible_market_symbols))
+        for symbol in eligible_market_symbols:
+            info = price_info_by_symbol[symbol]
+            market_member_rows.append(
+                {
+                    "entity_id": entity_by_symbol[symbol],
+                    "source_symbol": symbol,
+                    **info,
+                    "weight": weight,
+                }
+            )
+
+    loo_industry_by_entity: dict[str, str | None] = {}
+    loo_concept_by_entity: dict[str, tuple[str | None, str, str | None]] = {}
+    for row in loo_rows:
+        (
+            target_entity,
+            board_kind,
+            primary_id,
+            support_id,
+            support_status,
+            _reason,
+            *_,
+        ) = row
+        if board_kind == "INDUSTRY":
+            loo_industry_by_entity[str(target_entity)] = (
+                str(primary_id) if primary_id is not None else None
+            )
+        elif board_kind == "CONCEPT":
+            loo_concept_by_entity[str(target_entity)] = (
+                str(support_id) if support_id is not None else None,
+                str(support_status),
+                str(_reason) if _reason is not None else None,
+            )
+    verified_industry_by_entity = {
+        entity_id: verified_industry_by_symbol[symbol]
+        for symbol, entity_id in entity_by_symbol.items()
+        if symbol in verified_industry_by_symbol
+        and loo_industry_by_entity.get(entity_id) == verified_industry_by_symbol[symbol]
+    }
+    concept_quality_by_entity: dict[str, tuple[str | None, str | None]] = {}
+    for (
+        target_entity,
+        _board_kind,
+        support_id,
+        status,
+        expected_count,
+        actual_count,
+        selected_count,
+        selected_id,
+    ) in loo_concept_quality_rows:
+        if (
+            expected_count is None
+            or int(expected_count) != int(actual_count or 0)
+            or (
+                status == "SELECTED"
+                and (
+                    int(selected_count or 0) != 1 or str(selected_id) != str(support_id)
+                )
+            )
+        ):
+            concept_quality_by_entity[str(target_entity)] = (
+                None,
+                "T0_LOO_CANDIDATE_SET_INCOMPLETE_OR_CONFLICTED",
+            )
+        elif status == "SELECTED" and support_id is not None:
+            concept_quality_by_entity[str(target_entity)] = (str(support_id), None)
+        elif status == "NA":
+            concept_quality_by_entity[str(target_entity)] = (
+                None,
+                "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT",
+            )
+        else:
+            concept_quality_by_entity[str(target_entity)] = (
+                None,
+                "T0_LOO_SUPPORT_CONCEPT_UNKNOWN",
+            )
+
+    tdx_member_cache: dict[tuple[str, str], tuple[list[dict[str, Any]], list[str]]] = {}
+    groups_to_freeze: dict[tuple[str, str], tuple[list[dict[str, Any]], list[str]]] = {}
+    groups_to_freeze[("MARKET", _MARKET_REF)] = (
+        market_member_rows,
+        [] if universe_complete else ["T0_RESEARCH_UNIVERSE_INCOMPLETE"],
+    )
+    market_p0_by_entity = {
+        str(member["entity_id"]): member for member in market_member_rows
+    }
+
+    def tdx_group(board_kind: str, board_id: str, prefix: str):
+        key = (board_kind, board_id)
+        if key not in tdx_member_cache:
+            tdx_member_cache[key] = _members_for_tdx_board(
+                board_kind=board_kind,
+                board_id=board_id,
+                members_by_snapshot_board=members_by_snapshot_board,
+                verified_snapshots_by_kind=verified_snapshot_ids,
+                source_to_entity=entity_by_symbol,
+                price_info_by_symbol=price_info_by_symbol,
+                reason_prefix=prefix,
+            )
+        return tdx_member_cache[key]
+
+    # 仅在精确T0有效且来源可用时间已核验的TDX快照存在时，生成行业/概念固定篮子。
     for obs in obs_rows:
         (
             obs_id,
             rule_id,
             entity_type,
             entity_id,
-            sym,
-            enr_kind,
+            symbol,
+            enrollment_kind,
             p0_n,
             p0_d,
-            coord_id,
+            obs_coord,
             rps_n,
             rps_d,
             pos_n,
             pos_d,
             amt_n,
             amt_d,
-            ind_id,
+            industry_id,
             board_type,
             is_st,
             safety_ok,
-        ) = obs
-        if enr_kind not in (
-            "ENTRY",
-            "DAILY_LANDMARK",
-            "REENTRY",
-            "FIRST_OBSERVED_LEFT_CENSORED",
-        ):
-            continue
-        t_cand = M5Candidate(
-            entity_id=entity_id,
-            source_symbol=sym or "",
-            rule_state="TRUE",
-            safety_gate_passed=safety_ok,
-            board_type=board_type,
-            is_st=is_st,
-            industry_id=ind_id or sym_to_ind.get(sym or ""),
-            p0=_to_fraction(p0_n, p0_d),
-            rps20=_to_fraction(rps_n, rps_d),
-            pos60=_to_fraction(pos_n, pos_d),
-            amt20=_to_fraction(amt_n, amt_d),
-        )
-        m5_res = match_m5_controls_for_t0(t_cand, m5_pool_by_rule.get(rule_id, ()))
-        if not m5_res["controls"]:
-            control_rows.append(
-                (
-                    obs_id,
-                    t0_session,
-                    rule_id,
-                    entity_id,
-                    0,
-                    "NONE",
-                    "NONE",
-                    m5_res["match_status"],
-                    0,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            )
-        else:
-            for c in m5_res["controls"]:
-                w = c["weight"]
-                d = c["distance"]
-                control_rows.append(
-                    (
-                        obs_id,
-                        t0_session,
-                        rule_id,
-                        entity_id,
-                        c["rank"],
-                        c["entity_id"],
-                        c["source_symbol"],
-                        m5_res["match_status"],
-                        m5_res["match_k"],
-                        d.numerator,
-                        d.denominator,
-                        w.numerator if w is not None else None,
-                        w.denominator if w is not None else None,
-                    )
-                )
-
-        # 为该观察的到期期限计算 M5 ITT / CLEAN_SENSITIVITY 以及 MARKET 基准
-        for h, ep_day in due_horizons:
-            path_days = tuple(sessions[t0_idx + 1 : t0_idx + h + 1])
-            target_r: Fraction | None = None
-            if sym:
-                t0_item = closes_by_sym_sess.get(sym, {}).get(t0_session)
-                ep_item = closes_by_sym_sess.get(sym, {}).get(ep_day)
-                if (
-                    t0_item
-                    and ep_item
-                    and t0_item[0]
-                    and ep_item[0]
-                    and t0_item[2] == "OBSERVED"
-                    and ep_item[2] == "OBSERVED"
-                    and t0_item[1] == ep_item[1]
-                ):
-                    target_r = ep_item[0] / t0_item[0] - 1
-
-            # MARKET 基准
-            if mkt_ok:
-                mkt_path = compute_fixed_basket_path(
-                    member_weights=mkt_weights,
-                    closes_by_symbol_session=closes_by_sym_sess,
-                    t0_session=t0_session,
-                    path_sessions=path_days,
-                )
-                b_ret = mkt_path["endpoint_return"]
-                rel_ret = (
-                    (target_r - b_ret)
-                    if (target_r is not None and b_ret is not None)
-                    else None
-                )
-                benchmark_rows.append(
-                    (
-                        t0_session,
-                        f"OBS:{obs_id}",
-                        h,
-                        "MARKET",
-                        "MARKET_UNIVERSE",
-                        ep_day,
-                        mkt_path["basket_member_count"],
-                        mkt_path["evaluable_member_count"],
-                        mkt_cov.numerator if mkt_cov else None,
-                        mkt_cov.denominator if mkt_cov else None,
-                        b_ret.numerator if b_ret is not None else None,
-                        b_ret.denominator if b_ret is not None else None,
-                        rel_ret.numerator if rel_ret is not None else None,
-                        rel_ret.denominator if rel_ret is not None else None,
-                        mkt_path["mfe_close"].numerator
-                        if mkt_path["mfe_close"] is not None
-                        else None,
-                        mkt_path["mfe_close"].denominator
-                        if mkt_path["mfe_close"] is not None
-                        else None,
-                        mkt_path["mae_close"].numerator
-                        if mkt_path["mae_close"] is not None
-                        else None,
-                        mkt_path["mae_close"].denominator
-                        if mkt_path["mae_close"] is not None
-                        else None,
-                        mkt_path["mdd_close"].numerator
-                        if mkt_path["mdd_close"] is not None
-                        else None,
-                        mkt_path["mdd_close"].denominator
-                        if mkt_path["mdd_close"] is not None
-                        else None,
-                        mkt_path["outcome_quality"],
-                        mkt_path["reason_codes"],
-                    )
-                )
-            else:
-                benchmark_rows.append(
-                    (
-                        t0_session,
-                        f"OBS:{obs_id}",
-                        h,
-                        "MARKET",
-                        "MARKET_UNIVERSE",
-                        ep_day,
-                        len(market_eligible_syms),
-                        0,
-                        mkt_cov.numerator if mkt_cov else None,
-                        mkt_cov.denominator if mkt_cov else None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        "UNKNOWN",
-                        [mkt_err or "MARKET_BENCHMARK_UNKNOWN"],
-                    )
-                )
-
-            # M5 ITT & CLEAN_SENSITIVITY
-            if m5_res["match_status"] != "MATCHED":
-                for variant in ("ITT", "CLEAN_SENSITIVITY"):
-                    outcome_rows.append(
-                        (
-                            obs_id,
-                            h,
-                            variant,
-                            m5_res["match_status"],
-                            m5_res["match_k"],
-                            None,
-                            None,
-                            None,
-                            None,
-                            "UNKNOWN",
-                            [m5_res["reason"] or "M5_NOT_MATCHED"],
-                        )
-                    )
-            else:
-                itt_weights = {
-                    c["source_symbol"]: c["weight"]
-                    for c in m5_res["controls"]
-                    if c["weight"] is not None
-                }
-                itt_path = compute_fixed_basket_path(
-                    member_weights=itt_weights,
-                    closes_by_symbol_session=closes_by_sym_sess,
-                    t0_session=t0_session,
-                    path_sessions=path_days,
-                )
-                c_ret = itt_path["endpoint_return"]
-                ex_ret = (
-                    (target_r - c_ret)
-                    if (target_r is not None and c_ret is not None)
-                    else None
-                )
-                outcome_rows.append(
-                    (
-                        obs_id,
-                        h,
-                        "ITT",
-                        "MATCHED",
-                        m5_res["match_k"],
-                        c_ret.numerator if c_ret is not None else None,
-                        c_ret.denominator if c_ret is not None else None,
-                        ex_ret.numerator if ex_ret is not None else None,
-                        ex_ret.denominator if ex_ret is not None else None,
-                        itt_path["outcome_quality"],
-                        itt_path["reason_codes"],
-                    )
-                )
-
-                clean_controls = [
-                    c
-                    for c in m5_res["controls"]
-                    if not (
-                        (rule_id, c["entity_id"]) in later_matches
-                        and later_matches[(rule_id, c["entity_id"])] <= ep_day
-                    )
-                ]
-                if not clean_controls:
-                    outcome_rows.append(
-                        (
-                            obs_id,
-                            h,
-                            "CLEAN_SENSITIVITY",
-                            "MATCHED",
-                            0,
-                            None,
-                            None,
-                            None,
-                            None,
-                            "UNKNOWN",
-                            ["ALL_CONTROLS_CONVERTED_TO_MATCH"],
-                        )
-                    )
+            episode_id,
+            event_id,
+        ) = obs[:21]
+        if entity_type == "STOCK":
+            ref = str(industry_id) if industry_id else "UNRESOLVED"
+            key = ("PRIMARY_INDUSTRY", ref)
+            if key not in groups_to_freeze:
+                if not industry_id:
+                    groups_to_freeze[key] = ([], ["T0_PRIMARY_INDUSTRY_UNKNOWN"])
                 else:
-                    clean_weights = {
-                        c["source_symbol"]: Fraction(1, len(clean_controls))
-                        for c in clean_controls
-                    }
-                    clean_path = compute_fixed_basket_path(
-                        member_weights=clean_weights,
-                        closes_by_symbol_session=closes_by_sym_sess,
-                        t0_session=t0_session,
-                        path_sessions=path_days,
+                    members, reasons = tdx_group(
+                        "INDUSTRY", str(industry_id), "PRIMARY_INDUSTRY"
                     )
-                    cc_ret = clean_path["endpoint_return"]
-                    cex_ret = (
-                        (target_r - cc_ret)
-                        if (target_r is not None and cc_ret is not None)
-                        else None
+                    groups_to_freeze[key] = (members, reasons)
+            support_id, support_status, support_reason = loo_concept_by_entity.get(
+                str(entity_id), (None, "UNKNOWN", "T0_LOO_SUPPORT_CONCEPT_FACT_MISSING")
+            )
+            selected_id, quality_reason = concept_quality_by_entity.get(
+                str(entity_id), (None, "T0_LOO_CANDIDATE_SET_MISSING")
+            )
+            if (
+                support_status == "SELECTED"
+                and support_id
+                and selected_id == support_id
+                and not quality_reason
+            ):
+                support_key = ("SUPPORT_CONCEPT", str(support_id))
+                if support_key not in groups_to_freeze:
+                    members, reasons = tdx_group(
+                        "CONCEPT", str(support_id), "SUPPORT_CONCEPT"
                     )
-                    outcome_rows.append(
-                        (
-                            obs_id,
-                            h,
-                            "CLEAN_SENSITIVITY",
-                            "MATCHED",
-                            len(clean_controls),
-                            cc_ret.numerator if cc_ret is not None else None,
-                            cc_ret.denominator if cc_ret is not None else None,
-                            cex_ret.numerator if cex_ret is not None else None,
-                            cex_ret.denominator if cex_ret is not None else None,
-                            clean_path["outcome_quality"],
-                            clean_path["reason_codes"],
+                    groups_to_freeze[support_key] = (members, reasons)
+            elif ("SUPPORT_CONCEPT", "UNRESOLVED") not in groups_to_freeze:
+                groups_to_freeze[("SUPPORT_CONCEPT", "UNRESOLVED")] = (
+                    [],
+                    [
+                        quality_reason
+                        or support_reason
+                        or "T0_SUPPORT_CONCEPT_NOT_SELECTED_OR_UNKNOWN"
+                    ],
+                )
+        elif entity_type in {"INDUSTRY", "CONCEPT"}:
+            if str(rule_id).startswith("ROTATION_"):
+                rotation_ref, rotation_reasons = rotation_ref_by_observation.get(
+                    int(obs_id),
+                    (
+                        "ROTATION_UNRESOLVED",
+                        ["T0_ROTATION_EPISODE_ID_MISSING_OR_AMBIGUOUS"],
+                    ),
+                )
+                key = ("SELF_BASKET", rotation_ref)
+                if key not in groups_to_freeze:
+                    if rotation_ref.startswith("ROTATION_EPISODE:"):
+                        episode_key = rotation_ref.split(":", 1)[1]
+                        members, reasons = rotation_members_by_key.get(
+                            episode_key, ([], ["R03_ROTATION_BASKET_MISSING"])
                         )
-                    )
+                        groups_to_freeze[key] = (members, reasons)
+                    else:
+                        groups_to_freeze[key] = ([], list(rotation_reasons))
+            else:
+                board_kind = str(entity_type)
+                board_id = str(entity_id).split(":", 1)[-1]
+                key = ("SELF_BASKET", f"{board_kind}:{board_id}")
+                if key not in groups_to_freeze:
+                    members, reasons = tdx_group(board_kind, board_id, "SELF_BASKET")
+                    groups_to_freeze[key] = (members, reasons)
 
-    obs_ids = [int(o[0]) for o in obs_rows]
-    target_keys = [f"OBS:{oid}" for oid in obs_ids]
     with _transaction(config, write=True, statement_timeout_ms=30000) as (
         _,
         cursor,
         _,
     ):
-        cursor.execute(
-            "DELETE FROM stock.formal_forward_benchmarks WHERE t0_session=%s AND target_key=ANY(%s)",
-            (t0_session, target_keys),
+        existing_members = _read_frozen_members(cursor, t0_session=t0_session)
+        unknown_markers = _existing_unknown_freeze_markers(
+            cursor, t0_session=t0_session
         )
+        members_frozen = 0
+        for (kind, ref_id), (members, freeze_reasons) in groups_to_freeze.items():
+            if existing_members.get((kind, ref_id)):
+                continue
+            if (kind, ref_id) in unknown_markers:
+                continue
+            if not members or freeze_reasons:
+                continue
+            rows_to_insert = []
+            for member in members:
+                p0_num, p0_den = _pair(member.get("p0"))
+                weight_num, weight_den = _pair(member["weight"])
+                rows_to_insert.append(
+                    (
+                        t0_session,
+                        kind,
+                        ref_id,
+                        str(member["entity_id"]),
+                        str(member["source_symbol"]),
+                        p0_num,
+                        p0_den,
+                        str(member.get("p0_quality") or "UNKNOWN"),
+                        member.get("coordinate_id"),
+                        str(member.get("coordinate_quality") or "UNKNOWN"),
+                        member.get("price_source_capture_id"),
+                        weight_num,
+                        weight_den,
+                        list(member.get("reason_codes") or ()),
+                    )
+                )
+            if rows_to_insert:
+                cursor.executemany(
+                    """INSERT INTO stock.formal_forward_benchmark_members (
+                        t0_session, benchmark_kind, benchmark_ref_id, member_entity_id,
+                        source_symbol, t0_p0_numerator, t0_p0_denominator,
+                        t0_p0_quality, coordinate_id, coordinate_quality,
+                        price_source_capture_id, weight_numerator, weight_denominator,
+                        reason_codes
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (t0_session,benchmark_kind,benchmark_ref_id,member_entity_id)
+                    DO NOTHING""",
+                    rows_to_insert,
+                )
+                members_frozen += len(rows_to_insert)
+        frozen_members = _read_frozen_members(cursor, t0_session=t0_session)
+        frozen_market_members = frozen_members.get(("MARKET", _MARKET_REF), [])
+        market_p0_by_entity = {
+            str(member["entity_id"]): member for member in frozen_market_members
+        }
+
+        # 若某基准T0集合没有任何合法成员行，summary中的该原因码充当“已冻结未知”事实，防止后续到期重选成员。
+        target_specs: dict[int, list[tuple[str, str, list[str]]]] = {}
+        for obs in obs_rows:
+            obs_id, _rule_id, entity_type, entity_id, _symbol = obs[:5]
+            specs: list[tuple[str, str, list[str]]] = []
+            if entity_type == "STOCK":
+                specs.append(
+                    (
+                        "MARKET",
+                        _MARKET_REF,
+                        []
+                        if universe_complete and market_reason is None
+                        else [market_reason or "T0_RESEARCH_UNIVERSE_INCOMPLETE"],
+                    )
+                )
+                industry = str(obs[15]) if obs[15] else "UNRESOLVED"
+                industry_reasons = groups_to_freeze.get(
+                    ("PRIMARY_INDUSTRY", industry),
+                    ([], ["T0_PRIMARY_INDUSTRY_UNKNOWN"]),
+                )[1]
+                if (
+                    industry != "UNRESOLVED"
+                    and verified_industry_by_entity.get(str(entity_id)) != industry
+                ):
+                    industry_reasons = list(industry_reasons) + [
+                        "T0_PRIMARY_INDUSTRY_LOO_FACT_MISSING_OR_CONFLICTED"
+                    ]
+                specs.append(("PRIMARY_INDUSTRY", industry, list(industry_reasons)))
+                support_id, support_status, support_reason = loo_concept_by_entity.get(
+                    str(entity_id),
+                    (None, "UNKNOWN", "T0_LOO_SUPPORT_CONCEPT_FACT_MISSING"),
+                )
+                selected_id, quality_reason = concept_quality_by_entity.get(
+                    str(entity_id), (None, "T0_LOO_CANDIDATE_SET_MISSING")
+                )
+                if (
+                    support_status == "SELECTED"
+                    and support_id
+                    and selected_id == support_id
+                    and not quality_reason
+                ):
+                    ref = str(support_id)
+                    reasons = groups_to_freeze.get(
+                        ("SUPPORT_CONCEPT", ref),
+                        ([], ["SUPPORT_CONCEPT_T0_MEMBERSHIP_UNKNOWN"]),
+                    )[1]
+                else:
+                    ref = "UNRESOLVED"
+                    reasons = [
+                        quality_reason
+                        or support_reason
+                        or "T0_SUPPORT_CONCEPT_NOT_SELECTED_OR_UNKNOWN"
+                    ]
+                specs.append(("SUPPORT_CONCEPT", ref, list(reasons)))
+            elif entity_type in {"INDUSTRY", "CONCEPT"}:
+                if str(_rule_id).startswith("ROTATION_"):
+                    ref, rotation_reasons = rotation_ref_by_observation.get(
+                        int(obs_id),
+                        (
+                            "ROTATION_UNRESOLVED",
+                            ["T0_ROTATION_EPISODE_ID_MISSING_OR_AMBIGUOUS"],
+                        ),
+                    )
+                    reasons = groups_to_freeze.get(
+                        ("SELF_BASKET", ref), ([], list(rotation_reasons))
+                    )[1]
+                else:
+                    ref = f"{entity_type}:{str(entity_id).split(':', 1)[-1]}"
+                    reasons = groups_to_freeze.get(
+                        ("SELF_BASKET", ref),
+                        ([], ["SELF_BASKET_T0_MEMBERSHIP_UNKNOWN"]),
+                    )[1]
+                specs.append(("SELF_BASKET", ref, list(reasons)))
+            target_specs[int(obs_id)] = specs
+
+        control_by_observation: dict[int, list[tuple[Any, ...]]] = {}
+        for row in existing_control_rows:
+            control_by_observation.setdefault(int(row[0]), []).append(row[1:])
+        controls_inserted = 0
+        m5_match_reason_by_observation: dict[int, str] = {}
+        for obs in obs_rows:
+            obs_id = int(obs[0])
+            if obs[2] != "STOCK":
+                continue
+            if control_by_observation.get(obs_id):
+                continue
+            rule_id = str(obs[1])
+            entity_id = str(obs[3])
+            symbol = str(obs[4] or "")
+            obs_p0 = _to_fraction(obs[6], obs[7])
+            t0_industry = str(obs[15]) if obs[15] is not None else None
+            target = M5Candidate(
+                entity_id=entity_id,
+                source_symbol=symbol,
+                rule_state="TRUE",
+                safety_gate_passed=obs[18]
+                if obs[29] == "OBSERVED" and obs[30] == "OBSERVED"
+                else None,
+                board_type=str(obs[16])
+                if obs[27] == "OBSERVED" and obs[16] is not None
+                else None,
+                is_st=obs[17] if obs[28] == "OBSERVED" else None,
+                industry_id=t0_industry
+                if (
+                    obs[26] in {"OBSERVED", "NON_PIT"}
+                    and verified_industry_by_entity.get(entity_id) == t0_industry
+                )
+                else None,
+                p0=obs_p0 if obs[21] == "OBSERVED" else None,
+                rps20=_to_fraction(obs[9], obs[10]) if obs[23] == "OBSERVED" else None,
+                pos60=_to_fraction(obs[11], obs[12]) if obs[24] == "OBSERVED" else None,
+                amt20=_to_fraction(obs[13], obs[14]) if obs[25] == "OBSERVED" else None,
+            )
+            pool: list[M5Candidate] = []
+            for candidate in eval_by_rule_entity.values():
+                if candidate["rule_id"] != rule_id:
+                    continue
+                if candidate["universe_status"] != "ELIGIBLE":
+                    continue
+                sym = candidate["source_symbol"]
+                if entity_by_symbol.get(sym) != candidate["entity_id"]:
+                    continue
+                market_member = market_p0_by_entity.get(candidate["entity_id"])
+                pinfo = price_info_by_symbol.get(sym, {})
+                pool.append(
+                    M5Candidate(
+                        entity_id=candidate["entity_id"],
+                        source_symbol=sym,
+                        rule_state=candidate["state"],
+                        safety_gate_passed=(
+                            True
+                            if candidate["safety_state"] == "TRUE"
+                            else False
+                            if candidate["safety_state"] == "FALSE"
+                            else None
+                        ),
+                        board_type=candidate["board_type"],
+                        is_st=candidate["is_st"],
+                        industry_id=verified_industry_by_entity.get(
+                            candidate["entity_id"]
+                        ),
+                        p0=(market_member or pinfo).get("p0"),
+                        rps20=candidate["rps20"],
+                        pos60=candidate["pos60"],
+                        amt20=candidate["amt20"],
+                    )
+                )
+            if not universe_complete:
+                match = {
+                    "match_status": "UNKNOWN",
+                    "match_k": 0,
+                    "controls": [],
+                    "reason": "M5_RESEARCH_UNIVERSE_OR_RULE_KEYS_INCOMPLETE",
+                }
+            elif any(
+                _candidate_m5_state_is_unknown(target, candidate) for candidate in pool
+            ):
+                match = {
+                    "match_status": "UNKNOWN",
+                    "match_k": 0,
+                    "controls": [],
+                    "reason": "M5_POTENTIAL_CONTROL_HAS_UNKNOWN_REQUIRED_FACT",
+                }
+            else:
+                match = match_m5_controls_for_t0(target, pool)
+            if match.get("reason"):
+                m5_match_reason_by_observation[obs_id] = str(match["reason"])
+            member_controls = (
+                match["controls"] if match["match_status"] == "MATCHED" else []
+            )
+            control_rows_to_insert = []
+            for item in member_controls:
+                weight = item["weight"]
+                distance = item["distance"]
+                control_rows_to_insert.append(
+                    (
+                        obs_id,
+                        t0_session,
+                        rule_id,
+                        entity_id,
+                        int(item["rank"]),
+                        str(item["entity_id"]),
+                        str(item["source_symbol"]),
+                        str(match["match_status"]),
+                        int(match["match_k"]),
+                        distance.numerator,
+                        distance.denominator,
+                        weight.numerator,
+                        weight.denominator,
+                    )
+                )
+            if not control_rows_to_insert:
+                control_rows_to_insert.append(
+                    (
+                        obs_id,
+                        t0_session,
+                        rule_id,
+                        entity_id,
+                        0,
+                        None,
+                        None,
+                        str(match["match_status"]),
+                        int(match["match_k"]),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                )
+            cursor.executemany(
+                """INSERT INTO stock.formal_m5_matched_controls (
+                    observation_id,t0_session,rule_id,target_entity_id,control_rank,
+                    control_entity_id,control_symbol,match_status,match_k,
+                    distance_num,distance_den,weight_num,weight_den
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (observation_id,control_rank) DO NOTHING""",
+                control_rows_to_insert,
+            )
+            controls_inserted += len(control_rows_to_insert)
+
+        cursor.execute(
+            """SELECT observation_id,control_rank,control_entity_id,control_symbol,
+                      match_status,match_k,distance_num,distance_den,weight_num,weight_den
+               FROM stock.formal_m5_matched_controls
+               WHERE t0_session=%s
+               ORDER BY observation_id,control_rank""",
+            (t0_session,),
+        )
+        frozen_controls: dict[int, dict[str, Any]] = {}
+        for r in cursor.fetchall():
+            oid = int(r[0])
+            current = frozen_controls.setdefault(
+                oid,
+                {
+                    "match_status": str(r[4]),
+                    "match_k": int(r[5]),
+                    "row_statuses": {str(r[4])},
+                    "row_match_counts": {int(r[5])},
+                    "members": [],
+                },
+            )
+            current["row_statuses"].add(str(r[4]))
+            current["row_match_counts"].add(int(r[5]))
+            if int(r[1]) > 0 and r[2] is not None and r[3] is not None:
+                weight = _to_fraction(r[8], r[9])
+                current["members"].append(
+                    {
+                        "rank": int(r[1]),
+                        "entity_id": str(r[2]),
+                        "source_symbol": str(r[3]),
+                        "weight": weight,
+                    }
+                )
+        for control_fact in frozen_controls.values():
+            if control_fact["match_status"] != "MATCHED":
+                continue
+            members = control_fact["members"]
+            member_ids = {member["entity_id"] for member in members}
+            ranks = {member["rank"] for member in members}
+            weights = [member["weight"] for member in members]
+            if (
+                control_fact["match_k"] not in (3, 4, 5)
+                or len(members) != control_fact["match_k"]
+                or len(member_ids) != len(members)
+                or ranks != set(range(1, control_fact["match_k"] + 1))
+                or len(control_fact["row_statuses"]) != 1
+                or len(control_fact["row_match_counts"]) != 1
+                or any(weight is None for weight in weights)
+                or sum(weights, Fraction(0)) != Fraction(1)
+            ):
+                control_fact["match_status"] = "UNKNOWN"
+                control_fact["reason_codes"] = [
+                    "T0_FROZEN_M5_MEMBER_SET_OR_WEIGHT_CONFLICTED"
+                ]
+                control_fact["members"] = []
+
+        benchmark_rows: list[tuple[Any, ...]] = []
+        target_rows: list[tuple[Any, ...]] = []
+        m5_outcome_rows: list[tuple[Any, ...]] = []
+        basket_cache: dict[tuple[str, str, int], dict[str, Any]] = {}
+
+        for obs in obs_rows:
+            obs_id = int(obs[0])
+            entity_type = str(obs[2])
+            entity_id = str(obs[3])
+            symbol = str(obs[4] or "")
+            obs_p0 = _to_fraction(obs[6], obs[7])
+            raw_info = price_info_by_symbol.get(symbol, {})
+            target_member = market_p0_by_entity.get(entity_id)
+            if obs[21] != "OBSERVED" or (
+                target_member and obs_p0 != target_member.get("p0")
+            ):
+                target_member = None
+            if target_member is None:
+                target_member = {
+                    "entity_id": entity_id,
+                    "source_symbol": symbol,
+                    "p0": obs_p0,
+                    "p0_quality": (
+                        "OBSERVED"
+                        if obs[21] == "OBSERVED" and obs_p0 is not None
+                        else "UNKNOWN"
+                    ),
+                    "coordinate_id": raw_info.get("coordinate_id"),
+                    "coordinate_quality": raw_info.get("coordinate_quality", "UNKNOWN"),
+                    "weight": Fraction(1),
+                    "reason_codes": list(raw_info.get("reason_codes") or ()),
+                }
+                if obs_p0 is None or raw_info.get("p0") != obs_p0:
+                    target_member["p0_quality"] = "UNKNOWN"
+                    target_member["coordinate_id"] = None
+                    target_member["coordinate_quality"] = "UNKNOWN"
+                    target_member["reason_codes"] = [
+                        "OBSERVATION_P0_DIFFERS_FROM_VERIFIED_T0_RAW"
+                    ]
+
+            control_fact = frozen_controls.get(
+                obs_id, {"match_status": "UNKNOWN", "match_k": 0, "members": []}
+            )
+            for horizon in _FORWARD_HORIZONS:
+                endpoint_session = due_horizons.get(horizon)
+                target_key = (obs_id, horizon)
+                stored_target = existing_target_by_key.get(target_key)
+                path_sessions = (
+                    tuple(sessions[t0_idx + 1 : t0_idx + horizon + 1])
+                    if endpoint_session is not None
+                    else ()
+                )
+                if target_key in skip_target_keys and stored_target is not None:
+                    target_result = {
+                        "endpoint_session": stored_target[2],
+                        "return_value": _to_fraction(
+                            stored_target[5], stored_target[6]
+                        ),
+                        "quality": str(stored_target[3]),
+                        "quote_age_sessions": stored_target[7],
+                        "terminal_value": _to_fraction(
+                            stored_target[8], stored_target[9]
+                        ),
+                        "terminal_quality": str(stored_target[10]),
+                        "reason_codes": list(stored_target[4] or ()),
+                    }
+                elif endpoint_session is None:
+                    target_result = {
+                        "endpoint_session": None,
+                        "return_value": None,
+                        "quality": "NOT_DUE",
+                        "quote_age_sessions": None,
+                        "terminal_value": None,
+                        "terminal_quality": "NOT_APPLICABLE",
+                        "reason_codes": ["OFFICIAL_HORIZON_NOT_DUE"],
+                    }
+                elif entity_type == "STOCK":
+                    endpoint_result = _resolve_member_endpoint(
+                        member=target_member,
+                        t0_session=t0_session,
+                        endpoint_session=endpoint_session,
+                        path_sessions=path_sessions,
+                        all_sessions=sessions,
+                        qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
+                        capture_by_id=capture_by_id,
+                        trade_status_by_symbol_session=trade_status_by_symbol_session,
+                        terminal_value_fact=_terminal_fact_for_endpoint(
+                            entity_id=entity_id,
+                            endpoint_session=endpoint_session,
+                            supplied_facts=terminal_value_facts,
+                            delisting_facts_by_entity=delisting_facts_by_entity,
+                        ),
+                    )
+                    target_result = {
+                        "endpoint_session": endpoint_session,
+                        "return_value": endpoint_result.get("return_value"),
+                        "quality": endpoint_result.get("quality", "UNKNOWN"),
+                        "quote_age_sessions": endpoint_result.get("quote_age_sessions"),
+                        "terminal_value": endpoint_result.get("terminal_value"),
+                        "terminal_quality": endpoint_result.get(
+                            "terminal_quality", "NOT_APPLICABLE"
+                        ),
+                        "reason_codes": list(endpoint_result.get("reason_codes") or ()),
+                    }
+                else:
+                    target_result = {
+                        "endpoint_session": endpoint_session,
+                        "return_value": None,
+                        "quality": "UNKNOWN",
+                        "quote_age_sessions": None,
+                        "terminal_value": None,
+                        "terminal_quality": "NOT_APPLICABLE",
+                        "reason_codes": ["SECTOR_TARGET_HAS_NO_INDEPENDENT_QFQ_PRICE"],
+                    }
+                target_num, target_den = _pair(target_result.get("return_value"))
+                terminal_num, terminal_den = _pair(target_result.get("terminal_value"))
+                if entity_type == "STOCK" and (
+                    target_key not in skip_target_keys
+                    and target_key not in skip_target_not_due_keys
+                ):
+                    target_rows.append(
+                        (
+                            obs_id,
+                            t0_session,
+                            horizon,
+                            target_result.get("endpoint_session"),
+                            target_num,
+                            target_den,
+                            str(target_result.get("quality") or "UNKNOWN"),
+                            target_result.get("quote_age_sessions"),
+                            terminal_num,
+                            terminal_den,
+                            str(target_result.get("terminal_quality") or "UNKNOWN"),
+                            list(target_result.get("reason_codes") or ()),
+                        )
+                    )
+
+                for kind, ref_id, spec_reasons in target_specs.get(obs_id, ()):
+                    group_key = (kind, ref_id)
+                    group_members = frozen_members.get(group_key, [])
+                    freeze_reasons = list(spec_reasons)
+                    if not group_members:
+                        freeze_reasons.append(_T0_FIXED_UNKNOWN)
+                    if kind == "MARKET" and not (
+                        universe_complete and market_reason is None
+                    ):
+                        freeze_reasons = list(freeze_reasons) + [
+                            market_reason or "T0_RESEARCH_UNIVERSE_INCOMPLETE"
+                        ]
+                        if universe_complete and market_reason in {
+                            "MARKET_BENCHMARK_UNDER_MIN_MEMBERS_2",
+                            "MARKET_BENCHMARK_COVERAGE_BELOW_0_8",
+                        }:
+                            freeze_reasons.append(
+                                "COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE"
+                            )
+                    benchmark_key = (f"OBS:{obs_id}", horizon, kind)
+                    if (
+                        benchmark_key in skip_benchmark_keys
+                        or benchmark_key in skip_benchmark_not_due_keys
+                    ):
+                        continue
+                    cache_key = (kind, ref_id, horizon)
+                    if endpoint_session is None:
+                        basket = {
+                            "outcome_quality": "NOT_DUE",
+                            "basket_member_count": len(group_members),
+                            "evaluable_member_count": 0,
+                            "estimated_member_count": 0,
+                            "max_quote_age_sessions": None,
+                            "endpoint_return": None,
+                            "mfe_close": None,
+                            "mae_close": None,
+                            "mdd_close": None,
+                            "reason_codes": sorted(
+                                set(["OFFICIAL_HORIZON_NOT_DUE"] + freeze_reasons)
+                            ),
+                        }
+                    elif freeze_reasons:
+                        basket = {
+                            "outcome_quality": "UNKNOWN",
+                            "basket_member_count": len(group_members),
+                            "evaluable_member_count": 0,
+                            "estimated_member_count": 0,
+                            "max_quote_age_sessions": None,
+                            "endpoint_return": None,
+                            "mfe_close": None,
+                            "mae_close": None,
+                            "mdd_close": None,
+                            "reason_codes": sorted(set(freeze_reasons)),
+                        }
+                    else:
+                        if cache_key not in basket_cache:
+                            basket_cache[cache_key] = _basket_endpoint(
+                                members=group_members,
+                                endpoint_session=endpoint_session,
+                                path_sessions=path_sessions,
+                                t0_session=t0_session,
+                                all_sessions=sessions,
+                                qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
+                                capture_by_id=capture_by_id,
+                                trade_status_by_symbol_session=trade_status_by_symbol_session,
+                                terminal_value_facts=terminal_value_facts,
+                                delisting_facts_by_entity=delisting_facts_by_entity,
+                            )
+                        basket = basket_cache[cache_key]
+                    target_return = target_result.get("return_value")
+                    rel = None
+                    rel_reason: list[str] = []
+                    if (
+                        target_result.get("quality") == "OBSERVED"
+                        and basket.get("outcome_quality") == "OBSERVED"
+                        and target_return is not None
+                        and basket.get("endpoint_return") is not None
+                    ):
+                        rel = target_return - basket["endpoint_return"]
+                    elif (
+                        target_result.get("quality") == "MARKED_ESTIMATE"
+                        or basket.get("outcome_quality") == "MARKED_ESTIMATE"
+                    ):
+                        rel_reason.append(
+                            "RELATIVE_RETURN_KEPT_SEPARATE_FROM_MARKED_ESTIMATE"
+                        )
+                    elif kind == "SELF_BASKET" and entity_type != "STOCK":
+                        rel_reason.append(
+                            "RELATIVE_RETURN_NOT_APPLICABLE_TO_SECTOR_TARGET"
+                        )
+                    elif any(
+                        str(reason).startswith("COMPLETE_UNKNOWN_")
+                        for reason in target_result.get("reason_codes", ())
+                    ):
+                        rel_reason.append(
+                            "COMPLETE_UNKNOWN_RELATIVE_RETURN_TARGET_UNAVAILABLE"
+                        )
+                    else:
+                        rel_reason.append("RELATIVE_RETURN_INPUT_UNKNOWN_OR_INCOMPLETE")
+                    output_reasons = sorted(
+                        set(
+                            freeze_reasons
+                            + list(basket.get("reason_codes") or ())
+                            + rel_reason
+                        )
+                    )
+                    if (
+                        not output_reasons
+                        and basket.get("outcome_quality") == "UNKNOWN"
+                    ):
+                        output_reasons = ["BENCHMARK_UNKNOWN"]
+                    coverage_num, coverage_den = (
+                        _pair(market_coverage) if kind == "MARKET" else (None, None)
+                    )
+                    b_num, b_den = _pair(basket.get("endpoint_return"))
+                    r_num, r_den = _pair(rel)
+                    mfe_num, mfe_den = _pair(basket.get("mfe_close"))
+                    mae_num, mae_den = _pair(basket.get("mae_close"))
+                    mdd_num, mdd_den = _pair(basket.get("mdd_close"))
+                    benchmark_rows.append(
+                        (
+                            t0_session,
+                            f"OBS:{obs_id}",
+                            horizon,
+                            kind,
+                            ref_id,
+                            endpoint_session,
+                            int(basket.get("basket_member_count", len(group_members))),
+                            int(basket.get("evaluable_member_count", 0)),
+                            coverage_num,
+                            coverage_den,
+                            b_num,
+                            b_den,
+                            r_num,
+                            r_den,
+                            mfe_num,
+                            mfe_den,
+                            mae_num,
+                            mae_den,
+                            mdd_num,
+                            mdd_den,
+                            str(basket.get("outcome_quality") or "UNKNOWN"),
+                            output_reasons,
+                            int(basket.get("estimated_member_count", 0)),
+                            basket.get("max_quote_age_sessions"),
+                        )
+                    )
+
+                # M5的成员身份、精确距离与权重已在首次T0登记冻结；这里仅用原成员结算。
+                if entity_type != "STOCK":
+                    continue
+                match_status = str(control_fact["match_status"])
+                match_k = int(control_fact["match_k"])
+                frozen_control_members = control_fact["members"]
+                if endpoint_session is None:
+                    # 未成熟期限由只读Reader按日历呈现NOT_DUE，不登记或反复覆盖结果行。
+                    continue
+                if match_status != "MATCHED" or len(frozen_control_members) < 3:
+                    for variant in ("ITT", "CLEAN_SENSITIVITY"):
+                        if (obs_id, horizon, variant) in skip_m5_keys:
+                            continue
+                        if match_status == "INSUFFICIENT_MATCH":
+                            m5_reasons = [
+                                "M5_T0_MATCH_INSUFFICIENT",
+                                "COMPLETE_UNKNOWN_M5_INSUFFICIENT_MATCH",
+                            ]
+                        else:
+                            m5_reasons = list(
+                                control_fact.get("reason_codes")
+                                or [
+                                    m5_match_reason_by_observation.get(
+                                        obs_id, "M5_T0_MATCH_INPUT_UNKNOWN"
+                                    )
+                                ]
+                            )
+                        m5_outcome_rows.append(
+                            (
+                                obs_id,
+                                horizon,
+                                variant,
+                                match_status,
+                                match_k,
+                                None,
+                                None,
+                                None,
+                                None,
+                                "UNKNOWN",
+                                m5_reasons,
+                                0,
+                                None,
+                            )
+                        )
+                    continue
+                for variant in ("ITT", "CLEAN_SENSITIVITY"):
+                    if (obs_id, horizon, variant) in skip_m5_keys:
+                        continue
+                    selected_controls = [
+                        dict(control) for control in frozen_control_members
+                    ]
+                    if variant == "CLEAN_SENSITIVITY":
+                        clean_controls = []
+                        clean_state_unknown = False
+                        for control in selected_controls:
+                            daily_states = later_state_by_key.get(
+                                (str(obs[1]), control["entity_id"]), {}
+                            )
+                            if any(
+                                daily_states.get(session) == "TRUE"
+                                for session in path_sessions
+                            ):
+                                continue
+                            if any(
+                                daily_states.get(session) != "FALSE"
+                                for session in path_sessions
+                            ):
+                                clean_state_unknown = True
+                                continue
+                            clean_controls.append(control)
+                        if clean_state_unknown:
+                            m5_outcome_rows.append(
+                                (
+                                    obs_id,
+                                    horizon,
+                                    variant,
+                                    match_status,
+                                    match_k,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    "UNKNOWN",
+                                    ["CLEAN_CONTROL_CONVERSION_STATE_UNKNOWN"],
+                                    0,
+                                    None,
+                                )
+                            )
+                            continue
+                        selected_controls = clean_controls
+                    if len(selected_controls) < 3:
+                        m5_outcome_rows.append(
+                            (
+                                obs_id,
+                                horizon,
+                                variant,
+                                match_status,
+                                len(selected_controls),
+                                None,
+                                None,
+                                None,
+                                None,
+                                "UNKNOWN",
+                                [
+                                    "CLEAN_CONTROL_SET_FEWER_THAN_3",
+                                    "COMPLETE_UNKNOWN_M5_CLEAN_SET_UNDER_MINIMUM",
+                                ]
+                                if variant == "CLEAN_SENSITIVITY"
+                                else ["FROZEN_ITT_CONTROL_SET_INCOMPLETE"],
+                                0,
+                                None,
+                            )
+                        )
+                        continue
+                    if variant == "CLEAN_SENSITIVITY":
+                        clean_weight = Fraction(1, len(selected_controls))
+                        for control in selected_controls:
+                            control["weight"] = clean_weight
+                    basket_control_members: list[dict[str, Any]] = []
+                    input_missing = False
+                    for control in selected_controls:
+                        frozen = market_p0_by_entity.get(control["entity_id"])
+                        if frozen is None or frozen.get("p0_quality") != "OBSERVED":
+                            input_missing = True
+                            break
+                        basket_control_members.append(
+                            {
+                                **frozen,
+                                "weight": control["weight"],
+                            }
+                        )
+                    if input_missing:
+                        outcome = {
+                            "outcome_quality": "UNKNOWN",
+                            "endpoint_return": None,
+                            "evaluable_member_count": 0,
+                            "estimated_member_count": 0,
+                            "max_quote_age_sessions": None,
+                            "reason_codes": ["FROZEN_M5_MEMBER_T0_PRICE_MISSING"],
+                        }
+                    else:
+                        outcome = _basket_endpoint(
+                            members=basket_control_members,
+                            endpoint_session=endpoint_session,
+                            path_sessions=path_sessions,
+                            t0_session=t0_session,
+                            all_sessions=sessions,
+                            qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
+                            capture_by_id=capture_by_id,
+                            trade_status_by_symbol_session=trade_status_by_symbol_session,
+                            terminal_value_facts=terminal_value_facts,
+                            delisting_facts_by_entity=delisting_facts_by_entity,
+                        )
+                    control_return = outcome.get("endpoint_return")
+                    target_return = target_result.get("return_value")
+                    excess = None
+                    reasons = list(outcome.get("reason_codes") or ())
+                    if (
+                        target_result.get("quality") == "OBSERVED"
+                        and control_return is not None
+                    ):
+                        excess = target_return - control_return
+                    elif target_result.get("quality") == "MARKED_ESTIMATE":
+                        reasons.append(
+                            "TARGET_ESTIMATE_STORED_SEPARATELY_FROM_M5_EXCESS"
+                        )
+                    elif target_result.get("quality") != "OBSERVED":
+                        if any(
+                            str(reason).startswith("COMPLETE_UNKNOWN_")
+                            for reason in target_result.get("reason_codes", ())
+                        ):
+                            reasons.append(
+                                "COMPLETE_UNKNOWN_TARGET_ENDPOINT_EXCESS_NOT_COMPUTED"
+                            )
+                        else:
+                            reasons.append(
+                                "TARGET_ENDPOINT_UNKNOWN_EXCESS_NOT_COMPUTED"
+                            )
+                    quality = str(outcome.get("outcome_quality") or "UNKNOWN")
+                    m5_outcome_rows.append(
+                        (
+                            obs_id,
+                            horizon,
+                            variant,
+                            match_status,
+                            match_k if variant == "ITT" else len(selected_controls),
+                            *_pair(control_return),
+                            *_pair(excess),
+                            quality,
+                            sorted(set(reasons)),
+                            int(outcome.get("estimated_member_count", 0)),
+                            outcome.get("max_quote_age_sessions"),
+                        )
+                    )
+
+        if target_rows:
+            cursor.executemany(
+                """INSERT INTO stock.formal_forward_target_outcomes (
+                    observation_id,t0_session,horizon,endpoint_session,
+                    target_return_numerator,target_return_denominator,outcome_quality,
+                    quote_age_sessions,terminal_value_numerator,terminal_value_denominator,
+                    terminal_value_quality,reason_codes
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (observation_id,horizon) DO UPDATE SET
+                    endpoint_session=EXCLUDED.endpoint_session,
+                    target_return_numerator=EXCLUDED.target_return_numerator,
+                    target_return_denominator=EXCLUDED.target_return_denominator,
+                    outcome_quality=EXCLUDED.outcome_quality,
+                    quote_age_sessions=EXCLUDED.quote_age_sessions,
+                    terminal_value_numerator=EXCLUDED.terminal_value_numerator,
+                    terminal_value_denominator=EXCLUDED.terminal_value_denominator,
+                    terminal_value_quality=EXCLUDED.terminal_value_quality,
+                    reason_codes=EXCLUDED.reason_codes,updated_at=now()""",
+                target_rows,
+            )
         if benchmark_rows:
             cursor.executemany(
                 """INSERT INTO stock.formal_forward_benchmarks (
-                    t0_session, target_key, horizon, benchmark_kind, benchmark_ref_id,
-                    endpoint_session, basket_member_count, evaluable_member_count,
-                    coverage_ratio_num, coverage_ratio_den, benchmark_return_num,
-                    benchmark_return_den, relative_return_num, relative_return_den,
-                    mfe_close_num, mfe_close_den, mae_close_num, mae_close_den,
-                    mdd_close_num, mdd_close_den, outcome_quality, reason_codes
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    t0_session,target_key,horizon,benchmark_kind,benchmark_ref_id,
+                    endpoint_session,basket_member_count,evaluable_member_count,
+                    coverage_ratio_num,coverage_ratio_den,benchmark_return_num,
+                    benchmark_return_den,relative_return_num,relative_return_den,
+                    mfe_close_num,mfe_close_den,mae_close_num,mae_close_den,
+                    mdd_close_num,mdd_close_den,outcome_quality,reason_codes,
+                    estimated_member_count,max_quote_age_sessions
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (t0_session,target_key,horizon,benchmark_kind) DO UPDATE SET
+                    benchmark_ref_id=EXCLUDED.benchmark_ref_id,
+                    endpoint_session=EXCLUDED.endpoint_session,
+                    basket_member_count=EXCLUDED.basket_member_count,
+                    evaluable_member_count=EXCLUDED.evaluable_member_count,
+                    coverage_ratio_num=EXCLUDED.coverage_ratio_num,
+                    coverage_ratio_den=EXCLUDED.coverage_ratio_den,
+                    benchmark_return_num=EXCLUDED.benchmark_return_num,
+                    benchmark_return_den=EXCLUDED.benchmark_return_den,
+                    relative_return_num=EXCLUDED.relative_return_num,
+                    relative_return_den=EXCLUDED.relative_return_den,
+                    mfe_close_num=EXCLUDED.mfe_close_num,mfe_close_den=EXCLUDED.mfe_close_den,
+                    mae_close_num=EXCLUDED.mae_close_num,mae_close_den=EXCLUDED.mae_close_den,
+                    mdd_close_num=EXCLUDED.mdd_close_num,mdd_close_den=EXCLUDED.mdd_close_den,
+                    outcome_quality=EXCLUDED.outcome_quality,reason_codes=EXCLUDED.reason_codes,
+                    estimated_member_count=EXCLUDED.estimated_member_count,
+                    max_quote_age_sessions=EXCLUDED.max_quote_age_sessions,updated_at=now()""",
                 benchmark_rows,
             )
-        cursor.execute(
-            "DELETE FROM stock.formal_m5_matched_controls WHERE observation_id=ANY(%s)",
-            (obs_ids,),
-        )
-        if control_rows:
-            cursor.executemany(
-                """INSERT INTO stock.formal_m5_matched_controls (
-                    observation_id, t0_session, rule_id, target_entity_id,
-                    control_rank, control_entity_id, control_symbol,
-                    match_status, match_k, distance_num, distance_den,
-                    weight_num, weight_den
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                control_rows,
-            )
-        cursor.execute(
-            "DELETE FROM stock.formal_m5_control_outcomes WHERE observation_id=ANY(%s)",
-            (obs_ids,),
-        )
-        if outcome_rows:
+        if m5_outcome_rows:
             cursor.executemany(
                 """INSERT INTO stock.formal_m5_control_outcomes (
-                    observation_id, horizon, variant, match_status, match_k,
-                    control_return_num, control_return_den, excess_return_num,
-                    excess_return_den, outcome_quality, reason_codes
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                outcome_rows,
+                    observation_id,horizon,variant,match_status,match_k,
+                    control_return_num,control_return_den,excess_return_num,excess_return_den,
+                    outcome_quality,reason_codes,estimated_control_count,max_quote_age_sessions
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (observation_id,horizon,variant) DO UPDATE SET
+                    match_status=EXCLUDED.match_status,match_k=EXCLUDED.match_k,
+                    control_return_num=EXCLUDED.control_return_num,
+                    control_return_den=EXCLUDED.control_return_den,
+                    excess_return_num=EXCLUDED.excess_return_num,
+                    excess_return_den=EXCLUDED.excess_return_den,
+                    outcome_quality=EXCLUDED.outcome_quality,reason_codes=EXCLUDED.reason_codes,
+                    estimated_control_count=EXCLUDED.estimated_control_count,
+                    max_quote_age_sessions=EXCLUDED.max_quote_age_sessions,updated_at=now()""",
+                m5_outcome_rows,
             )
 
+    changed = bool(
+        benchmark_rows
+        or m5_outcome_rows
+        or target_rows
+        or members_frozen
+        or controls_inserted
+    )
     return {
-        "status": "PERSISTED",
+        "status": "PERSISTED" if changed else "NO_CHANGE",
         "t0_session": t0_session.isoformat(),
         "benchmarks_inserted": len(benchmark_rows),
-        "controls_inserted": len(control_rows),
-        "outcomes_inserted": len(outcome_rows),
+        "controls_inserted": controls_inserted,
+        "outcomes_inserted": len(m5_outcome_rows),
+        "target_outcomes_inserted": len(target_rows),
+        "members_frozen": members_frozen,
     }
 
 
@@ -575,68 +2687,366 @@ def read_formal_benchmarks_and_m5(
     config: Mapping[str, Any],
     *,
     t0_session: date,
+    research_cutoff: date,
     observation_id: int | None = None,
 ) -> dict[str, Any]:
-    """只读查询指定 T0 的固定基准与 M5 对照/ITT 结果。"""
+    """只读读取不晚于截止日成熟的固定基准成员、绝对端点与M5结果。"""
+    if t0_session > research_cutoff:
+        raise ValueError("T0不得晚于研究截止日")
+    _, _, _, sessions = _load_calendar(research_cutoff)
+    if t0_session not in sessions:
+        raise ValueError("T0不在官方交易日历中")
+    t0_idx = sessions.index(t0_session)
+    due_endpoints = {
+        horizon: sessions[t0_idx + horizon]
+        for horizon in _FORWARD_HORIZONS
+        if t0_idx + horizon < len(sessions)
+        and sessions[t0_idx + horizon] <= research_cutoff
+    }
+    due_horizons = sorted(due_endpoints)
+    due_session_values = sorted(set(due_endpoints.values()))
+    target_key = f"OBS:{observation_id}" if observation_id else None
     with _transaction(config, write=False, statement_timeout_ms=15000) as (
         _,
         cursor,
         _,
     ):
         cursor.execute(
-            """SELECT target_key, horizon, benchmark_kind, benchmark_ref_id,
-                      basket_member_count, evaluable_member_count,
-                      benchmark_return_num, benchmark_return_den,
-                      relative_return_num, relative_return_den,
-                      mfe_close_num, mfe_close_den, mae_close_num, mae_close_den,
-                      mdd_close_num, mdd_close_den, outcome_quality, reason_codes
+            """SELECT target_key,horizon,benchmark_kind,benchmark_ref_id,
+                      basket_member_count,
+                      coverage_ratio_num,coverage_ratio_den
                FROM stock.formal_forward_benchmarks
-               WHERE t0_session=%s
-                 AND (%s::text IS NULL OR target_key=%s)
-               ORDER BY target_key, horizon, benchmark_kind""",
-            (
-                t0_session,
-                f"OBS:{observation_id}" if observation_id else None,
-                f"OBS:{observation_id}" if observation_id else None,
-            ),
+               WHERE t0_session=%s AND (%s::text IS NULL OR target_key=%s)
+               ORDER BY target_key,horizon,benchmark_kind""",
+            (t0_session, target_key, target_key),
         )
-        benchmarks = [
+        benchmark_key_rows = cursor.fetchall()
+        benchmark_keys = [
             {
                 "target_key": r[0],
                 "horizon": int(r[1]),
                 "benchmark_kind": r[2],
                 "benchmark_ref_id": r[3],
                 "basket_member_count": int(r[4]),
-                "evaluable_member_count": int(r[5]),
-                "benchmark_return": str(Fraction(int(r[6]), int(r[7])))
-                if r[6] is not None and r[7]
-                else None,
-                "relative_return": str(Fraction(int(r[8]), int(r[9])))
-                if r[8] is not None and r[9]
-                else None,
-                "mfe_close": str(Fraction(int(r[10]), int(r[11])))
-                if r[10] is not None and r[11]
-                else None,
-                "mae_close": str(Fraction(int(r[12]), int(r[13])))
-                if r[12] is not None and r[13]
-                else None,
-                "mdd_close": str(Fraction(int(r[14]), int(r[15])))
-                if r[14] is not None and r[15]
-                else None,
-                "outcome_quality": r[16],
-                "reason_codes": list(r[17] or ()),
+                "coverage_ratio_num": r[5],
+                "coverage_ratio_den": r[6],
             }
-            for r in cursor.fetchall()
+            for r in benchmark_key_rows
         ]
         cursor.execute(
-            """SELECT observation_id, control_rank, control_entity_id, control_symbol,
-                      match_status, match_k, distance_num, distance_den, weight_num, weight_den
-               FROM stock.formal_m5_matched_controls
-               WHERE t0_session=%s
-                 AND (%s::bigint IS NULL OR observation_id=%s)
-               ORDER BY observation_id, control_rank""",
+            """SELECT id,rule_id,entity_type,entity_id,enrollment_kind,
+                      t0_industry_id,episode_id,event_id
+               FROM stock.formal_research_observations
+               WHERE t0_session=%s AND (%s::bigint IS NULL OR id=%s)
+               ORDER BY id""",
             (t0_session, observation_id, observation_id),
         )
+        observation_rows = [
+            row for row in cursor.fetchall() if row[4] in _MATURE_ENROLLMENT_KINDS
+        ]
+        due_benchmarks: dict[tuple[str, int, str], tuple[Any, ...]] = {}
+        if due_session_values:
+            cursor.execute(
+                """SELECT target_key,horizon,benchmark_kind,benchmark_ref_id,
+                          endpoint_session,evaluable_member_count,coverage_ratio_num,
+                          coverage_ratio_den,benchmark_return_num,benchmark_return_den,
+                          relative_return_num,relative_return_den,mfe_close_num,mfe_close_den,
+                          mae_close_num,mae_close_den,mdd_close_num,mdd_close_den,
+                          outcome_quality,reason_codes,estimated_member_count,
+                          max_quote_age_sessions
+                   FROM stock.formal_forward_benchmarks
+                   WHERE t0_session=%s AND horizon=ANY(%s::smallint[])
+                     AND endpoint_session=ANY(%s::date[])
+                     AND (%s::text IS NULL OR target_key=%s)
+                   ORDER BY target_key,horizon,benchmark_kind""",
+                (
+                    t0_session,
+                    due_horizons,
+                    due_session_values,
+                    target_key,
+                    target_key,
+                ),
+            )
+            for r in cursor.fetchall():
+                due_benchmarks[(str(r[0]), int(r[1]), str(r[2]))] = r
+        benchmarks: list[dict[str, Any]] = []
+        for key in benchmark_keys:
+            horizon = key["horizon"]
+            endpoint = due_endpoints.get(horizon)
+            row = due_benchmarks.get(
+                (key["target_key"], horizon, key["benchmark_kind"])
+            )
+            if endpoint is None:
+                benchmarks.append(
+                    {
+                        **key,
+                        "endpoint_session": None,
+                        "evaluable_member_count": 0,
+                        "coverage_ratio": str(
+                            _to_fraction(
+                                key["coverage_ratio_num"],
+                                key["coverage_ratio_den"],
+                            )
+                        )
+                        if key["coverage_ratio_num"] is not None
+                        and key["coverage_ratio_den"]
+                        else None,
+                        "benchmark_return": None,
+                        "relative_return": None,
+                        "mfe_close": None,
+                        "mae_close": None,
+                        "mdd_close": None,
+                        "outcome_quality": "NOT_DUE",
+                        "read_status": "NOT_DUE",
+                        "reason_codes": ["OFFICIAL_HORIZON_NOT_DUE"],
+                        "estimated_member_count": 0,
+                        "max_quote_age_sessions": None,
+                    }
+                )
+            elif row is None or row[4] != endpoint or row[18] == "NOT_DUE":
+                benchmarks.append(
+                    {
+                        **key,
+                        "endpoint_session": endpoint.isoformat(),
+                        "evaluable_member_count": 0,
+                        "coverage_ratio": str(
+                            _to_fraction(
+                                key["coverage_ratio_num"],
+                                key["coverage_ratio_den"],
+                            )
+                        )
+                        if key["coverage_ratio_num"] is not None
+                        and key["coverage_ratio_den"]
+                        else None,
+                        "benchmark_return": None,
+                        "relative_return": None,
+                        "mfe_close": None,
+                        "mae_close": None,
+                        "mdd_close": None,
+                        "outcome_quality": None,
+                        "read_status": "NOT_COMPUTED",
+                        "reason_codes": ["DUE_BENCHMARK_RESULT_NOT_STORED"],
+                        "estimated_member_count": 0,
+                        "max_quote_age_sessions": None,
+                    }
+                )
+            else:
+                row_reasons = list(row[19] or ())
+                benchmarks.append(
+                    {
+                        **key,
+                        "endpoint_session": endpoint.isoformat(),
+                        "evaluable_member_count": int(row[5]),
+                        "coverage_ratio": str(_to_fraction(row[6], row[7]))
+                        if row[6] is not None and row[7]
+                        else None,
+                        "benchmark_return": str(_to_fraction(row[8], row[9]))
+                        if row[8] is not None and row[9]
+                        else None,
+                        "relative_return": str(_to_fraction(row[10], row[11]))
+                        if row[10] is not None and row[11]
+                        else None,
+                        "mfe_close": str(_to_fraction(row[12], row[13]))
+                        if row[12] is not None and row[13]
+                        else None,
+                        "mae_close": str(_to_fraction(row[14], row[15]))
+                        if row[14] is not None and row[15]
+                        else None,
+                        "mdd_close": str(_to_fraction(row[16], row[17]))
+                        if row[16] is not None and row[17]
+                        else None,
+                        "outcome_quality": row[18],
+                        "read_status": (
+                            "AVAILABLE"
+                            if _output_is_complete(row[18], row_reasons)
+                            else "INCOMPLETE"
+                        ),
+                        "reason_codes": row_reasons,
+                        "estimated_member_count": int(row[20]),
+                        "max_quote_age_sessions": int(row[21])
+                        if row[21] is not None
+                        else None,
+                    }
+                )
+        stored_benchmark_rows = {
+            (key["target_key"], key["horizon"], key["benchmark_kind"])
+            for key in benchmark_keys
+        }
+        t0_benchmark_bases: dict[tuple[str, str], dict[str, Any]] = {}
+        for key in benchmark_keys:
+            t0_benchmark_bases.setdefault(
+                (key["target_key"], key["benchmark_kind"]), key
+            )
+        for (target_name, kind), base in t0_benchmark_bases.items():
+            for horizon in _FORWARD_HORIZONS:
+                if (target_name, horizon, kind) in stored_benchmark_rows:
+                    continue
+                due_endpoint = due_endpoints.get(horizon)
+                not_due = due_endpoint is None
+                benchmarks.append(
+                    {
+                        "target_key": target_name,
+                        "horizon": horizon,
+                        "benchmark_kind": kind,
+                        "benchmark_ref_id": base["benchmark_ref_id"],
+                        "endpoint_session": due_endpoint.isoformat()
+                        if due_endpoint is not None
+                        else None,
+                        "basket_member_count": base["basket_member_count"],
+                        "evaluable_member_count": 0,
+                        "coverage_ratio": str(
+                            _to_fraction(
+                                base["coverage_ratio_num"],
+                                base["coverage_ratio_den"],
+                            )
+                        )
+                        if base["coverage_ratio_num"] is not None
+                        and base["coverage_ratio_den"]
+                        else None,
+                        "benchmark_return": None,
+                        "relative_return": None,
+                        "mfe_close": None,
+                        "mae_close": None,
+                        "mdd_close": None,
+                        "outcome_quality": "NOT_DUE" if not_due else None,
+                        "read_status": "NOT_DUE" if not_due else "NOT_COMPUTED",
+                        "reason_codes": [
+                            "OFFICIAL_HORIZON_NOT_DUE"
+                            if not_due
+                            else "DUE_BENCHMARK_HORIZON_NOT_STORED"
+                        ],
+                        "estimated_member_count": 0,
+                        "max_quote_age_sessions": None,
+                    }
+                )
+        known_benchmark_keys = {
+            (key["target_key"], key["benchmark_kind"]) for key in benchmark_keys
+        }
+        for observation in observation_rows:
+            obs_id = int(observation[0])
+            obs_target_key = f"OBS:{obs_id}"
+            entity_type = str(observation[2])
+            entity_id = str(observation[3])
+            rule_id = str(observation[1])
+            if entity_type == "STOCK":
+                expected_specs = [
+                    ("MARKET", _MARKET_REF),
+                    (
+                        "PRIMARY_INDUSTRY",
+                        str(observation[5]) if observation[5] else "UNRESOLVED",
+                    ),
+                    ("SUPPORT_CONCEPT", "UNRESOLVED"),
+                ]
+            elif entity_type in {"INDUSTRY", "CONCEPT"}:
+                if rule_id.startswith("ROTATION_"):
+                    rotation_identity = str(observation[6] or observation[7] or "")
+                    self_ref = (
+                        f"ROTATION_EPISODE:{rotation_identity}"
+                        if rotation_identity
+                        else "ROTATION_UNRESOLVED"
+                    )
+                else:
+                    self_ref = f"{entity_type}:{entity_id.split(':', 1)[-1]}"
+                expected_specs = [("SELF_BASKET", self_ref)]
+            else:
+                expected_specs = []
+            for kind, ref_id in expected_specs:
+                if (obs_target_key, kind) in known_benchmark_keys:
+                    continue
+                for horizon in _FORWARD_HORIZONS:
+                    benchmarks.append(
+                        {
+                            "target_key": obs_target_key,
+                            "horizon": horizon,
+                            "benchmark_kind": kind,
+                            "benchmark_ref_id": ref_id,
+                            "endpoint_session": due_endpoints[horizon].isoformat()
+                            if horizon in due_endpoints
+                            else None,
+                            "basket_member_count": 0,
+                            "evaluable_member_count": 0,
+                            "coverage_ratio": None,
+                            "benchmark_return": None,
+                            "relative_return": None,
+                            "mfe_close": None,
+                            "mae_close": None,
+                            "mdd_close": None,
+                            "outcome_quality": None,
+                            "read_status": "NOT_COMPUTED",
+                            "reason_codes": ["T0_BENCHMARK_BASELINE_NOT_COMPUTED"],
+                            "estimated_member_count": 0,
+                            "max_quote_age_sessions": None,
+                        }
+                    )
+        cursor.execute(
+            """SELECT b.benchmark_kind,b.benchmark_ref_id,b.member_entity_id,b.source_symbol,
+                      b.t0_p0_numerator,b.t0_p0_denominator,b.t0_p0_quality,b.coordinate_id,
+                      b.coordinate_quality,b.weight_numerator,b.weight_denominator,b.reason_codes
+               FROM stock.formal_forward_benchmark_members b
+               WHERE b.t0_session=%s AND (%s::text IS NULL OR
+                     EXISTS (SELECT 1 FROM stock.formal_forward_benchmarks f
+                             WHERE f.t0_session=b.t0_session
+                               AND f.benchmark_kind=b.benchmark_kind
+                               AND f.benchmark_ref_id=b.benchmark_ref_id
+                               AND f.target_key=%s))
+               ORDER BY b.benchmark_kind,b.benchmark_ref_id,b.member_entity_id""",
+            (t0_session, target_key, target_key),
+        )
+        member_rows = cursor.fetchall()
+        members = [
+            {
+                "benchmark_kind": r[0],
+                "benchmark_ref_id": r[1],
+                "member_entity_id": r[2],
+                "source_symbol": r[3],
+                "t0_p0": str(_to_fraction(r[4], r[5]))
+                if r[4] is not None and r[5]
+                else None,
+                "t0_p0_quality": r[6],
+                "coordinate_id": r[7],
+                "coordinate_quality": r[8],
+                "weight": str(_to_fraction(r[9], r[10]))
+                if r[9] is not None and r[10]
+                else None,
+                "reason_codes": list(r[11] or ()),
+            }
+            for r in member_rows
+        ]
+        observation_ids = [int(row[0]) for row in observation_rows]
+        cursor.execute(
+            """SELECT o.id,o.rule_id,o.entity_type,o.entity_id,o.enrollment_kind,
+                      t.horizon,t.endpoint_session,t.target_return_numerator,
+                      t.target_return_denominator,t.outcome_quality,t.quote_age_sessions,
+                      t.terminal_value_numerator,t.terminal_value_denominator,
+                      t.terminal_value_quality,t.reason_codes
+               FROM stock.formal_research_observations o
+               JOIN stock.formal_forward_target_outcomes t ON t.observation_id=o.id
+               WHERE o.t0_session=%s AND o.entity_type='STOCK'
+                 AND o.enrollment_kind=ANY(%s::text[])
+                 AND t.horizon=ANY(%s::smallint[])
+                 AND t.endpoint_session=ANY(%s::date[])
+                 AND (%s::bigint IS NULL OR o.id=%s)
+               ORDER BY o.id,t.horizon""",
+            (
+                t0_session,
+                sorted(_MATURE_ENROLLMENT_KINDS),
+                due_horizons,
+                due_session_values,
+                observation_id,
+                observation_id,
+            ),
+        )
+        target_rows = cursor.fetchall()
+        targets: list[dict[str, Any]] = []
+        cursor.execute(
+            """SELECT observation_id,control_rank,control_entity_id,control_symbol,
+                      match_status,match_k,distance_num,distance_den,weight_num,weight_den
+               FROM stock.formal_m5_matched_controls
+               WHERE t0_session=%s AND (%s::bigint IS NULL OR observation_id=%s)
+               ORDER BY observation_id,control_rank""",
+            (t0_session, observation_id, observation_id),
+        )
+        control_rows = cursor.fetchall()
         controls = [
             {
                 "observation_id": int(r[0]),
@@ -645,48 +3055,305 @@ def read_formal_benchmarks_and_m5(
                 "control_symbol": r[3],
                 "match_status": r[4],
                 "match_k": int(r[5]),
-                "distance": str(Fraction(int(r[6]), int(r[7])))
+                "distance": str(_to_fraction(r[6], r[7]))
                 if r[6] is not None and r[7]
                 else None,
-                "weight": str(Fraction(int(r[8]), int(r[9])))
+                "weight": str(_to_fraction(r[8], r[9]))
                 if r[8] is not None and r[9]
                 else None,
             }
-            for r in cursor.fetchall()
+            for r in control_rows
         ]
         cursor.execute(
-            """SELECT o.observation_id, o.horizon, o.variant, o.match_status, o.match_k,
-                      o.control_return_num, o.control_return_den,
-                      o.excess_return_num, o.excess_return_den, o.outcome_quality, o.reason_codes
+            """SELECT o.observation_id,o.horizon,o.variant,o.match_status,o.match_k,
+                      o.control_return_num,o.control_return_den,o.excess_return_num,
+                      o.excess_return_den,o.outcome_quality,o.reason_codes,
+                      o.estimated_control_count,o.max_quote_age_sessions
                FROM stock.formal_m5_control_outcomes o
-               JOIN stock.formal_research_observations ob ON ob.id = o.observation_id
-               WHERE ob.t0_session=%s
+               JOIN stock.formal_research_observations ob ON ob.id=o.observation_id
+               WHERE ob.t0_session=%s AND o.horizon=ANY(%s::smallint[])
                  AND (%s::bigint IS NULL OR o.observation_id=%s)
-               ORDER BY o.observation_id, o.horizon, o.variant""",
-            (t0_session, observation_id, observation_id),
+               ORDER BY o.observation_id,o.horizon,o.variant""",
+            (t0_session, due_horizons, observation_id, observation_id),
         )
-        outcomes = [
-            {
-                "observation_id": int(r[0]),
-                "horizon": int(r[1]),
-                "variant": r[2],
-                "match_status": r[3],
-                "match_k": int(r[4]),
-                "control_return": str(Fraction(int(r[5]), int(r[6])))
-                if r[5] is not None and r[6]
-                else None,
-                "excess_return": str(Fraction(int(r[7]), int(r[8])))
-                if r[7] is not None and r[8]
-                else None,
-                "outcome_quality": r[9],
-                "reason_codes": list(r[10] or ()),
+        outcome_rows = cursor.fetchall()
+        completion_tables = (
+            "stock.formal_forward_benchmark_members",
+            "stock.formal_forward_target_outcomes",
+            "stock.formal_forward_benchmarks",
+            "stock.formal_m5_matched_controls",
+            "stock.formal_m5_control_outcomes",
+        )
+        cursor.execute(
+            """SELECT DISTINCT ON (p.business_table)
+                      p.business_table,p.status,p.expected_rows,p.verified_rows,p.completed_at
+               FROM stock.data_job_progress p
+               JOIN stock.data_jobs j ON j.job_id=p.job_id
+               WHERE p.target_session=%s
+                 AND p.stage_code='FORMAL_BENCHMARK_M5'
+                 AND p.business_table=ANY(%s::text[])
+               ORDER BY p.business_table,COALESCE(p.updated_at,j.updated_at) DESC,
+                        p.job_id DESC""",
+            (t0_session, list(completion_tables)),
+        )
+        progress_by_table = {str(row[0]): row[1:] for row in cursor.fetchall()}
+        progress_status = "AVAILABLE"
+        progress_reason = None
+        if not progress_by_table:
+            progress_status = "NOT_COMPUTED"
+            progress_reason = "FORMAL_BENCHMARK_M5_PROGRESS_NOT_COMPUTED"
+        elif set(progress_by_table) != set(completion_tables):
+            progress_status = "INCOMPLETE"
+            progress_reason = "FORMAL_BENCHMARK_M5_PROGRESS_MISSING"
+        else:
+            actual_queries = {
+                "stock.formal_forward_benchmark_members": (
+                    "SELECT count(*) FROM stock.formal_forward_benchmark_members WHERE t0_session=%s"
+                ),
+                "stock.formal_forward_target_outcomes": (
+                    "SELECT count(*) FROM stock.formal_forward_target_outcomes WHERE t0_session=%s"
+                ),
+                "stock.formal_forward_benchmarks": (
+                    "SELECT count(*) FROM stock.formal_forward_benchmarks WHERE t0_session=%s"
+                ),
+                "stock.formal_m5_matched_controls": (
+                    "SELECT count(*) FROM stock.formal_m5_matched_controls WHERE t0_session=%s"
+                ),
+                "stock.formal_m5_control_outcomes": (
+                    """SELECT count(*) FROM stock.formal_m5_control_outcomes o
+                       JOIN stock.formal_research_observations ob ON ob.id=o.observation_id
+                       WHERE ob.t0_session=%s"""
+                ),
             }
-            for r in cursor.fetchall()
-        ]
+            for table in completion_tables:
+                status, expected_rows, verified_rows, completed_at = progress_by_table[
+                    table
+                ]
+                if (
+                    status not in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+                    or expected_rows is None
+                    or verified_rows is None
+                    or completed_at is None
+                    or int(expected_rows) != int(verified_rows)
+                ):
+                    progress_status = "INCOMPLETE"
+                    progress_reason = "FORMAL_BENCHMARK_M5_PROGRESS_NOT_COMPLETE"
+                    break
+                cursor.execute(actual_queries[table], (t0_session,))
+                if int(cursor.fetchone()[0] or 0) != int(expected_rows):
+                    progress_status = "INCOMPLETE"
+                    progress_reason = "FORMAL_BENCHMARK_M5_PROGRESS_COUNT_MISMATCH"
+                    break
+    target_rows_by_key = {
+        (int(row[0]), int(row[5])): row
+        for row in target_rows
+        if due_endpoints.get(int(row[5])) == row[6]
+    }
+    targets: list[dict[str, Any]] = []
+    for observation in observation_rows:
+        obs_id, rule_id, entity_type, entity_id, enrollment_kind = observation[:5]
+        if entity_type != "STOCK":
+            continue
+        for horizon in _FORWARD_HORIZONS:
+            endpoint = due_endpoints.get(horizon)
+            row = target_rows_by_key.get((int(obs_id), horizon))
+            if endpoint is None:
+                targets.append(
+                    {
+                        "observation_id": int(obs_id),
+                        "rule_id": rule_id,
+                        "entity_type": entity_type,
+                        "entity_id": entity_id,
+                        "enrollment_kind": enrollment_kind,
+                        "horizon": horizon,
+                        "endpoint_session": None,
+                        "target_return": None,
+                        "outcome_quality": "NOT_DUE",
+                        "read_status": "NOT_DUE",
+                        "quote_age_sessions": None,
+                        "terminal_value": None,
+                        "terminal_value_quality": "NOT_APPLICABLE",
+                        "reason_codes": ["OFFICIAL_HORIZON_NOT_DUE"],
+                    }
+                )
+            elif row is None or row[9] == "NOT_DUE":
+                targets.append(
+                    {
+                        "observation_id": int(obs_id),
+                        "rule_id": rule_id,
+                        "entity_type": entity_type,
+                        "entity_id": entity_id,
+                        "enrollment_kind": enrollment_kind,
+                        "horizon": horizon,
+                        "endpoint_session": endpoint.isoformat(),
+                        "target_return": None,
+                        "outcome_quality": None,
+                        "read_status": "NOT_COMPUTED",
+                        "quote_age_sessions": None,
+                        "terminal_value": None,
+                        "terminal_value_quality": None,
+                        "reason_codes": ["DUE_TARGET_OUTCOME_NOT_STORED"],
+                    }
+                )
+            else:
+                row_reasons = list(row[14] or ())
+                targets.append(
+                    {
+                        "observation_id": int(row[0]),
+                        "rule_id": row[1],
+                        "entity_type": row[2],
+                        "entity_id": row[3],
+                        "enrollment_kind": row[4],
+                        "horizon": int(row[5]),
+                        "endpoint_session": row[6].isoformat() if row[6] else None,
+                        "target_return": str(_to_fraction(row[7], row[8]))
+                        if row[7] is not None and row[8]
+                        else None,
+                        "outcome_quality": row[9],
+                        "read_status": (
+                            "AVAILABLE"
+                            if _output_is_complete(row[9], row_reasons)
+                            else "INCOMPLETE"
+                        ),
+                        "quote_age_sessions": int(row[10])
+                        if row[10] is not None
+                        else None,
+                        "terminal_value": str(_to_fraction(row[11], row[12]))
+                        if row[11] is not None and row[12]
+                        else None,
+                        "terminal_value_quality": row[13],
+                        "reason_codes": row_reasons,
+                    }
+                )
+
+    control_match_by_observation: dict[int, tuple[str, int]] = {}
+    for row in control_rows:
+        control_match_by_observation.setdefault(int(row[0]), (str(row[4]), int(row[5])))
+    due_outcomes_by_key = {
+        (int(row[0]), int(row[1]), str(row[2])): row for row in outcome_rows
+    }
+    outcomes: list[dict[str, Any]] = []
+    for observation in observation_rows:
+        if observation[2] != "STOCK":
+            continue
+        obs_id = int(observation[0])
+        match_status, match_k = control_match_by_observation.get(obs_id, ("UNKNOWN", 0))
+        has_frozen_match = obs_id in control_match_by_observation
+        for horizon in _FORWARD_HORIZONS:
+            for variant in ("ITT", "CLEAN_SENSITIVITY"):
+                endpoint = due_endpoints.get(horizon)
+                row = due_outcomes_by_key.get((obs_id, horizon, variant))
+                if endpoint is None and has_frozen_match:
+                    outcomes.append(
+                        {
+                            "observation_id": obs_id,
+                            "horizon": horizon,
+                            "variant": variant,
+                            "match_status": match_status,
+                            "match_k": match_k,
+                            "control_return": None,
+                            "excess_return": None,
+                            "outcome_quality": "NOT_DUE",
+                            "read_status": "NOT_DUE",
+                            "reason_codes": ["OFFICIAL_HORIZON_NOT_DUE"],
+                            "estimated_control_count": 0,
+                            "max_quote_age_sessions": None,
+                        }
+                    )
+                elif row is None or row[9] == "NOT_DUE":
+                    outcomes.append(
+                        {
+                            "observation_id": obs_id,
+                            "horizon": horizon,
+                            "variant": variant,
+                            "match_status": match_status,
+                            "match_k": match_k,
+                            "control_return": None,
+                            "excess_return": None,
+                            "outcome_quality": None,
+                            "read_status": "NOT_COMPUTED",
+                            "reason_codes": [
+                                "T0_FROZEN_MATCH_SET_NOT_STORED"
+                                if not has_frozen_match
+                                else "DUE_M5_OUTCOME_NOT_STORED"
+                            ],
+                            "estimated_control_count": 0,
+                            "max_quote_age_sessions": None,
+                        }
+                    )
+                else:
+                    row_reasons = list(row[10] or ())
+                    outcomes.append(
+                        {
+                            "observation_id": int(row[0]),
+                            "horizon": int(row[1]),
+                            "variant": row[2],
+                            "match_status": row[3],
+                            "match_k": int(row[4]),
+                            "control_return": str(_to_fraction(row[5], row[6]))
+                            if row[5] is not None and row[6]
+                            else None,
+                            "excess_return": str(_to_fraction(row[7], row[8]))
+                            if row[7] is not None and row[8]
+                            else None,
+                            "outcome_quality": row[9],
+                            "read_status": (
+                                "AVAILABLE"
+                                if _output_is_complete(row[9], row_reasons)
+                                else "INCOMPLETE"
+                            ),
+                            "reason_codes": row_reasons,
+                            "estimated_control_count": int(row[11]),
+                            "max_quote_age_sessions": int(row[12])
+                            if row[12] is not None
+                            else None,
+                        }
+                    )
+    row_statuses = {
+        str(row.get("read_status"))
+        for row in benchmarks + targets + outcomes
+        if row.get("read_status")
+    }
+    if "INCOMPLETE" in row_statuses:
+        overall_status = "INCOMPLETE"
+    elif "NOT_COMPUTED" in row_statuses:
+        overall_status = "INCOMPLETE" if "AVAILABLE" in row_statuses else "NOT_COMPUTED"
+    elif "AVAILABLE" in row_statuses:
+        overall_status = "AVAILABLE"
+    elif "NOT_DUE" in row_statuses:
+        overall_status = "NOT_DUE"
+    elif members or controls:
+        overall_status = "T0_FROZEN"
+    else:
+        overall_status = "NO_STORED_FACT"
+    if progress_status != "AVAILABLE":
+        if progress_status == "NOT_COMPUTED":
+            overall_status = "NOT_COMPUTED"
+        elif overall_status not in {"NOT_DUE", "NOT_COMPUTED"}:
+            overall_status = "INCOMPLETE"
+        unavailable_status = (
+            "NOT_COMPUTED" if progress_status == "NOT_COMPUTED" else "INCOMPLETE"
+        )
+        for rows in (benchmarks, targets, outcomes):
+            for item in rows:
+                if item.get("read_status") == "AVAILABLE":
+                    item["read_status"] = unavailable_status
+                    item["reason_codes"] = list(
+                        dict.fromkeys(
+                            [
+                                *item.get("reason_codes", ()),
+                                progress_reason
+                                or "FORMAL_BENCHMARK_M5_PROGRESS_INCOMPLETE",
+                            ]
+                        )
+                    )
     return {
-        "status": "AVAILABLE" if benchmarks or controls else "NO_STORED_FACT",
+        "status": overall_status,
+        "reason_code": progress_reason,
         "t0_session": t0_session.isoformat(),
         "benchmarks": benchmarks,
+        "benchmark_members": members,
+        "target_outcomes": targets,
         "m5_controls": controls,
         "m5_outcomes": outcomes,
     }

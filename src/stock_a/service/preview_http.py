@@ -6370,6 +6370,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 result = read_formal_benchmarks_and_m5(
                     self.preview_server.state.config,
                     t0_session=t0,
+                    research_cutoff=self.preview_server.state.research_cutoff,
                     observation_id=obs_id,
                 )
                 self._send_json(200, {"ok": True, **result})
@@ -6395,6 +6396,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 result = read_formal_structure_first_events(
                     self.preview_server.state.config,
                     t0_session=t0,
+                    research_cutoff=self.preview_server.state.research_cutoff,
                     observation_id=obs_id,
                 )
                 self._send_json(200, {"ok": True, **result})

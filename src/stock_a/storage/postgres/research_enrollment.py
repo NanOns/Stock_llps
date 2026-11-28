@@ -2175,8 +2175,9 @@ def _enrollment_forward_paths(
                         )
                         metrics[f"{metric}_quality"] = m_qual
                         metrics[f"{metric}_reason"] = m_rsn
-                    metrics_observed = bool(metric_pairs) and all(
-                        metrics.get(metric) is not None
+                    metric_observed_count = sum(
+                        metrics.get(f"{metric}_quality") == "OBSERVED"
+                        and metrics.get(metric) is not None
                         for metric in ("mfe", "mae", "mdd_close")
                     )
                     item.update(
@@ -2203,7 +2204,9 @@ def _enrollment_forward_paths(
                         scope=scope,
                         path_metrics_status=(
                             "OBSERVED"
-                            if metrics_observed and path_quality == "OBSERVED"
+                            if metric_observed_count == len(metric_pairs)
+                            else "PARTIAL"
+                            if metric_observed_count > 0
                             else "UNKNOWN"
                         ),
                         **metrics,

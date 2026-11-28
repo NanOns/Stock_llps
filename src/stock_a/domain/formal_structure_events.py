@@ -69,7 +69,7 @@ def evaluate_structure_first_events(
             "reason_codes": ["WINDOW_NOT_DUE_OR_INCOMPLETE"],
         }
 
-    if earlier_unknown and (first_exit_session is None or True):
+    if earlier_unknown:
         # 只要在已知退出之前存在 UNKNOWN（或者没有退出但存在 UNKNOWN），first_exit 即 UNKNOWN 并保上界
         # 注：如果第一个事件发生在 UNKNOWN 之前（即 first_exit_session 确定早于任何 UNKNOWN），则为已知！
         first_unknown_day = next(

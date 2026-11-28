@@ -41,6 +41,8 @@ _BASE_BUSINESS_FACT_TABLES = frozenset(
         "formal_cohort_event_subrows",
         "formal_focus_episode_day_facts",
         "formal_forward_benchmarks",
+        "formal_forward_benchmark_members",
+        "formal_forward_target_outcomes",
         "formal_m5_control_outcomes",
         "formal_m5_matched_controls",
         "formal_research_observations",

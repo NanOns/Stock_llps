@@ -1086,12 +1086,12 @@ def restate_forward_path_metrics(
     for expected, desired in corrections:
         if (
             len(expected) != len(PATH_COLUMNS)
-            or len(desired) != 8
+            or len(desired) != 14
             or expected[0] > research_cutoff
             or expected[6] > research_cutoff
-            or expected[20:] != ("FORWARD_ADJUSTED", SCOPE)
+            or expected[20:22] != ("FORWARD_ADJUSTED", SCOPE)
             or expected[4] != PATH_VERSION
-            or expected[3] not in {1, 3, 5}
+            or expected[3] not in {1, 3, 5, 10, 20}
         ):
             raise ValueError("Forward路径纠错越过截止、坐标、版本或期限范围")
         scope = (
@@ -1127,7 +1127,9 @@ def restate_forward_path_metrics(
     update_sql = sql.SQL(
         "UPDATE source_forward_path_facts SET path_quality=%s,path_reasons=%s,"
         "mfe_numerator=%s,mfe_denominator=%s,mae_numerator=%s,mae_denominator=%s,"
-        "mdd_numerator=%s,mdd_denominator=%s WHERE target_session=%s "
+        "mdd_numerator=%s,mdd_denominator=%s,mfe_quality=%s,mfe_reason=%s,"
+        "mae_quality=%s,mae_reason=%s,mdd_quality=%s,mdd_reason=%s "
+        "WHERE target_session=%s "
         "AND source_symbol=%s "
         "AND horizon=%s AND path_rule_version=%s AND calendar_revision=%s "
         "AND endpoint_session=%s"
@@ -1175,7 +1177,7 @@ def restate_forward_path_metrics(
                     raise ResearchFactConflict(
                         "Forward路径纠错前业务行与已读PG事实不一致；事务已回滚"
                     )
-                corrected = actual[:12] + desired + actual[20:]
+                corrected = actual[:12] + desired[:8] + actual[20:22] + desired[8:]
                 after.append(corrected)
                 if corrected != actual:
                     updates.append(
@@ -1233,7 +1235,9 @@ def restate_forward_path_metrics(
             expected_after = []
             for actual in stored:
                 _expected, desired = expected_by_symbol[actual[1]]
-                expected_after.append(actual[:12] + desired + actual[20:])
+                expected_after.append(
+                    actual[:12] + desired[:8] + actual[20:22] + desired[8:]
+                )
             if stored != expected_after:
                 raise ResearchFactConflict("Forward路径异事务只读读回不匹配")
             read_back_count += len(stored)

@@ -111,6 +111,8 @@ def summarize_day(
                 event_maturity, event_quality = Counter(), Counter()
                 rule_reasons = Counter()
                 paths = {key: [] for key in ("mfe", "mae", "mdd")}
+                path_metric_quality = {key: Counter() for key in ("mfe", "mae", "mdd")}
+                path_metric_reasons = {key: Counter() for key in ("mfe", "mae", "mdd")}
                 weights = 0
                 due_count = 0
                 for symbol in members:
@@ -213,11 +215,37 @@ def summarize_day(
                             )
                     for reason in fact["path_reasons"]:
                         path_reasons[reason] += 1
-                    if fact["path_quality"] == "OBSERVED" and not fact["path_values"]:
-                        raise ValueError("完整路径缺少路径数值")
-                    if fact["path_quality"] == "OBSERVED":
-                        for key in paths:
-                            paths[key].append(Fraction(fact["path_values"][key]))
+                    default_metric_quality = (
+                        fact["path_quality"]
+                        if fact["path_quality"]
+                        in {"OBSERVED", "NOT_DUE", "NOT_COMPUTED", "INCOMPLETE"}
+                        else "UNKNOWN"
+                    )
+                    metric_qualities = fact.get("metric_qualities") or {}
+                    metric_reasons = fact.get("metric_reasons") or {}
+                    path_values = fact.get("path_values") or {}
+                    for key in paths:
+                        metric_quality = metric_qualities.get(
+                            key, default_metric_quality
+                        )
+                        if metric_quality not in {
+                            "OBSERVED",
+                            "UNKNOWN",
+                            "NOT_DUE",
+                            "NOT_COMPUTED",
+                            "INCOMPLETE",
+                        }:
+                            raise ValueError("Forward分项路径质量码无效")
+                        path_metric_quality[key][metric_quality] += 1
+                        reason = metric_reasons.get(key)
+                        if reason:
+                            path_metric_reasons[key][str(reason)] += 1
+                        if metric_quality == "OBSERVED":
+                            if key not in path_values or path_values[key] is None:
+                                raise ValueError("OBSERVED Forward分项缺少对应数值")
+                            paths[key].append(Fraction(path_values[key]))
+                        elif key in path_values and path_values[key] is not None:
+                            raise ValueError("非OBSERVED Forward分项携带可评价数值")
                     weights += (
                         len(frozen[symbol]["anchors"])
                         if rule == "D1_ANCHOR_WINDOW" and state == "TRUE"
@@ -248,6 +276,14 @@ def summarize_day(
                         "maturity": dict(maturity),
                         "endpoint_quality": dict(endpoint_quality),
                         "path_quality": dict(quality),
+                        "path_metric_quality": {
+                            key: dict(counts)
+                            for key, counts in path_metric_quality.items()
+                        },
+                        "path_metric_reasons": {
+                            key: dict(counts)
+                            for key, counts in path_metric_reasons.items()
+                        },
                         "endpoint_reasons": dict(endpoint_reasons),
                         "path_reasons": dict(path_reasons),
                         "rule_reasons": dict(rule_reasons),

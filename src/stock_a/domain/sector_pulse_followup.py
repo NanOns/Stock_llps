@@ -15,43 +15,85 @@ def _usable_close(
     expected_session: date,
     source_capture_id: int,
     label: str,
-) -> tuple[Fraction | None, str | None]:
+) -> tuple[Fraction | None, str | None, tuple[str, Any] | None]:
     if row is None:
-        return None, f"{label}_QFQ_ROW_MISSING"
+        return None, f"{label}_QFQ_ROW_MISSING", None
     if row.get("session_date") != expected_session:
-        return None, f"{label}_SESSION_MISMATCH"
+        return None, f"{label}_SESSION_MISMATCH", None
     if row.get("qfq_bar_status") != "TARGET_PRESENT":
-        return None, f"{label}_QFQ_BAR_NOT_PRESENT"
+        return None, f"{label}_QFQ_BAR_NOT_PRESENT", None
     if row.get("qfq_tradestatus_quality") != "OBSERVED":
-        return None, f"{label}_QFQ_TRADE_STATUS_UNKNOWN"
+        return None, f"{label}_QFQ_TRADE_STATUS_UNKNOWN", None
     trade_status = row.get("qfq_tradestatus_value")
     if type(trade_status) not in (str, int):
-        return None, f"{label}_QFQ_TRADE_STATUS_INVALID"
+        return None, f"{label}_QFQ_TRADE_STATUS_INVALID", None
     if str(trade_status) == "0":
-        return None, f"{label}_CONFIRMED_SUSPENSION"
+        return None, f"{label}_CONFIRMED_SUSPENSION", None
     if str(trade_status) != "1":
-        return None, f"{label}_QFQ_TRADE_STATUS_INVALID"
-    if row.get("qfq_price_quality") != "OBSERVED":
-        return None, f"{label}_QFQ_PRICE_NOT_OBSERVED"
+        return None, f"{label}_QFQ_TRADE_STATUS_INVALID", None
     if row.get("qfq_price_coordinate") != "FORWARD_ADJUSTED":
-        return None, f"{label}_QFQ_PRICE_COORDINATE_UNKNOWN"
+        return None, f"{label}_QFQ_PRICE_COORDINATE_UNKNOWN", None
     capture_id = row.get("source_capture_id")
     if type(capture_id) is not int or capture_id != source_capture_id:
-        return None, f"{label}_SOURCE_IDENTITY_MISMATCH"
-    values = [row.get(f"qfq_{field}") for field in ("open", "high", "low", "close")]
-    if any(value is None for value in values):
-        return None, f"{label}_OHLC_MISSING"
-    try:
-        opening, high, low, close = (exact_number(value) for value in values)
-    except (TypeError, ValueError, ZeroDivisionError):
-        return None, f"{label}_OHLC_INVALID"
+        return None, f"{label}_SOURCE_IDENTITY_MISMATCH", None
+    overall_quality = row.get("qfq_price_quality")
+    known_values: dict[str, Fraction] = {}
+    for field in ("open", "high", "low", "close"):
+        raw_value = row.get(f"qfq_{field}")
+        quality_column = f"qfq_{field}_quality"
+        field_quality = (
+            row.get(quality_column) if quality_column in row else overall_quality
+        )
+        if raw_value is None or field_quality != "OBSERVED":
+            continue
+        try:
+            value = exact_number(raw_value)
+        except (TypeError, ValueError, ZeroDivisionError):
+            return None, f"{label}_OHLC_INVALID", None
+        if value <= 0:
+            return None, f"{label}_OHLC_INVALID", None
+        known_values[field] = value
+    close_quality_column = "qfq_close_quality"
+    close_quality = (
+        row.get(close_quality_column)
+        if close_quality_column in row
+        else overall_quality
+    )
+    if close_quality != "OBSERVED" or "close" not in known_values:
+        return None, f"{label}_QFQ_CLOSE_NOT_OBSERVED", None
+    known_open_close = [
+        known_values[field] for field in ("open", "close") if field in known_values
+    ]
     if (
-        min(opening, high, low, close) <= 0
-        or low > min(opening, close)
-        or high < max(opening, close)
+        "high" in known_values
+        and known_open_close
+        and known_values["high"] < max(known_open_close)
+        or "low" in known_values
+        and known_open_close
+        and known_values["low"] > min(known_open_close)
+        or "high" in known_values
+        and "low" in known_values
+        and known_values["high"] < known_values["low"]
     ):
-        return None, f"{label}_OHLC_INVALID"
-    return close, None
+        return None, f"{label}_OHLC_INVALID", None
+    close = known_values["close"]
+    explicit_coordinate = row.get("qfq_coordinate_id")
+    if (
+        isinstance(explicit_coordinate, str)
+        and explicit_coordinate.strip()
+        and explicit_coordinate != "FORWARD_ADJUSTED"
+    ):
+        coordinate_identity = ("EXPLICIT", explicit_coordinate)
+    else:
+        # 一个完全相同的QFQ捕获身份可以证明同一经济坐标；不同捕获ID本身不能。
+        coordinate_identity = ("CAPTURE", capture_id)
+    return close, None, coordinate_identity
+
+
+def _same_economic_coordinate(
+    left: tuple[str, Any] | None, right: tuple[str, Any] | None
+) -> bool:
+    return left is not None and right is not None and left == right
 
 
 def source_sector_pulse_followup_outcome(
@@ -89,13 +131,13 @@ def source_sector_pulse_followup_outcome(
         if len(by_session) != len(rows):
             reasons.add("DUPLICATE_RAW_MEMBER_SESSION")
             continue
-        t0_close, t0_reason = _usable_close(
+        t0_close, t0_reason, t0_coordinate = _usable_close(
             by_session.get(t0_session),
             expected_session=t0_session,
             source_capture_id=t0_source_capture_id,
             label="T0",
         )
-        target_close, target_reason = _usable_close(
+        target_close, target_reason, target_coordinate = _usable_close(
             by_session.get(target_session),
             expected_session=target_session,
             source_capture_id=target_source_capture_id,
@@ -106,6 +148,9 @@ def source_sector_pulse_followup_outcome(
         if target_reason:
             reasons.add(target_reason)
         if t0_close is None or target_close is None:
+            continue
+        if not _same_economic_coordinate(t0_coordinate, target_coordinate):
+            reasons.add("QFQ_ECONOMIC_COORDINATE_NOT_PROVEN")
             continue
         observed_returns.append(target_close / t0_close - 1)
 

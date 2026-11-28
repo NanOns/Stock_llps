@@ -8,7 +8,7 @@ from fractions import Fraction
 from typing import Any, Mapping, Sequence
 
 
-_HORIZONS = (1, 3, 5)
+_HORIZONS = (1, 3, 5, 10, 20)
 _KINDS = ("INDUSTRY", "CONCEPT")
 _PULSE_STATES = ("TRUE", "FALSE", "UNKNOWN")
 _TRANSITION_STATES = (
