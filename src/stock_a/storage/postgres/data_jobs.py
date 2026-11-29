@@ -2972,6 +2972,30 @@ def _cleanup_version_rows(
                     else (list(observation_ids),),
                 )
                 dependent_rows[table] = int(cursor.fetchone()[0] or 0)
+            if evaluation_ids:
+                cursor.execute(
+                    """SELECT rule_id, entity_id
+                       FROM stock.formal_cohort_evaluations
+                       WHERE id=ANY(%s::bigint[]) AND entity_type='STOCK'""",
+                    (list(evaluation_ids),),
+                )
+                stock_eval_pairs = [(str(r[0]), str(r[1])) for r in cursor.fetchall()]
+                if stock_eval_pairs:
+                    from stock_a.storage.postgres.formal_cohort import (
+                        count_prior_m5_clean_outcomes_in_cursor,
+                    )
+
+                    dependent_rows["stock.formal_m5_control_outcomes"] = (
+                        dependent_rows.get("stock.formal_m5_control_outcomes", 0)
+                        + count_prior_m5_clean_outcomes_in_cursor(
+                            cursor,
+                            changed_sessions=(target_session,),
+                            rule_entity_pairs_by_session={
+                                target_session: stock_eval_pairs
+                            },
+                            exclude_t0_sessions=target_sessions,
+                        )
+                    )
             from stock_a.storage.postgres.formal_cohort import ALL_FORMAL_COHORT_RULES
 
             if rules == tuple(sorted(ALL_FORMAL_COHORT_RULES)):
@@ -4238,6 +4262,32 @@ def _cleanup_version_rows(
         out_versions = []
         for idx, d_sess in enumerate(req_dates):
             if idx == 0:
+                earlier_clean_count = 0
+                cursor.execute(
+                    """SELECT target_session, rule_id, entity_id
+                       FROM stock.formal_cohort_evaluations
+                       WHERE target_session >= %s AND target_session <= %s
+                         AND entity_type='STOCK'""",
+                    (min_sess, cutoff),
+                )
+                d2_eval_pairs_by_day: dict[date, list[tuple[str, str]]] = {}
+                for eval_day, eval_rule, eval_entity in cursor.fetchall():
+                    d2_eval_pairs_by_day.setdefault(eval_day, []).append(
+                        (str(eval_rule), str(eval_entity))
+                    )
+                if d2_eval_pairs_by_day:
+                    from stock_a.storage.postgres.formal_cohort import (
+                        count_prior_m5_clean_outcomes_in_cursor,
+                    )
+
+                    earlier_clean_count = count_prior_m5_clean_outcomes_in_cursor(
+                        cursor,
+                        changed_sessions=sorted(d2_eval_pairs_by_day),
+                        rule_entity_pairs_by_session=d2_eval_pairs_by_day,
+                        exclude_t0_sessions=sorted(
+                            d for d in d2_eval_pairs_by_day if min_sess <= d <= cutoff
+                        ),
+                    )
                 out_versions.append(
                     {
                         "target_session": d_sess,
@@ -4262,7 +4312,8 @@ def _cleanup_version_rows(
                             "stock.formal_forward_target_outcomes": int(cnt_row[15]),
                             "stock.formal_forward_benchmarks": int(cnt_row[16]),
                             "stock.formal_m5_matched_controls": int(cnt_row[17]),
-                            "stock.formal_m5_control_outcomes": int(cnt_row[18]),
+                            "stock.formal_m5_control_outcomes": int(cnt_row[18])
+                            + earlier_clean_count,
                             "stock.formal_structure_first_events": int(cnt_row[19])
                             + earlier_structure_count,
                         },
@@ -6352,15 +6403,48 @@ def clear_derived_module(
                 ):
                     cursor.execute(query, (t0_session,))
                     record_r05_delete(table, t0_session, cursor.rowcount)
+                cursor.execute(
+                    """DELETE FROM stock.formal_cohort_event_subrows
+                       WHERE target_session=%s""",
+                    (t0_session,),
+                )
+                record_r05_delete(
+                    "stock.formal_cohort_event_subrows", t0_session, cursor.rowcount
+                )
+                cursor.execute(
+                    """DELETE FROM stock.formal_cohort_evaluations
+                       WHERE target_session=%s
+                       RETURNING rule_id, entity_type, entity_id""",
+                    (t0_session,),
+                )
+                deleted_d2_eval_rows = cursor.fetchall()
+                record_r05_delete(
+                    "stock.formal_cohort_evaluations",
+                    t0_session,
+                    len(deleted_d2_eval_rows),
+                )
+                deleted_d2_stock_pairs = [
+                    (str(row[0]), str(row[2]))
+                    for row in deleted_d2_eval_rows
+                    if str(row[1]) == "STOCK"
+                ]
+                if deleted_d2_stock_pairs:
+                    from stock_a.storage.postgres.formal_cohort import (
+                        invalidate_prior_m5_clean_outcomes_in_cursor,
+                    )
+
+                    prior_clean_deleted = invalidate_prior_m5_clean_outcomes_in_cursor(
+                        cursor,
+                        changed_session=t0_session,
+                        rule_entity_pairs=deleted_d2_stock_pairs,
+                    )
+                    for prior_t0, deleted_cnt in prior_clean_deleted.items():
+                        record_r05_delete(
+                            "stock.formal_m5_control_outcomes",
+                            prior_t0,
+                            deleted_cnt,
+                        )
                 for table, query in (
-                    (
-                        "stock.formal_cohort_event_subrows",
-                        "DELETE FROM stock.formal_cohort_event_subrows WHERE target_session=%s",
-                    ),
-                    (
-                        "stock.formal_cohort_evaluations",
-                        "DELETE FROM stock.formal_cohort_evaluations WHERE target_session=%s",
-                    ),
                     (
                         "stock.formal_research_observations",
                         "DELETE FROM stock.formal_research_observations WHERE t0_session=%s",
@@ -7246,10 +7330,12 @@ def clear_derived_module(
                     )
                     cursor.execute(
                         """DELETE FROM stock.formal_cohort_evaluations
-                           WHERE id=ANY(%s::bigint[])""",
+                           WHERE id=ANY(%s::bigint[])
+                           RETURNING rule_id, entity_type, entity_id""",
                         (evaluation_ids,),
                     )
-                    count = cursor.rowcount
+                    deleted_up_eval_rows = cursor.fetchall()
+                    count = len(deleted_up_eval_rows)
                     record_r05_delete(
                         "stock.formal_cohort_evaluations", target_session, count
                     )
@@ -7259,6 +7345,37 @@ def clear_derived_module(
                         )
                         + count
                     )
+                    deleted_up_stock_pairs = [
+                        (str(row[0]), str(row[2]))
+                        for row in deleted_up_eval_rows
+                        if str(row[1]) == "STOCK"
+                    ]
+                    if deleted_up_stock_pairs:
+                        from stock_a.storage.postgres.formal_cohort import (
+                            invalidate_prior_m5_clean_outcomes_in_cursor,
+                        )
+
+                        prior_clean_deleted = (
+                            invalidate_prior_m5_clean_outcomes_in_cursor(
+                                cursor,
+                                changed_session=target_session,
+                                rule_entity_pairs=deleted_up_stock_pairs,
+                            )
+                        )
+                        for prior_t0, deleted_cnt in prior_clean_deleted.items():
+                            record_r05_delete(
+                                "stock.formal_m5_control_outcomes",
+                                prior_t0,
+                                deleted_cnt,
+                            )
+                            r05_deleted_fact_counts[
+                                "stock.formal_m5_control_outcomes"
+                            ] = (
+                                r05_deleted_fact_counts.get(
+                                    "stock.formal_m5_control_outcomes", 0
+                                )
+                                + deleted_cnt
+                            )
 
             cursor.execute(
                 """UPDATE stock.data_job_progress AS p
@@ -8997,7 +9114,14 @@ def read_formal_maturation_work_scope(
                         or not _forward_output_is_complete(quality, reasons)
                     ):
                         benchmark_incomplete.append("TARGET_OUTCOME_DUE_KEY_NOT_MATURE")
-                    if not is_due and (endpoint is not None or quality != "NOT_DUE"):
+                    if not is_due and not (
+                        (endpoint is None and quality == "NOT_DUE")
+                        or (
+                            endpoint is not None
+                            and endpoint > cutoff
+                            and _forward_output_is_complete(quality, reasons)
+                        )
+                    ):
                         benchmark_incomplete.append(
                             "TARGET_OUTCOME_FUTURE_KEY_STATE_INVALID"
                         )
@@ -9417,7 +9541,16 @@ def read_formal_maturation_work_scope(
                         )
                     ):
                         benchmark_incomplete.append("BENCHMARK_DUE_KEY_NOT_MATURE")
-                    if not is_due and (endpoint is not None or quality != "NOT_DUE"):
+                    if not is_due and not (
+                        (endpoint is None and quality == "NOT_DUE")
+                        or (
+                            endpoint is not None
+                            and endpoint > cutoff
+                            and _forward_output_is_complete(
+                                quality, reasons, benchmark_kind=kind
+                            )
+                        )
+                    ):
                         benchmark_incomplete.append(
                             "BENCHMARK_FUTURE_KEY_STATE_INVALID"
                         )
@@ -9501,8 +9634,8 @@ def read_formal_maturation_work_scope(
                         continue
 
                     scope_pits = unfrozen_scope_pits.get(scope) or {False}
-                    # 若同一未冻结scope有多个lane，取最严格或逐lane核对；当前默认H为主。
-                    pit_for_scope = True if scope_pits == {True} else False
+                    # B4: 只要未冻结scope包含L/LATE观察，必须按严格PIT核验，绝不借H非PIT证据冒充L。
+                    pit_for_scope = True in scope_pits
                     member_oracle = _get_member_oracle(pit_for_scope)
                     if scope == ("MARKET", "MARKET_UNIVERSE"):
                         if not member_oracle["universe_complete"]:
@@ -10042,7 +10175,36 @@ def read_formal_maturation_work_scope(
                 non_stock_m5 = {
                     key for key in actual_m5 if key[0] not in m5_observation_ids
                 }
-                if actual_stock_m5 != expected_m5_keys or non_stock_m5:
+                actual_due_m5 = {key for key in actual_stock_m5 if key[1] in due}
+                actual_invalid_m5 = {
+                    key
+                    for key in actual_stock_m5
+                    if key[1] not in horizons or key[2] not in variants
+                }
+                later_mature_m5 = {
+                    key
+                    for key in actual_stock_m5
+                    if key[1] in horizons
+                    and key[1] not in due
+                    and key[2] in variants
+                    and _forward_output_is_complete(
+                        actual_m5[key][0], actual_m5[key][1]
+                    )
+                }
+                actual_invalid_later_m5 = {
+                    key
+                    for key in actual_stock_m5
+                    if key[1] in horizons
+                    and key[1] not in due
+                    and key[2] in variants
+                    and key not in later_mature_m5
+                }
+                if (
+                    actual_due_m5 != expected_m5_keys
+                    or non_stock_m5
+                    or actual_invalid_m5
+                    or actual_invalid_later_m5
+                ):
                     benchmark_incomplete.append("M5_OUTCOME_KEYSET_INCOMPLETE")
                 for obs_id, horizon, _variant in expected_m5_keys:
                     outcome = actual_m5.get((obs_id, horizon, _variant))
@@ -10063,7 +10225,7 @@ def read_formal_maturation_work_scope(
                         )
                 benchmark_expected["stock.formal_m5_control_outcomes"] = len(
                     expected_m5_keys
-                )
+                ) + len(later_mature_m5)
 
             structure_obs_ids = all_observation_ids
             expected_structure_keys = {
@@ -10073,9 +10235,40 @@ def read_formal_maturation_work_scope(
                 if endpoint <= cutoff
             }
             actual_structure = structure_rows.get(t0, {})
-            if set(actual_structure) != expected_structure_keys or any(
-                actual_structure.get(key) == "NOT_DUE"
-                for key in expected_structure_keys
+            actual_due_structure = {
+                key
+                for key in actual_structure
+                if key[0] in structure_obs_ids and key[1] in due
+            }
+            invalid_structure_keys = {
+                key
+                for key in actual_structure
+                if key[0] not in structure_obs_ids or key[1] not in horizons
+            }
+            later_mature_structure = {
+                key
+                for key in actual_structure
+                if key[0] in structure_obs_ids
+                and key[1] in horizons
+                and key[1] not in due
+                and actual_structure.get(key) != "NOT_DUE"
+            }
+            invalid_later_structure = {
+                key
+                for key in actual_structure
+                if key[0] in structure_obs_ids
+                and key[1] in horizons
+                and key[1] not in due
+                and key not in later_mature_structure
+            }
+            if (
+                actual_due_structure != expected_structure_keys
+                or invalid_structure_keys
+                or invalid_later_structure
+                or any(
+                    actual_structure.get(key) == "NOT_DUE"
+                    for key in expected_structure_keys
+                )
             ):
                 structure_incomplete.append("STRUCTURE_DUE_KEYSET_INCOMPLETE")
             if cohort_status != "AVAILABLE":
@@ -10084,7 +10277,7 @@ def read_formal_maturation_work_scope(
                 )
             structure_expected["stock.formal_structure_first_events"] = len(
                 expected_structure_keys
-            )
+            ) + len(later_mature_structure)
 
             if benchmark_incomplete:
                 benchmark_work.append(t0)
@@ -13527,11 +13720,37 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 )
                 cursor.execute(
                     """DELETE FROM stock.formal_cohort_evaluations
-                       WHERE target_session=%s RETURNING target_session""",
+                       WHERE target_session=%s
+                       RETURNING rule_id, entity_type, entity_id""",
                     (t0_session,),
                 )
-                cursor.fetchall()
-                _mark("stock.formal_cohort_evaluations", [t0_session], cursor.rowcount)
+                deleted_raw_eval_rows = cursor.fetchall()
+                _mark(
+                    "stock.formal_cohort_evaluations",
+                    [t0_session],
+                    len(deleted_raw_eval_rows),
+                )
+                deleted_raw_stock_pairs = [
+                    (str(row[0]), str(row[2]))
+                    for row in deleted_raw_eval_rows
+                    if str(row[1]) == "STOCK"
+                ]
+                if deleted_raw_stock_pairs:
+                    from stock_a.storage.postgres.formal_cohort import (
+                        invalidate_prior_m5_clean_outcomes_in_cursor,
+                    )
+
+                    prior_clean_deleted = invalidate_prior_m5_clean_outcomes_in_cursor(
+                        cursor,
+                        changed_session=t0_session,
+                        rule_entity_pairs=deleted_raw_stock_pairs,
+                    )
+                    for prior_t0, deleted_cnt in prior_clean_deleted.items():
+                        _mark(
+                            "stock.formal_m5_control_outcomes",
+                            [prior_t0],
+                            deleted_cnt,
+                        )
                 # FK cascade removes observation-keyed target/M5/structure outcomes.
                 cursor.execute(
                     """DELETE FROM stock.formal_research_observations

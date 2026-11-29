@@ -494,6 +494,8 @@ def _resolve_member_endpoint(
     trade_status_by_symbol_session: Mapping[tuple[str, date], set[str]],
     terminal_value_fact: Mapping[str, Any] | None = None,
     delisting_facts_by_entity: Mapping[str, Mapping[str, Any]] | None = None,
+    endpoint_entity_by_symbol_session: Mapping[tuple[str, date], set[str]]
+    | None = None,
 ) -> dict[str, Any]:
     symbol = str(member["source_symbol"])
     p0 = member.get("p0")
@@ -507,6 +509,20 @@ def _resolve_member_endpoint(
             "reason_codes": list(member.get("reason_codes") or ())
             or ["FROZEN_MEMBER_T0_PRICE_UNKNOWN"],
         }
+    member_entity_id = str(member.get("entity_id") or "")
+    if endpoint_entity_by_symbol_session and member_entity_id:
+        observed_entities = endpoint_entity_by_symbol_session.get(
+            (symbol, endpoint_session)
+        )
+        if observed_entities and observed_entities != {member_entity_id}:
+            return {
+                "return_value": None,
+                "quality": "UNKNOWN",
+                "quote_age_sessions": None,
+                "terminal_value": None,
+                "terminal_quality": "NOT_APPLICABLE",
+                "reason_codes": ["ENDPOINT_SYMBOL_ENTITY_IDENTITY_CONFLICT"],
+            }
     actual_endpoint, endpoint_reason = _verified_qfq_close(
         source_symbol=symbol,
         session=endpoint_session,
@@ -707,6 +723,8 @@ def _basket_endpoint(
     freeze_reason_codes: Sequence[str] = (),
     benchmark_kind: str | None = None,
     coverage_ratio: Fraction | None = None,
+    endpoint_entity_by_symbol_session: Mapping[tuple[str, date], set[str]]
+    | None = None,
 ) -> dict[str, Any]:
     if not members or freeze_reason_codes:
         return {
@@ -779,6 +797,7 @@ def _basket_endpoint(
                 supplied_facts=terminal_value_facts,
                 delisting_facts_by_entity=delisting_facts_by_entity or {},
             ),
+            endpoint_entity_by_symbol_session=endpoint_entity_by_symbol_session,
         )
         member_results.append((member, result))
         if result["return_value"] is not None:
@@ -791,8 +810,15 @@ def _basket_endpoint(
     evaluable_count = sum(
         1 for _, result in member_results if result["return_value"] is not None
     )
-    if evaluable_count == len(members):
-        endpoint_return: Fraction | None = endpoint_sum
+    initial_p0_incomplete = any(
+        m.get("p0_quality") != "OBSERVED" or m.get("p0") is None for m in members
+    )
+    if initial_p0_incomplete:
+        # 合同§11.9：任一必要初始T0 P0未准备时，该基准必须为UNKNOWN，不得降为PARTIAL_UNVALUED。
+        endpoint_return: Fraction | None = None
+        quality = "UNKNOWN"
+    elif evaluable_count == len(members):
+        endpoint_return = endpoint_sum
         quality = "MARKED_ESTIMATE" if estimated_count else "OBSERVED"
     elif evaluable_count:
         endpoint_return = None
@@ -808,6 +834,8 @@ def _basket_endpoint(
             + list(result.get("reason_codes", ()))
         }
     )
+    if initial_p0_incomplete:
+        reasons = sorted(set(reasons) | {"BASKET_INITIAL_T0_P0_INCOMPLETE"})
 
     # 严格路径指标只用每个会话均有同T0锚定坐标的实际收盘；估值不填造OHLC/close。
     closes: dict[str, dict[date, tuple[Fraction | None, str | None, str]]] = {}
@@ -1361,9 +1389,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                       endpoint_session, outcome_quality, reason_codes,
                       basket_member_count, coverage_ratio_num, coverage_ratio_den
                FROM stock.formal_forward_benchmarks
-               WHERE t0_session=%s
-                 AND (endpoint_session IS NULL OR endpoint_session<=%s)""",
-            (t0_session, research_cutoff),
+               WHERE t0_session=%s""",
+            (t0_session,),
         )
         existing_benchmark_rows = cursor.fetchall()
         cursor.execute(
@@ -1371,9 +1398,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                       target_return_numerator,target_return_denominator,quote_age_sessions,
                       terminal_value_numerator,terminal_value_denominator,terminal_value_quality
                FROM stock.formal_forward_target_outcomes
-               WHERE t0_session=%s
-                 AND (endpoint_session IS NULL OR endpoint_session<=%s)""",
-            (t0_session, research_cutoff),
+               WHERE t0_session=%s""",
+            (t0_session,),
         )
         existing_target_rows = cursor.fetchall()
         cursor.execute(
@@ -1390,6 +1416,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
             {str(row[1]) for row in evaluation_rows if row[1] is not None}
         )
         later_evaluation_rows: list[tuple[Any, ...]] = []
+        endpoint_entity_by_symbol_session: dict[tuple[str, date], set[str]] = {}
         if all_path_sessions and t0_stock_entity_ids:
             cursor.execute(
                 """SELECT rule_id,entity_id,target_session,state
@@ -1404,7 +1431,30 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 ),
             )
             later_evaluation_rows = cursor.fetchall()
+        if all_path_sessions:
+            cursor.execute(
+                """SELECT DISTINCT source_symbol, target_session, entity_id
+                   FROM stock.formal_cohort_evaluations
+                   WHERE target_session=ANY(%s::date[])
+                     AND entity_type='STOCK'
+                     AND universe_status='ELIGIBLE'
+                     AND source_symbol IS NOT NULL
+                     AND entity_id IS NOT NULL""",
+                (list(all_path_sessions),),
+            )
+            for sym_v, sess_v, ent_v in cursor.fetchall():
+                endpoint_entity_by_symbol_session.setdefault(
+                    (str(sym_v), sess_v), set()
+                ).add(str(ent_v))
 
+    obs_entity_by_id: dict[int, str] = {int(o[0]): str(o[3]) for o in obs_rows}
+    supplied_verified_terminal_entities: set[str] = {
+        str(ent_id)
+        for ent_id, fact in (terminal_value_facts or {}).items()
+        if fact.get("delisted_by_endpoint") is True
+        and fact.get("evidence_verified") is True
+        and fact.get("terminal_value") is not None
+    }
     existing_benchmark_by_key: dict[tuple[str, int, str], tuple[Any, ...]] = {
         (str(row[0]), int(row[1]), str(row[2])): row for row in existing_benchmark_rows
     }
@@ -1416,6 +1466,11 @@ def produce_formal_benchmarks_and_m5_for_t0(
         for row in existing_target_rows
         if due_horizons.get(int(row[1])) == row[2]
         and _output_is_complete(row[3], row[4])
+        and not (
+            str(row[3]) == "UNKNOWN"
+            and "DELISTING_TERMINAL_VALUE_MISSING" in set(row[4] or ())
+            and obs_entity_by_id.get(int(row[0])) in supplied_verified_terminal_entities
+        )
     }
     skip_m5_keys = {
         (int(row[0]), int(row[1]), str(row[2]))
@@ -1426,8 +1481,14 @@ def produce_formal_benchmarks_and_m5_for_t0(
         (int(row[0]), int(row[1]))
         for row in existing_target_rows
         if due_horizons.get(int(row[1])) is None
-        and row[2] is None
-        and row[3] == "NOT_DUE"
+        and (
+            (row[2] is None and row[3] == "NOT_DUE")
+            or (
+                row[2] is not None
+                and row[2] > research_cutoff
+                and str(row[3]) != "NOT_DUE"
+            )
+        )
     }
     existing_target_by_key = {
         (int(row[0]), int(row[1])): row for row in existing_target_rows
@@ -2131,7 +2192,15 @@ def produce_formal_benchmarks_and_m5_for_t0(
             for member in existing_group:
                 if member.get("p0_quality") == "OBSERVED":
                     continue
-                pinfo = price_info_by_symbol.get(str(member["source_symbol"]), {})
+                m_symbol = str(member["source_symbol"])
+                m_entity = str(member["entity_id"])
+                # B2: 补齐原冻结成员P0前必须验证该symbol在T0严格唯一归属原entity_id。
+                if (
+                    m_symbol in identity_conflicts
+                    or entity_by_symbol.get(m_symbol) != m_entity
+                ):
+                    continue
+                pinfo = price_info_by_symbol.get(m_symbol, {})
                 if pinfo.get("p0_quality") != "OBSERVED" or pinfo.get("p0") is None:
                     continue
                 p0_num, p0_den = _pair(pinfo.get("p0"))
@@ -2413,14 +2482,26 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         or c_p0_quality == "OBSERVED"
                     ):
                         continue
-                    frozen_src = market_p0_by_entity.get(str(c_entity))
-                    if frozen_src is None or frozen_src.get("p0_quality") != "OBSERVED":
-                        pinfo = price_info_by_symbol.get(str(c_symbol), {})
+                    c_symbol_str = str(c_symbol)
+                    c_entity_str = str(c_entity)
+                    frozen_src = market_p0_by_entity.get(c_entity_str)
+                    if frozen_src is not None and (
+                        str(frozen_src.get("source_symbol") or "") != c_symbol_str
+                        or frozen_src.get("p0_quality") != "OBSERVED"
+                    ):
+                        frozen_src = None
+                    if frozen_src is None:
+                        # B2: 回退price_info_by_symbol前必须验证symbol在T0唯一归属原控制实体。
                         if (
-                            pinfo.get("p0_quality") == "OBSERVED"
-                            and pinfo.get("p0") is not None
+                            c_symbol_str not in identity_conflicts
+                            and entity_by_symbol.get(c_symbol_str) == c_entity_str
                         ):
-                            frozen_src = pinfo
+                            pinfo = price_info_by_symbol.get(c_symbol_str, {})
+                            if (
+                                pinfo.get("p0_quality") == "OBSERVED"
+                                and pinfo.get("p0") is not None
+                            ):
+                                frozen_src = pinfo
                     if (
                         frozen_src is None
                         or frozen_src.get("p0_quality") != "OBSERVED"
@@ -2808,6 +2889,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             supplied_facts=terminal_value_facts,
                             delisting_facts_by_entity=delisting_facts_by_entity,
                         ),
+                        endpoint_entity_by_symbol_session=endpoint_entity_by_symbol_session,
                     )
                     target_result = {
                         "endpoint_session": endpoint_session,
@@ -2910,6 +2992,25 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     benchmark_key = (f"OBS:{obs_id}", horizon, kind)
                     stored_benchmark = existing_benchmark_by_key.get(benchmark_key)
                     if (
+                        endpoint_session is None
+                        and stored_benchmark is not None
+                        and (
+                            (
+                                stored_benchmark[4] is not None
+                                and stored_benchmark[4] > research_cutoff
+                                and str(stored_benchmark[5]) != "NOT_DUE"
+                            )
+                            or (
+                                stored_benchmark[4] is None
+                                and str(stored_benchmark[5]) == "NOT_DUE"
+                                and str(stored_benchmark[3]) == ref_id
+                                and int(stored_benchmark[7]) == len(effective_members)
+                            )
+                        )
+                    ):
+                        # A包: 较早研究截止日不得覆盖已经合法成熟的较晚期限，也不得因缺晚捕获重复改写既有NOT_DUE。
+                        continue
+                    if (
                         not (kind == "MARKET" and invalidated_market)
                         and (kind, ref_id) not in p0_backfilled_scopes
                         and stored_benchmark is not None
@@ -2996,6 +3097,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
                                 delisting_facts_by_entity=delisting_facts_by_entity,
                                 benchmark_kind=kind,
                                 coverage_ratio=effective_cov_ratio,
+                                endpoint_entity_by_symbol_session=endpoint_entity_by_symbol_session,
                             )
                         basket = basket_cache[cache_key]
                     target_return = target_result.get("return_value")
@@ -3019,9 +3121,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         rel_reason.append(
                             "RELATIVE_RETURN_NOT_APPLICABLE_TO_SECTOR_TARGET"
                         )
-                    elif any(
-                        str(reason).startswith("COMPLETE_UNKNOWN_")
-                        for reason in target_result.get("reason_codes", ())
+                    elif _is_permanent_unknown_reasons(
+                        target_result.get("reason_codes")
                     ):
                         rel_reason.append(
                             "COMPLETE_UNKNOWN_RELATIVE_RETURN_TARGET_UNAVAILABLE"
@@ -3254,6 +3355,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             trade_status_by_symbol_session=trade_status_by_symbol_session,
                             terminal_value_facts=terminal_value_facts,
                             delisting_facts_by_entity=delisting_facts_by_entity,
+                            endpoint_entity_by_symbol_session=endpoint_entity_by_symbol_session,
                         )
                     control_return = outcome.get("endpoint_return")
                     target_return = target_result.get("return_value")
@@ -3269,9 +3371,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             "TARGET_ESTIMATE_STORED_SEPARATELY_FROM_M5_EXCESS"
                         )
                     elif target_result.get("quality") != "OBSERVED":
-                        if any(
-                            str(reason).startswith("COMPLETE_UNKNOWN_")
-                            for reason in target_result.get("reason_codes", ())
+                        if _is_permanent_unknown_reasons(
+                            target_result.get("reason_codes")
                         ):
                             reasons.append(
                                 "COMPLETE_UNKNOWN_TARGET_ENDPOINT_EXCESS_NOT_COMPUTED"
@@ -3290,6 +3391,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         and stored_m5 is not None
                     ):
                         # B1: 不能仅凭 match_k 跳过 CLEAN_SENSITIVITY，须核对真实计算收益、超额与质量完全一致。
+                        # A包: 若已存结果为合法OBSERVED，且本次仅因较早截止缺少价格捕获证明得到UNKNOWN（非规则状态变更），不得降级覆盖。
                         stored_ctrl_ret = _to_fraction(stored_m5[7], stored_m5[8])
                         stored_excess = _to_fraction(stored_m5[9], stored_m5[10])
                         if (
@@ -3297,6 +3399,11 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             and int(stored_m5[6]) == effective_k
                             and stored_ctrl_ret == control_return
                             and stored_excess == excess
+                        ) or (
+                            str(stored_m5[3]) == "OBSERVED"
+                            and int(stored_m5[6]) == effective_k
+                            and quality == "UNKNOWN"
+                            and control_return is None
                         ):
                             continue
                     m5_outcome_rows.append(
@@ -3617,7 +3724,11 @@ def read_formal_benchmarks_and_m5(
                         "outcome_quality": row[18],
                         "read_status": (
                             "AVAILABLE"
-                            if _output_is_complete(row[18], row_reasons)
+                            if _output_is_complete(
+                                row[18],
+                                row_reasons,
+                                benchmark_kind=key["benchmark_kind"],
+                            )
                             else "INCOMPLETE"
                         ),
                         "reason_codes": row_reasons,
@@ -3853,6 +3964,8 @@ def read_formal_benchmarks_and_m5(
                WHERE p.target_session=%s
                  AND p.stage_code='FORMAL_BENCHMARK_M5'
                  AND p.business_table=ANY(%s::text[])
+                 AND NOT (p.status IN ('NOT_STARTED','NO_CHANGE') AND p.completed_at IS NULL
+                          AND p.expected_rows IS NULL)
                ORDER BY p.business_table,COALESCE(p.updated_at,j.updated_at) DESC,
                         p.job_id DESC""",
             (t0_session, list(_M5_COMPLETION_TABLES)),

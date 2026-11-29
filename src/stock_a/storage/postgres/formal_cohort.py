@@ -24,6 +24,71 @@ from stock_a.research.entry_context.sessions import _load_calendar
 from stock_a.storage.postgres.source_raw import _transaction
 
 
+def count_prior_m5_clean_outcomes_in_cursor(
+    cursor: Any,
+    *,
+    changed_sessions: Sequence[date],
+    rule_entity_pairs_by_session: Mapping[date, Sequence[tuple[str, str]]],
+    exclude_t0_sessions: Sequence[date] = (),
+) -> int:
+    """只读预估后继股票规则评价清理将级联失效的更早 T0 M5 CLEAN_SENSITIVITY 唯一行数。"""
+    excluded = set(exclude_t0_sessions)
+    matched_outcome_ids: set[tuple[int, int]] = set()
+    for changed_session in changed_sessions:
+        unique_pairs = sorted(
+            {
+                (str(rule_id), str(entity_id))
+                for rule_id, entity_id in rule_entity_pairs_by_session.get(
+                    changed_session, ()
+                )
+                if rule_id and entity_id
+            }
+        )
+        if not unique_pairs:
+            continue
+        _, _, _, sessions = _load_calendar(changed_session)
+        if changed_session not in sessions:
+            continue
+        changed_idx = sessions.index(changed_session)
+        prior_t0_dates: list[date] = []
+        min_horizons: list[int] = []
+        for offset in range(1, 21):
+            t0_idx = changed_idx - offset
+            if t0_idx < 0:
+                break
+            t0_day = sessions[t0_idx]
+            if t0_day in excluded:
+                continue
+            prior_t0_dates.append(t0_day)
+            min_horizons.append(offset)
+        if not prior_t0_dates:
+            continue
+        rule_ids, entity_ids = map(list, zip(*unique_pairs))
+        cursor.execute(
+            """WITH affected_t0(t0_session, min_horizon) AS (
+                   SELECT * FROM unnest(%s::date[], %s::smallint[])
+               ),
+               changed_keys(rule_id, control_entity_id) AS (
+                   SELECT * FROM unnest(%s::text[], %s::text[])
+               )
+               SELECT DISTINCT o.observation_id, o.horizon
+               FROM stock.formal_m5_control_outcomes o
+               JOIN stock.formal_m5_matched_controls c ON o.observation_id = c.observation_id
+               JOIN affected_t0 a ON c.t0_session = a.t0_session
+               JOIN changed_keys k
+                 ON c.rule_id = k.rule_id
+                AND c.control_entity_id = k.control_entity_id
+               WHERE o.variant = 'CLEAN_SENSITIVITY'
+                 AND c.match_status = 'MATCHED'
+                 AND c.control_rank > 0
+                 AND o.horizon >= a.min_horizon""",
+            (prior_t0_dates, min_horizons, rule_ids, entity_ids),
+        )
+        for obs_id, horizon in cursor.fetchall():
+            matched_outcome_ids.add((int(obs_id), int(horizon)))
+    return len(matched_outcome_ids)
+
+
 def invalidate_prior_m5_clean_outcomes_in_cursor(
     cursor: Any,
     *,
@@ -83,6 +148,26 @@ def invalidate_prior_m5_clean_outcomes_in_cursor(
     deleted_by_t0: dict[date, int] = {}
     for (t0_day,) in cursor.fetchall():
         deleted_by_t0[t0_day] = deleted_by_t0.get(t0_day, 0) + 1
+    if deleted_by_t0:
+        cursor.execute(
+            """UPDATE stock.data_job_progress
+               SET status='NOT_COMPUTED',
+                   completed_units=0,
+                   expected_rows=NULL,
+                   verified_rows=NULL,
+                   inserted_rows=0,
+                   updated_rows=0,
+                   quality_status=NULL,
+                   error_code='M5_CLEAN_UPSTREAM_EVALUATION_CHANGED',
+                   error_message='后继股票规则评价变更或清理；已定向失效受影响T0的M5 CLEAN_SENSITIVITY结果。',
+                   updated_at=clock_timestamp(),
+                   completed_at=NULL,
+                   verified_at=NULL
+               WHERE target_session=ANY(%s::date[])
+                 AND business_table='stock.formal_m5_control_outcomes'
+                 AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')""",
+            (sorted(deleted_by_t0),),
+        )
     return deleted_by_t0
 
 

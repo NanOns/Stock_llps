@@ -536,11 +536,18 @@ def produce_formal_cohort_day(
                         "reason_code": directory_error,
                         "target_session": target_session.isoformat(),
                         "rule_count": len(target_rules),
+                        "persisted_rule_ids": [],
+                        "incomplete_rule_ids": sorted(target_rules),
+                        "incomplete_reasons_by_rule": {
+                            rule_id: (directory_error,) for rule_id in target_rules
+                        },
                         "eligible_source_count": 0,
                         "isolated_source_count": 0,
                     }
                 directory_rows = []
-                incomplete_rules.update(FORMAL_STOCK_RULES)
+                incomplete_rules.update(
+                    rule for rule in FORMAL_STOCK_RULES if rule in target_rules
+                )
             _basic_capture_id, basic_by_symbol = _read_completed_stock_basic(
                 cursor, research_cutoff=research_cutoff
             )
@@ -2705,13 +2712,18 @@ def produce_formal_cohort_day(
         ]
     observations = manifest_observations
     if not rules_to_write:
+        scoped_incomplete = sorted(
+            rule
+            for rule in (set(target_rules) | incomplete_rules)
+            if rule in target_rules
+        )
         return {
             "status": "NOT_COMPUTED",
             "reason_code": stock_scope_incomplete or "FORMAL_COHORT_RULE_SCOPE_EMPTY",
             "target_session": target_session.isoformat(),
             "rule_count": len(target_rules),
             "persisted_rule_ids": [],
-            "incomplete_rule_ids": sorted(set(target_rules) | incomplete_rules),
+            "incomplete_rule_ids": scoped_incomplete,
             "incomplete_reasons_by_rule": {
                 **dict(observation_key_manifest.incomplete_reasons_by_rule),
                 **{
@@ -2730,17 +2742,20 @@ def produce_formal_cohort_day(
         time_lane=time_lane,
         selected_rules=rules_to_write,
     )
+    scoped_incomplete_rules = sorted(
+        rule for rule in incomplete_rules if rule in target_rules
+    )
     return {
         **persist_res,
         "status": "INCOMPLETE"
-        if stock_scope_incomplete or incomplete_rules
+        if stock_scope_incomplete or scoped_incomplete_rules
         else "PERSISTED",
-        "reason_codes": sorted(incomplete_rules),
+        "reason_codes": scoped_incomplete_rules,
         "reason_code": stock_scope_incomplete,
         "target_session": target_session.isoformat(),
         "rule_count": len(rules_to_write),
         "persisted_rule_ids": list(rules_to_write),
-        "incomplete_rule_ids": sorted(incomplete_rules),
+        "incomplete_rule_ids": scoped_incomplete_rules,
         "incomplete_reasons_by_rule": {
             **dict(observation_key_manifest.incomplete_reasons_by_rule),
             **{

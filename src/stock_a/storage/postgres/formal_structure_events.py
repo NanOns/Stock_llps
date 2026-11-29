@@ -357,6 +357,14 @@ def read_formal_structure_complete_rows(
         )
 
         cursor.execute(
+            """SELECT count(*)::bigint
+               FROM stock.formal_structure_first_events
+               WHERE t0_session=%s""",
+            (t0_session,),
+        )
+        total_stored_count = int(cursor.fetchone()[0] or 0)
+
+        cursor.execute(
             """SELECT p.status,p.expected_rows,p.verified_rows,p.completed_at,
                       p.calendar_revision
                FROM stock.data_job_progress p
@@ -383,8 +391,9 @@ def read_formal_structure_complete_rows(
             or progress[1] is None
             or progress[2] is None
             or progress[3] is None
-            or int(progress[1]) != expected_count
-            or int(progress[2]) != expected_count
+            or int(progress[1]) != int(progress[2])
+            or int(progress[1]) != total_stored_count
+            or int(progress[1]) < expected_count
             or progress[4] != calendar_revision
             or actual_keys != expected_keys
             or due_key_marked_not_due

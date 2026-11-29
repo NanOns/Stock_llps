@@ -47,7 +47,7 @@ def _formal_structure_events_fill_can_skip(
         type(expected_rows) is int
         and expected_rows >= 0
         and type(readback_rows) is int
-        and readback_rows == expected_rows
+        and expected_rows >= readback_rows
     )
 
 
