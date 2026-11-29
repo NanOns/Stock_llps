@@ -7618,11 +7618,18 @@ def check_d2_lifecycle_day_completion_in_cursor(
 
 
 def _formal_t0_forward_member_inputs_in_cursor(
-    cursor: Any, *, target_session: date, cutoff: date
+    cursor: Any,
+    *,
+    target_session: date,
+    cutoff: date,
+    enforce_pit_clock: bool = False,
 ) -> dict[str, Any]:
     """从已存T0总体、Seed、QFQ与有效成员事实独立重建可证明的固定成员键。"""
     from fractions import Fraction
 
+    from stock_a.domain.formal_forward_benchmarks import (
+        evaluate_market_benchmark_eligibility,
+    )
     from stock_a.storage.postgres.formal_cohort import FORMAL_STOCK_RULES
 
     complete_progress_states = {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
@@ -7946,6 +7953,9 @@ def _formal_t0_forward_member_inputs_in_cursor(
             }
 
     market_members: dict[str, dict[str, Any]] | None = None
+    market_eligible: bool | None = None
+    market_coverage: Fraction | None = None
+    market_reason: str | None = None
     if universe_sets_complete and upstream_progress_complete:
         eligible_symbols = sorted(symbols_by_rule[FORMAL_STOCK_RULES[0]])
         basket_symbols = [
@@ -7955,9 +7965,15 @@ def _formal_t0_forward_member_inputs_in_cursor(
             and t0_price_info.get(symbol, {}).get("quality") == "OBSERVED"
             and symbol in entity_by_symbol
         ]
+        market_eligible, market_coverage, market_reason = (
+            evaluate_market_benchmark_eligibility(
+                known_research_universe_count=len(eligible_symbols),
+                eligible_basket_count=len(basket_symbols),
+            )
+        )
         market_members = {}
-        weight = Fraction(1, len(basket_symbols)) if basket_symbols else None
-        if weight is not None:
+        if market_eligible and basket_symbols:
+            weight = Fraction(1, len(basket_symbols))
             for symbol in basket_symbols:
                 price = t0_price_info[symbol]
                 market_members[entity_by_symbol[symbol]] = {
@@ -7970,16 +7986,27 @@ def _formal_t0_forward_member_inputs_in_cursor(
                     "weight": weight,
                 }
 
-    cursor.execute(
-        """SELECT snapshot_id,source_kind,source_quality
-           FROM stock.tdx_sector_source_snapshots
-           WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
-             AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-             AND observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-             AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
-           ORDER BY source_kind,snapshot_id""",
-        (target_session, target_session, cutoff),
-    )
+    if enforce_pit_clock:
+        cursor.execute(
+            """SELECT snapshot_id,source_kind,source_quality
+               FROM stock.tdx_sector_source_snapshots
+               WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
+                 AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                 AND observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                 AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
+               ORDER BY source_kind,snapshot_id""",
+            (target_session, target_session, cutoff),
+        )
+    else:
+        cursor.execute(
+            """SELECT snapshot_id,source_kind,source_quality
+               FROM stock.tdx_sector_source_snapshots
+               WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
+                 AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                 AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
+               ORDER BY source_kind,snapshot_id""",
+            (target_session, target_session),
+        )
     snapshot_ids_by_kind: dict[str, list[int]] = {"INDUSTRY": [], "CONCEPT": []}
     for snapshot_id, source_kind, source_quality in cursor.fetchall():
         parts = str(source_quality or "").split(";")
@@ -8073,11 +8100,12 @@ def _formal_t0_forward_member_inputs_in_cursor(
     tdx_catalog_keys: dict[int, set[tuple[str, str]]] = {}
     if snapshot_ids:
         cursor.execute(
-            """SELECT snapshot_id,board_kind,board_native_id,source_symbol,
-                      membership_quality
-               FROM stock.tdx_sector_members
-               WHERE snapshot_id=ANY(%s::bigint[])
-               ORDER BY snapshot_id,board_kind,board_native_id,source_symbol""",
+            """SELECT c.snapshot_id,m.board_kind,m.board_native_id,m.source_symbol,
+                      m.membership_quality
+               FROM stock.tdx_sector_members m
+               JOIN stock.tdx_sector_catalog c ON c.id=m.catalog_id
+               WHERE c.snapshot_id=ANY(%s::bigint[])
+               ORDER BY c.snapshot_id,m.board_kind,m.board_native_id,m.source_symbol""",
             (snapshot_ids,),
         )
         for snapshot_id, kind, board_id, symbol, quality in cursor.fetchall():
@@ -8169,14 +8197,23 @@ def _formal_t0_forward_member_inputs_in_cursor(
             for symbol, board_ids in industry_membership_maps[0].items()
             if len(board_ids) == 1
         }
-    cursor.execute(
-        """SELECT target_entity_id,primary_industry_id
-           FROM stock.r03_sector_loo_support_facts
-           WHERE trade_date=%s AND board_kind='INDUSTRY'
-             AND recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-           ORDER BY target_entity_id""",
-        (target_session, cutoff),
-    )
+    if enforce_pit_clock:
+        cursor.execute(
+            """SELECT target_entity_id,primary_industry_id
+               FROM stock.r03_sector_loo_support_facts
+               WHERE trade_date=%s AND board_kind='INDUSTRY'
+                 AND recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+               ORDER BY target_entity_id""",
+            (target_session, cutoff),
+        )
+    else:
+        cursor.execute(
+            """SELECT target_entity_id,primary_industry_id
+               FROM stock.r03_sector_loo_support_facts
+               WHERE trade_date=%s AND trade_date<=%s AND board_kind='INDUSTRY'
+               ORDER BY target_entity_id""",
+            (target_session, cutoff),
+        )
     loo_industry_values: dict[str, set[str | None]] = {}
     for entity_id, industry_id in cursor.fetchall():
         loo_industry_values.setdefault(str(entity_id), set()).add(
@@ -8297,6 +8334,9 @@ def _formal_t0_forward_member_inputs_in_cursor(
 
     return {
         "universe_complete": universe_sets_complete,
+        "market_eligible": market_eligible,
+        "market_coverage": market_coverage,
+        "market_reason": market_reason,
         "entity_by_symbol": entity_by_symbol,
         "tdx_t0_price_info": t0_price_info,
         "market_members": market_members,
@@ -8366,10 +8406,8 @@ def read_formal_maturation_work_scope(
             return not (reason_set & incomplete_forward_reasons)
         if quality != "UNKNOWN":
             return False
-        return (
-            "T0_FIXED_MEMBER_SET_UNKNOWN" in reason_set
-            or "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT" in reason_set
-            or any(str(reason).startswith("COMPLETE_UNKNOWN_") for reason in reason_set)
+        return "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT" in reason_set or any(
+            str(reason).startswith("COMPLETE_UNKNOWN_") for reason in reason_set
         )
 
     mature_kinds = {
@@ -8404,7 +8442,7 @@ def read_formal_maturation_work_scope(
         if not include_all_prior_t0 and scoped_targets:
             cursor.execute(
                 """SELECT id,t0_session,enrollment_kind,rule_id,entity_type,entity_id,
-                          t0_industry_id,episode_id,event_id
+                          t0_industry_id,episode_id,event_id,time_lane
                    FROM stock.formal_research_observations
                    WHERE t0_session=ANY(%s::date[])
                    ORDER BY t0_session,id""",
@@ -8413,7 +8451,7 @@ def read_formal_maturation_work_scope(
         else:
             cursor.execute(
                 """SELECT id,t0_session,enrollment_kind,rule_id,entity_type,entity_id,
-                          t0_industry_id,episode_id,event_id
+                          t0_industry_id,episode_id,event_id,time_lane
                    FROM stock.formal_research_observations
                    WHERE t0_session<=%s
                    ORDER BY t0_session,id""",
@@ -8430,6 +8468,7 @@ def read_formal_maturation_work_scope(
             industry_id,
             episode_id,
             event_id,
+            time_lane,
         ) in cursor.fetchall():
             observations_by_t0.setdefault(t0_session, []).append(
                 (
@@ -8441,6 +8480,7 @@ def read_formal_maturation_work_scope(
                     str(industry_id) if industry_id is not None else None,
                     str(episode_id) if episode_id is not None else None,
                     str(event_id) if event_id is not None else None,
+                    str(time_lane),
                 )
             )
         if not include_all_prior_t0 and scoped_targets:
@@ -8488,13 +8528,28 @@ def read_formal_maturation_work_scope(
 
         cursor.execute(
             """SELECT t0_session,target_key,horizon,benchmark_kind,benchmark_ref_id,
-                      endpoint_session,basket_member_count,outcome_quality
+                      endpoint_session,basket_member_count,outcome_quality,
+                      coverage_ratio_num,coverage_ratio_den,reason_codes
                FROM stock.formal_forward_benchmarks
                WHERE t0_session=ANY(%s::date[])""",
             (t0_array,),
         )
         benchmark_rows: dict[
-            date, list[tuple[str, int, str, str, date | None, int, str]]
+            date,
+            list[
+                tuple[
+                    str,
+                    int,
+                    str,
+                    str,
+                    date | None,
+                    int,
+                    str,
+                    int | None,
+                    int | None,
+                    list[str],
+                ]
+            ],
         ] = {}
         for (
             t0,
@@ -8505,6 +8560,9 @@ def read_formal_maturation_work_scope(
             endpoint,
             member_count,
             quality,
+            cov_num,
+            cov_den,
+            reasons,
         ) in cursor.fetchall():
             benchmark_rows.setdefault(t0, []).append(
                 (
@@ -8515,6 +8573,9 @@ def read_formal_maturation_work_scope(
                     endpoint,
                     int(member_count),
                     str(quality),
+                    cov_num,
+                    cov_den,
+                    list(reasons or ()),
                 )
             )
 
@@ -8730,15 +8791,165 @@ def read_formal_maturation_work_scope(
                         "FORMAL_BENCHMARK_STALE_FACTS_WITH_EMPTY_OBSERVATION_SCOPE"
                     )
             else:
-                member_oracle = _formal_t0_forward_member_inputs_in_cursor(
-                    cursor,
-                    target_session=t0,
-                    cutoff=cutoff,
-                )
-                if not member_oracle["universe_complete"]:
-                    benchmark_incomplete.append(
-                        "T0_MARKET_MEMBER_EXPECTED_ID_SET_UNVERIFIABLE"
+
+                def _frozen_members_structurally_valid(
+                    kind: str,
+                    members_map: Mapping[str, tuple[Any, ...]],
+                    *,
+                    cov_ratios: Sequence[Fraction] = (),
+                ) -> bool:
+                    if not members_map:
+                        return False
+                    weights: list[Fraction] = []
+                    for member_row in members_map.values():
+                        w_num, w_den = member_row[7], member_row[8]
+                        if w_num is None or w_den is None:
+                            return False
+                        try:
+                            den_f = Fraction(str(w_den))
+                            if den_f <= 0:
+                                return False
+                            w = Fraction(str(w_num)) / den_f
+                        except (TypeError, ValueError, ZeroDivisionError):
+                            return False
+                        if w <= 0:
+                            return False
+                        weights.append(w)
+                    if sum(weights, Fraction(0)) != Fraction(1):
+                        return False
+                    if kind == "MARKET":
+                        if len(members_map) < 2:
+                            return False
+                        expected_w = Fraction(1, len(members_map))
+                        if any(w != expected_w for w in weights):
+                            return False
+                        if any(r < Fraction(4, 5) for r in cov_ratios):
+                            return False
+                    elif kind in {"PRIMARY_INDUSTRY", "SUPPORT_CONCEPT"}:
+                        expected_w = Fraction(1, len(members_map))
+                        if any(w != expected_w for w in weights):
+                            return False
+                    return True
+
+                def _frozen_controls_structurally_valid(
+                    rows: Sequence[tuple[Any, ...]],
+                ) -> bool:
+                    if not rows:
+                        return False
+                    statuses = {str(r[3]) for r in rows}
+                    counts = {int(r[4]) for r in rows}
+                    if len(statuses) != 1 or len(counts) != 1:
+                        return False
+                    status = next(iter(statuses))
+                    match_k = next(iter(counts))
+                    if status == "INSUFFICIENT_MATCH":
+                        return len(rows) == 1 and int(rows[0][0]) == 0 and match_k < 3
+                    if status != "MATCHED":
+                        return False
+                    if match_k not in (3, 4, 5) or len(rows) != match_k:
+                        return False
+                    ranks = {int(r[0]) for r in rows}
+                    entity_ids = {str(r[1]) for r in rows if r[1] is not None}
+                    symbols = {str(r[2]) for r in rows if r[2] is not None}
+                    if (
+                        ranks != set(range(1, match_k + 1))
+                        or len(entity_ids) != match_k
+                        or len(symbols) != match_k
+                    ):
+                        return False
+                    expected_w = Fraction(1, match_k)
+                    weights: list[Fraction] = []
+                    for r in rows:
+                        if r[7] is None or r[8] is None:
+                            return False
+                        try:
+                            den_f = Fraction(str(r[8]))
+                            if den_f <= 0:
+                                return False
+                            w = Fraction(str(r[7])) / den_f
+                        except (TypeError, ValueError, ZeroDivisionError):
+                            return False
+                        if w != expected_w:
+                            return False
+                        weights.append(w)
+                    return sum(weights, Fraction(0)) == Fraction(1)
+
+                # 先识别已合法冻结的基准引用与M5控制组：后继到期仅核验独立PG冻结事实与到期成熟，
+                # 不再因当前LOO/TDX或重跑M5推翻已合法冻结。
+                stored_refs_by_obs_kind: dict[tuple[int, str], set[str]] = {}
+                stored_covs_by_obs_kind: dict[tuple[int, str], list[Fraction]] = {}
+                for (
+                    target_key,
+                    _horizon,
+                    kind,
+                    ref,
+                    _endpoint,
+                    _member_count,
+                    _quality,
+                    cov_num,
+                    cov_den,
+                    _reasons,
+                ) in benchmark_rows.get(t0, ()):
+                    if not target_key.startswith("OBS:"):
+                        continue
+                    try:
+                        parsed_obs_id = int(target_key[4:])
+                    except ValueError:
+                        continue
+                    if parsed_obs_id not in benchmark_observation_ids:
+                        continue
+                    stored_refs_by_obs_kind.setdefault(
+                        (parsed_obs_id, kind), set()
+                    ).add(ref)
+                    if kind == "MARKET" and cov_num is not None and cov_den:
+                        try:
+                            stored_covs_by_obs_kind.setdefault(
+                                (parsed_obs_id, kind), []
+                            ).append(Fraction(str(cov_num)) / Fraction(str(cov_den)))
+                        except (TypeError, ValueError, ZeroDivisionError):
+                            pass
+
+                t0_members_map = benchmark_members_by_t0.get(t0, {})
+                frozen_ref_by_obs_kind: dict[tuple[int, str], str] = {}
+                frozen_valid_scopes: set[tuple[str, str]] = set()
+                for (obs_id, kind), refs in stored_refs_by_obs_kind.items():
+                    if len(refs) != 1:
+                        continue
+                    ref = next(iter(refs))
+                    if (t0, kind, ref) in duplicate_benchmark_member_scopes:
+                        continue
+                    members_map = t0_members_map.get((kind, ref), {})
+                    if _frozen_members_structurally_valid(
+                        kind,
+                        members_map,
+                        cov_ratios=stored_covs_by_obs_kind.get((obs_id, kind), ()),
+                    ):
+                        frozen_ref_by_obs_kind[(obs_id, kind)] = ref
+                        frozen_valid_scopes.add((kind, ref))
+
+                controls_by_obs = controls_by_t0.get(t0, {})
+                frozen_m5_obs_ids = {
+                    obs_id
+                    for obs_id in m5_observation_ids
+                    if _frozen_controls_structurally_valid(
+                        controls_by_obs.get(obs_id, ())
                     )
+                }
+
+                member_oracle_by_pit: dict[bool, dict[str, Any]] = {}
+
+                def _get_member_oracle(pit_flag: bool) -> dict[str, Any]:
+                    if pit_flag not in member_oracle_by_pit:
+                        member_oracle_by_pit[pit_flag] = (
+                            _formal_t0_forward_member_inputs_in_cursor(
+                                cursor,
+                                target_session=t0,
+                                cutoff=cutoff,
+                                enforce_pit_clock=pit_flag,
+                            )
+                        )
+                    return member_oracle_by_pit[pit_flag]
+
                 expected_target_keys = {
                     (obs_id, horizon)
                     for obs_id in target_outcome_observation_ids
@@ -8773,47 +8984,63 @@ def read_formal_maturation_work_scope(
                 expected_scopes_by_observation: dict[int, set[tuple[str, str]]] = {
                     obs_id: set() for obs_id in benchmark_observation_ids
                 }
-                stock_observation_rows = [
+                unfrozen_stock_rows = [
                     row
                     for row in t0_observations
-                    if row[0] in benchmark_observation_ids and row[3] == "STOCK"
+                    if row[0] in benchmark_observation_ids
+                    and row[3] == "STOCK"
+                    and (
+                        (row[0], "MARKET") not in frozen_ref_by_obs_kind
+                        or (row[0], "PRIMARY_INDUSTRY") not in frozen_ref_by_obs_kind
+                        or (row[0], "SUPPORT_CONCEPT") not in frozen_ref_by_obs_kind
+                    )
                 ]
-                stock_entity_ids = sorted({row[4] for row in stock_observation_rows})
-                support_ref_by_entity: dict[str, str] = {}
-                primary_industry_by_entity: dict[str, list[tuple[str | None, str]]] = {}
-                if stock_entity_ids:
+                unfrozen_stock_entity_ids = sorted(
+                    {row[4] for row in unfrozen_stock_rows}
+                )
+                primary_industry_by_entity_pit: dict[
+                    tuple[bool, str], list[tuple[str | None, str]]
+                ] = {}
+                support_ref_by_entity_pit: dict[tuple[bool, str], str] = {}
+                support_na_by_entity_pit: dict[tuple[bool, str], bool] = {}
+                if unfrozen_stock_entity_ids:
                     cursor.execute(
-                        """SELECT target_entity_id,primary_industry_id,support_status
+                        """SELECT target_entity_id,primary_industry_id,support_status,
+                                  (recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')) AS within_pit_clock
                            FROM stock.r03_sector_loo_support_facts
-                           WHERE trade_date=%s AND board_kind='INDUSTRY'
+                           WHERE trade_date=%s AND trade_date<=%s AND board_kind='INDUSTRY'
                              AND target_entity_id=ANY(%s::text[])
                            ORDER BY target_entity_id,primary_industry_id,support_status""",
-                        (t0, stock_entity_ids),
+                        (cutoff, t0, cutoff, unfrozen_stock_entity_ids),
                     )
-                    for entity_id, industry_id, status in cursor.fetchall():
-                        primary_industry_by_entity.setdefault(
-                            str(entity_id), []
-                        ).append(
-                            (
-                                str(industry_id) if industry_id is not None else None,
-                                str(status),
-                            )
+                    for entity_id, industry_id, status, within_pit in cursor.fetchall():
+                        item = (
+                            str(industry_id) if industry_id is not None else None,
+                            str(status),
                         )
+                        primary_industry_by_entity_pit.setdefault(
+                            (False, str(entity_id)), []
+                        ).append(item)
+                        if bool(within_pit):
+                            primary_industry_by_entity_pit.setdefault(
+                                (True, str(entity_id)), []
+                            ).append(item)
                     cursor.execute(
                         """SELECT f.target_entity_id,f.algorithm_support_board_id,
                                   f.support_status,f.candidate_count,
                                   count(c.id)::bigint,
                                   count(*) FILTER (WHERE c.is_selected_support)::bigint,
-                                  max(c.board_id) FILTER (WHERE c.is_selected_support)
+                                  max(c.board_id) FILTER (WHERE c.is_selected_support),
+                                  (f.recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')) AS within_pit_clock
                            FROM stock.r03_sector_loo_support_facts f
                            LEFT JOIN stock.r03_sector_loo_candidate_facts c
                              ON c.loo_fact_id=f.id
-                           WHERE f.trade_date=%s AND f.board_kind='CONCEPT'
+                           WHERE f.trade_date=%s AND f.trade_date<=%s AND f.board_kind='CONCEPT'
                              AND f.target_entity_id=ANY(%s::text[])
                            GROUP BY f.id,f.target_entity_id,f.algorithm_support_board_id,
-                                    f.support_status,f.candidate_count
+                                    f.support_status,f.candidate_count,f.recorded_at
                            ORDER BY f.target_entity_id""",
-                        (t0, stock_entity_ids),
+                        (cutoff, t0, cutoff, unfrozen_stock_entity_ids),
                     )
                     for (
                         entity_id,
@@ -8823,6 +9050,7 @@ def read_formal_maturation_work_scope(
                         actual_count,
                         selected_count,
                         selected_id,
+                        within_pit,
                     ) in cursor.fetchall():
                         valid_selected = (
                             support_status == "SELECTED"
@@ -8832,185 +9060,271 @@ def read_formal_maturation_work_scope(
                             and int(selected_count or 0) == 1
                             and str(selected_id) == str(support_id)
                         )
-                        support_ref_by_entity[str(entity_id)] = (
-                            str(support_id) if valid_selected else "UNRESOLVED"
+                        confirmed_na = (
+                            support_status == "NA"
+                            and expected_count is not None
+                            and int(expected_count) == int(actual_count or 0)
                         )
-                rotation_observations = [
+                        for pit_flag in (False, True) if bool(within_pit) else (False,):
+                            support_ref_by_entity_pit[(pit_flag, str(entity_id))] = (
+                                str(support_id) if valid_selected else "UNRESOLVED"
+                            )
+                            support_na_by_entity_pit[(pit_flag, str(entity_id))] = (
+                                confirmed_na
+                            )
+
+                unfrozen_rotation_observations = [
                     row
                     for row in t0_observations
                     if row[0] in benchmark_observation_ids
                     and row[3] in {"INDUSTRY", "CONCEPT"}
                     and row[2].startswith("ROTATION_")
+                    and (row[0], "SELF_BASKET") not in frozen_ref_by_obs_kind
                 ]
                 rotation_ids = sorted(
                     {
                         int(row[6])
-                        for row in rotation_observations
+                        for row in unfrozen_rotation_observations
                         if row[6] and row[6].isdigit()
                     }
                 )
-                rotation_key_by_id: dict[int, tuple[str, str, str]] = {}
-                if rotation_ids:
-                    cursor.execute(
-                        """SELECT id,episode_key,board_kind,board_id
-                           FROM stock.r03_sector_rotation_episodes
-                           WHERE id=ANY(%s::bigint[]) AND t0_session=%s""",
-                        (rotation_ids, t0),
-                    )
-                    rotation_key_by_id = {
-                        int(row[0]): (str(row[1]), str(row[2]), str(row[3]))
-                        for row in cursor.fetchall()
-                    }
-                rotation_member_expected_by_scope: dict[
-                    tuple[str, str], dict[str, tuple[Any, ...]] | None
+                rotation_key_by_id_pit: dict[
+                    tuple[bool, int], tuple[str, str, str]
+                ] = {}
+                rotation_member_expected_by_scope_pit: dict[
+                    tuple[bool, str, str], dict[str, tuple[Any, ...]] | None
                 ] = {}
                 if rotation_ids:
                     cursor.execute(
-                        """SELECT e.id,e.episode_key,e.frozen_member_count,
-                                  b.entity_id,b.weight,b.p_price
+                        """SELECT e.id,e.episode_key,e.board_kind,e.board_id,
+                                  e.frozen_member_count,b.entity_id,b.weight,b.p_price,
+                                  (e.recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')) AS within_pit_clock
                            FROM stock.r03_sector_rotation_episodes e
                            LEFT JOIN stock.r03_sector_rotation_basket_members b
                              ON b.episode_id=e.id
                            WHERE e.id=ANY(%s::bigint[]) AND e.t0_session=%s
-                             AND e.recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                             AND e.t0_session<=%s
                            ORDER BY e.id,b.entity_id""",
-                        (rotation_ids, t0, cutoff),
+                        (cutoff, rotation_ids, t0, cutoff),
                     )
-                    rotation_rows: dict[str, list[tuple[Any, ...]]] = {}
-                    rotation_expected_counts: dict[str, int] = {}
-                    for (
-                        episode_id,
-                        episode_key,
-                        frozen_count,
-                        entity_id,
-                        weight,
-                        p_price,
-                    ) in cursor.fetchall():
-                        key = str(episode_key)
-                        rotation_expected_counts[key] = int(frozen_count)
-                        if entity_id is not None:
-                            rotation_rows.setdefault(key, []).append(
-                                (str(entity_id), weight, p_price)
-                            )
-                    source_symbol_by_entity = {
-                        entity_id: symbol
-                        for symbol, entity_id in member_oracle[
-                            "entity_by_symbol"
-                        ].items()
+                    raw_rot_rows = cursor.fetchall()
+                    needed_rot_pits = {
+                        row[8] != "H" for row in unfrozen_rotation_observations
                     }
-                    for episode_key, expected_count in rotation_expected_counts.items():
-                        rows = rotation_rows.get(episode_key, [])
-                        ref = f"ROTATION_EPISODE:{episode_key}"
-                        if len(rows) != expected_count or len(
-                            {r[0] for r in rows}
-                        ) != len(rows):
-                            rotation_member_expected_by_scope[("SELF_BASKET", ref)] = (
-                                None
+                    for pit_flag in needed_rot_pits:
+                        oracle = _get_member_oracle(pit_flag)
+                        source_symbol_by_entity = {
+                            entity_id: symbol
+                            for symbol, entity_id in oracle["entity_by_symbol"].items()
+                        }
+                        rot_rows_map: dict[str, list[tuple[Any, ...]]] = {}
+                        rot_expected_counts: dict[str, int] = {}
+                        for (
+                            episode_id,
+                            episode_key,
+                            b_kind,
+                            b_id,
+                            frozen_count,
+                            entity_id,
+                            weight,
+                            p_price,
+                            within_pit,
+                        ) in raw_rot_rows:
+                            if pit_flag and not bool(within_pit):
+                                continue
+                            key = str(episode_key)
+                            rotation_key_by_id_pit[(pit_flag, int(episode_id))] = (
+                                key,
+                                str(b_kind),
+                                str(b_id),
                             )
-                            continue
-                        expected_rows: dict[str, tuple[Any, ...]] = {}
-                        weights: list[Fraction] = []
-                        for entity_id, raw_weight, raw_p0 in rows:
-                            symbol = source_symbol_by_entity.get(entity_id)
-                            price_info = member_oracle["tdx_t0_price_info"].get(
-                                symbol or {}, {}
+                            rot_expected_counts[key] = int(frozen_count)
+                            if entity_id is not None:
+                                rot_rows_map.setdefault(key, []).append(
+                                    (str(entity_id), weight, p_price)
+                                )
+                        for episode_key, expected_count in rot_expected_counts.items():
+                            rows = rot_rows_map.get(episode_key, [])
+                            ref = f"ROTATION_EPISODE:{episode_key}"
+                            if len(rows) != expected_count or len(
+                                {r[0] for r in rows}
+                            ) != len(rows):
+                                rotation_member_expected_by_scope_pit[
+                                    (pit_flag, "SELF_BASKET", ref)
+                                ] = None
+                                continue
+                            expected_rows: dict[str, tuple[Any, ...]] = {}
+                            weights: list[Fraction] = []
+                            for entity_id, raw_weight, raw_p0 in rows:
+                                symbol = source_symbol_by_entity.get(entity_id)
+                                price_info = oracle["tdx_t0_price_info"].get(
+                                    symbol or {}, {}
+                                )
+                                try:
+                                    weight = Fraction(str(raw_weight))
+                                    p0 = Fraction(str(raw_p0))
+                                except (TypeError, ValueError, ZeroDivisionError):
+                                    expected_rows = {}
+                                    break
+                                if (
+                                    not symbol
+                                    or price_info.get("quality") != "OBSERVED"
+                                    or price_info.get("p0") != p0
+                                ):
+                                    expected_rows = {}
+                                    break
+                                weights.append(weight)
+                                expected_rows[entity_id] = (
+                                    symbol,
+                                    p0.numerator,
+                                    p0.denominator,
+                                    "OBSERVED",
+                                    None,
+                                    "UNKNOWN",
+                                    price_info.get("capture_id"),
+                                    weight.numerator,
+                                    weight.denominator,
+                                )
+                            rotation_member_expected_by_scope_pit[
+                                (pit_flag, "SELF_BASKET", ref)
+                            ] = (
+                                expected_rows
+                                if expected_rows
+                                and sum(weights, Fraction()) == Fraction(1)
+                                else None
                             )
-                            try:
-                                weight = Fraction(str(raw_weight))
-                                p0 = Fraction(str(raw_p0))
-                            except (TypeError, ValueError, ZeroDivisionError):
-                                expected_rows = {}
-                                break
-                            if (
-                                not symbol
-                                or price_info.get("quality") != "OBSERVED"
-                                or price_info.get("p0") != p0
-                            ):
-                                expected_rows = {}
-                                break
-                            weights.append(weight)
-                            expected_rows[entity_id] = (
-                                symbol,
-                                p0.numerator,
-                                p0.denominator,
-                                "OBSERVED",
-                                None,
-                                "UNKNOWN",
-                                price_info.get("capture_id"),
-                                weight.numerator,
-                                weight.denominator,
-                            )
-                        rotation_member_expected_by_scope[("SELF_BASKET", ref)] = (
-                            expected_rows
-                            if expected_rows and sum(weights, Fraction()) == Fraction(1)
-                            else None
-                        )
+
+                unfrozen_scope_pits: dict[tuple[str, str], set[bool]] = {}
+                confirmed_na_support_obs: set[int] = set()
+                unfrozen_support_unresolved_obs: set[int] = set()
                 for row in t0_observations:
                     (
                         obs_id,
-                        _enrollment_kind,
+                        enrollment_kind,
                         rule_id,
                         entity_type,
                         entity_id,
                         industry_id,
                         episode_id,
                         event_id,
+                        time_lane,
                     ) = row
                     if obs_id not in benchmark_observation_ids:
                         continue
+                    obs_pit = time_lane != "H"
                     if entity_type == "STOCK":
-                        industry_rows = primary_industry_by_entity.get(entity_id, [])
-                        industry_ids = {
-                            value
-                            for value, _status in industry_rows
-                            if value is not None
-                        }
-                        industry_is_known = len(industry_ids) == 1 and all(
-                            status not in {"UNKNOWN", "NOT_COMPUTED"}
-                            for _value, status in industry_rows
-                        )
-                        expected_industry_id = (
-                            next(iter(industry_ids)) if industry_is_known else None
-                        )
-                        if industry_id != expected_industry_id:
-                            benchmark_incomplete.append(
-                                "T0_PRIMARY_INDUSTRY_DOES_NOT_MATCH_LOO_SOURCE_FACT"
+                        if (obs_id, "MARKET") in frozen_ref_by_obs_kind:
+                            market_scope = (
+                                "MARKET",
+                                frozen_ref_by_obs_kind[(obs_id, "MARKET")],
                             )
-                        expected_scopes_by_observation[obs_id] = {
-                            ("MARKET", "MARKET_UNIVERSE"),
-                            ("PRIMARY_INDUSTRY", industry_id or "UNRESOLVED"),
-                            (
+                        else:
+                            market_scope = ("MARKET", "MARKET_UNIVERSE")
+                            unfrozen_scope_pits.setdefault(market_scope, set()).add(
+                                obs_pit
+                            )
+                        if (obs_id, "PRIMARY_INDUSTRY") in frozen_ref_by_obs_kind:
+                            ind_scope = (
+                                "PRIMARY_INDUSTRY",
+                                frozen_ref_by_obs_kind[(obs_id, "PRIMARY_INDUSTRY")],
+                            )
+                        else:
+                            industry_rows = primary_industry_by_entity_pit.get(
+                                (obs_pit, entity_id), []
+                            )
+                            industry_ids = {
+                                value
+                                for value, _status in industry_rows
+                                if value is not None
+                            }
+                            industry_is_known = len(industry_ids) == 1 and all(
+                                status not in {"UNKNOWN", "NOT_COMPUTED"}
+                                for _value, status in industry_rows
+                            )
+                            expected_industry_id = (
+                                next(iter(industry_ids)) if industry_is_known else None
+                            )
+                            if industry_id != expected_industry_id:
+                                benchmark_incomplete.append(
+                                    "T0_PRIMARY_INDUSTRY_DOES_NOT_MATCH_LOO_SOURCE_FACT"
+                                )
+                            ind_scope = (
+                                "PRIMARY_INDUSTRY",
+                                industry_id or "UNRESOLVED",
+                            )
+                            unfrozen_scope_pits.setdefault(ind_scope, set()).add(
+                                obs_pit
+                            )
+                        if (obs_id, "SUPPORT_CONCEPT") in frozen_ref_by_obs_kind:
+                            con_scope = (
                                 "SUPPORT_CONCEPT",
-                                support_ref_by_entity.get(entity_id, "UNRESOLVED"),
-                            ),
+                                frozen_ref_by_obs_kind[(obs_id, "SUPPORT_CONCEPT")],
+                            )
+                        else:
+                            sup_ref = support_ref_by_entity_pit.get(
+                                (obs_pit, entity_id), "UNRESOLVED"
+                            )
+                            con_scope = ("SUPPORT_CONCEPT", sup_ref)
+                            unfrozen_scope_pits.setdefault(con_scope, set()).add(
+                                obs_pit
+                            )
+                            if sup_ref == "UNRESOLVED":
+                                if support_na_by_entity_pit.get(
+                                    (obs_pit, entity_id), False
+                                ):
+                                    confirmed_na_support_obs.add(obs_id)
+                                else:
+                                    unfrozen_support_unresolved_obs.add(obs_id)
+                        expected_scopes_by_observation[obs_id] = {
+                            market_scope,
+                            ind_scope,
+                            con_scope,
                         }
                     elif entity_type in {"INDUSTRY", "CONCEPT"}:
-                        if rule_id.startswith("ROTATION_"):
-                            rotation = (
-                                rotation_key_by_id.get(int(episode_id))
-                                if episode_id and episode_id.isdigit()
-                                else None
+                        if (obs_id, "SELF_BASKET") in frozen_ref_by_obs_kind:
+                            self_scope = (
+                                "SELF_BASKET",
+                                frozen_ref_by_obs_kind[(obs_id, "SELF_BASKET")],
                             )
-                            if (
-                                rotation
-                                and rotation[0] == str(event_id)
-                                and rotation[1:]
-                                == (
-                                    entity_type,
-                                    entity_id.split(":", 1)[-1],
-                                )
-                            ):
-                                self_ref = f"ROTATION_EPISODE:{rotation[0]}"
-                            else:
-                                self_ref = "ROTATION_UNRESOLVED"
                         else:
-                            self_ref = f"{entity_type}:{entity_id.split(':', 1)[-1]}"
-                        expected_scopes_by_observation[obs_id] = {
-                            ("SELF_BASKET", self_ref)
-                        }
+                            if rule_id.startswith("ROTATION_"):
+                                rotation = (
+                                    rotation_key_by_id_pit.get(
+                                        (obs_pit, int(episode_id))
+                                    )
+                                    if episode_id and episode_id.isdigit()
+                                    else None
+                                )
+                                if (
+                                    rotation
+                                    and rotation[0] == str(event_id)
+                                    and rotation[1:]
+                                    == (
+                                        entity_type,
+                                        entity_id.split(":", 1)[-1],
+                                    )
+                                ):
+                                    self_ref = f"ROTATION_EPISODE:{rotation[0]}"
+                                elif enrollment_kind == "DAILY_LANDMARK":
+                                    # 后续DAILY_LANDMARK使用被观察板块当日T0完整M等权，与Producer一致。
+                                    self_ref = (
+                                        f"{entity_type}:{entity_id.split(':', 1)[-1]}"
+                                    )
+                                else:
+                                    self_ref = "ROTATION_UNRESOLVED"
+                            else:
+                                self_ref = (
+                                    f"{entity_type}:{entity_id.split(':', 1)[-1]}"
+                                )
+                            self_scope = ("SELF_BASKET", self_ref)
+                            unfrozen_scope_pits.setdefault(self_scope, set()).add(
+                                obs_pit
+                            )
+                        expected_scopes_by_observation[obs_id] = {self_scope}
 
                 benchmark_by_key: dict[
-                    tuple[int, int, str, str], tuple[date | None, int, str]
+                    tuple[int, int, str, str],
+                    tuple[date | None, int, str, int | None, int | None, list[str]],
                 ] = {}
                 scope_member_counts: dict[tuple[str, str], set[int]] = {}
                 for (
@@ -9021,6 +9335,9 @@ def read_formal_maturation_work_scope(
                     endpoint,
                     member_count,
                     quality,
+                    cov_num,
+                    cov_den,
+                    reasons,
                 ) in benchmark_rows.get(t0, ()):
                     if horizon not in horizons:
                         benchmark_incomplete.append("BENCHMARK_HORIZON_INVALID")
@@ -9040,6 +9357,9 @@ def read_formal_maturation_work_scope(
                         endpoint,
                         member_count,
                         quality,
+                        cov_num,
+                        cov_den,
+                        reasons,
                     )
                     scope_member_counts.setdefault(scope, set()).add(member_count)
 
@@ -9056,15 +9376,19 @@ def read_formal_maturation_work_scope(
                     benchmark_incomplete.append("BENCHMARK_KEYSET_INCOMPLETE")
                 for (obs_id, horizon, kind, ref), (
                     endpoint,
-                    member_count,
+                    _member_count,
                     quality,
+                    _cov_num,
+                    _cov_den,
+                    reasons,
                 ) in benchmark_by_key.items():
                     expected_endpoint = endpoints[horizon]
                     is_due = (
                         expected_endpoint is not None and expected_endpoint <= cutoff
                     )
                     if is_due and (
-                        endpoint != expected_endpoint or quality == "NOT_DUE"
+                        endpoint != expected_endpoint
+                        or not _forward_output_is_complete(quality, reasons)
                     ):
                         benchmark_incomplete.append("BENCHMARK_DUE_KEY_NOT_MATURE")
                     if not is_due and (endpoint is not None or quality != "NOT_DUE"):
@@ -9108,7 +9432,7 @@ def read_formal_maturation_work_scope(
                         for scope in scopes
                     }
                     | set(scope_member_counts)
-                    | set(benchmark_members_by_t0.get(t0, {}))
+                    | set(t0_members_map)
                 )
                 member_oracle_complete = True
                 independent_member_total = 0
@@ -9125,19 +9449,57 @@ def read_formal_maturation_work_scope(
                         benchmark_incomplete.append(
                             "BENCHMARK_FIXED_MEMBER_DUPLICATE_ENTITY_KEY"
                         )
-                    actual_members = benchmark_members_by_t0.get(t0, {}).get(scope, {})
+                    actual_members = t0_members_map.get(scope, {})
+                    if (
+                        scope in frozen_valid_scopes
+                        and scope not in unfrozen_scope_pits
+                    ):
+                        # 已合法冻结的基准成员集：后继到期仅校验独立PG成员结构完整性与汇总计数一致。
+                        if not _frozen_members_structurally_valid(
+                            scope[0], actual_members
+                        ):
+                            benchmark_incomplete.append(
+                                "BENCHMARK_FIXED_MEMBER_KEYSET_INCOMPLETE"
+                            )
+                        if counts and next(iter(counts)) != actual_member_count:
+                            benchmark_incomplete.append(
+                                "BENCHMARK_SUMMARY_MEMBER_COUNT_DIFFERS_FROM_INDEPENDENT_SET"
+                            )
+                        independent_member_total += actual_member_count
+                        continue
+
+                    scope_pits = unfrozen_scope_pits.get(scope) or {False}
+                    # 若同一未冻结scope有多个lane，取最严格或逐lane核对；当前默认H为主。
+                    pit_for_scope = True if scope_pits == {True} else False
+                    member_oracle = _get_member_oracle(pit_for_scope)
                     if scope == ("MARKET", "MARKET_UNIVERSE"):
+                        if not member_oracle["universe_complete"]:
+                            benchmark_incomplete.append(
+                                "T0_MARKET_MEMBER_EXPECTED_ID_SET_UNVERIFIABLE"
+                            )
                         expected_members = member_oracle.get("market_members")
                     elif scope[0] == "PRIMARY_INDUSTRY":
                         expected_members = member_oracle["tdx_members_by_board"].get(
                             ("INDUSTRY", scope[1])
                         )
-                    elif scope[0] == "SUPPORT_CONCEPT" and scope[1] != "UNRESOLVED":
-                        expected_members = member_oracle["tdx_members_by_board"].get(
-                            ("CONCEPT", scope[1])
-                        )
+                    elif scope[0] == "SUPPORT_CONCEPT":
+                        if scope[1] == "UNRESOLVED":
+                            expected_members = (
+                                {}
+                                if (
+                                    confirmed_na_support_obs
+                                    and not unfrozen_support_unresolved_obs
+                                )
+                                else None
+                            )
+                        else:
+                            expected_members = member_oracle[
+                                "tdx_members_by_board"
+                            ].get(("CONCEPT", scope[1]))
                     elif scope[0] == "SELF_BASKET":
-                        expected_members = rotation_member_expected_by_scope.get(scope)
+                        expected_members = rotation_member_expected_by_scope_pit.get(
+                            (pit_for_scope, scope[0], scope[1])
+                        )
                         if expected_members is None and not scope[1].startswith(
                             "ROTATION_EPISODE:"
                         ):
@@ -9226,207 +9588,222 @@ def read_formal_maturation_work_scope(
                     independent_member_total if member_oracle_complete else -1
                 )
 
-                from stock_a.domain.formal_forward_benchmarks import (
-                    M5Candidate,
-                    match_m5_controls_for_t0,
-                )
-
-                cursor.execute(
-                    """SELECT id,rule_id,entity_id,source_symbol,
-                              t0_p0_numerator,t0_p0_denominator,t0_p0_quality,
-                              t0_rps20_num,t0_rps20_den,t0_rps20_quality,
-                              t0_pos60_num,t0_pos60_den,t0_pos60_quality,
-                              t0_amt20_num,t0_amt20_den,t0_amt20_quality,
-                              t0_industry_id,t0_board_type,t0_is_st,t0_safety_gate_passed,
-                              t0_industry_quality,t0_board_quality,t0_is_st_quality,
-                              t0_safety_gate_quality
-                       FROM stock.formal_research_observations
-                       WHERE t0_session=%s AND entity_type='STOCK'
-                         AND enrollment_kind=ANY(%s::text[])
-                       ORDER BY id""",
-                    (t0, sorted(mature_kinds)),
-                )
-                target_inputs_by_id = {int(row[0]): row for row in cursor.fetchall()}
-
-                def _fraction_pair(num: Any, den: Any, quality: str) -> Fraction | None:
-                    if quality != "OBSERVED" or num is None or den is None:
-                        return None
-                    try:
-                        denominator = Fraction(str(den))
-                        if denominator == 0:
-                            return None
-                        return Fraction(str(num)) / denominator
-                    except (TypeError, ValueError, ZeroDivisionError):
-                        return None
-
-                def _potential_unknown_m5_candidate(
-                    target: M5Candidate, candidate: M5Candidate
-                ) -> bool:
-                    if (
-                        candidate.entity_id == target.entity_id
-                        or candidate.rule_state == "TRUE"
-                    ):
-                        return False
-                    if candidate.safety_gate_passed is False:
-                        return False
-                    if (
-                        target.board_type is not None
-                        and candidate.board_type is not None
-                        and candidate.board_type != target.board_type
-                    ):
-                        return False
-                    if (
-                        target.is_st is not None
-                        and candidate.is_st is not None
-                        and candidate.is_st != target.is_st
-                    ):
-                        return False
-                    if (
-                        target.industry_id is not None
-                        and candidate.industry_id is not None
-                        and candidate.industry_id != target.industry_id
-                    ):
-                        return False
-                    if candidate.p0 is not None and candidate.p0 <= 0:
-                        return False
-                    if candidate.amt20 is not None and candidate.amt20 <= 0:
-                        return False
-                    if target.rps20 is not None and candidate.rps20 is not None:
-                        if abs(candidate.rps20 - target.rps20) > Fraction(10):
-                            return False
-                    if target.pos60 is not None and candidate.pos60 is not None:
-                        if abs(candidate.pos60 - target.pos60) > Fraction(1, 5):
-                            return False
-                    if (
-                        target.amt20 is not None
-                        and target.amt20 > 0
-                        and candidate.amt20 is not None
-                        and candidate.amt20 > 0
-                    ):
-                        ratio = candidate.amt20 / target.amt20
-                        if ratio < Fraction(1, 2) or ratio > Fraction(2):
-                            return False
-                    return (
-                        candidate.rule_state != "FALSE"
-                        or candidate.safety_gate_passed is not True
-                        or candidate.board_type is None
-                        or candidate.is_st is None
-                        or candidate.industry_id is None
-                        or candidate.p0 is None
-                        or candidate.rps20 is None
-                        or candidate.pos60 is None
-                        or candidate.amt20 is None
-                    )
-
-                def _observation_matches_source_candidate(
-                    observation: tuple[Any, ...], candidate: Mapping[str, Any]
-                ) -> bool:
-                    (
-                        _obs_id,
-                        _rule_id,
-                        _entity_id,
-                        _symbol,
-                        p0_num,
-                        p0_den,
-                        p0_quality,
-                        rps_num,
-                        rps_den,
-                        rps_quality,
-                        pos_num,
-                        pos_den,
-                        pos_quality,
-                        amt_num,
-                        amt_den,
-                        amt_quality,
-                        industry_id,
-                        board_type,
-                        is_st,
-                        safety,
-                        industry_quality,
-                        board_quality,
-                        is_st_quality,
-                        safety_quality,
-                    ) = observation
-                    target_values = {
-                        "p0": _fraction_pair(p0_num, p0_den, str(p0_quality)),
-                        "rps20": _fraction_pair(rps_num, rps_den, str(rps_quality)),
-                        "pos60": _fraction_pair(pos_num, pos_den, str(pos_quality)),
-                        "amt20": _fraction_pair(amt_num, amt_den, str(amt_quality)),
-                        "industry_id": (
-                            str(industry_id)
-                            if industry_quality in {"OBSERVED", "NON_PIT"}
-                            and industry_id is not None
-                            else None
-                        ),
-                        "board_type": (
-                            str(board_type)
-                            if board_quality == "OBSERVED" and board_type is not None
-                            else None
-                        ),
-                        "is_st": is_st if is_st_quality == "OBSERVED" else None,
-                        "safety_gate_passed": (
-                            safety if safety_quality == "OBSERVED" else None
-                        ),
-                    }
-                    qualities_match = (
-                        (p0_quality == "OBSERVED")
-                        == (candidate["p0_quality"] == "OBSERVED")
-                        and (rps_quality == "OBSERVED")
-                        == (candidate["rps20_quality"] == "OBSERVED")
-                        and (pos_quality == "OBSERVED")
-                        == (candidate["pos60_quality"] == "OBSERVED")
-                        and (amt_quality == "OBSERVED")
-                        == (candidate["amt20_quality"] == "OBSERVED")
-                        and (industry_quality in {"OBSERVED", "NON_PIT"})
-                        == (candidate["industry_quality"] == "OBSERVED")
-                        and (board_quality == "OBSERVED")
-                        == (candidate["board_quality"] == "OBSERVED")
-                        and (is_st_quality == "OBSERVED")
-                        == (candidate["is_st_quality"] == "OBSERVED")
-                        and (safety_quality == "OBSERVED")
-                        == (candidate["safety_quality"] == "OBSERVED")
-                    )
-                    return (
-                        candidate["rule_state"] == "TRUE"
-                        and qualities_match
-                        and all(
-                            target_values[field] == candidate[field]
-                            for field in target_values
-                        )
-                    )
-
-                controls_by_obs = controls_by_t0.get(t0, {})
                 if any(obs_id not in m5_observation_ids for obs_id in controls_by_obs):
                     benchmark_incomplete.append(
                         "M5_CONTROL_PRESENT_FOR_NON_STOCK_OBSERVATION"
                     )
-                # 市场/行业篮子仍受上方成员Oracle约束；此门只判断M5候选子范围。
-                m5_oracle_complete = _m5_control_candidate_oracle_complete(
-                    stock_observation_ids=tuple(sorted(m5_observation_ids)),
-                    universe_complete=bool(member_oracle["universe_complete"]),
-                    m5_inputs_complete=bool(member_oracle.get("m5_inputs_complete")),
-                    cohort_status=cohort_status,
-                )
                 if cohort_status != "AVAILABLE":
                     benchmark_incomplete.append(
                         cohort_reason or "FORMAL_COHORT_UPSTREAM_NOT_COMPLETE"
                     )
-                if m5_observation_ids and not m5_oracle_complete:
-                    benchmark_incomplete.append(
-                        "M5_CANDIDATE_UNIVERSE_OR_STABLE_INPUTS_NOT_INDEPENDENTLY_REBUILT"
+                unfrozen_m5_obs_ids = sorted(m5_observation_ids - frozen_m5_obs_ids)
+                expected_control_rows = sum(
+                    len(controls_by_obs[obs_id]) for obs_id in frozen_m5_obs_ids
+                )
+                m5_oracle_complete = cohort_status == "AVAILABLE"
+                if unfrozen_m5_obs_ids:
+                    from stock_a.domain.formal_forward_benchmarks import (
+                        M5Candidate,
+                        match_m5_controls_for_t0,
                     )
-                expected_control_rows = 0
-                for obs_id in sorted(m5_observation_ids):
-                    actual_rows = controls_by_obs.get(obs_id, ())
-                    target_row = target_inputs_by_id.get(obs_id)
-                    expected_rows: list[tuple[Any, ...]] | None = None
-                    target_identity_valid = True
-                    if target_row is None:
-                        m5_oracle_complete = False
-                        benchmark_incomplete.append(
-                            "M5_TARGET_OBSERVATION_INPUTS_MISSING"
+
+                    cursor.execute(
+                        """SELECT id,rule_id,entity_id,source_symbol,
+                                  t0_p0_numerator,t0_p0_denominator,t0_p0_quality,
+                                  t0_rps20_num,t0_rps20_den,t0_rps20_quality,
+                                  t0_pos60_num,t0_pos60_den,t0_pos60_quality,
+                                  t0_amt20_num,t0_amt20_den,t0_amt20_quality,
+                                  t0_industry_id,t0_board_type,t0_is_st,t0_safety_gate_passed,
+                                  t0_industry_quality,t0_board_quality,t0_is_st_quality,
+                                  t0_safety_gate_quality,time_lane
+                           FROM stock.formal_research_observations
+                           WHERE t0_session=%s AND entity_type='STOCK'
+                             AND id=ANY(%s::bigint[])
+                           ORDER BY id""",
+                        (t0, unfrozen_m5_obs_ids),
+                    )
+                    target_inputs_by_id = {
+                        int(row[0]): row for row in cursor.fetchall()
+                    }
+
+                    def _fraction_pair(
+                        num: Any, den: Any, quality: str
+                    ) -> Fraction | None:
+                        if quality != "OBSERVED" or num is None or den is None:
+                            return None
+                        try:
+                            denominator = Fraction(str(den))
+                            if denominator == 0:
+                                return None
+                            return Fraction(str(num)) / denominator
+                        except (TypeError, ValueError, ZeroDivisionError):
+                            return None
+
+                    def _potential_unknown_m5_candidate(
+                        target: M5Candidate, candidate: M5Candidate
+                    ) -> bool:
+                        if (
+                            candidate.entity_id == target.entity_id
+                            or candidate.rule_state == "TRUE"
+                        ):
+                            return False
+                        if candidate.safety_gate_passed is False:
+                            return False
+                        if (
+                            target.board_type is not None
+                            and candidate.board_type is not None
+                            and candidate.board_type != target.board_type
+                        ):
+                            return False
+                        if (
+                            target.is_st is not None
+                            and candidate.is_st is not None
+                            and candidate.is_st != target.is_st
+                        ):
+                            return False
+                        if (
+                            target.industry_id is not None
+                            and candidate.industry_id is not None
+                            and candidate.industry_id != target.industry_id
+                        ):
+                            return False
+                        if candidate.p0 is not None and candidate.p0 <= 0:
+                            return False
+                        if candidate.amt20 is not None and candidate.amt20 <= 0:
+                            return False
+                        if target.rps20 is not None and candidate.rps20 is not None:
+                            if abs(candidate.rps20 - target.rps20) > Fraction(10):
+                                return False
+                        if target.pos60 is not None and candidate.pos60 is not None:
+                            if abs(candidate.pos60 - target.pos60) > Fraction(1, 5):
+                                return False
+                        if (
+                            target.amt20 is not None
+                            and target.amt20 > 0
+                            and candidate.amt20 is not None
+                            and candidate.amt20 > 0
+                        ):
+                            ratio = candidate.amt20 / target.amt20
+                            if ratio < Fraction(1, 2) or ratio > Fraction(2):
+                                return False
+                        return (
+                            candidate.rule_state != "FALSE"
+                            or candidate.safety_gate_passed is not True
+                            or candidate.board_type is None
+                            or candidate.is_st is None
+                            or candidate.industry_id is None
+                            or candidate.p0 is None
+                            or candidate.rps20 is None
+                            or candidate.pos60 is None
+                            or candidate.amt20 is None
                         )
-                    if m5_oracle_complete and target_row is not None:
+
+                    def _observation_matches_source_candidate(
+                        observation: tuple[Any, ...], candidate: Mapping[str, Any]
+                    ) -> bool:
+                        (
+                            _obs_id,
+                            _rule_id,
+                            _entity_id,
+                            _symbol,
+                            p0_num,
+                            p0_den,
+                            p0_quality,
+                            rps_num,
+                            rps_den,
+                            rps_quality,
+                            pos_num,
+                            pos_den,
+                            pos_quality,
+                            amt_num,
+                            amt_den,
+                            amt_quality,
+                            industry_id,
+                            board_type,
+                            is_st,
+                            safety,
+                            industry_quality,
+                            board_quality,
+                            is_st_quality,
+                            safety_quality,
+                            _time_lane,
+                        ) = observation
+                        target_values = {
+                            "p0": _fraction_pair(p0_num, p0_den, str(p0_quality)),
+                            "rps20": _fraction_pair(rps_num, rps_den, str(rps_quality)),
+                            "pos60": _fraction_pair(pos_num, pos_den, str(pos_quality)),
+                            "amt20": _fraction_pair(amt_num, amt_den, str(amt_quality)),
+                            "industry_id": (
+                                str(industry_id)
+                                if industry_quality in {"OBSERVED", "NON_PIT"}
+                                and industry_id is not None
+                                else None
+                            ),
+                            "board_type": (
+                                str(board_type)
+                                if board_quality == "OBSERVED"
+                                and board_type is not None
+                                else None
+                            ),
+                            "is_st": is_st if is_st_quality == "OBSERVED" else None,
+                            "safety_gate_passed": (
+                                safety if safety_quality == "OBSERVED" else None
+                            ),
+                        }
+                        qualities_match = (
+                            (p0_quality == "OBSERVED")
+                            == (candidate["p0_quality"] == "OBSERVED")
+                            and (rps_quality == "OBSERVED")
+                            == (candidate["rps20_quality"] == "OBSERVED")
+                            and (pos_quality == "OBSERVED")
+                            == (candidate["pos60_quality"] == "OBSERVED")
+                            and (amt_quality == "OBSERVED")
+                            == (candidate["amt20_quality"] == "OBSERVED")
+                            and (industry_quality in {"OBSERVED", "NON_PIT"})
+                            == (candidate["industry_quality"] == "OBSERVED")
+                            and (board_quality == "OBSERVED")
+                            == (candidate["board_quality"] == "OBSERVED")
+                            and (is_st_quality == "OBSERVED")
+                            == (candidate["is_st_quality"] == "OBSERVED")
+                            and (safety_quality == "OBSERVED")
+                            == (candidate["safety_quality"] == "OBSERVED")
+                        )
+                        return (
+                            candidate["rule_state"] == "TRUE"
+                            and qualities_match
+                            and all(
+                                target_values[field] == candidate[field]
+                                for field in target_values
+                            )
+                        )
+
+                    for obs_id in unfrozen_m5_obs_ids:
+                        actual_rows = controls_by_obs.get(obs_id, ())
+                        target_row = target_inputs_by_id.get(obs_id)
+                        expected_rows: list[tuple[Any, ...]] | None = None
+                        target_identity_valid = True
+                        if target_row is None:
+                            m5_oracle_complete = False
+                            benchmark_incomplete.append(
+                                "M5_TARGET_OBSERVATION_INPUTS_MISSING"
+                            )
+                            continue
+                        obs_pit = str(target_row[24]) != "H"
+                        member_oracle = _get_member_oracle(obs_pit)
+                        obs_m5_oracle_ok = _m5_control_candidate_oracle_complete(
+                            stock_observation_ids=(obs_id,),
+                            universe_complete=bool(member_oracle["universe_complete"]),
+                            m5_inputs_complete=bool(
+                                member_oracle.get("m5_inputs_complete")
+                            ),
+                            cohort_status=cohort_status,
+                        )
+                        if not obs_m5_oracle_ok:
+                            m5_oracle_complete = False
+                            benchmark_incomplete.append(
+                                "M5_CANDIDATE_UNIVERSE_OR_STABLE_INPUTS_NOT_INDEPENDENTLY_REBUILT"
+                            )
+                            continue
                         (
                             _target_id,
                             rule_id,
@@ -9452,6 +9829,7 @@ def read_formal_maturation_work_scope(
                             target_board_quality,
                             target_is_st_quality,
                             target_safety_quality,
+                            _obs_lane,
                         ) = target_row
                         target_entity_id = str(target_entity_id)
                         target_symbol = str(target_symbol or "")
@@ -9571,50 +9949,50 @@ def read_formal_maturation_work_scope(
                             ]
                         if not target_identity_valid:
                             expected_rows = None
-                    if expected_rows is None:
-                        benchmark_incomplete.append(
-                            "M5_CONTROL_MEMBER_IDS_NOT_INDEPENDENTLY_REBUILT_FROM_T0_CANDIDATES"
-                        )
-                        continue
-                    actual_normalized: list[tuple[Any, ...]] = []
-                    for row in actual_rows:
-                        (
-                            rank,
-                            entity_id,
-                            symbol,
-                            status,
-                            match_k,
-                            dist_num,
-                            dist_den,
-                            weight_num,
-                            weight_den,
-                        ) = row
-                        distance = (
-                            _fraction_pair(dist_num, dist_den, "OBSERVED")
-                            if dist_num is not None and dist_den is not None
-                            else None
-                        )
-                        weight = (
-                            _fraction_pair(weight_num, weight_den, "OBSERVED")
-                            if weight_num is not None and weight_den is not None
-                            else None
-                        )
-                        actual_normalized.append(
+                        if expected_rows is None:
+                            benchmark_incomplete.append(
+                                "M5_CONTROL_MEMBER_IDS_NOT_INDEPENDENTLY_REBUILT_FROM_T0_CANDIDATES"
+                            )
+                            continue
+                        actual_normalized: list[tuple[Any, ...]] = []
+                        for row in actual_rows:
                             (
                                 rank,
-                                str(entity_id) if entity_id is not None else None,
-                                str(symbol) if symbol is not None else None,
+                                entity_id,
+                                symbol,
                                 status,
                                 match_k,
-                                distance,
-                                weight,
+                                dist_num,
+                                dist_den,
+                                weight_num,
+                                weight_den,
+                            ) = row
+                            distance = (
+                                _fraction_pair(dist_num, dist_den, "OBSERVED")
+                                if dist_num is not None and dist_den is not None
+                                else None
                             )
-                        )
-                    if actual_normalized != expected_rows:
-                        benchmark_incomplete.append(
-                            "M5_CONTROL_RANK_ID_SYMBOL_DISTANCE_WEIGHT_OR_STATUS_MISMATCH"
-                        )
-                    expected_control_rows += len(expected_rows)
+                            weight = (
+                                _fraction_pair(weight_num, weight_den, "OBSERVED")
+                                if weight_num is not None and weight_den is not None
+                                else None
+                            )
+                            actual_normalized.append(
+                                (
+                                    rank,
+                                    str(entity_id) if entity_id is not None else None,
+                                    str(symbol) if symbol is not None else None,
+                                    status,
+                                    match_k,
+                                    distance,
+                                    weight,
+                                )
+                            )
+                        if actual_normalized != expected_rows:
+                            benchmark_incomplete.append(
+                                "M5_CONTROL_RANK_ID_SYMBOL_DISTANCE_WEIGHT_OR_STATUS_MISMATCH"
+                            )
+                        expected_control_rows += len(expected_rows)
                 benchmark_expected["stock.formal_m5_matched_controls"] = (
                     expected_control_rows if m5_oracle_complete else -1
                 )
@@ -10727,6 +11105,14 @@ def read_business_table_count(
                 time_lane,
                 time_lane,
             ),
+        ),
+        "stock.formal_forward_benchmark_members": (
+            "SELECT count(*) FROM stock.formal_forward_benchmark_members WHERE t0_session=%s",
+            lambda: (target_session,),
+        ),
+        "stock.formal_forward_target_outcomes": (
+            "SELECT count(*) FROM stock.formal_forward_target_outcomes WHERE t0_session=%s",
+            lambda: (target_session,),
         ),
         "stock.formal_forward_benchmarks": (
             "SELECT count(*) FROM stock.formal_forward_benchmarks WHERE t0_session=%s",
