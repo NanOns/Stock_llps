@@ -334,3 +334,148 @@ def match_m5_controls_for_t0(
         ],
         "reason": None,
     }
+
+
+INCOMPLETE_FORWARD_OUTPUT_REASONS: frozenset[str] = frozenset(
+    {
+        "RELATIVE_RETURN_INPUT_UNKNOWN_OR_INCOMPLETE",
+        "TARGET_ENDPOINT_UNKNOWN_EXCESS_NOT_COMPUTED",
+        "STRICT_CLOSE_PATH_INCOMPLETE",
+        "FROZEN_MEMBER_T0_PRICE_UNKNOWN",
+        "T0_QFQ2_CLOSE_MISSING_OR_UNVERIFIED",
+        "FROZEN_M5_MEMBER_T0_PRICE_MISSING",
+        "CLEAN_CONTROL_CONVERSION_STATE_UNKNOWN",
+    }
+)
+
+_PERMANENT_UNKNOWN_REASONS_ALL: frozenset[str] = frozenset(
+    {
+        "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT",
+        "COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE",
+        "COMPLETE_UNKNOWN_M5_INSUFFICIENT_MATCH",
+        "COMPLETE_UNKNOWN_M5_CLEAN_SET_UNDER_MINIMUM",
+        "COMPLETE_UNKNOWN_RELATIVE_RETURN_TARGET_UNAVAILABLE",
+        "COMPLETE_UNKNOWN_TARGET_ENDPOINT_EXCESS_NOT_COMPUTED",
+    }
+)
+
+
+def is_permanent_unknown_forward_reasons(
+    reasons: Sequence[str] | None,
+    *,
+    benchmark_kind: str | None = None,
+) -> bool:
+    """仅将已证永久不可知或合法不适用视作完成态，绝不按泛化前缀锁死暂缺前置。"""
+    reason_set = {str(reason) for reason in (reasons or ())}
+    if not reason_set:
+        return False
+    if benchmark_kind == "SUPPORT_CONCEPT":
+        return "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT" in reason_set
+    if benchmark_kind == "MARKET":
+        return "COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE" in reason_set
+    if benchmark_kind in {"PRIMARY_INDUSTRY", "SELF_BASKET"}:
+        return False
+    return bool(reason_set & _PERMANENT_UNKNOWN_REASONS_ALL)
+
+
+def is_valid_frozen_benchmark_members(
+    kind: str,
+    *,
+    entity_ids: Sequence[str | None],
+    weights: Sequence[Fraction | None],
+    coverage_ratio: Fraction | None = None,
+    coverage_ratios: Sequence[Fraction] = (),
+) -> bool:
+    """校验已冻结基准成员集合的结构、唯一实体键、正权重与市场首次门槛合法性。
+
+    注意：本函数仅判定成员身份与权重结构是否已确定；成员 T0 价格是否齐备由
+    `frozen_benchmark_members_have_complete_p0` 独立判定，避免缺价成员被误删或锁死。
+    """
+    member_count = len(entity_ids)
+    if member_count == 0 or len(weights) != member_count:
+        return False
+    clean_ids = {str(eid) for eid in entity_ids if eid}
+    if len(clean_ids) != member_count:
+        return False
+    if any(w is None or w <= 0 for w in weights):
+        return False
+    valid_weights = [w for w in weights if w is not None]
+    if sum(valid_weights, Fraction(0)) != Fraction(1):
+        return False
+    if kind == "MARKET":
+        if member_count < 2:
+            return False
+        expected_weight = Fraction(1, member_count)
+        if any(w != expected_weight for w in valid_weights):
+            return False
+        if coverage_ratio is not None and coverage_ratio < Fraction(4, 5):
+            return False
+        if any(r < Fraction(4, 5) for r in coverage_ratios):
+            return False
+    elif kind in {"PRIMARY_INDUSTRY", "SUPPORT_CONCEPT"}:
+        expected_weight = Fraction(1, member_count)
+        if any(w != expected_weight for w in valid_weights):
+            return False
+    return True
+
+
+def frozen_benchmark_members_have_complete_p0(
+    p0_qualities: Sequence[str | None],
+) -> bool:
+    """判定已确定固定篮子成员是否全部具备已观测 T0 P0 价格证据。"""
+    return bool(p0_qualities) and all(str(q) == "OBSERVED" for q in p0_qualities)
+
+
+def is_valid_frozen_m5_controls(
+    rows: Sequence[tuple[int, str | None, str | None, str, int, Fraction | None]],
+) -> bool:
+    """校验已存 M5 控制组行结构与等权合法性；仅 MATCHED 或合法 INSUFFICIENT_MATCH 为有效冻结。
+
+    rows 每项为 (control_rank, control_entity_id, control_symbol, match_status, match_k, weight)。
+    """
+    if not rows:
+        return False
+    statuses = {str(row[3]) for row in rows}
+    counts = {int(row[4]) for row in rows}
+    if len(statuses) != 1 or len(counts) != 1:
+        return False
+    status = next(iter(statuses))
+    match_k = next(iter(counts))
+    if status == "INSUFFICIENT_MATCH":
+        return len(rows) == 1 and int(rows[0][0]) == 0 and match_k < 3
+    if status != "MATCHED":
+        return False
+    if match_k not in (3, 4, 5) or len(rows) != match_k:
+        return False
+    ranks = {int(row[0]) for row in rows}
+    entity_ids = {str(row[1]) for row in rows if row[1] is not None and str(row[1])}
+    symbols = {str(row[2]) for row in rows if row[2] is not None and str(row[2])}
+    if (
+        ranks != set(range(1, match_k + 1))
+        or len(entity_ids) != match_k
+        or len(symbols) != match_k
+    ):
+        return False
+    expected_weight = Fraction(1, match_k)
+    weights = [row[5] for row in rows]
+    if any(w is None or w != expected_weight for w in weights):
+        return False
+    return sum((w for w in weights if w is not None), Fraction(0)) == Fraction(1)
+
+
+def is_forward_output_complete(
+    quality: Any,
+    reason_codes: Sequence[str] | None,
+    *,
+    benchmark_kind: str | None = None,
+) -> bool:
+    """统一判断 Forward 目标/基准/M5 到期结果行是否已达合法完成态。"""
+    quality_str = str(quality) if quality is not None else ""
+    reasons = {str(reason) for reason in (reason_codes or ())}
+    if quality_str in {"OBSERVED", "MARKED_ESTIMATE", "PARTIAL_UNVALUED"}:
+        return not (reasons & INCOMPLETE_FORWARD_OUTPUT_REASONS)
+    if quality_str != "UNKNOWN":
+        return False
+    return is_permanent_unknown_forward_reasons(
+        tuple(reasons), benchmark_kind=benchmark_kind
+    )

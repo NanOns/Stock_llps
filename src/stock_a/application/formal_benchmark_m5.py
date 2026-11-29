@@ -12,6 +12,11 @@ from stock_a.domain.formal_forward_benchmarks import (
     evaluate_delisting_terminal_return,
     evaluate_market_benchmark_eligibility,
     evaluate_suspension_marked_estimate,
+    frozen_benchmark_members_have_complete_p0,
+    is_forward_output_complete,
+    is_permanent_unknown_forward_reasons,
+    is_valid_frozen_benchmark_members,
+    is_valid_frozen_m5_controls,
     match_m5_controls_for_t0,
 )
 from stock_a.research.entry_context.sessions import _load_calendar
@@ -663,12 +668,11 @@ def _resolve_member_endpoint(
     }
 
 
-def _is_permanent_unknown_reasons(reasons: Sequence[str] | None) -> bool:
+def _is_permanent_unknown_reasons(
+    reasons: Sequence[str] | None, *, benchmark_kind: str | None = None
+) -> bool:
     """仅将已证永久不可知或合法不适用视作完成态，不把暂缺前置永久锁死。"""
-    reason_set = set(reasons or ())
-    return "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT" in reason_set or any(
-        str(reason).startswith("COMPLETE_UNKNOWN_") for reason in reason_set
-    )
+    return is_permanent_unknown_forward_reasons(reasons, benchmark_kind=benchmark_kind)
 
 
 def _is_valid_frozen_benchmark_members(
@@ -677,30 +681,15 @@ def _is_valid_frozen_benchmark_members(
     *,
     coverage_ratio: Fraction | None = None,
 ) -> bool:
-    """校验已冻结基准成员集合的结构、等权与市场首次门槛合法性。"""
-    if not members:
-        return False
-    entity_ids = {str(m["entity_id"]) for m in members if m.get("entity_id")}
-    if len(entity_ids) != len(members):
-        return False
-    weights = [m.get("weight") for m in members]
-    if any(w is None or w <= 0 for w in weights):
-        return False
-    if sum(weights, Fraction(0)) != Fraction(1):
-        return False
-    if kind == "MARKET":
-        if len(members) < 2:
-            return False
-        expected_weight = Fraction(1, len(members))
-        if any(w != expected_weight for w in weights):
-            return False
-        if coverage_ratio is not None and coverage_ratio < Fraction(4, 5):
-            return False
-    elif kind in {"PRIMARY_INDUSTRY", "SUPPORT_CONCEPT"}:
-        expected_weight = Fraction(1, len(members))
-        if any(w != expected_weight for w in weights):
-            return False
-    return True
+    """校验已冻结基准成员集合的结构、等权与市场首次门槛合法性（委托 domain 纯函数）。"""
+    return is_valid_frozen_benchmark_members(
+        kind,
+        entity_ids=[
+            str(m["entity_id"]) if m.get("entity_id") else None for m in members
+        ],
+        weights=[m.get("weight") for m in members],
+        coverage_ratio=coverage_ratio,
+    )
 
 
 def _basket_endpoint(
@@ -965,21 +954,32 @@ def _members_for_tdx_board(
     return result, []
 
 
-def _existing_unknown_freeze_markers(
+def _existing_confirmed_na_support_targets(
     cursor: Any, *, t0_session: date
-) -> set[tuple[str, str]]:
-    """仅将已证永久不可知的基准标记为已冻结未知，不永久锁死暂缺上游的未完成冻结。"""
+) -> set[str]:
+    """按观察自身精确识别已合法证明 T0 无支持概念的 target_key，不按组级 UNRESOLVED 锁死其他观察。"""
     cursor.execute(
-        """SELECT benchmark_kind, benchmark_ref_id, reason_codes
+        """SELECT target_key, benchmark_ref_id, reason_codes
            FROM stock.formal_forward_benchmarks
-           WHERE t0_session=%s""",
+           WHERE t0_session=%s AND benchmark_kind='SUPPORT_CONCEPT'""",
         (t0_session,),
     )
-    frozen: set[tuple[str, str]] = set()
-    for kind, ref_id, reasons in cursor.fetchall():
-        if _is_permanent_unknown_reasons(reasons):
-            frozen.add((str(kind), str(ref_id)))
-    return frozen
+    rows_by_target: dict[str, list[tuple[str, list[str]]]] = {}
+    for target_key, ref_id, reasons in cursor.fetchall():
+        rows_by_target.setdefault(str(target_key), []).append(
+            (str(ref_id), list(reasons or ()))
+        )
+    confirmed_targets: set[str] = set()
+    for target_key, items in rows_by_target.items():
+        if items and all(
+            ref_id == "UNRESOLVED"
+            and is_permanent_unknown_forward_reasons(
+                reasons, benchmark_kind="SUPPORT_CONCEPT"
+            )
+            for ref_id, reasons in items
+        ):
+            confirmed_targets.add(target_key)
+    return confirmed_targets
 
 
 def _read_existing_frozen_target_refs(
@@ -1025,63 +1025,30 @@ def _read_existing_frozen_target_refs(
 
 
 def _is_valid_frozen_control_rows(rows: Sequence[tuple[Any, ...]]) -> bool:
-    """校验已存M5控制组行是否结构完整且逐成员等权；合法MATCHED或INSUFFICIENT_MATCH才跳过重建。"""
-    if not rows:
-        return False
-    statuses = {str(row[3]) for row in rows}
-    counts = {int(row[4]) for row in rows}
-    if len(statuses) != 1 or len(counts) != 1:
-        return False
-    status = next(iter(statuses))
-    match_k = next(iter(counts))
-    if status == "INSUFFICIENT_MATCH":
-        return len(rows) == 1 and int(rows[0][0]) == 0 and match_k < 3
-    if status != "MATCHED":
-        # UNKNOWN 允许在上游补齐后从合法冻结T0输入定向恢复。
-        return False
-    if match_k not in (3, 4, 5) or len(rows) != match_k:
-        return False
-    ranks = {int(row[0]) for row in rows}
-    entity_ids = {str(row[1]) for row in rows if row[1] is not None}
-    symbols = {str(row[2]) for row in rows if row[2] is not None}
-    weights = [_to_fraction(row[7], row[8]) for row in rows]
-    expected_weight = Fraction(1, match_k)
-    return (
-        ranks == set(range(1, match_k + 1))
-        and len(entity_ids) == match_k
-        and len(symbols) == match_k
-        and all(w == expected_weight for w in weights)
-        and sum(weights, Fraction(0)) == Fraction(1)
+    """校验已存M5控制组行是否结构完整且逐成员等权（委托 domain 纯函数）。"""
+    normalized = [
+        (
+            int(row[0]),
+            str(row[1]) if row[1] is not None else None,
+            str(row[2]) if row[2] is not None else None,
+            str(row[3]),
+            int(row[4]),
+            _to_fraction(row[7], row[8]),
+        )
+        for row in rows
+    ]
+    return is_valid_frozen_m5_controls(normalized)
+
+
+def _output_is_complete(
+    quality: Any,
+    reason_codes: Sequence[str] | None,
+    *,
+    benchmark_kind: str | None = None,
+) -> bool:
+    return is_forward_output_complete(
+        quality, reason_codes, benchmark_kind=benchmark_kind
     )
-
-
-def _output_is_complete(quality: Any, reason_codes: Sequence[str] | None) -> bool:
-    reasons = set(reason_codes or ())
-    if quality in {"OBSERVED", "MARKED_ESTIMATE"}:
-        return not any(
-            reason
-            in {
-                "RELATIVE_RETURN_INPUT_UNKNOWN_OR_INCOMPLETE",
-                "TARGET_ENDPOINT_UNKNOWN_EXCESS_NOT_COMPUTED",
-                "STRICT_CLOSE_PATH_INCOMPLETE",
-            }
-            for reason in reasons
-        )
-    if quality == "PARTIAL_UNVALUED":
-        # 固定原权重下已有部分成员到期价；这是合法的部分结算结果，
-        # 但未完成的相对收益或严格收盘路径仍须留在FILL范围。
-        return not any(
-            reason
-            in {
-                "RELATIVE_RETURN_INPUT_UNKNOWN_OR_INCOMPLETE",
-                "TARGET_ENDPOINT_UNKNOWN_EXCESS_NOT_COMPUTED",
-                "STRICT_CLOSE_PATH_INCOMPLETE",
-            }
-            for reason in reasons
-        )
-    if quality != "UNKNOWN":
-        return False
-    return _is_permanent_unknown_reasons(reasons)
 
 
 def produce_formal_benchmarks_and_m5_for_t0(
@@ -1380,7 +1347,9 @@ def produce_formal_benchmarks_and_m5_for_t0(
 
         cursor.execute(
             """SELECT observation_id, control_rank, control_entity_id, control_symbol,
-                      match_status, match_k, distance_num, distance_den, weight_num, weight_den
+                      match_status, match_k, distance_num, distance_den, weight_num, weight_den,
+                      t0_p0_numerator, t0_p0_denominator, t0_p0_quality,
+                      coordinate_id, coordinate_quality, price_source_capture_id
                FROM stock.formal_m5_matched_controls
                WHERE t0_session=%s
                ORDER BY observation_id, control_rank""",
@@ -1409,7 +1378,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
         existing_target_rows = cursor.fetchall()
         cursor.execute(
             """SELECT o.observation_id,o.horizon,o.variant,o.outcome_quality,o.reason_codes,
-                      o.match_status,o.match_k
+                      o.match_status,o.match_k,o.control_return_num,o.control_return_den,
+                      o.excess_return_num,o.excess_return_den
                FROM stock.formal_m5_control_outcomes o
                JOIN stock.formal_research_observations ob ON ob.id=o.observation_id
                WHERE ob.t0_session=%s AND o.horizon=ANY(%s::smallint[])""",
@@ -2056,22 +2026,31 @@ def produce_formal_benchmarks_and_m5_for_t0(
         _,
     ):
         existing_members = _read_frozen_members(cursor, t0_session=t0_session)
-        # 若已存MARKET冻结篮子违反首次门槛（<2只、覆盖<4/5或权重非法），在目标T0内定向清理并重算。
+        # 若已存MARKET冻结篮子违反首次门槛（<2只、覆盖<4/5或权重非法），在目标T0内定向清理并重算；
+        # 若已合法冻结（结构/等权合法且已有>=4/5覆盖证明），普通后继运行不得因当前重读资格/价格暂缺而删除。
         invalidated_market = False
         existing_market_members = existing_members.get(("MARKET", _MARKET_REF), [])
+        stored_market_valid_covs: set[tuple[int, int]] = set()
         if existing_market_members:
-            stored_market_cov_invalid = any(
-                str(row[2]) == "MARKET"
-                and _to_fraction(row[8], row[9]) is not None
-                and _to_fraction(row[8], row[9]) < Fraction(4, 5)
-                for row in existing_benchmark_rows
-            )
+            stored_market_cov_invalid = False
+            for row in existing_benchmark_rows:
+                if str(row[2]) != "MARKET":
+                    continue
+                cov_frac = _to_fraction(row[8], row[9])
+                if cov_frac is None:
+                    continue
+                if cov_frac < Fraction(4, 5):
+                    stored_market_cov_invalid = True
+                else:
+                    stored_market_valid_covs.add((int(row[8]), int(row[9])))
             market_existing_invalid = (
                 not _is_valid_frozen_benchmark_members(
                     "MARKET", existing_market_members
                 )
                 or stored_market_cov_invalid
-                or (universe_complete and not market_ok)
+                or (
+                    not stored_market_valid_covs and universe_complete and not market_ok
+                )
             )
             if market_existing_invalid:
                 cursor.execute(
@@ -2082,14 +2061,130 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 )
                 existing_members.pop(("MARKET", _MARKET_REF), None)
                 invalidated_market = True
-        unknown_markers = _existing_unknown_freeze_markers(
+        confirmed_na_support_targets = _existing_confirmed_na_support_targets(
             cursor, t0_session=t0_session
         )
+        pre_existing_frozen_refs = _read_existing_frozen_target_refs(
+            cursor, t0_session=t0_session, frozen_members=existing_members
+        )
+        # 仅当存在未被原冻结或已证 NA 锁定的观察需要该 (kind, ref_id) 时，才允许首次冻结写入，
+        # 避免已锁定观察在后继 LOO 变化时产生无消费者的孤儿成员行。
+        unfrozen_needed_scopes: set[tuple[str, str]] = set()
+        for obs in obs_rows:
+            obs_id_i = int(obs[0])
+            obs_tk = f"OBS:{obs_id_i}"
+            obs_et = str(obs[2])
+            obs_eid = str(obs[3])
+            obs_rid = str(obs[1])
+            obs_pit_flag = str(obs[31]) != "H"
+            obs_lane = lane_inputs_by_pit[obs_pit_flag]
+            if obs_et == "STOCK":
+                if (
+                    obs_tk,
+                    "MARKET",
+                ) not in pre_existing_frozen_refs or invalidated_market:
+                    unfrozen_needed_scopes.add(("MARKET", _MARKET_REF))
+                if (obs_tk, "PRIMARY_INDUSTRY") not in pre_existing_frozen_refs and obs[
+                    15
+                ]:
+                    unfrozen_needed_scopes.add(("PRIMARY_INDUSTRY", str(obs[15])))
+                if (
+                    (obs_tk, "SUPPORT_CONCEPT") not in pre_existing_frozen_refs
+                    and obs_tk not in confirmed_na_support_targets
+                ):
+                    sup_id, sup_st, _ = obs_lane["loo_concept_by_entity"].get(
+                        obs_eid, (None, "UNKNOWN", None)
+                    )
+                    sel_id, q_reason = obs_lane["concept_quality_by_entity"].get(
+                        obs_eid, (None, "MISSING")
+                    )
+                    if (
+                        sup_st == "SELECTED"
+                        and sup_id
+                        and sel_id == sup_id
+                        and not q_reason
+                    ):
+                        unfrozen_needed_scopes.add(("SUPPORT_CONCEPT", str(sup_id)))
+            elif obs_et in {"INDUSTRY", "CONCEPT"}:
+                if (obs_tk, "SELF_BASKET") not in pre_existing_frozen_refs:
+                    if obs_rid.startswith("ROTATION_"):
+                        r_ref, _ = rotation_ref_by_observation.get(
+                            obs_id_i, ("ROTATION_UNRESOLVED", [])
+                        )
+                        unfrozen_needed_scopes.add(("SELF_BASKET", r_ref))
+                    else:
+                        unfrozen_needed_scopes.add(
+                            ("SELF_BASKET", f"{obs_et}:{obs_eid.split(':', 1)[-1]}")
+                        )
         members_frozen = 0
+        members_p0_updated = 0
+        p0_backfilled_scopes: set[tuple[str, str]] = set()
+        # A1: 已确定成员身份与权重的冻结篮子若存在单个成员 T0 P0 暂缺，
+        # 按原冻结短键定向补齐缺口字段，绝不增删成员、改权重或覆写已知合法 P0。
+        for (kind, ref_id), existing_group in existing_members.items():
+            if not _is_valid_frozen_benchmark_members(kind, existing_group):
+                continue
+            if frozen_benchmark_members_have_complete_p0(
+                [m.get("p0_quality") for m in existing_group]
+            ):
+                continue
+            for member in existing_group:
+                if member.get("p0_quality") == "OBSERVED":
+                    continue
+                pinfo = price_info_by_symbol.get(str(member["source_symbol"]), {})
+                if pinfo.get("p0_quality") != "OBSERVED" or pinfo.get("p0") is None:
+                    continue
+                p0_num, p0_den = _pair(pinfo.get("p0"))
+                merged_reasons = sorted(
+                    set(
+                        [
+                            r
+                            for r in list(member.get("reason_codes") or ())
+                            if r
+                            not in {
+                                "T0_QFQ2_CLOSE_MISSING_OR_UNVERIFIED",
+                                "FROZEN_MEMBER_T0_PRICE_UNKNOWN",
+                            }
+                        ]
+                        + list(pinfo.get("reason_codes") or ())
+                    )
+                )
+                cursor.execute(
+                    """UPDATE stock.formal_forward_benchmark_members
+                       SET t0_p0_numerator=%s,
+                           t0_p0_denominator=%s,
+                           t0_p0_quality='OBSERVED',
+                           coordinate_id=%s,
+                           coordinate_quality=%s,
+                           price_source_capture_id=%s,
+                           reason_codes=%s,
+                           updated_at=now()
+                       WHERE t0_session=%s
+                         AND benchmark_kind=%s
+                         AND benchmark_ref_id=%s
+                         AND member_entity_id=%s
+                         AND t0_p0_quality<>'OBSERVED'""",
+                    (
+                        p0_num,
+                        p0_den,
+                        pinfo.get("coordinate_id"),
+                        str(pinfo.get("coordinate_quality") or "UNKNOWN"),
+                        pinfo.get("price_source_capture_id"),
+                        merged_reasons,
+                        t0_session,
+                        kind,
+                        ref_id,
+                        str(member["entity_id"]),
+                    ),
+                )
+                if cursor.rowcount:
+                    members_p0_updated += cursor.rowcount
+                    p0_backfilled_scopes.add((kind, ref_id))
+
         for (kind, ref_id), (members, freeze_reasons) in groups_to_freeze.items():
             if existing_members.get((kind, ref_id)):
                 continue
-            if (kind, ref_id) in unknown_markers:
+            if (kind, ref_id) not in unfrozen_needed_scopes:
                 continue
             if not members or freeze_reasons:
                 continue
@@ -2143,6 +2238,15 @@ def produce_formal_benchmarks_and_m5_for_t0(
         market_p0_by_entity = {
             str(member["entity_id"]): member for member in frozen_market_members
         }
+        shared_frozen_market_cov = (
+            next(iter(stored_market_valid_covs))
+            if (
+                not invalidated_market
+                and len(stored_market_valid_covs) == 1
+                and _is_valid_frozen_benchmark_members("MARKET", frozen_market_members)
+            )
+            else None
+        )
 
         # 已冻结的(target_key, kind)原引用与有效成员集严格锁定，后继到期不再重选概念/行业或被当前上游缺口覆盖。
         target_specs: dict[int, list[tuple[str, str, list[str]]]] = {}
@@ -2156,6 +2260,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 frozen_market_ref = existing_frozen_refs.get((obs_target_key, "MARKET"))
                 if frozen_market_ref is not None and not invalidated_market:
                     specs.append(("MARKET", frozen_market_ref[0], []))
+                elif shared_frozen_market_cov is not None:
+                    specs.append(("MARKET", _MARKET_REF, []))
                 else:
                     specs.append(
                         (
@@ -2196,6 +2302,15 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 )
                 if frozen_con_ref is not None:
                     specs.append(("SUPPORT_CONCEPT", frozen_con_ref[0], []))
+                elif obs_target_key in confirmed_na_support_targets:
+                    # A3: 该观察自身已合法证明 T0 无支持概念，后继不再因当前 LOO 变化重选。
+                    specs.append(
+                        (
+                            "SUPPORT_CONCEPT",
+                            "UNRESOLVED",
+                            ["T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT"],
+                        )
+                    )
                 else:
                     support_id, support_status, support_reason = lane_inputs[
                         "loo_concept_by_entity"
@@ -2271,6 +2386,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
         for row in existing_control_rows:
             control_by_observation.setdefault(int(row[0]), []).append(row[1:])
         controls_inserted = 0
+        controls_p0_updated = 0
         rebuilt_m5_obs_ids: set[int] = set()
         m5_match_reason_by_observation: dict[int, str] = {}
         for obs in obs_rows:
@@ -2281,6 +2397,61 @@ def produce_formal_benchmarks_and_m5_for_t0(
             if existing_obs_controls and _is_valid_frozen_control_rows(
                 existing_obs_controls
             ):
+                # B2: 已有合法冻结 M5 控制组若缺少原 T0 价格锚（如历史行升级前为空），
+                # 仅按原冻结控制短键补齐未知 P0，绝不覆写已知合法原 T0 价格锚。
+                for crow in existing_obs_controls:
+                    c_rank = int(crow[0])
+                    c_entity = crow[1]
+                    c_symbol = crow[2]
+                    c_status = str(crow[3])
+                    c_p0_quality = str(crow[11]) if len(crow) > 11 else "UNKNOWN"
+                    if (
+                        c_status != "MATCHED"
+                        or c_rank <= 0
+                        or c_entity is None
+                        or c_symbol is None
+                        or c_p0_quality == "OBSERVED"
+                    ):
+                        continue
+                    frozen_src = market_p0_by_entity.get(str(c_entity))
+                    if frozen_src is None or frozen_src.get("p0_quality") != "OBSERVED":
+                        pinfo = price_info_by_symbol.get(str(c_symbol), {})
+                        if (
+                            pinfo.get("p0_quality") == "OBSERVED"
+                            and pinfo.get("p0") is not None
+                        ):
+                            frozen_src = pinfo
+                    if (
+                        frozen_src is None
+                        or frozen_src.get("p0_quality") != "OBSERVED"
+                        or frozen_src.get("p0") is None
+                    ):
+                        continue
+                    p0_num, p0_den = _pair(frozen_src.get("p0"))
+                    cursor.execute(
+                        """UPDATE stock.formal_m5_matched_controls
+                           SET t0_p0_numerator=%s,
+                               t0_p0_denominator=%s,
+                               t0_p0_quality='OBSERVED',
+                               coordinate_id=%s,
+                               coordinate_quality=%s,
+                               price_source_capture_id=%s
+                           WHERE observation_id=%s
+                             AND control_rank=%s
+                             AND t0_p0_quality<>'OBSERVED'""",
+                        (
+                            p0_num,
+                            p0_den,
+                            frozen_src.get("coordinate_id"),
+                            str(frozen_src.get("coordinate_quality") or "UNKNOWN"),
+                            frozen_src.get("price_source_capture_id"),
+                            obs_id,
+                            c_rank,
+                        ),
+                    )
+                    if cursor.rowcount:
+                        controls_p0_updated += cursor.rowcount
+                        rebuilt_m5_obs_ids.add(obs_id)
                 continue
             obs_pit = str(obs[31]) != "H"
             obs_verified_industry = lane_inputs_by_pit[obs_pit][
@@ -2372,6 +2543,34 @@ def produce_formal_benchmarks_and_m5_for_t0(
             for item in member_controls:
                 weight = item["weight"]
                 distance = item["distance"]
+                c_entity = str(item["entity_id"])
+                c_symbol = str(item["source_symbol"])
+                frozen_src = market_p0_by_entity.get(c_entity)
+                if frozen_src is None or frozen_src.get("p0_quality") != "OBSERVED":
+                    pinfo = price_info_by_symbol.get(c_symbol, {})
+                    if (
+                        pinfo.get("p0_quality") == "OBSERVED"
+                        and pinfo.get("p0") is not None
+                    ):
+                        frozen_src = pinfo
+                if (
+                    frozen_src is not None
+                    and frozen_src.get("p0_quality") == "OBSERVED"
+                    and frozen_src.get("p0") is not None
+                ):
+                    c_p0_num, c_p0_den = _pair(frozen_src.get("p0"))
+                    c_p0_quality = "OBSERVED"
+                    c_coord_id = frozen_src.get("coordinate_id")
+                    c_coord_quality = str(
+                        frozen_src.get("coordinate_quality") or "UNKNOWN"
+                    )
+                    c_capture_id = frozen_src.get("price_source_capture_id")
+                else:
+                    c_p0_num, c_p0_den = None, None
+                    c_p0_quality = "UNKNOWN"
+                    c_coord_id = None
+                    c_coord_quality = "UNKNOWN"
+                    c_capture_id = None
                 control_rows_to_insert.append(
                     (
                         obs_id,
@@ -2379,14 +2578,20 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         rule_id,
                         entity_id,
                         int(item["rank"]),
-                        str(item["entity_id"]),
-                        str(item["source_symbol"]),
+                        c_entity,
+                        c_symbol,
                         str(match["match_status"]),
                         int(match["match_k"]),
                         distance.numerator,
                         distance.denominator,
                         weight.numerator,
                         weight.denominator,
+                        c_p0_num,
+                        c_p0_den,
+                        c_p0_quality,
+                        c_coord_id,
+                        c_coord_quality,
+                        c_capture_id,
                     )
                 )
             if not control_rows_to_insert:
@@ -2404,6 +2609,12 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         None,
                         None,
                         None,
+                        None,
+                        None,
+                        None,
+                        "NOT_APPLICABLE",
+                        None,
+                        "NOT_APPLICABLE",
                         None,
                     )
                 )
@@ -2423,8 +2634,10 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 """INSERT INTO stock.formal_m5_matched_controls (
                     observation_id,t0_session,rule_id,target_entity_id,control_rank,
                     control_entity_id,control_symbol,match_status,match_k,
-                    distance_num,distance_den,weight_num,weight_den
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    distance_num,distance_den,weight_num,weight_den,
+                    t0_p0_numerator,t0_p0_denominator,t0_p0_quality,
+                    coordinate_id,coordinate_quality,price_source_capture_id
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT (observation_id,control_rank) DO NOTHING""",
                 control_rows_to_insert,
             )
@@ -2437,7 +2650,9 @@ def produce_formal_benchmarks_and_m5_for_t0(
 
         cursor.execute(
             """SELECT observation_id,control_rank,control_entity_id,control_symbol,
-                      match_status,match_k,distance_num,distance_den,weight_num,weight_den
+                      match_status,match_k,distance_num,distance_den,weight_num,weight_den,
+                      t0_p0_numerator,t0_p0_denominator,t0_p0_quality,
+                      coordinate_id,coordinate_quality,price_source_capture_id
                FROM stock.formal_m5_matched_controls
                WHERE t0_session=%s
                ORDER BY observation_id,control_rank""",
@@ -2466,6 +2681,11 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         "entity_id": str(r[2]),
                         "source_symbol": str(r[3]),
                         "weight": weight,
+                        "p0": _to_fraction(r[10], r[11]),
+                        "p0_quality": str(r[12]),
+                        "coordinate_id": r[13],
+                        "coordinate_quality": str(r[14]),
+                        "price_source_capture_id": r[15],
                     }
                 )
         for control_fact in frozen_controls.values():
@@ -2648,6 +2868,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             frozen_ref_info[1],
                             frozen_ref_info[2],
                         )
+                    elif kind == "MARKET" and shared_frozen_market_cov is not None:
+                        coverage_num, coverage_den = shared_frozen_market_cov
                     else:
                         coverage_num, coverage_den = (
                             _pair(market_coverage) if kind == "MARKET" else (None, None)
@@ -2689,6 +2911,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     stored_benchmark = existing_benchmark_by_key.get(benchmark_key)
                     if (
                         not (kind == "MARKET" and invalidated_market)
+                        and (kind, ref_id) not in p0_backfilled_scopes
                         and stored_benchmark is not None
                     ):
                         (
@@ -2724,7 +2947,9 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             if (
                                 ref_and_cov_match
                                 and st_endpoint == endpoint_session
-                                and _output_is_complete(st_quality, st_reasons)
+                                and _output_is_complete(
+                                    st_quality, st_reasons, benchmark_kind=kind
+                                )
                             ):
                                 continue
                     cache_key = (kind, ref_id, horizon)
@@ -2922,24 +3147,9 @@ def produce_formal_benchmarks_and_m5_for_t0(
                                 continue
                             clean_controls.append(control)
                         selected_controls = clean_controls
-                    if (obs_id, horizon, variant) in skip_m5_keys:
-                        if variant == "ITT":
-                            continue
-                        # 后继Cohort状态修订可能导致CLEAN_SENSITIVITY成员数/状态变化，须校验一致性；ITT保持固定。
-                        stored_m5 = existing_m5_by_key.get((obs_id, horizon, variant))
-                        if stored_m5 is not None and not clean_state_unknown:
-                            stored_quality = str(stored_m5[3])
-                            stored_match_k = int(stored_m5[6])
-                            if len(selected_controls) < 3:
-                                if (
-                                    stored_quality == "UNKNOWN"
-                                    and stored_match_k == len(selected_controls)
-                                ):
-                                    continue
-                            elif stored_quality != "UNKNOWN" and stored_match_k == len(
-                                selected_controls
-                            ):
-                                continue
+                    if (obs_id, horizon, variant) in skip_m5_keys and variant == "ITT":
+                        continue
+                    stored_m5 = existing_m5_by_key.get((obs_id, horizon, variant))
                     if variant == "CLEAN_SENSITIVITY" and clean_state_unknown:
                         m5_outcome_rows.append(
                             (
@@ -2960,6 +3170,15 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         )
                         continue
                     if len(selected_controls) < 3:
+                        if (
+                            (obs_id, horizon, variant) in skip_m5_keys
+                            and stored_m5 is not None
+                            and str(stored_m5[3]) == "UNKNOWN"
+                            and int(stored_m5[6]) == len(selected_controls)
+                            and stored_m5[7] is None
+                            and stored_m5[9] is None
+                        ):
+                            continue
                         m5_outcome_rows.append(
                             (
                                 obs_id,
@@ -2990,27 +3209,27 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     basket_control_members: list[dict[str, Any]] = []
                     input_missing = False
                     for control in selected_controls:
-                        # 优先使用已冻结市场成员价格，若市场基准因覆盖门未冻结，则直接复用同一已核验T0原始价格证据，不依赖市场篮子。
-                        frozen = market_p0_by_entity.get(control["entity_id"])
-                        if frozen is None or frozen.get("p0_quality") != "OBSERVED":
-                            pinfo = price_info_by_symbol.get(
-                                control["source_symbol"], {}
-                            )
-                            if (
-                                pinfo.get("p0_quality") == "OBSERVED"
-                                and pinfo.get("p0") is not None
-                            ):
-                                frozen = {
-                                    "entity_id": control["entity_id"],
-                                    "source_symbol": control["source_symbol"],
-                                    **pinfo,
-                                }
-                        if frozen is None or frozen.get("p0_quality") != "OBSERVED":
+                        # B2: 始终严格消费 M5 控制成员自身在 T0 冻结的原价格锚与经济坐标；
+                        # 不依赖市场基准是否合格，也不在后继期限从 price_info_by_symbol 任意换取新锚。
+                        if (
+                            control.get("p0_quality") != "OBSERVED"
+                            or control.get("p0") is None
+                        ):
                             input_missing = True
                             break
                         basket_control_members.append(
                             {
-                                **frozen,
+                                "entity_id": control["entity_id"],
+                                "source_symbol": control["source_symbol"],
+                                "p0": control["p0"],
+                                "p0_quality": control["p0_quality"],
+                                "coordinate_id": control.get("coordinate_id"),
+                                "coordinate_quality": control.get(
+                                    "coordinate_quality", "UNKNOWN"
+                                ),
+                                "price_source_capture_id": control.get(
+                                    "price_source_capture_id"
+                                ),
                                 "weight": control["weight"],
                             }
                         )
@@ -3062,13 +3281,31 @@ def produce_formal_benchmarks_and_m5_for_t0(
                                 "TARGET_ENDPOINT_UNKNOWN_EXCESS_NOT_COMPUTED"
                             )
                     quality = str(outcome.get("outcome_quality") or "UNKNOWN")
+                    effective_k = (
+                        match_k if variant == "ITT" else len(selected_controls)
+                    )
+                    if (
+                        variant == "CLEAN_SENSITIVITY"
+                        and (obs_id, horizon, variant) in skip_m5_keys
+                        and stored_m5 is not None
+                    ):
+                        # B1: 不能仅凭 match_k 跳过 CLEAN_SENSITIVITY，须核对真实计算收益、超额与质量完全一致。
+                        stored_ctrl_ret = _to_fraction(stored_m5[7], stored_m5[8])
+                        stored_excess = _to_fraction(stored_m5[9], stored_m5[10])
+                        if (
+                            str(stored_m5[3]) == quality
+                            and int(stored_m5[6]) == effective_k
+                            and stored_ctrl_ret == control_return
+                            and stored_excess == excess
+                        ):
+                            continue
                     m5_outcome_rows.append(
                         (
                             obs_id,
                             horizon,
                             variant,
                             match_status,
-                            match_k if variant == "ITT" else len(selected_controls),
+                            effective_k,
                             *_pair(control_return),
                             *_pair(excess),
                             quality,
@@ -3152,7 +3389,9 @@ def produce_formal_benchmarks_and_m5_for_t0(
         or m5_outcome_rows
         or target_rows
         or members_frozen
+        or members_p0_updated
         or controls_inserted
+        or controls_p0_updated
     )
     return {
         "status": "PERSISTED" if changed else "NO_CHANGE",
@@ -3162,6 +3401,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
         "outcomes_inserted": len(m5_outcome_rows),
         "target_outcomes_inserted": len(target_rows),
         "members_frozen": members_frozen,
+        "members_p0_updated": members_p0_updated,
+        "controls_p0_updated": controls_p0_updated,
     }
 
 
@@ -3558,7 +3799,9 @@ def read_formal_benchmarks_and_m5(
         targets: list[dict[str, Any]] = []
         cursor.execute(
             """SELECT observation_id,control_rank,control_entity_id,control_symbol,
-                      match_status,match_k,distance_num,distance_den,weight_num,weight_den
+                      match_status,match_k,distance_num,distance_den,weight_num,weight_den,
+                      t0_p0_numerator,t0_p0_denominator,t0_p0_quality,
+                      coordinate_id,coordinate_quality,price_source_capture_id
                FROM stock.formal_m5_matched_controls
                WHERE t0_session=%s AND (%s::bigint IS NULL OR observation_id=%s)
                ORDER BY observation_id,control_rank""",
@@ -3579,6 +3822,13 @@ def read_formal_benchmarks_and_m5(
                 "weight": str(_to_fraction(r[8], r[9]))
                 if r[8] is not None and r[9]
                 else None,
+                "t0_p0": str(_to_fraction(r[10], r[11]))
+                if r[10] is not None and r[11]
+                else None,
+                "t0_p0_quality": r[12],
+                "coordinate_id": r[13],
+                "coordinate_quality": r[14],
+                "price_source_capture_id": r[15],
             }
             for r in control_rows
         ]

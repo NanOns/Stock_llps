@@ -5641,14 +5641,38 @@ def clear_derived_module(
                     cursor.execute(
                         """DELETE FROM stock.formal_cohort_evaluations
                            WHERE id=ANY(%s::bigint[])
-                           RETURNING rule_id""",
+                           RETURNING rule_id, entity_type, entity_id""",
                         (evaluation_ids,),
                     )
+                    deleted_eval_rows = cursor.fetchall()
                     record_r05_rule_deletes(
                         "stock.formal_cohort_evaluations",
                         target_session,
-                        cursor.fetchall(),
+                        [(row[0],) for row in deleted_eval_rows],
                     )
+                    deleted_stock_pairs = [
+                        (str(row[0]), str(row[2]))
+                        for row in deleted_eval_rows
+                        if str(row[1]) == "STOCK"
+                    ]
+                    if deleted_stock_pairs:
+                        from stock_a.storage.postgres.formal_cohort import (
+                            invalidate_prior_m5_clean_outcomes_in_cursor,
+                        )
+
+                        prior_clean_deleted = (
+                            invalidate_prior_m5_clean_outcomes_in_cursor(
+                                cursor,
+                                changed_session=target_session,
+                                rule_entity_pairs=deleted_stock_pairs,
+                            )
+                        )
+                        for prior_t0, deleted_cnt in prior_clean_deleted.items():
+                            record_r05_delete(
+                                "stock.formal_m5_control_outcomes",
+                                prior_t0,
+                                deleted_cnt,
+                            )
                 from stock_a.storage.postgres.formal_cohort import (
                     ALL_FORMAL_COHORT_RULES,
                 )
@@ -8390,24 +8414,25 @@ def read_formal_maturation_work_scope(
             "FORMAL_MATURITY_SCOPE_INVALID",
             "正式后继补缺范围必须绑定截止内有序官方会话",
         )
+    from stock_a.domain.formal_forward_benchmarks import (
+        frozen_benchmark_members_have_complete_p0,
+        is_forward_output_complete,
+        is_permanent_unknown_forward_reasons,
+        is_valid_frozen_benchmark_members,
+        is_valid_frozen_m5_controls,
+    )
+
     horizons = (1, 3, 5, 10, 20)
     variants = ("ITT", "CLEAN_SENSITIVITY")
-    incomplete_forward_reasons = {
-        "RELATIVE_RETURN_INPUT_UNKNOWN_OR_INCOMPLETE",
-        "TARGET_ENDPOINT_UNKNOWN_EXCESS_NOT_COMPUTED",
-        "STRICT_CLOSE_PATH_INCOMPLETE",
-    }
 
     def _forward_output_is_complete(
-        quality: str, reasons: Sequence[str] | None
+        quality: str,
+        reasons: Sequence[str] | None,
+        *,
+        benchmark_kind: str | None = None,
     ) -> bool:
-        reason_set = set(reasons or ())
-        if quality in {"OBSERVED", "MARKED_ESTIMATE", "PARTIAL_UNVALUED"}:
-            return not (reason_set & incomplete_forward_reasons)
-        if quality != "UNKNOWN":
-            return False
-        return "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT" in reason_set or any(
-            str(reason).startswith("COMPLETE_UNKNOWN_") for reason in reason_set
+        return is_forward_output_complete(
+            quality, reasons, benchmark_kind=benchmark_kind
         )
 
     mature_kinds = {
@@ -8637,13 +8662,14 @@ def read_formal_maturation_work_scope(
         cursor.execute(
             """SELECT observation_id,t0_session,control_rank,control_entity_id,
                       control_symbol,match_status,match_k,distance_num,distance_den,
-                      weight_num,weight_den
+                      weight_num,weight_den,t0_p0_quality
                FROM stock.formal_m5_matched_controls
                WHERE t0_session=ANY(%s::date[])
                ORDER BY t0_session,observation_id,control_rank""",
             (t0_array,),
         )
         controls_by_t0: dict[date, dict[int, list[tuple[Any, ...]]]] = {}
+        control_p0_quality_by_t0: dict[date, dict[int, list[str]]] = {}
         for row in cursor.fetchall():
             (
                 obs_id,
@@ -8657,6 +8683,7 @@ def read_formal_maturation_work_scope(
                 distance_den,
                 weight_num,
                 weight_den,
+                t0_p0_quality,
             ) = row
             controls_by_t0.setdefault(t0, {}).setdefault(int(obs_id), []).append(
                 (
@@ -8671,6 +8698,10 @@ def read_formal_maturation_work_scope(
                     weight_den,
                 )
             )
+            if str(status) == "MATCHED" and int(rank) > 0:
+                control_p0_quality_by_t0.setdefault(t0, {}).setdefault(
+                    int(obs_id), []
+                ).append(str(t0_p0_quality))
 
         cursor.execute(
             """SELECT o.observation_id,ob.t0_session,o.horizon,o.variant,
@@ -8792,92 +8823,54 @@ def read_formal_maturation_work_scope(
                     )
             else:
 
+                def _parse_pos_fraction(num: Any, den: Any) -> Fraction | None:
+                    if num is None or den is None:
+                        return None
+                    try:
+                        den_f = Fraction(str(den))
+                        if den_f <= 0:
+                            return None
+                        return Fraction(str(num)) / den_f
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        return None
+
                 def _frozen_members_structurally_valid(
                     kind: str,
                     members_map: Mapping[str, tuple[Any, ...]],
                     *,
                     cov_ratios: Sequence[Fraction] = (),
                 ) -> bool:
-                    if not members_map:
-                        return False
-                    weights: list[Fraction] = []
-                    for member_row in members_map.values():
-                        w_num, w_den = member_row[7], member_row[8]
-                        if w_num is None or w_den is None:
-                            return False
-                        try:
-                            den_f = Fraction(str(w_den))
-                            if den_f <= 0:
-                                return False
-                            w = Fraction(str(w_num)) / den_f
-                        except (TypeError, ValueError, ZeroDivisionError):
-                            return False
-                        if w <= 0:
-                            return False
-                        weights.append(w)
-                    if sum(weights, Fraction(0)) != Fraction(1):
-                        return False
-                    if kind == "MARKET":
-                        if len(members_map) < 2:
-                            return False
-                        expected_w = Fraction(1, len(members_map))
-                        if any(w != expected_w for w in weights):
-                            return False
-                        if any(r < Fraction(4, 5) for r in cov_ratios):
-                            return False
-                    elif kind in {"PRIMARY_INDUSTRY", "SUPPORT_CONCEPT"}:
-                        expected_w = Fraction(1, len(members_map))
-                        if any(w != expected_w for w in weights):
-                            return False
-                    return True
+                    return is_valid_frozen_benchmark_members(
+                        kind,
+                        entity_ids=list(members_map.keys()),
+                        weights=[
+                            _parse_pos_fraction(m[7], m[8])
+                            for m in members_map.values()
+                        ],
+                        coverage_ratios=cov_ratios,
+                    )
 
                 def _frozen_controls_structurally_valid(
                     rows: Sequence[tuple[Any, ...]],
                 ) -> bool:
-                    if not rows:
-                        return False
-                    statuses = {str(r[3]) for r in rows}
-                    counts = {int(r[4]) for r in rows}
-                    if len(statuses) != 1 or len(counts) != 1:
-                        return False
-                    status = next(iter(statuses))
-                    match_k = next(iter(counts))
-                    if status == "INSUFFICIENT_MATCH":
-                        return len(rows) == 1 and int(rows[0][0]) == 0 and match_k < 3
-                    if status != "MATCHED":
-                        return False
-                    if match_k not in (3, 4, 5) or len(rows) != match_k:
-                        return False
-                    ranks = {int(r[0]) for r in rows}
-                    entity_ids = {str(r[1]) for r in rows if r[1] is not None}
-                    symbols = {str(r[2]) for r in rows if r[2] is not None}
-                    if (
-                        ranks != set(range(1, match_k + 1))
-                        or len(entity_ids) != match_k
-                        or len(symbols) != match_k
-                    ):
-                        return False
-                    expected_w = Fraction(1, match_k)
-                    weights: list[Fraction] = []
-                    for r in rows:
-                        if r[7] is None or r[8] is None:
-                            return False
-                        try:
-                            den_f = Fraction(str(r[8]))
-                            if den_f <= 0:
-                                return False
-                            w = Fraction(str(r[7])) / den_f
-                        except (TypeError, ValueError, ZeroDivisionError):
-                            return False
-                        if w != expected_w:
-                            return False
-                        weights.append(w)
-                    return sum(weights, Fraction(0)) == Fraction(1)
+                    normalized = [
+                        (
+                            int(r[0]),
+                            str(r[1]) if r[1] is not None else None,
+                            str(r[2]) if r[2] is not None else None,
+                            str(r[3]),
+                            int(r[4]),
+                            _parse_pos_fraction(r[7], r[8]),
+                        )
+                        for r in rows
+                    ]
+                    return is_valid_frozen_m5_controls(normalized)
 
                 # 先识别已合法冻结的基准引用与M5控制组：后继到期仅核验独立PG冻结事实与到期成熟，
                 # 不再因当前LOO/TDX或重跑M5推翻已合法冻结。
                 stored_refs_by_obs_kind: dict[tuple[int, str], set[str]] = {}
                 stored_covs_by_obs_kind: dict[tuple[int, str], list[Fraction]] = {}
+                stored_support_rows_by_obs: dict[int, list[tuple[str, list[str]]]] = {}
                 for (
                     target_key,
                     _horizon,
@@ -8888,7 +8881,7 @@ def read_formal_maturation_work_scope(
                     _quality,
                     cov_num,
                     cov_den,
-                    _reasons,
+                    reasons,
                 ) in benchmark_rows.get(t0, ()):
                     if not target_key.startswith("OBS:"):
                         continue
@@ -8901,6 +8894,10 @@ def read_formal_maturation_work_scope(
                     stored_refs_by_obs_kind.setdefault(
                         (parsed_obs_id, kind), set()
                     ).add(ref)
+                    if kind == "SUPPORT_CONCEPT":
+                        stored_support_rows_by_obs.setdefault(parsed_obs_id, []).append(
+                            (ref, list(reasons or ()))
+                        )
                     if kind == "MARKET" and cov_num is not None and cov_den:
                         try:
                             stored_covs_by_obs_kind.setdefault(
@@ -8927,7 +8924,23 @@ def read_formal_maturation_work_scope(
                         frozen_ref_by_obs_kind[(obs_id, kind)] = ref
                         frozen_valid_scopes.add((kind, ref))
 
+                # A3: 按观察自身识别已证无支持概念的锁定观察，不因后继 LOO 变化误判未完成。
+                frozen_confirmed_na_support_obs: set[int] = {
+                    obs_id
+                    for obs_id, items in stored_support_rows_by_obs.items()
+                    if (obs_id, "SUPPORT_CONCEPT") not in frozen_ref_by_obs_kind
+                    and items
+                    and all(
+                        ref == "UNRESOLVED"
+                        and is_permanent_unknown_forward_reasons(
+                            reasons, benchmark_kind="SUPPORT_CONCEPT"
+                        )
+                        for ref, reasons in items
+                    )
+                }
+
                 controls_by_obs = controls_by_t0.get(t0, {})
+                control_p0_by_obs = control_p0_quality_by_t0.get(t0, {})
                 frozen_m5_obs_ids = {
                     obs_id
                     for obs_id in m5_observation_ids
@@ -8935,6 +8948,14 @@ def read_formal_maturation_work_scope(
                         controls_by_obs.get(obs_id, ())
                     )
                 }
+                for obs_id in frozen_m5_obs_ids:
+                    p0_quals = control_p0_by_obs.get(obs_id, ())
+                    if p0_quals and not frozen_benchmark_members_have_complete_p0(
+                        p0_quals
+                    ):
+                        benchmark_incomplete.append(
+                            "M5_CONTROL_T0_PRICE_ANCHOR_INCOMPLETE"
+                        )
 
                 member_oracle_by_pit: dict[bool, dict[str, Any]] = {}
 
@@ -9260,6 +9281,9 @@ def read_formal_maturation_work_scope(
                                 "SUPPORT_CONCEPT",
                                 frozen_ref_by_obs_kind[(obs_id, "SUPPORT_CONCEPT")],
                             )
+                        elif obs_id in frozen_confirmed_na_support_obs:
+                            con_scope = ("SUPPORT_CONCEPT", "UNRESOLVED")
+                            confirmed_na_support_obs.add(obs_id)
                         else:
                             sup_ref = support_ref_by_entity_pit.get(
                                 (obs_pit, entity_id), "UNRESOLVED"
@@ -9388,7 +9412,9 @@ def read_formal_maturation_work_scope(
                     )
                     if is_due and (
                         endpoint != expected_endpoint
-                        or not _forward_output_is_complete(quality, reasons)
+                        or not _forward_output_is_complete(
+                            quality, reasons, benchmark_kind=kind
+                        )
                     ):
                         benchmark_incomplete.append("BENCHMARK_DUE_KEY_NOT_MATURE")
                     if not is_due and (endpoint is not None or quality != "NOT_DUE"):
@@ -9454,12 +9480,18 @@ def read_formal_maturation_work_scope(
                         scope in frozen_valid_scopes
                         and scope not in unfrozen_scope_pits
                     ):
-                        # 已合法冻结的基准成员集：后继到期仅校验独立PG成员结构完整性与汇总计数一致。
+                        # 已合法冻结的基准成员集：后继到期校验独立PG成员结构完整性、P0 齐备性与汇总计数一致。
                         if not _frozen_members_structurally_valid(
                             scope[0], actual_members
                         ):
                             benchmark_incomplete.append(
                                 "BENCHMARK_FIXED_MEMBER_KEYSET_INCOMPLETE"
+                            )
+                        if not frozen_benchmark_members_have_complete_p0(
+                            [m[3] for m in actual_members.values()]
+                        ):
+                            benchmark_incomplete.append(
+                                "BENCHMARK_FROZEN_MEMBER_T0_PRICE_INCOMPLETE"
                             )
                         if counts and next(iter(counts)) != actual_member_count:
                             benchmark_incomplete.append(

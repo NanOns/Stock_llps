@@ -20,7 +20,71 @@ from stock_a.domain.formal_cohort_registration import (
     resolve_parent_scenario_cohort_state,
     resolve_primary_enrollment_transition,
 )
+from stock_a.research.entry_context.sessions import _load_calendar
 from stock_a.storage.postgres.source_raw import _transaction
+
+
+def invalidate_prior_m5_clean_outcomes_in_cursor(
+    cursor: Any,
+    *,
+    changed_session: date,
+    rule_entity_pairs: Sequence[tuple[str, str]],
+) -> dict[date, int]:
+    """当后继交易日股票 Cohort 规则状态修订/清理时，仅使更早 T0 受影响的 CLEAN_SENSITIVITY 期限失效。
+
+    严格保持：
+    - 原 ITT 成员、权重与 ITT 收益不变；
+    - 原观察 ID、无关规则、无关控制成员、无关 T0 与不受影响期限（horizon < offset）不变。
+    """
+    unique_pairs = sorted(
+        {
+            (str(rule_id), str(entity_id))
+            for rule_id, entity_id in rule_entity_pairs
+            if rule_id and entity_id
+        }
+    )
+    if not unique_pairs:
+        return {}
+    _, _, _, sessions = _load_calendar(changed_session)
+    if changed_session not in sessions:
+        return {}
+    changed_idx = sessions.index(changed_session)
+    prior_t0_dates: list[date] = []
+    min_horizons: list[int] = []
+    for offset in range(1, 21):
+        t0_idx = changed_idx - offset
+        if t0_idx < 0:
+            break
+        prior_t0_dates.append(sessions[t0_idx])
+        min_horizons.append(offset)
+    if not prior_t0_dates:
+        return {}
+    rule_ids, entity_ids = map(list, zip(*unique_pairs))
+    cursor.execute(
+        """WITH affected_t0(t0_session, min_horizon) AS (
+               SELECT * FROM unnest(%s::date[], %s::smallint[])
+           ),
+           changed_keys(rule_id, control_entity_id) AS (
+               SELECT * FROM unnest(%s::text[], %s::text[])
+           )
+           DELETE FROM stock.formal_m5_control_outcomes o
+           USING stock.formal_m5_matched_controls c, affected_t0 a, changed_keys k
+           WHERE o.observation_id = c.observation_id
+             AND o.variant = 'CLEAN_SENSITIVITY'
+             AND c.t0_session = a.t0_session
+             AND c.match_status = 'MATCHED'
+             AND c.control_rank > 0
+             AND c.rule_id = k.rule_id
+             AND c.control_entity_id = k.control_entity_id
+             AND o.horizon >= a.min_horizon
+           RETURNING c.t0_session""",
+        (prior_t0_dates, min_horizons, rule_ids, entity_ids),
+    )
+    deleted_by_t0: dict[date, int] = {}
+    for (t0_day,) in cursor.fetchall():
+        deleted_by_t0[t0_day] = deleted_by_t0.get(t0_day, 0) + 1
+    return deleted_by_t0
+
 
 FORMAL_STOCK_RULES = (
     "STOCK_SEED",
@@ -410,6 +474,7 @@ def persist_formal_cohort_day(
         _,
     ):
         changed_rules: set[str] = set()
+        stock_state_changed_keys: set[tuple[str, str]] = set()
         basket_inputs_changed = False
         cursor.execute(
             f"""SELECT {", ".join(_EVAL_COLUMNS)}
@@ -434,6 +499,7 @@ def persist_formal_cohort_day(
                     # D01分母由七条股票评价共同证明。缺/新增一条评价会改变
                     # 总体完整性，必须撤销旧共享篮子；普通状态或板块规则变化不触发。
                     basket_inputs_changed = True
+                    stock_state_changed_keys.add((key[0], key[2]))
                 continue
             if any(old_row[index] != new_row[index] for index in compare_eval_fields):
                 changed_rules.add(key[0])
@@ -441,6 +507,8 @@ def persist_formal_cohort_day(
                     old_row[index] != new_row[index] for index in (4, 5, 7)
                 ):
                     basket_inputs_changed = True
+                if old_row[2] == "STOCK" and old_row[8] != new_row[8]:
+                    stock_state_changed_keys.add((key[0], key[2]))
 
         cursor.execute(
             f"""SELECT id,{", ".join(_OBS_COLUMNS)}
@@ -720,6 +788,17 @@ def persist_formal_cohort_day(
             cursor.execute(
                 "DELETE FROM stock.formal_forward_benchmarks WHERE t0_session=%s",
                 (target_session,),
+            )
+
+        # B1: 后继交易日股票 Cohort 规则状态变化时，仅定向撤销更早 T0 包含该控制成员的受影响 CLEAN_SENSITIVITY 期限。
+        invalidated_prior_clean_by_t0: dict[date, int] = {}
+        if stock_state_changed_keys:
+            invalidated_prior_clean_by_t0 = (
+                invalidate_prior_m5_clean_outcomes_in_cursor(
+                    cursor,
+                    changed_session=target_session,
+                    rule_entity_pairs=sorted(stock_state_changed_keys),
+                )
             )
 
         if changed_rules:
