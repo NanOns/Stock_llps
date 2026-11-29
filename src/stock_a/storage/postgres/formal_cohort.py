@@ -129,7 +129,11 @@ _FORMAL_COHORT_PROGRESS_TABLES = (
 
 
 def _formal_cohort_output_status_in_cursor(
-    cursor: Any, *, target_session: date, rule_id: str | None = None
+    cursor: Any,
+    *,
+    target_session: date,
+    rule_id: str | None = None,
+    time_lane: str = "H",
 ) -> tuple[str, str | None]:
     """按规则切片进度及实际行数区分未计算、完整空与缺行。"""
     rules = (rule_id,) if rule_id is not None else ALL_FORMAL_COHORT_RULES
@@ -208,13 +212,134 @@ def _formal_cohort_output_status_in_cursor(
             else:
                 cursor.execute(
                     """SELECT count(*) FROM stock.formal_research_observations
-                       WHERE t0_session=%s AND rule_id=%s""",
-                    (target_session, selected_rule),
+                       WHERE t0_session=%s AND rule_id=%s AND time_lane=%s""",
+                    (target_session, selected_rule, time_lane),
                 )
             actual = int(cursor.fetchone()[0] or 0)
             if actual != int(expected):
                 return "INCOMPLETE", "FORMAL_COHORT_FACT_COUNT_MISMATCH"
     return "AVAILABLE", None
+
+
+def read_formal_cohort_rule_completion_statuses(
+    config: Mapping[str, Any],
+    *,
+    target_session: date,
+    rule_ids: Sequence[str],
+    time_lane: str = "H",
+) -> dict[str, tuple[str, str | None]]:
+    """一次只读事务批量核验指定日各正式Cohort规则切片的完成状态。"""
+    rules = tuple(dict.fromkeys(str(item) for item in rule_ids))
+    if not rules:
+        return {}
+    result: dict[str, tuple[str, str | None]] = {}
+    valid_rules = [item for item in rules if item in ALL_FORMAL_COHORT_RULES]
+    for item in rules:
+        if item not in ALL_FORMAL_COHORT_RULES:
+            result[item] = ("NOT_COMPUTED", "FORMAL_COHORT_RULE_UNKNOWN")
+    if not valid_rules:
+        return result
+    with _transaction(config, write=False, statement_timeout_ms=15000) as (
+        _,
+        cursor,
+        _,
+    ):
+        cursor.execute(
+            """SELECT DISTINCT ON (p.stage_code,p.business_table)
+                      p.stage_code,p.business_table,p.status,p.expected_rows,
+                      p.verified_rows,p.completed_at
+               FROM stock.data_job_progress p
+               JOIN stock.data_jobs j ON j.job_id=p.job_id
+               WHERE p.target_session=%s
+                 AND p.business_table=ANY(%s::text[])
+                 AND p.stage_code=ANY(%s::text[])
+                 AND NOT (p.status='NO_CHANGE' AND p.completed_at IS NULL
+                          AND p.expected_rows IS NULL)
+               ORDER BY p.stage_code,p.business_table,
+                        COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC""",
+            (
+                target_session,
+                list(_FORMAL_COHORT_PROGRESS_TABLES),
+                [f"FORMAL_COHORT:{rule}" for rule in valid_rules],
+            ),
+        )
+        progress_by_rule_table: dict[tuple[str, str], tuple[Any, ...]] = {}
+        for (
+            stage_code,
+            table,
+            status,
+            expected,
+            verified,
+            completed_at,
+        ) in cursor.fetchall():
+            selected_rule = str(stage_code).removeprefix("FORMAL_COHORT:")
+            progress_by_rule_table[(selected_rule, str(table))] = (
+                status,
+                expected,
+                verified,
+                completed_at,
+            )
+
+        cursor.execute(
+            """SELECT rule_id, count(*)::bigint
+               FROM stock.formal_cohort_evaluations
+               WHERE target_session=%s AND rule_id=ANY(%s::text[])
+               GROUP BY rule_id""",
+            (target_session, valid_rules),
+        )
+        eval_counts = {str(r[0]): int(r[1] or 0) for r in cursor.fetchall()}
+        cursor.execute(
+            """SELECT rule_id, count(*)::bigint
+               FROM stock.formal_cohort_event_subrows
+               WHERE target_session=%s AND rule_id=ANY(%s::text[])
+               GROUP BY rule_id""",
+            (target_session, valid_rules),
+        )
+        subrow_counts = {str(r[0]): int(r[1] or 0) for r in cursor.fetchall()}
+        cursor.execute(
+            """SELECT rule_id, count(*)::bigint
+               FROM stock.formal_research_observations
+               WHERE t0_session=%s AND rule_id=ANY(%s::text[]) AND time_lane=%s
+               GROUP BY rule_id""",
+            (target_session, valid_rules, time_lane),
+        )
+        obs_counts = {str(r[0]): int(r[1] or 0) for r in cursor.fetchall()}
+        actual_by_table = {
+            "stock.formal_cohort_evaluations": eval_counts,
+            "stock.formal_cohort_event_subrows": subrow_counts,
+            "stock.formal_research_observations": obs_counts,
+        }
+        for selected_rule in valid_rules:
+            rule_entries = [
+                progress_by_rule_table.get((selected_rule, tbl))
+                for tbl in _FORMAL_COHORT_PROGRESS_TABLES
+            ]
+            if all(entry is None for entry in rule_entries):
+                result[selected_rule] = ("NOT_COMPUTED", "FORMAL_COHORT_NOT_COMPUTED")
+                continue
+            if any(entry is None for entry in rule_entries):
+                result[selected_rule] = ("INCOMPLETE", "FORMAL_COHORT_PROGRESS_MISSING")
+                continue
+            status_out: tuple[str, str | None] = ("AVAILABLE", None)
+            for tbl in _FORMAL_COHORT_PROGRESS_TABLES:
+                status, expected, verified, completed_at = progress_by_rule_table[
+                    (selected_rule, tbl)
+                ]
+                if (
+                    status not in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+                    or expected is None
+                    or verified is None
+                    or completed_at is None
+                    or int(expected) != int(verified)
+                ):
+                    status_out = ("INCOMPLETE", "FORMAL_COHORT_PROGRESS_NOT_COMPLETE")
+                    break
+                actual = actual_by_table[tbl].get(selected_rule, 0)
+                if actual != int(expected):
+                    status_out = ("INCOMPLETE", "FORMAL_COHORT_FACT_COUNT_MISMATCH")
+                    break
+            result[selected_rule] = status_out
+    return result
 
 
 def persist_formal_cohort_day(
@@ -350,6 +475,13 @@ def persist_formal_cohort_day(
         ):
             if old_member_basis_by_symbol[symbol] != new_member_basis_by_symbol[symbol]:
                 basket_inputs_changed = True
+        # 仅比较金融与身份实质字段；纯溯源时钟(source_available_at/first_captured_at)与说明(reason_codes)不触发后继失效。
+        non_financial_obs_indexes = {25, 26, 27}
+        financial_obs_indexes = tuple(
+            idx
+            for idx in range(len(_OBS_COLUMNS))
+            if idx not in non_financial_obs_indexes
+        )
         for key in set(old_obs_by_key) | set(incoming_obs_by_key):
             old_row = old_obs_by_key.get(key)
             new_row = incoming_obs_by_key.get(key)
@@ -357,7 +489,9 @@ def persist_formal_cohort_day(
                 obs_keys_that_changed.add(key)
                 continue
             old_values = old_row[1:]
-            if old_values != tuple(new_row):
+            old_financial = tuple(old_values[idx] for idx in financial_obs_indexes)
+            new_financial = tuple(new_row[idx] for idx in financial_obs_indexes)
+            if old_financial != new_financial:
                 obs_keys_that_changed.add(key)
                 changed_rules.add(key[0])
 
@@ -460,7 +594,11 @@ def persist_formal_cohort_day(
             obs_cols_sql = ", ".join(_OBS_COLUMNS)
             obs_placeholders = ", ".join(["%s"] * len(_OBS_COLUMNS))
             obs_updates = ", ".join(
-                f"{column}=EXCLUDED.{column}"
+                (
+                    "first_captured_at=COALESCE(stock.formal_research_observations.first_captured_at,EXCLUDED.first_captured_at)"
+                    if column == "first_captured_at"
+                    else f"{column}=EXCLUDED.{column}"
+                )
                 for column in _OBS_COLUMNS
                 if column
                 not in {
@@ -1762,48 +1900,6 @@ def read_formal_cohort_observation_manifest(
                     int(row[0]): (str(row[1]), bool(row[2]), row[3])
                     for row in cursor.fetchall()
                 }
-
-        native_state_by_board: dict[tuple[str, str], tuple[Any, ...]] = {}
-        if native_complete and sector_rules:
-            cursor.execute(
-                """SELECT board_kind,board_id,prewatch_raw_state,warm_raw_state,
-                          confirmed_raw_state,prewatch_raw_reason,warm_raw_reason,
-                          confirmed_raw_reason
-                   FROM stock.r03_sector_native_day_facts
-                   WHERE trade_date=%s ORDER BY board_kind,board_id""",
-                (target_session,),
-            )
-            native_state_by_board = {
-                (str(row[0]), str(row[1])): tuple(row) for row in cursor.fetchall()
-            }
-
-        scenario_to_rule = {
-            "LAUNCH_CONFIRM": "STOCK_D0_LAUNCH_CONFIRM",
-            "RECOVERY_TURN": "STOCK_D0_RECOVERY_TURN",
-            "STRONG_PULLBACK": "STOCK_D0_STRONG_PULLBACK",
-            "TREND_CONTINUE": "STOCK_D0_TREND_CONTINUE",
-            "CORE_EARLY": "STOCK_WARM",
-        }
-
-        def parent_root_for_episode(
-            *, rule_id: str, entity_type: str, entity_id: str, episode_id: Any
-        ) -> int | None:
-            if episode_id is None:
-                return None
-            episode_key = str(episode_id)
-            parent_rule = scenario_to_rule.get(scenario_by_episode.get(episode_key, ""))
-            if parent_rule is not None:
-                root_id = root_by_episode_rule.get(
-                    (parent_rule, entity_type, entity_id, episode_key)
-                )
-                if root_id is not None:
-                    return root_id
-            root_id = root_by_episode_rule.get(
-                (rule_id, entity_type, entity_id, episode_key)
-            )
-            if root_id is not None:
-                return root_id
-            return root_by_episode.get((entity_type, entity_id, episode_key))
 
         expected_candidates: list[RegistrationCandidate] = []
         source_candidates_by_rule: dict[str, set[str]] = {

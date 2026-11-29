@@ -904,6 +904,7 @@ def _members_for_tdx_board(
 def _existing_unknown_freeze_markers(
     cursor: Any, *, t0_session: date
 ) -> set[tuple[str, str]]:
+    """仅将已证永久不可知的基准标记为已冻结未知，不永久锁死暂缺上游的未完成冻结。"""
     cursor.execute(
         """SELECT benchmark_kind, benchmark_ref_id, reason_codes
            FROM stock.formal_forward_benchmarks
@@ -912,9 +913,68 @@ def _existing_unknown_freeze_markers(
     )
     frozen: set[tuple[str, str]] = set()
     for kind, ref_id, reasons in cursor.fetchall():
-        if _T0_FIXED_UNKNOWN in set(reasons or ()):
+        reason_set = set(reasons or ())
+        if "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT" in reason_set or any(
+            str(reason).startswith("COMPLETE_UNKNOWN_") for reason in reason_set
+        ):
             frozen.add((str(kind), str(ref_id)))
     return frozen
+
+
+def _read_existing_frozen_target_refs(
+    cursor: Any,
+    *,
+    t0_session: date,
+    frozen_members: Mapping[tuple[str, str], Sequence[Mapping[str, Any]]],
+) -> dict[tuple[str, str], tuple[str, int | None, int | None]]:
+    """读取已有有效冻结成员的(target_key, benchmark_kind)原冻结引用与覆盖率。"""
+    cursor.execute(
+        """SELECT target_key, benchmark_kind, benchmark_ref_id,
+                  coverage_ratio_num, coverage_ratio_den
+           FROM stock.formal_forward_benchmarks
+           WHERE t0_session=%s
+           ORDER BY horizon ASC""",
+        (t0_session,),
+    )
+    frozen_refs: dict[tuple[str, str], tuple[str, int | None, int | None]] = {}
+    for target_key, kind, ref_id, cov_num, cov_den in cursor.fetchall():
+        key = (str(target_key), str(kind))
+        ref_str = str(ref_id)
+        if key in frozen_refs:
+            continue
+        if frozen_members.get((str(kind), ref_str)):
+            frozen_refs[key] = (ref_str, cov_num, cov_den)
+    return frozen_refs
+
+
+def _is_valid_frozen_control_rows(rows: Sequence[tuple[Any, ...]]) -> bool:
+    """校验已存M5控制组行是否结构完整；合法MATCHED或INSUFFICIENT_MATCH才跳过重建。"""
+    if not rows:
+        return False
+    statuses = {str(row[3]) for row in rows}
+    counts = {int(row[4]) for row in rows}
+    if len(statuses) != 1 or len(counts) != 1:
+        return False
+    status = next(iter(statuses))
+    match_k = next(iter(counts))
+    if status == "INSUFFICIENT_MATCH":
+        return len(rows) == 1 and int(rows[0][0]) == 0 and match_k < 3
+    if status != "MATCHED":
+        # UNKNOWN 允许在上游补齐后从合法冻结T0输入定向恢复。
+        return False
+    if match_k not in (3, 4, 5) or len(rows) != match_k:
+        return False
+    ranks = {int(row[0]) for row in rows}
+    entity_ids = {str(row[1]) for row in rows if row[1] is not None}
+    symbols = {str(row[2]) for row in rows if row[2] is not None}
+    weights = [_to_fraction(row[7], row[8]) for row in rows]
+    return (
+        ranks == set(range(1, match_k + 1))
+        and len(entity_ids) == match_k
+        and len(symbols) == match_k
+        and all(w is not None and w > 0 for w in weights)
+        and sum(weights, Fraction(0)) == Fraction(1)
+    )
 
 
 def _output_is_complete(quality: Any, reason_codes: Sequence[str] | None) -> bool:
@@ -992,7 +1052,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
                       episode_id, event_id, t0_p0_quality, t0_qfq_coordinate_quality,
                       t0_rps20_quality, t0_pos60_quality, t0_amt20_quality,
                       t0_industry_quality, t0_board_quality, t0_is_st_quality,
-                      t0_safety_gate_quality, t0_identity_quality
+                      t0_safety_gate_quality, t0_identity_quality, time_lane
                FROM stock.formal_research_observations
                WHERE t0_session=%s
                ORDER BY id""",
@@ -1009,6 +1069,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 "target_outcomes_inserted": 0,
                 "members_frozen": 0,
             }
+        # 仅当存在L/LATE实时或迟采lane时按入库时钟防前视；历史H/NON_PIT离线回溯按业务交易日读取。
+        has_pit_lane = any(str(r[31]) != "H" for r in obs_rows)
         cursor.execute(
             """SELECT e.rule_id, e.entity_id, e.source_symbol, e.board_kind, e.is_st,
                       e.universe_status, e.state, s.safety_state,
@@ -1030,42 +1092,77 @@ def produce_formal_benchmarks_and_m5_for_t0(
             (t0_session,),
         )
         evaluation_rows = cursor.fetchall()
-        cursor.execute(
-            """SELECT target_entity_id, board_kind, primary_industry_id,
-                      algorithm_support_board_id, support_status, reason_code,
-                      candidate_count, qualified_candidate_count
-               FROM stock.r03_sector_loo_support_facts
-               WHERE trade_date=%s
-                 AND recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')""",
-            (t0_session, research_cutoff),
-        )
-        loo_rows = cursor.fetchall()
-        cursor.execute(
-            """SELECT f.target_entity_id, f.board_kind, f.algorithm_support_board_id,
-                      f.support_status, f.candidate_count,
-                      count(c.id)::bigint,
-                      count(*) FILTER (WHERE c.is_selected_support)::bigint,
-                      max(c.board_id) FILTER (WHERE c.is_selected_support)
-               FROM stock.r03_sector_loo_support_facts f
-               LEFT JOIN stock.r03_sector_loo_candidate_facts c ON c.loo_fact_id=f.id
-               WHERE f.trade_date=%s AND f.board_kind='CONCEPT'
-                 AND f.recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-               GROUP BY f.id, f.target_entity_id, f.board_kind,
-                        f.algorithm_support_board_id, f.support_status, f.candidate_count""",
-            (t0_session, research_cutoff),
-        )
-        loo_concept_quality_rows = cursor.fetchall()
-        cursor.execute(
-            """SELECT e.id,e.episode_key,e.board_kind,e.board_id,
-                      b.entity_id,b.weight,b.p_price
-               FROM stock.r03_sector_rotation_episodes e
-               JOIN stock.r03_sector_rotation_basket_members b ON b.episode_id=e.id
-               WHERE e.t0_session=%s
-                 AND e.recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-               ORDER BY e.board_kind,e.board_id,e.episode_key,b.entity_id""",
-            (t0_session, research_cutoff),
-        )
-        rotation_basket_rows = cursor.fetchall()
+        if has_pit_lane:
+            cursor.execute(
+                """SELECT target_entity_id, board_kind, primary_industry_id,
+                          algorithm_support_board_id, support_status, reason_code,
+                          candidate_count, qualified_candidate_count
+                   FROM stock.r03_sector_loo_support_facts
+                   WHERE trade_date=%s
+                     AND recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')""",
+                (t0_session, research_cutoff),
+            )
+            loo_rows = cursor.fetchall()
+            cursor.execute(
+                """SELECT f.target_entity_id, f.board_kind, f.algorithm_support_board_id,
+                          f.support_status, f.candidate_count,
+                          count(c.id)::bigint,
+                          count(*) FILTER (WHERE c.is_selected_support)::bigint,
+                          max(c.board_id) FILTER (WHERE c.is_selected_support)
+                   FROM stock.r03_sector_loo_support_facts f
+                   LEFT JOIN stock.r03_sector_loo_candidate_facts c ON c.loo_fact_id=f.id
+                   WHERE f.trade_date=%s AND f.board_kind='CONCEPT'
+                     AND f.recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                   GROUP BY f.id, f.target_entity_id, f.board_kind,
+                            f.algorithm_support_board_id, f.support_status, f.candidate_count""",
+                (t0_session, research_cutoff),
+            )
+            loo_concept_quality_rows = cursor.fetchall()
+            cursor.execute(
+                """SELECT e.id,e.episode_key,e.board_kind,e.board_id,
+                          b.entity_id,b.weight,b.p_price
+                   FROM stock.r03_sector_rotation_episodes e
+                   JOIN stock.r03_sector_rotation_basket_members b ON b.episode_id=e.id
+                   WHERE e.t0_session=%s
+                     AND e.recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                   ORDER BY e.board_kind,e.board_id,e.episode_key,b.entity_id""",
+                (t0_session, research_cutoff),
+            )
+            rotation_basket_rows = cursor.fetchall()
+        else:
+            cursor.execute(
+                """SELECT target_entity_id, board_kind, primary_industry_id,
+                          algorithm_support_board_id, support_status, reason_code,
+                          candidate_count, qualified_candidate_count
+                   FROM stock.r03_sector_loo_support_facts
+                   WHERE trade_date=%s AND trade_date<=%s""",
+                (t0_session, research_cutoff),
+            )
+            loo_rows = cursor.fetchall()
+            cursor.execute(
+                """SELECT f.target_entity_id, f.board_kind, f.algorithm_support_board_id,
+                          f.support_status, f.candidate_count,
+                          count(c.id)::bigint,
+                          count(*) FILTER (WHERE c.is_selected_support)::bigint,
+                          max(c.board_id) FILTER (WHERE c.is_selected_support)
+                   FROM stock.r03_sector_loo_support_facts f
+                   LEFT JOIN stock.r03_sector_loo_candidate_facts c ON c.loo_fact_id=f.id
+                   WHERE f.trade_date=%s AND f.trade_date<=%s AND f.board_kind='CONCEPT'
+                   GROUP BY f.id, f.target_entity_id, f.board_kind,
+                            f.algorithm_support_board_id, f.support_status, f.candidate_count""",
+                (t0_session, research_cutoff),
+            )
+            loo_concept_quality_rows = cursor.fetchall()
+            cursor.execute(
+                """SELECT e.id,e.episode_key,e.board_kind,e.board_id,
+                          b.entity_id,b.weight,b.p_price
+                   FROM stock.r03_sector_rotation_episodes e
+                   JOIN stock.r03_sector_rotation_basket_members b ON b.episode_id=e.id
+                   WHERE e.t0_session=%s AND e.t0_session<=%s
+                   ORDER BY e.board_kind,e.board_id,e.episode_key,b.entity_id""",
+                (t0_session, research_cutoff),
+            )
+            rotation_basket_rows = cursor.fetchall()
 
         cursor.execute(
             """SELECT source_symbol, session_date, qfq_close, qfq_price_quality,
@@ -1111,17 +1208,29 @@ def produce_formal_benchmarks_and_m5_for_t0(
         for r in directory_rows:
             if type(r[0]) is int and r[0] > 0:
                 capture_ids.add(r[0])
-        cursor.execute(
-            """SELECT snapshot_id, source_kind, source_valid_on, source_available_at,
-                      clock_quality, source_quality, observed_at
-               FROM stock.tdx_sector_source_snapshots
-               WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
-                 AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-                 AND observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-                 AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
-               ORDER BY source_kind, snapshot_id""",
-            (t0_session, t0_session, research_cutoff),
-        )
+        if has_pit_lane:
+            cursor.execute(
+                """SELECT snapshot_id, source_kind, source_valid_on, source_available_at,
+                          clock_quality, source_quality, observed_at
+                   FROM stock.tdx_sector_source_snapshots
+                   WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
+                     AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                     AND observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                     AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
+                   ORDER BY source_kind, snapshot_id""",
+                (t0_session, t0_session, research_cutoff),
+            )
+        else:
+            cursor.execute(
+                """SELECT snapshot_id, source_kind, source_valid_on, source_available_at,
+                          clock_quality, source_quality, observed_at
+                   FROM stock.tdx_sector_source_snapshots
+                   WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
+                     AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                     AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
+                   ORDER BY source_kind, snapshot_id""",
+                (t0_session, t0_session),
+            )
         snapshot_rows = cursor.fetchall()
         verified_snapshot_ids: dict[str, list[int]] = {"INDUSTRY": [], "CONCEPT": []}
         for (
@@ -1155,11 +1264,12 @@ def produce_formal_benchmarks_and_m5_for_t0(
         tdx_source_symbols: set[str] = set()
         if all_snapshot_ids:
             cursor.execute(
-                """SELECT snapshot_id, board_kind, board_native_id, source_symbol,
-                          membership_quality
-                   FROM stock.tdx_sector_members
-                   WHERE snapshot_id=ANY(%s::bigint[])
-                   ORDER BY snapshot_id, board_kind, board_native_id, source_symbol""",
+                """SELECT c.snapshot_id, m.board_kind, m.board_native_id,
+                          m.source_symbol, m.membership_quality
+                   FROM stock.tdx_sector_members m
+                   JOIN stock.tdx_sector_catalog c ON c.id=m.catalog_id
+                   WHERE c.snapshot_id=ANY(%s::bigint[])
+                   ORDER BY c.snapshot_id, m.board_kind, m.board_native_id, m.source_symbol""",
                 (all_snapshot_ids,),
             )
             for snapshot_id, board_kind, board_id, symbol, quality in cursor.fetchall():
@@ -1593,10 +1703,17 @@ def produce_formal_benchmarks_and_m5_for_t0(
             and rotation_numeric_id_by_key.get(key) == source_episode_id
         ]
         if len(matching_keys) != 1:
-            rotation_ref_by_observation[obs_id] = (
-                "ROTATION_UNRESOLVED",
-                ["T0_ROTATION_EPISODE_ID_MISSING_OR_AMBIGUOUS"],
-            )
+            if str(obs[5]) == "DAILY_LANDMARK":
+                # 后续DAILY_LANDMARK观察的T0为当日，按§11.9使用被观察板块当日T0完整M等权，不混用原episode出生日篮子。
+                rotation_ref_by_observation[obs_id] = (
+                    f"{entity_type}:{board_id}",
+                    [],
+                )
+            else:
+                rotation_ref_by_observation[obs_id] = (
+                    "ROTATION_UNRESOLVED",
+                    ["T0_ROTATION_EPISODE_ID_MISSING_OR_AMBIGUOUS"],
+                )
         else:
             key = matching_keys[0]
             rotation_ref_by_observation[obs_id] = (
@@ -1814,6 +1931,10 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             episode_key, ([], ["R03_ROTATION_BASKET_MISSING"])
                         )
                         groups_to_freeze[key] = (members, reasons)
+                    elif ":" in rotation_ref:
+                        r_kind, r_board = rotation_ref.split(":", 1)
+                        members, reasons = tdx_group(r_kind, r_board, "SELF_BASKET")
+                        groups_to_freeze[key] = (members, reasons)
                     else:
                         groups_to_freeze[key] = ([], list(rotation_reasons))
             else:
@@ -1878,67 +1999,94 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 )
                 members_frozen += len(rows_to_insert)
         frozen_members = _read_frozen_members(cursor, t0_session=t0_session)
+        existing_frozen_refs = _read_existing_frozen_target_refs(
+            cursor, t0_session=t0_session, frozen_members=frozen_members
+        )
         frozen_market_members = frozen_members.get(("MARKET", _MARKET_REF), [])
         market_p0_by_entity = {
             str(member["entity_id"]): member for member in frozen_market_members
         }
 
-        # 若某基准T0集合没有任何合法成员行，summary中的该原因码充当“已冻结未知”事实，防止后续到期重选成员。
+        # 已冻结的(target_key, kind)原引用与有效成员集严格锁定，后继到期不再重选概念/行业或被当前上游缺口覆盖。
         target_specs: dict[int, list[tuple[str, str, list[str]]]] = {}
         for obs in obs_rows:
             obs_id, _rule_id, entity_type, entity_id, _symbol = obs[:5]
+            obs_target_key = f"OBS:{int(obs_id)}"
             specs: list[tuple[str, str, list[str]]] = []
             if entity_type == "STOCK":
-                specs.append(
-                    (
-                        "MARKET",
-                        _MARKET_REF,
-                        []
-                        if universe_complete and market_reason is None
-                        else [market_reason or "T0_RESEARCH_UNIVERSE_INCOMPLETE"],
-                    )
-                )
-                industry = str(obs[15]) if obs[15] else "UNRESOLVED"
-                industry_reasons = groups_to_freeze.get(
-                    ("PRIMARY_INDUSTRY", industry),
-                    ([], ["T0_PRIMARY_INDUSTRY_UNKNOWN"]),
-                )[1]
-                if (
-                    industry != "UNRESOLVED"
-                    and verified_industry_by_entity.get(str(entity_id)) != industry
-                ):
-                    industry_reasons = list(industry_reasons) + [
-                        "T0_PRIMARY_INDUSTRY_LOO_FACT_MISSING_OR_CONFLICTED"
-                    ]
-                specs.append(("PRIMARY_INDUSTRY", industry, list(industry_reasons)))
-                support_id, support_status, support_reason = loo_concept_by_entity.get(
-                    str(entity_id),
-                    (None, "UNKNOWN", "T0_LOO_SUPPORT_CONCEPT_FACT_MISSING"),
-                )
-                selected_id, quality_reason = concept_quality_by_entity.get(
-                    str(entity_id), (None, "T0_LOO_CANDIDATE_SET_MISSING")
-                )
-                if (
-                    support_status == "SELECTED"
-                    and support_id
-                    and selected_id == support_id
-                    and not quality_reason
-                ):
-                    ref = str(support_id)
-                    reasons = groups_to_freeze.get(
-                        ("SUPPORT_CONCEPT", ref),
-                        ([], ["SUPPORT_CONCEPT_T0_MEMBERSHIP_UNKNOWN"]),
-                    )[1]
+                frozen_market_ref = existing_frozen_refs.get((obs_target_key, "MARKET"))
+                if frozen_market_ref is not None:
+                    specs.append(("MARKET", frozen_market_ref[0], []))
                 else:
-                    ref = "UNRESOLVED"
-                    reasons = [
-                        quality_reason
-                        or support_reason
-                        or "T0_SUPPORT_CONCEPT_NOT_SELECTED_OR_UNKNOWN"
-                    ]
-                specs.append(("SUPPORT_CONCEPT", ref, list(reasons)))
+                    specs.append(
+                        (
+                            "MARKET",
+                            _MARKET_REF,
+                            []
+                            if universe_complete and market_reason is None
+                            else [market_reason or "T0_RESEARCH_UNIVERSE_INCOMPLETE"],
+                        )
+                    )
+                frozen_ind_ref = existing_frozen_refs.get(
+                    (obs_target_key, "PRIMARY_INDUSTRY")
+                )
+                if frozen_ind_ref is not None:
+                    specs.append(("PRIMARY_INDUSTRY", frozen_ind_ref[0], []))
+                else:
+                    industry = str(obs[15]) if obs[15] else "UNRESOLVED"
+                    industry_reasons = groups_to_freeze.get(
+                        ("PRIMARY_INDUSTRY", industry),
+                        ([], ["T0_PRIMARY_INDUSTRY_UNKNOWN"]),
+                    )[1]
+                    if (
+                        industry != "UNRESOLVED"
+                        and verified_industry_by_entity.get(str(entity_id)) != industry
+                    ):
+                        industry_reasons = list(industry_reasons) + [
+                            "T0_PRIMARY_INDUSTRY_LOO_FACT_MISSING_OR_CONFLICTED"
+                        ]
+                    specs.append(("PRIMARY_INDUSTRY", industry, list(industry_reasons)))
+                frozen_con_ref = existing_frozen_refs.get(
+                    (obs_target_key, "SUPPORT_CONCEPT")
+                )
+                if frozen_con_ref is not None:
+                    specs.append(("SUPPORT_CONCEPT", frozen_con_ref[0], []))
+                else:
+                    support_id, support_status, support_reason = (
+                        loo_concept_by_entity.get(
+                            str(entity_id),
+                            (None, "UNKNOWN", "T0_LOO_SUPPORT_CONCEPT_FACT_MISSING"),
+                        )
+                    )
+                    selected_id, quality_reason = concept_quality_by_entity.get(
+                        str(entity_id), (None, "T0_LOO_CANDIDATE_SET_MISSING")
+                    )
+                    if (
+                        support_status == "SELECTED"
+                        and support_id
+                        and selected_id == support_id
+                        and not quality_reason
+                    ):
+                        ref = str(support_id)
+                        reasons = groups_to_freeze.get(
+                            ("SUPPORT_CONCEPT", ref),
+                            ([], ["SUPPORT_CONCEPT_T0_MEMBERSHIP_UNKNOWN"]),
+                        )[1]
+                    else:
+                        ref = "UNRESOLVED"
+                        reasons = [
+                            quality_reason
+                            or support_reason
+                            or "T0_SUPPORT_CONCEPT_NOT_SELECTED_OR_UNKNOWN"
+                        ]
+                    specs.append(("SUPPORT_CONCEPT", ref, list(reasons)))
             elif entity_type in {"INDUSTRY", "CONCEPT"}:
-                if str(_rule_id).startswith("ROTATION_"):
+                frozen_self_ref = existing_frozen_refs.get(
+                    (obs_target_key, "SELF_BASKET")
+                )
+                if frozen_self_ref is not None:
+                    specs.append(("SELF_BASKET", frozen_self_ref[0], []))
+                elif str(_rule_id).startswith("ROTATION_"):
                     ref, rotation_reasons = rotation_ref_by_observation.get(
                         int(obs_id),
                         (
@@ -1949,13 +2097,14 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     reasons = groups_to_freeze.get(
                         ("SELF_BASKET", ref), ([], list(rotation_reasons))
                     )[1]
+                    specs.append(("SELF_BASKET", ref, list(reasons)))
                 else:
                     ref = f"{entity_type}:{str(entity_id).split(':', 1)[-1]}"
                     reasons = groups_to_freeze.get(
                         ("SELF_BASKET", ref),
                         ([], ["SELF_BASKET_T0_MEMBERSHIP_UNKNOWN"]),
                     )[1]
-                specs.append(("SELF_BASKET", ref, list(reasons)))
+                    specs.append(("SELF_BASKET", ref, list(reasons)))
             target_specs[int(obs_id)] = specs
 
         control_by_observation: dict[int, list[tuple[Any, ...]]] = {}
@@ -1967,7 +2116,10 @@ def produce_formal_benchmarks_and_m5_for_t0(
             obs_id = int(obs[0])
             if obs[2] != "STOCK":
                 continue
-            if control_by_observation.get(obs_id):
+            existing_obs_controls = control_by_observation.get(obs_id)
+            if existing_obs_controls and _is_valid_frozen_control_rows(
+                existing_obs_controls
+            ):
                 continue
             rule_id = str(obs[1])
             entity_id = str(obs[3])
@@ -2091,6 +2243,12 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         None,
                         None,
                     )
+                )
+            if existing_obs_controls:
+                # 仅在已有记录损坏或暂缺上游时，以合法冻结T0输入原子替换为确定性匹配集。
+                cursor.execute(
+                    "DELETE FROM stock.formal_m5_matched_controls WHERE observation_id=%s",
+                    (obs_id,),
                 )
             cursor.executemany(
                 """INSERT INTO stock.formal_m5_matched_controls (
@@ -2299,22 +2457,25 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 for kind, ref_id, spec_reasons in target_specs.get(obs_id, ()):
                     group_key = (kind, ref_id)
                     group_members = frozen_members.get(group_key, [])
-                    freeze_reasons = list(spec_reasons)
-                    if not group_members:
+                    if group_members:
+                        # 已有合法冻结成员集：后继到期仅用冻结成员/P0/权重结算，不再被当前上游状态覆盖。
+                        freeze_reasons = []
+                    else:
+                        freeze_reasons = list(spec_reasons)
                         freeze_reasons.append(_T0_FIXED_UNKNOWN)
-                    if kind == "MARKET" and not (
-                        universe_complete and market_reason is None
-                    ):
-                        freeze_reasons = list(freeze_reasons) + [
-                            market_reason or "T0_RESEARCH_UNIVERSE_INCOMPLETE"
-                        ]
-                        if universe_complete and market_reason in {
-                            "MARKET_BENCHMARK_UNDER_MIN_MEMBERS_2",
-                            "MARKET_BENCHMARK_COVERAGE_BELOW_0_8",
-                        }:
-                            freeze_reasons.append(
-                                "COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE"
-                            )
+                        if kind == "MARKET" and not (
+                            universe_complete and market_reason is None
+                        ):
+                            freeze_reasons = list(freeze_reasons) + [
+                                market_reason or "T0_RESEARCH_UNIVERSE_INCOMPLETE"
+                            ]
+                            if universe_complete and market_reason in {
+                                "MARKET_BENCHMARK_UNDER_MIN_MEMBERS_2",
+                                "MARKET_BENCHMARK_COVERAGE_BELOW_0_8",
+                            }:
+                                freeze_reasons.append(
+                                    "COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE"
+                                )
                     benchmark_key = (f"OBS:{obs_id}", horizon, kind)
                     if (
                         benchmark_key in skip_benchmark_keys
@@ -2407,9 +2568,21 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         and basket.get("outcome_quality") == "UNKNOWN"
                     ):
                         output_reasons = ["BENCHMARK_UNKNOWN"]
-                    coverage_num, coverage_den = (
-                        _pair(market_coverage) if kind == "MARKET" else (None, None)
-                    )
+                    frozen_ref_info = existing_frozen_refs.get((f"OBS:{obs_id}", kind))
+                    if (
+                        kind == "MARKET"
+                        and frozen_ref_info is not None
+                        and frozen_ref_info[1] is not None
+                        and frozen_ref_info[2] is not None
+                    ):
+                        coverage_num, coverage_den = (
+                            frozen_ref_info[1],
+                            frozen_ref_info[2],
+                        )
+                    else:
+                        coverage_num, coverage_den = (
+                            _pair(market_coverage) if kind == "MARKET" else (None, None)
+                        )
                     b_num, b_den = _pair(basket.get("endpoint_return"))
                     r_num, r_den = _pair(rel)
                     mfe_num, mfe_den = _pair(basket.get("mfe_close"))

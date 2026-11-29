@@ -3465,16 +3465,37 @@ class DataJobCoordinator:
             if r05_mod not in request["selected_modules"]:
                 continue
             if r05_mod == "FORMAL_COHORT":
+                from stock_a.storage.postgres.formal_cohort import (
+                    read_formal_cohort_rule_completion_statuses,
+                )
+
                 for day_text in plan.get("module_output_sessions", {}).get(r05_mod, ()):
                     day = date.fromisoformat(day_text)
+                    rule_statuses = (
+                        read_formal_cohort_rule_completion_statuses(
+                            self.config,
+                            target_session=day,
+                            rule_ids=request["formal_cohort_rule_ids"],
+                            time_lane="H",
+                        )
+                        if request["operation"] == "FILL_MISSING"
+                        else {}
+                    )
                     for rule_id in request["formal_cohort_rule_ids"]:
+                        rule_status = (
+                            "NO_CHANGE"
+                            if request["operation"] == "FILL_MISSING"
+                            and rule_statuses.get(rule_id, (None, None))[0]
+                            == "AVAILABLE"
+                            else "NOT_STARTED"
+                        )
                         for r05_tbl in r05_tables:
                             _unit(
                                 plan["stage_units"],
                                 stage=r05_mod,
                                 target_session=day,
                                 business_table=r05_tbl,
-                                status="NOT_STARTED",
+                                status=rule_status,
                             )
                             rule_unit = plan["stage_units"][-1]
                             rule_unit["stage_code"] = f"FORMAL_COHORT:{rule_id}"
@@ -3485,6 +3506,9 @@ class DataJobCoordinator:
                 or request["operation"] != "FILL_MISSING"
                 or r05_maturity_scope.get("status") == "AVAILABLE"
             )
+            planned_mod_sessions = set(
+                plan.get("module_output_sessions", {}).get(r05_mod, ())
+            )
             r05_completed = set()
             if r05_mod == "FORMAL_BENCHMARK_M5":
                 from stock_a.application.formal_benchmark_m5 import (
@@ -3494,7 +3518,10 @@ class DataJobCoordinator:
                 for candidate_day, state in r05_maturity_scope.get(
                     "by_session", {}
                 ).items():
-                    if state.get("formal_benchmark_m5_complete") is not True:
+                    if (
+                        candidate_day not in planned_mod_sessions
+                        or state.get("formal_benchmark_m5_complete") is not True
+                    ):
                         continue
                     completed_readback = read_formal_benchmarks_and_m5(
                         self.config,
@@ -3514,7 +3541,8 @@ class DataJobCoordinator:
                     ).items():
                         due_horizons = tuple(state.get("due_horizons") or ())
                         if (
-                            state.get("formal_structure_events_complete") is not True
+                            candidate_day not in planned_mod_sessions
+                            or state.get("formal_structure_events_complete") is not True
                             or not due_horizons
                         ):
                             continue
@@ -3547,7 +3575,10 @@ class DataJobCoordinator:
                         ),
                         rule_identity=focus_rule_identity,
                     )
-                    if focus_scope.get("status") == "AVAILABLE":
+                    if (
+                        focus_scope.get("status") == "AVAILABLE"
+                        and focus_scope.get("progress_complete") is True
+                    ):
                         r05_completed.add(candidate_day)
             for day_text in plan.get("module_output_sessions", {}).get(r05_mod, ()):
                 maturity_day = r05_maturity_scope.get("by_session", {}).get(
@@ -10427,6 +10458,7 @@ def _execute_shared_production_chain_impl(
                 )
                 seed_scope = report.get("seed_scope", {})
                 expected_rows = report.get("context_rows_expected")
+                zero_verified = bool(report.get("zero_enrollment_verified"))
                 if (
                     report.get("status") not in {"PERSISTED", "IDEMPOTENT"}
                     or report.get("target_session") != day_text
@@ -10434,7 +10466,8 @@ def _execute_shared_production_chain_impl(
                     or seed_scope.get("price_coordinate") != "FORWARD_ADJUSTED"
                     or seed_scope.get("research_mode") != "NON_PIT_RETROSPECTIVE"
                     or type(expected_rows) is not int
-                    or expected_rows <= 0
+                    or expected_rows < 0
+                    or (expected_rows == 0 and not zero_verified)
                 ):
                     raise DataJobError(
                         "T0_EARLY_PRODUCER_SCOPE_INVALID",
@@ -10473,7 +10506,11 @@ def _execute_shared_production_chain_impl(
                     inserted_rows=int(
                         report.get("persistence", {}).get("rows_inserted", 0) or 0
                     ),
-                    quality_status="COMPLETE_QFQ_NON_PIT_T0_CONTEXT_READBACK",
+                    quality_status=(
+                        "COMPLETE_QFQ_NON_PIT_T0_CONTEXT_ZERO_ENROLLMENTS"
+                        if expected_rows == 0 and zero_verified
+                        else "COMPLETE_QFQ_NON_PIT_T0_CONTEXT_READBACK"
+                    ),
                     no_change=(
                         int(report.get("persistence", {}).get("rows_inserted", 0) or 0)
                         == 0
@@ -10893,7 +10930,7 @@ def _execute_shared_production_chain_impl(
                     config,
                     target_session=day,
                     research_cutoff=cutoff,
-                    selected_rules=plan.get("formal_cohort_rule_ids"),
+                    selected_rules=selected_rules,
                 )
                 persisted_rules = tuple(
                     sorted(set(res.get("persisted_rule_ids") or ()))
@@ -11312,6 +11349,7 @@ def _execute_shared_production_chain_impl(
                         session for session in official_sessions if session <= cutoff
                     ),
                     target_sessions=(day,),
+                    include_all_prior_t0=False,
                 )
                 maturity_day = maturity.get("by_session", {}).get(day_text, {})
                 if (
@@ -11439,6 +11477,7 @@ def _execute_shared_production_chain_impl(
                         session for session in official_sessions if session <= cutoff
                     ),
                     target_sessions=(day,),
+                    include_all_prior_t0=False,
                 )
                 maturity_day = maturity.get("by_session", {}).get(day_text, {})
                 if (

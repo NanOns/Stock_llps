@@ -234,6 +234,7 @@ def persist_source_t0_early_observations_from_saved(
         source_capture_id=source_capture_id,
         expected_source_count=source_version["research_expected_row_count"],
         snapshot_ids=snapshot_ids,
+        allow_verified_zero_enrollments=True,
     )
     seed_scope = inputs.get("seed_scope")
     if (
@@ -250,6 +251,51 @@ def persist_source_t0_early_observations_from_saved(
             "T0 Seed未绑定同一BaoStock QFQ paired capture或完整来源池",
         )
     registrations = inputs["registrations"]
+    if not registrations and inputs.get("zero_enrollment_verified") is True:
+        return {
+            "status": "IDEMPOTENT",
+            "target_session": target_session.isoformat(),
+            "research_cutoff": research_cutoff.isoformat(),
+            "source_capture_id": source_version["source_capture_id"],
+            "price_coordinate": "FORWARD_ADJUSTED",
+            "time_role": "NON_PIT_RETROSPECTIVE",
+            "source_pool_count": source_version["capture_expected_row_count"],
+            "profile_revision": inputs["seed_scope"].get("profile_revision"),
+            "seed_scope": inputs["seed_scope"],
+            "snapshot_ids": dict(snapshot_ids),
+            "registration_count": 0,
+            "zero_enrollment_verified": True,
+            "unique_symbol_count": 0,
+            "membership_relation_count": 0,
+            "context_rows_expected": 0,
+            "pulse_state_counts": {
+                state: 0 for state in ("TRUE", "FALSE", "UNKNOWN", "NOT_COMPUTED")
+            },
+            "pulse_transition_status_counts": {
+                state: 0 for state in ("AVAILABLE", "NOT_COMPUTED", "UNKNOWN")
+            },
+            "rps5_position_unknown_rows": 0,
+            "rps20_position_unknown_rows": 0,
+            "comparison_batch_count": 0,
+            "comparison_seconds": 0.0,
+            "persistence": {
+                "status": "IDEMPOTENT",
+                "rows_expected": 0,
+                "rows_inserted": 0,
+                "rows_updated": 0,
+            },
+            "execution": {
+                "raw_source_collection": False,
+                "raw_rows_materialized_in_python": 0,
+                "full_source_pool_recomputed": False,
+                "seed_d0_d1_recomputed": False,
+                "existing_exact_board_rps_comparator_reused": False,
+                "source_sector_pulse_recalculated": False,
+                "http_write_or_ddl": False,
+                "database_write_attempted": False,
+                "elapsed_seconds": time.perf_counter() - started,
+            },
+        }
     boards_by_key: dict[tuple[int, str, str], dict[str, Any]] = {}
     symbols_by_board: dict[tuple[int, str, str], set[str]] = defaultdict(set)
     for registration in registrations:

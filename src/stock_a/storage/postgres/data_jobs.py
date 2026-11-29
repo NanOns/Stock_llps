@@ -4208,6 +4208,30 @@ def _cleanup_version_rows(
         )
         cnt_row = cursor.fetchone()
         rule_ver = str(cnt_row[0] or "STOCK_A_D2_REDUCER_R1")
+        earlier_structure_count = 0
+        cursor.execute(
+            """SELECT t0_session, horizon, count(*)::bigint
+               FROM stock.formal_structure_first_events
+               WHERE t0_session < %s
+               GROUP BY t0_session, horizon""",
+            (min_sess,),
+        )
+        earlier_structure_groups = cursor.fetchall()
+        if earlier_structure_groups:
+            from stock_a.research.entry_context.sessions import _load_calendar
+
+            _, _, _, official_sessions = _load_calendar(cutoff)
+            session_index = {day: idx for idx, day in enumerate(official_sessions)}
+            for earlier_t0, horizon, grp_cnt in earlier_structure_groups:
+                t0_idx = session_index.get(earlier_t0)
+                if t0_idx is None:
+                    continue
+                end_idx = t0_idx + int(horizon)
+                if end_idx >= len(official_sessions):
+                    continue
+                endpoint_day = official_sessions[end_idx]
+                if min_sess <= endpoint_day <= cutoff:
+                    earlier_structure_count += int(grp_cnt)
         req_dates = [d for d in all_affected_dates if d in set(target_sessions)] or [
             min_sess
         ]
@@ -4239,7 +4263,8 @@ def _cleanup_version_rows(
                             "stock.formal_forward_benchmarks": int(cnt_row[16]),
                             "stock.formal_m5_matched_controls": int(cnt_row[17]),
                             "stock.formal_m5_control_outcomes": int(cnt_row[18]),
-                            "stock.formal_structure_first_events": int(cnt_row[19]),
+                            "stock.formal_structure_first_events": int(cnt_row[19])
+                            + earlier_structure_count,
                         },
                         "dependent_target_sessions": tuple(all_affected_dates),
                         "version_key": {"rule_identity": rule_ver},
@@ -6324,6 +6349,40 @@ def clear_derived_module(
                     cursor.execute(query, (t0_session,))
                     record_r05_delete(table, t0_session, cursor.rowcount)
 
+            # 更早T0的未来结构观察窗口若跨越被清理的D2日期，定向失效对应horizon的首事件行，不碰原T0观察与冻结篮子。
+            cursor.execute(
+                """SELECT DISTINCT t0_session, horizon
+                   FROM stock.formal_structure_first_events
+                   WHERE t0_session < %s
+                   ORDER BY t0_session, horizon""",
+                (min_day,),
+            )
+            earlier_structure_pairs = cursor.fetchall()
+            if earlier_structure_pairs:
+                from stock_a.research.entry_context.sessions import _load_calendar
+
+                _, _, _, official_sessions = _load_calendar(cutoff)
+                session_index = {day: idx for idx, day in enumerate(official_sessions)}
+                for earlier_t0, horizon in earlier_structure_pairs:
+                    t0_idx = session_index.get(earlier_t0)
+                    if t0_idx is None:
+                        continue
+                    end_idx = t0_idx + int(horizon)
+                    if end_idx >= len(official_sessions):
+                        continue
+                    endpoint_day = official_sessions[end_idx]
+                    if min_day <= endpoint_day <= cutoff:
+                        cursor.execute(
+                            """DELETE FROM stock.formal_structure_first_events
+                               WHERE t0_session=%s AND horizon=%s""",
+                            (earlier_t0, int(horizon)),
+                        )
+                        record_r05_delete(
+                            "stock.formal_structure_first_events",
+                            earlier_t0,
+                            cursor.rowcount,
+                        )
+
             # D2移除会令受影响日之后的活动Focus队列整体失效，即使当日恰无D2行。
             for version in preview["versions"]:
                 for dependent_day in version.get("dependent_target_sessions", ()):
@@ -8269,6 +8328,7 @@ def read_formal_maturation_work_scope(
     cutoff: date,
     official_sessions: Sequence[date],
     target_sessions: Sequence[date] | None = None,
+    include_all_prior_t0: bool = True,
 ) -> dict[str, Any]:
     """从T0观察、冻结篮子及后继结果键判定成熟补缺与合法空总体。"""
     from fractions import Fraction
@@ -8336,14 +8396,29 @@ def read_formal_maturation_work_scope(
         cursor,
         _identity,
     ):
-        cursor.execute(
-            """SELECT id,t0_session,enrollment_kind,rule_id,entity_type,entity_id,
-                      t0_industry_id,episode_id,event_id
-               FROM stock.formal_research_observations
-               WHERE t0_session<=%s
-               ORDER BY t0_session,id""",
-            (cutoff,),
+        scoped_targets = (
+            tuple(sorted({day for day in target_sessions if day <= cutoff}))
+            if target_sessions
+            else ()
         )
+        if not include_all_prior_t0 and scoped_targets:
+            cursor.execute(
+                """SELECT id,t0_session,enrollment_kind,rule_id,entity_type,entity_id,
+                          t0_industry_id,episode_id,event_id
+                   FROM stock.formal_research_observations
+                   WHERE t0_session=ANY(%s::date[])
+                   ORDER BY t0_session,id""",
+                (list(scoped_targets),),
+            )
+        else:
+            cursor.execute(
+                """SELECT id,t0_session,enrollment_kind,rule_id,entity_type,entity_id,
+                          t0_industry_id,episode_id,event_id
+                   FROM stock.formal_research_observations
+                   WHERE t0_session<=%s
+                   ORDER BY t0_session,id""",
+                (cutoff,),
+            )
         observations_by_t0: dict[date, list[tuple[Any, ...]]] = {}
         for (
             observation_id,
@@ -8368,9 +8443,14 @@ def read_formal_maturation_work_scope(
                     str(event_id) if event_id is not None else None,
                 )
             )
-        selected_t0_sessions = set(observations_by_t0)
-        selected_t0_sessions.update(target_sessions or ())
-        selected_t0_sessions = {day for day in selected_t0_sessions if day <= cutoff}
+        if not include_all_prior_t0 and scoped_targets:
+            selected_t0_sessions = set(scoped_targets)
+        else:
+            selected_t0_sessions = set(observations_by_t0)
+            selected_t0_sessions.update(scoped_targets)
+            selected_t0_sessions = {
+                day for day in selected_t0_sessions if day <= cutoff
+            }
         if not selected_t0_sessions:
             return {
                 "status": "AVAILABLE",
@@ -9698,17 +9778,44 @@ def read_formal_focus_expected_keys_in_cursor(
         )
         if terminal or active or previous_status.get(str(episode_id)) in live_states:
             expected.add(str(episode_id))
+    # 已跟踪但当日缺少精确D2行的活动Episode，生产者会以PAUSED_UNKNOWN保留，期望键集合必须同步纳入。
+    for prev_episode_id, prev_state in previous_status.items():
+        if prev_state in live_states:
+            expected.add(prev_episode_id)
     cursor.execute(
         """SELECT episode_id FROM stock.formal_focus_episode_day_facts
            WHERE target_session=%s""",
         (target_session,),
     )
     actual = {str(row[0]) for row in cursor.fetchall()}
+    cursor.execute(
+        """SELECT p.status,p.expected_rows,p.verified_rows,p.completed_at
+           FROM stock.data_job_progress p
+           JOIN stock.data_jobs j ON j.job_id=p.job_id
+           WHERE p.target_session=%s
+             AND p.business_table='stock.formal_focus_episode_day_facts'
+             AND NOT (p.status='NO_CHANGE' AND p.completed_at IS NULL
+                      AND p.expected_rows IS NULL)
+           ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+           LIMIT 1""",
+        (target_session,),
+    )
+    focus_progress = cursor.fetchone()
+    progress_complete = bool(
+        focus_progress is not None
+        and focus_progress[0] in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+        and focus_progress[1] is not None
+        and focus_progress[2] is not None
+        and focus_progress[3] is not None
+        and int(focus_progress[1]) == int(focus_progress[2])
+        and len(actual) == int(focus_progress[1])
+    )
     return {
         "status": "AVAILABLE" if expected == actual else "INCOMPLETE",
         "reason_code": None
         if expected == actual
         else "FORMAL_FOCUS_EPISODE_KEYSET_MISMATCH",
+        "progress_complete": progress_complete,
         "expected_episode_ids": tuple(sorted(expected)),
         "actual_episode_ids": tuple(sorted(actual)),
         "expected_rows": len(expected),

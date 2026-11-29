@@ -97,6 +97,7 @@ def read_source_t0_early_observation_inputs(
     source_capture_id: int,
     expected_source_count: int,
     snapshot_ids: Mapping[str, int],
+    allow_verified_zero_enrollments: bool = False,
 ) -> dict[str, Any]:
     """仅读取指定来源版本的T0登记、Seed和快照板块关系。"""
     if (
@@ -302,7 +303,52 @@ ORDER BY p.enrollment_id,m.board_kind,m.board_native_id COLLATE "C" """,
                     }
                 )
 
-    if not registrations_by_id:
+        zero_enrollment_verified = False
+        if not registrations_by_id and allow_verified_zero_enrollments:
+            cursor.execute(
+                """SELECT p.status, p.expected_rows, p.verified_rows, p.completed_at
+                   FROM stock.data_job_progress p
+                   JOIN stock.data_jobs j ON j.job_id=p.job_id
+                   WHERE p.target_session=%s
+                     AND p.business_table='stock.source_research_enrollments'
+                     AND p.source_capture_id=%s
+                     AND NOT (p.status='NO_CHANGE' AND p.completed_at IS NULL
+                              AND p.expected_rows IS NULL)
+                   ORDER BY COALESCE(p.updated_at, j.updated_at) DESC, p.job_id DESC
+                   LIMIT 1""",
+                (target_session, source_capture_id),
+            )
+            enrollment_progress = cursor.fetchone()
+            cursor.execute(
+                """SELECT count(DISTINCT source_symbol)::bigint
+                   FROM stock.source_d0_launch_day_facts
+                   WHERE target_session=%s
+                     AND source_capture_id=%s
+                     AND target_capture_id=%s
+                     AND producer_version=%s""",
+                (
+                    target_session,
+                    source_capture_id,
+                    source_capture_id,
+                    _D0_LAUNCH_PRODUCER_VERSION,
+                ),
+            )
+            d0_symbol_count = int(cursor.fetchone()[0] or 0)
+            if (
+                enrollment_progress is not None
+                and enrollment_progress[0]
+                in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+                and enrollment_progress[1] is not None
+                and enrollment_progress[2] is not None
+                and enrollment_progress[3] is not None
+                and int(enrollment_progress[1]) == 0
+                and int(enrollment_progress[2]) == 0
+                and expected_registration_count == 0
+                and d0_symbol_count == expected_source_count
+            ):
+                zero_enrollment_verified = True
+
+    if not registrations_by_id and not zero_enrollment_verified:
         raise T0EarlyObservationPgError(
             "T0_EARLY_NO_STORED_ENROLLMENTS", "指定目标日和来源版本没有已存T0登记"
         )
@@ -344,6 +390,7 @@ ORDER BY p.enrollment_id,m.board_kind,m.board_native_id COLLATE "C" """,
         },
         "registrations": list(registrations_by_id.values()),
         "registration_count": len(registrations_by_id),
+        "zero_enrollment_verified": zero_enrollment_verified,
         "unique_symbol_count": len(
             {item["source_symbol"] for item in registrations_by_id.values()}
         ),
