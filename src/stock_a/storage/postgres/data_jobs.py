@@ -6978,6 +6978,370 @@ def check_d2_lifecycle_day_completion_in_cursor(
     }
 
 
+def _formal_t0_forward_member_inputs_in_cursor(
+    cursor: Any, *, target_session: date, cutoff: date
+) -> dict[str, Any]:
+    """从已存T0总体、Seed、QFQ与有效成员事实独立重建可证明的固定成员键。"""
+    from fractions import Fraction
+
+    from stock_a.storage.postgres.formal_cohort import FORMAL_STOCK_RULES
+
+    cursor.execute(
+        """SELECT rule_id,entity_id,source_symbol,universe_status
+           FROM stock.formal_cohort_evaluations
+           WHERE target_session=%s AND entity_type='STOCK'
+             AND rule_id=ANY(%s::text[])
+           ORDER BY rule_id,source_symbol,entity_id""",
+        (target_session, list(FORMAL_STOCK_RULES)),
+    )
+    evaluation_rows = cursor.fetchall()
+    entity_ids_by_symbol: dict[str, set[str]] = {}
+    universe_status_by_symbol: dict[str, set[str]] = {}
+    symbols_by_rule: dict[str, set[str]] = {}
+    for rule_id, entity_id, source_symbol, universe_status in evaluation_rows:
+        if not source_symbol:
+            continue
+        symbol = str(source_symbol)
+        entity_ids_by_symbol.setdefault(symbol, set()).add(str(entity_id))
+        universe_status_by_symbol.setdefault(symbol, set()).add(str(universe_status))
+        if universe_status == "ELIGIBLE":
+            symbols_by_rule.setdefault(str(rule_id), set()).add(symbol)
+    entity_by_symbol: dict[str, str] = {}
+    for symbol, identities in entity_ids_by_symbol.items():
+        if (
+            len(identities) == 1
+            and next(iter(identities))
+            and not next(iter(identities)).startswith("UNMAPPED:")
+            and len(universe_status_by_symbol.get(symbol, ())) == 1
+            and next(iter(universe_status_by_symbol.get(symbol, ())))
+            in {"ELIGIBLE", "EXCLUDED"}
+        ):
+            entity_by_symbol[symbol] = next(iter(identities))
+    entity_to_symbols: dict[str, set[str]] = {}
+    for symbol, entity_id in entity_by_symbol.items():
+        entity_to_symbols.setdefault(entity_id, set()).add(symbol)
+    for symbols in entity_to_symbols.values():
+        if len(symbols) > 1:
+            for symbol in symbols:
+                entity_by_symbol.pop(symbol, None)
+    universe_sets_complete = (
+        bool(FORMAL_STOCK_RULES)
+        and set(symbols_by_rule) >= set(FORMAL_STOCK_RULES)
+        and all(
+            symbols_by_rule.get(rule, set())
+            == symbols_by_rule.get(FORMAL_STOCK_RULES[0], set())
+            for rule in FORMAL_STOCK_RULES
+        )
+        and not any(
+            "UNMAPPED_UNKNOWN" in statuses
+            for statuses in universe_status_by_symbol.values()
+        )
+        and all(
+            symbol in entity_by_symbol
+            for symbol in symbols_by_rule.get(FORMAL_STOCK_RULES[0], set())
+        )
+    )
+    if any(
+        symbol not in entity_by_symbol
+        for symbol in symbols_by_rule.get(FORMAL_STOCK_RULES[0], set())
+    ):
+        universe_sets_complete = False
+
+    cursor.execute(
+        """SELECT source_symbol,safety_state
+           FROM stock.source_pool_seed_day_facts
+           WHERE target_session=%s
+             AND producer_version='SOURCE_POOL_SEED_CORE_PROFILE_R2'""",
+        (target_session,),
+    )
+    safety_values: dict[str, set[str]] = {}
+    for symbol, safety_state in cursor.fetchall():
+        safety_values.setdefault(str(symbol), set()).add(str(safety_state))
+    safety_by_symbol = {
+        symbol: next(iter(values)) if len(values) == 1 else "UNKNOWN"
+        for symbol, values in safety_values.items()
+    }
+
+    cursor.execute(
+        """SELECT source_symbol,qfq_close,qfq_price_quality,qfq_bar_status,
+                  qfq_source_capture_id,qfq_adjustflag,qfq_tradestatus_value,
+                  qfq_tradestatus_quality,raw_tradestatus_value,raw_tradestatus_quality
+           FROM stock.source_raw_daily
+           WHERE session_date=%s
+           ORDER BY source_symbol,qfq_source_capture_id""",
+        (target_session,),
+    )
+    raw_rows: dict[str, list[tuple[Any, ...]]] = {}
+    capture_ids: set[int] = set()
+    for row in cursor.fetchall():
+        raw_rows.setdefault(str(row[0]), []).append(row)
+        if type(row[4]) is int and row[4] > 0:
+            capture_ids.add(int(row[4]))
+
+    cursor.execute(
+        """SELECT source_capture_id,source_symbol,trade_status
+           FROM stock.source_baostock_session_directory
+           WHERE session_date=%s
+           ORDER BY source_capture_id,source_symbol""",
+        (target_session,),
+    )
+    directory_rows = cursor.fetchall()
+    for capture_id, _symbol, _status in directory_rows:
+        if type(capture_id) is int and capture_id > 0:
+            capture_ids.add(int(capture_id))
+    capture_by_id: dict[int, dict[str, Any]] = {}
+    if capture_ids:
+        cursor.execute(
+            """SELECT capture_id,provider,range_start_session,range_end_session,
+                      price_coordinates,unit_contract_version
+               FROM stock.source_captures
+               WHERE capture_id=ANY(%s::bigint[]) AND range_end_session<=%s""",
+            (sorted(capture_ids), cutoff),
+        )
+        capture_by_id = {
+            int(row[0]): {
+                "provider": row[1],
+                "range_start_session": row[2],
+                "range_end_session": row[3],
+                "price_coordinates": set(row[4] or ()),
+                "unit_contract_version": row[5],
+            }
+            for row in cursor.fetchall()
+        }
+    trade_statuses: dict[str, set[str]] = {}
+    for capture_id, symbol, status in directory_rows:
+        capture = capture_by_id.get(capture_id) if type(capture_id) is int else None
+        if (
+            capture is None
+            or capture["provider"] != "BAOSTOCK"
+            or capture["range_start_session"] is None
+            or capture["range_start_session"] > target_session
+            or capture["range_end_session"] < target_session
+        ):
+            continue
+        trade_statuses.setdefault(str(symbol), set()).add(str(status))
+
+    def _actual_qfq_point(row: tuple[Any, ...], symbol: str) -> Fraction | None:
+        (
+            _symbol,
+            close_raw,
+            close_quality,
+            bar_status,
+            capture_id,
+            adjustflag,
+            qfq_trade,
+            qfq_trade_quality,
+            raw_trade,
+            raw_trade_quality,
+        ) = row
+        if (
+            close_quality != "OBSERVED"
+            or bar_status != "TARGET_PRESENT"
+            or str(adjustflag) != "2"
+            or type(capture_id) is not int
+        ):
+            return None
+        capture = capture_by_id.get(capture_id)
+        if (
+            capture is None
+            or capture["provider"] != "BAOSTOCK"
+            or capture["range_start_session"] is None
+            or capture["range_start_session"] > target_session
+            or capture["range_end_session"] < target_session
+            or "FORWARD_ADJUSTED" not in capture["price_coordinates"]
+            or not capture["unit_contract_version"]
+        ):
+            return None
+        statuses = trade_statuses.get(symbol, set())
+        if len(statuses) > 1 or (statuses and statuses != {"TRADING"}):
+            return None
+        has_trading_evidence = statuses == {"TRADING"}
+        if qfq_trade_quality == "OBSERVED":
+            if str(qfq_trade) != "1":
+                return None
+            has_trading_evidence = True
+        if raw_trade_quality == "OBSERVED":
+            if str(raw_trade) != "1":
+                return None
+            has_trading_evidence = True
+        if not has_trading_evidence or close_raw is None:
+            return None
+        try:
+            close = Fraction(str(close_raw))
+        except (TypeError, ValueError, ZeroDivisionError):
+            return None
+        return close if close > 0 else None
+
+    t0_price_info: dict[str, dict[str, Any]] = {}
+    for symbol, rows in raw_rows.items():
+        candidates: list[tuple[Fraction, int, str]] = []
+        for row in rows:
+            point = _actual_qfq_point(row, symbol)
+            if point is not None:
+                capture_id = int(row[4])
+                capture = capture_by_id[capture_id]
+                candidates.append(
+                    (point, capture_id, str(capture["unit_contract_version"]))
+                )
+        prices = {row[0] for row in candidates}
+        units = {row[2] for row in candidates}
+        if len(prices) == 1:
+            price = next(iter(prices))
+            capture_set = {row[1] for row in candidates}
+            t0_price_info[symbol] = {
+                "p0": price,
+                "quality": "OBSERVED",
+                "capture_id": next(iter(capture_set))
+                if len(capture_set) == 1
+                else None,
+                "coordinate_id": None,
+                "coordinate_quality": "UNKNOWN",
+                "reasons": ["T0_ECONOMIC_BASIS_REQUIRES_T0_TO_ENDPOINT_CAPTURE_PROOF"],
+            }
+        else:
+            t0_price_info[symbol] = {
+                "p0": None,
+                "quality": "UNKNOWN",
+                "capture_id": None,
+                "coordinate_id": None,
+                "coordinate_quality": "UNKNOWN",
+                "reasons": [
+                    "T0_QFQ_PRICE_MISSING"
+                    if not prices
+                    else "T0_QFQ_PRICE_CAPTURE_CONFLICT"
+                ],
+            }
+
+    market_members: dict[str, dict[str, Any]] | None = None
+    if universe_sets_complete:
+        eligible_symbols = sorted(symbols_by_rule[FORMAL_STOCK_RULES[0]])
+        basket_symbols = [
+            symbol
+            for symbol in eligible_symbols
+            if safety_by_symbol.get(symbol) == "TRUE"
+            and t0_price_info.get(symbol, {}).get("quality") == "OBSERVED"
+            and symbol in entity_by_symbol
+        ]
+        market_members = {}
+        weight = Fraction(1, len(basket_symbols)) if basket_symbols else None
+        if weight is not None:
+            for symbol in basket_symbols:
+                price = t0_price_info[symbol]
+                market_members[entity_by_symbol[symbol]] = {
+                    "source_symbol": symbol,
+                    "p0": price["p0"],
+                    "p0_quality": "OBSERVED",
+                    "coordinate_id": None,
+                    "coordinate_quality": "UNKNOWN",
+                    "price_source_capture_id": price["capture_id"],
+                    "weight": weight,
+                }
+
+    cursor.execute(
+        """SELECT snapshot_id,source_kind,source_quality
+           FROM stock.tdx_sector_source_snapshots
+           WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
+             AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+             AND observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+             AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
+           ORDER BY source_kind,snapshot_id""",
+        (target_session, target_session, cutoff),
+    )
+    snapshot_ids_by_kind: dict[str, list[int]] = {"INDUSTRY": [], "CONCEPT": []}
+    for snapshot_id, source_kind, source_quality in cursor.fetchall():
+        parts = str(source_quality or "").split(";")
+        quality_counts: dict[str, int] = {}
+        for item in parts[1:]:
+            if "=" in item:
+                name, value = item.split("=", 1)
+                if value.isdecimal():
+                    quality_counts[name.upper()] = int(value)
+        if (
+            not parts[0].startswith("COMPLETE")
+            or quality_counts.get("UNMAPPED_SOURCE_ROWS", 0) != 0
+        ):
+            continue
+        kind = "INDUSTRY" if source_kind == "TDX_TDXHY_CFG" else "CONCEPT"
+        snapshot_ids_by_kind[kind].append(int(snapshot_id))
+    snapshot_ids = sorted(
+        set(snapshot_ids_by_kind["INDUSTRY"] + snapshot_ids_by_kind["CONCEPT"])
+    )
+    tdx_members_by_board: dict[tuple[str, str], dict[str, dict[str, Any]] | None] = {}
+    tdx_member_symbols: dict[tuple[int, str, str], set[str]] = {}
+    tdx_catalog_keys: dict[int, set[tuple[str, str]]] = {}
+    if snapshot_ids:
+        cursor.execute(
+            """SELECT snapshot_id,board_kind,board_native_id,source_symbol,
+                      membership_quality
+               FROM stock.tdx_sector_members
+               WHERE snapshot_id=ANY(%s::bigint[])
+               ORDER BY snapshot_id,board_kind,board_native_id,source_symbol""",
+            (snapshot_ids,),
+        )
+        for snapshot_id, kind, board_id, symbol, quality in cursor.fetchall():
+            if quality == "OBSERVED_SOURCE_RELATION":
+                tdx_member_symbols.setdefault(
+                    (int(snapshot_id), str(kind), str(board_id)), set()
+                ).add(str(symbol))
+        cursor.execute(
+            """SELECT snapshot_id,board_kind,board_native_id
+               FROM stock.tdx_sector_catalog WHERE snapshot_id=ANY(%s::bigint[])""",
+            (snapshot_ids,),
+        )
+        for snapshot_id, kind, board_id in cursor.fetchall():
+            tdx_catalog_keys.setdefault(int(snapshot_id), set()).add(
+                (str(kind), str(board_id))
+            )
+    for kind, current_snapshot_ids in snapshot_ids_by_kind.items():
+        if not current_snapshot_ids:
+            continue
+        board_keys = (
+            set.intersection(
+                *(
+                    tdx_catalog_keys.get(snapshot_id, set())
+                    for snapshot_id in current_snapshot_ids
+                )
+            )
+            if current_snapshot_ids
+            else set()
+        )
+        for board_kind, board_id in sorted(board_keys):
+            member_sets = [
+                tdx_member_symbols.get((snapshot_id, board_kind, board_id), set())
+                for snapshot_id in current_snapshot_ids
+            ]
+            if any(member_set != member_sets[0] for member_set in member_sets[1:]):
+                tdx_members_by_board[(board_kind, board_id)] = None
+                continue
+            symbols = sorted(member_sets[0])
+            if any(symbol not in entity_by_symbol for symbol in symbols):
+                tdx_members_by_board[(board_kind, board_id)] = None
+                continue
+            weight = Fraction(1, len(symbols)) if symbols else None
+            board_members: dict[str, dict[str, Any]] = {}
+            if weight is not None:
+                for symbol in symbols:
+                    info = t0_price_info.get(symbol, {})
+                    board_members[entity_by_symbol[symbol]] = {
+                        "source_symbol": symbol,
+                        "p0": info.get("p0"),
+                        "p0_quality": info.get("quality", "UNKNOWN"),
+                        "coordinate_id": None,
+                        "coordinate_quality": "UNKNOWN",
+                        "price_source_capture_id": info.get("capture_id"),
+                        "weight": weight,
+                    }
+            tdx_members_by_board[(board_kind, board_id)] = board_members
+
+    return {
+        "universe_complete": universe_sets_complete,
+        "entity_by_symbol": entity_by_symbol,
+        "tdx_t0_price_info": t0_price_info,
+        "market_members": market_members,
+        "tdx_members_by_board": tdx_members_by_board,
+    }
+
+
 def read_formal_maturation_work_scope(
     config: Mapping[str, Any],
     *,
@@ -7154,17 +7518,59 @@ def read_formal_maturation_work_scope(
             )
 
         cursor.execute(
-            """SELECT t0_session,benchmark_kind,benchmark_ref_id,count(*)::bigint
+            """SELECT t0_session,benchmark_kind,benchmark_ref_id,member_entity_id,
+                      source_symbol,t0_p0_numerator,t0_p0_denominator,t0_p0_quality,
+                      coordinate_id,coordinate_quality,price_source_capture_id,
+                      weight_numerator,weight_denominator
                FROM stock.formal_forward_benchmark_members
                WHERE t0_session=ANY(%s::date[])
-               GROUP BY t0_session,benchmark_kind,benchmark_ref_id""",
+               ORDER BY t0_session,benchmark_kind,benchmark_ref_id,member_entity_id""",
             (t0_array,),
         )
-        benchmark_member_counts: dict[date, dict[tuple[str, str], int]] = {}
-        for t0, kind, ref, count in cursor.fetchall():
-            benchmark_member_counts.setdefault(t0, {})[(str(kind), str(ref))] = int(
-                count
+        benchmark_members_by_t0: dict[
+            date, dict[tuple[str, str], dict[str, tuple[Any, ...]]]
+        ] = {}
+        duplicate_benchmark_member_scopes: set[tuple[date, str, str]] = set()
+        for row in cursor.fetchall():
+            (
+                t0,
+                kind,
+                ref,
+                member_entity_id,
+                source_symbol,
+                p0_num,
+                p0_den,
+                p0_quality,
+                coordinate_id,
+                coordinate_quality,
+                source_capture_id,
+                weight_num,
+                weight_den,
+            ) = row
+            scope = (str(kind), str(ref))
+            member_key = str(member_entity_id)
+            member_row = (
+                str(source_symbol),
+                p0_num,
+                p0_den,
+                str(p0_quality),
+                coordinate_id,
+                str(coordinate_quality),
+                source_capture_id,
+                weight_num,
+                weight_den,
             )
+            scope_rows = benchmark_members_by_t0.setdefault(t0, {}).setdefault(
+                scope, {}
+            )
+            if member_key in scope_rows:
+                duplicate_benchmark_member_scopes.add((t0, scope[0], scope[1]))
+            else:
+                scope_rows[member_key] = member_row
+        benchmark_member_counts: dict[date, dict[tuple[str, str], int]] = {
+            t0: {scope: len(rows) for scope, rows in scopes.items()}
+            for t0, scopes in benchmark_members_by_t0.items()
+        }
 
         cursor.execute(
             """SELECT observation_id,t0_session,control_rank,control_entity_id,
@@ -7303,6 +7709,15 @@ def read_formal_maturation_work_scope(
                         "FORMAL_BENCHMARK_STALE_FACTS_WITH_EMPTY_OBSERVATION_SCOPE"
                     )
             else:
+                member_oracle = _formal_t0_forward_member_inputs_in_cursor(
+                    cursor,
+                    target_session=t0,
+                    cutoff=cutoff,
+                )
+                if not member_oracle["universe_complete"]:
+                    benchmark_incomplete.append(
+                        "T0_MARKET_MEMBER_EXPECTED_ID_SET_UNVERIFIABLE"
+                    )
                 expected_target_keys = {
                     (obs_id, horizon)
                     for obs_id in target_outcome_observation_ids
@@ -7407,6 +7822,90 @@ def read_formal_maturation_work_scope(
                         int(row[0]): (str(row[1]), str(row[2]), str(row[3]))
                         for row in cursor.fetchall()
                     }
+                rotation_member_expected_by_scope: dict[
+                    tuple[str, str], dict[str, tuple[Any, ...]] | None
+                ] = {}
+                if rotation_ids:
+                    cursor.execute(
+                        """SELECT e.id,e.episode_key,e.frozen_member_count,
+                                  b.entity_id,b.weight,b.p_price
+                           FROM stock.r03_sector_rotation_episodes e
+                           LEFT JOIN stock.r03_sector_rotation_basket_members b
+                             ON b.episode_id=e.id
+                           WHERE e.id=ANY(%s::bigint[]) AND e.t0_session=%s
+                             AND e.recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                           ORDER BY e.id,b.entity_id""",
+                        (rotation_ids, t0, cutoff),
+                    )
+                    rotation_rows: dict[str, list[tuple[Any, ...]]] = {}
+                    rotation_expected_counts: dict[str, int] = {}
+                    for (
+                        episode_id,
+                        episode_key,
+                        frozen_count,
+                        entity_id,
+                        weight,
+                        p_price,
+                    ) in cursor.fetchall():
+                        key = str(episode_key)
+                        rotation_expected_counts[key] = int(frozen_count)
+                        if entity_id is not None:
+                            rotation_rows.setdefault(key, []).append(
+                                (str(entity_id), weight, p_price)
+                            )
+                    source_symbol_by_entity = {
+                        entity_id: symbol
+                        for symbol, entity_id in member_oracle[
+                            "entity_by_symbol"
+                        ].items()
+                    }
+                    for episode_key, expected_count in rotation_expected_counts.items():
+                        rows = rotation_rows.get(episode_key, [])
+                        ref = f"ROTATION_EPISODE:{episode_key}"
+                        if len(rows) != expected_count or len(
+                            {r[0] for r in rows}
+                        ) != len(rows):
+                            rotation_member_expected_by_scope[("SELF_BASKET", ref)] = (
+                                None
+                            )
+                            continue
+                        expected_rows: dict[str, tuple[Any, ...]] = {}
+                        weights: list[Fraction] = []
+                        for entity_id, raw_weight, raw_p0 in rows:
+                            symbol = source_symbol_by_entity.get(entity_id)
+                            price_info = member_oracle["tdx_t0_price_info"].get(
+                                symbol or {}, {}
+                            )
+                            try:
+                                weight = Fraction(str(raw_weight))
+                                p0 = Fraction(str(raw_p0))
+                            except (TypeError, ValueError, ZeroDivisionError):
+                                expected_rows = {}
+                                break
+                            if (
+                                not symbol
+                                or price_info.get("quality") != "OBSERVED"
+                                or price_info.get("p0") != p0
+                            ):
+                                expected_rows = {}
+                                break
+                            weights.append(weight)
+                            expected_rows[entity_id] = (
+                                symbol,
+                                p0.numerator,
+                                p0.denominator,
+                                "OBSERVED",
+                                None,
+                                "UNKNOWN",
+                                price_info.get("capture_id"),
+                                weight.numerator,
+                                weight.denominator,
+                            )
+                        rotation_member_expected_by_scope[("SELF_BASKET", ref)] = (
+                            expected_rows
+                            if expected_rows and sum(weights, Fraction()) == Fraction(1)
+                            else None
+                        )
                 for row in t0_observations:
                     (
                         obs_id,
@@ -7516,6 +8015,36 @@ def read_formal_maturation_work_scope(
                         benchmark_incomplete.append(
                             "BENCHMARK_FUTURE_KEY_STATE_INVALID"
                         )
+
+                def _expected_member_fields(
+                    member: Mapping[str, Any] | tuple[Any, ...],
+                ) -> tuple[Any, ...]:
+                    if isinstance(member, tuple):
+                        return member
+                    p0 = member.get("p0")
+                    if member.get("p0_quality") != "OBSERVED":
+                        p0 = None
+                    p0_pair = (
+                        (p0.numerator, p0.denominator)
+                        if isinstance(p0, Fraction)
+                        else (None, None)
+                    )
+                    weight = member.get("weight")
+                    weight_pair = (
+                        (weight.numerator, weight.denominator)
+                        if isinstance(weight, Fraction)
+                        else (None, None)
+                    )
+                    return (
+                        member.get("source_symbol"),
+                        *p0_pair,
+                        str(member.get("p0_quality") or "UNKNOWN"),
+                        member.get("coordinate_id"),
+                        str(member.get("coordinate_quality") or "UNKNOWN"),
+                        member.get("price_source_capture_id"),
+                        *weight_pair,
+                    )
+
                 for scope, counts in scope_member_counts.items():
                     if len(counts) != 1:
                         benchmark_incomplete.append(
@@ -7529,10 +8058,109 @@ def read_formal_maturation_work_scope(
                         benchmark_incomplete.append(
                             "BENCHMARK_FIXED_MEMBER_KEYSET_INCOMPLETE"
                         )
-                    if actual_member_count > 0:
+                    if (t0, scope[0], scope[1]) in duplicate_benchmark_member_scopes:
                         benchmark_incomplete.append(
-                            "BENCHMARK_FIXED_MEMBER_IDS_NOT_INDEPENDENTLY_VERIFIED"
+                            "BENCHMARK_FIXED_MEMBER_DUPLICATE_ENTITY_KEY"
                         )
+                    actual_members = benchmark_members_by_t0.get(t0, {}).get(scope, {})
+                    if scope == ("MARKET", "MARKET_UNIVERSE"):
+                        expected_members = member_oracle.get("market_members")
+                    elif scope[0] == "PRIMARY_INDUSTRY":
+                        expected_members = member_oracle["tdx_members_by_board"].get(
+                            ("INDUSTRY", scope[1])
+                        )
+                    elif scope[0] == "SUPPORT_CONCEPT" and scope[1] != "UNRESOLVED":
+                        expected_members = member_oracle["tdx_members_by_board"].get(
+                            ("CONCEPT", scope[1])
+                        )
+                    elif scope[0] == "SELF_BASKET":
+                        expected_members = rotation_member_expected_by_scope.get(scope)
+                        if expected_members is None and not scope[1].startswith(
+                            "ROTATION_EPISODE:"
+                        ):
+                            board_kind, separator, board_id = scope[1].partition(":")
+                            if separator and board_kind in {"INDUSTRY", "CONCEPT"}:
+                                expected_members = member_oracle[
+                                    "tdx_members_by_board"
+                                ].get((board_kind, board_id))
+                    else:
+                        expected_members = None
+                    if expected_members is None:
+                        if scope[0] == "MARKET":
+                            benchmark_incomplete.append(
+                                "MARKET_MEMBER_KEYSET_NOT_INDEPENDENTLY_REBUILT"
+                            )
+                        elif scope[0] == "SELF_BASKET":
+                            benchmark_incomplete.append(
+                                "SELF_BASKET_MEMBER_KEYSET_NOT_INDEPENDENTLY_REBUILT"
+                            )
+                        else:
+                            benchmark_incomplete.append(
+                                "STOCK_SECTOR_REFERENCE_MEMBER_KEYSET_NOT_INDEPENDENTLY_REBUILT"
+                            )
+                    else:
+                        expected_fields = {
+                            str(entity_id): _expected_member_fields(member)
+                            for entity_id, member in expected_members.items()
+                        }
+                        if set(actual_members) != set(expected_fields):
+                            benchmark_incomplete.append(
+                                f"{scope[0]}_MEMBER_ENTITY_KEYSET_MISMATCH"
+                            )
+                        for entity_id in set(actual_members) & set(expected_fields):
+                            actual = actual_members[entity_id]
+                            actual_p0 = (
+                                Fraction(str(actual[1])) / Fraction(str(actual[2]))
+                                if actual[1] is not None and actual[2] is not None
+                                else (
+                                    None
+                                    if actual[1] is None and actual[2] is None
+                                    else "INVALID"
+                                )
+                            )
+                            actual_weight = (
+                                Fraction(str(actual[7])) / Fraction(str(actual[8]))
+                                if actual[7] is not None and actual[8] is not None
+                                else None
+                            )
+                            expected = expected_fields[entity_id]
+                            expected_p0 = (
+                                Fraction(str(expected[1])) / Fraction(str(expected[2]))
+                                if expected[1] is not None and expected[2] is not None
+                                else (
+                                    None
+                                    if expected[1] is None and expected[2] is None
+                                    else "INVALID"
+                                )
+                            )
+                            expected_weight = (
+                                Fraction(str(expected[7])) / Fraction(str(expected[8]))
+                                if expected[7] is not None and expected[8] is not None
+                                else None
+                            )
+                            if (
+                                actual
+                                != (
+                                    expected[0],
+                                    actual[1],
+                                    actual[2],
+                                    expected[3],
+                                    expected[4],
+                                    expected[5],
+                                    expected[6],
+                                    actual[7],
+                                    actual[8],
+                                )
+                                or actual_p0 != expected_p0
+                                or actual_weight != expected_weight
+                            ):
+                                benchmark_incomplete.append(
+                                    f"{scope[0]}_MEMBER_P0_COORDINATE_OR_WEIGHT_MISMATCH"
+                                )
+                        if expected_member_count != len(expected_fields):
+                            benchmark_incomplete.append(
+                                f"{scope[0]}_SUMMARY_MEMBER_COUNT_DIFFERS_FROM_INDEPENDENT_SET"
+                            )
                     benchmark_expected["stock.formal_forward_benchmark_members"] += (
                         expected_member_count
                     )
@@ -7560,10 +8188,9 @@ def read_formal_maturation_work_scope(
                         continue
                     status = next(iter(statuses))
                     match_k = next(iter(match_counts))
-                    if status != "UNKNOWN":
-                        benchmark_incomplete.append(
-                            "M5_CONTROL_MEMBERS_NOT_INDEPENDENTLY_REBUILT_FROM_T0_CANDIDATES"
-                        )
+                    benchmark_incomplete.append(
+                        "M5_CONTROL_MEMBER_IDS_NOT_INDEPENDENTLY_REBUILT_FROM_T0_CANDIDATES"
+                    )
                     if status == "MATCHED":
                         weights: list[Fraction] = []
                         for rank, entity_id, symbol, _status, _k, num, den in rows:
@@ -7743,7 +8370,7 @@ def read_formal_focus_expected_keys_in_cursor(
             eligible_quality,
             validity,
             validity_quality,
-            health_quality,
+            _health_quality,
             tracking,
             exit_ordinal,
             exit_reason,
@@ -7756,9 +8383,7 @@ def read_formal_focus_expected_keys_in_cursor(
         if terminal and str(exit_reason).upper() == "INVALIDATED":
             terminal = validity_quality == "OBSERVED" and validity == "INVALIDATED"
         quality_known = (
-            eligible_quality == "OBSERVED"
-            and validity_quality == "OBSERVED"
-            and health_quality == "OBSERVED"
+            eligible_quality == "OBSERVED" and validity_quality == "OBSERVED"
         )
         active = (
             quality_known
