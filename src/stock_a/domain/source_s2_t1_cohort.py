@@ -93,6 +93,7 @@ def prepare_source_s2_t1_cohort_rows(
     t0_scope: Mapping[str, Any],
     endpoint_scope: Mapping[str, Any],
     calendar_revision: str,
+    official_calendar_revision_chain: str,
     path_rule_version: str,
     outcomes: Sequence[Mapping[str, Any]],
     expected_source_count: int,
@@ -113,6 +114,8 @@ def prepare_source_s2_t1_cohort_rows(
         or type(expected_source_count) is not int
         or expected_source_count <= 0
         or not calendar_revision
+        or not isinstance(official_calendar_revision_chain, str)
+        or not official_calendar_revision_chain
         or not path_rule_version
         or len(outcomes) != expected_source_count
     ):
@@ -140,11 +143,14 @@ def prepare_source_s2_t1_cohort_rows(
         for key in required_scope_keys
     ):
         raise SourceS2T1CohortError("T0或T+1 Seed输入上下文不完整")
+    from stock_a.research.source_forward_path import (
+        forward_calendar_revision_compatible,
+    )
+
     shared_keys = (
         "producer_contract",
         "producer_version",
         "calendar_id",
-        "calendar_revision",
         "research_mode",
         "price_coordinate",
         "source_time_quality",
@@ -158,7 +164,20 @@ def prepare_source_s2_t1_cohort_rows(
         or t0_scope["source_time_quality"] != "NON_PIT_OBSERVED"
         or t0_scope["source_clock_role"] != "BAOSTOCK_QUERY_CAPTURED_NON_PIT"
         or t0_scope["source_available_at"] is not None
-        or t0_scope["calendar_revision"] != calendar_revision
+        or not forward_calendar_revision_compatible(
+            target_session,
+            endpoint_session,
+            rule_revision=str(t0_scope["calendar_revision"]),
+            path_revision=calendar_revision,
+            official_revision_chain=official_calendar_revision_chain,
+        )
+        or not forward_calendar_revision_compatible(
+            endpoint_session,
+            endpoint_session,
+            rule_revision=str(endpoint_scope["calendar_revision"]),
+            path_revision=calendar_revision,
+            official_revision_chain=official_calendar_revision_chain,
+        )
         or t0_scope["source_count"] != expected_source_count
         or endpoint_scope["source_count"] != expected_source_count
         or t0_scope["distinct_source_count"] != expected_source_count

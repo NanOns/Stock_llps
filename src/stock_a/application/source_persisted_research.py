@@ -8,10 +8,14 @@ from typing import Any, Mapping
 
 from stock_a.application.source_cohort_forward import _frozen_line_followup
 from stock_a.application.source_d0_raw import attach_stock_risk_readiness
+from stock_a.application.research_window import resolve_pg_history_window
 from stock_a.application.source_single_followup import observe_frozen_scenario
 from stock_a.research.entry_context.errors import ResearchEntryError
 from stock_a.research.entry_context.sessions import _load_calendar
-from stock_a.research.source_forward_path import exploratory_raw_path
+from stock_a.research.source_forward_path import (
+    exploratory_raw_path,
+    forward_calendar_revision_compatible,
+)
 from stock_a.storage.postgres.research_events import read_source_events
 from stock_a.storage.postgres.cohort_stats import read_cohort_page
 from stock_a.storage.postgres.research_facts import (
@@ -36,12 +40,18 @@ def read_persisted_cohort_keys(config, *, target, research_cutoff, source_captur
     _, _, revision, calendar = _load_calendar(research_cutoff)
     if target not in calendar:
         raise ResearchEntryError("TARGET_NOT_TRADING_SESSION", "目标日不在官方日历中")
-    return read_research_keys(
+    keys = read_research_keys(
         config,
         target=target,
         source_capture_id=source_capture_id,
         calendar_revision=revision,
     )
+    return [
+        key
+        for key in keys
+        if key["calendar_revision"]
+        == resolve_pg_history_window(target.isoformat(), key["d1_history"])[2]
+    ]
 
 
 def _read_qfq_forward_rows(
@@ -215,9 +225,24 @@ def read_persisted_cohort(
     """精确版本只读；未到期与已到期但未保存的事实分别表达。"""
     if target > research_cutoff or offset < 0 or not 1 <= limit <= 100:
         raise ValueError("目标日、截止日或分页参数无效")
-    _, _, revision, calendar = _load_calendar(research_cutoff)
+    _, _, official_revision_chain, calendar = _load_calendar(research_cutoff)
     if target not in calendar:
         raise ResearchEntryError("TARGET_NOT_TRADING_SESSION", "目标日不在官方日历中")
+    rule_calendar_revision = resolve_pg_history_window(
+        target.isoformat(), d1_history_session_count
+    )[2]
+    if not forward_calendar_revision_compatible(
+        target,
+        target,
+        rule_revision=rule_calendar_revision,
+        path_revision=rule_calendar_revision,
+        official_revision_chain=official_revision_chain,
+    ):
+        raise ResearchEntryError(
+            "COHORT_RULE_CALENDAR_REVISION_INCOMPATIBLE",
+            "目标日规则窗口日历修订与官方截止日历不兼容",
+        )
+    # 输出路径依赖显式研究截止的官方年度链；规则事实仍锁定其T0 D1窗口链。
     index = calendar.index(target) + horizon
     endpoint_day = calendar[index] if index < len(calendar) else None
     due = endpoint_day is not None and endpoint_day <= research_cutoff
@@ -229,7 +254,7 @@ def read_persisted_cohort(
         history_session_count=history_session_count,
         d1_history_session_count=d1_history_session_count,
         event_window_start=event_window_start,
-        calendar_revision=revision,
+        calendar_revision=rule_calendar_revision,
         horizon=horizon,
         research_cutoff=research_cutoff,
         rps_board_kind=rps_board_kind,
@@ -349,7 +374,7 @@ def read_persisted_cohort(
                 source_capture_id=source_capture_id,
                 symbol=symbol,
                 d1_history_session_count=d1_history_session_count,
-                calendar_revision=revision,
+                calendar_revision=rule_calendar_revision,
                 event_window_start=event_window_start,
             )
             if (
@@ -461,6 +486,8 @@ def read_persisted_cohort(
         "scope": "NON_PIT_EXPLORATORY",
         "target_session": target.isoformat(),
         "research_cutoff": research_cutoff.isoformat(),
+        "calendar_revision": official_revision_chain,
+        "rule_calendar_revision": rule_calendar_revision,
         "rule": rule,
         "horizon": horizon,
         "endpoint_session": endpoint_day.isoformat() if endpoint_day else None,
@@ -537,13 +564,35 @@ def compare_persisted_cohorts(
     _, _, revision, calendar = _load_calendar(research_cutoff)
     if before not in calendar or after not in calendar:
         raise ValueError("跨日对照必须是官方会话")
+    before_rule_revision = resolve_pg_history_window(
+        before.isoformat(), d1_history_session_count
+    )[2]
+    after_rule_revision = resolve_pg_history_window(
+        after.isoformat(), d1_history_session_count
+    )[2]
+    if any(
+        not forward_calendar_revision_compatible(
+            session,
+            session,
+            rule_revision=rule_revision,
+            path_revision=rule_revision,
+            official_revision_chain=revision,
+        )
+        for session, rule_revision in (
+            (before, before_rule_revision),
+            (after, after_rule_revision),
+        )
+    ):
+        raise ResearchEntryError(
+            "COHORT_RULE_CALENDAR_REVISION_INCOMPATIBLE",
+            "跨日规则窗口修订与官方截止日历链不兼容",
+        )
     common = dict(
         config=config,
         source_capture_id=source_capture_id,
         profile_revision=profile_revision,
         history_session_count=history_session_count,
         d1_history_session_count=d1_history_session_count,
-        calendar_revision=revision,
         rule=rule,
         horizon=1,
         research_cutoff=research_cutoff,
@@ -563,12 +612,14 @@ def compare_persisted_cohorts(
         left = research_facts._read_research_rows_cursor(
             cursor,
             target=before,
+            calendar_revision=before_rule_revision,
             event_window_start=before_event_window_start,
             **cursor_arguments,
         )
         right = research_facts._read_research_rows_cursor(
             cursor,
             target=after,
+            calendar_revision=after_rule_revision,
             event_window_start=after_event_window_start,
             **cursor_arguments,
         )

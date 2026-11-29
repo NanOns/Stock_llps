@@ -863,7 +863,7 @@ def produce_formal_structure_first_events_for_t0(
                     observation_id,
                     t0_session,
                     observation["entity_id"],
-                    observation_episode_id,
+                    str(episode["episode_id"]),
                     horizon,
                     result["first_exit_type"],
                     result["first_exit_session"],

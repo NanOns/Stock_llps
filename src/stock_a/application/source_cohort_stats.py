@@ -2,8 +2,12 @@
 
 from fractions import Fraction
 
+from stock_a.application.research_window import resolve_pg_history_window
 from stock_a.application.source_persisted_research import summarize_cohort_rows
 from stock_a.research.entry_context.sessions import _load_calendar
+from stock_a.research.source_forward_path import (
+    forward_calendar_revision_compatible,
+)
 from stock_a.storage.postgres.research_facts import (
     PATH_VERSION,
     RULE_VERSION,
@@ -23,8 +27,6 @@ def persist_cohort_stats(
     expected_rules=None,
 ):
     """在单事务内读取完整规则并保存六组typed统计；不读取来源文件。"""
-    if target > research_cutoff:
-        raise ValueError("目标日不得晚于研究截止日")
     _, _, revision, calendar = _load_calendar(research_cutoff)
     if target not in calendar:
         raise ValueError("目标日不在官方日历中")
@@ -34,15 +36,16 @@ def persist_cohort_stats(
     if not target_rules:
         raise ValueError("选定Cohort统计规则集合不能为空")
     with _transaction(config, write=True, statement_timeout_ms=30000) as (_, cursor, _):
+        # Rule输入按T0的D1窗口修订读取；聚合结果本身绑定显式研究截止的年度日历链。
         cursor.execute(
             """SELECT rule_id,profile_revision,history_session_count,d1_history_session_count,
-                      event_window_start,count(*),count(DISTINCT source_symbol)
+                      event_window_start,calendar_revision,count(*),
+                      count(DISTINCT source_symbol)
                FROM source_rule_evaluations
                WHERE target_session=%s AND source_capture_id=%s
-                 AND rule_version=%s AND calendar_revision=%s
-                 AND rule_id=ANY(%s)
-               GROUP BY 1,2,3,4,5 ORDER BY 1,2,3,4,5""",
-            (target, source_capture_id, RULE_VERSION, revision, list(target_rules)),
+                 AND rule_version=%s AND rule_id=ANY(%s)
+               GROUP BY 1,2,3,4,5,6 ORDER BY 1,2,3,4,5,6""",
+            (target, source_capture_id, RULE_VERSION, list(target_rules)),
         )
         keys = cursor.fetchall()
         if not keys:
@@ -60,11 +63,26 @@ def persist_cohort_stats(
             history,
             d1_history,
             window,
+            rule_calendar_revision,
             count,
             distinct,
         ) in keys:
             if count != distinct:
                 raise ValueError("规则代码不唯一")
+            expected_rule_revision = resolve_pg_history_window(
+                target.isoformat(), d1_history
+            )[2]
+            if (
+                rule_calendar_revision != expected_rule_revision
+                or not forward_calendar_revision_compatible(
+                    target,
+                    target,
+                    rule_revision=rule_calendar_revision,
+                    path_revision=rule_calendar_revision,
+                    official_revision_chain=revision,
+                )
+            ):
+                raise ValueError("Cohort规则日历修订与T0窗口或官方截止日历链不兼容")
             cursor.execute(
                 """SELECT count(*),count(DISTINCT source_symbol) FROM source_raw_daily
                    WHERE session_date=%s AND source_capture_id=%s
@@ -92,7 +110,7 @@ def persist_cohort_stats(
                     history,
                     d1_history,
                     window,
-                    revision,
+                    rule_calendar_revision,
                 ),
             )
             if cursor.fetchone()[0]:
@@ -108,7 +126,7 @@ def persist_cohort_stats(
                     history_session_count=history,
                     d1_history_session_count=d1_history,
                     event_window_start=window,
-                    calendar_revision=revision,
+                    calendar_revision=rule_calendar_revision,
                     rule=rule,
                     horizon=horizon,
                     research_cutoff=research_cutoff,

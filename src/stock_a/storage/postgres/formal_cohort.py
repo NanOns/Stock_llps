@@ -7,6 +7,18 @@ from fractions import Fraction
 from statistics import median
 from typing import Any, Mapping, Sequence
 
+from stock_a.domain.formal_cohort_registration import (
+    ObservationBusinessKey,
+    PriorEnrollment,
+    RegistrationCandidate,
+    build_observation_key_manifest,
+    d0_admission_observation_subkey,
+    d0_parent_detail_observation_subkey,
+    d2_cohort_episode_keys,
+    resolve_enrollment_transition,
+    resolve_event_enrollment_transition,
+    resolve_primary_enrollment_transition,
+)
 from stock_a.storage.postgres.source_raw import _transaction
 
 FORMAL_STOCK_RULES = (
@@ -131,7 +143,7 @@ def _formal_cohort_output_status_in_cursor(
            JOIN stock.data_jobs j ON j.job_id=p.job_id
            WHERE p.target_session=%s
              AND p.business_table=ANY(%s::text[])
-             AND p.stage_code LIKE 'FORMAL_COHORT:%'
+             AND p.stage_code LIKE 'FORMAL_COHORT:%%'
              AND NOT (p.status='NO_CHANGE' AND p.completed_at IS NULL
                       AND p.expected_rows IS NULL)
            ORDER BY p.stage_code,p.business_table,
@@ -663,6 +675,2032 @@ def persist_formal_cohort_day(
         "inserted_observations": obs_count,
         "status": "PERSISTED",
     }
+
+
+def read_formal_cohort_observation_manifest(
+    config: Mapping[str, Any],
+    *,
+    target_session: date,
+    research_cutoff: date,
+    rule_ids: Sequence[str],
+    expected_eval_keys_by_rule: Mapping[str, Sequence[tuple[str, str, str]] | None],
+    calendar_id: str,
+    calendar_revision: str,
+    d2_rule_identity: str,
+    previous_session: date | None,
+    time_lane: str = "H",
+) -> dict[str, Any]:
+    """独立从已验证Eval、typed事件与Enrollment历史重建Observation键并PG读回。
+
+    `expected_eval_keys_by_rule`由Coordinator独立从完整证券名录/TDX roster重建；
+    每个键的形式为`(rule_id, entity_type, entity_id)`，`None`代表该规则分母未闭合。
+    本函数不读取Producer返回的manifest，也不以当前Observation行构造expected候选。
+    """
+    from stock_a.domain.formal_cohort_registration import (
+        ObservationBusinessKey,
+        PriorEnrollment,
+        RegistrationCandidate,
+        build_observation_key_manifest,
+        d0_admission_observation_subkey,
+        d0_parent_detail_observation_subkey,
+        d2_cohort_episode_keys,
+        resolve_enrollment_transition,
+        resolve_event_enrollment_transition,
+    )
+
+    if (
+        type(target_session) is not date
+        or type(research_cutoff) is not date
+        or target_session > research_cutoff
+        or time_lane not in {"H", "L", "LATE"}
+        or not isinstance(calendar_id, str)
+        or not calendar_id
+        or not isinstance(calendar_revision, str)
+        or not calendar_revision
+        or not isinstance(rule_ids, Sequence)
+        or isinstance(rule_ids, (str, bytes))
+        or not rule_ids
+        or any(rule not in ALL_FORMAL_COHORT_RULES for rule in rule_ids)
+        or len(set(rule_ids)) != len(rule_ids)
+        or not isinstance(expected_eval_keys_by_rule, Mapping)
+        or set(expected_eval_keys_by_rule) != set(rule_ids)
+    ):
+        raise ValueError("FORMAL_COHORT_OBSERVATION_ORACLE_SCOPE_INVALID")
+    rules = tuple(sorted(rule_ids))
+    result_by_rule: dict[str, dict[str, Any]] = {
+        rule: {
+            "status": "NOT_COMPUTED",
+            "reason_codes": [],
+            "expected_keys": (),
+            "actual_keys": (),
+            "expected_descriptors": (),
+        }
+        for rule in rules
+    }
+
+    def block(rule_id: str, reason: str, *, status: str = "NOT_COMPUTED") -> None:
+        if rule_id not in result_by_rule:
+            return
+        current = result_by_rule[rule_id]
+        if current["status"] == "AVAILABLE":
+            current["status"] = status
+        elif current["status"] == "NOT_COMPUTED" and status == "INCOMPLETE":
+            current["status"] = "INCOMPLETE"
+        current["reason_codes"] = sorted(set(current["reason_codes"]) | {reason})
+
+    with _transaction(config, write=False, statement_timeout_ms=30000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
+        cursor.execute(
+            """SELECT rule_id,entity_type,entity_id,source_symbol,state,
+                      universe_status,reasons
+               FROM stock.formal_cohort_evaluations
+               WHERE target_session=%s AND rule_id=ANY(%s::text[])
+               ORDER BY rule_id,entity_type,entity_id""",
+            (target_session, list(rules)),
+        )
+        eval_rows_by_rule: dict[str, list[tuple[Any, ...]]] = {
+            rule: [] for rule in rules
+        }
+        actual_eval_keys: dict[str, set[tuple[str, str, str]]] = {
+            rule: set() for rule in rules
+        }
+        for (
+            rule_id,
+            entity_type,
+            entity_id,
+            symbol,
+            state,
+            universe_status,
+            reasons,
+        ) in cursor.fetchall():
+            rule_id = str(rule_id)
+            eval_rows_by_rule[rule_id].append(
+                (
+                    rule_id,
+                    str(entity_type),
+                    str(entity_id),
+                    str(symbol) if symbol is not None else None,
+                    str(state),
+                    str(universe_status),
+                    tuple(reasons or ()),
+                )
+            )
+            actual_eval_keys[rule_id].add((rule_id, str(entity_type), str(entity_id)))
+
+        eval_scope_valid: set[str] = set()
+        for rule_id in rules:
+            expected = expected_eval_keys_by_rule.get(rule_id)
+            if expected is None:
+                block(rule_id, "FORMAL_COHORT_EVALUATION_DENOMINATOR_NOT_CLOSED")
+                continue
+            expected_set = set(expected)
+            if (
+                any(
+                    not isinstance(key, tuple)
+                    or len(key) != 3
+                    or key[0] != rule_id
+                    or any(not isinstance(value, str) or not value for value in key)
+                    for key in expected_set
+                )
+                or actual_eval_keys[rule_id] != expected_set
+            ):
+                block(
+                    rule_id,
+                    "FORMAL_COHORT_EVALUATION_KEYSET_MISMATCH",
+                    status="INCOMPLETE",
+                )
+                continue
+            if any(
+                row[4] not in {"TRUE", "FALSE", "UNKNOWN"}
+                for row in eval_rows_by_rule[rule_id]
+            ):
+                block(
+                    rule_id,
+                    "FORMAL_COHORT_EVALUATION_STATE_INVALID",
+                    status="INCOMPLETE",
+                )
+                continue
+            eval_scope_valid.add(rule_id)
+            result_by_rule[rule_id]["status"] = "AVAILABLE"
+
+        previous_state_by_key: dict[tuple[str, str, str], str | None] = {}
+        previous_eval_rules: set[str] = set()
+        cursor.execute(
+            """SELECT DISTINCT ON (rule_id,entity_type,entity_id)
+                      rule_id,entity_type,entity_id,state,target_session
+               FROM stock.formal_cohort_evaluations
+               WHERE target_session<%s AND rule_id=ANY(%s::text[])
+               ORDER BY rule_id,entity_type,entity_id,target_session DESC""",
+            (target_session, list(rules)),
+        )
+        for rule_id, entity_type, entity_id, state, state_day in cursor.fetchall():
+            if previous_session is not None and state_day == previous_session:
+                previous_eval_rules.add(str(rule_id))
+            previous_state_by_key[(str(rule_id), str(entity_type), str(entity_id))] = (
+                str(state)
+                if previous_session is not None and state_day == previous_session
+                else "UNKNOWN"
+            )
+        for rule_id in previous_eval_rules:
+            previous_status, previous_reason = _formal_cohort_output_status_in_cursor(
+                cursor,
+                target_session=previous_session,
+                rule_id=rule_id,
+            )
+            if previous_status != "AVAILABLE":
+                block(
+                    rule_id,
+                    f"PRIOR_EVALUATION_SLICE_NOT_COMPLETE:{previous_reason or 'UNKNOWN'}",
+                )
+
+        cursor.execute(
+            """WITH latest AS (
+                   SELECT DISTINCT ON (rule_id,entity_type,entity_id,observation_sub_key)
+                          id,t0_session,time_lane,rule_id,entity_type,entity_id,
+                          observation_sub_key,enrollment_kind,episode_id,event_id,
+                          linked_anchor_id,source_symbol
+                   FROM stock.formal_research_observations
+                   WHERE t0_session<%s AND time_lane=%s AND rule_id=ANY(%s::text[])
+                   ORDER BY rule_id,entity_type,entity_id,observation_sub_key,t0_session DESC
+               ), roots AS (
+                   SELECT DISTINCT ON (rule_id,entity_type,entity_id,observation_sub_key)
+                          id,t0_session,time_lane,rule_id,entity_type,entity_id,
+                          observation_sub_key
+                   FROM stock.formal_research_observations
+                   WHERE t0_session<%s AND time_lane=%s AND rule_id=ANY(%s::text[])
+                     AND enrollment_kind IN ('ENTRY','REENTRY','FIRST_OBSERVED_LEFT_CENSORED')
+                   ORDER BY rule_id,entity_type,entity_id,observation_sub_key,t0_session DESC
+               )
+               SELECT l.id,l.t0_session,l.time_lane,l.rule_id,l.entity_type,l.entity_id,
+                      l.observation_sub_key,l.enrollment_kind,r.id,r.t0_session,
+                      l.episode_id,l.event_id,l.linked_anchor_id,l.source_symbol
+               FROM latest l LEFT JOIN roots r
+                 USING (rule_id,entity_type,entity_id,observation_sub_key)
+               ORDER BY l.rule_id,l.entity_type,l.entity_id,l.observation_sub_key""",
+            (
+                target_session,
+                time_lane,
+                list(rules),
+                target_session,
+                time_lane,
+                list(rules),
+            ),
+        )
+        prior_by_key: dict[tuple[str, str, str, str], PriorEnrollment] = {}
+        prior_episode_by_rule: dict[tuple[str, str, str, str], set[int]] = {}
+        prior_episode_roots: dict[tuple[str, str, str], set[int]] = {}
+        for row in cursor.fetchall():
+            (
+                observation_id,
+                prior_day,
+                prior_lane,
+                rule_id,
+                entity_type,
+                entity_id,
+                subkey,
+                enrollment_kind,
+                root_id,
+                root_day,
+                episode_id,
+                event_id,
+                anchor_id,
+                source_symbol,
+            ) = row
+            key = ObservationBusinessKey(
+                prior_day,
+                str(prior_lane),
+                str(rule_id),
+                str(entity_type),
+                str(entity_id),
+                str(subkey),
+            )
+            root_key = (
+                ObservationBusinessKey(
+                    root_day,
+                    str(prior_lane),
+                    str(rule_id),
+                    str(entity_type),
+                    str(entity_id),
+                    str(subkey),
+                )
+                if root_id is not None and root_day is not None
+                else None
+            )
+            prior = PriorEnrollment(
+                observation_id=int(observation_id),
+                key=key,
+                enrollment_kind=str(enrollment_kind),
+                root_observation_id=int(root_id) if root_id is not None else None,
+                root_key=root_key,
+                episode_id=str(episode_id) if episode_id is not None else None,
+                event_id=str(event_id) if event_id is not None else None,
+                linked_anchor_id=str(anchor_id) if anchor_id is not None else None,
+                source_symbol=str(source_symbol) if source_symbol is not None else None,
+            )
+            prior_by_key[
+                (str(rule_id), str(entity_type), str(entity_id), str(subkey))
+            ] = prior
+            if prior.root_observation_id is not None and prior.episode_id is not None:
+                prior_episode_by_rule.setdefault(
+                    (str(rule_id), str(entity_type), str(entity_id), prior.episode_id),
+                    set(),
+                ).add(prior.root_observation_id)
+                prior_episode_roots.setdefault(
+                    (str(entity_type), str(entity_id), prior.episode_id), set()
+                ).add(prior.root_observation_id)
+
+        root_by_rule_episode = {
+            key: next(iter(root_ids))
+            for key, root_ids in prior_episode_by_rule.items()
+            if len(root_ids) == 1
+        }
+        root_by_episode = {
+            key: next(iter(root_ids))
+            for key, root_ids in prior_episode_roots.items()
+            if len(root_ids) == 1
+        }
+
+        candidate_inputs: dict[str, set[str]] = {rule: set() for rule in rules}
+        source_candidates_by_rule: dict[str, list[dict[str, Any]]] = {
+            rule: [] for rule in rules
+        }
+
+        def rule_block(rule_id: str, reason: str, status: str = "NOT_COMPUTED") -> None:
+            block(rule_id, reason, status=status)
+
+        d2_required_rules = set(rules) & {
+            "STOCK_WARM",
+            "STOCK_CONFIRMED",
+            "STOCK_D0_STRONG_PULLBACK",
+            "STOCK_D0_TREND_CONTINUE",
+        }
+        d2_day_complete = False
+        if d2_required_rules:
+            from stock_a.storage.postgres.data_jobs import (
+                check_d2_lifecycle_day_completion_in_cursor,
+            )
+
+            completion = check_d2_lifecycle_day_completion_in_cursor(
+                cursor,
+                target_session=target_session,
+                calendar_id=calendar_id,
+                rule_identity=d2_rule_identity,
+            )
+            d2_day_complete = bool(completion.get("is_complete"))
+            if not d2_day_complete:
+                for rule_id in d2_required_rules:
+                    rule_block(
+                        rule_id,
+                        completion.get("reason") or "D2_LIFECYCLE_NOT_COMPLETE",
+                    )
+
+        seed_complete = False
+        if "STOCK_SEED" in rules:
+            cursor.execute(
+                """SELECT p.expected_rows,p.verified_rows,p.status,p.completed_at
+                   FROM stock.data_job_progress p
+                   JOIN stock.data_jobs j ON j.job_id=p.job_id
+                   WHERE p.target_session=%s
+                     AND p.business_table='stock.source_pool_seed_day_facts'
+                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                     AND p.completed_at IS NOT NULL
+                   ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                   LIMIT 1""",
+                (target_session,),
+            )
+            seed_progress = cursor.fetchone()
+            if (
+                seed_progress is not None
+                and seed_progress[0] is not None
+                and int(seed_progress[0]) == int(seed_progress[1] or -1)
+            ):
+                cursor.execute(
+                    """SELECT count(*) FROM stock.source_pool_seed_day_facts
+                       WHERE target_session=%s
+                         AND producer_version='SOURCE_POOL_SEED_CORE_PROFILE_R2'""",
+                    (target_session,),
+                )
+                seed_complete = int(cursor.fetchone()[0] or 0) == int(seed_progress[0])
+            if not seed_complete:
+                rule_block("STOCK_SEED", "SOURCE_POOL_SEED_SCOPE_NOT_COMPLETE")
+
+        d0_rules = set(rules) & {
+            "STOCK_D0_LAUNCH_CONFIRM",
+            "STOCK_D0_RECOVERY_TURN",
+            "STOCK_D0_STRONG_PULLBACK",
+            "STOCK_D0_TREND_CONTINUE",
+        }
+        admission_capture_id: int | None = None
+        admission_rows: list[tuple[Any, ...]] = []
+        admission_complete = False
+        if d0_rules:
+            cursor.execute(
+                """SELECT p.source_capture_id,p.expected_rows,p.verified_rows
+                   FROM stock.data_job_progress p
+                   JOIN stock.data_jobs j ON j.job_id=p.job_id
+                   WHERE p.target_session=%s
+                     AND p.business_table='stock.source_d0_formal_admission_day_facts'
+                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                     AND p.completed_at IS NOT NULL
+                     AND p.source_capture_id IS NOT NULL
+                     AND p.expected_rows IS NOT NULL
+                     AND p.verified_rows=p.expected_rows
+                   ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                   LIMIT 1""",
+                (target_session,),
+            )
+            admission_progress = cursor.fetchone()
+            if admission_progress is not None:
+                candidate_capture = int(admission_progress[0])
+                cursor.execute(
+                    """SELECT count(*) FROM stock.source_d0_formal_admission_day_facts
+                       WHERE target_session=%s AND source_capture_id=%s
+                         AND scenario IN ('LAUNCH_CONFIRM','RECOVERY_TURN')""",
+                    (target_session, candidate_capture),
+                )
+                admission_complete = int(cursor.fetchone()[0] or 0) == int(
+                    admission_progress[1]
+                )
+                if admission_complete:
+                    admission_capture_id = candidate_capture
+                    cursor.execute(
+                        """SELECT source_symbol,scenario,raw_state,admission_status,
+                                  admission_reason,event_id,linked_anchor_id,
+                                  failure_level_numerator,failure_level_denominator,
+                                  failure_coordinate,prior_episode_id
+                           FROM stock.source_d0_formal_admission_day_facts
+                           WHERE target_session=%s AND source_capture_id=%s
+                           ORDER BY source_symbol,scenario,event_id""",
+                        (target_session, candidate_capture),
+                    )
+                    admission_rows = cursor.fetchall()
+            if not admission_complete:
+                for rule_id in d0_rules:
+                    rule_block(rule_id, "D0_FORMAL_ADMISSION_SCOPE_NOT_COMPLETE")
+
+        pb_cont_rules = set(rules) & {
+            "STOCK_D0_STRONG_PULLBACK",
+            "STOCK_D0_TREND_CONTINUE",
+        }
+        pb_cont_scenario_by_key: dict[tuple[str, str], tuple[str, str | None]] = {}
+        pb_cont_admission_by_key: dict[tuple[str, str], tuple[Any, ...]] = {}
+        if pb_cont_rules:
+            pb_cont_seed_symbols: list[str] = []
+            pb_cont_roster_complete = False
+            cursor.execute(
+                """SELECT p.expected_rows,p.verified_rows,p.status,p.completed_at
+                   FROM stock.data_job_progress p
+                   JOIN stock.data_jobs j ON j.job_id=p.job_id
+                   WHERE p.target_session=%s
+                     AND p.business_table='stock.source_pool_seed_day_facts'
+                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                     AND p.completed_at IS NOT NULL
+                   ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                   LIMIT 1""",
+                (target_session,),
+            )
+            pb_seed_progress = cursor.fetchone()
+            if (
+                pb_seed_progress is not None
+                and pb_seed_progress[0] is not None
+                and int(pb_seed_progress[0]) == int(pb_seed_progress[1] or -1)
+                and pb_seed_progress[3] is not None
+            ):
+                cursor.execute(
+                    """SELECT source_symbol FROM stock.source_pool_seed_day_facts
+                       WHERE target_session=%s
+                         AND producer_version='SOURCE_POOL_SEED_CORE_PROFILE_R2'
+                       ORDER BY source_symbol""",
+                    (target_session,),
+                )
+                pb_cont_seed_symbols = [str(row[0]) for row in cursor.fetchall()]
+                pb_cont_roster_complete = len(pb_cont_seed_symbols) == int(
+                    pb_seed_progress[0]
+                ) and len(set(pb_cont_seed_symbols)) == len(pb_cont_seed_symbols)
+            cursor.execute(
+                """SELECT p.source_capture_id,p.expected_rows,p.verified_rows,
+                          p.completed_at
+                   FROM stock.data_job_progress p
+                   JOIN stock.data_jobs j ON j.job_id=p.job_id
+                   WHERE p.target_session=%s
+                     AND p.stage_code='STATIC_RESEARCH'
+                     AND p.business_table='stock.source_d0_scenario_day_facts'
+                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                     AND p.source_capture_id IS NOT NULL
+                     AND p.expected_rows IS NOT NULL
+                     AND p.verified_rows=p.expected_rows
+                     AND p.completed_at IS NOT NULL
+                   ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                   LIMIT 1""",
+                (target_session,),
+            )
+            pb_scenario_progress = cursor.fetchone()
+            pb_scenario_capture_id = (
+                int(pb_scenario_progress[0])
+                if pb_scenario_progress is not None
+                and type(pb_scenario_progress[0]) is int
+                and pb_scenario_progress[0] > 0
+                else None
+            )
+            pb_scenario_expected_rows = (
+                int(pb_scenario_progress[1])
+                if pb_scenario_progress is not None
+                and pb_scenario_progress[1] is not None
+                else None
+            )
+            pb_scenario_progress_complete = False
+            if (
+                pb_scenario_capture_id is not None
+                and pb_scenario_expected_rows is not None
+                and pb_scenario_progress[2] is not None
+                and int(pb_scenario_progress[2]) == pb_scenario_expected_rows
+                and pb_scenario_progress[3] is not None
+                and pb_cont_roster_complete
+            ):
+                cursor.execute(
+                    """SELECT count(*) FROM stock.source_d0_scenario_day_facts
+                       WHERE target_session=%s AND source_capture_id=%s""",
+                    (target_session, pb_scenario_capture_id),
+                )
+                pb_total_scenario_rows = int(cursor.fetchone()[0] or 0)
+                cursor.execute(
+                    """SELECT provider,range_start_session,range_end_session,
+                              price_coordinates,source_time_quality,source_clock_role,
+                              source_available_at,unit_contract_version
+                       FROM stock.source_captures
+                       WHERE capture_id=%s AND range_end_session<=%s""",
+                    (pb_scenario_capture_id, research_cutoff),
+                )
+                pb_capture = cursor.fetchone()
+                cursor.execute(
+                    """SELECT id,source_symbol,scenario,source_count,
+                              source_capture_id,scenario_state,scenario_reason,
+                              source_time_quality,source_clock_role,
+                              source_available_at,price_coordinate,calendar_id,
+                              calendar_revision,research_mode
+                       FROM stock.source_d0_scenario_day_facts
+                       WHERE target_session=%s AND source_capture_id=%s
+                         AND scenario IN ('STRONG_PULLBACK','TREND_CONTINUE')
+                       ORDER BY source_symbol,scenario""",
+                    (target_session, pb_scenario_capture_id),
+                )
+                pb_scenario_rows = cursor.fetchall()
+                actual_pb_keys = {
+                    (str(row[1]), str(row[2])) for row in pb_scenario_rows
+                }
+                expected_pb_keys = {
+                    (symbol, scenario)
+                    for symbol in pb_cont_seed_symbols
+                    for scenario in ("STRONG_PULLBACK", "TREND_CONTINUE")
+                }
+                pb_scenario_progress_complete = bool(
+                    pb_capture is not None
+                    and pb_capture[0] == "BAOSTOCK"
+                    and pb_capture[1] is not None
+                    and pb_capture[1] <= target_session
+                    and pb_capture[2] is not None
+                    and pb_capture[2] >= target_session
+                    and set(pb_capture[3] or ())
+                    == {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
+                    and pb_capture[4] == "NON_PIT_OBSERVED"
+                    and pb_capture[5] == "BAOSTOCK_QUERY_CAPTURED_NON_PIT"
+                    and pb_capture[6] is None
+                    and bool(pb_capture[7])
+                    and pb_total_scenario_rows == pb_scenario_expected_rows
+                    and len(actual_pb_keys) == len(pb_scenario_rows)
+                    and actual_pb_keys == expected_pb_keys
+                    and all(
+                        row[2] in {"STRONG_PULLBACK", "TREND_CONTINUE"}
+                        and type(row[4]) is int
+                        and row[4] == pb_scenario_capture_id
+                        and int(row[3]) == len(pb_cont_seed_symbols)
+                        and row[5] in {"TRUE", "FALSE", "UNKNOWN"}
+                        and row[7] == "NON_PIT_OBSERVED"
+                        and row[8] == "BAOSTOCK_QUERY_CAPTURED_NON_PIT"
+                        and row[9] is None
+                        and row[10] == "FORWARD_ADJUSTED"
+                        and row[11] == calendar_id
+                        and row[12] == calendar_revision
+                        and row[13] == "NON_PIT_EXPLORATORY"
+                        for row in pb_scenario_rows
+                    )
+                )
+            if not pb_scenario_progress_complete:
+                for rule_id in pb_cont_rules:
+                    rule_block(rule_id, "PB_CONT_SCENARIO_SOURCE_PROGRESS_NOT_COMPLETE")
+            elif not d2_day_complete:
+                for rule_id in pb_cont_rules:
+                    rule_block(rule_id, "D2_PARENT_PEAK_SCOPE_NOT_COMPLETE")
+            elif not pb_cont_roster_complete:
+                for rule_id in pb_cont_rules:
+                    rule_block(rule_id, "PB_CONT_SEED_ROSTER_NOT_COMPLETE")
+            else:
+                raw_id_by_scenario_key = {
+                    (str(row[1]), str(row[2])): int(row[0]) for row in pb_scenario_rows
+                }
+                pb_scenario_state_by_key = {
+                    (str(row[1]), str(row[2])): (
+                        str(row[5]),
+                        str(row[6]) if row[6] is not None else None,
+                    )
+                    for row in pb_scenario_rows
+                }
+                cursor.execute(
+                    """SELECT raw_fact_id,source_symbol,scenario,source_capture_id,
+                              raw_state,admission_status,admission_reason,event_id,
+                              linked_anchor_id,failure_level_numerator,
+                              failure_level_denominator,failure_coordinate,
+                              prior_episode_id
+                       FROM stock.source_d0_formal_admission_day_facts
+                       WHERE target_session=%s AND source_capture_id=%s
+                         AND scenario IN ('STRONG_PULLBACK','TREND_CONTINUE')
+                       ORDER BY source_symbol,scenario""",
+                    (target_session, pb_scenario_capture_id),
+                )
+                pb_formal_rows = cursor.fetchall()
+                expected_admission_keys = {
+                    (raw_id_by_scenario_key[key], key[0], key[1])
+                    for key in raw_id_by_scenario_key
+                }
+                actual_admission_keys = {
+                    (int(row[0]), str(row[1]), str(row[2])) for row in pb_formal_rows
+                }
+                pb_admission_scope_complete = (
+                    len(actual_admission_keys) == len(pb_formal_rows)
+                    and actual_admission_keys == expected_admission_keys
+                    and all(
+                        row[3] == pb_scenario_capture_id
+                        and row[4]
+                        == pb_scenario_state_by_key[(str(row[1]), str(row[2]))][0]
+                        and (
+                            row[4] == "TRUE"
+                            and row[5] in {"READY", "BLOCKED", "NOT_READY"}
+                            or row[4] == "FALSE"
+                            and row[5] == "NOT_REQUIRED"
+                            or row[4] == "UNKNOWN"
+                            and row[5] == "NOT_READY"
+                        )
+                        for row in pb_formal_rows
+                    )
+                )
+                if not pb_admission_scope_complete:
+                    for rule_id in pb_cont_rules:
+                        rule_block(
+                            rule_id, "PB_CONT_FORMAL_ADMISSION_KEYSET_NOT_CLOSED"
+                        )
+                else:
+                    for row in pb_formal_rows:
+                        key = (str(row[1]), str(row[2]))
+                        pb_cont_scenario_by_key[key] = pb_scenario_state_by_key[key]
+                        pb_cont_admission_by_key[key] = (
+                            row[1],
+                            row[2],
+                            row[4],
+                            row[5],
+                            row[6],
+                            row[7],
+                            row[8],
+                            row[9],
+                            row[10],
+                            row[11],
+                            row[12],
+                        )
+
+        d2_states_by_symbol: dict[str, list[tuple[Any, ...]]] = {}
+        d2_meta_by_id: dict[str, tuple[Any, ...]] = {}
+        if d2_day_complete and d2_required_rules:
+            cursor.execute(
+                """SELECT entity_id,episode_id,effective_eligibility_value,
+                          effective_eligibility_quality,effective_bucket,display_maturity,
+                          tracking,exit_ordinal,exit_reason,validity_value,
+                          validity_quality,health_quality
+                   FROM stock.d2_episode_day_states
+                   WHERE session_date=%s AND entity_type='STOCK'
+                     AND calendar_id=%s AND rule_identity=%s
+                   ORDER BY entity_id,episode_id""",
+                (target_session, calendar_id, d2_rule_identity),
+            )
+            episode_rows = cursor.fetchall()
+            episode_ids: set[str] = set()
+            for row in episode_rows:
+                symbol = str(row[0]).split(":", 1)[-1]
+                d2_states_by_symbol.setdefault(symbol, []).append(tuple(row))
+                episode_ids.add(str(row[1]))
+            cursor.execute(
+                """SELECT episode_id,entity_id,event_id,parent_episode_id,
+                          linked_anchor_id,birth_session,scenario
+                   FROM stock.d2_episodes
+                   WHERE episode_id=ANY(%s::text[])
+                   ORDER BY episode_id""",
+                (sorted(episode_ids),),
+            )
+            d2_meta_by_id = {str(row[0]): tuple(row) for row in cursor.fetchall()}
+
+        sector_rules = set(rules) & set(FORMAL_SECTOR_RULES)
+        tdx_board_keys: list[tuple[str, str]] = []
+        tdx_roster_complete = not sector_rules
+        if sector_rules:
+            cursor.execute(
+                """SELECT p.industry_snapshot_id,p.concept_snapshot_id,
+                          p.expected_rows,p.verified_rows
+                   FROM stock.data_job_progress p
+                   JOIN stock.data_jobs j ON j.job_id=p.job_id
+                   WHERE p.target_session=%s
+                     AND p.business_table='stock.tdx_sector_members'
+                     AND p.industry_snapshot_id IS NOT NULL
+                     AND p.concept_snapshot_id IS NOT NULL
+                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                     AND p.completed_at IS NOT NULL
+                     AND p.expected_rows IS NOT NULL
+                     AND p.verified_rows=p.expected_rows
+                   ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                   LIMIT 1""",
+                (target_session,),
+            )
+            tdx_progress = cursor.fetchone()
+            if tdx_progress is not None:
+                snapshot_ids = [int(tdx_progress[0]), int(tdx_progress[1])]
+                cursor.execute(
+                    """SELECT snapshot_id,source_kind
+                       FROM stock.tdx_sector_source_snapshots
+                       WHERE snapshot_id=ANY(%s::bigint[])""",
+                    (snapshot_ids,),
+                )
+                snapshot_kinds = {int(row[0]): str(row[1]) for row in cursor.fetchall()}
+                snapshot_pair_valid = snapshot_ids[0] != snapshot_ids[
+                    1
+                ] and snapshot_kinds == {
+                    snapshot_ids[0]: "TDX_TDXHY_CFG",
+                    snapshot_ids[1]: "TDX_INFOHARBOR_BLOCK_DAT",
+                }
+                cursor.execute(
+                    """SELECT count(*) FROM stock.tdx_sector_members m
+                       JOIN stock.tdx_sector_catalog c ON c.id=m.catalog_id
+                       WHERE c.snapshot_id=ANY(%s::bigint[])""",
+                    (snapshot_ids,),
+                )
+                member_rows = int(cursor.fetchone()[0] or 0)
+                if snapshot_pair_valid and member_rows == int(tdx_progress[2]) == int(
+                    tdx_progress[3]
+                ):
+                    cursor.execute(
+                        """SELECT DISTINCT board_kind,board_native_id
+                           FROM stock.tdx_sector_catalog
+                           WHERE snapshot_id=ANY(%s::bigint[])
+                           ORDER BY board_kind,board_native_id""",
+                        (snapshot_ids,),
+                    )
+                    tdx_board_keys = [
+                        (str(row[0]), str(row[1])) for row in cursor.fetchall()
+                    ]
+                    tdx_roster_complete = bool(tdx_board_keys)
+            if not tdx_roster_complete:
+                for rule_id in sector_rules:
+                    block(rule_id, "COMPLETE_TDX_BOARD_CATALOG_NOT_PROVEN")
+
+        def typed_day_complete(table: str, date_column: str) -> bool:
+            if (table, date_column) not in {
+                ("stock.source_pool_seed_day_facts", "target_session"),
+                ("stock.r03_sector_native_day_facts", "trade_date"),
+                ("stock.r03_sector_rotation_board_day_facts", "trade_date"),
+            }:
+                raise ValueError("FORMAL_COHORT_TYPED_COMPLETION_TABLE_INVALID")
+            cursor.execute(
+                """SELECT p.expected_rows,p.verified_rows,p.status,p.completed_at
+                   FROM stock.data_job_progress p
+                   JOIN stock.data_jobs j ON j.job_id=p.job_id
+                   WHERE p.target_session=%s AND p.business_table=%s
+                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                     AND p.completed_at IS NOT NULL
+                   ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                   LIMIT 1""",
+                (target_session, table),
+            )
+            progress = cursor.fetchone()
+            if (
+                progress is None
+                or progress[0] is None
+                or progress[1] is None
+                or int(progress[0]) != int(progress[1])
+                or progress[3] is None
+            ):
+                return False
+            cursor.execute(
+                f"SELECT count(*) FROM {table} WHERE {date_column}=%s",
+                (target_session,),
+            )
+            return int(cursor.fetchone()[0] or 0) == int(progress[0])
+
+        native_complete = (
+            typed_day_complete("stock.r03_sector_native_day_facts", "trade_date")
+            if sector_rules
+            else False
+        )
+        rotation_complete = (
+            typed_day_complete(
+                "stock.r03_sector_rotation_board_day_facts", "trade_date"
+            )
+            if sector_rules
+            else False
+        )
+        for rule_id in sector_rules:
+            if (
+                rule_id in {"SECTOR_PREWATCH", "SECTOR_WARM", "SECTOR_CONFIRMED_RAW"}
+                and not native_complete
+            ):
+                block(rule_id, "R03_NATIVE_FACT_NOT_COMPLETE")
+            if rule_id.startswith("ROTATION_") and not rotation_complete:
+                block(rule_id, "R03_ROTATION_FACT_NOT_COMPLETE")
+
+        detail_rows_by_symbol_scenario: dict[
+            tuple[str, str], list[tuple[Any, ...]]
+        ] = {}
+        if d2_day_complete and d0_rules:
+            cursor.execute(
+                """SELECT source_symbol,scenario,parent_episode_id,peak_event_id,
+                          peak_ordinal_key,raw_state,admission_status,admission_reason,
+                          event_id,linked_anchor_id
+                   FROM stock.d0_parent_scenario_detail_facts
+                   WHERE target_session=%s
+                   ORDER BY source_symbol,scenario,parent_episode_id,peak_ordinal_key""",
+                (target_session,),
+            )
+            for row in cursor.fetchall():
+                detail_rows_by_symbol_scenario.setdefault(
+                    (str(row[0]), str(row[1])), []
+                ).append(tuple(row))
+
+        previous_state_by_key: dict[tuple[str, str, str], str | None] = {}
+        cursor.execute(
+            """SELECT DISTINCT ON (rule_id,entity_type,entity_id)
+                      rule_id,entity_type,entity_id,state,target_session
+               FROM stock.formal_cohort_evaluations
+               WHERE target_session<%s AND rule_id=ANY(%s::text[])
+               ORDER BY rule_id,entity_type,entity_id,target_session DESC""",
+            (target_session, list(rules)),
+        )
+        for rule_id, entity_type, entity_id, state, state_day in cursor.fetchall():
+            previous_state_by_key[(str(rule_id), str(entity_type), str(entity_id))] = (
+                str(state)
+                if previous_session is not None and state_day == previous_session
+                else "UNKNOWN"
+            )
+
+        cursor.execute(
+            """WITH latest AS (
+                   SELECT DISTINCT ON (rule_id,entity_type,entity_id,observation_sub_key)
+                          id,t0_session,time_lane,rule_id,entity_type,entity_id,
+                          observation_sub_key,enrollment_kind,episode_id,event_id,
+                          linked_anchor_id,source_symbol
+                   FROM stock.formal_research_observations
+                   WHERE t0_session<%s AND time_lane=%s AND rule_id=ANY(%s::text[])
+                   ORDER BY rule_id,entity_type,entity_id,observation_sub_key,t0_session DESC
+               ), roots AS (
+                   SELECT DISTINCT ON (rule_id,entity_type,entity_id,observation_sub_key)
+                          id,t0_session,time_lane,rule_id,entity_type,entity_id,
+                          observation_sub_key
+                   FROM stock.formal_research_observations
+                   WHERE t0_session<%s AND time_lane=%s AND rule_id=ANY(%s::text[])
+                     AND enrollment_kind IN ('ENTRY','REENTRY','FIRST_OBSERVED_LEFT_CENSORED')
+                   ORDER BY rule_id,entity_type,entity_id,observation_sub_key,t0_session DESC
+               )
+               SELECT l.id,l.t0_session,l.time_lane,l.rule_id,l.entity_type,l.entity_id,
+                      l.observation_sub_key,l.enrollment_kind,r.id,r.t0_session,
+                      l.episode_id,l.event_id,l.linked_anchor_id,l.source_symbol
+               FROM latest l LEFT JOIN roots r
+                 USING (rule_id,entity_type,entity_id,observation_sub_key)
+               ORDER BY l.rule_id,l.entity_type,l.entity_id,l.observation_sub_key""",
+            (
+                target_session,
+                time_lane,
+                list(rules),
+                target_session,
+                time_lane,
+                list(rules),
+            ),
+        )
+        prior_by_key: dict[tuple[str, str, str, str], PriorEnrollment] = {}
+        prior_by_episode_rule: dict[tuple[str, str, str, str], set[int]] = {}
+        prior_by_episode: dict[tuple[str, str, str], set[int]] = {}
+        active_history_by_entity: dict[tuple[str, str, str], list[PriorEnrollment]] = {}
+        prior_parent_episode_ids: set[str] = set()
+        for row in cursor.fetchall():
+            (
+                observation_id,
+                prior_day,
+                prior_lane,
+                rule_id,
+                entity_type,
+                entity_id,
+                subkey,
+                enrollment_kind,
+                root_id,
+                root_day,
+                episode_id,
+                event_id,
+                anchor_id,
+                source_symbol,
+            ) = row
+            key = ObservationBusinessKey(
+                prior_day,
+                str(prior_lane),
+                str(rule_id),
+                str(entity_type),
+                str(entity_id),
+                str(subkey),
+            )
+            root_key = (
+                ObservationBusinessKey(
+                    root_day,
+                    str(prior_lane),
+                    str(rule_id),
+                    str(entity_type),
+                    str(entity_id),
+                    str(subkey),
+                )
+                if root_id is not None and root_day is not None
+                else None
+            )
+            prior = PriorEnrollment(
+                observation_id=int(observation_id),
+                key=key,
+                enrollment_kind=str(enrollment_kind),
+                root_observation_id=int(root_id) if root_id is not None else None,
+                root_key=root_key,
+                episode_id=str(episode_id) if episode_id is not None else None,
+                event_id=str(event_id) if event_id is not None else None,
+                linked_anchor_id=str(anchor_id) if anchor_id is not None else None,
+                source_symbol=str(source_symbol) if source_symbol is not None else None,
+            )
+            prior_by_key[
+                (str(rule_id), str(entity_type), str(entity_id), str(subkey))
+            ] = prior
+            if prior.root_observation_id is not None:
+                active_history_by_entity.setdefault(
+                    (str(rule_id), str(entity_type), str(entity_id)), []
+                ).append(prior)
+                if prior.episode_id is not None:
+                    prior_by_episode_rule.setdefault(
+                        (
+                            str(rule_id),
+                            str(entity_type),
+                            str(entity_id),
+                            prior.episode_id,
+                        ),
+                        set(),
+                    ).add(prior.root_observation_id)
+                    prior_by_episode.setdefault(
+                        (str(entity_type), str(entity_id), prior.episode_id), set()
+                    ).add(prior.root_observation_id)
+                    prior_parent_episode_ids.add(prior.episode_id)
+        for prior_day, prior_rule in sorted(
+            {
+                (prior.key.t0_session, prior.key.rule_id)
+                for prior in prior_by_key.values()
+            }
+        ):
+            prior_status, prior_reason = _formal_cohort_output_status_in_cursor(
+                cursor,
+                target_session=prior_day,
+                rule_id=prior_rule,
+            )
+            if prior_status != "AVAILABLE":
+                block(
+                    prior_rule,
+                    f"PRIOR_ENROLLMENT_HISTORY_NOT_COMPLETE:{prior_reason or 'UNKNOWN'}",
+                    status="INCOMPLETE",
+                )
+        active_history_by_entity = {
+            entity_key: [
+                prior for prior in histories if prior.enrollment_kind != "EXIT_PROVED"
+            ]
+            for entity_key, histories in active_history_by_entity.items()
+        }
+        root_by_episode_rule = {
+            key: next(iter(ids))
+            for key, ids in prior_by_episode_rule.items()
+            if len(ids) == 1
+        }
+        root_by_episode = {
+            key: next(iter(ids))
+            for key, ids in prior_by_episode.items()
+            if len(ids) == 1
+        }
+        if prior_parent_episode_ids - set(d2_meta_by_id):
+            missing_episode_ids = sorted(prior_parent_episode_ids - set(d2_meta_by_id))
+            cursor.execute(
+                """SELECT episode_id,entity_id,event_id,parent_episode_id,
+                          linked_anchor_id,birth_session,scenario
+                   FROM stock.d2_episodes
+                   WHERE episode_id=ANY(%s::text[])""",
+                (missing_episode_ids,),
+            )
+            d2_meta_by_id.update({str(row[0]): tuple(row) for row in cursor.fetchall()})
+
+        scenario_to_rule = {
+            "LAUNCH_CONFIRM": "STOCK_D0_LAUNCH_CONFIRM",
+            "RECOVERY_TURN": "STOCK_D0_RECOVERY_TURN",
+            "STRONG_PULLBACK": "STOCK_D0_STRONG_PULLBACK",
+            "TREND_CONTINUE": "STOCK_D0_TREND_CONTINUE",
+            "CORE_EARLY": "STOCK_WARM",
+        }
+        source_parent_episode_ids = {
+            str(row[10]) for row in admission_rows if row[10] is not None
+        }
+        source_parent_episode_ids.update(
+            str(row[2])
+            for rows in detail_rows_by_symbol_scenario.values()
+            for row in rows
+            if row[2] is not None
+        )
+        source_parent_episode_ids.update(
+            str(meta[3]) for meta in d2_meta_by_id.values() if meta[3] is not None
+        )
+        scenario_by_episode: dict[str, str] = {}
+        all_episode_ids = sorted(
+            set(d2_meta_by_id) | prior_parent_episode_ids | source_parent_episode_ids
+        )
+        if all_episode_ids:
+            cursor.execute(
+                """SELECT episode_id,scenario FROM stock.d2_episodes
+                   WHERE episode_id=ANY(%s::text[])""",
+                (all_episode_ids,),
+            )
+            scenario_by_episode = {
+                str(episode_id): str(scenario)
+                for episode_id, scenario in cursor.fetchall()
+            }
+
+        def parent_root_for_episode(
+            *, rule_id: str, entity_type: str, entity_id: str, episode_id: Any
+        ) -> int | None:
+            if episode_id is None:
+                return None
+            episode_key = str(episode_id)
+            parent_rule = scenario_to_rule.get(scenario_by_episode.get(episode_key, ""))
+            if parent_rule is not None:
+                found = root_by_episode_rule.get(
+                    (parent_rule, entity_type, entity_id, episode_key)
+                )
+                if found is not None:
+                    return found
+            found = root_by_episode_rule.get(
+                (rule_id, entity_type, entity_id, episode_key)
+            )
+            if found is not None:
+                return found
+            return root_by_episode.get((entity_type, entity_id, episode_key))
+
+        native_state_by_board: dict[tuple[str, str], tuple[Any, ...]] = {}
+        if native_complete and sector_rules:
+            cursor.execute(
+                """SELECT board_kind,board_id,prewatch_raw_state,warm_raw_state,
+                          confirmed_raw_state,prewatch_raw_reason,warm_raw_reason,
+                          confirmed_raw_reason
+                   FROM stock.r03_sector_native_day_facts
+                   WHERE trade_date=%s ORDER BY board_kind,board_id""",
+                (target_session,),
+            )
+            native_state_by_board = {
+                (str(row[0]), str(row[1])): tuple(row) for row in cursor.fetchall()
+            }
+
+        rotation_state_by_board: dict[tuple[str, str], tuple[Any, ...]] = {}
+        rotation_meta_by_id: dict[int, tuple[Any, ...]] = {}
+        rotation_prior_state_by_id: dict[int, tuple[str, bool, str | None]] = {}
+        if rotation_complete and sector_rules:
+            cursor.execute(
+                """SELECT board_kind,board_id,episode_id,rotation_state,reason_code
+                   FROM stock.r03_sector_rotation_board_day_facts
+                   WHERE trade_date=%s ORDER BY board_kind,board_id""",
+                (target_session,),
+            )
+            rotation_state_by_board = {
+                (str(row[0]), str(row[1])): tuple(row) for row in cursor.fetchall()
+            }
+            rotation_ids = sorted(
+                {
+                    int(row[2])
+                    for row in rotation_state_by_board.values()
+                    if row[2] is not None
+                }
+            )
+            if rotation_ids:
+                cursor.execute(
+                    """SELECT id,episode_key,board_kind,board_id,t0_session,
+                              parent_episode_id,left_censored
+                       FROM stock.r03_sector_rotation_episodes
+                       WHERE id=ANY(%s::bigint[]) ORDER BY id""",
+                    (rotation_ids,),
+                )
+                rotation_meta_by_id = {
+                    int(row[0]): tuple(row) for row in cursor.fetchall()
+                }
+            prior_rotation_ids = sorted(
+                {
+                    int(prior.episode_id)
+                    for histories in active_history_by_entity.values()
+                    for prior in histories
+                    if prior.key.rule_id.startswith("ROTATION_")
+                    and prior.episode_id is not None
+                    and prior.episode_id.isascii()
+                    and prior.episode_id.isdecimal()
+                }
+            )
+            if prior_rotation_ids:
+                cursor.execute(
+                    """SELECT episode_id,rotation_state,stale,reason_code
+                       FROM stock.r03_sector_rotation_day_states
+                       WHERE trade_date=%s AND episode_id=ANY(%s::bigint[])
+                       ORDER BY episode_id""",
+                    (target_session, prior_rotation_ids),
+                )
+                rotation_prior_state_by_id = {
+                    int(row[0]): (str(row[1]), bool(row[2]), row[3])
+                    for row in cursor.fetchall()
+                }
+
+        native_state_by_board: dict[tuple[str, str], tuple[Any, ...]] = {}
+        if native_complete and sector_rules:
+            cursor.execute(
+                """SELECT board_kind,board_id,prewatch_raw_state,warm_raw_state,
+                          confirmed_raw_state,prewatch_raw_reason,warm_raw_reason,
+                          confirmed_raw_reason
+                   FROM stock.r03_sector_native_day_facts
+                   WHERE trade_date=%s ORDER BY board_kind,board_id""",
+                (target_session,),
+            )
+            native_state_by_board = {
+                (str(row[0]), str(row[1])): tuple(row) for row in cursor.fetchall()
+            }
+
+        scenario_to_rule = {
+            "LAUNCH_CONFIRM": "STOCK_D0_LAUNCH_CONFIRM",
+            "RECOVERY_TURN": "STOCK_D0_RECOVERY_TURN",
+            "STRONG_PULLBACK": "STOCK_D0_STRONG_PULLBACK",
+            "TREND_CONTINUE": "STOCK_D0_TREND_CONTINUE",
+            "CORE_EARLY": "STOCK_WARM",
+        }
+
+        def parent_root_for_episode(
+            *, rule_id: str, entity_type: str, entity_id: str, episode_id: Any
+        ) -> int | None:
+            if episode_id is None:
+                return None
+            episode_key = str(episode_id)
+            parent_rule = scenario_to_rule.get(scenario_by_episode.get(episode_key, ""))
+            if parent_rule is not None:
+                root_id = root_by_episode_rule.get(
+                    (parent_rule, entity_type, entity_id, episode_key)
+                )
+                if root_id is not None:
+                    return root_id
+            root_id = root_by_episode_rule.get(
+                (rule_id, entity_type, entity_id, episode_key)
+            )
+            if root_id is not None:
+                return root_id
+            return root_by_episode.get((entity_type, entity_id, episode_key))
+
+        expected_candidates: list[RegistrationCandidate] = []
+        source_candidates_by_rule: dict[str, set[str]] = {
+            rule_id: set() for rule_id in rules
+        }
+
+        def add_candidate(
+            *,
+            rule_id: str,
+            entity_type: str,
+            entity_id: str,
+            subkey: str,
+            enrollment_kind: str,
+            parent_id: int | None,
+            source_symbol: str | None,
+            episode_id: str | None,
+            event_id: str | None,
+            anchor_id: str | None,
+            origin_kind: str,
+            origin_key: Sequence[str],
+        ) -> None:
+            expected_candidates.append(
+                RegistrationCandidate(
+                    key=ObservationBusinessKey(
+                        target_session,
+                        time_lane,
+                        rule_id,
+                        entity_type,
+                        entity_id,
+                        subkey,
+                    ),
+                    enrollment_kind=enrollment_kind,
+                    parent_observation_id=parent_id,
+                    source_symbol=source_symbol,
+                    episode_id=episode_id,
+                    event_id=event_id,
+                    linked_anchor_id=anchor_id,
+                    origin_kind=origin_kind,
+                    origin_key=tuple(origin_key),
+                )
+            )
+            source_candidates_by_rule[rule_id].add(
+                f"{entity_type}:{entity_id}:{subkey}"
+            )
+
+        current_eval_by_key = {
+            (row[0], row[1], row[2]): row
+            for rows in eval_rows_by_rule.values()
+            for row in rows
+        }
+        current_eval_by_symbol_rule = {
+            (row[0], row[3]): row
+            for rows in eval_rows_by_rule.values()
+            for row in rows
+            if row[3] is not None
+        }
+        current_candidate_subkeys: dict[tuple[str, str, str], set[str]] = {}
+        stock_d0_admission_scenarios = {
+            "STOCK_D0_LAUNCH_CONFIRM": "LAUNCH_CONFIRM",
+            "STOCK_D0_RECOVERY_TURN": "RECOVERY_TURN",
+        }
+        stock_parent_detail_scenarios = {
+            "STOCK_D0_STRONG_PULLBACK": "STRONG_PULLBACK",
+            "STOCK_D0_TREND_CONTINUE": "TREND_CONTINUE",
+        }
+
+        def add_stock_event_candidate(
+            *,
+            rule_id: str,
+            eval_row: tuple[Any, ...],
+            subkey: str,
+            episode_id: str | None,
+            event_id: str | None,
+            parent_episode_id: Any,
+            anchor_id: str | None,
+            event_birth: bool,
+            origin_kind: str,
+            origin_key: Sequence[str],
+        ) -> None:
+            (
+                _rule,
+                entity_type,
+                entity_id,
+                source_symbol,
+                state,
+                universe_status,
+                _reasons,
+            ) = eval_row
+            if universe_status == "ELIGIBLE":
+                block(rule_id, "STABLE_SECURITY_ID_OBSERVATION_TRANSITION_NOT_PROVEN")
+                return
+            if universe_status not in {"UNMAPPED_UNKNOWN", "EXCLUDED"}:
+                block(rule_id, "STOCK_IDENTITY_SCOPE_NOT_PROVEN")
+                return
+            key = (rule_id, entity_type, entity_id, subkey)
+            prior = prior_by_key.get(key)
+            parent_root = parent_root_for_episode(
+                rule_id=rule_id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                episode_id=parent_episode_id,
+            )
+            kind, parent_id, _reasons = resolve_event_enrollment_transition(
+                identity_quality="UNKNOWN",
+                state=state,
+                previous_state=previous_state_by_key.get(
+                    (rule_id, entity_type, entity_id)
+                ),
+                prior_kind=prior.enrollment_kind if prior is not None else None,
+                prior_root_observation_id=(
+                    prior.root_observation_id if prior is not None else None
+                ),
+                event_birth=event_birth,
+                episode_id=episode_id,
+                event_id=event_id,
+                parent_episode_id=(
+                    str(parent_episode_id) if parent_episode_id is not None else None
+                ),
+                parent_episode_root_observation_id=parent_root,
+            )
+            current_candidate_subkeys.setdefault(
+                (rule_id, entity_type, entity_id), set()
+            ).add(subkey)
+            if kind is not None:
+                add_candidate(
+                    rule_id=rule_id,
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    subkey=subkey,
+                    enrollment_kind=kind,
+                    parent_id=parent_id,
+                    source_symbol=source_symbol,
+                    episode_id=episode_id,
+                    event_id=event_id,
+                    anchor_id=anchor_id,
+                    origin_kind=origin_kind,
+                    origin_key=origin_key,
+                )
+
+        # Current STOCK candidate keys come from independently typed event/episode facts.
+        for rule_id in rules:
+            if (
+                rule_id not in FORMAL_STOCK_RULES
+                or result_by_rule[rule_id]["status"] != "AVAILABLE"
+            ):
+                continue
+            if rule_id in stock_parent_detail_scenarios and not d2_day_complete:
+                block(rule_id, "D2_PARENT_PEAK_SCOPE_NOT_COMPLETE")
+                continue
+            if (
+                rule_id in {"STOCK_D0_LAUNCH_CONFIRM", "STOCK_D0_RECOVERY_TURN"}
+                and not admission_complete
+            ):
+                block(rule_id, "D0_FORMAL_ADMISSION_SCOPE_NOT_COMPLETE")
+                continue
+            if rule_id in {"STOCK_WARM", "STOCK_CONFIRMED"} and not d2_day_complete:
+                block(rule_id, "D2_LIFECYCLE_NOT_COMPLETE")
+                continue
+
+            for eval_row in eval_rows_by_rule[rule_id]:
+                (
+                    _rule,
+                    entity_type,
+                    entity_id,
+                    source_symbol,
+                    state,
+                    universe_status,
+                    _reasons,
+                ) = eval_row
+                if entity_type != "STOCK":
+                    block(
+                        rule_id,
+                        "STOCK_EVALUATION_ENTITY_TYPE_INVALID",
+                        status="INCOMPLETE",
+                    )
+                    continue
+                if universe_status == "ELIGIBLE":
+                    block(
+                        rule_id, "STABLE_SECURITY_ID_OBSERVATION_TRANSITION_NOT_PROVEN"
+                    )
+                    continue
+                if universe_status not in {"UNMAPPED_UNKNOWN", "EXCLUDED"}:
+                    block(rule_id, "STOCK_IDENTITY_SCOPE_NOT_PROVEN")
+                    continue
+                if universe_status == "EXCLUDED":
+                    if state != "FALSE":
+                        block(
+                            rule_id,
+                            "EXCLUDED_STOCK_EVALUATION_NOT_FALSE",
+                            status="INCOMPLETE",
+                        )
+                    continue
+                if state != "UNKNOWN":
+                    block(
+                        rule_id,
+                        "UNMAPPED_STOCK_EVALUATION_NOT_UNKNOWN",
+                        status="INCOMPLETE",
+                    )
+                    continue
+                if "STABLE_SECURITY_ID_NOT_VERIFIED" not in set(_reasons):
+                    continue
+                symbol = str(source_symbol or entity_id.removeprefix("UNMAPPED:"))
+                if rule_id in {"STOCK_WARM", "STOCK_CONFIRMED"}:
+                    matched = d2_cohort_episode_keys(
+                        rule_id=rule_id,
+                        episode_state_rows=d2_states_by_symbol.get(symbol, ()),
+                    )
+                    for episode_state in matched:
+                        meta = d2_meta_by_id.get(str(episode_state[1]))
+                        if meta is None:
+                            block(
+                                rule_id,
+                                "D2_EPISODE_IDENTITY_NOT_PROVEN",
+                                status="INCOMPLETE",
+                            )
+                            continue
+                        episode_id = str(meta[0])
+                        add_stock_event_candidate(
+                            rule_id=rule_id,
+                            eval_row=eval_row,
+                            subkey=episode_id,
+                            episode_id=episode_id,
+                            event_id=str(meta[2]) if meta[2] is not None else None,
+                            parent_episode_id=meta[3],
+                            anchor_id=str(meta[4]) if meta[4] is not None else None,
+                            event_birth=meta[5] == target_session,
+                            origin_kind="D2_EPISODE",
+                            origin_key=(episode_id,),
+                        )
+                elif rule_id in stock_parent_detail_scenarios:
+                    scenario = stock_parent_detail_scenarios[rule_id]
+                    scenario_summary = pb_cont_scenario_by_key.get((symbol, scenario))
+                    total_admission = pb_cont_admission_by_key.get((symbol, scenario))
+                    if scenario_summary is None or total_admission is None:
+                        block(rule_id, "PB_CONT_TYPED_TOTAL_OR_ADMISSION_MISSING")
+                        continue
+                    total_raw_state = scenario_summary[0]
+                    total_admission_status = str(total_admission[3])
+                    details = detail_rows_by_symbol_scenario.get((symbol, scenario), ())
+                    detail_states: list[str] = []
+                    invalid_detail_status = False
+                    for detail in details:
+                        detail_raw_state = str(detail[5])
+                        detail_admission_status = str(detail[6])
+                        if not (
+                            detail_raw_state == "TRUE"
+                            and detail_admission_status
+                            in {"READY", "BLOCKED", "NOT_READY"}
+                            or detail_raw_state == "FALSE"
+                            and detail_admission_status == "NOT_REQUIRED"
+                            or detail_raw_state == "UNKNOWN"
+                            and detail_admission_status == "NOT_READY"
+                        ):
+                            invalid_detail_status = True
+                        if (
+                            detail_raw_state == "FALSE"
+                            and detail_admission_status == "NOT_REQUIRED"
+                        ) or (
+                            detail_raw_state == "TRUE"
+                            and detail_admission_status == "BLOCKED"
+                        ):
+                            detail_state = "FALSE"
+                        elif (
+                            detail_raw_state == "TRUE"
+                            and detail_admission_status == "READY"
+                            and total_raw_state == "TRUE"
+                            and total_admission_status == "READY"
+                        ):
+                            detail_state = "TRUE"
+                        else:
+                            detail_state = "UNKNOWN"
+                        detail_states.append(detail_state)
+
+                    detail_or_state = (
+                        "UNKNOWN"
+                        if invalid_detail_status
+                        else "TRUE"
+                        if "TRUE" in detail_states
+                        else "FALSE"
+                        if detail_states
+                        and all(item == "FALSE" for item in detail_states)
+                        else "UNKNOWN"
+                    )
+                    pb_detail_scope_incomplete = (
+                        invalid_detail_status
+                        or (
+                            total_raw_state == "TRUE"
+                            and (
+                                not details
+                                or total_admission_status == "READY"
+                                and detail_or_state != "TRUE"
+                            )
+                        )
+                        or (
+                            details
+                            and total_raw_state == "FALSE"
+                            and total_admission_status == "NOT_REQUIRED"
+                            and detail_or_state != "FALSE"
+                        )
+                        or (
+                            details
+                            and total_raw_state in {"TRUE", "UNKNOWN"}
+                            and total_admission_status == "NOT_READY"
+                            and detail_or_state == "TRUE"
+                        )
+                        or (
+                            details
+                            and total_admission_status == "BLOCKED"
+                            and any(
+                                str(detail[5]) == "TRUE" and str(detail[6]) == "READY"
+                                for detail in details
+                            )
+                        )
+                    )
+                    if pb_detail_scope_incomplete:
+                        block(
+                            rule_id,
+                            "PB_CONT_PARENT_DETAIL_OR_TOTAL_SCOPE_MISMATCH",
+                            status="INCOMPLETE",
+                        )
+                    if not details:
+                        source_state = (
+                            "FALSE"
+                            if total_raw_state == "FALSE"
+                            and total_admission_status == "NOT_REQUIRED"
+                            else "UNKNOWN"
+                        )
+                    elif (
+                        total_raw_state == "TRUE"
+                        and total_admission_status == "READY"
+                        and detail_or_state == "TRUE"
+                    ):
+                        source_state = "TRUE"
+                    elif (
+                        total_raw_state == "FALSE"
+                        and total_admission_status == "NOT_REQUIRED"
+                        and detail_or_state == "FALSE"
+                    ) or (
+                        total_raw_state == "TRUE"
+                        and total_admission_status == "BLOCKED"
+                        and detail_or_state == "FALSE"
+                    ):
+                        source_state = "FALSE"
+                    else:
+                        source_state = "UNKNOWN"
+                    expected_eval_state = (
+                        "FALSE"
+                        if universe_status == "EXCLUDED"
+                        else "UNKNOWN"
+                        if universe_status == "UNMAPPED_UNKNOWN"
+                        else source_state
+                    )
+                    if invalid_detail_status or state != expected_eval_state:
+                        block(
+                            rule_id,
+                            "PB_CONT_EVALUATION_STATE_OR_PARENT_DETAIL_MISMATCH",
+                            status="INCOMPLETE",
+                        )
+                        continue
+                    if result_by_rule[rule_id]["status"] != "AVAILABLE":
+                        continue
+                    for detail in details:
+                        if (
+                            str(detail[5]) != "TRUE"
+                            or str(detail[6]) != "READY"
+                            or total_raw_state != "TRUE"
+                            or total_admission_status != "READY"
+                        ):
+                            continue
+                        parent_episode_id = str(detail[2])
+                        peak_ordinal_key = detail[4]
+                        event_id = str(detail[8]) if detail[8] is not None else None
+                        episode_matches = [
+                            meta
+                            for meta in d2_meta_by_id.values()
+                            if meta[2] == event_id
+                            and str(meta[1]).split(":", 1)[-1] == symbol
+                            and str(meta[3]) == parent_episode_id
+                        ]
+                        child_episode = (
+                            episode_matches[0] if len(episode_matches) == 1 else None
+                        )
+                        episode_id = (
+                            str(child_episode[0]) if child_episode is not None else None
+                        )
+                        if episode_id is None and event_id is None:
+                            continue
+                        add_stock_event_candidate(
+                            rule_id=rule_id,
+                            eval_row=eval_row,
+                            subkey=d0_parent_detail_observation_subkey(
+                                parent_episode_id, peak_ordinal_key, event_id
+                            ),
+                            episode_id=episode_id,
+                            event_id=event_id,
+                            parent_episode_id=parent_episode_id,
+                            anchor_id=(
+                                str(detail[9]) if detail[9] is not None else None
+                            ),
+                            event_birth=(
+                                child_episode[5] == target_session
+                                if child_episode is not None
+                                else True
+                            ),
+                            origin_kind="D0_PARENT_SCENARIO_DETAIL",
+                            origin_key=(
+                                symbol,
+                                scenario,
+                                parent_episode_id,
+                                str(peak_ordinal_key),
+                                event_id or "",
+                            ),
+                        )
+                elif rule_id in stock_d0_admission_scenarios:
+                    scenario = stock_d0_admission_scenarios[rule_id]
+                    for admission in admission_rows:
+                        if str(admission[0]) != symbol or str(admission[1]) != scenario:
+                            continue
+                        if str(admission[3]) != "READY":
+                            continue
+                        event_id = (
+                            str(admission[5]) if admission[5] is not None else None
+                        )
+                        if event_id is None:
+                            continue
+                        matches = [
+                            meta
+                            for meta in d2_meta_by_id.values()
+                            if str(meta[2]) == event_id
+                            and str(meta[1]).split(":", 1)[-1] == symbol
+                            and (admission[10] is None or meta[3] == admission[10])
+                        ]
+                        episode = matches[0] if len(matches) == 1 else None
+                        episode_id = str(episode[0]) if episode is not None else None
+                        parent_episode_id = (
+                            episode[3] if episode is not None else admission[10]
+                        )
+                        add_stock_event_candidate(
+                            rule_id=rule_id,
+                            eval_row=eval_row,
+                            subkey=d0_admission_observation_subkey(event_id),
+                            episode_id=episode_id,
+                            event_id=event_id,
+                            parent_episode_id=parent_episode_id,
+                            anchor_id=(
+                                str(admission[6]) if admission[6] is not None else None
+                            ),
+                            event_birth=(
+                                episode[5] == target_session
+                                if episode is not None
+                                else True
+                            ),
+                            origin_kind="D0_FORMAL_ADMISSION",
+                            origin_key=(symbol, scenario, event_id),
+                        )
+
+        # 未被本日事件集合覆盖的有效Enrollment键仍由当前Eval/D2状态延续；
+        # 当前股票身份为UNKNOWN时只允许UNKNOWN_PAUSED，不伪造退出。
+        for rule_id in rules:
+            if (
+                rule_id not in FORMAL_STOCK_RULES
+                or result_by_rule[rule_id]["status"] != "AVAILABLE"
+            ):
+                continue
+            for eval_row in eval_rows_by_rule[rule_id]:
+                (
+                    _rule,
+                    entity_type,
+                    entity_id,
+                    source_symbol,
+                    state,
+                    universe_status,
+                    _reasons,
+                ) = eval_row
+                if universe_status not in {"UNMAPPED_UNKNOWN", "EXCLUDED"}:
+                    continue
+                current_subkeys = current_candidate_subkeys.get(
+                    (rule_id, entity_type, entity_id), set()
+                )
+                for prior in active_history_by_entity.get(
+                    (rule_id, entity_type, entity_id), ()
+                ):
+                    subkey = prior.key.observation_sub_key
+                    if subkey in current_subkeys:
+                        continue
+                    add_candidate(
+                        rule_id=rule_id,
+                        entity_type=entity_type,
+                        entity_id=entity_id,
+                        subkey=subkey,
+                        enrollment_kind="UNKNOWN_PAUSED",
+                        parent_id=prior.root_observation_id,
+                        source_symbol=source_symbol,
+                        episode_id=prior.episode_id,
+                        event_id=prior.event_id,
+                        anchor_id=prior.linked_anchor_id,
+                        origin_kind="PRIOR_ENROLLMENT_HISTORY",
+                        origin_key=(
+                            prior.key.t0_session.isoformat(),
+                            str(prior.observation_id),
+                            subkey,
+                        ),
+                    )
+
+        if sector_rules and rotation_complete:
+            prior_rotation_ids = sorted(
+                {
+                    int(prior.episode_id)
+                    for histories in active_history_by_entity.values()
+                    for prior in histories
+                    if prior.key.rule_id.startswith("ROTATION_")
+                    and prior.episode_id is not None
+                    and prior.episode_id.isascii()
+                    and prior.episode_id.isdecimal()
+                }
+            )
+            if prior_rotation_ids:
+                cursor.execute(
+                    """SELECT episode_id,rotation_state,stale,reason_code
+                       FROM stock.r03_sector_rotation_day_states
+                       WHERE trade_date=%s AND episode_id=ANY(%s::bigint[])
+                       ORDER BY episode_id""",
+                    (target_session, prior_rotation_ids),
+                )
+                rotation_prior_state_by_id = {
+                    int(row[0]): (str(row[1]), bool(row[2]), row[3])
+                    for row in cursor.fetchall()
+                }
+
+        rotation_state_codes = frozenset(
+            {"PULSE", "IN", "ACCEPTED", "EXPANDING", "REACCELERATING", "FAILED", "OUT"}
+        )
+        current_rotation_subkey_by_board: dict[tuple[str, str], str] = {}
+        for rule_id in sector_rules:
+            if result_by_rule[rule_id]["status"] != "AVAILABLE":
+                continue
+            if rule_id.startswith("ROTATION_") and not rotation_complete:
+                block(rule_id, "R03_ROTATION_FACT_NOT_COMPLETE")
+                continue
+            if rule_id in FORMAL_SECTOR_RULES[:3] and not native_complete:
+                block(rule_id, "R03_NATIVE_FACT_NOT_COMPLETE")
+                continue
+            for eval_row in eval_rows_by_rule[rule_id]:
+                (
+                    _rule,
+                    entity_type,
+                    board_id,
+                    _symbol,
+                    eval_state,
+                    _universe_status,
+                    _reasons,
+                ) = eval_row
+                board_key = (entity_type, board_id)
+                prior = prior_by_key.get((rule_id, entity_type, board_id, "PRIMARY"))
+                previous_state = previous_state_by_key.get(
+                    (rule_id, entity_type, board_id)
+                )
+                subkey = "PRIMARY"
+                episode_id: str | None = None
+                event_id: str | None = None
+                parent_episode_id: int | None = None
+                event_birth = False
+                typed_state = "UNKNOWN"
+                if rule_id in {
+                    "SECTOR_PREWATCH",
+                    "SECTOR_WARM",
+                    "SECTOR_CONFIRMED_RAW",
+                }:
+                    native = native_state_by_board.get(board_key)
+                    state_index = {
+                        "SECTOR_PREWATCH": 2,
+                        "SECTOR_WARM": 3,
+                        "SECTOR_CONFIRMED_RAW": 4,
+                    }[rule_id]
+                    typed_state = (
+                        str(native[state_index] or "UNKNOWN") if native else "UNKNOWN"
+                    )
+                else:
+                    rotation = rotation_state_by_board.get(board_key)
+                    if rotation is None or str(rotation[3]) == "UNKNOWN":
+                        typed_state = "UNKNOWN"
+                    else:
+                        rotation_id = (
+                            int(rotation[2]) if rotation[2] is not None else None
+                        )
+                        expected_rotation_state = rule_id.removeprefix("ROTATION_")
+                        if str(rotation[3]) == expected_rotation_state:
+                            meta = (
+                                rotation_meta_by_id.get(rotation_id)
+                                if rotation_id is not None
+                                else None
+                            )
+                            if meta is None:
+                                typed_state = "UNKNOWN"
+                            else:
+                                typed_state = "TRUE"
+                        else:
+                            typed_state = "FALSE"
+                        if (
+                            rotation_id is not None
+                            and rotation_id in rotation_meta_by_id
+                        ):
+                            meta = rotation_meta_by_id[rotation_id]
+                            subkey = str(rotation_id)
+                            episode_id = str(rotation_id)
+                            event_id = str(meta[1])
+                            parent_episode_id = (
+                                int(meta[5]) if meta[5] is not None else None
+                            )
+                            event_birth = (
+                                typed_state == "TRUE"
+                                and meta[4] == target_session
+                                and not bool(meta[6])
+                            )
+                    current_rotation_subkey_by_board[board_key] = subkey
+                if typed_state != eval_state:
+                    block(
+                        rule_id,
+                        "COHORT_EVAL_STATE_NOT_BACKED_BY_TYPED_UPSTREAM",
+                        status="INCOMPLETE",
+                    )
+                    continue
+                kind, parent_id, _transition_reasons = resolve_enrollment_transition(
+                    state=typed_state,
+                    previous_state=previous_state,
+                    last_kind=prior.enrollment_kind if prior is not None else None,
+                    root_observation_id=(
+                        prior.root_observation_id if prior is not None else None
+                    ),
+                    event_birth=event_birth,
+                )
+                if parent_episode_id is not None and kind in {
+                    "ENTRY",
+                    "REENTRY",
+                    "FIRST_OBSERVED_LEFT_CENSORED",
+                }:
+                    parent_root = parent_root_for_episode(
+                        rule_id=rule_id,
+                        entity_type=entity_type,
+                        entity_id=board_id,
+                        episode_id=parent_episode_id,
+                    )
+                    if parent_root is None:
+                        kind, parent_id = "UNKNOWN_PAUSED", None
+                    else:
+                        parent_id = parent_root
+                if kind is not None:
+                    add_candidate(
+                        rule_id=rule_id,
+                        entity_type=entity_type,
+                        entity_id=board_id,
+                        subkey=subkey,
+                        enrollment_kind=kind,
+                        parent_id=parent_id,
+                        source_symbol=None,
+                        episode_id=episode_id,
+                        event_id=event_id,
+                        anchor_id=None,
+                        origin_kind=(
+                            "R03_ROTATION_EPISODE"
+                            if rule_id.startswith("ROTATION_")
+                            else "R03_NATIVE_BOARD"
+                        ),
+                        origin_key=(entity_type, board_id, subkey),
+                    )
+
+            if rule_id.startswith("ROTATION_"):
+                for entity_key, histories in active_history_by_entity.items():
+                    hist_rule, entity_type, board_id = entity_key
+                    if hist_rule != rule_id:
+                        continue
+                    current_subkey = current_rotation_subkey_by_board.get(
+                        (entity_type, board_id), "PRIMARY"
+                    )
+                    for prior in histories:
+                        if prior.key.observation_sub_key == current_subkey:
+                            continue
+                        if (
+                            prior.episode_id is None
+                            or not prior.episode_id.isascii()
+                            or not prior.episode_id.isdecimal()
+                        ):
+                            continue
+                        day_state = rotation_prior_state_by_id.get(
+                            int(prior.episode_id)
+                        )
+                        if (
+                            day_state is not None
+                            and not day_state[1]
+                            and day_state[0] in rotation_state_codes
+                        ):
+                            prior_state = (
+                                "TRUE"
+                                if day_state[0] == rule_id.removeprefix("ROTATION_")
+                                else "FALSE"
+                            )
+                        else:
+                            prior_state = "UNKNOWN"
+                        prior_kind, prior_parent, _reasons = (
+                            resolve_enrollment_transition(
+                                state=prior_state,
+                                previous_state=None,
+                                last_kind=prior.enrollment_kind,
+                                root_observation_id=prior.root_observation_id,
+                                event_birth=False,
+                            )
+                        )
+                        if prior_kind is not None:
+                            add_candidate(
+                                rule_id=rule_id,
+                                entity_type=entity_type,
+                                entity_id=board_id,
+                                subkey=prior.key.observation_sub_key,
+                                enrollment_kind=prior_kind,
+                                parent_id=prior_parent,
+                                source_symbol=None,
+                                episode_id=prior.episode_id,
+                                event_id=prior.event_id,
+                                anchor_id=prior.linked_anchor_id,
+                                origin_kind="PRIOR_ROTATION_ENROLLMENT",
+                                origin_key=(
+                                    prior.key.t0_session.isoformat(),
+                                    str(prior.observation_id),
+                                    prior.key.observation_sub_key,
+                                ),
+                            )
+
+        oracle_rules = tuple(
+            rule_id
+            for rule_id in rules
+            if result_by_rule[rule_id]["status"] == "AVAILABLE"
+        )
+        manifest = build_observation_key_manifest(
+            expected_candidates,
+            list(prior_by_key.values()),
+            expected_rule_ids=oracle_rules,
+        )
+        for rule_id, reasons in manifest.incomplete_reasons_by_rule.items():
+            for reason in reasons:
+                block(rule_id, reason, status="INCOMPLETE")
+
+        cursor.execute(
+            """SELECT id,t0_session,time_lane,rule_id,entity_type,entity_id,
+                      observation_sub_key,enrollment_kind,parent_observation_id
+               FROM stock.formal_research_observations
+               WHERE t0_session=%s AND time_lane=%s AND rule_id=ANY(%s::text[])
+               ORDER BY rule_id,entity_type,entity_id,observation_sub_key""",
+            (target_session, time_lane, list(rules)),
+        )
+        actual_observations_by_rule: dict[str, list[tuple[Any, ...]]] = {
+            rule_id: [] for rule_id in rules
+        }
+        for row in cursor.fetchall():
+            actual_observations_by_rule[str(row[3])].append(tuple(row))
+
+        descriptors_by_rule = manifest.descriptors_by_rule
+        for rule_id in rules:
+            if result_by_rule[rule_id]["status"] != "AVAILABLE":
+                continue
+            expected_descriptors = descriptors_by_rule.get(rule_id)
+            if expected_descriptors is None:
+                block(rule_id, "OBSERVATION_EXPECTED_KEYSET_NOT_CLOSED")
+                continue
+            expected_by_key = {
+                tuple(descriptor["key"]): descriptor
+                for descriptor in expected_descriptors
+            }
+            actual_rows = actual_observations_by_rule[rule_id]
+            actual_by_key: dict[tuple[str, ...], tuple[Any, ...]] = {}
+            duplicate_actual = False
+            for row in actual_rows:
+                key = (
+                    row[1].isoformat(),
+                    str(row[2]),
+                    str(row[3]),
+                    str(row[4]),
+                    str(row[5]),
+                    str(row[6]),
+                )
+                if key in actual_by_key:
+                    duplicate_actual = True
+                actual_by_key[key] = row
+            if duplicate_actual or set(actual_by_key) != set(expected_by_key):
+                block(
+                    rule_id,
+                    "FORMAL_COHORT_OBSERVATION_KEYSET_MISMATCH",
+                    status="INCOMPLETE",
+                )
+                result_by_rule[rule_id]["expected_keys"] = tuple(
+                    sorted(expected_by_key)
+                )
+                result_by_rule[rule_id]["actual_keys"] = tuple(sorted(actual_by_key))
+                continue
+
+            parent_ids = sorted(
+                {int(row[8]) for row in actual_rows if row[8] is not None}
+            )
+            actual_parent_key_by_id: dict[int, tuple[str, ...]] = {}
+            if parent_ids:
+                cursor.execute(
+                    """SELECT id,t0_session,time_lane,rule_id,entity_type,entity_id,
+                              observation_sub_key
+                       FROM stock.formal_research_observations
+                       WHERE id=ANY(%s::bigint[])""",
+                    (parent_ids,),
+                )
+                actual_parent_key_by_id = {
+                    int(row[0]): (
+                        row[1].isoformat(),
+                        str(row[2]),
+                        str(row[3]),
+                        str(row[4]),
+                        str(row[5]),
+                        str(row[6]),
+                    )
+                    for row in cursor.fetchall()
+                }
+            parent_mismatch = False
+            relationship_reason = "FORMAL_COHORT_PARENT_BUSINESS_KEY_MISMATCH"
+            for key, descriptor in expected_by_key.items():
+                if str(actual_by_key[key][7]) != str(descriptor["enrollment_kind"]):
+                    parent_mismatch = True
+                    relationship_reason = "FORMAL_COHORT_ENROLLMENT_KIND_MISMATCH"
+                    break
+                actual_parent_id = actual_by_key[key][8]
+                expected_parent_id = descriptor.get("parent_observation_id")
+                if actual_parent_id != expected_parent_id:
+                    parent_mismatch = True
+                    break
+                expected_parent_key = descriptor.get("parent_key")
+                actual_parent_key = (
+                    actual_parent_key_by_id.get(int(actual_parent_id))
+                    if actual_parent_id is not None
+                    else None
+                )
+                if actual_parent_key != (
+                    tuple(expected_parent_key)
+                    if expected_parent_key is not None
+                    else None
+                ):
+                    parent_mismatch = True
+                    break
+            if parent_mismatch:
+                block(
+                    rule_id,
+                    relationship_reason,
+                    status="INCOMPLETE",
+                )
+            else:
+                result_by_rule[rule_id]["expected_keys"] = tuple(
+                    sorted(expected_by_key)
+                )
+                result_by_rule[rule_id]["actual_keys"] = tuple(sorted(actual_by_key))
+                result_by_rule[rule_id]["expected_descriptors"] = tuple(
+                    expected_descriptors
+                )
+
+        available_count = sum(
+            item["status"] == "AVAILABLE" for item in result_by_rule.values()
+        )
+        incomplete_count = sum(
+            item["status"] == "INCOMPLETE" for item in result_by_rule.values()
+        )
+        overall_status = (
+            "AVAILABLE"
+            if available_count == len(rules)
+            else "PARTIAL"
+            if available_count
+            else "INCOMPLETE"
+            if incomplete_count
+            else "NOT_COMPUTED"
+        )
+        return {
+            "status": overall_status,
+            "target_session": target_session.isoformat(),
+            "time_lane": time_lane,
+            "status_by_rule": {
+                rule: value["status"] for rule, value in result_by_rule.items()
+            },
+            "reason_codes_by_rule": {
+                rule: tuple(value["reason_codes"])
+                for rule, value in result_by_rule.items()
+            },
+            "expected_keys_by_rule": {
+                rule: tuple(value["expected_keys"])
+                for rule, value in result_by_rule.items()
+            },
+            "actual_keys_by_rule": {
+                rule: tuple(value["actual_keys"])
+                for rule, value in result_by_rule.items()
+            },
+            "expected_descriptors_by_rule": {
+                rule: tuple(value["expected_descriptors"])
+                for rule, value in result_by_rule.items()
+            },
+            "database_write_attempted": False,
+        }
 
 
 def read_formal_cohort_summary(

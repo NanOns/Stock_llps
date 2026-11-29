@@ -477,6 +477,7 @@ def write_forward_path_rows(
     paths,
     source_symbols,
     endpoint_source_capture_id,
+    official_calendar_revision_chain,
     research_cutoff,
     endpoint_source_capture_ids_by_symbol: Mapping[str, int | None] | None = None,
 ):
@@ -493,6 +494,8 @@ def write_forward_path_rows(
             or endpoint_source_capture_id <= 0
         )
         or type(research_cutoff) is not date
+        or not isinstance(official_calendar_revision_chain, str)
+        or not official_calendar_revision_chain
     ):
         raise ValueError("后继路径写入必须绑定非空来源池、截止日及capture身份")
     first = paths[0]
@@ -655,15 +658,27 @@ def write_forward_path_rows(
             (target, _SEED_PRODUCER_VERSION),
         )
         seed_scopes = cursor.fetchall()
+        from stock_a.research.source_forward_path import (
+            forward_calendar_revision_compatible,
+        )
+
         if (
             len(seed_scopes) != 1
-            or seed_scopes[0][5] != calendar_revision
             or seed_scopes[0][6] != "NON_PIT_RETROSPECTIVE"
             or seed_scopes[0][7] != "FORWARD_ADJUSTED"
             or int(seed_scopes[0][8]) != len(symbols)
             or int(seed_scopes[0][9]) != len(symbols)
+            or not forward_calendar_revision_compatible(
+                target,
+                endpoint_session,
+                rule_revision=str(seed_scopes[0][5]) if seed_scopes else "",
+                path_revision=calendar_revision,
+                official_revision_chain=official_calendar_revision_chain,
+            )
         ):
-            raise ValueError("T0 Seed不是单一完整的QFQ来源范围")
+            raise ValueError(
+                "T0 Seed不是单一完整的QFQ来源范围，或日历修订链与官方端点不兼容"
+            )
 
         cursor.execute(
             """SELECT source_symbol,endpoint_session FROM source_forward_path_facts
@@ -715,6 +730,7 @@ def write_forward_path_rows(
                 source_symbols=symbols,
                 path_rule_version=path_version,
                 calendar_revision=calendar_revision,
+                official_calendar_revision_chain=official_calendar_revision_chain,
                 insert_and_compare=_insert_and_compare,
             )
         else:
@@ -1542,30 +1558,42 @@ def read_board_members(config, *, industry_snapshot_id, concept_snapshot_id):
 
 
 def read_research_keys(config, *, target, source_capture_id, calendar_revision):
-    """列出与现行读取器规则版本和日历修订一致的冻结键。"""
+    """列出规则T0日历修订兼容指定官方截止修订链的冻结键。"""
+    from stock_a.research.source_forward_path import (
+        forward_calendar_revision_compatible,
+    )
+
     with _transaction(config, write=False) as (_, cursor, _):
         cursor.execute(
             """SELECT rule_id, history_session_count, d1_history_session_count,
-                      event_window_start, profile_revision, count(*),
+                      event_window_start, profile_revision, calendar_revision, count(*),
                       count(DISTINCT source_capture_id), min(source_capture_id)
                FROM source_rule_evaluations
                WHERE target_session=%s
-                 AND rule_version=%s AND calendar_revision=%s
-               GROUP BY 1,2,3,4,5 ORDER BY 1,2,3,4,5 LIMIT 101""",
-            (target, RULE_VERSION, calendar_revision),
+                 AND source_capture_id=%s AND rule_version=%s
+               GROUP BY 1,2,3,4,5,6 ORDER BY 1,2,3,4,5,6 LIMIT 101""",
+            (target, source_capture_id, RULE_VERSION),
         )
-        return [
-            {
-                "rule": row[0],
-                "history": row[1],
-                "d1_history": row[2],
-                "window": row[3].isoformat(),
-                "profile_revision": row[4],
-                "count": row[5],
-                "capture_count": row[6],
-                "source_capture_id": int(row[7]) if row[6] == 1 else None,
-                "rule_version": RULE_VERSION,
-                "calendar_revision": calendar_revision,
-            }
-            for row in cursor.fetchall()
-        ]
+        rows = cursor.fetchall()
+    return [
+        {
+            "rule": row[0],
+            "history": row[1],
+            "d1_history": row[2],
+            "window": row[3].isoformat(),
+            "profile_revision": row[4],
+            "count": row[6],
+            "capture_count": row[7],
+            "source_capture_id": int(row[8]) if row[7] == 1 else None,
+            "rule_version": RULE_VERSION,
+            "calendar_revision": row[5],
+        }
+        for row in rows
+        if forward_calendar_revision_compatible(
+            target,
+            target,
+            rule_revision=str(row[5]),
+            path_revision=str(row[5]),
+            official_revision_chain=calendar_revision,
+        )
+    ]

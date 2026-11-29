@@ -27,6 +27,13 @@ _MATURE_ENROLLMENT_KINDS = frozenset(
         "FIRST_OBSERVED_LEFT_CENSORED",
     }
 )
+_M5_COMPLETION_TABLES = (
+    "stock.formal_forward_benchmark_members",
+    "stock.formal_forward_target_outcomes",
+    "stock.formal_forward_benchmarks",
+    "stock.formal_m5_matched_controls",
+    "stock.formal_m5_control_outcomes",
+)
 _MARKET_REF = "MARKET_UNIVERSE"
 _T0_FIXED_UNKNOWN = "T0_FIXED_MEMBER_SET_UNKNOWN"
 
@@ -50,6 +57,42 @@ def _fraction_value(value: Any) -> Fraction | None:
         return Fraction(str(value))
     except (TypeError, ValueError, ZeroDivisionError):
         return None
+
+
+def _formal_m5_empty_scope_is_available(
+    *,
+    observation_id: int | None,
+    mature_observation_count: int,
+    unknown_t0_observation_identity: bool,
+    cohort_output_status: str,
+    cohort_identity_scope_status: str,
+    unmapped_identity_count: int,
+    unknown_cohort_evaluation_count: int,
+    progress_status: str,
+    progress_expected_rows: Mapping[str, Any],
+    has_output_facts: bool,
+) -> bool:
+    """仅将身份总体完整且五张正式表均完成零行读回的空范围标为可用。"""
+    return (
+        observation_id is None
+        and type(mature_observation_count) is int
+        and mature_observation_count == 0
+        and unknown_t0_observation_identity is False
+        and cohort_output_status == "AVAILABLE"
+        and cohort_identity_scope_status == "AVAILABLE"
+        and type(unmapped_identity_count) is int
+        and unmapped_identity_count == 0
+        and type(unknown_cohort_evaluation_count) is int
+        and unknown_cohort_evaluation_count == 0
+        and progress_status == "AVAILABLE"
+        and set(progress_expected_rows) == set(_M5_COMPLETION_TABLES)
+        and all(
+            type(progress_expected_rows[table]) is int
+            and progress_expected_rows[table] == 0
+            for table in _M5_COMPLETION_TABLES
+        )
+        and has_output_facts is False
+    )
 
 
 def _pair(value: Fraction | None) -> tuple[int | None, int | None]:
@@ -2735,15 +2778,51 @@ def read_formal_benchmarks_and_m5(
         ]
         cursor.execute(
             """SELECT id,rule_id,entity_type,entity_id,enrollment_kind,
-                      t0_industry_id,episode_id,event_id
+                      t0_industry_id,episode_id,event_id,t0_identity_quality
                FROM stock.formal_research_observations
                WHERE t0_session=%s AND (%s::bigint IS NULL OR id=%s)
                ORDER BY id""",
             (t0_session, observation_id, observation_id),
         )
+        all_t0_observation_rows = cursor.fetchall()
         observation_rows = [
-            row for row in cursor.fetchall() if row[4] in _MATURE_ENROLLMENT_KINDS
+            row for row in all_t0_observation_rows if row[4] in _MATURE_ENROLLMENT_KINDS
         ]
+        unknown_t0_observation_identity = any(
+            row[8] == "UNKNOWN" for row in all_t0_observation_rows
+        )
+        empty_scope_cohort_status = "NOT_COMPUTED"
+        empty_scope_cohort_reason: str | None = None
+        empty_scope_unmapped_identity_count: int | None = None
+        empty_scope_unknown_evaluation_count: int | None = None
+        if not observation_rows and observation_id is None:
+            from stock_a.storage.postgres.formal_cohort import (
+                ALL_FORMAL_COHORT_RULES,
+                _formal_cohort_output_status_in_cursor,
+            )
+
+            empty_scope_cohort_status, empty_scope_cohort_reason = (
+                _formal_cohort_output_status_in_cursor(
+                    cursor,
+                    target_session=t0_session,
+                )
+            )
+            cursor.execute(
+                """SELECT
+                       count(*) FILTER (
+                           WHERE entity_type='STOCK'
+                             AND universe_status='UNMAPPED_UNKNOWN'
+                       )::bigint,
+                       count(*) FILTER (WHERE state='UNKNOWN')::bigint
+                   FROM stock.formal_cohort_evaluations
+                   WHERE target_session=%s
+                     AND rule_id=ANY(%s::text[])""",
+                (t0_session, list(ALL_FORMAL_COHORT_RULES)),
+            )
+            (
+                empty_scope_unmapped_identity_count,
+                empty_scope_unknown_evaluation_count,
+            ) = (int(value or 0) for value in cursor.fetchone())
         due_benchmarks: dict[tuple[str, int, str], tuple[Any, ...]] = {}
         if due_session_values:
             cursor.execute(
@@ -3077,13 +3156,6 @@ def read_formal_benchmarks_and_m5(
             (t0_session, due_horizons, observation_id, observation_id),
         )
         outcome_rows = cursor.fetchall()
-        completion_tables = (
-            "stock.formal_forward_benchmark_members",
-            "stock.formal_forward_target_outcomes",
-            "stock.formal_forward_benchmarks",
-            "stock.formal_m5_matched_controls",
-            "stock.formal_m5_control_outcomes",
-        )
         cursor.execute(
             """SELECT DISTINCT ON (p.business_table)
                       p.business_table,p.status,p.expected_rows,p.verified_rows,p.completed_at
@@ -3094,15 +3166,18 @@ def read_formal_benchmarks_and_m5(
                  AND p.business_table=ANY(%s::text[])
                ORDER BY p.business_table,COALESCE(p.updated_at,j.updated_at) DESC,
                         p.job_id DESC""",
-            (t0_session, list(completion_tables)),
+            (t0_session, list(_M5_COMPLETION_TABLES)),
         )
         progress_by_table = {str(row[0]): row[1:] for row in cursor.fetchall()}
+        progress_expected_rows = {
+            table: row[1] for table, row in progress_by_table.items()
+        }
         progress_status = "AVAILABLE"
         progress_reason = None
         if not progress_by_table:
             progress_status = "NOT_COMPUTED"
             progress_reason = "FORMAL_BENCHMARK_M5_PROGRESS_NOT_COMPUTED"
-        elif set(progress_by_table) != set(completion_tables):
+        elif set(progress_by_table) != set(_M5_COMPLETION_TABLES):
             progress_status = "INCOMPLETE"
             progress_reason = "FORMAL_BENCHMARK_M5_PROGRESS_MISSING"
         else:
@@ -3125,7 +3200,7 @@ def read_formal_benchmarks_and_m5(
                        WHERE ob.t0_session=%s"""
                 ),
             }
-            for table in completion_tables:
+            for table in _M5_COMPLETION_TABLES:
                 status, expected_rows, verified_rows, completed_at = progress_by_table[
                     table
                 ]
@@ -3144,6 +3219,22 @@ def read_formal_benchmarks_and_m5(
                     progress_status = "INCOMPLETE"
                     progress_reason = "FORMAL_BENCHMARK_M5_PROGRESS_COUNT_MISMATCH"
                     break
+    empty_scope_identity_scope: Mapping[str, Any] = {
+        "status": "NOT_COMPUTED",
+        "reason_code": "FORMAL_COHORT_IDENTITY_SCOPE_NOT_COMPUTED",
+    }
+    if not observation_rows and observation_id is None:
+        from stock_a.storage.postgres.data_jobs import (
+            read_formal_cohort_evaluation_keys,
+        )
+        from stock_a.storage.postgres.formal_cohort import ALL_FORMAL_COHORT_RULES
+
+        empty_scope_identity_scope = read_formal_cohort_evaluation_keys(
+            config,
+            target_session=t0_session,
+            research_cutoff=research_cutoff,
+            rule_ids=tuple(sorted(ALL_FORMAL_COHORT_RULES)),
+        )
     target_rows_by_key = {
         (int(row[0]), int(row[5])): row
         for row in target_rows
@@ -3347,10 +3438,100 @@ def read_formal_benchmarks_and_m5(
                             ]
                         )
                     )
+    result_reason_code = progress_reason
+    if not observation_rows and observation_id is None:
+        output_facts_present = bool(
+            benchmark_key_rows
+            or member_rows
+            or target_rows
+            or control_rows
+            or outcome_rows
+        )
+        empty_scope_available = _formal_m5_empty_scope_is_available(
+            observation_id=observation_id,
+            mature_observation_count=len(observation_rows),
+            unknown_t0_observation_identity=unknown_t0_observation_identity,
+            cohort_output_status=empty_scope_cohort_status,
+            cohort_identity_scope_status=str(empty_scope_identity_scope.get("status")),
+            unmapped_identity_count=(
+                empty_scope_unmapped_identity_count
+                if empty_scope_unmapped_identity_count is not None
+                else -1
+            ),
+            unknown_cohort_evaluation_count=(
+                empty_scope_unknown_evaluation_count
+                if empty_scope_unknown_evaluation_count is not None
+                else -1
+            ),
+            progress_status=progress_status,
+            progress_expected_rows=progress_expected_rows,
+            has_output_facts=output_facts_present,
+        )
+        if empty_scope_available:
+            overall_status = "AVAILABLE"
+            result_reason_code = None
+        elif progress_status == "NOT_COMPUTED":
+            overall_status = "NOT_COMPUTED"
+            result_reason_code = progress_reason
+        elif progress_status == "INCOMPLETE":
+            overall_status = "INCOMPLETE"
+            result_reason_code = progress_reason
+        elif unknown_t0_observation_identity or (
+            empty_scope_unmapped_identity_count is not None
+            and empty_scope_unmapped_identity_count > 0
+        ):
+            overall_status = "INCOMPLETE"
+            result_reason_code = "FORMAL_M5_EMPTY_SCOPE_IDENTITY_UNKNOWN"
+        elif empty_scope_unmapped_identity_count is None:
+            overall_status = "NOT_COMPUTED"
+            result_reason_code = "FORMAL_M5_EMPTY_SCOPE_IDENTITY_COUNT_NOT_COMPUTED"
+        elif empty_scope_unknown_evaluation_count is None:
+            overall_status = "NOT_COMPUTED"
+            result_reason_code = "FORMAL_M5_EMPTY_SCOPE_EVALUATION_COUNT_NOT_COMPUTED"
+        elif empty_scope_unknown_evaluation_count > 0:
+            overall_status = "INCOMPLETE"
+            result_reason_code = "FORMAL_M5_EMPTY_SCOPE_HAS_UNKNOWN_EVALUATIONS"
+        elif empty_scope_cohort_status == "NOT_COMPUTED":
+            overall_status = "NOT_COMPUTED"
+            result_reason_code = (
+                empty_scope_cohort_reason or "FORMAL_COHORT_NOT_COMPUTED"
+            )
+        elif empty_scope_cohort_status != "AVAILABLE":
+            overall_status = "INCOMPLETE"
+            result_reason_code = (
+                empty_scope_cohort_reason or "FORMAL_COHORT_OUTPUT_INCOMPLETE"
+            )
+        elif empty_scope_identity_scope.get("status") == "NOT_COMPUTED":
+            overall_status = "NOT_COMPUTED"
+            result_reason_code = str(
+                empty_scope_identity_scope.get("reason_code")
+                or "FORMAL_COHORT_IDENTITY_SCOPE_NOT_COMPUTED"
+            )
+        elif empty_scope_identity_scope.get("status") != "AVAILABLE":
+            overall_status = "INCOMPLETE"
+            result_reason_code = str(
+                empty_scope_identity_scope.get("reason_code")
+                or "FORMAL_COHORT_IDENTITY_SCOPE_INCOMPLETE"
+            )
+        elif output_facts_present or any(
+            type(progress_expected_rows.get(table)) is int
+            and progress_expected_rows[table] != 0
+            for table in _M5_COMPLETION_TABLES
+        ):
+            overall_status = "INCOMPLETE"
+            result_reason_code = (
+                "FORMAL_BENCHMARK_M5_STALE_FACTS_WITH_EMPTY_OBSERVATION_SCOPE"
+            )
+        else:
+            overall_status = "INCOMPLETE"
+            result_reason_code = "FORMAL_M5_EMPTY_SCOPE_NOT_PROVEN"
     return {
         "status": overall_status,
-        "reason_code": progress_reason,
+        "reason_code": result_reason_code,
         "t0_session": t0_session.isoformat(),
+        "result_count": sum(
+            len(rows) for rows in (benchmarks, members, targets, controls, outcomes)
+        ),
         "benchmarks": benchmarks,
         "benchmark_members": members,
         "target_outcomes": targets,

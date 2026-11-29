@@ -29,6 +29,56 @@ class DataJobError(Exception):
         super().__init__(message)
 
 
+def _formal_structure_events_fill_can_skip(
+    maturity_day: Mapping[str, Any], completed_readback: Mapping[str, Any]
+) -> bool:
+    """仅在到期键集合与正式Reader读回均完整时复用结构事件结果。"""
+    if (
+        maturity_day.get("formal_structure_events_complete") is not True
+        or completed_readback.get("status") != "AVAILABLE"
+    ):
+        return False
+    expected_by_table = maturity_day.get("formal_structure_events_expected_rows")
+    if not isinstance(expected_by_table, Mapping):
+        return False
+    expected_rows = expected_by_table.get("stock.formal_structure_first_events")
+    readback_rows = completed_readback.get("expected_rows")
+    return (
+        type(expected_rows) is int
+        and expected_rows >= 0
+        and type(readback_rows) is int
+        and readback_rows == expected_rows
+    )
+
+
+def _formal_benchmark_m5_fill_can_skip(
+    maturity_day: Mapping[str, Any], completed_readback: Mapping[str, Any]
+) -> bool:
+    """仅在固定基准/M5成熟且正式Reader读回可用时复用结果。"""
+    if (
+        maturity_day.get("formal_benchmark_m5_complete") is not True
+        or completed_readback.get("status") != "AVAILABLE"
+    ):
+        return False
+    expected_by_table = maturity_day.get("formal_benchmark_m5_expected_rows")
+    required_tables = {
+        "stock.formal_forward_benchmark_members",
+        "stock.formal_forward_target_outcomes",
+        "stock.formal_forward_benchmarks",
+        "stock.formal_m5_matched_controls",
+        "stock.formal_m5_control_outcomes",
+    }
+    if (
+        not isinstance(expected_by_table, Mapping)
+        or set(expected_by_table) != required_tables
+    ):
+        return False
+    return all(
+        type(expected_by_table[table]) is int and expected_by_table[table] >= 0
+        for table in required_tables
+    )
+
+
 def _market_breadth_symbol_readback_mismatches(
     expected: Any, actual: Any
 ) -> tuple[str, ...]:
@@ -1257,7 +1307,7 @@ def build_data_job_plan(
         for t0 in module_output_sessions.get("SECTOR_FOLLOWUP", ()):
             index = official_through_cutoff.index(t0)
             due = {}
-            for horizon in (1, 3, 5):
+            for horizon in (1, 3, 5, 10, 20):
                 endpoint_index = index + horizon
                 if endpoint_index < len(official_through_cutoff):
                     due[horizon] = official_through_cutoff[endpoint_index]
@@ -3325,12 +3375,13 @@ class DataJobCoordinator:
                         status=day_status,
                     )
         r05_maturity_scope: dict[str, Any] = {}
+        r05_calendar_revision: str | None = None
         if request["operation"] == "FILL_MISSING" and {
             "FORMAL_BENCHMARK_M5",
             "FORMAL_STRUCTURE_EVENTS",
         } & set(request["selected_modules"]):
             try:
-                _calendar_id, _calendar_revision, official_sessions = (
+                _calendar_id, r05_calendar_revision, official_sessions = (
                     _load_official_sessions(date.fromisoformat(plan["research_cutoff"]))
                 )
                 requested_t0 = tuple(
@@ -3436,17 +3487,47 @@ class DataJobCoordinator:
             )
             r05_completed = set()
             if r05_mod == "FORMAL_BENCHMARK_M5":
-                r05_completed = {
-                    day
-                    for day, state in r05_maturity_scope.get("by_session", {}).items()
-                    if state.get("formal_benchmark_m5_complete") is True
-                }
+                from stock_a.application.formal_benchmark_m5 import (
+                    read_formal_benchmarks_and_m5,
+                )
+
+                for candidate_day, state in r05_maturity_scope.get(
+                    "by_session", {}
+                ).items():
+                    if state.get("formal_benchmark_m5_complete") is not True:
+                        continue
+                    completed_readback = read_formal_benchmarks_and_m5(
+                        self.config,
+                        t0_session=date.fromisoformat(candidate_day),
+                        research_cutoff=date.fromisoformat(plan["research_cutoff"]),
+                    )
+                    if _formal_benchmark_m5_fill_can_skip(state, completed_readback):
+                        r05_completed.add(candidate_day)
             elif r05_mod == "FORMAL_STRUCTURE_EVENTS":
-                r05_completed = {
-                    day
-                    for day, state in r05_maturity_scope.get("by_session", {}).items()
-                    if state.get("formal_structure_events_complete") is True
-                }
+                from stock_a.storage.postgres.formal_structure_events import (
+                    read_formal_structure_complete_rows,
+                )
+
+                if r05_calendar_revision is not None:
+                    for candidate_day, state in r05_maturity_scope.get(
+                        "by_session", {}
+                    ).items():
+                        due_horizons = tuple(state.get("due_horizons") or ())
+                        if (
+                            state.get("formal_structure_events_complete") is not True
+                            or not due_horizons
+                        ):
+                            continue
+                        completed_readback = read_formal_structure_complete_rows(
+                            self.config,
+                            t0_session=date.fromisoformat(candidate_day),
+                            due_horizons=due_horizons,
+                            calendar_revision=r05_calendar_revision,
+                        )
+                        if _formal_structure_events_fill_can_skip(
+                            state, completed_readback
+                        ):
+                            r05_completed.add(candidate_day)
             elif r05_mod == "FORMAL_FOCUS" and request["operation"] == "FILL_MISSING":
                 from stock_a.research.state import CONTRACT as D2_CONTRACT
                 from stock_a.research.state import Rules as D2Rules
@@ -4098,6 +4179,7 @@ class DataJobCoordinator:
         sector_snapshot_ids: Mapping[str, int] | None = None,
         followup_target_sessions: Sequence[date] | None = None,
         rule_ids: Sequence[str] | None = None,
+        time_lane: str | None = None,
         warning_code: str | None = None,
         warning_message: str | None = None,
     ) -> None:
@@ -4149,6 +4231,7 @@ class DataJobCoordinator:
             sector_snapshot_ids=sector_snapshot_ids,
             followup_target_sessions=followup_target_sessions,
             rule_ids=rule_ids,
+            time_lane=time_lane,
         )
         if not running:
             previous = data_job_pg.read_progress_unit(
@@ -10796,6 +10879,17 @@ def _execute_shared_production_chain_impl(
                     )
                     for rule_id in selected_rules
                 }
+                observations_before_by_rule = {
+                    rule_id: data_job_pg.read_business_table_count(
+                        config,
+                        business_table="stock.formal_research_observations",
+                        target_session=day,
+                        research_cutoff=cutoff,
+                        rule_ids=(rule_id,),
+                        time_lane="H",
+                    )
+                    for rule_id in selected_rules
+                }
                 res = produce_formal_cohort_day(
                     config,
                     target_session=day,
@@ -10864,6 +10958,53 @@ def _execute_shared_production_chain_impl(
                         "expected_rows_by_rule": {},
                     }
                 )
+                observation_oracle: dict[str, Any] = {
+                    "status_by_rule": {},
+                    "reason_codes_by_rule": {},
+                    "expected_keys_by_rule": {},
+                    "actual_keys_by_rule": {},
+                    "expected_descriptors_by_rule": {},
+                }
+                if persisted_rules:
+                    from stock_a.research.state import CONTRACT as D2_CONTRACT
+                    from stock_a.research.state import Rules as D2Rules
+                    from stock_a.storage.postgres.formal_cohort import (
+                        read_formal_cohort_observation_manifest,
+                    )
+
+                    calendar_data, _, cohort_calendar_revision, official_sessions = (
+                        _load_calendar(cutoff)
+                    )
+                    day_index = (
+                        official_sessions.index(day) if day in official_sessions else -1
+                    )
+                    previous_session = (
+                        official_sessions[day_index - 1] if day_index > 0 else None
+                    )
+                    cal_id = str(
+                        calendar_data.get("calendar_id") or "CN_A_SHARE_OFFICIAL"
+                    )
+                    observation_eval_keys = {
+                        rule_id: evaluation_keys.get("expected_keys_by_rule", {}).get(
+                            rule_id
+                        )
+                        if evaluation_keys.get("status_by_rule", {}).get(rule_id)
+                        == "AVAILABLE"
+                        else None
+                        for rule_id in persisted_rules
+                    }
+                    observation_oracle = read_formal_cohort_observation_manifest(
+                        config,
+                        target_session=day,
+                        research_cutoff=cutoff,
+                        rule_ids=persisted_rules,
+                        expected_eval_keys_by_rule=observation_eval_keys,
+                        calendar_id=cal_id,
+                        calendar_revision=cohort_calendar_revision,
+                        d2_rule_identity=D2Rules(D2_CONTRACT, 2, 10, 3, 3).identity,
+                        previous_session=previous_session,
+                        time_lane="H",
+                    )
                 independent_child_keyset_missing = False
                 for unit in day_units:
                     rule_id = str(unit["formal_cohort_rule_id"])
@@ -10992,23 +11133,90 @@ def _execute_shared_production_chain_impl(
                         resolved_unit_keys.add(unit_key(unit))
                         continue
                     if tbl == "stock.formal_research_observations":
-                        data_job_pg.mark_progress_unavailable(
-                            config,
+                        observation_status = observation_oracle.get(
+                            "status_by_rule", {}
+                        ).get(rule_id)
+                        if observation_status != "AVAILABLE":
+                            reason_codes = observation_oracle.get(
+                                "reason_codes_by_rule", {}
+                            ).get(rule_id, ())
+                            data_job_pg.mark_progress_unavailable(
+                                config,
+                                job_id=job_id,
+                                stage_code=unit["stage_code"],
+                                target_session=day,
+                                business_table=tbl,
+                                status=(
+                                    "NOT_COMPUTED"
+                                    if observation_status == "NOT_COMPUTED"
+                                    else "INCOMPLETE"
+                                ),
+                                error_code=str(
+                                    next(
+                                        iter(reason_codes),
+                                        "FORMAL_COHORT_OBSERVATION_KEYSET_NOT_CLOSED",
+                                    )
+                                ),
+                                error_message=(
+                                    f"正式Cohort({day_text})规则{rule_id}观察短键或parent关系无法由独立typed上游闭合。"
+                                ),
+                                source_capture_id=source_capture_id,
+                                producer_version="TRACKING_COHORT_R1|LANE_H",
+                                rule_ids=(rule_id,),
+                            )
+                            independent_child_keyset_missing = True
+                            resolved_unit_keys.add(unit_key(unit))
+                            continue
+                        expected_keys = tuple(
+                            observation_oracle.get("expected_keys_by_rule", {}).get(
+                                rule_id, ()
+                            )
+                        )
+                        actual_keys = tuple(
+                            observation_oracle.get("actual_keys_by_rule", {}).get(
+                                rule_id, ()
+                            )
+                        )
+                        if set(expected_keys) != set(actual_keys):
+                            data_job_pg.mark_progress_unavailable(
+                                config,
+                                job_id=job_id,
+                                stage_code=unit["stage_code"],
+                                target_session=day,
+                                business_table=tbl,
+                                status="INCOMPLETE",
+                                error_code="FORMAL_COHORT_OBSERVATION_KEYSET_READBACK_MISMATCH",
+                                error_message=(
+                                    f"正式Cohort({day_text})规则{rule_id}观察键集合跨事务读回不一致。"
+                                ),
+                                source_capture_id=source_capture_id,
+                                producer_version="TRACKING_COHORT_R1|LANE_H",
+                                rule_ids=(rule_id,),
+                            )
+                            independent_child_keyset_missing = True
+                            resolved_unit_keys.add(unit_key(unit))
+                            continue
+                        observation_rows = len(actual_keys)
+                        progress_callback(
                             job_id=job_id,
                             stage_code=unit["stage_code"],
                             target_session=day,
                             business_table=tbl,
-                            status="NOT_COMPUTED",
-                            error_code="FORMAL_COHORT_EXPECTED_KEYSET_UNAVAILABLE",
-                            error_message=(
-                                "当前Coordinator没有从独立上游重建本规则子行/观察短键；"
-                                "已保留事实，不以Producer行数完成。"
-                            ),
                             source_capture_id=source_capture_id,
-                            producer_version="TRACKING_COHORT_R1",
+                            profile_history_session_count=None,
+                            d1_history_session_count=None,
+                            expected_rows=len(expected_keys),
+                            inserted_rows=max(
+                                0,
+                                observation_rows - observations_before_by_rule[rule_id],
+                            ),
+                            quality_status="COMPLETE_TYPED_OBSERVATION_KEY_PARENT_READBACK",
+                            no_change=False,
+                            producer_version="TRACKING_COHORT_R1|LANE_H",
+                            calendar_revision=cohort_calendar_revision,
                             rule_ids=(rule_id,),
+                            time_lane="H",
                         )
-                        independent_child_keyset_missing = True
                         resolved_unit_keys.add(unit_key(unit))
                         continue
                     actual_rows = data_job_pg.read_business_table_count(

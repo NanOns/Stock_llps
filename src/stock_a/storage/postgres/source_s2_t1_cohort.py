@@ -86,6 +86,7 @@ def persist_source_s2_t1_cohort_in_transaction(
     source_symbols: Sequence[str],
     path_rule_version: str,
     calendar_revision: str,
+    official_calendar_revision_chain: str,
     insert_and_compare: Callable[..., int],
 ) -> dict[str, Any]:
     """在T+1路径写事务中闭合Seed、端点并保存12行S2统计。"""
@@ -228,6 +229,7 @@ def persist_source_s2_t1_cohort_in_transaction(
         path_rule_version=path_rule_version,
         outcomes=outcomes,
         expected_source_count=expected_count,
+        official_calendar_revision_chain=official_calendar_revision_chain,
     )
     selection = "target_session=%s AND endpoint_session=%s AND research_cutoff=%s"
     args = (

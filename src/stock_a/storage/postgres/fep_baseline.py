@@ -777,23 +777,80 @@ def _validate_fep_baseline_closure(rows: list[tuple[Any, ...]]) -> list[str]:
                 for row in group_rows
             ):
                 reasons.append("FEP_READER_T0_GROUP_DENOMINATOR_MISMATCH")
-            path_counts = {
-                tuple(
-                    row[index[name]]
-                    for name in (
-                        "status",
-                        "member_count",
-                        "due_count",
-                        "not_due_count",
-                        "observed_count",
-                        "unknown_count",
-                        "not_computed_count",
+            path_rows = group_rows[1:]
+            endpoint_row = group_rows[0]
+            endpoint_due_count = endpoint_row[index["due_count"]]
+            endpoint_not_due_count = endpoint_row[index["not_due_count"]]
+            endpoint_member_count = endpoint_row[index["member_count"]]
+            if (
+                any(
+                    type(value) is not int or value < 0
+                    for value in (
+                        endpoint_due_count,
+                        endpoint_not_due_count,
+                        endpoint_member_count,
                     )
                 )
-                for row in group_rows[1:]
-            }
-            if len(path_counts) != 1:
-                reasons.append("FEP_READER_T0_PATH_METRICS_PARTIAL")
+                or endpoint_due_count + endpoint_not_due_count != endpoint_member_count
+            ):
+                reasons.append("FEP_READER_T0_ENDPOINT_MATURITY_DENOMINATOR_OPEN")
+            due_counts = {row[index["due_count"]] for row in path_rows}
+            if len(due_counts) != 1 or any(
+                type(row[index["due_count"]]) is not int or row[index["due_count"]] < 0
+                for row in path_rows
+            ):
+                reasons.append("FEP_READER_T0_PATH_METRIC_DUE_DENOMINATOR_MISMATCH")
+            for row in path_rows:
+                member_count = row[index["member_count"]]
+                due_count = row[index["due_count"]]
+                not_due_count = row[index["not_due_count"]]
+                observed_count = row[index["observed_count"]]
+                unknown_count = row[index["unknown_count"]]
+                not_computed_count = row[index["not_computed_count"]]
+                counts = (
+                    member_count,
+                    due_count,
+                    not_due_count,
+                    observed_count,
+                    unknown_count,
+                    not_computed_count,
+                )
+                if (
+                    any(type(value) is not int or value < 0 for value in counts)
+                    or due_count != endpoint_due_count
+                    or (
+                        not_due_count
+                        + observed_count
+                        + unknown_count
+                        + not_computed_count
+                        != member_count
+                    )
+                ):
+                    reasons.append("FEP_READER_T0_PATH_METRIC_QUALITY_PARTITION_OPEN")
+                expected_status = (
+                    "NOT_EVALUABLE"
+                    if member_count == 0
+                    else "OBSERVED"
+                    if observed_count > 0
+                    else "NOT_DUE"
+                    if not_due_count == member_count
+                    else "UNKNOWN"
+                    if unknown_count > 0
+                    else "NOT_COMPUTED"
+                )
+                if row[index["status"]] != expected_status:
+                    reasons.append("FEP_READER_T0_PATH_METRIC_STATUS_MISMATCH")
+                for quantile in ("p25", "p50", "p75"):
+                    numerator = row[index[f"{quantile}_numerator"]]
+                    denominator = row[index[f"{quantile}_denominator"]]
+                    if (
+                        (numerator is None) != (denominator is None)
+                        or denominator is not None
+                        and (int(denominator) <= 0 or observed_count == 0)
+                        or observed_count > 0
+                        and (numerator is None or denominator is None)
+                    ):
+                        reasons.append("FEP_READER_T0_PATH_METRIC_QUANTILE_MISMATCH")
         if by_scope.get(("MATCH_VS_NO_MATCH", "RAW_CLOSE_RETURN", "ALL")) is None:
             reasons.append("FEP_READER_T0_COMPARISON_MISSING")
 

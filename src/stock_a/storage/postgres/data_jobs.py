@@ -206,6 +206,13 @@ _CLEANUP_MODULES = {
             "stock.source_d1_material_anchor_day_facts",
             "stock.source_d1_structure_day_facts",
         ),
+        "row_checked_fk_tables": frozenset(
+            {
+                "stock.source_research_observation_segment_days",
+                "stock.source_rps_pulse_t0_change_facts",
+                "stock.source_t0_early_observation_facts",
+            }
+        ),
         "required_relations": (
             (
                 "stock.source_rule_evaluations",
@@ -214,8 +221,30 @@ _CLEANUP_MODULES = {
             (
                 "stock.source_d1_structure_day_facts",
                 "stock.source_d1_material_anchor_day_facts",
+            ),
+            (
+                "stock.source_rule_evaluations",
                 "stock.source_research_observation_segment_days",
+            ),
+            (
+                "stock.source_rule_evaluations",
                 "stock.source_rps_pulse_t0_change_facts",
+            ),
+            (
+                "stock.source_rule_evaluations",
+                "stock.source_t0_early_observation_facts",
+            ),
+            (
+                "stock.source_research_enrollments",
+                "stock.source_research_observation_segment_days",
+            ),
+            (
+                "stock.source_research_enrollments",
+                "stock.source_rps_pulse_t0_change_facts",
+            ),
+            (
+                "stock.source_research_enrollments",
+                "stock.source_t0_early_observation_facts",
             ),
         ),
         "algorithm_column": "producer_version",
@@ -236,10 +265,50 @@ _CLEANUP_MODULES = {
             "stock.source_d0_launch_day_facts",
             "stock.source_research_enrollments",
         ),
+        "row_checked_fk_tables": frozenset(
+            {
+                "stock.source_d0_formal_admission_day_facts",
+                "stock.source_research_observation_segment_days",
+                "stock.source_rps_pulse_t0_change_facts",
+                "stock.source_t0_early_observation_facts",
+            }
+        ),
         "required_relations": (
             (
                 "stock.source_d0_launch_day_facts",
                 "stock.source_research_enrollments",
+            ),
+            (
+                "stock.source_d0_scenario_day_facts",
+                "stock.source_d0_formal_admission_day_facts",
+            ),
+            (
+                "stock.source_pool_seed_day_facts",
+                "stock.source_d0_formal_admission_day_facts",
+            ),
+            (
+                "stock.source_d0_launch_day_facts",
+                "stock.source_t0_early_observation_facts",
+            ),
+            (
+                "stock.source_pool_seed_day_facts",
+                "stock.source_t0_early_observation_facts",
+            ),
+            (
+                "stock.source_pool_seed_day_facts",
+                "stock.source_rps_pulse_t0_change_facts",
+            ),
+            (
+                "stock.source_research_enrollments",
+                "stock.source_research_observation_segment_days",
+            ),
+            (
+                "stock.source_research_enrollments",
+                "stock.source_rps_pulse_t0_change_facts",
+            ),
+            (
+                "stock.source_research_enrollments",
+                "stock.source_t0_early_observation_facts",
             ),
         ),
         "algorithm_column": "producer_version",
@@ -2784,16 +2853,33 @@ def _cleanup_fk_blockers(cursor: Any, spec: Mapping[str, Any]) -> list[dict[str,
                     "reason": "依赖表未纳入此模块的有界清理顺序",
                 }
             )
-    for referenced_table, dependent_table in spec.get("required_relations", ()):
-        if dependent_table not in relations_by_parent.get(referenced_table, set()):
+    for relation in spec.get("required_relations", ()):
+        if (
+            not isinstance(relation, Sequence)
+            or isinstance(relation, (str, bytes))
+            or len(relation) < 2
+            or any(not isinstance(table, str) or not table for table in relation)
+        ):
             blockers.append(
                 {
-                    "referenced_table": referenced_table,
-                    "dependent_table": dependent_table,
+                    "referenced_table": "",
+                    "dependent_table": "",
                     "constraint": "",
-                    "reason": "预期的父子外键关系与现存PG结构不一致",
+                    "reason": "预期的父子外键关系配置无效",
                 }
             )
+            continue
+        referenced_table, *dependent_tables = relation
+        for dependent_table in dependent_tables:
+            if dependent_table not in relations_by_parent.get(referenced_table, set()):
+                blockers.append(
+                    {
+                        "referenced_table": referenced_table,
+                        "dependent_table": dependent_table,
+                        "constraint": "",
+                        "reason": "预期的父子外键关系与现存PG结构不一致",
+                    }
+                )
     return blockers
 
 
@@ -4763,21 +4849,100 @@ def _cleanup_preview_in_cursor(
     if module_code == "D1":
         for version in versions:
             downstream = version.get("blocking_dependent_target_sessions", ())
-            if not downstream:
-                continue
-            dates = sorted({item["target_session"].isoformat() for item in downstream})
-            rows = sum(int(item["rows"]) for item in downstream)
-            blockers.append(
-                {
-                    "referenced_table": spec["parent_table"],
-                    "dependent_table": "stock.source_research_enrollments",
-                    "constraint": "业务依赖：后续研究登记引用该D1规则的相邻前态",
-                    "reason": (
-                        "该D1事实仍被后续会话作为前态引用；先处理后续研究登记并重新预览，"
-                        f"目标会话={', '.join(dates)}，引用行数={rows}"
-                    ),
-                }
+            if downstream:
+                dates = sorted(
+                    {item["target_session"].isoformat() for item in downstream}
+                )
+                rows = sum(int(item["rows"]) for item in downstream)
+                blockers.append(
+                    {
+                        "referenced_table": spec["parent_table"],
+                        "dependent_table": "stock.source_research_enrollments",
+                        "constraint": "业务依赖：后续研究登记引用该D1规则的相邻前态",
+                        "reason": (
+                            "该D1事实仍被后续会话作为前态引用；先处理后续研究登记并重新预览，"
+                            f"目标会话={', '.join(dates)}，引用行数={rows}"
+                        ),
+                    }
+                )
+            target_session = version["target_session"]
+            cursor.execute(
+                """SELECT array_agg(id ORDER BY id)
+                   FROM stock.source_rule_evaluations WHERE target_session=%s""",
+                (target_session,),
             )
+            rule_fact_ids = list(cursor.fetchone()[0] or ())
+            cursor.execute(
+                """SELECT array_agg(id ORDER BY id)
+                   FROM stock.source_research_enrollments
+                   WHERE rule_fact_id=ANY(%s::bigint[])
+                      OR previous_rule_fact_id=ANY(%s::bigint[])""",
+                (rule_fact_ids, rule_fact_ids),
+            )
+            enrollment_ids = list(cursor.fetchone()[0] or ())
+            cursor.execute(
+                """SELECT array_agg(id ORDER BY id)
+                   FROM stock.source_t0_early_observation_facts
+                   WHERE target_session<=%s
+                     AND (rule_fact_id=ANY(%s::bigint[])
+                          OR enrollment_id=ANY(%s::bigint[]))""",
+                (cutoff, rule_fact_ids, enrollment_ids),
+            )
+            t0_fact_ids = list(cursor.fetchone()[0] or ())
+            dependent_checks = (
+                (
+                    "stock.source_t0_early_observation_facts",
+                    """SELECT count(*) FROM stock.source_t0_early_observation_facts
+                       WHERE target_session<=%s
+                         AND (rule_fact_id=ANY(%s::bigint[])
+                              OR enrollment_id=ANY(%s::bigint[]))""",
+                    (cutoff, rule_fact_ids, enrollment_ids),
+                ),
+                (
+                    "stock.source_research_observation_segment_days",
+                    """SELECT count(*) FROM stock.source_research_observation_segment_days
+                       WHERE t0_session<=%s AND (
+                           anchor_rule_fact_id=ANY(%s::bigint[])
+                           OR evidence_rule_fact_id=ANY(%s::bigint[])
+                           OR source_enrollment_id=ANY(%s::bigint[])
+                           OR parent_enrollment_id=ANY(%s::bigint[])
+                           OR linked_enrollment_id=ANY(%s::bigint[])
+                       )""",
+                    (
+                        cutoff,
+                        rule_fact_ids,
+                        rule_fact_ids,
+                        enrollment_ids,
+                        enrollment_ids,
+                        enrollment_ids,
+                    ),
+                ),
+                (
+                    "stock.source_rps_pulse_t0_change_facts",
+                    """SELECT count(*) FROM stock.source_rps_pulse_t0_change_facts
+                       WHERE target_session<=%s AND (
+                           rule_fact_id=ANY(%s::bigint[])
+                           OR enrollment_id=ANY(%s::bigint[])
+                           OR source_t0_fact_id=ANY(%s::bigint[])
+                       )""",
+                    (cutoff, rule_fact_ids, enrollment_ids, t0_fact_ids),
+                ),
+            )
+            for dependent_table, query, parameters in dependent_checks:
+                cursor.execute(query, parameters)
+                dependent_rows = int(cursor.fetchone()[0] or 0)
+                if dependent_rows:
+                    blockers.append(
+                        {
+                            "referenced_table": spec["parent_table"],
+                            "dependent_table": dependent_table,
+                            "constraint": "D1真实Rule/Enrollment键的后继引用",
+                            "reason": (
+                                f"该D1目标规则仍被{dependent_table}中的"
+                                f"{dependent_rows}行引用；先处理实际后继并重新预览"
+                            ),
+                        }
+                    )
     if module_code == "FOCUS_FORMAL":
         for version in versions:
             t_session = version["target_session"]
@@ -4952,6 +5117,85 @@ def _cleanup_preview_in_cursor(
                             "reason": (
                                 "先清理该日期的SECTOR_PULSE及板块后继，再重新预览D0/Seed；"
                                 f"PG读回到{dependent_rows}条下游事实"
+                            ),
+                        }
+                    )
+        for version in versions:
+            target_session = version["target_session"]
+            cursor.execute(
+                """SELECT array_agg(id ORDER BY id)
+                   FROM stock.source_d0_scenario_day_facts WHERE target_session=%s""",
+                (target_session,),
+            )
+            d0_fact_ids = list(cursor.fetchone()[0] or ())
+            cursor.execute(
+                """SELECT array_agg(id ORDER BY id)
+                   FROM stock.source_pool_seed_day_facts WHERE target_session=%s""",
+                (target_session,),
+            )
+            seed_fact_ids = list(cursor.fetchone()[0] or ())
+            cursor.execute(
+                """SELECT array_agg(id ORDER BY id)
+                   FROM stock.source_d0_launch_day_facts WHERE target_session=%s""",
+                (target_session,),
+            )
+            launch_fact_ids = list(cursor.fetchone()[0] or ())
+            cursor.execute(
+                """SELECT array_agg(id ORDER BY id)
+                   FROM stock.source_research_enrollments
+                   WHERE d0_fact_id=ANY(%s::bigint[])
+                      OR adjacent_d0_fact_id=ANY(%s::bigint[])""",
+                (launch_fact_ids, launch_fact_ids),
+            )
+            enrollment_ids = list(cursor.fetchone()[0] or ())
+            dependent_queries = (
+                (
+                    "stock.source_d0_formal_admission_day_facts",
+                    """SELECT count(*) FROM stock.source_d0_formal_admission_day_facts
+                       WHERE target_session<=%s
+                         AND (raw_fact_id=ANY(%s::bigint[])
+                              OR seed_fact_id=ANY(%s::bigint[]))""",
+                    (cutoff, d0_fact_ids, seed_fact_ids),
+                ),
+                (
+                    "stock.source_t0_early_observation_facts",
+                    """SELECT count(*) FROM stock.source_t0_early_observation_facts
+                       WHERE target_session<=%s
+                         AND (d0_fact_id=ANY(%s::bigint[])
+                              OR seed_fact_id=ANY(%s::bigint[])
+                              OR enrollment_id=ANY(%s::bigint[]))""",
+                    (cutoff, launch_fact_ids, seed_fact_ids, enrollment_ids),
+                ),
+                (
+                    "stock.source_rps_pulse_t0_change_facts",
+                    """SELECT count(*) FROM stock.source_rps_pulse_t0_change_facts
+                       WHERE target_session<=%s
+                         AND (previous_seed_fact_id=ANY(%s::bigint[])
+                              OR enrollment_id=ANY(%s::bigint[]))""",
+                    (cutoff, seed_fact_ids, enrollment_ids),
+                ),
+                (
+                    "stock.source_research_observation_segment_days",
+                    """SELECT count(*) FROM stock.source_research_observation_segment_days
+                       WHERE t0_session<=%s
+                         AND (source_enrollment_id=ANY(%s::bigint[])
+                              OR parent_enrollment_id=ANY(%s::bigint[])
+                              OR linked_enrollment_id=ANY(%s::bigint[]))""",
+                    (cutoff, enrollment_ids, enrollment_ids, enrollment_ids),
+                ),
+            )
+            for dependent_table, query, parameters in dependent_queries:
+                cursor.execute(query, parameters)
+                dependent_rows = int(cursor.fetchone()[0] or 0)
+                if dependent_rows:
+                    blockers.append(
+                        {
+                            "referenced_table": spec["parent_table"],
+                            "dependent_table": dependent_table,
+                            "constraint": "D0真实Fact/Seed/Enrollment键的后继引用",
+                            "reason": (
+                                f"该D0目标仍被{dependent_table}中的"
+                                f"{dependent_rows}行引用；先处理实际后继并重新预览"
                             ),
                         }
                     )
@@ -5229,12 +5473,12 @@ def clear_derived_module(
         def record_r05_delete(table: str, target_session: date, count: int) -> None:
             if not count:
                 return
-            deleted_rows[table] += count
+            deleted_rows[table] = deleted_rows.get(table, 0) + count
             day_counts = deleted_by_session.setdefault(
                 target_session.isoformat(),
                 {name: 0 for name in cleanup_count_tables},
             )
-            day_counts[table] += count
+            day_counts[table] = day_counts.get(table, 0) + count
 
         def record_r05_rule_deletes(
             table: str, target_session: date, rows: Sequence[tuple[Any, ...]]
@@ -6431,6 +6675,9 @@ def clear_derived_module(
         invalidated_tables = list(
             dict.fromkeys([*cleanup_count_tables, *r03_cascade_tables])
         )
+        r03_planned_sessions = set(r03_plan.get("sector_sessions") or ()) | set(
+            r03_plan.get("market_sessions") or ()
+        )
         invalidated_sessions = sorted(set(sessions) | r03_cascade_sessions)
         downstream_invalidated_tables: list[str] = list(r03_cascade_tables)
         downstream_existing_fact_counts: dict[str, int] = {
@@ -6439,6 +6686,7 @@ def clear_derived_module(
         downstream_subsequent_sessions: list[str] = [
             d.isoformat() for d in sorted(r03_cascade_sessions - set(sessions))
         ]
+        r05_dependent_sessions: set[date] = set()
         if module_code == "CROSS_SECTION" and sessions:
             dep_sessions = sorted(
                 {
@@ -6448,6 +6696,7 @@ def clear_derived_module(
                 }
             )
             if dep_sessions:
+                r05_dependent_sessions.update(dep_sessions)
                 invalidated_sessions = sorted(
                     set(invalidated_sessions) | set(dep_sessions)
                 )
@@ -6515,6 +6764,7 @@ def clear_derived_module(
                 for tbl in downstream_invalidated_tables
             }
             if subsequent:
+                r05_dependent_sessions.update(subsequent)
                 downstream_subsequent_sessions = [d.isoformat() for d in subsequent]
                 invalidated_sessions = sorted(
                     set(invalidated_sessions) | set(subsequent)
@@ -6545,10 +6795,12 @@ def clear_derived_module(
             cursor.execute(
                 """SELECT DISTINCT target_session FROM stock.data_job_progress
                    WHERE target_session >= %s
+                     AND target_session <= %s
                      AND business_table = ANY(%s)
                      AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')""",
                 (
                     min_d2_day,
+                    cutoff,
                     [
                         "stock.d2_episode_day_states",
                         "stock.d2_primary_episode_day_facts",
@@ -6567,9 +6819,12 @@ def clear_derived_module(
         elif (
             module_code
             in (
+                "D0",
+                "D1",
                 "D0_D1",
                 "STATIC_RESEARCH",
                 "FOCUS_FORMAL",
+                "FOCUS_RESEARCH_CONTEXT",
                 "R03_SECTOR_LOO",
                 "R03_SECTOR_NATIVE",
             )
@@ -6583,10 +6838,32 @@ def clear_derived_module(
                          AND structure_type IN ('DYNAMIC_MA5', 'DYNAMIC_MA20')""",
                     (list(sessions),),
                 )
+            r04_progress_tables = [
+                "stock.d2_episode_day_states",
+                "stock.d2_primary_episode_day_facts",
+                "stock.stock_risk_day_facts",
+                "stock.stock_priority_day_facts",
+                "stock.stock_radar_day_events",
+                "stock.stock_near_miss_day_facts",
+            ]
             cursor.execute(
-                """SELECT DISTINCT session_date FROM stock.d2_episode_day_states
-                   WHERE session_date >= %s""",
-                (min_r04_day,),
+                """SELECT DISTINCT session_date
+                   FROM stock.d2_episode_day_states
+                   WHERE session_date >= %s AND session_date <= %s
+                   UNION
+                   SELECT target_session
+                   FROM stock.data_job_progress
+                   WHERE target_session >= %s AND target_session <= %s
+                     AND business_table=ANY(%s::text[])
+                     AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                   ORDER BY 1""",
+                (
+                    min_r04_day,
+                    cutoff,
+                    min_r04_day,
+                    cutoff,
+                    r04_progress_tables,
+                ),
             )
             d2_subsequent_days = [r[0] for r in cursor.fetchall()]
             r04_d2_tables = (
@@ -6625,15 +6902,13 @@ def clear_derived_module(
                      )""",
                 (min_r04_day,),
             )
-            r04_progress_days = sorted(set(d2_subsequent_days) | set(sessions))
-            r04_progress_tables = [
-                "stock.d2_episode_day_states",
-                "stock.d2_primary_episode_day_facts",
-                "stock.stock_risk_day_facts",
-                "stock.stock_priority_day_facts",
-                "stock.stock_radar_day_events",
-                "stock.stock_near_miss_day_facts",
-            ]
+            r04_progress_days = sorted(
+                {
+                    day
+                    for day in set(d2_subsequent_days) | set(sessions)
+                    if day <= cutoff
+                }
+            )
             cursor.execute(
                 """UPDATE stock.data_job_progress AS p
                    SET status='NOT_COMPUTED',completed_units=0,expected_rows=NULL,
@@ -6656,7 +6931,245 @@ def clear_derived_module(
             )
             r04_cascade_inv_rows.extend(cursor.fetchall())
 
-        invalidated_rows: list[tuple[Any, str]] = list(r04_cascade_inv_rows)
+        r05_progress_tables = (
+            "stock.formal_focus_episode_day_facts",
+            "stock.formal_cohort_evaluations",
+            "stock.formal_cohort_event_subrows",
+            "stock.formal_research_observations",
+            "stock.formal_forward_benchmark_members",
+            "stock.formal_forward_target_outcomes",
+            "stock.formal_forward_benchmarks",
+            "stock.formal_m5_matched_controls",
+            "stock.formal_m5_control_outcomes",
+            "stock.formal_structure_first_events",
+        )
+        r05_upstream_clear_modules = {
+            "D0",
+            "D1",
+            "D0_D1",
+            "STATIC_RESEARCH",
+            "FOCUS_FORMAL",
+            "FOCUS_RESEARCH_CONTEXT",
+            "D2_LIFECYCLE",
+            "CROSS_SECTION",
+            "CORE_PROFILE",
+            "R03_SECTOR_NATIVE",
+            "R03_SECTOR_LOO",
+            "R03_SECTOR_ROTATION",
+            "TDX_SECTOR_MEMBERS",
+        }
+        r03_market_only_sessions = (
+            set(r03_plan.get("market_sessions") or ())
+            - set(sessions)
+            - set(r03_plan.get("sector_sessions") or ())
+            - r05_dependent_sessions
+        )
+        r05_invalidated_sessions = sorted(
+            {
+                day
+                for day in (set(invalidated_sessions) | r03_planned_sessions)
+                - r03_market_only_sessions
+                if type(day) is date and day <= cutoff
+            }
+        )
+        r05_invalidated_progress_rows: list[tuple[Any, str]] = []
+        r05_deleted_fact_counts: dict[str, int] = {}
+        if module_code in r05_upstream_clear_modules and r05_invalidated_sessions:
+            cursor.execute(
+                """SELECT count(*) FROM stock.data_job_progress p
+                   WHERE p.target_session=ANY(%s::date[])
+                     AND p.business_table=ANY(%s::text[])
+                     AND p.status='RUNNING'
+                     AND (%s::uuid IS NULL OR p.job_id<>%s)""",
+                (
+                    r05_invalidated_sessions,
+                    list(r05_progress_tables),
+                    current_job_id,
+                    current_job_id,
+                ),
+            )
+            if int(cursor.fetchone()[0] or 0):
+                raise DataJobPgError(
+                    "DATA_JOB_CLEANUP_BUSY",
+                    "R05失效会话存在正在运行的正式研究单元；未删除R05事实",
+                )
+
+            for target_session in reversed(r05_invalidated_sessions):
+                cursor.execute(
+                    """SELECT id FROM stock.formal_cohort_evaluations
+                       WHERE target_session=%s ORDER BY id""",
+                    (target_session,),
+                )
+                evaluation_ids = [int(row[0]) for row in cursor.fetchall()]
+                cursor.execute(
+                    """SELECT id FROM stock.formal_research_observations
+                       WHERE t0_session=%s ORDER BY id""",
+                    (target_session,),
+                )
+                observation_ids = [int(row[0]) for row in cursor.fetchall()]
+
+                observation_scoped_deletes = (
+                    (
+                        "stock.formal_structure_first_events",
+                        "DELETE FROM stock.formal_structure_first_events WHERE observation_id=ANY(%s::bigint[])",
+                    ),
+                    (
+                        "stock.formal_m5_control_outcomes",
+                        "DELETE FROM stock.formal_m5_control_outcomes WHERE observation_id=ANY(%s::bigint[])",
+                    ),
+                    (
+                        "stock.formal_m5_matched_controls",
+                        "DELETE FROM stock.formal_m5_matched_controls WHERE observation_id=ANY(%s::bigint[])",
+                    ),
+                    (
+                        "stock.formal_forward_target_outcomes",
+                        "DELETE FROM stock.formal_forward_target_outcomes WHERE observation_id=ANY(%s::bigint[])",
+                    ),
+                )
+                if observation_ids:
+                    for table, query in observation_scoped_deletes:
+                        cursor.execute(query, (observation_ids,))
+                        count = cursor.rowcount
+                        record_r05_delete(table, target_session, count)
+                        r05_deleted_fact_counts[table] = (
+                            r05_deleted_fact_counts.get(table, 0) + count
+                        )
+
+                cursor.execute(
+                    """DELETE FROM stock.formal_forward_benchmarks
+                       WHERE t0_session=%s AND target_key LIKE 'OBS:%%'""",
+                    (target_session,),
+                )
+                count = cursor.rowcount
+                record_r05_delete(
+                    "stock.formal_forward_benchmarks", target_session, count
+                )
+                r05_deleted_fact_counts["stock.formal_forward_benchmarks"] = (
+                    r05_deleted_fact_counts.get("stock.formal_forward_benchmarks", 0)
+                    + count
+                )
+
+                for table, query in (
+                    (
+                        "stock.formal_forward_benchmark_members",
+                        "DELETE FROM stock.formal_forward_benchmark_members WHERE t0_session=%s",
+                    ),
+                    (
+                        "stock.formal_focus_episode_day_facts",
+                        "DELETE FROM stock.formal_focus_episode_day_facts WHERE target_session=%s",
+                    ),
+                ):
+                    cursor.execute(query, (target_session,))
+                    count = cursor.rowcount
+                    record_r05_delete(table, target_session, count)
+                    r05_deleted_fact_counts[table] = (
+                        r05_deleted_fact_counts.get(table, 0) + count
+                    )
+
+                if observation_ids:
+                    cursor.execute(
+                        """DELETE FROM stock.formal_research_observations
+                           WHERE id=ANY(%s::bigint[])""",
+                        (observation_ids,),
+                    )
+                    count = cursor.rowcount
+                    record_r05_delete(
+                        "stock.formal_research_observations",
+                        target_session,
+                        count,
+                    )
+                    r05_deleted_fact_counts["stock.formal_research_observations"] = (
+                        r05_deleted_fact_counts.get(
+                            "stock.formal_research_observations", 0
+                        )
+                        + count
+                    )
+
+                if evaluation_ids:
+                    cursor.execute(
+                        """DELETE FROM stock.formal_cohort_event_subrows
+                           WHERE evaluation_id=ANY(%s::bigint[])""",
+                        (evaluation_ids,),
+                    )
+                    count = cursor.rowcount
+                    record_r05_delete(
+                        "stock.formal_cohort_event_subrows", target_session, count
+                    )
+                    r05_deleted_fact_counts["stock.formal_cohort_event_subrows"] = (
+                        r05_deleted_fact_counts.get(
+                            "stock.formal_cohort_event_subrows", 0
+                        )
+                        + count
+                    )
+                    cursor.execute(
+                        """DELETE FROM stock.formal_cohort_evaluations
+                           WHERE id=ANY(%s::bigint[])""",
+                        (evaluation_ids,),
+                    )
+                    count = cursor.rowcount
+                    record_r05_delete(
+                        "stock.formal_cohort_evaluations", target_session, count
+                    )
+                    r05_deleted_fact_counts["stock.formal_cohort_evaluations"] = (
+                        r05_deleted_fact_counts.get(
+                            "stock.formal_cohort_evaluations", 0
+                        )
+                        + count
+                    )
+
+            cursor.execute(
+                """UPDATE stock.data_job_progress AS p
+                   SET status='NOT_COMPUTED',completed_units=0,expected_rows=NULL,
+                       verified_rows=NULL,inserted_rows=0,updated_rows=0,
+                       quality_status=NULL,error_code='UPSTREAM_SOURCE_CLEARED',
+                       error_message='R05依赖输入已清理；对应T0派生结果已定向失效，需重新生成。',
+                       deleted_rows=0,updated_at=clock_timestamp(),
+                       completed_at=NULL,verified_at=NULL
+                   WHERE p.target_session=ANY(%s::date[])
+                     AND p.business_table=ANY(%s::text[])
+                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                     AND (%s::uuid IS NULL OR p.job_id<>%s)
+                   RETURNING job_id,business_table""",
+                (
+                    r05_invalidated_sessions,
+                    list(r05_progress_tables),
+                    current_job_id,
+                    current_job_id,
+                ),
+            )
+            r05_invalidated_progress_rows.extend(cursor.fetchall())
+
+        r05_cascade_changed = bool(
+            any(count > 0 for count in r05_deleted_fact_counts.values())
+            or r05_invalidated_progress_rows
+        )
+        if r05_invalidated_sessions and module_code in r05_upstream_clear_modules:
+            invalidated_tables = list(
+                dict.fromkeys([*invalidated_tables, *r05_progress_tables])
+            )
+            downstream_invalidated_tables = list(
+                dict.fromkeys([*downstream_invalidated_tables, *r05_progress_tables])
+            )
+            downstream_existing_fact_counts.update(
+                {
+                    table: count
+                    for table, count in r05_deleted_fact_counts.items()
+                    if count > 0
+                }
+            )
+            downstream_subsequent_sessions = sorted(
+                set(downstream_subsequent_sessions)
+                | {
+                    day.isoformat()
+                    for day in r05_invalidated_sessions
+                    if day not in set(sessions)
+                }
+            )
+
+        invalidated_rows: list[tuple[Any, str]] = [
+            *r04_cascade_inv_rows,
+            *r05_invalidated_progress_rows,
+        ]
         if invalidated_sessions and cleanup_count_tables and not scoped_cohort_clear:
             cursor.execute(
                 """UPDATE stock.data_job_progress AS p
@@ -6703,7 +7216,9 @@ def clear_derived_module(
 
         result = {
             **preview,
-            "status": "CLEARED" if preview["affected_rows"] else "NO_CHANGE",
+            "status": "CLEARED"
+            if preview["affected_rows"] or r05_cascade_changed
+            else "NO_CHANGE",
             "deleted_rows_by_table": deleted_rows,
             "deleted_rows_by_session": deleted_by_session,
             "deleted_rows_by_rule_session": deleted_by_rule_session,
@@ -6711,6 +7226,11 @@ def clear_derived_module(
             "downstream_invalidated_progress_count": downstream_invalidated_progress_count,
             "downstream_existing_fact_counts": downstream_existing_fact_counts,
             "downstream_subsequent_sessions": downstream_subsequent_sessions,
+            "r05_invalidated_sessions": [
+                day.isoformat() for day in r05_invalidated_sessions
+            ]
+            if module_code in r05_upstream_clear_modules
+            else [],
             "invalidated_progress_units": len(invalidated_rows),
             "database_write_attempted": True,
             "source_io_attempted": False,
@@ -6986,6 +7506,79 @@ def _formal_t0_forward_member_inputs_in_cursor(
 
     from stock_a.storage.postgres.formal_cohort import FORMAL_STOCK_RULES
 
+    complete_progress_states = {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+
+    def _completed_progress_matches(
+        *, stage_code: str, business_table: str, actual_count: int
+    ) -> bool:
+        cursor.execute(
+            """SELECT p.status,p.expected_rows,p.verified_rows,p.quality_status,
+                      p.completed_at
+               FROM stock.data_job_progress p
+               JOIN stock.data_jobs j ON j.job_id=p.job_id
+               WHERE p.target_session=%s AND p.stage_code=%s
+                 AND p.business_table=%s
+                 AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                 AND p.completed_at IS NOT NULL
+               ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+               LIMIT 1""",
+            (target_session, stage_code, business_table),
+        )
+        progress = cursor.fetchone()
+        return bool(
+            progress is not None
+            and str(progress[0]) in complete_progress_states
+            and progress[1] is not None
+            and progress[2] is not None
+            and progress[3]
+            and int(progress[1]) == actual_count
+            and int(progress[2]) == actual_count
+        )
+
+    upstream_progress_complete = True
+    for stage_code, business_table, count_sql in (
+        (
+            "CORE_PROFILE",
+            "stock.source_symbol_price_profiles",
+            "SELECT count(*) FROM stock.source_symbol_price_profiles WHERE target_session=%s",
+        ),
+        (
+            "CROSS_SECTION",
+            "stock.source_cross_section_day_facts",
+            "SELECT count(*) FROM stock.source_cross_section_day_facts WHERE target_session=%s",
+        ),
+    ):
+        cursor.execute(count_sql, (target_session,))
+        actual_count = int(cursor.fetchone()[0] or 0)
+        upstream_progress_complete = upstream_progress_complete and (
+            _completed_progress_matches(
+                stage_code=stage_code,
+                business_table=business_table,
+                actual_count=actual_count,
+            )
+        )
+    cursor.execute(
+        """SELECT count(*) FROM stock.source_pool_seed_day_facts
+           WHERE target_session=%s""",
+        (target_session,),
+    )
+    seed_total_count = int(cursor.fetchone()[0] or 0)
+    cursor.execute(
+        """SELECT count(*) FROM stock.source_pool_seed_day_facts
+           WHERE target_session=%s
+             AND producer_version='SOURCE_POOL_SEED_CORE_PROFILE_R2'""",
+        (target_session,),
+    )
+    seed_r2_count = int(cursor.fetchone()[0] or 0)
+    upstream_progress_complete = upstream_progress_complete and (
+        seed_total_count == seed_r2_count
+        and _completed_progress_matches(
+            stage_code="STATIC_RESEARCH",
+            business_table="stock.source_pool_seed_day_facts",
+            actual_count=seed_total_count,
+        )
+    )
+
     cursor.execute(
         """SELECT rule_id,entity_id,source_symbol,universe_status
            FROM stock.formal_cohort_evaluations
@@ -6995,6 +7588,27 @@ def _formal_t0_forward_member_inputs_in_cursor(
         (target_session, list(FORMAL_STOCK_RULES)),
     )
     evaluation_rows = cursor.fetchall()
+    cursor.execute(
+        """SELECT e.rule_id,e.entity_id,e.source_symbol,e.board_kind,e.is_st,
+                  e.universe_status,e.state,s.safety_state,
+                  p.pos60_exact_numerator,p.pos60_exact_denominator,p.pos60_quality,
+                  p.liquidity_mean20_exact_numerator,
+                  p.liquidity_mean20_exact_denominator,p.liquidity_mean20_quality,
+                  c.rps20_exact,c.rps20_quality
+           FROM stock.formal_cohort_evaluations e
+           LEFT JOIN stock.source_pool_seed_day_facts s
+             ON s.target_session=e.target_session AND s.source_symbol=e.source_symbol
+            AND s.producer_version='SOURCE_POOL_SEED_CORE_PROFILE_R2'
+           LEFT JOIN stock.source_symbol_price_profiles p
+             ON p.target_session=e.target_session AND p.source_symbol=e.source_symbol
+           LEFT JOIN stock.source_cross_section_day_facts c
+             ON c.target_session=e.target_session AND c.source_symbol=e.source_symbol
+           WHERE e.target_session=%s AND e.entity_type='STOCK'
+             AND e.rule_id=ANY(%s::text[])
+           ORDER BY e.rule_id,e.entity_id""",
+        (target_session, list(FORMAL_STOCK_RULES)),
+    )
+    m5_evaluation_rows = cursor.fetchall()
     entity_ids_by_symbol: dict[str, set[str]] = {}
     universe_status_by_symbol: dict[str, set[str]] = {}
     symbols_by_rule: dict[str, set[str]] = {}
@@ -7185,7 +7799,7 @@ def _formal_t0_forward_member_inputs_in_cursor(
                 )
         prices = {row[0] for row in candidates}
         units = {row[2] for row in candidates}
-        if len(prices) == 1:
+        if len(prices) == 1 and len(units) == 1:
             price = next(iter(prices))
             capture_set = {row[1] for row in candidates}
             t0_price_info[symbol] = {
@@ -7213,7 +7827,7 @@ def _formal_t0_forward_member_inputs_in_cursor(
             }
 
     market_members: dict[str, dict[str, Any]] | None = None
-    if universe_sets_complete:
+    if universe_sets_complete and upstream_progress_complete:
         eligible_symbols = sorted(symbols_by_rule[FORMAL_STOCK_RULES[0]])
         basket_symbols = [
             symbol
@@ -7266,8 +7880,77 @@ def _formal_t0_forward_member_inputs_in_cursor(
     snapshot_ids = sorted(
         set(snapshot_ids_by_kind["INDUSTRY"] + snapshot_ids_by_kind["CONCEPT"])
     )
+    tdx_progress_complete = True
+    progress_rows_by_table: dict[str, tuple[Any, ...]] = {}
+    for business_table in (
+        "stock.tdx_sector_source_snapshots",
+        "stock.tdx_sector_catalog",
+        "stock.tdx_sector_members",
+    ):
+        cursor.execute(
+            """SELECT p.industry_snapshot_id,p.concept_snapshot_id,p.status,
+                      p.expected_rows,p.verified_rows,p.quality_status,p.completed_at
+               FROM stock.data_job_progress p
+               JOIN stock.data_jobs j ON j.job_id=p.job_id
+               WHERE p.target_session=%s AND p.stage_code='SOURCE_SECTOR_MEMBERS'
+                 AND p.business_table=%s
+                 AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                 AND p.completed_at IS NOT NULL
+               ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+               LIMIT 1""",
+            (target_session, business_table),
+        )
+        progress_rows_by_table[business_table] = cursor.fetchone()
+    tdx_progress_rows = list(progress_rows_by_table.values())
+    if any(
+        row is None
+        or row[0] is None
+        or row[1] is None
+        or row[2] not in complete_progress_states
+        or row[3] is None
+        or row[4] is None
+        or row[5] != "COMPLETE_NON_PIT_CURRENT_MEMBERSHIP"
+        or row[6] is None
+        for row in tdx_progress_rows
+    ):
+        tdx_progress_complete = False
+    elif len({(int(row[0]), int(row[1])) for row in tdx_progress_rows}) != 1:
+        tdx_progress_complete = False
+    else:
+        industry_snapshot_id, concept_snapshot_id = (
+            int(tdx_progress_rows[0][0]),
+            int(tdx_progress_rows[0][1]),
+        )
+        if set(snapshot_ids_by_kind["INDUSTRY"]) != {industry_snapshot_id} or set(
+            snapshot_ids_by_kind["CONCEPT"]
+        ) != {concept_snapshot_id}:
+            tdx_progress_complete = False
+        if tdx_progress_complete:
+            snapshot_array = [industry_snapshot_id, concept_snapshot_id]
+            table_count_queries = {
+                "stock.tdx_sector_source_snapshots": (
+                    "SELECT count(*) FROM stock.tdx_sector_source_snapshots "
+                    "WHERE snapshot_id=ANY(%s::bigint[])"
+                ),
+                "stock.tdx_sector_catalog": (
+                    "SELECT count(*) FROM stock.tdx_sector_catalog "
+                    "WHERE snapshot_id=ANY(%s::bigint[])"
+                ),
+                "stock.tdx_sector_members": (
+                    "SELECT count(*) FROM stock.tdx_sector_members m "
+                    "JOIN stock.tdx_sector_catalog c ON c.id=m.catalog_id "
+                    "WHERE c.snapshot_id=ANY(%s::bigint[])"
+                ),
+            }
+            for business_table, query in table_count_queries.items():
+                cursor.execute(query, (snapshot_array,))
+                actual_count = int(cursor.fetchone()[0] or 0)
+                progress = progress_rows_by_table[business_table]
+                if int(progress[3]) != actual_count or int(progress[4]) != actual_count:
+                    tdx_progress_complete = False
     tdx_members_by_board: dict[tuple[str, str], dict[str, dict[str, Any]] | None] = {}
     tdx_member_symbols: dict[tuple[int, str, str], set[str]] = {}
+    tdx_bad_membership_keys: set[tuple[int, str, str]] = set()
     tdx_catalog_keys: dict[int, set[tuple[str, str]]] = {}
     if snapshot_ids:
         cursor.execute(
@@ -7283,6 +7966,10 @@ def _formal_t0_forward_member_inputs_in_cursor(
                 tdx_member_symbols.setdefault(
                     (int(snapshot_id), str(kind), str(board_id)), set()
                 ).add(str(symbol))
+            else:
+                tdx_bad_membership_keys.add(
+                    (int(snapshot_id), str(kind), str(board_id))
+                )
         cursor.execute(
             """SELECT snapshot_id,board_kind,board_native_id
                FROM stock.tdx_sector_catalog WHERE snapshot_id=ANY(%s::bigint[])""",
@@ -7306,6 +7993,12 @@ def _formal_t0_forward_member_inputs_in_cursor(
             else set()
         )
         for board_kind, board_id in sorted(board_keys):
+            if any(
+                (snapshot_id, board_kind, board_id) in tdx_bad_membership_keys
+                for snapshot_id in current_snapshot_ids
+            ):
+                tdx_members_by_board[(board_kind, board_id)] = None
+                continue
             member_sets = [
                 tdx_member_symbols.get((snapshot_id, board_kind, board_id), set())
                 for snapshot_id in current_snapshot_ids
@@ -7331,7 +8024,157 @@ def _formal_t0_forward_member_inputs_in_cursor(
                         "price_source_capture_id": info.get("capture_id"),
                         "weight": weight,
                     }
-            tdx_members_by_board[(board_kind, board_id)] = board_members
+            tdx_members_by_board[(board_kind, board_id)] = (
+                board_members if board_members else None
+            )
+
+    industry_membership_maps: list[dict[str, set[str]]] = []
+    for snapshot_id in snapshot_ids_by_kind["INDUSTRY"]:
+        symbol_boards: dict[str, set[str]] = {}
+        for (candidate_snapshot, kind, board_id), symbols in tdx_member_symbols.items():
+            if candidate_snapshot == snapshot_id and kind == "INDUSTRY":
+                for symbol in symbols:
+                    symbol_boards.setdefault(symbol, set()).add(board_id)
+        industry_membership_maps.append(symbol_boards)
+    verified_industry_by_symbol: dict[str, str] = {}
+    if (
+        tdx_progress_complete
+        and industry_membership_maps
+        and all(
+            mapping == industry_membership_maps[0]
+            for mapping in industry_membership_maps[1:]
+        )
+    ):
+        verified_industry_by_symbol = {
+            symbol: next(iter(board_ids))
+            for symbol, board_ids in industry_membership_maps[0].items()
+            if len(board_ids) == 1
+        }
+    cursor.execute(
+        """SELECT target_entity_id,primary_industry_id
+           FROM stock.r03_sector_loo_support_facts
+           WHERE trade_date=%s AND board_kind='INDUSTRY'
+             AND recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+           ORDER BY target_entity_id""",
+        (target_session, cutoff),
+    )
+    loo_industry_values: dict[str, set[str | None]] = {}
+    for entity_id, industry_id in cursor.fetchall():
+        loo_industry_values.setdefault(str(entity_id), set()).add(
+            str(industry_id) if industry_id is not None else None
+        )
+    entity_by_symbol = dict(entity_by_symbol)
+    verified_industry_by_entity = {
+        entity_by_symbol[symbol]: industry_id
+        for symbol, industry_id in verified_industry_by_symbol.items()
+        if symbol in entity_by_symbol
+        and loo_industry_values.get(entity_by_symbol[symbol]) == {industry_id}
+    }
+
+    m5_eval_by_rule_entity: dict[tuple[str, str], dict[str, Any]] = {}
+    m5_eval_inputs_complete = bool(FORMAL_STOCK_RULES)
+    expected_m5_eval_keys = {
+        (str(rule_id), str(entity_id))
+        for rule_id, entity_id, symbol, universe_status in evaluation_rows
+        if symbol and universe_status == "ELIGIBLE"
+    }
+    for row in m5_evaluation_rows:
+        (
+            rule_id,
+            entity_id,
+            symbol,
+            board,
+            is_st,
+            universe_status,
+            rule_state,
+            safety_state,
+            pos_num,
+            pos_den,
+            pos_quality,
+            amt_num,
+            amt_den,
+            amt_quality,
+            rps_value,
+            rps_quality,
+        ) = row
+        if not symbol or universe_status != "ELIGIBLE":
+            continue
+        rule_id = str(rule_id)
+        entity_id = str(entity_id)
+        symbol = str(symbol)
+        if entity_by_symbol.get(symbol) != entity_id:
+            m5_eval_inputs_complete = False
+            continue
+        key = (rule_id, entity_id)
+        if key in m5_eval_by_rule_entity:
+            m5_eval_inputs_complete = False
+            m5_eval_by_rule_entity.pop(key, None)
+            continue
+        try:
+            pos60 = (
+                Fraction(str(pos_num)) / Fraction(str(pos_den))
+                if pos_quality == "OBSERVED"
+                and pos_num is not None
+                and pos_den is not None
+                else None
+            )
+            amt20 = (
+                Fraction(str(amt_num)) / Fraction(str(amt_den))
+                if amt_quality == "OBSERVED"
+                and amt_num is not None
+                and amt_den is not None
+                else None
+            )
+            rps20 = (
+                Fraction(str(rps_value))
+                if rps_quality == "OBSERVED" and rps_value is not None
+                else None
+            )
+        except (TypeError, ValueError, ZeroDivisionError):
+            m5_eval_inputs_complete = False
+            pos60 = amt20 = rps20 = None
+        price_info = t0_price_info.get(symbol, {})
+        m5_eval_by_rule_entity[key] = {
+            "entity_id": entity_id,
+            "source_symbol": symbol,
+            "rule_state": str(rule_state),
+            "safety_gate_passed": True
+            if safety_state == "TRUE"
+            else False
+            if safety_state == "FALSE"
+            else None,
+            "board_type": str(board) if board is not None else None,
+            "board_quality": "OBSERVED" if board is not None else "UNKNOWN",
+            "is_st": is_st,
+            "is_st_quality": "OBSERVED" if is_st is not None else "UNKNOWN",
+            "industry_id": verified_industry_by_entity.get(entity_id),
+            "industry_quality": "OBSERVED"
+            if verified_industry_by_entity.get(entity_id) is not None
+            else "UNKNOWN",
+            "p0": price_info.get("p0")
+            if price_info.get("quality") == "OBSERVED"
+            else None,
+            "p0_quality": str(price_info.get("quality") or "UNKNOWN"),
+            "rps20": rps20,
+            "rps20_quality": str(rps_quality or "UNKNOWN"),
+            "pos60": pos60,
+            "pos60_quality": str(pos_quality or "UNKNOWN"),
+            "amt20": amt20,
+            "amt20_quality": str(amt_quality or "UNKNOWN"),
+            "safety_quality": "OBSERVED"
+            if safety_state in {"TRUE", "FALSE"}
+            else "UNKNOWN",
+        }
+    if (
+        not universe_sets_complete
+        or not upstream_progress_complete
+        or not tdx_progress_complete
+        or set(m5_eval_by_rule_entity) != expected_m5_eval_keys
+    ):
+        m5_eval_inputs_complete = False
+    if not tdx_progress_complete:
+        for board in tuple(tdx_members_by_board):
+            tdx_members_by_board[board] = None
 
     return {
         "universe_complete": universe_sets_complete,
@@ -7339,7 +8182,25 @@ def _formal_t0_forward_member_inputs_in_cursor(
         "tdx_t0_price_info": t0_price_info,
         "market_members": market_members,
         "tdx_members_by_board": tdx_members_by_board,
+        "verified_industry_by_entity": verified_industry_by_entity,
+        "m5_evaluation_candidates": m5_eval_by_rule_entity,
+        "m5_inputs_complete": m5_eval_inputs_complete,
     }
+
+
+def _m5_control_candidate_oracle_complete(
+    *,
+    stock_observation_ids: Sequence[int],
+    universe_complete: bool,
+    m5_inputs_complete: bool,
+    cohort_status: str,
+) -> bool:
+    """只在存在股票目标时要求重建M5候选；合法空控制集仍须Cohort闭合。"""
+    if cohort_status != "AVAILABLE":
+        return False
+    if not stock_observation_ids:
+        return True
+    return universe_complete and m5_inputs_complete
 
 
 def read_formal_maturation_work_scope(
@@ -7574,7 +8435,8 @@ def read_formal_maturation_work_scope(
 
         cursor.execute(
             """SELECT observation_id,t0_session,control_rank,control_entity_id,
-                      control_symbol,match_status,match_k,weight_num,weight_den
+                      control_symbol,match_status,match_k,distance_num,distance_den,
+                      weight_num,weight_den
                FROM stock.formal_m5_matched_controls
                WHERE t0_session=ANY(%s::date[])
                ORDER BY t0_session,observation_id,control_rank""",
@@ -7590,6 +8452,8 @@ def read_formal_maturation_work_scope(
                 symbol,
                 status,
                 match_k,
+                distance_num,
+                distance_den,
                 weight_num,
                 weight_den,
             ) = row
@@ -7600,6 +8464,8 @@ def read_formal_maturation_work_scope(
                     symbol,
                     str(status),
                     int(match_k),
+                    distance_num,
+                    distance_den,
                     weight_num,
                     weight_den,
                 )
@@ -7633,6 +8499,7 @@ def read_formal_maturation_work_scope(
             )
 
         from stock_a.storage.postgres.formal_cohort import (
+            ALL_FORMAL_COHORT_RULES,
             FORMAL_STOCK_RULES,
             _formal_cohort_output_status_in_cursor,
         )
@@ -7664,13 +8531,20 @@ def read_formal_maturation_work_scope(
                 cursor, target_session=t0
             )
             cursor.execute(
-                """SELECT count(*) FILTER (WHERE universe_status='UNMAPPED_UNKNOWN')::bigint
+                """SELECT
+                       count(*) FILTER (
+                           WHERE entity_type='STOCK'
+                             AND universe_status='UNMAPPED_UNKNOWN'
+                       )::bigint,
+                       count(*) FILTER (WHERE state='UNKNOWN')::bigint
                    FROM stock.formal_cohort_evaluations
-                   WHERE target_session=%s AND entity_type='STOCK'
-                     AND rule_id=ANY(%s::text[])""",
-                (t0, list(FORMAL_STOCK_RULES)),
+                   WHERE target_session=%s AND rule_id=ANY(%s::text[])""",
+                (t0, list(ALL_FORMAL_COHORT_RULES)),
             )
-            unknown_stock_scope_rows = int(cursor.fetchone()[0] or 0)
+            (
+                unknown_stock_scope_rows,
+                unknown_cohort_evaluation_rows,
+            ) = (int(value or 0) for value in cursor.fetchone())
 
             benchmark_incomplete: list[str] = []
             structure_incomplete: list[str] = []
@@ -7697,6 +8571,13 @@ def read_formal_maturation_work_scope(
                     )
                     structure_incomplete.append(
                         "FORMAL_COHORT_EMPTY_SCOPE_HAS_UNMAPPED_STOCKS"
+                    )
+                if unknown_cohort_evaluation_rows:
+                    benchmark_incomplete.append(
+                        "FORMAL_COHORT_EMPTY_SCOPE_HAS_UNKNOWN_EVALUATIONS"
+                    )
+                    structure_incomplete.append(
+                        "FORMAL_COHORT_EMPTY_SCOPE_HAS_UNKNOWN_EVALUATIONS"
                     )
                 if (
                     target_rows.get(t0)
@@ -8080,19 +8961,26 @@ def read_formal_maturation_work_scope(
                         *weight_pair,
                     )
 
-                for scope, counts in scope_member_counts.items():
-                    if len(counts) != 1:
+                scopes_to_verify = (
+                    {
+                        scope
+                        for scopes in expected_scopes_by_observation.values()
+                        for scope in scopes
+                    }
+                    | set(scope_member_counts)
+                    | set(benchmark_members_by_t0.get(t0, {}))
+                )
+                member_oracle_complete = True
+                independent_member_total = 0
+                for scope in sorted(scopes_to_verify):
+                    counts = scope_member_counts.get(scope, set())
+                    if counts and len(counts) != 1:
                         benchmark_incomplete.append(
                             "BENCHMARK_T0_MEMBER_COUNT_CONFLICT"
                         )
-                    expected_member_count = next(iter(counts), 0)
                     actual_member_count = benchmark_member_counts.get(t0, {}).get(
                         scope, 0
                     )
-                    if actual_member_count != expected_member_count:
-                        benchmark_incomplete.append(
-                            "BENCHMARK_FIXED_MEMBER_KEYSET_INCOMPLETE"
-                        )
                     if (t0, scope[0], scope[1]) in duplicate_benchmark_member_scopes:
                         benchmark_incomplete.append(
                             "BENCHMARK_FIXED_MEMBER_DUPLICATE_ENTITY_KEY"
@@ -8121,6 +9009,7 @@ def read_formal_maturation_work_scope(
                     else:
                         expected_members = None
                     if expected_members is None:
+                        member_oracle_complete = False
                         if scope[0] == "MARKET":
                             benchmark_incomplete.append(
                                 "MARKET_MEMBER_KEYSET_NOT_INDEPENDENTLY_REBUILT"
@@ -8141,6 +9030,10 @@ def read_formal_maturation_work_scope(
                         if set(actual_members) != set(expected_fields):
                             benchmark_incomplete.append(
                                 f"{scope[0]}_MEMBER_ENTITY_KEYSET_MISMATCH"
+                            )
+                        if actual_member_count != len(expected_fields):
+                            benchmark_incomplete.append(
+                                "BENCHMARK_FIXED_MEMBER_KEYSET_INCOMPLETE"
                             )
                         for entity_id in set(actual_members) & set(expected_fields):
                             actual = actual_members[entity_id]
@@ -8174,99 +9067,416 @@ def read_formal_maturation_work_scope(
                                 else None
                             )
                             if (
-                                actual
-                                != (
-                                    expected[0],
-                                    actual[1],
-                                    actual[2],
-                                    expected[3],
-                                    expected[4],
-                                    expected[5],
-                                    expected[6],
-                                    actual[7],
-                                    actual[8],
-                                )
+                                actual[0] != expected[0]
+                                or actual[1:3] != expected[1:3]
+                                or actual[3:7] != expected[3:7]
                                 or actual_p0 != expected_p0
+                                or actual[7:9] != expected[7:9]
                                 or actual_weight != expected_weight
                             ):
                                 benchmark_incomplete.append(
                                     f"{scope[0]}_MEMBER_P0_COORDINATE_OR_WEIGHT_MISMATCH"
                                 )
-                        if expected_member_count != len(expected_fields):
+                        independent_member_total += len(expected_fields)
+                        if counts and next(iter(counts)) != len(expected_fields):
                             benchmark_incomplete.append(
-                                f"{scope[0]}_SUMMARY_MEMBER_COUNT_DIFFERS_FROM_INDEPENDENT_SET"
+                                "BENCHMARK_SUMMARY_MEMBER_COUNT_DIFFERS_FROM_INDEPENDENT_SET"
                             )
-                    benchmark_expected["stock.formal_forward_benchmark_members"] += (
-                        expected_member_count
+                benchmark_expected["stock.formal_forward_benchmark_members"] = (
+                    independent_member_total if member_oracle_complete else -1
+                )
+
+                from stock_a.domain.formal_forward_benchmarks import (
+                    M5Candidate,
+                    match_m5_controls_for_t0,
+                )
+
+                cursor.execute(
+                    """SELECT id,rule_id,entity_id,source_symbol,
+                              t0_p0_numerator,t0_p0_denominator,t0_p0_quality,
+                              t0_rps20_num,t0_rps20_den,t0_rps20_quality,
+                              t0_pos60_num,t0_pos60_den,t0_pos60_quality,
+                              t0_amt20_num,t0_amt20_den,t0_amt20_quality,
+                              t0_industry_id,t0_board_type,t0_is_st,t0_safety_gate_passed,
+                              t0_industry_quality,t0_board_quality,t0_is_st_quality,
+                              t0_safety_gate_quality
+                       FROM stock.formal_research_observations
+                       WHERE t0_session=%s AND entity_type='STOCK'
+                         AND enrollment_kind=ANY(%s::text[])
+                       ORDER BY id""",
+                    (t0, sorted(mature_kinds)),
+                )
+                target_inputs_by_id = {int(row[0]): row for row in cursor.fetchall()}
+
+                def _fraction_pair(num: Any, den: Any, quality: str) -> Fraction | None:
+                    if quality != "OBSERVED" or num is None or den is None:
+                        return None
+                    try:
+                        denominator = Fraction(str(den))
+                        if denominator == 0:
+                            return None
+                        return Fraction(str(num)) / denominator
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        return None
+
+                def _potential_unknown_m5_candidate(
+                    target: M5Candidate, candidate: M5Candidate
+                ) -> bool:
+                    if (
+                        candidate.entity_id == target.entity_id
+                        or candidate.rule_state == "TRUE"
+                    ):
+                        return False
+                    if candidate.safety_gate_passed is False:
+                        return False
+                    if (
+                        target.board_type is not None
+                        and candidate.board_type is not None
+                        and candidate.board_type != target.board_type
+                    ):
+                        return False
+                    if (
+                        target.is_st is not None
+                        and candidate.is_st is not None
+                        and candidate.is_st != target.is_st
+                    ):
+                        return False
+                    if (
+                        target.industry_id is not None
+                        and candidate.industry_id is not None
+                        and candidate.industry_id != target.industry_id
+                    ):
+                        return False
+                    if candidate.p0 is not None and candidate.p0 <= 0:
+                        return False
+                    if candidate.amt20 is not None and candidate.amt20 <= 0:
+                        return False
+                    if target.rps20 is not None and candidate.rps20 is not None:
+                        if abs(candidate.rps20 - target.rps20) > Fraction(10):
+                            return False
+                    if target.pos60 is not None and candidate.pos60 is not None:
+                        if abs(candidate.pos60 - target.pos60) > Fraction(1, 5):
+                            return False
+                    if (
+                        target.amt20 is not None
+                        and target.amt20 > 0
+                        and candidate.amt20 is not None
+                        and candidate.amt20 > 0
+                    ):
+                        ratio = candidate.amt20 / target.amt20
+                        if ratio < Fraction(1, 2) or ratio > Fraction(2):
+                            return False
+                    return (
+                        candidate.rule_state != "FALSE"
+                        or candidate.safety_gate_passed is not True
+                        or candidate.board_type is None
+                        or candidate.is_st is None
+                        or candidate.industry_id is None
+                        or candidate.p0 is None
+                        or candidate.rps20 is None
+                        or candidate.pos60 is None
+                        or candidate.amt20 is None
+                    )
+
+                def _observation_matches_source_candidate(
+                    observation: tuple[Any, ...], candidate: Mapping[str, Any]
+                ) -> bool:
+                    (
+                        _obs_id,
+                        _rule_id,
+                        _entity_id,
+                        _symbol,
+                        p0_num,
+                        p0_den,
+                        p0_quality,
+                        rps_num,
+                        rps_den,
+                        rps_quality,
+                        pos_num,
+                        pos_den,
+                        pos_quality,
+                        amt_num,
+                        amt_den,
+                        amt_quality,
+                        industry_id,
+                        board_type,
+                        is_st,
+                        safety,
+                        industry_quality,
+                        board_quality,
+                        is_st_quality,
+                        safety_quality,
+                    ) = observation
+                    target_values = {
+                        "p0": _fraction_pair(p0_num, p0_den, str(p0_quality)),
+                        "rps20": _fraction_pair(rps_num, rps_den, str(rps_quality)),
+                        "pos60": _fraction_pair(pos_num, pos_den, str(pos_quality)),
+                        "amt20": _fraction_pair(amt_num, amt_den, str(amt_quality)),
+                        "industry_id": (
+                            str(industry_id)
+                            if industry_quality in {"OBSERVED", "NON_PIT"}
+                            and industry_id is not None
+                            else None
+                        ),
+                        "board_type": (
+                            str(board_type)
+                            if board_quality == "OBSERVED" and board_type is not None
+                            else None
+                        ),
+                        "is_st": is_st if is_st_quality == "OBSERVED" else None,
+                        "safety_gate_passed": (
+                            safety if safety_quality == "OBSERVED" else None
+                        ),
+                    }
+                    qualities_match = (
+                        (p0_quality == "OBSERVED")
+                        == (candidate["p0_quality"] == "OBSERVED")
+                        and (rps_quality == "OBSERVED")
+                        == (candidate["rps20_quality"] == "OBSERVED")
+                        and (pos_quality == "OBSERVED")
+                        == (candidate["pos60_quality"] == "OBSERVED")
+                        and (amt_quality == "OBSERVED")
+                        == (candidate["amt20_quality"] == "OBSERVED")
+                        and (industry_quality in {"OBSERVED", "NON_PIT"})
+                        == (candidate["industry_quality"] == "OBSERVED")
+                        and (board_quality == "OBSERVED")
+                        == (candidate["board_quality"] == "OBSERVED")
+                        and (is_st_quality == "OBSERVED")
+                        == (candidate["is_st_quality"] == "OBSERVED")
+                        and (safety_quality == "OBSERVED")
+                        == (candidate["safety_quality"] == "OBSERVED")
+                    )
+                    return (
+                        candidate["rule_state"] == "TRUE"
+                        and qualities_match
+                        and all(
+                            target_values[field] == candidate[field]
+                            for field in target_values
+                        )
                     )
 
                 controls_by_obs = controls_by_t0.get(t0, {})
-                frozen_control_rows = 0
                 if any(obs_id not in m5_observation_ids for obs_id in controls_by_obs):
                     benchmark_incomplete.append(
                         "M5_CONTROL_PRESENT_FOR_NON_STOCK_OBSERVATION"
                     )
-                for obs_id in m5_observation_ids:
-                    rows = controls_by_obs.get(obs_id, ())
-                    if not rows:
-                        benchmark_incomplete.append("M5_T0_CONTROL_FREEZE_MISSING")
-                        continue
-                    statuses = {row[3] for row in rows}
-                    match_counts = {row[4] for row in rows}
-                    ranks = {row[0] for row in rows}
-                    if (
-                        len(statuses) != 1
-                        or len(match_counts) != 1
-                        or len(ranks) != len(rows)
-                    ):
-                        benchmark_incomplete.append("M5_T0_CONTROL_FREEZE_CONFLICT")
-                        continue
-                    status = next(iter(statuses))
-                    match_k = next(iter(match_counts))
+                # 市场/行业篮子仍受上方成员Oracle约束；此门只判断M5候选子范围。
+                m5_oracle_complete = _m5_control_candidate_oracle_complete(
+                    stock_observation_ids=tuple(sorted(m5_observation_ids)),
+                    universe_complete=bool(member_oracle["universe_complete"]),
+                    m5_inputs_complete=bool(member_oracle.get("m5_inputs_complete")),
+                    cohort_status=cohort_status,
+                )
+                if cohort_status != "AVAILABLE":
                     benchmark_incomplete.append(
-                        "M5_CONTROL_MEMBER_IDS_NOT_INDEPENDENTLY_REBUILT_FROM_T0_CANDIDATES"
+                        cohort_reason or "FORMAL_COHORT_UPSTREAM_NOT_COMPLETE"
                     )
-                    if status == "MATCHED":
-                        weights: list[Fraction] = []
-                        for rank, entity_id, symbol, _status, _k, num, den in rows:
-                            if (
-                                rank < 1
-                                or rank > 5
-                                or entity_id is None
-                                or symbol is None
-                                or num is None
-                                or den is None
-                                or Fraction(str(den)) <= 0
-                            ):
-                                benchmark_incomplete.append(
-                                    "M5_T0_CONTROL_MEMBER_INVALID"
-                                )
-                                break
-                            weights.append(Fraction(str(num)) / Fraction(str(den)))
+                if m5_observation_ids and not m5_oracle_complete:
+                    benchmark_incomplete.append(
+                        "M5_CANDIDATE_UNIVERSE_OR_STABLE_INPUTS_NOT_INDEPENDENTLY_REBUILT"
+                    )
+                expected_control_rows = 0
+                for obs_id in sorted(m5_observation_ids):
+                    actual_rows = controls_by_obs.get(obs_id, ())
+                    target_row = target_inputs_by_id.get(obs_id)
+                    expected_rows: list[tuple[Any, ...]] | None = None
+                    target_identity_valid = True
+                    if target_row is None:
+                        m5_oracle_complete = False
+                        benchmark_incomplete.append(
+                            "M5_TARGET_OBSERVATION_INPUTS_MISSING"
+                        )
+                    if m5_oracle_complete and target_row is not None:
+                        (
+                            _target_id,
+                            rule_id,
+                            target_entity_id,
+                            target_symbol,
+                            p0_num,
+                            p0_den,
+                            p0_quality,
+                            rps_num,
+                            rps_den,
+                            rps_quality,
+                            pos_num,
+                            pos_den,
+                            pos_quality,
+                            amt_num,
+                            amt_den,
+                            amt_quality,
+                            target_industry,
+                            target_board,
+                            target_is_st,
+                            target_safety,
+                            target_industry_quality,
+                            target_board_quality,
+                            target_is_st_quality,
+                            target_safety_quality,
+                        ) = target_row
+                        target_entity_id = str(target_entity_id)
+                        target_symbol = str(target_symbol or "")
                         if (
-                            match_k not in {3, 4, 5}
-                            or ranks != set(range(1, match_k + 1))
-                            or len(rows) != match_k
-                            or sum(weights, Fraction()) != Fraction(1)
+                            member_oracle["entity_by_symbol"].get(target_symbol)
+                            != target_entity_id
                         ):
+                            m5_oracle_complete = False
+                            target_identity_valid = False
                             benchmark_incomplete.append(
-                                "M5_T0_CONTROL_WEIGHT_OR_RANK_INCOMPLETE"
+                                "M5_TARGET_STABLE_IDENTITY_NOT_VERIFIED"
                             )
-                    elif status in {"INSUFFICIENT_MATCH", "UNKNOWN"}:
-                        if (
-                            len(rows) != 1
-                            or ranks != {0}
-                            or rows[0][1] is not None
-                            or rows[0][2] is not None
-                            or rows[0][5] is not None
-                            or rows[0][6] is not None
+                        verified_industry = member_oracle[
+                            "verified_industry_by_entity"
+                        ].get(target_entity_id)
+                        industry_id = (
+                            str(target_industry)
+                            if target_industry_quality in {"OBSERVED", "NON_PIT"}
+                            and target_industry is not None
+                            and verified_industry == str(target_industry)
+                            else None
+                        )
+                        target = M5Candidate(
+                            entity_id=target_entity_id,
+                            source_symbol=target_symbol,
+                            rule_state="TRUE",
+                            safety_gate_passed=(
+                                target_safety
+                                if target_safety_quality == "OBSERVED"
+                                else None
+                            ),
+                            board_type=(
+                                str(target_board)
+                                if target_board_quality == "OBSERVED"
+                                and target_board is not None
+                                else None
+                            ),
+                            is_st=(
+                                target_is_st
+                                if target_is_st_quality == "OBSERVED"
+                                else None
+                            ),
+                            industry_id=industry_id,
+                            p0=_fraction_pair(p0_num, p0_den, str(p0_quality)),
+                            rps20=_fraction_pair(rps_num, rps_den, str(rps_quality)),
+                            pos60=_fraction_pair(pos_num, pos_den, str(pos_quality)),
+                            amt20=_fraction_pair(amt_num, amt_den, str(amt_quality)),
+                        )
+                        source_target = member_oracle["m5_evaluation_candidates"].get(
+                            (str(rule_id), target_entity_id)
+                        )
+                        target_features_match = (
+                            source_target is not None
+                            and source_target["source_symbol"] == target_symbol
+                            and _observation_matches_source_candidate(
+                                target_row, source_target
+                            )
+                        )
+                        if not target_features_match:
+                            m5_oracle_complete = False
+                            target_identity_valid = False
+                            benchmark_incomplete.append(
+                                "M5_TARGET_FEATURES_DIFFER_FROM_INDEPENDENT_SOURCE_CANDIDATE"
+                            )
+                        candidate_pool = [
+                            M5Candidate(
+                                **{
+                                    field: candidate[field]
+                                    for field in (
+                                        "entity_id",
+                                        "source_symbol",
+                                        "rule_state",
+                                        "safety_gate_passed",
+                                        "board_type",
+                                        "is_st",
+                                        "industry_id",
+                                        "p0",
+                                        "rps20",
+                                        "pos60",
+                                        "amt20",
+                                    )
+                                }
+                            )
+                            for (candidate_rule, _entity), candidate in member_oracle[
+                                "m5_evaluation_candidates"
+                            ].items()
+                            if candidate_rule == str(rule_id)
+                        ]
+                        kernel_match = match_m5_controls_for_t0(target, candidate_pool)
+                        if any(
+                            _potential_unknown_m5_candidate(target, candidate)
+                            for candidate in candidate_pool
                         ):
-                            benchmark_incomplete.append("M5_T0_EMPTY_MARKER_INVALID")
-                    else:
-                        benchmark_incomplete.append("M5_T0_CONTROL_STATUS_INVALID")
-                    frozen_control_rows += len(rows)
+                            kernel_match = {
+                                "match_status": "UNKNOWN",
+                                "match_k": 0,
+                                "controls": [],
+                            }
+                        match_status = str(kernel_match["match_status"])
+                        match_k = int(kernel_match["match_k"])
+                        if match_status == "MATCHED":
+                            expected_rows = [
+                                (
+                                    int(control["rank"]),
+                                    str(control["entity_id"]),
+                                    str(control["source_symbol"]),
+                                    match_status,
+                                    match_k,
+                                    control["distance"],
+                                    control["weight"],
+                                )
+                                for control in kernel_match["controls"]
+                            ]
+                        else:
+                            expected_rows = [
+                                (0, None, None, match_status, match_k, None, None)
+                            ]
+                        if not target_identity_valid:
+                            expected_rows = None
+                    if expected_rows is None:
+                        benchmark_incomplete.append(
+                            "M5_CONTROL_MEMBER_IDS_NOT_INDEPENDENTLY_REBUILT_FROM_T0_CANDIDATES"
+                        )
+                        continue
+                    actual_normalized: list[tuple[Any, ...]] = []
+                    for row in actual_rows:
+                        (
+                            rank,
+                            entity_id,
+                            symbol,
+                            status,
+                            match_k,
+                            dist_num,
+                            dist_den,
+                            weight_num,
+                            weight_den,
+                        ) = row
+                        distance = (
+                            _fraction_pair(dist_num, dist_den, "OBSERVED")
+                            if dist_num is not None and dist_den is not None
+                            else None
+                        )
+                        weight = (
+                            _fraction_pair(weight_num, weight_den, "OBSERVED")
+                            if weight_num is not None and weight_den is not None
+                            else None
+                        )
+                        actual_normalized.append(
+                            (
+                                rank,
+                                str(entity_id) if entity_id is not None else None,
+                                str(symbol) if symbol is not None else None,
+                                status,
+                                match_k,
+                                distance,
+                                weight,
+                            )
+                        )
+                    if actual_normalized != expected_rows:
+                        benchmark_incomplete.append(
+                            "M5_CONTROL_RANK_ID_SYMBOL_DISTANCE_WEIGHT_OR_STATUS_MISMATCH"
+                        )
+                    expected_control_rows += len(expected_rows)
                 benchmark_expected["stock.formal_m5_matched_controls"] = (
-                    frozen_control_rows
+                    expected_control_rows if m5_oracle_complete else -1
                 )
 
                 expected_m5_keys = {
@@ -9087,6 +10297,7 @@ def read_business_table_count(
     d1_history_session_count: int | None = None,
     producer_version: str | Sequence[str] | None = None,
     rule_ids: Sequence[str] | None = None,
+    time_lane: str | None = None,
     calendar_revision: str | None = None,
     sector_snapshot_ids: Mapping[str, int] | None = None,
     followup_target_sessions: Sequence[date] | None = None,
@@ -9108,6 +10319,14 @@ def read_business_table_count(
                     not isinstance(rule_id, str) or not rule_id for rule_id in rule_ids
                 )
                 or len(set(rule_ids)) != len(rule_ids)
+            )
+        )
+        or (
+            time_lane is not None
+            and (
+                business_table != "stock.formal_research_observations"
+                or not isinstance(time_lane, str)
+                or time_lane not in {"H", "L", "LATE"}
             )
         )
     ):
@@ -9332,8 +10551,15 @@ def read_business_table_count(
         ),
         "stock.formal_research_observations": (
             """SELECT count(*) FROM stock.formal_research_observations
-               WHERE t0_session=%s AND (%s=false OR rule_id=ANY(%s::text[]))""",
-            lambda: (target_session, bool(rule_ids), list(rule_ids or ())),
+               WHERE t0_session=%s AND (%s=false OR rule_id=ANY(%s::text[]))
+                 AND (%s::text IS NULL OR time_lane=%s)""",
+            lambda: (
+                target_session,
+                bool(rule_ids),
+                list(rule_ids or ()),
+                time_lane,
+                time_lane,
+            ),
         ),
         "stock.formal_forward_benchmarks": (
             "SELECT count(*) FROM stock.formal_forward_benchmarks WHERE t0_session=%s",
