@@ -4293,7 +4293,7 @@ function renderSourceObservationSegment(item, context) {
           const fepResults = await Promise.all(
             [1, 3, 5].map(async (horizon) => {
               const query = new URLSearchParams({
-                source_capture_id: targetCaptureId,
+                target_session: item.t0_session,
                 rule: item.rule_id,
                 horizon: String(horizon),
                 lane: fepLane,
@@ -4310,12 +4310,6 @@ function renderSourceObservationSegment(item, context) {
               (fact) =>
                 fact.target_session === item.t0_session &&
                 fact.rule_id === item.rule_id &&
-                String(fact.source_capture_id) === targetCaptureId &&
-                fact.history_session_count === item.history_session_count &&
-                fact.d1_history_session_count ===
-                  item.d1_history_session_count &&
-                fact.event_window_start === item.event_window_start &&
-                fact.calendar_revision === item.calendar_revision &&
                 fact.summary_scope === "T0" &&
                 fact.metric_code === "RAW_CLOSE_RETURN" &&
                 fact.condition_code === "ALL" &&
@@ -4324,7 +4318,7 @@ function renderSourceObservationSegment(item, context) {
             fepSection.append(
               node(
                 "p",
-                `T+${entry.horizon} · lane ${fepLane} · ${entry.result.status || "UNKNOWN"} · 同日 T0 描述性分组 ${groups.length} 项 · ${entry.result.capability || "DESCRIPTIVE_ONLY"}`,
+                `T+${entry.horizon} · T0 ${item.t0_session} · 截至 ${entry.result.research_cutoff || "UNKNOWN"} · lane ${fepLane} · ${entry.result.status || "UNKNOWN"} · 同日 T0 描述性分组 ${groups.length} 项 · ${entry.result.capability || "DESCRIPTIVE_ONLY"}`,
               ),
             );
             for (const fact of groups) {
@@ -7100,11 +7094,13 @@ function cohortDateComparisonDisclosure(context, key, token) {
       const results = await Promise.all(
         ["ENTRY", "DAILY_LANDMARK", "REENTRY"].map(async (lane) => {
           const query = new URLSearchParams({
-            source_capture_id: context.source_capture_id,
             rule: key.rule,
             horizon,
             lane,
           });
+          if (context && context.target_session) {
+            query.set("as_of_date", context.target_session);
+          }
           return {
             lane,
             result: await api(`/api/product/fep-baseline?${query}`),

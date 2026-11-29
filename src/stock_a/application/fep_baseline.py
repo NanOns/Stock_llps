@@ -593,20 +593,30 @@ def prepare_fep_baseline(
     config: Mapping[str, Any],
     *,
     research_cutoff: date,
-    source_capture_id: int,
+    source_capture_id: int | None = None,
     rule_ids: tuple[str, ...],
     horizons: tuple[int, ...],
     lanes: tuple[str, ...] = _LANES,
+    target_sessions: tuple[date, ...] | None = None,
 ) -> dict[str, Any]:
     """只读准备typed行；不写PG，供生产前核对与同一生产链复用。"""
     if (
         type(research_cutoff) is not date
-        or type(source_capture_id) is not int
-        or source_capture_id <= 0
+        or (
+            source_capture_id is not None
+            and (type(source_capture_id) is not int or source_capture_id <= 0)
+        )
         or not rule_ids
         or not horizons
         or not lanes
         or any(lane not in _LANES for lane in lanes)
+        or (
+            target_sessions is not None
+            and (
+                not target_sessions
+                or any(type(day) is not date for day in target_sessions)
+            )
+        )
     ):
         raise ValueError("FEP生产范围无效")
     contexts = read_fep_source_contexts(
@@ -615,6 +625,7 @@ def prepare_fep_baseline(
         source_capture_id=source_capture_id,
         rule_ids=rule_ids,
         horizons=horizons,
+        target_sessions=target_sessions,
     )
     return _prepare_fep_from_contexts(
         contexts=contexts,
@@ -630,7 +641,7 @@ def _prepare_fep_from_contexts(
     *,
     contexts: list[dict[str, Any]],
     research_cutoff: date,
-    source_capture_id: int,
+    source_capture_id: int | None,
     rule_ids: tuple[str, ...],
     horizons: tuple[int, ...],
     lanes: tuple[str, ...],
@@ -681,8 +692,9 @@ def _prepare_fep_from_contexts(
             raise ValueError("T0规则与Forward不在同一官方日历修订链，拒绝生产FEP")
     by_aggregate_identity: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for context in contexts:
+        # D1: 不同交易日的独立合法BaoStock捕获允许进入同一跨日日期等权汇总，
+        # 仅保留真正决定金融口径兼容性的分区身份字段。
         identity = (
-            context["source_capture_id"],
             context["rule_id"],
             context["rule_version"],
             context["profile_family"],
@@ -916,10 +928,11 @@ def produce_fep_baseline(
     config: Mapping[str, Any],
     *,
     research_cutoff: date,
-    source_capture_id: int,
+    source_capture_id: int | None = None,
     rule_ids: tuple[str, ...],
     horizons: tuple[int, ...],
     lanes: tuple[str, ...] = _LANES,
+    target_sessions: tuple[date, ...] | None = None,
 ) -> dict[str, Any]:
     """只汇总已存BaoStock来源事实；不重算Forward价格路径。"""
     prepared = prepare_fep_baseline(
@@ -929,11 +942,12 @@ def produce_fep_baseline(
         rule_ids=rule_ids,
         horizons=horizons,
         lanes=lanes,
+        target_sessions=target_sessions,
     )
     if prepared["status"] == "NOT_COMPUTED":
         return prepared
     write_result = persist_fep_baseline_rows(
-        config, prepared["typed_rows"], allow_statistical_restatement=False
+        config, prepared["typed_rows"], allow_statistical_restatement=True
     )
     return {key: value for key, value in prepared.items() if key != "typed_rows"} | {
         "status": "PERSISTED",

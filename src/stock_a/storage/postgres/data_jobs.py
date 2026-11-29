@@ -3947,13 +3947,21 @@ def _cleanup_version_rows(
 
     if module_code == "FEP_BASELINE":
         cursor.execute(
-            """SELECT COALESCE(target_session, period_end_session) AS sess,
-                      max(source_capture_id),max(rule_version),count(*)
-               FROM stock.source_fep_baseline_facts
-               WHERE COALESCE(target_session, period_end_session)=ANY(%s)
-                 AND research_cutoff<=%s
-               GROUP BY 1 ORDER BY 1""",
-            (list(target_sessions), cutoff),
+            """SELECT sess, max(source_capture_id), max(rule_version), count(DISTINCT id)
+               FROM (
+                   SELECT f.id, f.target_session AS sess, f.source_capture_id, f.rule_version
+                   FROM stock.source_fep_baseline_facts f
+                   WHERE f.summary_scope='T0' AND f.target_session=ANY(%s::date[])
+                   UNION ALL
+                   SELECT f.id, d.sess, f.source_capture_id, f.rule_version
+                   FROM stock.source_fep_baseline_facts f
+                   JOIN unnest(%s::date[]) AS d(sess)
+                     ON f.summary_scope='EQUAL_DATE'
+                    AND f.period_start_session <= d.sess
+                    AND f.period_end_session >= d.sess
+               ) matched
+               GROUP BY sess ORDER BY sess""",
+            (list(target_sessions), list(target_sessions)),
         )
         return [
             {
@@ -6289,9 +6297,13 @@ def clear_derived_module(
             elif module_code == "FEP_BASELINE":
                 cursor.execute(
                     """DELETE FROM stock.source_fep_baseline_facts
-                       WHERE COALESCE(target_session, period_end_session)=%s
-                         AND research_cutoff<=%s""",
-                    (target_session, cutoff),
+                       WHERE (summary_scope='T0' AND target_session=%s)
+                          OR (
+                              summary_scope='EQUAL_DATE'
+                              AND period_start_session<=%s
+                              AND period_end_session>=%s
+                          )""",
+                    (target_session, target_session, target_session),
                 )
                 deleted_rows["stock.source_fep_baseline_facts"] += cursor.rowcount
                 deleted_by_session[target_session.isoformat()][

@@ -3622,12 +3622,105 @@ class DataJobCoordinator:
         if "FEP_BASELINE" in request["selected_modules"]:
             fep_days = plan.get("module_output_sessions", {}).get("FEP_BASELINE", ())
             if fep_days:
+                fep_target_dates = tuple(date.fromisoformat(d) for d in fep_days)
+                fep_status = "NOT_STARTED"
+                if request["operation"] == "FILL_MISSING":
+                    from stock_a.application.fep_baseline import prepare_fep_baseline
+                    from stock_a.storage.postgres.fep_baseline import (
+                        _COLUMNS as _FEP_COLS,
+                        _TABLE as _FEP_TABLE,
+                        _fep_business_key,
+                        _row_values as _fep_row_values,
+                    )
+                    from stock_a.storage.postgres import source_raw as _sr_fep
+
+                    fep_rules = (
+                        "LAUNCH_CONFIRM",
+                        "RECOVERY_TURN",
+                        "s1",
+                        "s2",
+                        "seed",
+                    )
+                    fep_horizons = (1, 3, 5)
+                    try:
+                        prepared_check = prepare_fep_baseline(
+                            self.config,
+                            research_cutoff=date.fromisoformat(plan["research_cutoff"]),
+                            source_capture_id=None,
+                            rule_ids=fep_rules,
+                            horizons=fep_horizons,
+                            target_sessions=fep_target_dates,
+                        )
+                        if prepared_check.get(
+                            "status"
+                        ) == "PREPARED" and prepared_check.get("typed_rows"):
+                            expected_map = {
+                                _fep_business_key(_fep_row_values(r)): _fep_row_values(
+                                    r
+                                )
+                                for r in prepared_check["typed_rows"]
+                            }
+                            t0_set = sorted(
+                                {
+                                    r["target_session"]
+                                    for r in prepared_check["typed_rows"]
+                                    if r.get("summary_scope") == "T0"
+                                    and r.get("target_session") is not None
+                                }
+                            )
+                            eq_set = sorted(
+                                {
+                                    (r["period_start_session"], r["period_end_session"])
+                                    for r in prepared_check["typed_rows"]
+                                    if r.get("summary_scope") == "EQUAL_DATE"
+                                }
+                            )
+                            with _sr_fep._transaction(
+                                self.config, write=False, statement_timeout_ms=10000
+                            ) as (_, _fcur, _):
+                                existing_rows: list[tuple[Any, ...]] = []
+                                if t0_set:
+                                    _fcur.execute(
+                                        f"""SELECT {",".join(_FEP_COLS)} FROM {_FEP_TABLE}
+                                            WHERE summary_scope='T0'
+                                              AND target_session=ANY(%s::date[])
+                                              AND rule_id=ANY(%s) AND horizon=ANY(%s)""",
+                                        (t0_set, list(fep_rules), list(fep_horizons)),
+                                    )
+                                    existing_rows.extend(_fcur.fetchall())
+                                if eq_set:
+                                    _fcur.execute(
+                                        f"""SELECT {",".join(_FEP_COLS)} FROM {_FEP_TABLE}
+                                            WHERE summary_scope='EQUAL_DATE'
+                                              AND (period_start_session, period_end_session) IN (
+                                                  SELECT * FROM unnest(%s::date[], %s::date[])
+                                              )
+                                              AND rule_id=ANY(%s) AND horizon=ANY(%s)""",
+                                        (
+                                            [p[0] for p in eq_set],
+                                            [p[1] for p in eq_set],
+                                            list(fep_rules),
+                                            list(fep_horizons),
+                                        ),
+                                    )
+                                    existing_rows.extend(_fcur.fetchall())
+                            existing_map = {
+                                _fep_business_key(tuple(r)): tuple(r)
+                                for r in existing_rows
+                            }
+                            if len(expected_map) > 0 and all(
+                                existing_map.get(k) == v
+                                for k, v in expected_map.items()
+                            ):
+                                fep_status = "NO_CHANGE"
+                    except Exception:  # noqa: BLE001 - 上游未就绪或冲突时交由执行阶段按真实依赖处理。
+                        fep_status = "NOT_STARTED"
                 _unit(
                     plan["stage_units"],
                     stage="FEP_BASELINE",
                     target_session=date.fromisoformat(fep_days[-1]),
                     business_table="stock.source_fep_baseline_facts",
-                    status="NOT_STARTED",
+                    status=fep_status,
                 )
         if "OBSERVATION_SEGMENTS" in request["selected_modules"]:
             seg_days = plan.get("module_output_sessions", {}).get(
@@ -3961,10 +4054,13 @@ class DataJobCoordinator:
                                 "SECTOR_PULSE",
                                 "SECTOR_TRANSITION",
                                 "SECTOR_FOLLOWUP",
+                                "T0_EARLY_OBSERVATIONS",
                                 "R03_SECTOR_NATIVE",
                                 "R03_SECTOR_ROTATION",
                                 "R03_SECTOR_OVERLAP",
                                 "R03_SECTOR_LOO",
+                                "FORMAL_COHORT",
+                                "FORMAL_BENCHMARK_M5",
                             }
                         )
                     for unit in plan.get("stage_units", ()):
@@ -5411,6 +5507,7 @@ def _persist_sector_membership_stage(
         unit
         for unit in plan.get("stage_units", ())
         if unit.get("stage_code") == "SOURCE_SECTOR_MEMBERS"
+        and unit.get("status") == "NOT_STARTED"
     ]
     if not units:
         return None
@@ -7184,6 +7281,8 @@ def _execute_shared_production_chain_impl(
     research_modules = set(plan.get("research_modules", ()))
     resolved_unit_keys: set[tuple[str, date, str]] = set()
     incomplete_stage_errors: list[tuple[str, str]] = []
+    source_capture_id: int | None = None
+    failed_sources: set[str] = set()
     complete_progress_statuses = {
         "COMPLETED",
         "ALREADY_COMPLETE",
@@ -7344,14 +7443,35 @@ def _execute_shared_production_chain_impl(
                 prepared_sector_snapshots = {
                     "reuse_existing_snapshot_ids": dict(snapshot_ids)
                 }
-    _persist_sector_membership_stage(
-        config=config,
-        job_id=job_id,
-        plan=plan,
-        progress_callback=progress_callback,
-        begin_callback=begin_callback,
-        prepared_snapshots=prepared_sector_snapshots,
-    )
+    try:
+        _persist_sector_membership_stage(
+            config=config,
+            job_id=job_id,
+            plan=plan,
+            progress_callback=progress_callback,
+            begin_callback=begin_callback,
+            prepared_snapshots=prepared_sector_snapshots,
+        )
+    except Exception as error:  # noqa: BLE001 - 独立来源失败仅记录本来源，不阻断不相关的BaoStock来源。
+        failed_sources.add("TDX_SECTOR_MEMBERS")
+        tdx_units = [
+            unit
+            for unit in plan.get("stage_units", ())
+            if unit.get("stage_code") == "SOURCE_SECTOR_MEMBERS"
+            and unit.get("status") == "NOT_STARTED"
+        ]
+        mark_units_incomplete(
+            tdx_units,
+            stage_code="SOURCE_SECTOR_MEMBERS",
+            error=error,
+            message_prefix="TDX行业/GN板块成员来源未完成",
+        )
+        incomplete_stage_errors.append(
+            (
+                str(getattr(error, "code", type(error).__name__)),
+                f"TDX行业/GN板块成员来源未完成：{str(error)[:300]}",
+            )
+        )
 
     official_sessions_for_sources: Sequence[date] | None = None
     if selected_sources & {
@@ -7365,102 +7485,193 @@ def _execute_shared_production_chain_impl(
 
     if "BAOSTOCK_UNIVERSE" in selected_sources:
         assert official_sessions_for_sources is not None
-        universe_result = _execute_baostock_universe_stage(
-            config=config,
-            job_id=job_id,
-            plan=plan,
-            official_sessions=official_sessions_for_sources,
-            progress_callback=progress_callback,
-            begin_callback=begin_callback,
-        )
-        if isinstance(universe_result, Mapping) and isinstance(plan, dict):
-            plan["_universe_source_capture_id"] = int(
-                universe_result["source_capture_id"]
+        try:
+            universe_result = _execute_baostock_universe_stage(
+                config=config,
+                job_id=job_id,
+                plan=plan,
+                official_sessions=official_sessions_for_sources,
+                progress_callback=progress_callback,
+                begin_callback=begin_callback,
+            )
+            if isinstance(universe_result, Mapping) and isinstance(plan, dict):
+                plan["_universe_source_capture_id"] = int(
+                    universe_result["source_capture_id"]
+                )
+        except Exception as error:  # noqa: BLE001 - 独立来源失败隔离，不阻断其他无依赖来源。
+            failed_sources.add("BAOSTOCK_UNIVERSE")
+            universe_units = [
+                unit
+                for unit in plan.get("stage_units", ())
+                if unit.get("stage_code") == "SOURCE_BAOSTOCK_UNIVERSE"
+                and unit.get("status") == "NOT_STARTED"
+            ]
+            mark_units_incomplete(
+                universe_units,
+                stage_code="SOURCE_BAOSTOCK_UNIVERSE",
+                error=error,
+                message_prefix="BaoStock全A名录与交易状态来源未完成",
+            )
+            incomplete_stage_errors.append(
+                (
+                    str(getattr(error, "code", type(error).__name__)),
+                    f"BaoStock名录来源未完成：{str(error)[:300]}",
+                )
             )
 
     if "BAOSTOCK_MARKET_INDICES" in selected_sources:
         assert official_sessions_for_sources is not None
-        index_result = _execute_baostock_market_indices_stage(
-            config=config,
-            job_id=job_id,
-            plan=plan,
-            official_sessions=official_sessions_for_sources,
-            progress_callback=progress_callback,
-            begin_callback=begin_callback,
-        )
-        if isinstance(index_result, Mapping) and isinstance(plan, dict):
-            plan["_index_source_capture_id"] = int(index_result["source_capture_id"])
+        try:
+            index_result = _execute_baostock_market_indices_stage(
+                config=config,
+                job_id=job_id,
+                plan=plan,
+                official_sessions=official_sessions_for_sources,
+                progress_callback=progress_callback,
+                begin_callback=begin_callback,
+            )
+            if isinstance(index_result, Mapping) and isinstance(plan, dict):
+                plan["_index_source_capture_id"] = int(
+                    index_result["source_capture_id"]
+                )
+        except Exception as error:  # noqa: BLE001 - 指数来源失败不阻断独立股票价格来源。
+            failed_sources.add("BAOSTOCK_MARKET_INDICES")
+            index_units = [
+                unit
+                for unit in plan.get("stage_units", ())
+                if unit.get("stage_code") == "SOURCE_BAOSTOCK_MARKET_INDICES"
+                and unit.get("status") == "NOT_STARTED"
+            ]
+            mark_units_incomplete(
+                index_units,
+                stage_code="SOURCE_BAOSTOCK_MARKET_INDICES",
+                error=error,
+                message_prefix="BaoStock大盘指数来源未完成",
+            )
+            incomplete_stage_errors.append(
+                (
+                    str(getattr(error, "code", type(error).__name__)),
+                    f"BaoStock大盘指数来源未完成：{str(error)[:300]}",
+                )
+            )
 
-    source_capture_id: int | None = None
     if "BAOSTOCK_PRICES" in selected_sources:
         assert official_sessions_for_sources is not None
-        source_result = _execute_baostock_source_stage(
-            config=config,
-            job_id=job_id,
-            plan=plan,
-            official_sessions=official_sessions_for_sources,
-            progress_callback=progress_callback,
-            begin_callback=begin_callback,
-        )
-        if not isinstance(source_result, Mapping) or source_result.get(
-            "status"
-        ) not in {
-            "COMPLETED",
-            "ALREADY_COMPLETE",
-        }:
-            raise DataJobError(
-                str(
-                    (source_result or {}).get(
-                        "reason_code", "BAOSTOCK_SOURCE_CAPTURE_INCOMPLETE"
-                    )
-                ),
-                "BaoStock paired capture未完成；依赖它的研究阶段保持未执行。",
-                status=409,
+        try:
+            source_result = _execute_baostock_source_stage(
+                config=config,
+                job_id=job_id,
+                plan=plan,
+                official_sessions=official_sessions_for_sources,
+                progress_callback=progress_callback,
+                begin_callback=begin_callback,
             )
-        source_capture_id = int(source_result["source_capture_id"])
-        if isinstance(plan, dict):
-            # 本次完整paired来源覆盖优先于任务启动前的旧目录；后续生产器仍按
-            # 各自需要的RAW/QFQ坐标读取，捕获号只记录本次来源溯源。
-            source_sessions = tuple(plan.get("raw_history_sessions", ()))
-            coordinate_caps = plan.setdefault(
-                "endpoint_capture_ids_by_session_coordinate",
-                {"RAW_UNADJUSTED": {}, "FORWARD_ADJUSTED": {}},
-            )
-            if not isinstance(coordinate_caps, dict):
-                coordinate_caps = {"RAW_UNADJUSTED": {}, "FORWARD_ADJUSTED": {}}
-                plan["endpoint_capture_ids_by_session_coordinate"] = coordinate_caps
-            for coordinate in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
-                by_day = coordinate_caps.setdefault(coordinate, {})
-                if not isinstance(by_day, dict):
-                    by_day = {}
-                    coordinate_caps[coordinate] = by_day
-                for session_text in source_sessions:
-                    by_day[str(session_text)] = source_capture_id
-            qfq_capture_ids = coordinate_caps.get("FORWARD_ADJUSTED", {})
-            plan["endpoint_capture_ids_by_session"] = {
-                str(session_text): int(qfq_capture_ids[str(session_text)])
-                for session_text in source_sessions
-                if isinstance(qfq_capture_ids, Mapping)
-                and type(qfq_capture_ids.get(str(session_text))) is int
-            }
-            price_inputs = plan.get("price_capture_inputs", ())
-            if isinstance(price_inputs, Sequence) and not isinstance(
-                price_inputs, (str, bytes)
-            ):
-                plan["price_capture_inputs"] = [
-                    {
-                        **dict(item),
-                        "source_capture_id": source_capture_id,
-                    }
-                    if isinstance(item, Mapping)
-                    and item.get("session_date") in set(source_sessions)
-                    else item
-                    for item in price_inputs
-                ]
+            if not isinstance(source_result, Mapping) or source_result.get(
+                "status"
+            ) not in {
+                "COMPLETED",
+                "ALREADY_COMPLETE",
+            }:
+                raise DataJobError(
+                    str(
+                        (source_result or {}).get(
+                            "reason_code", "BAOSTOCK_SOURCE_CAPTURE_INCOMPLETE"
+                        )
+                    ),
+                    "BaoStock paired capture未完成；依赖它的研究阶段保持未执行。",
+                    status=409,
+                )
+            source_capture_id = int(source_result["source_capture_id"])
+            if isinstance(plan, dict):
+                # 本次完整paired来源覆盖优先于任务启动前的旧目录；后续生产器仍按
+                # 各自需要的RAW/QFQ坐标读取，捕获号只记录本次来源溯源。
+                source_sessions = tuple(plan.get("raw_history_sessions", ()))
+                coordinate_caps = plan.setdefault(
+                    "endpoint_capture_ids_by_session_coordinate",
+                    {"RAW_UNADJUSTED": {}, "FORWARD_ADJUSTED": {}},
+                )
+                if not isinstance(coordinate_caps, dict):
+                    coordinate_caps = {"RAW_UNADJUSTED": {}, "FORWARD_ADJUSTED": {}}
+                    plan["endpoint_capture_ids_by_session_coordinate"] = coordinate_caps
+                for coordinate in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
+                    by_day = coordinate_caps.setdefault(coordinate, {})
+                    if not isinstance(by_day, dict):
+                        by_day = {}
+                        coordinate_caps[coordinate] = by_day
+                    for session_text in source_sessions:
+                        by_day[str(session_text)] = source_capture_id
+                qfq_capture_ids = coordinate_caps.get("FORWARD_ADJUSTED", {})
+                plan["endpoint_capture_ids_by_session"] = {
+                    str(session_text): int(qfq_capture_ids[str(session_text)])
+                    for session_text in source_sessions
+                    if isinstance(qfq_capture_ids, Mapping)
+                    and type(qfq_capture_ids.get(str(session_text))) is int
+                }
+                price_inputs = plan.get("price_capture_inputs", ())
+                if isinstance(price_inputs, Sequence) and not isinstance(
+                    price_inputs, (str, bytes)
+                ):
+                    plan["price_capture_inputs"] = [
+                        {
+                            **dict(item),
+                            "source_capture_id": source_capture_id,
+                        }
+                        if isinstance(item, Mapping)
+                        and item.get("session_date") in set(source_sessions)
+                        else item
+                        for item in price_inputs
+                    ]
                 preview = plan.get("source_capture_preview")
                 if isinstance(preview, dict):
                     preview["versions"] = plan["price_capture_inputs"]
                     preview["window_status"] = "PAIRED_CAPTURE_ID_AVAILABLE"
+        except Exception as error:  # noqa: BLE001 - 价格来源失败仅阻断依赖它的后继，不回滚已提交的独立来源。
+            failed_sources.add("BAOSTOCK_PRICES")
+            price_units = [
+                unit
+                for unit in plan.get("stage_units", ())
+                if unit.get("stage_code") == "SOURCE_BAOSTOCK_PRICES"
+                and unit.get("status") == "NOT_STARTED"
+            ]
+            mark_units_incomplete(
+                price_units,
+                stage_code="SOURCE_BAOSTOCK_PRICES",
+                error=error,
+                message_prefix="BaoStock双坐标日线价格来源未完成",
+            )
+            incomplete_stage_errors.append(
+                (
+                    str(getattr(error, "code", type(error).__name__)),
+                    f"BaoStock双坐标日线价格来源未完成：{str(error)[:300]}",
+                )
+            )
+    if "BAOSTOCK_PRICES" in failed_sources:
+        dependent_units = [
+            unit
+            for unit in plan.get("stage_units", ())
+            if unit.get("status") == "NOT_STARTED"
+            and unit.get("stage_code")
+            not in {
+                "SOURCE_SECTOR_MEMBERS",
+                "SOURCE_BAOSTOCK_UNIVERSE",
+                "SOURCE_BAOSTOCK_MARKET_INDICES",
+                "SOURCE_BAOSTOCK_PRICES",
+                "BUSINESS_RESET",
+            }
+        ]
+        if dependent_units:
+            mark_units_incomplete(
+                dependent_units,
+                stage_code=None,
+                error=DataJobError(
+                    "BAOSTOCK_SOURCE_CAPTURE_INCOMPLETE",
+                    "BaoStock双坐标日线价格来源未完成；依赖它的基础与研究阶段保持未执行。",
+                    status=409,
+                ),
+                message_prefix="前置BaoStock价格来源未完成",
+            )
+        code, message = incomplete_stage_errors[0]
+        raise DataJobError(code, message, status=409)
     elif base_modules or research_modules:
         capture_inputs = plan.get("price_capture_inputs", ())
         capture_ids = {
@@ -11543,8 +11754,21 @@ def _execute_shared_production_chain_impl(
     if "FEP_BASELINE" in research_modules:
         from stock_a.application.fep_baseline import produce_fep_baseline
         from stock_a.storage.postgres.research_facts import RULE_VERSION
+        from stock_a.storage.postgres import source_raw as _sr_fep_exec
 
         _, _, cal_revision, _ = _load_calendar(cutoff)
+        fep_days_cfg = plan.get("module_output_sessions", {}).get("FEP_BASELINE", ())
+        fep_target_sessions = (
+            tuple(date.fromisoformat(d) for d in fep_days_cfg) if fep_days_cfg else None
+        )
+        fep_rule_ids = (
+            "LAUNCH_CONFIRM",
+            "RECOVERY_TURN",
+            "s1",
+            "s2",
+            "seed",
+        )
+        fep_horizons = (1, 3, 5)
         fep_units = [
             unit
             for unit in plan.get("stage_units", ())
@@ -11557,47 +11781,76 @@ def _execute_shared_production_chain_impl(
                 res = produce_fep_baseline(
                     config,
                     research_cutoff=cutoff,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=None,
                     # 仅使用已闭合到完整来源总体的现役规则键；对象级诊断不混入Cohort/FEP分母。
-                    rule_ids=(
-                        "LAUNCH_CONFIRM",
-                        "RECOVERY_TURN",
-                        "s1",
-                        "s2",
-                        "seed",
-                    ),
-                    horizons=(1, 3, 5),
+                    rule_ids=fep_rule_ids,
+                    horizons=fep_horizons,
+                    target_sessions=fep_target_sessions,
                 )
+                if res.get("status") == "NOT_COMPUTED":
+                    raise DataJobError(
+                        "FEP_BASELINE_UPSTREAM_NOT_COMPUTED",
+                        "选定输出日期范围内缺少已保存的来源规则事实，无法生产FEP条件基线。",
+                        status=409,
+                    )
                 write_result = res.get("write", {})
                 inserted_rows = (
                     int(write_result.get("inserted_row_count", 0) or 0)
                     if isinstance(write_result, Mapping)
                     else 0
                 )
+                restated_rows = (
+                    int(write_result.get("restated_row_count", 0) or 0)
+                    if isinstance(write_result, Mapping)
+                    else 0
+                )
+                verified_rows = (
+                    write_result.get("verified_row_count")
+                    if isinstance(write_result, Mapping)
+                    else None
+                )
+                with _sr_fep_exec._transaction(
+                    config, write=False, statement_timeout_ms=10000
+                ) as (_, _fcur_rb, _):
+                    if fep_target_sessions:
+                        _fcur_rb.execute(
+                            """SELECT count(*) FROM stock.source_fep_baseline_facts
+                               WHERE rule_id=ANY(%s) AND horizon=ANY(%s)
+                                 AND (
+                                     (summary_scope='T0' AND target_session=ANY(%s::date[]))
+                                     OR (
+                                         summary_scope='EQUAL_DATE'
+                                         AND period_start_session>=%s
+                                         AND period_end_session<=%s
+                                     )
+                                 )""",
+                            (
+                                list(fep_rule_ids),
+                                list(fep_horizons),
+                                list(fep_target_sessions),
+                                min(fep_target_sessions),
+                                max(fep_target_sessions),
+                            ),
+                        )
+                    else:
+                        _fcur_rb.execute(
+                            """SELECT count(*) FROM stock.source_fep_baseline_facts
+                               WHERE rule_id=ANY(%s) AND horizon=ANY(%s)
+                                 AND research_cutoff<=%s""",
+                            (list(fep_rule_ids), list(fep_horizons), cutoff),
+                        )
+                    actual_rows = int(_fcur_rb.fetchone()[0])
                 for unit in fep_units:
-                    actual_rows = data_job_pg.read_business_table_count(
-                        config,
-                        business_table=unit["business_table"],
-                        target_session=unit["target_session"],
-                        source_capture_id=source_capture_id,
-                        calendar_revision=cal_revision,
-                        research_cutoff=cutoff,
-                    )
-                    verified_rows = (
-                        write_result.get("verified_row_count")
-                        if isinstance(write_result, Mapping)
-                        else None
-                    )
                     if actual_rows <= 0:
                         raise DataJobError(
                             "FEP_BASELINE_READBACK_EMPTY",
                             "FEP条件基线独立读回为空。",
                             status=409,
                         )
-                    if type(verified_rows) is int and actual_rows != verified_rows:
+                    if type(verified_rows) is int and actual_rows < verified_rows:
                         raise DataJobError(
                             "FEP_BASELINE_READBACK_MISMATCH",
-                            f"FEP条件基线独立读回({actual_rows})与事务内核验({verified_rows})不一致。",
+                            f"FEP条件基线独立读回({actual_rows})少于事务内核验({verified_rows})。",
                             status=409,
                         )
                     progress_callback(
@@ -11609,9 +11862,9 @@ def _execute_shared_production_chain_impl(
                         profile_history_session_count=None,
                         d1_history_session_count=None,
                         expected_rows=actual_rows,
-                        inserted_rows=inserted_rows,
+                        inserted_rows=inserted_rows + restated_rows,
                         quality_status="COMPLETE_QFQ_NON_PIT_CROSS_TRANSACTION_READBACK",
-                        no_change=inserted_rows == 0,
+                        no_change=(inserted_rows == 0 and restated_rows == 0),
                         producer_version=RULE_VERSION,
                         calendar_revision=cal_revision,
                     )
@@ -11730,6 +11983,8 @@ def _execute_shared_production_chain_impl(
             or unit.get("stage_code")
             in {
                 "SOURCE_BAOSTOCK_PRICES",
+                "SOURCE_BAOSTOCK_UNIVERSE",
+                "SOURCE_BAOSTOCK_MARKET_INDICES",
                 "SOURCE_SECTOR_MEMBERS",
                 "CORE_PROFILE",
             }

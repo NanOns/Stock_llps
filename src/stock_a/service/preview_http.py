@@ -1207,79 +1207,16 @@ class _PreviewState:
     def source_d0_watch(
         self, cache_key: tuple[Any, ...], factory: Any
     ) -> tuple[tuple[Any, ...], bool]:
-        """复用同一双日来源及成员快照的D0全池事实，最多保留十分钟。"""
-        while True:
-            with self.d0_watch_cache_lock:
-                if (
-                    self.d0_watch_cache_key == cache_key
-                    and self.d0_watch_cache_result is not None
-                    and time.monotonic() < self.d0_watch_cache_expires_at
-                ):
-                    return self.d0_watch_cache_result, True
-                event = self.d0_watch_inflight.get(cache_key)
-                if event is None:
-                    event = threading.Event()
-                    self.d0_watch_inflight[cache_key] = event
-                    break
-            event.wait()
-        try:
-            result = factory()
-        except BaseException:
-            with self.d0_watch_cache_lock:
-                self.d0_watch_inflight.pop(cache_key, None)
-                event.set()
-            raise
-        with self.d0_watch_cache_lock:
-            self.d0_watch_cache_key = cache_key
-            self.d0_watch_cache_result = result
-            self.d0_watch_cache_expires_at = time.monotonic() + 600
-            self.d0_watch_inflight.pop(cache_key, None)
-            event.set()
-        return result, False
+        """直接只读PG事实，不跨请求缓存业务结果，避免同日修订后返回过期旧值。"""
+        _ = cache_key
+        return factory(), False
 
     def source_d1_material_facts(
         self, cache_key: tuple[Any, ...], factory: Any
     ) -> tuple[dict[str, Any], bool]:
-        """串行复用精确绑定的D1全池材料事实，并定期刷新PG投影。"""
-        while True:
-            with self.d1_material_cache_lock:
-                if (
-                    self.d1_material_cache_key == cache_key
-                    and self.d1_material_cache_facts is not None
-                    and time.monotonic() < self.d1_material_cache_expires_at
-                ):
-                    return self.d1_material_cache_facts, True
-                event = self.d1_material_inflight
-                if event is None:
-                    event = threading.Event()
-                    self.d1_material_inflight = event
-                    owner = True
-                else:
-                    owner = False
-            if not owner:
-                raise PreviewHttpError(
-                    503,
-                    "D1_MATERIAL_BUSY",
-                    "另一项完整来源池研究正在计算，请稍候自动重试",
-                )
-            try:
-                facts = factory()
-            except BaseException:
-                with self.d1_material_cache_lock:
-                    if self.d1_material_inflight is event:
-                        self.d1_material_inflight = None
-                    event.set()
-                raise
-            with self.d1_material_cache_lock:
-                self.d1_material_cache_key = cache_key
-                self.d1_material_cache_facts = facts
-                self.d1_material_cache_expires_at = (
-                    time.monotonic() + _D1_MATERIAL_FACTS_CACHE_TTL_SECONDS
-                )
-                if self.d1_material_inflight is event:
-                    self.d1_material_inflight = None
-                event.set()
-            return facts, False
+        """直接读取已存typed PG D1材料事实，不保留跨请求TTL旧缓存，确保同日修订立即可见。"""
+        _ = cache_key
+        return factory(), False
 
     def source_pool_rps(
         self, cache_key: tuple[Any, ...], factory: Any
@@ -3677,6 +3614,13 @@ class _PreviewHandler(BaseHTTPRequestHandler):
         return payload
 
     def _sector_change_stocks(self, body: Any) -> dict[str, Any]:
+        # A1: 该旧预览路由已无web/product正式消费者，且原实现会在缓存未命中时触发全池历史D1/D0/RPS冷算。
+        # 按A14只读边界禁止HTTP冷算；正式消费请使用只读PG接口(/api/product/d1-material、/api/product/r03-sectors等)。
+        raise PreviewHttpError(
+            409,
+            "SECTOR_CHANGE_STOCKS_COLD_COMPUTE_DISABLED",
+            "该旧研究接口已禁止在HTTP请求中触发全池历史计算，请改用已持久化的只读PG接口。",
+        )
         required = {
             "target_session",
             "research_cutoff",
@@ -4949,6 +4893,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     board_kind=b_kind,
                     limit=limit_val,
                     offset=offset_val,
+                    include_risk_summary=True,
                 )
                 overlap_res = read_r03_overlap_day(
                     self.preview_server.state.config,
@@ -4956,45 +4901,17 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     board_kind=b_kind,
                 )
                 n_items = native_res.get("items") or ()
-                if native_res.get("status") == "AVAILABLE" and (
-                    offset_val > 0
-                    or len(n_items) < int(native_res.get("total_count", 0))
-                ):
-                    summary_res = read_r03_native_day_facts(
-                        self.preview_server.state.config,
-                        trade_date=trade_d,
-                        board_kind=b_kind,
-                        limit=None,
-                        offset=0,
-                    )
-                    summary_items = summary_res.get("items") or ()
-                else:
-                    summary_items = n_items
-                exhaustion_order = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
-                exh_counts = {"HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
-                chg_counts: dict[str, int] = {}
-                for n_it in summary_items:
-                    el = str(n_it.get("exhaustion_level") or "UNKNOWN")
-                    exh_counts[el] = exh_counts.get(el, 0) + 1
-                    pel = n_it.get("prev_exhaustion_level")
-                    dq_lbl = str(n_it.get("display_quality") or "")
-                    if el == "UNKNOWN":
-                        chg_key = "UNKNOWN"
-                    elif dq_lbl == "FIRST_OBSERVED":
-                        chg_key = "FIRST_OBSERVED"
-                    elif pel in (None, "UNKNOWN"):
-                        chg_key = "BECAME_KNOWN"
-                    elif pel == el:
-                        chg_key = "UNCHANGED"
-                    elif pel in exhaustion_order and el in exhaustion_order:
-                        chg_key = (
-                            "WORSENED"
-                            if exhaustion_order[el] > exhaustion_order[pel]
-                            else "IMPROVED"
-                        )
-                    else:
-                        chg_key = f"{pel}_TO_{el}"
-                    chg_counts[chg_key] = chg_counts.get(chg_key, 0) + 1
+                risk_summary = native_res.pop("risk_summary", None) or {
+                    "total_boards": int(native_res.get("total_count", len(n_items))),
+                    "page_board_count": len(n_items),
+                    "exhaustion_counts": {
+                        "HIGH": 0,
+                        "MEDIUM": 0,
+                        "LOW": 0,
+                        "UNKNOWN": 0,
+                    },
+                    "risk_change_counts": {},
+                }
                 self._send_json(
                     200,
                     {
@@ -5002,14 +4919,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "trade_date": trade_d.isoformat(),
                         "native": native_res,
                         "overlap": overlap_res,
-                        "sector_risk_summary": {
-                            "total_boards": int(
-                                native_res.get("total_count", len(n_items))
-                            ),
-                            "page_board_count": len(n_items),
-                            "exhaustion_counts": exh_counts,
-                            "risk_change_counts": chg_counts,
-                        },
+                        "sector_risk_summary": risk_summary,
                     },
                 )
                 return
@@ -6119,7 +6029,16 @@ class _PreviewHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/product/fep-baseline":
                 values = _query(
                     self.path,
-                    {"source_capture_id", "rule", "horizon", "lane"},
+                    {
+                        "source_capture_id",
+                        "rule",
+                        "horizon",
+                        "lane",
+                        "target_session",
+                        "period_start",
+                        "period_end",
+                        "as_of_date",
+                    },
                 )
                 if not {"rule", "horizon", "lane"}.issubset(values):
                     raise PreviewHttpError(
@@ -6139,6 +6058,34 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "FEP_BASELINE_LANE_INVALID",
                         "FEP lane只接受ENTRY、DAILY_LANDMARK或REENTRY",
                     )
+                server_cutoff = self.preview_server.state.research_cutoff
+                effective_cutoff = (
+                    _iso_date(values["as_of_date"], "as_of_date")
+                    if "as_of_date" in values
+                    else server_cutoff
+                )
+                _require_research_cutoff(effective_cutoff, server_cutoff)
+                fep_target = (
+                    _iso_date(values["target_session"], "target_session")
+                    if "target_session" in values
+                    else None
+                )
+                fep_start = (
+                    _iso_date(values["period_start"], "period_start")
+                    if "period_start" in values
+                    else None
+                )
+                fep_end = (
+                    _iso_date(values["period_end"], "period_end")
+                    if "period_end" in values
+                    else None
+                )
+                if fep_target is not None:
+                    _require_research_cutoff(fep_target, effective_cutoff)
+                if fep_start is not None:
+                    _require_research_cutoff(fep_start, effective_cutoff)
+                if fep_end is not None:
+                    _require_research_cutoff(fep_end, effective_cutoff)
                 try:
                     from stock_a.storage.postgres.fep_baseline import (
                         read_fep_baseline,
@@ -6147,19 +6094,18 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     fep_capture_id = (
                         _capture_id(values["source_capture_id"])
                         if "source_capture_id" in values
-                        else _resolve_default_source_capture_id(
-                            self.preview_server.state.config,
-                            target_session=self.preview_server.state.research_cutoff,
-                            research_cutoff=self.preview_server.state.research_cutoff,
-                        )
+                        else None
                     )
                     result = read_fep_baseline(
                         self.preview_server.state.config,
-                        research_cutoff=self.preview_server.state.research_cutoff,
+                        research_cutoff=effective_cutoff,
                         source_capture_id=fep_capture_id,
                         rule_id=values["rule"],
                         horizon=int(values["horizon"]),
                         lane=values["lane"],
+                        target_session=fep_target,
+                        period_start=fep_start,
+                        period_end=fep_end,
                     )
                 except ValueError as error:
                     raise PreviewHttpError(
@@ -6354,15 +6300,33 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     read_formal_benchmarks_and_m5,
                 )
 
-                values = _query(self.path, {"t0_session", "observation_id"})
+                values = _query(
+                    self.path, {"t0_session", "observation_id", "as_of_date"}
+                )
                 if "t0_session" not in values:
                     raise PreviewHttpError(400, "QUERY_REQUIRED", "须提供T0交易日")
                 t0 = _iso_date(values["t0_session"])
-                _require_research_cutoff(t0, self.preview_server.state.research_cutoff)
+                server_cutoff = self.preview_server.state.research_cutoff
+                _require_research_cutoff(t0, server_cutoff)
+                effective_as_of = (
+                    _iso_date(values["as_of_date"], "as_of_date")
+                    if "as_of_date" in values
+                    else server_cutoff
+                )
+                _require_research_cutoff(effective_as_of, server_cutoff)
+                if effective_as_of < t0:
+                    raise PreviewHttpError(
+                        400,
+                        "AS_OF_BEFORE_T0",
+                        "as_of_date 不得早于 t0_session。",
+                    )
                 obs_id = (
                     _positive_int(
-                        _nonnegative_int(values["observation_id"], "observation_id"),
+                        _nonnegative_int(
+                            values["observation_id"], "observation_id", 10**12
+                        ),
                         "observation_id",
+                        10**12,
                     )
                     if "observation_id" in values
                     else None
@@ -6370,7 +6334,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 result = read_formal_benchmarks_and_m5(
                     self.preview_server.state.config,
                     t0_session=t0,
-                    research_cutoff=self.preview_server.state.research_cutoff,
+                    research_cutoff=effective_as_of,
                     observation_id=obs_id,
                 )
                 self._send_json(200, {"ok": True, **result})
@@ -6380,15 +6344,33 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     read_formal_structure_first_events,
                 )
 
-                values = _query(self.path, {"t0_session", "observation_id"})
+                values = _query(
+                    self.path, {"t0_session", "observation_id", "as_of_date"}
+                )
                 if "t0_session" not in values:
                     raise PreviewHttpError(400, "QUERY_REQUIRED", "须提供T0交易日")
                 t0 = _iso_date(values["t0_session"])
-                _require_research_cutoff(t0, self.preview_server.state.research_cutoff)
+                server_cutoff = self.preview_server.state.research_cutoff
+                _require_research_cutoff(t0, server_cutoff)
+                effective_as_of = (
+                    _iso_date(values["as_of_date"], "as_of_date")
+                    if "as_of_date" in values
+                    else server_cutoff
+                )
+                _require_research_cutoff(effective_as_of, server_cutoff)
+                if effective_as_of < t0:
+                    raise PreviewHttpError(
+                        400,
+                        "AS_OF_BEFORE_T0",
+                        "as_of_date 不得早于 t0_session。",
+                    )
                 obs_id = (
                     _positive_int(
-                        _nonnegative_int(values["observation_id"], "observation_id"),
+                        _nonnegative_int(
+                            values["observation_id"], "observation_id", 10**12
+                        ),
                         "observation_id",
+                        10**12,
                     )
                     if "observation_id" in values
                     else None
@@ -6396,7 +6378,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 result = read_formal_structure_first_events(
                     self.preview_server.state.config,
                     t0_session=t0,
-                    research_cutoff=self.preview_server.state.research_cutoff,
+                    research_cutoff=effective_as_of,
                     observation_id=obs_id,
                 )
                 self._send_json(200, {"ok": True, **result})
@@ -8067,22 +8049,10 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         raise mapped from error
                 recovery = None
                 if diagnostic_scope != "LAUNCH":
-                    rps_error = None
-                    try:
-                        rps, _ = self.preview_server.state.source_pool_rps(
-                            (target, cutoff, source_capture_id),
-                            lambda: read_source_pool_rps(
-                                self.preview_server.state.config,
-                                target_session=target,
-                                research_cutoff=cutoff,
-                                source_capture_id=source_capture_id,
-                            ),
-                        )
-                    except RawSourcePgError as error:
-                        if error.code != "PG_SOURCE_NO_MATCH":
-                            raise
-                        rps = None
-                        rps_error = error.code
+                    # A1: 禁止只读HTTP为单股触发全池历史RPS冷算(read_source_pool_rps)；
+                    # 仅保留有界单股查询，缺已存RPS时显式标记未算。
+                    rps = None
+                    rps_error = "HTTP_FULL_POOL_RPS_COLD_COMPUTE_DISABLED"
                     recovery = query_source_d0_raw_launch(
                         self.preview_server.state.config,
                         scenario="RECOVERY_TURN",

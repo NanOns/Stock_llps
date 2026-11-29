@@ -361,6 +361,7 @@ def read_r03_native_day_facts(
     board_kind: str | None = None,
     limit: int | None = None,
     offset: int = 0,
+    include_risk_summary: bool = False,
 ) -> dict[str, Any]:
     """只读目标日单一有效 R03 Native 日级事实，支持稳定分页并返回状态与总分母。"""
     with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
@@ -464,12 +465,54 @@ def read_r03_native_day_facts(
         cur.execute(sql, tuple(query_params))
         cols = [d[0] for d in cur.description]
         items = [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
-        return {
+        result: dict[str, Any] = {
             "status": "AVAILABLE",
             "total_count": total_count,
             "items": items,
             "reason": None,
         }
+        if include_risk_summary:
+            cur.execute(
+                f"""SELECT COALESCE(exhaustion_level, 'UNKNOWN'),
+                           prev_exhaustion_level,
+                           COALESCE(display_quality, ''),
+                           count(*)::bigint
+                    FROM stock.r03_sector_native_day_facts
+                    {where_sql}
+                    GROUP BY 1, 2, 3""",
+                tuple(params),
+            )
+            exhaustion_order = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+            exh_counts = {"HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
+            chg_counts: dict[str, int] = {}
+            for el_raw, pel, dq_lbl, cnt in cur.fetchall():
+                cnt_i = int(cnt)
+                el = str(el_raw or "UNKNOWN")
+                exh_counts[el] = exh_counts.get(el, 0) + cnt_i
+                if el == "UNKNOWN":
+                    chg_key = "UNKNOWN"
+                elif dq_lbl == "FIRST_OBSERVED":
+                    chg_key = "FIRST_OBSERVED"
+                elif pel in (None, "UNKNOWN"):
+                    chg_key = "BECAME_KNOWN"
+                elif pel == el:
+                    chg_key = "UNCHANGED"
+                elif pel in exhaustion_order and el in exhaustion_order:
+                    chg_key = (
+                        "WORSENED"
+                        if exhaustion_order[el] > exhaustion_order[pel]
+                        else "IMPROVED"
+                    )
+                else:
+                    chg_key = f"{pel}_TO_{el}"
+                chg_counts[chg_key] = chg_counts.get(chg_key, 0) + cnt_i
+            result["risk_summary"] = {
+                "total_boards": total_count,
+                "page_board_count": len(items),
+                "exhaustion_counts": exh_counts,
+                "risk_change_counts": chg_counts,
+            }
+        return result
 
 
 def read_r03_previous_lifecycle_states(

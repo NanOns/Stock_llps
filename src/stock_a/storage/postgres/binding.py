@@ -115,6 +115,7 @@ _MIGRATION_FILES = (
     "0101_r05_pulse_followup_horizons.sql",
     "0102_r05_register_formal_job_modules.sql",
     "0103_r05_m5_control_t0_price_anchor.sql",
+    "0104_fep_baseline_single_effective_fact.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -492,6 +493,7 @@ _RELATIONS_BY_MIGRATION_COUNT[100] = _RELATIONS_BY_MIGRATION_COUNT[99] | {
 _RELATIONS_BY_MIGRATION_COUNT[101] = _RELATIONS_BY_MIGRATION_COUNT[100]
 _RELATIONS_BY_MIGRATION_COUNT[102] = _RELATIONS_BY_MIGRATION_COUNT[101]
 _RELATIONS_BY_MIGRATION_COUNT[103] = _RELATIONS_BY_MIGRATION_COUNT[102]
+_RELATIONS_BY_MIGRATION_COUNT[104] = _RELATIONS_BY_MIGRATION_COUNT[103]
 
 
 class BindingRefused(Exception):

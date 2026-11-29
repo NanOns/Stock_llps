@@ -1339,24 +1339,28 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 (sorted(all_source_symbols), research_cutoff),
             )
             basic_rows = cursor.fetchall()
+        later_capture_ids: set[int] = set()
         if capture_ids:
             cursor.execute(
                 """SELECT capture_id, provider, range_start_session, range_end_session,
                           price_coordinates, unit_contract_version
                    FROM stock.source_captures
-                   WHERE capture_id=ANY(%s) AND range_end_session<=%s""",
-                (sorted(capture_ids), research_cutoff),
+                   WHERE capture_id=ANY(%s)""",
+                (sorted(capture_ids),),
             )
-            capture_by_id = {
-                int(r[0]): {
-                    "provider": r[1],
-                    "range_start_session": r[2],
-                    "range_end_session": r[3],
-                    "price_coordinates": list(r[4] or ()),
-                    "unit_contract_version": r[5],
-                }
-                for r in cursor.fetchall()
-            }
+            capture_by_id = {}
+            for r in cursor.fetchall():
+                cid = int(r[0])
+                if r[3] is not None and r[3] <= research_cutoff:
+                    capture_by_id[cid] = {
+                        "provider": r[1],
+                        "range_start_session": r[2],
+                        "range_end_session": r[3],
+                        "price_coordinates": list(r[4] or ()),
+                        "unit_contract_version": r[5],
+                    }
+                elif r[3] is not None and r[3] > research_cutoff:
+                    later_capture_ids.add(cid)
         else:
             capture_by_id = {}
         trade_status_by_symbol_session = {}
@@ -1461,21 +1465,26 @@ def produce_formal_benchmarks_and_m5_for_t0(
     existing_m5_by_key: dict[tuple[int, int, str], tuple[Any, ...]] = {
         (int(row[0]), int(row[1]), str(row[2])): row for row in existing_m5_outcome_rows
     }
+    terminal_recomputed_target_keys = {
+        (int(row[0]), int(row[1]))
+        for row in existing_target_rows
+        if due_horizons.get(int(row[1])) == row[2]
+        and str(row[3]) == "UNKNOWN"
+        and "DELISTING_TERMINAL_VALUE_MISSING" in set(row[4] or ())
+        and obs_entity_by_id.get(int(row[0])) in supplied_verified_terminal_entities
+    }
     skip_target_keys = {
         (int(row[0]), int(row[1]))
         for row in existing_target_rows
         if due_horizons.get(int(row[1])) == row[2]
         and _output_is_complete(row[3], row[4])
-        and not (
-            str(row[3]) == "UNKNOWN"
-            and "DELISTING_TERMINAL_VALUE_MISSING" in set(row[4] or ())
-            and obs_entity_by_id.get(int(row[0])) in supplied_verified_terminal_entities
-        )
+        and (int(row[0]), int(row[1])) not in terminal_recomputed_target_keys
     }
     skip_m5_keys = {
         (int(row[0]), int(row[1]), str(row[2]))
         for row in existing_m5_outcome_rows
         if _output_is_complete(row[3], row[4])
+        and (int(row[0]), int(row[1])) not in terminal_recomputed_target_keys
     }
     skip_target_not_due_keys = {
         (int(row[0]), int(row[1]))
@@ -3046,7 +3055,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                                 continue
                         else:
                             if (
-                                ref_and_cov_match
+                                (obs_id, horizon) not in terminal_recomputed_target_keys
+                                and ref_and_cov_match
                                 and st_endpoint == endpoint_session
                                 and _output_is_complete(
                                     st_quality, st_reasons, benchmark_kind=kind
@@ -3391,16 +3401,28 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         and stored_m5 is not None
                     ):
                         # B1: 不能仅凭 match_k 跳过 CLEAN_SENSITIVITY，须核对真实计算收益、超额与质量完全一致。
-                        # A包: 若已存结果为合法OBSERVED，且本次仅因较早截止缺少价格捕获证明得到UNKNOWN（非规则状态变更），不得降级覆盖。
+                        # E2: 仅当实证因传入较早 research_cutoff 截断了既有更新价格捕获导致 UNKNOWN 时，
+                        # 才保护既有 OBSERVED 不被早截止降级；正常截止下的合法修订/缺价/实体冲突一律如实覆写。
                         stored_ctrl_ret = _to_fraction(stored_m5[7], stored_m5[8])
                         stored_excess = _to_fraction(stored_m5[9], stored_m5[10])
+                        truncated_by_early_cutoff = bool(later_capture_ids) and any(
+                            any(
+                                int(item.get("qfq_source_capture_id") or 0)
+                                in later_capture_ids
+                                for item in qfq_rows_by_symbol_session.get(
+                                    (control["source_symbol"], endpoint_session), ()
+                                )
+                            )
+                            for control in selected_controls
+                        )
                         if (
                             str(stored_m5[3]) == quality
                             and int(stored_m5[6]) == effective_k
                             and stored_ctrl_ret == control_return
                             and stored_excess == excess
                         ) or (
-                            str(stored_m5[3]) == "OBSERVED"
+                            truncated_by_early_cutoff
+                            and str(stored_m5[3]) == "OBSERVED"
                             and int(stored_m5[6]) == effective_k
                             and quality == "UNKNOWN"
                             and control_return is None

@@ -573,6 +573,32 @@ def persist_formal_cohort_day(
         incoming_eval_by_key = {
             (str(row[1]), str(row[2]), str(row[3])): row for row in evaluations
         }
+        cursor.execute(
+            """SELECT rule_id, entity_id, source_symbol, board_kind, is_st, universe_status
+               FROM stock.formal_cohort_evaluations
+               WHERE target_session=%s AND entity_type='STOCK'
+                 AND NOT (rule_id=ANY(%s::text[]))""",
+            (target_session, list(rules)),
+        )
+        other_stock_universe_by_rule: dict[str, set[tuple[Any, ...]]] = {}
+        for r_id, e_id, sym, b_kind, st_flag, u_status in cursor.fetchall():
+            other_stock_universe_by_rule.setdefault(str(r_id), set()).add(
+                (str(e_id), sym, b_kind, st_flag, u_status)
+            )
+        incoming_stock_universe_by_rule: dict[str, set[tuple[Any, ...]]] = {}
+        for row in evaluations:
+            if row[2] == "STOCK":
+                incoming_stock_universe_by_rule.setdefault(str(row[1]), set()).add(
+                    (str(row[3]), row[4], row[5], row[6], row[7])
+                )
+        other_universe_sets = list(other_stock_universe_by_rule.values())
+        other_universe_consistent = bool(other_universe_sets) and all(
+            s == other_universe_sets[0] for s in other_universe_sets[1:]
+        )
+        other_universe_ref = (
+            other_universe_sets[0] if other_universe_consistent else None
+        )
+
         compare_eval_fields = (4, 5, 6, 7, 8, 9, 10, 12)
         for key in set(old_eval_by_key) | set(incoming_eval_by_key):
             old_row = old_eval_by_key.get(key)
@@ -581,15 +607,23 @@ def persist_formal_cohort_day(
                 changed_rules.add(key[0])
                 row = new_row if new_row is not None else old_row
                 if row is not None and row[2] == "STOCK":
-                    # D01分母由七条股票评价共同证明。缺/新增一条评价会改变
-                    # 总体完整性，必须撤销旧共享篮子；普通状态或板块规则变化不触发。
-                    basket_inputs_changed = True
+                    # 仅当删除评价或新增评价的总体成员与同T0其他已存股票规则不一致时，
+                    # 才判定T0分母/安全门发生变化并撤销旧共享篮子；单规则缺行恢复不误删合法冻结。
+                    is_single_rule_backfill = (
+                        old_row is None
+                        and new_row is not None
+                        and other_universe_ref is not None
+                        and incoming_stock_universe_by_rule.get(key[0])
+                        == other_universe_ref
+                    )
+                    if not is_single_rule_backfill:
+                        basket_inputs_changed = True
                     stock_state_changed_keys.add((key[0], key[2]))
                 continue
             if any(old_row[index] != new_row[index] for index in compare_eval_fields):
                 changed_rules.add(key[0])
                 if old_row[2] == "STOCK" and any(
-                    old_row[index] != new_row[index] for index in (4, 5, 7)
+                    old_row[index] != new_row[index] for index in (4, 5, 6, 7)
                 ):
                     basket_inputs_changed = True
                 if old_row[2] == "STOCK" and old_row[8] != new_row[8]:

@@ -386,9 +386,10 @@ def summarize_day(
 
 def aggregate_days(days):
     """对每个同日对照等权；市场宽度正负是预先固定的条件分层。"""
+    # D1: 不同交易日的独立合法BaoStock捕获(source_capture_id)允许进入同一跨日日期等权统计，
+    # 但必须保持来源解析合同、时间质量、日历修订链、画像族、Lane、规则版本与D1身份一致。
     identities = {
         (
-            d["source_version"].get("source_capture_id"),
             d["source_version"].get("parser_contract"),
             d["source_version"].get("source_time_quality"),
             d["calendar_revision"],
@@ -444,9 +445,19 @@ def aggregate_days(days):
                 ):
                     continue
                 comparison = next(
-                    c
-                    for c in day["comparisons"]
-                    if c["rule"] == rule and c["horizon"] == horizon
+                    (
+                        c
+                        for c in day["comparisons"]
+                        if c["rule"] == rule and c["horizon"] == horizon
+                    ),
+                    {
+                        "rule": rule,
+                        "horizon": horizon,
+                        "status": "NOT_COMPUTED",
+                        "median_difference": None,
+                        "positive_fraction_difference": None,
+                        "reason_codes": ["DAY_COMPARISON_ENTRY_MISSING"],
+                    },
                 )
                 if condition == "B_FIXED_UNKNOWN":
                     comparison = {
