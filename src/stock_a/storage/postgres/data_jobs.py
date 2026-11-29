@@ -7759,7 +7759,25 @@ def read_formal_maturation_work_scope(
                 ]
                 stock_entity_ids = sorted({row[4] for row in stock_observation_rows})
                 support_ref_by_entity: dict[str, str] = {}
+                primary_industry_by_entity: dict[str, list[tuple[str | None, str]]] = {}
                 if stock_entity_ids:
+                    cursor.execute(
+                        """SELECT target_entity_id,primary_industry_id,support_status
+                           FROM stock.r03_sector_loo_support_facts
+                           WHERE trade_date=%s AND board_kind='INDUSTRY'
+                             AND target_entity_id=ANY(%s::text[])
+                           ORDER BY target_entity_id,primary_industry_id,support_status""",
+                        (t0, stock_entity_ids),
+                    )
+                    for entity_id, industry_id, status in cursor.fetchall():
+                        primary_industry_by_entity.setdefault(
+                            str(entity_id), []
+                        ).append(
+                            (
+                                str(industry_id) if industry_id is not None else None,
+                                str(status),
+                            )
+                        )
                     cursor.execute(
                         """SELECT f.target_entity_id,f.algorithm_support_board_id,
                                   f.support_status,f.candidate_count,
@@ -7920,6 +7938,23 @@ def read_formal_maturation_work_scope(
                     if obs_id not in benchmark_observation_ids:
                         continue
                     if entity_type == "STOCK":
+                        industry_rows = primary_industry_by_entity.get(entity_id, [])
+                        industry_ids = {
+                            value
+                            for value, _status in industry_rows
+                            if value is not None
+                        }
+                        industry_is_known = len(industry_ids) == 1 and all(
+                            status not in {"UNKNOWN", "NOT_COMPUTED"}
+                            for _value, status in industry_rows
+                        )
+                        expected_industry_id = (
+                            next(iter(industry_ids)) if industry_is_known else None
+                        )
+                        if industry_id != expected_industry_id:
+                            benchmark_incomplete.append(
+                                "T0_PRIMARY_INDUSTRY_DOES_NOT_MATCH_LOO_SOURCE_FACT"
+                            )
                         expected_scopes_by_observation[obs_id] = {
                             ("MARKET", "MARKET_UNIVERSE"),
                             ("PRIMARY_INDUSTRY", industry_id or "UNRESOLVED"),
