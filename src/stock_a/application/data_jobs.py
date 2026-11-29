@@ -7476,6 +7476,7 @@ def _execute_shared_production_chain_impl(
             )
         return
     cutoff = date.fromisoformat(plan["research_cutoff"])
+    _, _, cal_revision, _ = _load_calendar(cutoff)
     ep_caps = plan.get("endpoint_capture_ids_by_session")
     coordinate_caps = plan.get("endpoint_capture_ids_by_session_coordinate", {})
     raw_ep_caps = (
@@ -10589,7 +10590,6 @@ def _execute_shared_production_chain_impl(
         from stock_a.application.source_research_day import (
             persist_source_t1_forward_from_saved,
         )
-        from stock_a.research.entry_context.sessions import _load_calendar
         from stock_a.storage.postgres.research_facts import PATH_VERSION
 
         calendar_data, _, cal_revision, cal_sessions = _load_calendar(cutoff)
@@ -10672,7 +10672,6 @@ def _execute_shared_production_chain_impl(
 
     if "COHORT_STATS" in research_modules:
         from stock_a.application.source_cohort_stats import persist_cohort_stats
-        from stock_a.research.entry_context.sessions import _load_calendar
         from stock_a.storage.postgres.research_facts import RULE_VERSION
 
         _, _, cal_revision, _ = _load_calendar(cutoff)
@@ -11504,7 +11503,6 @@ def _execute_shared_production_chain_impl(
 
     if "FEP_BASELINE" in research_modules:
         from stock_a.application.fep_baseline import produce_fep_baseline
-        from stock_a.research.entry_context.sessions import _load_calendar
         from stock_a.storage.postgres.research_facts import RULE_VERSION
 
         _, _, cal_revision, _ = _load_calendar(cutoff)
@@ -11597,7 +11595,6 @@ def _execute_shared_production_chain_impl(
         from stock_a.application.source_observation_segments import (
             produce_source_observation_segments,
         )
-        from stock_a.research.entry_context.sessions import _load_calendar
         from stock_a.storage.postgres.research_facts import RULE_VERSION
 
         _, _, cal_revision, _ = _load_calendar(cutoff)

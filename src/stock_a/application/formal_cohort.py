@@ -217,7 +217,7 @@ def _read_completed_directory_rows(
         ),
         reverse=True,
     )
-    _, _, _, _, _, official_sessions = _load_calendar(research_cutoff)
+    _, _, _, official_sessions = _load_calendar(research_cutoff)
     for (
         capture_id,
         expected,

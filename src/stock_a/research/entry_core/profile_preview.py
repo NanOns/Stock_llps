@@ -405,15 +405,8 @@ def _resolve_cross_universe_context(
         input_id, metadata, require_observed_complete=require_observed_complete
     )
     if dependency == "context.universe_ref_with_each_exact_endpoint":
-        if not endpoints:
-            if require_observed_complete:
-                raise ResearchEntryError(
-                    "PROFILE_PREVIEW_CROSS_METADATA_MISSING",
-                    f"横截面端点总体元数据缺失：{input_id}/{dependency}",
-                )
-            return "UNAVAILABLE_CROSS_ENDPOINTS"
         # 校验本字段必需端点已齐全后，返回本批次全部可用排名端点的统一规范绑定串，
-        # 确保同一规则下多个 cross.rps* 输入的共享上下文版本严格一致
+        # 确保同一Profile批次中已知与未知横截面输入共享同一上下文版本。
         rank_meta = metadata.get("rank_metadata")
         parts: list[str] = []
         if isinstance(rank_meta, Mapping):
@@ -430,7 +423,14 @@ def _resolve_cross_universe_context(
                     parts.append(
                         f"{ep_key}:{info['universe_id']}:{info['universe_revision']}@{ep_s}"
                     )
-        return "|".join(parts)
+        if parts:
+            return "|".join(parts)
+        if require_observed_complete or endpoints:
+            raise ResearchEntryError(
+                "PROFILE_PREVIEW_CROSS_METADATA_MISSING",
+                f"横截面端点总体元数据缺失：{input_id}/{dependency}",
+            )
+        return "UNAVAILABLE_CROSS_ENDPOINTS"
     if dependency == "context.start_session_universe_ref":
         if not endpoints:
             if require_observed_complete:

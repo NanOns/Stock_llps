@@ -201,8 +201,6 @@ _CLEANUP_MODULES = {
             "stock.source_d1_structure_day_facts",
         ),
         "progress_tables": (
-            "stock.source_research_enrollments",
-            "stock.source_rule_evaluations",
             "stock.source_d1_material_anchor_day_facts",
             "stock.source_d1_structure_day_facts",
         ),
@@ -524,6 +522,8 @@ _CLEANUP_MODULES = {
         "progress_tables": (
             "stock.source_cross_section_day_facts",
             "stock.source_cross_section_endpoints",
+        ),
+        "downstream_progress_tables": (
             "stock.source_symbol_price_profiles",
             "stock.source_pool_seed_day_facts",
             "stock.source_d0_scenario_day_facts",
@@ -627,6 +627,10 @@ _CLEANUP_MODULES = {
     "MARKET_PARTICIPATION": {
         "parent_table": "stock.source_market_participation_days",
         "child_table": "stock.source_market_participation_unknown_reasons",
+        "cleanup_tables": (
+            "stock.source_market_participation_unknown_reasons",
+            "stock.source_market_participation_days",
+        ),
         "progress_tables": (
             "stock.source_market_participation_unknown_reasons",
             "stock.source_market_participation_days",
@@ -4081,9 +4085,20 @@ def _cleanup_version_rows(
                    UNION
                    SELECT target_session FROM stock.stock_near_miss_day_facts
                    WHERE target_session >= %s AND target_session <= %s
+                   UNION
+                   SELECT peak_session AS target_session
+                   FROM stock.d2_parent_peak_events
+                   WHERE peak_session >= %s AND peak_session <= %s
+                   UNION
+                   SELECT birth_session AS target_session
+                   FROM stock.d2_episodes
+                   WHERE birth_session >= %s AND birth_session <= %s
+                   UNION
+                   SELECT target_session FROM stock.d0_parent_scenario_detail_facts
+                   WHERE target_session >= %s AND target_session <= %s
                )
                SELECT target_session FROM d2_dates ORDER BY target_session""",
-            (min_sess, cutoff) * 6,
+            (min_sess, cutoff) * 9,
         )
         all_d2_dates = [row[0] for row in cursor.fetchall()]
         cursor.execute(
@@ -4136,37 +4151,60 @@ def _cleanup_version_rows(
         if not all_affected_dates:
             return []
         cursor.execute(
-            """SELECT
+            """WITH scope AS (
+                   SELECT %s::date AS start_session,%s::date AS end_session
+               )
+               SELECT
                    (SELECT max(e.rule_identity) FROM stock.d2_episodes e
                     JOIN stock.d2_episode_day_states s ON s.episode_id = e.episode_id
-                    WHERE s.session_date >= %s),
-                   (SELECT count(*) FROM stock.d2_episode_day_states WHERE session_date >= %s),
-                   (SELECT count(*) FROM stock.d2_primary_episode_day_facts WHERE session_date >= %s),
-                   (SELECT count(*) FROM stock.stock_risk_day_facts WHERE target_session >= %s),
-                   (SELECT count(*) FROM stock.stock_priority_day_facts WHERE target_session >= %s),
-                   (SELECT count(*) FROM stock.stock_radar_day_events WHERE target_session >= %s),
-                   (SELECT count(*) FROM stock.stock_near_miss_day_facts WHERE target_session >= %s),
-                   (SELECT count(*) FROM stock.d2_parent_peak_events WHERE peak_session >= %s),
-                   (SELECT count(*) FROM stock.d2_episodes e
-                    WHERE e.birth_session >= %s
+                    CROSS JOIN scope r
+                    WHERE s.session_date BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.d2_episode_day_states s CROSS JOIN scope r
+                    WHERE s.session_date BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.d2_primary_episode_day_facts f CROSS JOIN scope r
+                    WHERE f.session_date BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.stock_risk_day_facts f CROSS JOIN scope r
+                    WHERE f.target_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.stock_priority_day_facts f CROSS JOIN scope r
+                    WHERE f.target_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.stock_radar_day_events f CROSS JOIN scope r
+                    WHERE f.target_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.stock_near_miss_day_facts f CROSS JOIN scope r
+                    WHERE f.target_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.d2_parent_peak_events f CROSS JOIN scope r
+                    WHERE f.peak_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.d2_episodes e CROSS JOIN scope r
+                    WHERE e.birth_session BETWEEN r.start_session AND r.end_session
                       AND NOT EXISTS (
                           SELECT 1 FROM stock.d2_episode_day_states s
-                          WHERE s.episode_id = e.episode_id AND s.session_date < %s
+                          WHERE s.episode_id=e.episode_id
+                            AND (s.session_date<r.start_session OR s.session_date>r.end_session)
                       )),
-                   (SELECT count(*) FROM stock.d0_parent_scenario_detail_facts WHERE target_session >= %s),
-                   (SELECT count(*) FROM stock.formal_focus_episode_day_facts WHERE target_session >= %s),
-                   (SELECT count(*) FROM stock.formal_cohort_evaluations WHERE target_session >= %s),
-                   (SELECT count(*) FROM stock.formal_cohort_event_subrows WHERE target_session >= %s),
-                   (SELECT count(*) FROM stock.formal_research_observations WHERE t0_session >= %s),
-                   (SELECT count(*) FROM stock.formal_forward_benchmark_members WHERE t0_session >= %s),
-                   (SELECT count(*) FROM stock.formal_forward_target_outcomes WHERE t0_session >= %s),
-                   (SELECT count(*) FROM stock.formal_forward_benchmarks WHERE t0_session >= %s),
-                   (SELECT count(*) FROM stock.formal_m5_matched_controls WHERE t0_session >= %s),
+                   (SELECT count(*) FROM stock.d0_parent_scenario_detail_facts f CROSS JOIN scope r
+                    WHERE f.target_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.formal_focus_episode_day_facts f CROSS JOIN scope r
+                    WHERE f.target_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.formal_cohort_evaluations f CROSS JOIN scope r
+                    WHERE f.target_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.formal_cohort_event_subrows f CROSS JOIN scope r
+                    WHERE f.target_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.formal_research_observations f CROSS JOIN scope r
+                    WHERE f.t0_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.formal_forward_benchmark_members f CROSS JOIN scope r
+                    WHERE f.t0_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.formal_forward_target_outcomes f CROSS JOIN scope r
+                    WHERE f.t0_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.formal_forward_benchmarks f CROSS JOIN scope r
+                    WHERE f.t0_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.formal_m5_matched_controls f CROSS JOIN scope r
+                    WHERE f.t0_session BETWEEN r.start_session AND r.end_session),
                    (SELECT count(*) FROM stock.formal_m5_control_outcomes o
                     JOIN stock.formal_research_observations ob ON ob.id=o.observation_id
-                    WHERE ob.t0_session >= %s),
-                   (SELECT count(*) FROM stock.formal_structure_first_events WHERE t0_session >= %s)""",
-            (min_sess,) * 21,
+                    CROSS JOIN scope r
+                    WHERE ob.t0_session BETWEEN r.start_session AND r.end_session),
+                   (SELECT count(*) FROM stock.formal_structure_first_events f CROSS JOIN scope r
+                    WHERE f.t0_session BETWEEN r.start_session AND r.end_session)""",
+            (min_sess, cutoff),
         )
         cnt_row = cursor.fetchone()
         rule_ver = str(cnt_row[0] or "STOCK_A_D2_REDUCER_R1")
@@ -5491,6 +5529,16 @@ def clear_derived_module(
                 per_rule = per_session.setdefault(str(rule_id), {})
                 per_rule[table] = per_rule.get(table, 0) + 1
 
+        def record_d2_deletes(table: str, rows: Sequence[tuple[Any, ...]]) -> None:
+            for (deleted_session,) in rows:
+                deleted_rows[table] = deleted_rows.get(table, 0) + 1
+                session_key = deleted_session.isoformat()
+                session_rows = deleted_by_session.setdefault(
+                    session_key, {name: 0 for name in cleanup_count_tables}
+                )
+                session_rows[table] = session_rows.get(table, 0) + 1
+
+        d2_cleanup_started = False
         for version in preview["versions"]:
             target_session = date.fromisoformat(version["target_session"])
             key = version["version_key"]
@@ -5866,6 +5914,10 @@ def clear_derived_module(
             elif module_code == "R03_SECTOR_NATIVE":
                 pass
             elif module_code == "D2_LIFECYCLE":
+                if d2_cleanup_started:
+                    continue
+                d2_cleanup_started = True
+                d2_start = min(sessions)
                 for tbl, date_col in (
                     ("stock.d0_parent_scenario_detail_facts", "target_session"),
                     ("stock.stock_near_miss_day_facts", "target_session"),
@@ -5877,39 +5929,21 @@ def clear_derived_module(
                     ("stock.d2_parent_peak_events", "peak_session"),
                 ):
                     cursor.execute(
-                        f"DELETE FROM {tbl} WHERE {date_col}>=%s",
-                        (target_session,),
+                        f"DELETE FROM {tbl} WHERE {date_col}>=%s AND {date_col}<=%s RETURNING {date_col}",
+                        (d2_start, cutoff),
                     )
-                    if tbl in deleted_rows:
-                        deleted_rows[tbl] += cursor.rowcount
-                        deleted_by_session[target_session.isoformat()][tbl] += (
-                            cursor.rowcount
-                        )
-                cursor.execute(
-                    """DELETE FROM stock.source_d0_formal_admission_day_facts
-                       WHERE target_session >= %s
-                         AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')""",
-                    (target_session,),
-                )
-                cursor.execute(
-                    """DELETE FROM stock.source_d0_scenario_day_facts
-                       WHERE target_session >= %s
-                         AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')""",
-                    (target_session,),
-                )
+                    record_d2_deletes(tbl, cursor.fetchall())
                 cursor.execute(
                     """DELETE FROM stock.d2_episodes e
-                       WHERE e.birth_session >= %s
+                       WHERE e.birth_session >= %s AND e.birth_session <= %s
                          AND NOT EXISTS (
                              SELECT 1 FROM stock.d2_episode_day_states s
-                             WHERE s.episode_id = e.episode_id
-                         )""",
-                    (target_session,),
+                             WHERE s.episode_id=e.episode_id
+                         )
+                       RETURNING e.birth_session""",
+                    (d2_start, cutoff),
                 )
-                deleted_rows["stock.d2_episodes"] += cursor.rowcount
-                deleted_by_session[target_session.isoformat()]["stock.d2_episodes"] += (
-                    cursor.rowcount
-                )
+                record_d2_deletes("stock.d2_episodes", cursor.fetchall())
             elif module_code == "R03_SECTOR_ROTATION":
                 cursor.execute(
                     """DELETE FROM stock.r03_sector_rotation_board_day_facts
@@ -6237,7 +6271,7 @@ def clear_derived_module(
                UNION SELECT t0_session FROM stock.formal_structure_first_events
                WHERE t0_session >= %s AND t0_session <= %s
                    ORDER BY 1""",
-                (min_day, cutoff) * 9,
+                (min_day, cutoff) * 10,
             )
             r05_t0_sessions = [row[0] for row in cursor.fetchall()]
             for t0_session in r05_t0_sessions:
@@ -6294,12 +6328,12 @@ def clear_derived_module(
             for version in preview["versions"]:
                 for dependent_day in version.get("dependent_target_sessions", ()):
                     target_day = _cleanup_preview_date(dependent_day)
-                    if target_day in r05_t0_sessions:
+                    if target_day > cutoff or target_day in r05_t0_sessions:
                         continue
                     cursor.execute(
                         """DELETE FROM stock.formal_focus_episode_day_facts
-                           WHERE target_session=%s""",
-                        (target_day,),
+                           WHERE target_session=%s AND target_session<=%s""",
+                        (target_day, cutoff),
                     )
                     record_r05_delete(
                         "stock.formal_focus_episode_day_facts",
@@ -6700,15 +6734,7 @@ def clear_derived_module(
                 invalidated_sessions = sorted(
                     set(invalidated_sessions) | set(dep_sessions)
                 )
-            downstream_tables = tuple(
-                table
-                for table in spec["progress_tables"]
-                if table
-                not in {
-                    "stock.source_cross_section_day_facts",
-                    "stock.source_cross_section_endpoints",
-                }
-            )
+            downstream_tables = tuple(spec.get("downstream_progress_tables", ()))
             downstream_invalidated_tables = list(
                 dict.fromkeys([*downstream_tables, *r03_cascade_tables])
             )
@@ -6792,6 +6818,40 @@ def clear_derived_module(
         r04_cascade_inv_rows: list[tuple[Any, str]] = []
         if module_code == "D2_LIFECYCLE" and sessions:
             min_d2_day = min(sessions)
+            d2_dependent_sessions = sorted(
+                {
+                    _cleanup_preview_date(day)
+                    for version in preview.get("versions", ())
+                    for day in version.get("dependent_target_sessions", ())
+                    if _cleanup_preview_date(day) <= cutoff
+                }
+            )
+            if d2_dependent_sessions:
+                invalidated_sessions = sorted(
+                    set(invalidated_sessions) | set(d2_dependent_sessions)
+                )
+                downstream_invalidated_tables = list(
+                    dict.fromkeys(
+                        [*downstream_invalidated_tables, *cleanup_count_tables]
+                    )
+                )
+                downstream_existing_fact_counts.update(
+                    {
+                        table: int(count)
+                        for table, count in preview.get(
+                            "affected_rows_by_table", {}
+                        ).items()
+                        if int(count) > 0
+                    }
+                )
+                downstream_subsequent_sessions = sorted(
+                    set(downstream_subsequent_sessions)
+                    | {
+                        day.isoformat()
+                        for day in d2_dependent_sessions
+                        if day not in set(sessions)
+                    }
+                )
             cursor.execute(
                 """SELECT DISTINCT target_session FROM stock.data_job_progress
                    WHERE target_session >= %s
@@ -6878,29 +6938,29 @@ def clear_derived_module(
             )
             for tbl, date_col in r04_d2_tables:
                 cursor.execute(
-                    f"DELETE FROM {tbl} WHERE {date_col} >= %s",
-                    (min_r04_day,),
+                    f"DELETE FROM {tbl} WHERE {date_col} >= %s AND {date_col} <= %s",
+                    (min_r04_day, cutoff),
                 )
             cursor.execute(
                 """DELETE FROM stock.source_d0_formal_admission_day_facts
-                   WHERE target_session >= %s
+                   WHERE target_session >= %s AND target_session <= %s
                      AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')""",
-                (min_r04_day,),
+                (min_r04_day, cutoff),
             )
             cursor.execute(
                 """DELETE FROM stock.source_d0_scenario_day_facts
-                   WHERE target_session >= %s
+                   WHERE target_session >= %s AND target_session <= %s
                      AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')""",
-                (min_r04_day,),
+                (min_r04_day, cutoff),
             )
             cursor.execute(
                 """DELETE FROM stock.d2_episodes e
-                   WHERE e.birth_session >= %s
+                   WHERE e.birth_session >= %s AND e.birth_session <= %s
                      AND NOT EXISTS (
                          SELECT 1 FROM stock.d2_episode_day_states s
                          WHERE s.episode_id = e.episode_id
                      )""",
-                (min_r04_day,),
+                (min_r04_day, cutoff),
             )
             r04_progress_days = sorted(
                 {
@@ -11741,6 +11801,9 @@ def mark_progress_cleared(
         "stock.source_rule_evaluations": (
             "SELECT count(*) FROM stock.source_rule_evaluations WHERE target_session=%s AND target_session<=%s",
         ),
+        "stock.source_t0_early_observation_facts": (
+            "SELECT count(*) FROM stock.source_t0_early_observation_facts WHERE target_session=%s AND target_session<=%s",
+        ),
         "stock.source_market_participation_days": (
             "SELECT count(*) FROM stock.source_market_participation_days WHERE target_session=%s AND target_session<=%s",
         ),
@@ -12623,8 +12686,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             r04_min_day = min(r04_affected)
             cursor.execute(
                 """SELECT DISTINCT session_date FROM stock.d2_episode_day_states
-                   WHERE session_date >= %s""",
-                (r04_min_day,),
+                   WHERE session_date >= %s AND session_date <= %s""",
+                (r04_min_day, cutoff),
             )
             d2_existing_days = {row[0] for row in cursor.fetchall()}
             r04_max_day = max(d2_existing_days | {cutoff})

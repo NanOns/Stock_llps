@@ -113,6 +113,7 @@ _MIGRATION_FILES = (
     "0099_r05_formal_focus_cohort_bench_events.sql",
     "0100_r05_round2_research_closure.sql",
     "0101_r05_pulse_followup_horizons.sql",
+    "0102_r05_register_formal_job_modules.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -196,7 +197,7 @@ _TASK_SCOPE_MIGRATIONS = {
     "R04_ROUND2_PIPELINE_CLOSURE_20261127": frozenset({95, 96}),
     "R04_ROUND3_TARGETED_CORE_CLOSURE_20261127": frozenset({97}),
     "R05_INTEGRATED_BUGFIX_AND_FORMAL_RESEARCH_CLOSURE_20261128": frozenset({98, 99}),
-    "R05_ROUND2_TARGETED_RESEARCH_CLOSURE_20261128": frozenset({100, 101}),
+    "R05_ROUND2_TARGETED_RESEARCH_CLOSURE_20261128": frozenset({100, 101, 102}),
 }
 _BASE_TABLES = {
     "installation_identity",
@@ -487,6 +488,7 @@ _RELATIONS_BY_MIGRATION_COUNT[100] = _RELATIONS_BY_MIGRATION_COUNT[99] | {
     "formal_forward_target_outcomes",
 }
 _RELATIONS_BY_MIGRATION_COUNT[101] = _RELATIONS_BY_MIGRATION_COUNT[100]
+_RELATIONS_BY_MIGRATION_COUNT[102] = _RELATIONS_BY_MIGRATION_COUNT[101]
 
 
 class BindingRefused(Exception):
