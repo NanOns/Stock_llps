@@ -4349,7 +4349,24 @@ function renderSourceObservationSegment(item, context) {
           );
           if (!card.isConnected || state.selected !== context) return;
           for (const entry of fepResults) {
-            const groups = (entry.result.rows || []).filter(
+            const fepStatus = entry.result?.status || "UNKNOWN";
+            const coordDesc = describeFepPriceCoordinate(entry.result);
+            if (
+              fepStatus !== "AVAILABLE" ||
+              !Array.isArray(entry.result?.rows)
+            ) {
+              const reasonText =
+                (entry.result?.reason_codes || []).join("、") ||
+                "当前来源、规则、期限和lane没有完整可用的已存FEP结果。";
+              fepSection.append(
+                node(
+                  "p",
+                  `T+${entry.horizon} · T0 ${item.t0_session} · 截至 ${entry.result?.research_cutoff || "UNKNOWN"} · lane ${fepLane} · ${fepStatus} · 原因 ${reasonText} · ${coordDesc} · 模型状态 ${entry.result?.model_capability || "NOT_ENABLED"} · 不完整结果不展示分组收益对照。`,
+                ),
+              );
+              continue;
+            }
+            const groups = entry.result.rows.filter(
               (fact) =>
                 fact.target_session === item.t0_session &&
                 fact.rule_id === item.rule_id &&
@@ -4361,7 +4378,7 @@ function renderSourceObservationSegment(item, context) {
             fepSection.append(
               node(
                 "p",
-                `T+${entry.horizon} · T0 ${item.t0_session} · 截至 ${entry.result.research_cutoff || "UNKNOWN"} · lane ${fepLane} · ${entry.result.status || "UNKNOWN"} · 同日 T0 描述性分组 ${groups.length} 项 · ${entry.result.capability || "DESCRIPTIVE_ONLY"}`,
+                `T+${entry.horizon} · T0 ${item.t0_session} · 截至 ${entry.result.research_cutoff || "UNKNOWN"} · lane ${fepLane} · ${fepStatus} · 同日 T0 描述性分组 ${groups.length} 项 · ${coordDesc} · ${entry.result.capability || "DESCRIPTIVE_ONLY"} · 模型 ${entry.result.model_capability || "NOT_ENABLED"}`,
               ),
             );
             for (const fact of groups) {
@@ -4386,13 +4403,19 @@ function renderSourceObservationSegment(item, context) {
               const datePair = returnPair?.dates?.find(
                 (pair) => pair.target_session === item.t0_session,
               );
+              const comparisonBlocked =
+                comparison &&
+                comparison.status &&
+                comparison.status === "INCOMPLETE";
               fepSection.append(
                 node(
                   "p",
-                  `同 T0 ENTRY 对照 · ${datePair?.status || "NO_COMPARABLE_PAIR"} · REENTRY−ENTRY p50 ${datePair?.reentry_minus_entry_p50 ?? "未计算"} · 同规则、来源捕获、画像、日历、RAW_UNADJUSTED 与质量政策 · 纯描述性，不表示因果或策略优势。`,
+                  comparisonBlocked
+                    ? `同 T0 ENTRY 对照 · INCOMPLETE · 原因 ${(comparison.reason_codes || []).join("、") || "对照lane不完整"} · ${coordDesc} · 不完整对照不展示差值。`
+                    : `同 T0 ENTRY 对照 · ${datePair?.status || "NO_COMPARABLE_PAIR"} · REENTRY−ENTRY p50 ${datePair?.reentry_minus_entry_p50 ?? "未计算"} · 同规则、来源捕获、画像、日历、${coordDesc}（指标代码 RAW_CLOSE_RETURN）与质量政策 · 纯描述性，不表示因果、个股胜率或交易建议。`,
                 ),
               );
-              const pathMetrics = (entry.result.rows || []).filter(
+              const pathMetrics = entry.result.rows.filter(
                 (fact) =>
                   fact.target_session === item.t0_session &&
                   fact.rule_id === item.rule_id &&
@@ -6943,6 +6966,27 @@ function formatFepPercent(value) {
   return `${sign}${scaled / scale}.${String(scaled % scale).padStart(6, "0")}%`;
 }
 
+function describeFepPriceCoordinate(result) {
+  const rows = Array.isArray(result?.rows) ? result.rows : [];
+  const rowCoordinates = new Set(
+    rows.map((row) => row?.price_coordinate).filter(Boolean),
+  );
+  const priceCoordinate = result?.price_coordinate;
+  const coordinateMatchesRows =
+    Boolean(priceCoordinate) &&
+    [...rowCoordinates].every((coordinate) => coordinate === priceCoordinate);
+  if (!coordinateMatchesRows) {
+    return "价格坐标不一致或未知";
+  }
+  if (priceCoordinate === "FORWARD_ADJUSTED") {
+    return "BaoStock 前复权 QFQ，后验 NON_PIT";
+  }
+  if (priceCoordinate === "RAW_UNADJUSTED") {
+    return "BaoStock 未复权 RAW";
+  }
+  return `价格坐标 ${priceCoordinate}`;
+}
+
 function renderFepLaneBaseline(root, result, lane) {
   root.replaceChildren();
   root.append(node("h4", `FEP 条件统计（描述性）· ${lane}`));
@@ -6957,20 +7001,7 @@ function renderFepLaneBaseline(root, result, lane) {
   }
 
   const rows = result.rows;
-  const rowCoordinates = new Set(
-    rows.map((row) => row.price_coordinate).filter(Boolean),
-  );
-  const priceCoordinate = result.price_coordinate;
-  const coordinateMatchesRows =
-    priceCoordinate &&
-    [...rowCoordinates].every((coordinate) => coordinate === priceCoordinate);
-  const coordinateLabel = !coordinateMatchesRows
-    ? "价格坐标不一致或未知"
-    : priceCoordinate === "FORWARD_ADJUSTED"
-      ? "BaoStock 前复权 QFQ，后验 NON_PIT"
-      : priceCoordinate === "RAW_UNADJUSTED"
-        ? "BaoStock 未复权 RAW"
-        : `价格坐标 ${priceCoordinate}`;
+  const coordinateLabel = describeFepPriceCoordinate(result);
   root.append(
     node(
       "p",
@@ -7243,11 +7274,20 @@ function cohortDateComparisonDisclosure(context, key, token) {
       );
       return;
     }
-    content.replaceChildren(node("p", "正在读取跨 T0 对照…", "muted"));
+    content.replaceChildren();
+    const cohortContent = node(
+      "div",
+      undefined,
+      "cohort-date-comparison-content",
+    );
+    const fepContent = node("div", undefined, "cohort-date-comparison-content");
+    cohortContent.append(node("p", "正在读取跨 T0 对照…", "muted"));
+    content.append(cohortContent, fepContent);
+    void loadFep(fepContent, horizon);
     try {
       const targetQfq = resolveQfqContextState(context);
       if (!targetQfq.ready) {
-        content.replaceChildren(
+        cohortContent.replaceChildren(
           node(
             "p",
             `${targetQfq.status === "CONFLICT" ? "CONFLICT" : "NOT_COMPUTED"}：目标日缺少唯一闭合的QFQ捕获，跨 T0 对照未计算。`,
@@ -7270,14 +7310,7 @@ function cohortDateComparisonDisclosure(context, key, token) {
         !details.isConnected
       )
         return;
-      renderCohortDateComparison(content, comparison);
-      const fepContent = node(
-        "div",
-        undefined,
-        "cohort-date-comparison-content",
-      );
-      content.append(fepContent);
-      void loadFep(fepContent, horizon);
+      renderCohortDateComparison(cohortContent, comparison);
     } catch (error) {
       if (
         token !== cohortRequest ||
@@ -7286,8 +7319,9 @@ function cohortDateComparisonDisclosure(context, key, token) {
         !details.isConnected
       )
         return;
-      content.replaceChildren(node("p", `读取失败：${error.message}`));
-      requested = false;
+      cohortContent.replaceChildren(
+        node("p", `跨 T0 Cohort 对照读取失败：${error.message}`),
+      );
     }
   });
   return details;

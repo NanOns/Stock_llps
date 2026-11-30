@@ -10,7 +10,7 @@ from decimal import Decimal
 from fractions import Fraction
 import re
 import time
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 from uuid import uuid4
 
 from stock_a.sources.tdx.sector_members import (
@@ -717,14 +717,18 @@ RETURNING snapshot_id""",
 
 
 def persist_sector_source_snapshots(
-    config: dict[str, Any], snapshots: Sequence[SectorSourceSnapshot]
+    config: dict[str, Any],
+    snapshots: Sequence[SectorSourceSnapshot],
+    *,
+    on_inserted_in_transaction: Callable[[Any], Any] | None = None,
 ) -> dict[str, Any]:
-    """在单个SERIALIZABLE事务中原子插入最多两个已验证来源快照。"""
+    """在单个SERIALIZABLE事务中原子插入最多两个已验证来源快照，并可选在同事务执行受影响派生失效。"""
     catalog_budget, member_budget = _validate_limits(snapshots)
     for snapshot in snapshots:
         _validate_snapshot(snapshot)
     snapshot_ids: dict[str, int] = {}
     new_source_kinds: set[str] = set()
+    invalidation_result: Any = None
     try:
         with _transaction(config, write=True) as (_connection, cursor, _scope):
             cursor.execute(
@@ -759,6 +763,8 @@ def persist_sector_source_snapshots(
             for snapshot in to_insert:
                 snapshot_ids[snapshot.source_kind] = _insert_snapshot(cursor, snapshot)
                 new_source_kinds.add(snapshot.source_kind)
+            if new_source_kinds and on_inserted_in_transaction is not None:
+                invalidation_result = on_inserted_in_transaction(cursor)
     except TdxSectorMembersPgError:
         raise
     except RawSourcePgError as error:
@@ -827,6 +833,7 @@ def persist_sector_source_snapshots(
         "inserted_snapshot_rows": inserted_snapshots,
         "inserted_catalog_rows": inserted_catalog,
         "inserted_member_rows": inserted_members,
+        "invalidation_result": invalidation_result,
         "update_count": 0,
         "delete_count": 0,
         "other_business_table_writes": 0,

@@ -7,7 +7,7 @@ from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 from zoneinfo import ZoneInfo
-from typing import Any
+from typing import Any, Callable
 
 from stock_a.sources.tdx.sector_members import (
     TdxSectorSourceError,
@@ -60,6 +60,7 @@ def refresh_remote_tdx_sector_members(
     config: dict[str, Any],
     *,
     validate_only: bool,
+    on_inserted_in_transaction: Callable[[Any], Any] | None = None,
 ) -> dict[str, Any]:
     """从TDX远端候选校验成员来源，并按typed事实集合识别已存版本。"""
     remote_config = dict(config)
@@ -120,7 +121,11 @@ def refresh_remote_tdx_sector_members(
                 "PG_INSERT_BUDGET_EXCEEDED",
                 "本批远端来源新增行数超过已批准的2/12000/500000上限",
             )
-        inserted = persist_sector_source_snapshots(config, insert_candidates)
+        inserted = persist_sector_source_snapshots(
+            config,
+            insert_candidates,
+            on_inserted_in_transaction=on_inserted_in_transaction,
+        )
 
     reusable = [
         snapshot
@@ -328,6 +333,7 @@ def refresh_remote_tdx_sector_members(
                 "inserted_snapshot_rows": inserted["inserted_snapshot_rows"],
                 "inserted_catalog_rows": inserted["inserted_catalog_rows"],
                 "inserted_member_rows": inserted["inserted_member_rows"],
+                "invalidation_result": inserted.get("invalidation_result"),
                 "update_count": 0,
                 "delete_count": 0,
                 "other_business_table_writes": 0,

@@ -1471,18 +1471,6 @@ def read_module_completion_watermarks(
                 for capture_id, session, count in cursor.fetchall()
                 if capture_id is not None and session is not None
             }
-        fep_counts_by_cutoff: dict[date, int] = {}
-        if "stock.source_fep_baseline_facts" in existing_tables:
-            cursor.execute(
-                """SELECT research_cutoff, count(*)::bigint
-                   FROM stock.source_fep_baseline_facts
-                   WHERE COALESCE(target_session, period_end_session)<=%s
-                   GROUP BY research_cutoff""",
-                (cutoff,),
-            )
-            fep_counts_by_cutoff = {
-                r[0]: int(r[1]) for r in cursor.fetchall() if r[0] is not None
-            }
         cohort_counts_by_session_cutoff: dict[tuple[date, date], int] = {}
         if "stock.source_cohort_group_stats" in existing_tables:
             cursor.execute(
@@ -1848,8 +1836,42 @@ def read_module_completion_watermarks(
                 actual_cnt: int | None = None
                 if tbl == "stock.source_fep_baseline_facts":
                     job_cutoff = rec.get("job_research_cutoff")
-                    if job_cutoff is not None:
-                        actual_cnt = fep_counts_by_cutoff.get(job_cutoff, 0)
+                    raw_fep_sessions = rec.get("followup_target_sessions")
+                    fep_sessions = tuple(
+                        sorted(
+                            {
+                                d if isinstance(d, date) else date.fromisoformat(str(d))
+                                for d in (raw_fep_sessions or ())
+                                if d is not None
+                            }
+                        )
+                    )
+                    if job_cutoff is None or not fep_sessions:
+                        # 历史旧记录未登记明确 followup_target_sessions 范围，不能以全 cutoff 聚合冒充完成。
+                        fact_invalidated = True
+                        break
+                    eff_fep_cutoff = min(cutoff, job_cutoff)
+                    from stock_a.storage.postgres.fep_baseline import (
+                        inspect_fep_baseline_scope_completeness,
+                    )
+
+                    fep_scope_check = inspect_fep_baseline_scope_completeness(
+                        config,
+                        research_cutoff=eff_fep_cutoff,
+                        target_sessions=fep_sessions,
+                        rule_ids=(
+                            "LAUNCH_CONFIRM",
+                            "RECOVERY_TURN",
+                            "s1",
+                            "s2",
+                            "seed",
+                        ),
+                        horizons=(1, 3, 5),
+                    )
+                    if not fep_scope_check.get("is_complete"):
+                        fact_invalidated = True
+                        break
+                    continue
                 elif tbl == "stock.source_cohort_group_stats":
                     job_cutoff = rec.get("job_research_cutoff")
                     if job_cutoff is not None:
@@ -4832,18 +4854,19 @@ def apply_r03_upstream_cascade_invalidation(
     return r03_cascade_counts, r03_cascade_sessions, invalidated_rows
 
 
-def invalidate_sector_derived_for_tdx_revision(
-    config: Mapping[str, Any],
+def invalidate_sector_derived_for_tdx_revision_in_cursor(
+    cursor: Any,
     *,
     target_session: date,
     cutoff: date,
     current_job_id: UUID | None = None,
 ) -> dict[str, Any]:
-    """同日TDX行业/GN成员来源修订时，按真实依赖精准失效受影响的板块派生及进度。
+    """在调用方已开启的写事务 cursor 内，按真实依赖精准失效受影响的板块派生及进度。
 
     仅处理 >= target_session 且 <= cutoff 的板块派生（R03 Native/Rotation/Overlap/LOO 及
-    SECTOR_PULSE/TRANSITION/FOLLOWUP），严格保留 < target_session 的历史快照、历史日事实、
-    已冻结 T0 篮子及独立股票/Core/Profile/CrossSection 事实；不触发任何研究生产。
+    SECTOR_PULSE/TRANSITION/FOLLOWUP 与引用待删 Pulse 的早段观察），严格保留 < target_session
+    的历史快照、历史日事实、已冻结 T0 篮子及独立股票/Core/Profile/CrossSection 事实；
+    不触发任何研究生产。
     """
     error_code = "TDX_SECTOR_MEMBERS_REVISED"
     error_message = (
@@ -4853,97 +4876,203 @@ def invalidate_sector_derived_for_tdx_revision(
     affected_sessions: set[date] = set()
     invalidated_progress: list[tuple[Any, str]] = []
 
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
-        _conn,
+    r03_plan = _resolve_r03_upstream_cascade_plan(
         cursor,
-        _scope,
-    ):
-        r03_plan = _resolve_r03_upstream_cascade_plan(
-            cursor,
-            module_code="TDX_SECTOR_MEMBERS",
-            versions=[{"target_session": target_session}],
-            cutoff=cutoff,
-        )
-        r03_counts, r03_sessions, r03_inv = apply_r03_upstream_cascade_invalidation(
-            cursor,
-            r03_plan=r03_plan,
-            cutoff=cutoff,
-            current_job_id=current_job_id,
-            error_code=error_code,
-            error_message=error_message,
-        )
-        for tbl, cnt in r03_counts.items():
-            deleted_counts[tbl] = deleted_counts.get(tbl, 0) + int(cnt)
-        affected_sessions.update(r03_sessions)
-        invalidated_progress.extend(r03_inv)
+        module_code="TDX_SECTOR_MEMBERS",
+        versions=[{"target_session": target_session}],
+        cutoff=cutoff,
+    )
+    r03_counts, r03_sessions, r03_inv = apply_r03_upstream_cascade_invalidation(
+        cursor,
+        r03_plan=r03_plan,
+        cutoff=cutoff,
+        current_job_id=current_job_id,
+        error_code=error_code,
+        error_message=error_message,
+    )
+    for tbl, cnt in r03_counts.items():
+        deleted_counts[tbl] = deleted_counts.get(tbl, 0) + int(cnt)
+    affected_sessions.update(r03_sessions)
+    invalidated_progress.extend(r03_inv)
 
-        # 同步处理实际存在的 SECTOR_PULSE / SECTOR_TRANSITION / SECTOR_FOLLOWUP（仅 >= target_session 且 <= cutoff）
+    # 同步处理实际存在的 SECTOR_PULSE / SECTOR_TRANSITION / SECTOR_FOLLOWUP（仅 >= target_session 且 <= cutoff）
+    cursor.execute(
+        """SELECT id, target_session
+           FROM stock.source_sector_cross_period_pulse_facts
+           WHERE target_session >= %s AND target_session <= %s""",
+        (target_session, cutoff),
+    )
+    pulse_rows = cursor.fetchall()
+    pulse_ids = [int(row[0]) for row in pulse_rows]
+    pulse_sessions = sorted({row[1] for row in pulse_rows})
+    if pulse_sessions:
+        affected_sessions.update(pulse_sessions)
+
+    t0_obs_sessions: set[date] = set()
+    transition_sessions: set[date] = set()
+    if pulse_ids:
         cursor.execute(
-            """SELECT DISTINCT target_session
-               FROM stock.source_sector_cross_period_pulse_facts
-               WHERE target_session >= %s AND target_session <= %s""",
-            (target_session, cutoff),
+            """SELECT t.id, p.target_session
+               FROM stock.source_sector_pulse_adjacent_transitions t
+               JOIN stock.source_sector_cross_period_pulse_facts p
+                 ON p.id = t.target_pulse_id
+               WHERE t.target_pulse_id = ANY(%s::bigint[])
+                  OR t.previous_pulse_id = ANY(%s::bigint[])""",
+            (pulse_ids, pulse_ids),
         )
-        pulse_sessions = sorted({row[0] for row in cursor.fetchall()})
-        if pulse_sessions:
-            affected_sessions.update(pulse_sessions)
+        transition_rows = cursor.fetchall()
+        transition_ids = [int(row[0]) for row in transition_rows]
+        transition_sessions.update(
+            row[1] for row in transition_rows if row[1] is not None
+        )
+        affected_sessions.update(transition_sessions)
+
+        # 若有 T0 早段观察事实引用待删 Pulse 或 Transition，先按真实 FK 删除，防止 FK 冲突。
+        if transition_ids:
             cursor.execute(
-                """DELETE FROM stock.source_sector_pulse_adjacent_transitions t
-                   USING stock.source_sector_cross_period_pulse_facts p
-                   WHERE (t.target_pulse_id = p.id OR t.previous_pulse_id = p.id)
-                     AND p.target_session >= %s AND p.target_session <= %s""",
-                (target_session, cutoff),
+                """DELETE FROM stock.source_t0_early_observation_facts
+                   WHERE pulse_fact_id = ANY(%s::bigint[])
+                      OR pulse_transition_id = ANY(%s::bigint[])
+                   RETURNING target_session""",
+                (pulse_ids, transition_ids),
+            )
+        else:
+            cursor.execute(
+                """DELETE FROM stock.source_t0_early_observation_facts
+                   WHERE pulse_fact_id = ANY(%s::bigint[])
+                   RETURNING target_session""",
+                (pulse_ids,),
+            )
+        deleted_obs_rows = cursor.fetchall()
+        if deleted_obs_rows:
+            deleted_counts["stock.source_t0_early_observation_facts"] = len(
+                deleted_obs_rows
+            )
+            t0_obs_sessions.update(
+                row[0] for row in deleted_obs_rows if row[0] is not None
+            )
+            affected_sessions.update(t0_obs_sessions)
+
+        if transition_ids:
+            cursor.execute(
+                """DELETE FROM stock.source_sector_pulse_adjacent_transitions
+                   WHERE id = ANY(%s::bigint[])""",
+                (transition_ids,),
             )
             if cursor.rowcount:
                 deleted_counts["stock.source_sector_pulse_adjacent_transitions"] = int(
                     cursor.rowcount
                 )
-            cursor.execute(
-                """DELETE FROM stock.source_sector_pulse_cohort_reason_facts r
-                   USING stock.source_sector_pulse_cohort_group_facts g
-                   WHERE r.group_fact_id = g.id
-                     AND g.t0_session >= %s AND g.t0_session <= %s""",
-                (target_session, cutoff),
-            )
-            if cursor.rowcount:
-                deleted_counts["stock.source_sector_pulse_cohort_reason_facts"] = int(
-                    cursor.rowcount
-                )
-            cursor.execute(
-                """DELETE FROM stock.source_sector_pulse_cohort_group_facts
-                   WHERE t0_session >= %s AND t0_session <= %s""",
-                (target_session, cutoff),
-            )
-            if cursor.rowcount:
-                deleted_counts["stock.source_sector_pulse_cohort_group_facts"] = int(
-                    cursor.rowcount
-                )
-            cursor.execute(
-                """DELETE FROM stock.source_sector_pulse_followup_facts
-                   WHERE t0_session >= %s AND t0_session <= %s""",
-                (target_session, cutoff),
-            )
-            if cursor.rowcount:
-                deleted_counts["stock.source_sector_pulse_followup_facts"] = int(
-                    cursor.rowcount
-                )
-            cursor.execute(
-                """DELETE FROM stock.source_sector_cross_period_pulse_facts
-                   WHERE target_session >= %s AND target_session <= %s""",
-                (target_session, cutoff),
-            )
-            if cursor.rowcount:
-                deleted_counts["stock.source_sector_cross_period_pulse_facts"] = int(
-                    cursor.rowcount
-                )
 
-        pulse_prog_tables = [
-            "stock.source_sector_cross_period_pulse_facts",
-            "stock.source_sector_pulse_adjacent_transitions",
-            "stock.source_sector_pulse_followup_facts",
-            "stock.source_sector_pulse_cohort_group_facts",
-            "stock.source_sector_pulse_cohort_reason_facts",
-        ]
+        # Followup 子表外键为 pulse_fact_id，按父 Pulse ID 精确删除，保留 < target_session 的已冻结 T0 篮子及后继。
+        cursor.execute(
+            """DELETE FROM stock.source_sector_pulse_followup_facts
+               WHERE pulse_fact_id = ANY(%s::bigint[])""",
+            (pulse_ids,),
+        )
+        if cursor.rowcount:
+            deleted_counts["stock.source_sector_pulse_followup_facts"] = int(
+                cursor.rowcount
+            )
+
+    # Cohort Reason / Group 均按 t0_session >= target_session 且 <= cutoff 精准删除，使用真实外键列 cohort_group_fact_id。
+    cursor.execute(
+        """DELETE FROM stock.source_sector_pulse_cohort_reason_facts r
+           USING stock.source_sector_pulse_cohort_group_facts g
+           WHERE r.cohort_group_fact_id = g.id
+             AND g.t0_session >= %s AND g.t0_session <= %s""",
+        (target_session, cutoff),
+    )
+    if cursor.rowcount:
+        deleted_counts["stock.source_sector_pulse_cohort_reason_facts"] = int(
+            cursor.rowcount
+        )
+
+    cursor.execute(
+        """DELETE FROM stock.source_sector_pulse_cohort_group_facts
+           WHERE t0_session >= %s AND t0_session <= %s
+           RETURNING t0_session""",
+        (target_session, cutoff),
+    )
+    deleted_cohort_sessions = cursor.fetchall()
+    if deleted_cohort_sessions:
+        deleted_counts["stock.source_sector_pulse_cohort_group_facts"] = len(
+            deleted_cohort_sessions
+        )
+        affected_sessions.update(
+            row[0] for row in deleted_cohort_sessions if row[0] is not None
+        )
+
+    if pulse_ids:
+        cursor.execute(
+            """DELETE FROM stock.source_sector_cross_period_pulse_facts
+               WHERE id = ANY(%s::bigint[])""",
+            (pulse_ids,),
+        )
+        if cursor.rowcount:
+            deleted_counts["stock.source_sector_cross_period_pulse_facts"] = int(
+                cursor.rowcount
+            )
+
+    pulse_prog_tables = [
+        "stock.source_sector_cross_period_pulse_facts",
+        "stock.source_sector_pulse_adjacent_transitions",
+        "stock.source_sector_pulse_followup_facts",
+        "stock.source_sector_pulse_cohort_group_facts",
+        "stock.source_sector_pulse_cohort_reason_facts",
+    ]
+    cursor.execute(
+        """UPDATE stock.data_job_progress AS p
+           SET status='NOT_COMPUTED',completed_units=0,expected_rows=NULL,
+               verified_rows=NULL,inserted_rows=0,updated_rows=0,
+               quality_status=NULL,error_code=%s,error_message=%s,
+               deleted_rows=0,
+               updated_at=clock_timestamp(),completed_at=NULL,verified_at=NULL
+           WHERE p.target_session >= %s AND p.target_session <= %s
+             AND p.business_table=ANY(%s)
+             AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+             AND (%s::uuid IS NULL OR p.job_id<>%s)
+           RETURNING p.job_id, p.business_table""",
+        (
+            error_code,
+            error_message,
+            target_session,
+            cutoff,
+            pulse_prog_tables,
+            current_job_id,
+            current_job_id,
+        ),
+    )
+    invalidated_progress.extend(cursor.fetchall())
+
+    if transition_sessions:
+        extra_trans_sessions = sorted(
+            d for d in transition_sessions if d < target_session or d > cutoff
+        )
+        if extra_trans_sessions:
+            cursor.execute(
+                """UPDATE stock.data_job_progress AS p
+                   SET status='NOT_COMPUTED',completed_units=0,expected_rows=NULL,
+                       verified_rows=NULL,inserted_rows=0,updated_rows=0,
+                       quality_status=NULL,error_code=%s,error_message=%s,
+                       deleted_rows=0,
+                       updated_at=clock_timestamp(),completed_at=NULL,verified_at=NULL
+                   WHERE p.target_session=ANY(%s::date[])
+                     AND p.business_table='stock.source_sector_pulse_adjacent_transitions'
+                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                     AND (%s::uuid IS NULL OR p.job_id<>%s)
+                   RETURNING p.job_id, p.business_table""",
+                (
+                    error_code,
+                    error_message,
+                    extra_trans_sessions,
+                    current_job_id,
+                    current_job_id,
+                ),
+            )
+            invalidated_progress.extend(cursor.fetchall())
+
+    if t0_obs_sessions:
         cursor.execute(
             """UPDATE stock.data_job_progress AS p
                SET status='NOT_COMPUTED',completed_units=0,expected_rows=NULL,
@@ -4951,28 +5080,65 @@ def invalidate_sector_derived_for_tdx_revision(
                    quality_status=NULL,error_code=%s,error_message=%s,
                    deleted_rows=0,
                    updated_at=clock_timestamp(),completed_at=NULL,verified_at=NULL
-               WHERE p.target_session >= %s AND p.target_session <= %s
-                 AND p.business_table=ANY(%s)
+               WHERE p.target_session=ANY(%s::date[])
+                 AND p.business_table='stock.source_t0_early_observation_facts'
                  AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
                  AND (%s::uuid IS NULL OR p.job_id<>%s)
                RETURNING p.job_id, p.business_table""",
             (
                 error_code,
                 error_message,
-                target_session,
-                cutoff,
-                pulse_prog_tables,
+                sorted(t0_obs_sessions),
                 current_job_id,
                 current_job_id,
             ),
         )
         invalidated_progress.extend(cursor.fetchall())
 
+    if invalidated_progress:
+        for inv_jid in {row[0] for row in invalidated_progress}:
+            cursor.execute(
+                """UPDATE stock.data_jobs j
+                   SET status='INCOMPLETE',
+                       completed_units=(
+                           SELECT count(*) FROM stock.data_job_progress p
+                           WHERE p.job_id=j.job_id
+                             AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE','CLEARED',
+                                              'SKIPPED_BY_USER','SKIPPED_NOT_IMPLEMENTED')
+                       ),
+                       last_error_code=%s,
+                       last_error_message=%s,
+                       updated_at=clock_timestamp(), completed_at=clock_timestamp()
+                   WHERE j.job_id=%s AND j.status IN ('COMPLETED','NO_CHANGE')""",
+                (error_code, error_message, inv_jid),
+            )
+
     return {
         "deleted_counts": deleted_counts,
         "affected_sessions": sorted(d.isoformat() for d in affected_sessions),
         "invalidated_progress_count": len(invalidated_progress),
     }
+
+
+def invalidate_sector_derived_for_tdx_revision(
+    config: Mapping[str, Any],
+    *,
+    target_session: date,
+    cutoff: date,
+    current_job_id: UUID | None = None,
+) -> dict[str, Any]:
+    """同日TDX行业/GN成员来源修订时，按真实依赖精准失效受影响的板块派生及进度。"""
+    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        return invalidate_sector_derived_for_tdx_revision_in_cursor(
+            cursor,
+            target_session=target_session,
+            cutoff=cutoff,
+            current_job_id=current_job_id,
+        )
 
 
 def _cleanup_preview_in_cursor(

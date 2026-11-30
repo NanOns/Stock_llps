@@ -282,7 +282,7 @@ def read_fep_source_contexts(
 
             cursor.execute(
                 """SELECT source_symbol FROM source_raw_daily
-                   WHERE session_date=%s AND source_capture_id=%s
+                   WHERE session_date=%s AND qfq_source_capture_id=%s
                      AND board IN ('MAIN_BOARD','GEM')
                    ORDER BY source_symbol""",
                 (target, capture),
@@ -290,7 +290,7 @@ def read_fep_source_contexts(
             raw_symbols = [row[0] for row in cursor.fetchall()]
             raw_symbol_set = set(raw_symbols)
             if len(raw_symbols) != len(raw_symbol_set):
-                raise ResearchFactConflict("FEP T0 Raw来源代码重复")
+                raise ResearchFactConflict("FEP T0 QFQ来源代码重复")
 
             true_fact_ids = [
                 fact["id"] for fact in rule_facts.values() if fact["state"] == "TRUE"
@@ -1293,6 +1293,210 @@ def _same_t0_lane_comparison(
     }
 
 
+def _inspect_upstream_fep_keys_in_cursor(
+    cursor: Any,
+    *,
+    target_sessions: Sequence[date],
+    rule_ids: Sequence[str],
+    horizons: Sequence[int],
+    research_cutoff: date,
+    due_by_day_horizon: Mapping[tuple[date, int], bool],
+    endpoint_by_day_horizon: Mapping[tuple[date, int], date | None],
+) -> dict[str, Any]:
+    """在同一只读事务内对FEP直接上游（规则、QFQ总体、TRUE登记、到期Forward）执行轻量键级核验。"""
+    sessions_list = sorted(set(target_sessions))
+    rules_list = list(dict.fromkeys(rule_ids))
+    horizons_list = sorted(set(horizons))
+    if not sessions_list or not rules_list or not horizons_list:
+        return {
+            "upstream_rules": {},
+            "qfq_mismatch_contexts": [],
+            "incomplete_enrollments": [],
+            "incomplete_forward": [],
+        }
+
+    # 1. 上游规则事实键集合（含 TRUE 事实 ID 与上下文身份）
+    cursor.execute(
+        """SELECT r.target_session, r.rule_id, r.source_capture_id,
+                  r.rule_version, r.profile_revision, r.calendar_revision,
+                  r.id, r.source_symbol, r.state
+           FROM stock.source_rule_evaluations r
+           JOIN stock.source_captures c
+             ON c.capture_id=r.source_capture_id
+            AND c.provider='BAOSTOCK'
+            AND c.range_start_session<=r.target_session
+            AND c.range_end_session>=r.target_session
+            AND c.range_end_session<=%s
+           WHERE r.target_session=ANY(%s::date[])
+             AND r.rule_id=ANY(%s)
+             AND r.scope='NON_PIT_EXPLORATORY'""",
+        (research_cutoff, sessions_list, rules_list),
+    )
+    rule_scopes: dict[
+        tuple[date, str],
+        dict[tuple[int, str, str, str], dict[str, Any]],
+    ] = {}
+    all_true_fact_ids: list[int] = []
+    for (
+        t_day,
+        r_id,
+        cap_id,
+        r_ver,
+        p_rev,
+        c_rev,
+        fact_id,
+        symbol,
+        state,
+    ) in cursor.fetchall():
+        meta_key = (int(cap_id), str(r_ver), str(p_rev), str(c_rev))
+        bucket = rule_scopes.setdefault((t_day, str(r_id)), {}).setdefault(
+            meta_key,
+            {
+                "symbols": set(),
+                "true_fact_ids": set(),
+                "duplicate_symbol": False,
+            },
+        )
+        sym = str(symbol)
+        if sym in bucket["symbols"]:
+            bucket["duplicate_symbol"] = True
+        bucket["symbols"].add(sym)
+        if state == "TRUE":
+            fid = int(fact_id)
+            bucket["true_fact_ids"].add(fid)
+            all_true_fact_ids.append(fid)
+
+    # 2. 按 qfq_source_capture_id 核验 QFQ 正式板块研究总体键集合（主板+创业板，含ST/合法停牌/UNKNOWN）
+    cursor.execute(
+        """SELECT session_date, qfq_source_capture_id, source_symbol
+           FROM stock.source_raw_daily
+           WHERE session_date=ANY(%s::date[])
+             AND qfq_source_capture_id IS NOT NULL
+             AND board IN ('MAIN_BOARD','GEM')""",
+        (sessions_list,),
+    )
+    qfq_symbols_by_day_cap: dict[tuple[date, int], set[str]] = {}
+    for s_day, qfq_cap, symbol in cursor.fetchall():
+        qfq_symbols_by_day_cap.setdefault((s_day, int(qfq_cap)), set()).add(str(symbol))
+
+    # 3. 核验每个 TRUE 规则事实在 source_research_enrollments 中恰好存在 1 条登记
+    enroll_counts_by_fact: dict[int, int] = {}
+    if all_true_fact_ids:
+        cursor.execute(
+            """SELECT rule_fact_id, count(*)::int
+               FROM stock.source_research_enrollments
+               WHERE rule_fact_id=ANY(%s::bigint[])
+               GROUP BY rule_fact_id""",
+            (sorted(set(all_true_fact_ids)),),
+        )
+        for fid, cnt in cursor.fetchall():
+            enroll_counts_by_fact[int(fid)] = int(cnt)
+
+    # 4. 核验已到期 horizon 的 Forward 键集合与官方端点日及日历兼容链
+    cursor.execute(
+        """SELECT target_session, source_capture_id, horizon,
+                  source_symbol, endpoint_session, calendar_revision
+           FROM stock.source_forward_path_facts
+           WHERE target_session=ANY(%s::date[])
+             AND horizon=ANY(%s)
+             AND price_coordinate='FORWARD_ADJUSTED'
+             AND scope='NON_PIT_EXPLORATORY'
+             AND path_rule_version=%s
+             AND endpoint_session<=%s""",
+        (sessions_list, horizons_list, PATH_VERSION, research_cutoff),
+    )
+    forward_rows_by_key: dict[tuple[date, int, int], list[tuple[str, date, str]]] = {}
+    for t_day, cap_id, h_val, symbol, ep_day, f_cal_rev in cursor.fetchall():
+        forward_rows_by_key.setdefault((t_day, int(cap_id), int(h_val)), []).append(
+            (str(symbol), ep_day, str(f_cal_rev))
+        )
+
+    upstream_rules: dict[tuple[date, str], list[tuple[int, str, str, str, int]]] = {}
+    qfq_mismatch_contexts: list[dict[str, Any]] = []
+    incomplete_enrollments: list[dict[str, Any]] = []
+    incomplete_forward: list[dict[str, Any]] = []
+    cal_compat_cache: dict[tuple[str, str, date, date], bool] = {}
+
+    for day in sessions_list:
+        for rule in rules_list:
+            scopes_map = rule_scopes.get((day, rule), {})
+            if not scopes_map:
+                continue
+            entries: list[tuple[int, str, str, str, int]] = []
+            for meta_key, info in scopes_map.items():
+                cap_id, r_ver, p_rev, c_rev = meta_key
+                entries.append((cap_id, r_ver, p_rev, c_rev, len(info["symbols"])))
+            upstream_rules[(day, rule)] = entries
+            if len(scopes_map) != 1:
+                continue
+            meta_key, info = next(iter(scopes_map.items()))
+            cap_id, _r_ver, _p_rev, c_rev = meta_key
+            rule_symbols = info["symbols"]
+            qfq_symbols = qfq_symbols_by_day_cap.get((day, cap_id), set())
+            if info["duplicate_symbol"] or qfq_symbols != rule_symbols:
+                qfq_mismatch_contexts.append(
+                    {
+                        "target_session": day.isoformat(),
+                        "rule_id": rule,
+                        "source_capture_id": cap_id,
+                        "rule_symbol_count": len(rule_symbols),
+                        "qfq_symbol_count": len(qfq_symbols),
+                    }
+                )
+            true_ids = info["true_fact_ids"]
+            missing_enroll = sum(
+                1 for fid in true_ids if enroll_counts_by_fact.get(fid, 0) != 1
+            )
+            if missing_enroll > 0:
+                incomplete_enrollments.append(
+                    {
+                        "target_session": day.isoformat(),
+                        "rule_id": rule,
+                        "true_fact_count": len(true_ids),
+                        "invalid_enrollment_count": missing_enroll,
+                    }
+                )
+            for h in horizons_list:
+                if not due_by_day_horizon.get((day, h), False):
+                    continue
+                expected_ep = endpoint_by_day_horizon.get((day, h))
+                raw_fwd = forward_rows_by_key.get((day, cap_id, h), [])
+                compat_symbols: set[str] = set()
+                fwd_conflict = False
+                for sym, ep_day, f_cal_rev in raw_fwd:
+                    ckey = (c_rev, f_cal_rev, day, ep_day)
+                    if ckey not in cal_compat_cache:
+                        cal_compat_cache[ckey] = _forward_calendar_matches_rule_scope(
+                            rule_revision=c_rev,
+                            forward_revision=f_cal_rev,
+                            target_session=day,
+                            endpoint_session=ep_day,
+                        )
+                    if not cal_compat_cache[ckey]:
+                        continue
+                    if sym in compat_symbols or ep_day != expected_ep:
+                        fwd_conflict = True
+                        break
+                    compat_symbols.add(sym)
+                if fwd_conflict or compat_symbols != rule_symbols:
+                    incomplete_forward.append(
+                        {
+                            "target_session": day.isoformat(),
+                            "rule_id": rule,
+                            "horizon": h,
+                            "expected_symbols": len(rule_symbols),
+                            "forward_symbols": len(compat_symbols),
+                        }
+                    )
+
+    return {
+        "upstream_rules": upstream_rules,
+        "qfq_mismatch_contexts": qfq_mismatch_contexts,
+        "incomplete_enrollments": incomplete_enrollments,
+        "incomplete_forward": incomplete_forward,
+    }
+
+
 def read_fep_baseline(
     config: Mapping[str, Any],
     *,
@@ -1335,9 +1539,13 @@ def read_fep_baseline(
     )
     if target_session is not None and target_session > research_cutoff:
         raise ValueError("FEP目标交易日不得晚于研究截止日")
+    if period_start is not None and period_start > effective_end:
+        raise ValueError("FEP区间起始日不得晚于有效研究截止日")
     query_lanes = ("ENTRY", "REENTRY") if lane in {"ENTRY", "REENTRY"} else (lane,)
     index = {name: _COLUMNS.index(name) for name in _COLUMNS}
     integrity_reasons: list[str] = []
+    _, _, _, cal_sessions = _load_calendar(research_cutoff)
+    cal_idx_map = {s: idx for idx, s in enumerate(cal_sessions)}
 
     with _transaction(config, write=False, statement_timeout_ms=15000) as (
         _,
@@ -1407,57 +1615,65 @@ def read_fep_baseline(
         if missing_expected_sessions and stored_t0_sessions:
             integrity_reasons.append("FEP_EXPECTED_T0_SESSIONS_MISSING")
         # 若用户显式指定了区间 [period_start, period_end]，校验区间内官方交易日是否整日缺失，
-        # 绝不静默缩短请求区间并宣称 AVAILABLE。
+        # 绝不静默缩短请求区间并宣称 AVAILABLE，也不得吞掉官方日历异常。
         if (
             target_session is None
             and (period_start is not None or period_end is not None)
             and stored_t0_sessions
         ):
             range_start = period_start or min(stored_t0_sessions)
-            try:
-                from stock_a.research.entry_context import sessions as _entry_sessions
-
-                _cal_payload, _meta, _cal_rev, cal_sessions = (
-                    _entry_sessions._load_calendar(effective_end)
-                )
-                official_in_range = {
-                    s for s in cal_sessions if range_start <= s <= effective_end
-                }
-                if official_in_range and (official_in_range - stored_t0_sessions):
-                    integrity_reasons.append("FEP_REQUESTED_RANGE_SESSIONS_MISSING")
-            except Exception:
-                pass
+            official_in_range = {
+                s for s in cal_sessions if range_start <= s <= effective_end
+            }
+            if official_in_range and (official_in_range - stored_t0_sessions):
+                integrity_reasons.append("FEP_REQUESTED_RANGE_SESSIONS_MISSING")
 
         target_sessions = {row[index["target_session"]] for row in t0_rows}
         if target_sessions:
-            cursor.execute(
-                """SELECT target_session, source_capture_id, path_rule_version,
-                          count(DISTINCT source_symbol)
-                   FROM source_forward_path_facts
-                   WHERE target_session=ANY(%s::date[]) AND horizon=%s
-                     AND price_coordinate='FORWARD_ADJUSTED'
-                     AND scope='NON_PIT_EXPLORATORY'
-                   GROUP BY target_session, source_capture_id, path_rule_version""",
-                (sorted(target_sessions), horizon),
+            due_map: dict[tuple[date, int], bool] = {}
+            endpoint_map: dict[tuple[date, int], date | None] = {}
+            for day in target_sessions:
+                d_idx = cal_idx_map.get(day)
+                if d_idx is None or d_idx + horizon >= len(cal_sessions):
+                    due_map[(day, horizon)] = False
+                    endpoint_map[(day, horizon)] = None
+                else:
+                    ep_day = cal_sessions[d_idx + horizon]
+                    due_map[(day, horizon)] = ep_day <= research_cutoff
+                    endpoint_map[(day, horizon)] = ep_day
+            upstream_check = _inspect_upstream_fep_keys_in_cursor(
+                cursor,
+                target_sessions=sorted(target_sessions),
+                rule_ids=(rule_id,),
+                horizons=(horizon,),
+                research_cutoff=research_cutoff,
+                due_by_day_horizon=due_map,
+                endpoint_by_day_horizon=endpoint_map,
             )
-            forward_counts = {
-                (row[0], int(row[1]), str(row[2])): int(row[3])
-                for row in cursor.fetchall()
-            }
+            if upstream_check["qfq_mismatch_contexts"]:
+                integrity_reasons.append("FEP_UPSTREAM_QFQ_POOL_MISMATCH")
+            if upstream_check["incomplete_enrollments"]:
+                integrity_reasons.append("FEP_UPSTREAM_ENROLLMENTS_INCOMPLETE")
+            if upstream_check["incomplete_forward"]:
+                integrity_reasons.append("FEP_UPSTREAM_FORWARD_FACTS_INCOMPLETE")
+            upstream_rules_map = upstream_check["upstream_rules"]
             for row in t0_rows:
                 if row[index["lane"]] != lane:
                     continue
-                if int(row[index["not_due_count"]] or 0) < int(
-                    row[index["member_count"]] or 0
-                ) and forward_counts.get(
-                    (
-                        row[index["target_session"]],
-                        int(row[index["source_capture_id"]] or 0),
-                        str(row[index["path_rule_version"]]),
-                    ),
-                    0,
-                ) < int(row[index["source_pool_count"]] or 0):
-                    integrity_reasons.append("FEP_UPSTREAM_FORWARD_FACTS_INCOMPLETE")
+                t_day = row[index["target_session"]]
+                up_entries = upstream_rules_map.get((t_day, rule_id), [])
+                if len(up_entries) != 1:
+                    integrity_reasons.append("FEP_UPSTREAM_RULE_CONTEXT_INCOMPLETE")
+                    break
+                up_cap, up_rver, up_prev, up_crev, up_sym_cnt = up_entries[0]
+                if (
+                    int(row[index["source_capture_id"]] or 0) != up_cap
+                    or str(row[index["rule_version"]]) != up_rver
+                    or str(row[index["profile_revision"]]) != up_prev
+                    or str(row[index["calendar_revision"]]) != up_crev
+                    or int(row[index["source_pool_count"]] or 0) != up_sym_cnt
+                ):
+                    integrity_reasons.append("FEP_UPSTREAM_IDENTITY_OR_POOL_CHANGED")
                     break
 
         equal_rows: list[tuple[Any, ...]] = []
@@ -1494,8 +1710,6 @@ def read_fep_baseline(
 
     # 早 as-of 投影：不泄露官方到期日晚于 research_cutoff 的晚期限统计，
     # 同时保留合法零样本(member_count==0 -> NOT_EVALUABLE)语义且不取消完整性核验。
-    _, _, _, cal_sessions = _load_calendar(research_cutoff)
-    cal_idx_map = {s: idx for idx, s in enumerate(cal_sessions)}
     raw_lane_t0_rows = [row for row in t0_rows if row[index["lane"]] == lane]
     projected_t0_rows: list[tuple[Any, ...]] = []
     projected_not_due_any = False
@@ -1781,48 +1995,20 @@ def inspect_fep_baseline_scope_completeness(
         cursor,
         _,
     ):
-        # 1. 轻量核验上游 source_rule_evaluations 覆盖及最新身份
-        cursor.execute(
-            """SELECT r.target_session, r.rule_id, r.source_capture_id,
-                      r.rule_version, r.profile_revision, r.calendar_revision,
-                      count(DISTINCT r.source_symbol)::int
-               FROM stock.source_rule_evaluations r
-               JOIN stock.source_captures c
-                 ON c.capture_id=r.source_capture_id
-                AND c.provider='BAOSTOCK'
-                AND c.range_start_session<=r.target_session
-                AND c.range_end_session>=r.target_session
-                AND c.range_end_session<=%s
-               WHERE r.target_session=ANY(%s::date[])
-                 AND r.rule_id=ANY(%s)
-                 AND r.scope='NON_PIT_EXPLORATORY'
-               GROUP BY r.target_session, r.rule_id, r.source_capture_id,
-                        r.rule_version, r.profile_revision, r.calendar_revision""",
-            (research_cutoff, list(selected_sessions), list(rule_ids)),
+        # 1-2. 复用统一轻量只读键级核验：规则、QFQ总体、TRUE登记与已到期Forward键集合/端点
+        upstream_check = _inspect_upstream_fep_keys_in_cursor(
+            cursor,
+            target_sessions=selected_sessions,
+            rule_ids=rule_ids,
+            horizons=horizons,
+            research_cutoff=research_cutoff,
+            due_by_day_horizon=due_by_day_horizon,
+            endpoint_by_day_horizon=endpoint_by_day_horizon,
         )
-        upstream_rules: dict[
-            tuple[date, str], list[tuple[int, str, str, str, int]]
-        ] = {}
-        for row in cursor.fetchall():
-            upstream_rules.setdefault((row[0], str(row[1])), []).append(
-                (int(row[2]), str(row[3]), str(row[4]), str(row[5]), int(row[6]))
-            )
-
-        # 2. 轻量核验已到期 horizon 的上游 Forward 覆盖
-        cursor.execute(
-            """SELECT target_session, source_capture_id, horizon, count(DISTINCT source_symbol)::int
-               FROM stock.source_forward_path_facts
-               WHERE target_session=ANY(%s::date[])
-                 AND horizon=ANY(%s)
-                 AND price_coordinate='FORWARD_ADJUSTED'
-                 AND scope='NON_PIT_EXPLORATORY'
-                 AND path_rule_version=%s
-               GROUP BY target_session, source_capture_id, horizon""",
-            (list(selected_sessions), list(horizons), PATH_VERSION),
-        )
-        forward_counts = {
-            (row[0], int(row[1]), int(row[2])): int(row[3]) for row in cursor.fetchall()
-        }
+        upstream_rules = upstream_check["upstream_rules"]
+        incomplete_upstream_qfq_pool = upstream_check["qfq_mismatch_contexts"]
+        incomplete_upstream_enrollments = upstream_check["incomplete_enrollments"]
+        incomplete_upstream_forward = upstream_check["incomplete_forward"]
 
         # 3. 轻量读取目标范围已存 T0 行
         cursor.execute(
@@ -1851,7 +2037,6 @@ def inspect_fep_baseline_scope_completeness(
         equal_rows = [tuple(row) for row in cursor.fetchall()]
 
     missing_upstream_contexts: list[dict[str, str]] = []
-    incomplete_upstream_forward: list[dict[str, Any]] = []
     for day in selected_sessions:
         for rule in rule_ids:
             meta_list = upstream_rules.get((day, rule), [])
@@ -1859,21 +2044,6 @@ def inspect_fep_baseline_scope_completeness(
                 missing_upstream_contexts.append(
                     {"target_session": day.isoformat(), "rule_id": rule}
                 )
-                continue
-            cap_id, _rver, _prev, _crev, sym_cnt = meta_list[0]
-            for h in horizons:
-                if due_by_day_horizon[(day, h)]:
-                    fwd_cnt = forward_counts.get((day, cap_id, h), 0)
-                    if fwd_cnt < sym_cnt:
-                        incomplete_upstream_forward.append(
-                            {
-                                "target_session": day.isoformat(),
-                                "rule_id": rule,
-                                "horizon": h,
-                                "expected_symbols": sym_cnt,
-                                "forward_symbols": fwd_cnt,
-                            }
-                        )
 
     t0_by_scope: dict[tuple[date, str, int, str], list[tuple[Any, ...]]] = {}
     for row in t0_rows:
@@ -2023,6 +2193,10 @@ def inspect_fep_baseline_scope_completeness(
     reason_codes: list[str] = []
     if missing_upstream_contexts:
         reason_codes.append("FEP_UPSTREAM_CONTEXTS_MISSING")
+    if incomplete_upstream_qfq_pool:
+        reason_codes.append("FEP_UPSTREAM_QFQ_POOL_MISMATCH")
+    if incomplete_upstream_enrollments:
+        reason_codes.append("FEP_UPSTREAM_ENROLLMENTS_INCOMPLETE")
     if incomplete_upstream_forward:
         reason_codes.append("FEP_UPSTREAM_FORWARD_INCOMPLETE")
     if missing_t0_scopes:
@@ -2045,13 +2219,20 @@ def inspect_fep_baseline_scope_completeness(
             "COMPLETE"
             if is_complete
             else "UPSTREAM_INCOMPLETE"
-            if (missing_upstream_contexts or incomplete_upstream_forward)
+            if (
+                missing_upstream_contexts
+                or incomplete_upstream_qfq_pool
+                or incomplete_upstream_enrollments
+                or incomplete_upstream_forward
+            )
             else "PARTIAL"
             if (t0_rows or equal_rows)
             else "MISSING"
         ),
         "reason_codes": reason_codes,
         "missing_upstream_contexts": missing_upstream_contexts,
+        "incomplete_upstream_qfq_pool": incomplete_upstream_qfq_pool,
+        "incomplete_upstream_enrollments": incomplete_upstream_enrollments,
         "incomplete_upstream_forward": incomplete_upstream_forward,
         "missing_t0_scopes": missing_t0_scopes,
         "invalid_t0_scopes": invalid_t0_scopes,

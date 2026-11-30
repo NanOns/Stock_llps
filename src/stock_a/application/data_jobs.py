@@ -5637,8 +5637,23 @@ def _persist_sector_membership_stage(
         persist_sector_source_snapshots,
     )
 
+    tdx_target_day = date.fromisoformat(plan["target_session"])
+    tdx_cutoff_day = date.fromisoformat(plan["research_cutoff"])
+
+    def _invalidate_tdx_revision_in_tx(cursor: Any) -> dict[str, Any]:
+        return data_job_pg.invalidate_sector_derived_for_tdx_revision_in_cursor(
+            cursor,
+            target_session=tdx_target_day,
+            cutoff=tdx_cutoff_day,
+            current_job_id=job_id,
+        )
+
     if prepared_snapshots is None:
-        result = refresh_remote_tdx_sector_members(dict(config), validate_only=False)
+        result = refresh_remote_tdx_sector_members(
+            dict(config),
+            validate_only=False,
+            on_inserted_in_transaction=_invalidate_tdx_revision_in_tx,
+        )
     elif isinstance(prepared_snapshots, Mapping) and isinstance(
         prepared_snapshots.get("reuse_existing_snapshot_ids"), Mapping
     ):
@@ -5735,7 +5750,11 @@ def _persist_sector_membership_stage(
             },
         }
     else:
-        persisted = persist_sector_source_snapshots(dict(config), prepared_snapshots)
+        persisted = persist_sector_source_snapshots(
+            dict(config),
+            prepared_snapshots,
+            on_inserted_in_transaction=_invalidate_tdx_revision_in_tx,
+        )
         result = {
             **persisted,
             "source_root": "TDX_REMOTE_PREVALIDATED_IN_MEMORY",
@@ -8384,12 +8403,9 @@ def _execute_shared_production_chain_impl(
                 plan["_tdx_sector_membership_changed"] = True
                 tdx_target_day = date.fromisoformat(plan["target_session"])
                 tdx_cutoff_day = date.fromisoformat(plan["research_cutoff"])
-                tdx_inv = data_job_pg.invalidate_sector_derived_for_tdx_revision(
-                    config,
-                    target_session=tdx_target_day,
-                    cutoff=tdx_cutoff_day,
-                    current_job_id=job_id,
-                )
+                tdx_inv = ws_map.get("invalidation_result")
+                if tdx_inv is None:
+                    tdx_inv = tdx_res.get("invalidation_result")
                 plan["_tdx_revision_invalidation"] = tdx_inv
                 # 若本任务内已选板块派生在计划阶段曾被标记为 NO_CHANGE，修订后需复位为 NOT_STARTED 重新生成。
                 sector_derived_stages = {
@@ -10930,16 +10946,12 @@ def _execute_shared_production_chain_impl(
                 pass
             begin_callback(job_id=job_id, units=day_units)
             try:
-                previous_profile_revision = profile_revision_for_session(previous_day)
-                target_profile_revision = profile_revision_for_session(target_day)
                 report = run_source_sector_pulse_transition_day(
                     config,
                     previous_session=previous_day,
                     target_session=target_day,
                     research_cutoff=cutoff,
                     source_capture_id=source_capture_id,
-                    previous_profile_revision=previous_profile_revision,
-                    target_profile_revision=target_profile_revision,
                     industry_snapshot_id=snapshot_ids["INDUSTRY"],
                     concept_snapshot_id=snapshot_ids["CONCEPT"],
                 )
@@ -11085,7 +11097,6 @@ def _execute_shared_production_chain_impl(
                     )
                     == "PASS",
                     "readback_status": readback_status in {"AVAILABLE", "NOT_DUE"},
-                    "profile_revision": bool(profile_revision),
                     "calendar_revision": bool(calendar_revision),
                     "due_horizons": bool(due_sessions),
                     "horizons_complete": not report.get("incomplete_horizons"),
