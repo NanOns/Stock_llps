@@ -17,6 +17,7 @@ def persist_source_rps_pulse_t0_groups_from_saved(
     target_session: date,
     research_cutoff: date,
     source_capture_id: int,
+    previous_source_capture_id: int | None = None,
     history_session_count: int | None = None,
     profile_revision: str | None = None,
 ) -> dict[str, Any]:
@@ -27,6 +28,13 @@ def persist_source_rps_pulse_t0_groups_from_saved(
         or target_session > research_cutoff
         or type(source_capture_id) is not int
         or source_capture_id <= 0
+        or (
+            previous_source_capture_id is not None
+            and (
+                type(previous_source_capture_id) is not int
+                or previous_source_capture_id <= 0
+            )
+        )
         or history_session_count is not None
         and (
             type(history_session_count) is not int
@@ -47,6 +55,7 @@ def persist_source_rps_pulse_t0_groups_from_saved(
         previous_session=previous_session,
         research_cutoff=research_cutoff,
         source_capture_id=source_capture_id,
+        previous_source_capture_id=previous_source_capture_id,
         official_sessions=official_sessions,
         history_session_count=history_session_count,
     )

@@ -3088,6 +3088,7 @@ def read_formal_observations(
         _,
     ):
         completed_rules: list[str] | None = None
+        incomplete_scopes: list[dict[str, Any]] = []
         if t0_session is not None:
             (
                 output_status,
@@ -3095,14 +3096,27 @@ def read_formal_observations(
                 completed_rules,
                 _incomplete_rules,
             ) = _formal_cohort_completed_rules_in_cursor(
-                cursor, target_session=t0_session, rule_id=rule_id
+                cursor,
+                target_session=t0_session,
+                rule_id=rule_id,
+                time_lane=time_lane or "H",
             )
+            if _incomplete_rules:
+                incomplete_scopes = [
+                    {
+                        "t0_session": t0_session.isoformat(),
+                        "rule_id": r_id,
+                        "reason_code": r_reason,
+                    }
+                    for r_id, r_reason in sorted(_incomplete_rules.items())
+                ]
             if output_status == "NOT_COMPUTED" or not completed_rules:
                 return {
                     "status": output_status,
                     "reason_code": output_reason,
                     "t0_session": t0_session.isoformat(),
                     "episode_id": episode_id,
+                    "incomplete_scopes": incomplete_scopes,
                     "total": 0,
                     "items": [],
                     "page": {"offset": offset, "limit": limit, "next_offset": None},
@@ -3110,8 +3124,169 @@ def read_formal_observations(
             where = ["t0_session=%s", "rule_id=ANY(%s::text[])"]
             params: list[Any] = [t0_session, completed_rules]
         else:
-            output_status = "AVAILABLE"
-            output_reason = None
+            # 精确 episode_id 无 t0_session 分支：按该 episode 实际涉及的 (t0_session, rule_id, time_lane)
+            # 复用现役完成判据，绝不绕过规则完成检查，也不为每条记录重复全日检查。
+            scope_where = ["episode_id=%s"]
+            scope_params: list[Any] = [episode_id]
+            if max_t0_session is not None:
+                scope_where.append("t0_session<=%s")
+                scope_params.append(max_t0_session)
+            if rule_id is not None:
+                scope_where.append("rule_id=%s")
+                scope_params.append(rule_id)
+            if time_lane is not None:
+                scope_where.append("time_lane=%s")
+                scope_params.append(time_lane)
+            if entity_id is not None:
+                scope_where.append("entity_id=%s")
+                scope_params.append(entity_id)
+            cursor.execute(
+                f"""SELECT DISTINCT t0_session, rule_id, time_lane
+                    FROM stock.formal_research_observations
+                    WHERE {" AND ".join(scope_where)}
+                    ORDER BY t0_session DESC, rule_id, time_lane""",
+                tuple(scope_params),
+            )
+            obs_scopes = [(r[0], str(r[1]), str(r[2])) for r in cursor.fetchall()]
+
+            # 同步检查该 episode 在 formal_focus_episode_day_facts 中的实际出生/活动日（<= max_t0_session），
+            # 防止规则未算导致观察表缺行时被误判为合法零。
+            ep_check_sessions: set[date] = {row[0] for row in obs_scopes}
+            if max_t0_session is not None:
+                cursor.execute(
+                    """SELECT DISTINCT target_session, birth_session
+                       FROM stock.formal_focus_episode_day_facts
+                       WHERE episode_id=%s AND target_session<=%s""",
+                    (episode_id, max_t0_session),
+                )
+            else:
+                cursor.execute(
+                    """SELECT DISTINCT target_session, birth_session
+                       FROM stock.formal_focus_episode_day_facts
+                       WHERE episode_id=%s""",
+                    (episode_id,),
+                )
+            for ep_target, ep_birth in cursor.fetchall():
+                if isinstance(ep_target, date) and (
+                    max_t0_session is None or ep_target <= max_t0_session
+                ):
+                    ep_check_sessions.add(ep_target)
+                if isinstance(ep_birth, date) and (
+                    max_t0_session is None or ep_birth <= max_t0_session
+                ):
+                    ep_check_sessions.add(ep_birth)
+
+            if not obs_scopes:
+                if not ep_check_sessions:
+                    return {
+                        "status": "AVAILABLE",
+                        "reason_code": None,
+                        "t0_session": None,
+                        "episode_id": episode_id,
+                        "incomplete_scopes": [],
+                        "total": 0,
+                        "items": [],
+                        "page": {"offset": offset, "limit": limit, "next_offset": None},
+                    }
+                any_completed = False
+                for chk_day in sorted(ep_check_sessions):
+                    st, rsn, comp_r, inc_r = _formal_cohort_completed_rules_in_cursor(
+                        cursor,
+                        target_session=chk_day,
+                        rule_id=rule_id,
+                        time_lane=time_lane or "H",
+                    )
+                    if comp_r:
+                        any_completed = True
+                    for r_id, r_reason in sorted(inc_r.items()):
+                        incomplete_scopes.append(
+                            {
+                                "t0_session": chk_day.isoformat(),
+                                "rule_id": r_id,
+                                "reason_code": r_reason,
+                            }
+                        )
+                if incomplete_scopes:
+                    zero_status = "INCOMPLETE" if any_completed else "NOT_COMPUTED"
+                    return {
+                        "status": zero_status,
+                        "reason_code": incomplete_scopes[0]["reason_code"],
+                        "t0_session": None,
+                        "episode_id": episode_id,
+                        "incomplete_scopes": incomplete_scopes,
+                        "total": 0,
+                        "items": [],
+                        "page": {"offset": offset, "limit": limit, "next_offset": None},
+                    }
+                return {
+                    "status": "AVAILABLE",
+                    "reason_code": None,
+                    "t0_session": None,
+                    "episode_id": episode_id,
+                    "incomplete_scopes": [],
+                    "total": 0,
+                    "items": [],
+                    "page": {"offset": offset, "limit": limit, "next_offset": None},
+                }
+
+            # 按 (t0_session, time_lane) 去重批量核验，避免逐行重复检查。
+            day_lane_keys = sorted(
+                {(row[0], row[2]) for row in obs_scopes}
+                | {(d, time_lane or "H") for d in ep_check_sessions}
+            )
+            completed_triples: list[tuple[date, str, str]] = []
+            seen_incomplete: set[tuple[str, str]] = set()
+            for chk_day, chk_lane in day_lane_keys:
+                _st, _rsn, comp_rules, inc_rules = (
+                    _formal_cohort_completed_rules_in_cursor(
+                        cursor,
+                        target_session=chk_day,
+                        rule_id=rule_id,
+                        time_lane=chk_lane,
+                    )
+                )
+                for r_id in comp_rules:
+                    completed_triples.append((chk_day, r_id, chk_lane))
+                for r_id, r_reason in sorted(inc_rules.items()):
+                    key_inc = (chk_day.isoformat(), r_id)
+                    if key_inc not in seen_incomplete:
+                        seen_incomplete.add(key_inc)
+                        incomplete_scopes.append(
+                            {
+                                "t0_session": chk_day.isoformat(),
+                                "rule_id": r_id,
+                                "reason_code": r_reason,
+                            }
+                        )
+
+            completed_set = set(completed_triples)
+            readable_triples = sorted(
+                {triple for triple in obs_scopes if triple in completed_set}
+            )
+            if not readable_triples:
+                ep_status = "INCOMPLETE" if completed_triples else "NOT_COMPUTED"
+                ep_reason = (
+                    incomplete_scopes[0]["reason_code"]
+                    if incomplete_scopes
+                    else "FORMAL_COHORT_NOT_COMPUTED"
+                )
+                return {
+                    "status": ep_status,
+                    "reason_code": ep_reason,
+                    "t0_session": None,
+                    "episode_id": episode_id,
+                    "incomplete_scopes": incomplete_scopes,
+                    "total": 0,
+                    "items": [],
+                    "page": {"offset": offset, "limit": limit, "next_offset": None},
+                }
+            if incomplete_scopes:
+                output_status = "INCOMPLETE"
+                output_reason = incomplete_scopes[0]["reason_code"]
+            else:
+                output_status = "AVAILABLE"
+                output_reason = None
+
             where = ["episode_id=%s"]
             params = [episode_id]
             if max_t0_session is not None:
@@ -3120,6 +3295,12 @@ def read_formal_observations(
             if rule_id is not None:
                 where.append("rule_id=%s")
                 params.append(rule_id)
+            triple_placeholders = ",".join(
+                "(%s::date,%s::text,%s::text)" for _ in readable_triples
+            )
+            where.append(f"(t0_session, rule_id, time_lane) IN ({triple_placeholders})")
+            for t_day, t_rule, t_lane in readable_triples:
+                params.extend([t_day, t_rule, t_lane])
         if t0_session is not None and episode_id is not None:
             where.append("episode_id=%s")
             params.append(episode_id)
@@ -3212,6 +3393,7 @@ def read_formal_observations(
         "reason_code": output_reason,
         "t0_session": t0_session.isoformat() if t0_session is not None else None,
         "episode_id": episode_id,
+        "incomplete_scopes": incomplete_scopes,
         "total": total,
         "items": items,
         "page": {

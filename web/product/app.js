@@ -7705,8 +7705,8 @@ async function readCohort(includeRpsPulseGroups = cohortRpsPulseRequested) {
           ]
         : []),
       ...(d.d1_anchor_events || []).map((a) => [
-        `锚 ${a.anchor_session}`,
-        `${a.generation_status} · ${a.previous_state} → ${a.target_state} · ${a.change_classification} · 原因 ${a.reason || "无"} · 下界 ${format(a.lower)} · 首次触及 ${a.lower_touch_followup?.first_proved_touch || a.lower_touch_followup?.first_touch_status}`,
+        `锚 ${a.anchor_session}${a.structure_type ? ` · ${a.structure_type}` : ""}`,
+        `${a.generation_status} · ${a.previous_state} → ${a.target_state} · ${a.change_classification} · 质量 ${a.target_quality || "—"} · 生效/测试 ${a.available_from_session || "—"}/${a.test_from_session || "—"} · 坐标 ${a.coordinate_id || "—"} · 区间 [${format(a.lower)}, ${format(a.upper)}] · 原因 ${a.reason || "无"} · 源级触线 ${a.lower_touch_followup?.first_proved_touch || a.lower_touch_followup?.first_touch_status || "NOT_APPLICABLE"}`,
       ]),
     ]);
     const rows = $("cohortRows");

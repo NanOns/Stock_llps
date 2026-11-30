@@ -218,7 +218,7 @@ def _select_adjacent_seed_scope_pair(
             else "ADJACENT_SEED_SCOPE_NOT_COMPUTED",
         )
 
-    same_fields = (1, 3, 4, 6, 7, 8, 9, 12, 13)
+    same_fields = (3, 4, 6, 7, 8, 9, 12, 13)
     pairs: list[tuple[Sequence[Any], Sequence[Any]]] = []
     had_same_context = False
     had_invalid_window = False
@@ -327,6 +327,210 @@ def _read_latest_mapped_t0(
     return rows
 
 
+def _check_t0_upstream_complete_in_cursor(
+    cursor: Any, *, target_session: date
+) -> tuple[bool, str | None, int | None]:
+    """核验当日上游 source_t0_early_observation_facts 是否已有完整闭合的业务完成证据。"""
+    cursor.execute(
+        """SELECT p.status, p.completed_at, p.expected_rows, p.verified_rows
+           FROM stock.data_job_progress p
+           JOIN stock.data_jobs j ON j.job_id=p.job_id
+           WHERE p.stage_code='FOCUS_RESEARCH_CONTEXT'
+             AND p.business_table='stock.source_t0_early_observation_facts'
+             AND p.target_session=%s
+             AND NOT (
+                 p.status='NO_CHANGE'
+                 AND p.completed_at IS NULL
+                 AND p.expected_rows IS NULL
+             )
+           ORDER BY COALESCE(p.updated_at, j.updated_at) DESC, p.job_id DESC
+           LIMIT 1""",
+        (target_session,),
+    )
+    prog = cursor.fetchone()
+    if prog is None:
+        return False, "UPSTREAM_T0_OBSERVATION_NOT_COMPUTED", None
+    status, completed_at, expected_rows, verified_rows = prog
+    if (
+        status not in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+        or completed_at is None
+        or expected_rows is None
+        or verified_rows is None
+        or int(expected_rows) != int(verified_rows)
+        or int(expected_rows) < 0
+    ):
+        return False, "UPSTREAM_T0_OBSERVATION_INCOMPLETE", None
+    cursor.execute(
+        """SELECT count(*)::integer
+           FROM stock.source_t0_early_observation_facts
+           WHERE target_session=%s""",
+        (target_session,),
+    )
+    actual_total = int(cursor.fetchone()[0] or 0)
+    if actual_total != int(expected_rows):
+        return False, "UPSTREAM_T0_OBSERVATION_COUNT_MISMATCH", None
+    return True, None, int(expected_rows)
+
+
+def inspect_rps_pulse_groups_day_completeness(
+    config: Any,
+    *,
+    target_session: date,
+    research_cutoff: date,
+    source_capture_id: int | None = None,
+) -> dict[str, Any]:
+    """单一完成判据：核验当日 RPS_PULSE_GROUPS 是否已完成闭合（区分未算、缺失与合法零）。"""
+    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+        _,
+        cursor,
+        _,
+    ):
+        upstream_ok, upstream_reason, upstream_expected = (
+            _check_t0_upstream_complete_in_cursor(cursor, target_session=target_session)
+        )
+        if not upstream_ok:
+            return {
+                "is_complete": False,
+                "status": "NOT_COMPUTED",
+                "reason_code": upstream_reason,
+                "expected_mapped_rows": 0,
+                "stored_rows": 0,
+                "upstream_t0_rows": upstream_expected,
+            }
+
+        if source_capture_id is not None:
+            latest_mapped = _read_latest_mapped_t0(
+                cursor, target=target_session, source_capture_id=source_capture_id
+            )
+            unmapped_rows = _read_latest_unmapped_count(
+                cursor, target=target_session, source_capture_id=source_capture_id
+            )
+        else:
+            cursor.execute(
+                """SELECT DISTINCT source_capture_id
+                   FROM stock.source_t0_early_observation_facts
+                   WHERE target_session=%s""",
+                (target_session,),
+            )
+            t0_caps = [int(r[0]) for r in cursor.fetchall() if r[0] is not None]
+            if len(t0_caps) == 1:
+                latest_mapped = _read_latest_mapped_t0(
+                    cursor, target=target_session, source_capture_id=t0_caps[0]
+                )
+                unmapped_rows = _read_latest_unmapped_count(
+                    cursor, target=target_session, source_capture_id=t0_caps[0]
+                )
+            elif not t0_caps:
+                latest_mapped = []
+                unmapped_rows = 0
+            else:
+                return {
+                    "is_complete": False,
+                    "status": "INCOMPLETE",
+                    "reason_code": "T0_CAPTURE_AMBIGUOUS",
+                    "expected_mapped_rows": 0,
+                    "stored_rows": 0,
+                    "upstream_t0_rows": upstream_expected,
+                }
+
+        expected_ids = {int(row[0]) for row in latest_mapped}
+        cursor.execute(
+            """SELECT source_t0_fact_id, source_capture_id, calculation_version
+               FROM stock.source_rps_pulse_t0_change_facts
+               WHERE target_session=%s""",
+            (target_session,),
+        )
+        stored_rows = cursor.fetchall()
+        stored_ids = {
+            int(row[0]) for row in stored_rows if row[2] == _CALCULATION_VERSION
+        }
+        stored_caps = {int(row[1]) for row in stored_rows if row[1] is not None}
+
+        cursor.execute(
+            """SELECT p.status, p.completed_at, p.expected_rows, p.verified_rows
+               FROM stock.data_job_progress p
+               JOIN stock.data_jobs j ON j.job_id=p.job_id
+               WHERE p.stage_code='RPS_PULSE_GROUPS'
+                 AND p.business_table='stock.source_rps_pulse_t0_change_facts'
+                 AND p.target_session=%s
+                 AND NOT (
+                     p.status='NO_CHANGE'
+                     AND p.completed_at IS NULL
+                     AND p.expected_rows IS NULL
+                 )
+               ORDER BY COALESCE(p.updated_at, j.updated_at) DESC, p.job_id DESC
+               LIMIT 1""",
+            (target_session,),
+        )
+        rps_prog = cursor.fetchone()
+        prog_ok = (
+            rps_prog is not None
+            and rps_prog[0] in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+            and rps_prog[1] is not None
+            and rps_prog[2] is not None
+            and rps_prog[3] is not None
+            and int(rps_prog[2]) == int(rps_prog[3]) == len(expected_ids)
+        )
+        capture_ok = (
+            source_capture_id is None
+            or not expected_ids
+            or stored_caps == {source_capture_id}
+        )
+        facts_exact = (
+            len(stored_rows) == len(expected_ids)
+            and stored_ids == expected_ids
+            and capture_ok
+        )
+        if facts_exact and prog_ok:
+            return {
+                "is_complete": True,
+                "status": "COMPLETE_LEGITIMATE_ZERO"
+                if not expected_ids
+                else "COMPLETE",
+                "reason_code": None,
+                "expected_mapped_rows": len(expected_ids),
+                "stored_rows": len(stored_rows),
+                "unmapped_t0_rows": unmapped_rows,
+                "upstream_t0_rows": upstream_expected,
+            }
+        return {
+            "is_complete": False,
+            "status": "INCOMPLETE" if stored_rows or rps_prog else "NOT_COMPUTED",
+            "reason_code": (
+                "RPS_PULSE_PROGRESS_INCOMPLETE"
+                if facts_exact and not prog_ok
+                else "RPS_PULSE_FACTS_MISSING_OR_MISMATCH"
+            ),
+            "expected_mapped_rows": len(expected_ids),
+            "stored_rows": len(stored_rows),
+            "unmapped_t0_rows": unmapped_rows,
+            "upstream_t0_rows": upstream_expected,
+        }
+
+
+def _resolve_session_qfq_capture_in_cursor(
+    cursor: Any, *, session_date: date, research_cutoff: date
+) -> tuple[int | None, str | None]:
+    """从 source_raw_daily 解析指定交易日唯一的合法 QFQ 捕获 ID。"""
+    cursor.execute(
+        """SELECT DISTINCT COALESCE(r.qfq_source_capture_id, r.source_capture_id)
+           FROM source_raw_daily r
+           JOIN source_captures c
+             ON c.capture_id=COALESCE(r.qfq_source_capture_id, r.source_capture_id)
+           WHERE r.session_date=%s
+             AND c.provider='BAOSTOCK'
+             AND c.range_end_session<=%s
+             AND c.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]""",
+        (session_date, research_cutoff),
+    )
+    caps = [int(row[0]) for row in cursor.fetchall() if row[0] is not None]
+    if len(caps) == 1:
+        return caps[0], None
+    if len(caps) > 1:
+        return None, "PREVIOUS_QFQ_CAPTURE_AMBIGUOUS"
+    return None, "PREVIOUS_SOURCE_CAPTURE_NOT_COMPUTED"
+
+
 def _read_source_context(
     cursor: Any,
     *,
@@ -335,196 +539,185 @@ def _read_source_context(
     source_capture_id: int,
     research_cutoff: date,
     official_sessions: Sequence[date],
+    previous_source_capture_id: int | None = None,
     history_session_count: int | None = None,
     profile_revision: str | None = None,
 ):
-    """核对单个覆盖多个会话的BaoStock paired capture及逐日请求分母。"""
-    cursor.execute(
-        """SELECT provider,range_start_session,range_end_session,
-                  price_coordinates,source_time_quality,source_clock_role,
-                  source_available_at
-           FROM source_captures
-           WHERE capture_id=%s AND range_end_session<=%s""",
-        (source_capture_id, research_cutoff),
-    )
+    """核对 T0 与前一官方日各自的真实 BaoStock QFQ 捕获、逐日请求分母及 Seed 闭合性。"""
     reasons: list[str] = []
-    capture = cursor.fetchone()
-    if capture is None:
-        return {
-            "previous_source_capture_id": None,
-            "status": "NOT_COMPUTED",
-            "reason_codes": ["PAIRED_CAPTURE_NOT_FOUND"],
-            "previous_scope": None,
-            "current_scope": None,
-        }
-    (
-        provider,
-        range_start,
-        range_end,
-        price_coordinates,
-        source_time_quality,
-        source_clock_role,
-        source_available_at,
-    ) = capture
-    if (
-        provider != "BAOSTOCK"
-        or range_start is None
-        or range_end is None
-        or range_start > previous
-        or range_end < target
-        or range_end > research_cutoff
-        or set(price_coordinates or ()) != {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
-        or source_available_at is not None
-    ):
-        reasons.append("PAIRED_CAPTURE_SCOPE_INVALID")
-    if source_clock_role != "BAOSTOCK_QUERY_CAPTURED_NON_PIT":
-        reasons.append("SOURCE_CAPTURE_CLOCK_ROLE_INVALID")
-    if source_time_quality in {"UNKNOWN", "NOT_COMPUTED"}:
-        reasons.append("SOURCE_TIME_QUALITY_UNKNOWN")
-
-    # 60-session capture identity spans both endpoints; requests and eligible
-    # windows determine the per-session denominator instead of target_session
-    # on the capture header.
-    cursor.execute(
-        """SELECT source_code,adjustment_flag,eligible_start_session,
-                  eligible_end_session,request_status,completed_through_session
-           FROM source_capture_requests
-           WHERE capture_id=%s AND range_end_session<=%s
-           ORDER BY source_code,adjustment_flag""",
-        (source_capture_id, research_cutoff),
-    )
-    request_rows = cursor.fetchall()
-    requests_by_code: dict[str, dict[str, tuple]] = defaultdict(dict)
-    duplicate_request_keys: set[str] = set()
-    for row in request_rows:
-        code = str(row[0]).upper()
-        flag = str(row[1])
-        if flag in requests_by_code[code]:
-            duplicate_request_keys.add(code)
-        requests_by_code[code][flag] = row
-
-    def eligible_codes(session: date) -> set[str]:
-        result: set[str] = set()
-        for code, coordinate_rows in requests_by_code.items():
-            rows = [row for flag, row in coordinate_rows.items() if flag in {"2", "3"}]
-            if len(rows) != 2 or any(
-                row[2] is None or row[3] is None or row[2] > session or row[3] < session
-                for row in rows
-            ):
-                continue
-            result.add(code)
-        return result
-
-    def incomplete_request_codes(session: date) -> set[str]:
-        incomplete = set(duplicate_request_keys)
-        for code in eligible_codes(session):
-            coordinate_rows = requests_by_code[code]
-            if set(coordinate_rows) != {"2", "3"}:
-                incomplete.add(code)
-                continue
-            if any(
-                row[4] not in {"COMPLETED", "NO_DATA"}
-                or row[4] == "COMPLETED"
-                and (row[5] is None or row[5] < row[3])
-                for row in coordinate_rows.values()
-            ):
-                incomplete.add(code)
-        return incomplete
-
-    expected_symbols_by_day = {
-        session: eligible_codes(session) for session in (previous, target)
-    }
-    for session, codes in expected_symbols_by_day.items():
-        if not codes:
-            reasons.append(
-                "PREVIOUS_REQUEST_ROSTER_EMPTY"
-                if session == previous
-                else "T0_REQUEST_ROSTER_EMPTY"
-            )
-        if incomplete_request_codes(session):
-            reasons.append(
-                "PREVIOUS_RAW_REQUESTS_INCOMPLETE"
-                if session == previous
-                else "T0_RAW_REQUESTS_INCOMPLETE"
-            )
-
-    raw_by_key: dict[date, tuple] = {}
-    if any(expected_symbols_by_day.values()):
-        cursor.execute(
-            """SELECT session_date,count(*)::integer,
-                      count(DISTINCT source_symbol)::integer,
-                      array_agg(source_symbol ORDER BY source_symbol)
-               FROM source_raw_daily
-               WHERE source_capture_id=%s AND session_date=ANY(%s::date[])
-               GROUP BY session_date""",
-            (source_capture_id, [previous, target]),
+    if previous_source_capture_id is not None:
+        prev_capture_id: int | None = previous_source_capture_id
+    else:
+        prev_capture_id, prev_resolve_reason = _resolve_session_qfq_capture_in_cursor(
+            cursor, session_date=previous, research_cutoff=research_cutoff
         )
-        raw_by_key = {row[0]: row[1:] for row in cursor.fetchall()}
+        if prev_resolve_reason is not None:
+            reasons.append(prev_resolve_reason)
 
+    session_captures: dict[date, int | None] = {
+        previous: prev_capture_id,
+        target: source_capture_id,
+    }
+    expected_symbols_by_day: dict[date, set[str]] = {}
     source_symbols_by_day: dict[date, tuple[str, ...]] = {}
-    for session, expected_symbols in expected_symbols_by_day.items():
-        raw = raw_by_key.get(session)
-        if (
-            raw is None
-            or int(raw[0]) != len(expected_symbols)
-            or int(raw[1]) != len(expected_symbols)
-            or set(raw[2]) != expected_symbols
-        ):
+    formal_symbols_by_day: dict[date, tuple[str, ...]] = {}
+
+    for session, cap_id in session_captures.items():
+        prefix = "PREVIOUS" if session == previous else "T0"
+        if cap_id is None:
+            expected_symbols_by_day[session] = set()
+            continue
+        cursor.execute(
+            """SELECT provider,range_start_session,range_end_session,
+                      price_coordinates,source_time_quality,source_clock_role,
+                      source_available_at
+               FROM source_captures
+               WHERE capture_id=%s AND range_end_session<=%s""",
+            (cap_id, research_cutoff),
+        )
+        capture = cursor.fetchone()
+        if capture is None:
             reasons.append(
-                "T0_RAW_REQUEST_PARTITION_NOT_CLOSED"
-                if session == target
-                else "PREVIOUS_RAW_REQUEST_PARTITION_NOT_CLOSED"
+                "PREVIOUS_SOURCE_CAPTURE_NOT_COMPUTED"
+                if session == previous
+                else "T0_QFQ_CAPTURE_NOT_FOUND"
             )
-        else:
-            source_symbols_by_day[session] = tuple(raw[2])
+            expected_symbols_by_day[session] = set()
+            continue
+        (
+            provider,
+            range_start,
+            range_end,
+            price_coordinates,
+            source_time_quality,
+            source_clock_role,
+            source_available_at,
+        ) = capture
+        if (
+            provider != "BAOSTOCK"
+            or range_start is None
+            or range_end is None
+            or range_start > session
+            or range_end < session
+            or range_end > research_cutoff
+            or "FORWARD_ADJUSTED" not in set(price_coordinates or ())
+            or source_available_at is not None
+        ):
+            reasons.append(f"{prefix}_QFQ_CAPTURE_SCOPE_INVALID")
+        if source_clock_role != "BAOSTOCK_QUERY_CAPTURED_NON_PIT":
+            reasons.append("SOURCE_CAPTURE_CLOCK_ROLE_INVALID")
+        if source_time_quality in {"UNKNOWN", "NOT_COMPUTED"}:
+            reasons.append("SOURCE_TIME_QUALITY_UNKNOWN")
+
+        cursor.execute(
+            """SELECT source_code,adjustment_flag,eligible_start_session,
+                      eligible_end_session,request_status,completed_through_session
+               FROM source_capture_requests
+               WHERE capture_id=%s AND adjustment_flag='2' AND range_end_session<=%s
+               ORDER BY source_code""",
+            (cap_id, research_cutoff),
+        )
+        request_rows = cursor.fetchall()
+        requests_by_code: dict[str, tuple] = {}
+        duplicate_request_keys: set[str] = set()
+        for row in request_rows:
+            code = str(row[0]).upper()
+            if code in requests_by_code:
+                duplicate_request_keys.add(code)
+            requests_by_code[code] = row
+
+        eligible: set[str] = set()
+        incomplete: set[str] = set(duplicate_request_keys)
+        for code, row in requests_by_code.items():
+            if row[2] is None or row[3] is None or row[2] > session or row[3] < session:
+                continue
+            eligible.add(code)
+            if row[4] not in {"COMPLETED", "NO_DATA"} or (
+                row[4] == "COMPLETED" and (row[5] is None or row[5] < row[3])
+            ):
+                incomplete.add(code)
+        expected_symbols_by_day[session] = eligible
+        if not eligible:
+            reasons.append(f"{prefix}_REQUEST_ROSTER_EMPTY")
+        if incomplete:
+            reasons.append(f"{prefix}_QFQ_REQUESTS_INCOMPLETE")
+
+        if eligible:
+            cursor.execute(
+                """SELECT count(*)::integer,
+                          count(DISTINCT source_symbol)::integer,
+                          array_agg(source_symbol ORDER BY source_symbol),
+                          COALESCE(
+                              array_agg(source_symbol ORDER BY source_symbol)
+                                  FILTER (WHERE board IN ('MAIN_BOARD','GEM')),
+                              ARRAY[]::text[]
+                          )
+                   FROM source_raw_daily
+                   WHERE COALESCE(qfq_source_capture_id, source_capture_id)=%s
+                     AND session_date=%s""",
+                (cap_id, session),
+            )
+            raw = cursor.fetchone()
+            if (
+                raw is None
+                or raw[2] is None
+                or int(raw[0]) != len(eligible)
+                or int(raw[1]) != len(eligible)
+                or set(raw[2]) != eligible
+            ):
+                reasons.append(f"{prefix}_RAW_REQUEST_PARTITION_NOT_CLOSED")
+            else:
+                source_symbols_by_day[session] = tuple(raw[2])
+                formal_symbols_by_day[session] = tuple(raw[3] or ())
 
     scopes_by_day: dict[date, list[tuple]] = defaultdict(list)
-    if not reasons and source_symbols_by_day:
-        cursor.execute(
-            """SELECT s.target_session,s.source_capture_id,
-                      ''::text,s.producer_contract,s.producer_version,
-                      s.history_session_count,s.calendar_id,s.calendar_revision,
-                      s.research_mode,s.price_coordinate,s.history_window_start,
-                      s.history_window_end,s.source_time_quality,s.source_clock_role,
-                      count(*)::bigint,
-                      count(DISTINCT s.source_symbol)::bigint,
-                      count(*) FILTER (WHERE EXISTS (
-                          SELECT 1 FROM source_raw_daily r
-                          WHERE r.session_date=s.target_session
-                            AND r.source_capture_id=s.source_capture_id
-                            AND r.source_symbol=s.source_symbol
-                      ))::bigint,
-                      count(*) FILTER (WHERE EXISTS (
-                          SELECT 1 FROM source_symbol_price_profiles p
-                          WHERE p.target_session=s.target_session
-                            AND p.source_capture_id=s.source_capture_id
-                            AND p.source_symbol=s.source_symbol
-                            AND p.history_window_start=s.history_window_start
-                            AND p.history_window_end=s.history_window_end
-                            AND p.history_requested_session_count=s.history_session_count
-                            AND p.history_calendar_id=s.calendar_id
-                            AND (p.history_calendar_revision=s.calendar_revision OR
-                              strpos('+' || p.history_calendar_revision || '+', '+' ||
-                                to_char(s.target_session, 'YYYY') || ':' || s.calendar_revision || '+') > 0)
-                            AND p.price_coordinate=s.price_coordinate
-                      ))::bigint
-               FROM source_pool_seed_day_facts s
-               WHERE s.source_capture_id=%s AND s.target_session=ANY(%s::date[])
-                 AND s.producer_version=%s
-               GROUP BY s.target_session,s.source_capture_id,
-                        s.producer_contract,s.producer_version,
-                        s.history_session_count,s.calendar_id,s.calendar_revision,
-                        s.research_mode,s.price_coordinate,s.history_window_start,
-                        s.history_window_end,s.source_time_quality,s.source_clock_role
-               ORDER BY s.target_session,s.source_capture_id""",
-            (
-                source_capture_id,
-                [previous, target],
-                _SEED_PRODUCER_VERSION,
-            ),
-        )
-        for row in cursor.fetchall():
-            scopes_by_day[row[0]].append(row)
+    if not reasons and len(source_symbols_by_day) == 2:
+        for session, cap_id in session_captures.items():
+            cursor.execute(
+                """SELECT s.target_session,s.source_capture_id,
+                          ''::text,s.producer_contract,s.producer_version,
+                          s.history_session_count,s.calendar_id,s.calendar_revision,
+                          s.research_mode,s.price_coordinate,s.history_window_start,
+                          s.history_window_end,s.source_time_quality,s.source_clock_role,
+                          count(*)::bigint,
+                          count(DISTINCT s.source_symbol)::bigint,
+                          count(*) FILTER (WHERE EXISTS (
+                              SELECT 1 FROM source_raw_daily r
+                              WHERE r.session_date=s.target_session
+                                AND COALESCE(r.qfq_source_capture_id, r.source_capture_id)=s.source_capture_id
+                                AND r.source_symbol=s.source_symbol
+                          ))::bigint,
+                          count(*) FILTER (WHERE EXISTS (
+                              SELECT 1 FROM source_symbol_price_profiles p
+                              WHERE p.target_session=s.target_session
+                                AND p.source_capture_id=s.source_capture_id
+                                AND p.source_symbol=s.source_symbol
+                                AND p.history_window_start=s.history_window_start
+                                AND p.history_window_end=s.history_window_end
+                                AND p.history_requested_session_count=s.history_session_count
+                                AND p.history_calendar_id=s.calendar_id
+                                AND (p.history_calendar_revision=s.calendar_revision OR
+                                  strpos('+' || p.history_calendar_revision || '+', '+' ||
+                                    to_char(s.target_session, 'YYYY') || ':' || s.calendar_revision || '+') > 0)
+                                AND p.price_coordinate=s.price_coordinate
+                          ))::bigint
+                   FROM source_pool_seed_day_facts s
+                   WHERE s.source_capture_id=%s AND s.target_session=%s
+                     AND s.producer_version=%s
+                   GROUP BY s.target_session,s.source_capture_id,
+                            s.producer_contract,s.producer_version,
+                            s.history_session_count,s.calendar_id,s.calendar_revision,
+                            s.research_mode,s.price_coordinate,s.history_window_start,
+                            s.history_window_end,s.source_time_quality,s.source_clock_role
+                   ORDER BY s.target_session,s.source_capture_id""",
+                (
+                    cap_id,
+                    session,
+                    _SEED_PRODUCER_VERSION,
+                ),
+            )
+            for row in cursor.fetchall():
+                scopes_by_day[row[0]].append(row)
 
     scope_status, before, current, scope_reason = _select_adjacent_seed_scope_pair(
         scopes_by_day.get(previous, []),
@@ -532,7 +725,7 @@ def _read_source_context(
         previous_session=previous,
         target_session=target,
         official_sessions=official_sessions,
-        expected_source_count=len(source_symbols_by_day.get(target, ())),
+        expected_source_count=len(formal_symbols_by_day.get(target, ())),
         history_session_count=history_session_count,
         profile_revision=profile_revision,
     )
@@ -546,10 +739,18 @@ def _read_source_context(
         if before[11] != previous or current[11] != target:
             reasons.append("HISTORY_WINDOW_END_MISMATCH")
 
-    if source_symbols_by_day and source_symbols_by_day.get(
+    if len(formal_symbols_by_day) == 2 and formal_symbols_by_day.get(
         previous
-    ) != source_symbols_by_day.get(target):
+    ) != formal_symbols_by_day.get(target):
         reasons.append("SOURCE_POOL_MEMBERS_CHANGED")
+
+    if (
+        prev_capture_id is not None
+        and prev_capture_id != source_capture_id
+        and source_symbols_by_day.get(previous)
+        and source_symbols_by_day.get(target)
+    ):
+        reasons.append("ADJACENT_QFQ_CAPTURE_ECONOMIC_CONTINUITY_UNPROVEN")
 
     not_computed_reasons = {
         "PREVIOUS_SOURCE_CAPTURE_NOT_COMPUTED",
@@ -568,7 +769,7 @@ def _read_source_context(
         status = "UNKNOWN"
 
     return {
-        "previous_source_capture_id": source_capture_id
+        "previous_source_capture_id": prev_capture_id
         if source_symbols_by_day.get(previous)
         else None,
         "status": status,
@@ -636,10 +837,12 @@ def _read_ranked_relation_metrics(
                       %s::smallint,%s::text,%s::text,%s::text,%s::text,
                       %s::text,%s::text
            ), raw_counts AS MATERIALIZED (
-               SELECT session_date,count(*)::integer AS expected_source_count
-               FROM source_raw_daily
-               WHERE source_capture_id=%s AND session_date=ANY(%s::date[])
-               GROUP BY session_date
+               SELECT ss.session_date,ss.capture_id,count(*)::integer AS expected_source_count
+               FROM session_specs ss
+               JOIN source_raw_daily raw
+                 ON raw.session_date=ss.session_date
+                AND COALESCE(raw.qfq_source_capture_id, raw.source_capture_id)=ss.capture_id
+               GROUP BY ss.session_date,ss.capture_id
            ), peer_metrics AS MATERIALIZED (
                SELECT b.membership_snapshot_id,b.catalog_id,b.board_kind,
                       b.board_native_id,ss.role,ss.session_date,
@@ -660,11 +863,12 @@ def _read_ranked_relation_metrics(
                  AND c.provider='BAOSTOCK'
                  AND c.range_end_session<=%s
                  AND c.price_coordinates @> ARRAY[
-                     'RAW_UNADJUSTED','FORWARD_ADJUSTED'
+                     'FORWARD_ADJUSTED'
                  ]::text[]
                JOIN raw_counts ON raw_counts.session_date=ss.session_date
+                 AND raw_counts.capture_id=ss.capture_id
                JOIN source_raw_daily raw ON raw.session_date=ss.session_date
-                 AND raw.source_capture_id=ss.capture_id
+                 AND COALESCE(raw.qfq_source_capture_id, raw.source_capture_id)=ss.capture_id
                  AND raw.source_symbol=m.source_symbol
                LEFT JOIN source_pool_seed_day_facts s
                  ON s.target_session=ss.session_date
@@ -847,8 +1051,6 @@ def _read_ranked_relation_metrics(
             target,
             source_capture_id,
             *specs,
-            source_capture_id,
-            [previous, target],
             research_cutoff,
         ),
     )
@@ -884,6 +1086,7 @@ def persist_source_rps_pulse_t0_change_facts(
     research_cutoff: date,
     source_capture_id: int,
     official_sessions: Sequence[date],
+    previous_source_capture_id: int | None = None,
     history_session_count: int | None = None,
     profile_revision: str | None = None,
 ) -> dict[str, Any]:
@@ -895,6 +1098,13 @@ def persist_source_rps_pulse_t0_change_facts(
         or not previous_session < target_session <= research_cutoff
         or type(source_capture_id) is not int
         or source_capture_id <= 0
+        or (
+            previous_source_capture_id is not None
+            and (
+                type(previous_source_capture_id) is not int
+                or previous_source_capture_id <= 0
+            )
+        )
         or not isinstance(official_sessions, (list, tuple))
         or any(type(session) is not date for session in official_sessions)
         or history_session_count is not None
@@ -922,20 +1132,54 @@ def persist_source_rps_pulse_t0_change_facts(
         cursor,
         _,
     ):
+        upstream_ok, upstream_reason, upstream_expected = (
+            _check_t0_upstream_complete_in_cursor(cursor, target_session=target_session)
+        )
         latest_rows = _read_latest_mapped_t0(
             cursor, target=target_session, source_capture_id=source_capture_id
         )
         unmapped_rows = _read_latest_unmapped_count(
             cursor, target=target_session, source_capture_id=source_capture_id
         )
-        if not latest_rows:
+        if not upstream_ok:
             return {
-                "status": "NO_STORED_T0_RELATIONS",
+                "status": "NOT_COMPUTED",
+                "reason_code": upstream_reason,
                 "target_session": target_session.isoformat(),
+                "previous_session": previous_session.isoformat(),
+                "source_capture_id": source_capture_id,
                 "rows_expected": 0,
                 "rows_inserted_or_updated": 0,
+                "deleted_stale_rows": 0,
                 "unmapped_t0_rows": unmapped_rows,
+                "upstream_t0_rows": upstream_expected,
                 "transaction": "SERIALIZABLE",
+                "database_write_attempted": False,
+                "ddl_executed": False,
+                "dml_executed": False,
+            }
+        if not latest_rows:
+            cursor.execute(
+                """DELETE FROM source_rps_pulse_t0_change_facts
+                   WHERE target_session=%s""",
+                (target_session,),
+            )
+            deleted_stale = int(cursor.rowcount)
+            return {
+                "status": "LEGITIMATE_ZERO",
+                "reason_code": "UPSTREAM_T0_COMPLETE_ZERO_MAPPED_RELATIONS",
+                "target_session": target_session.isoformat(),
+                "previous_session": previous_session.isoformat(),
+                "source_capture_id": source_capture_id,
+                "rows_expected": 0,
+                "rows_inserted_or_updated": 0,
+                "deleted_stale_rows": deleted_stale,
+                "unmapped_t0_rows": unmapped_rows,
+                "upstream_t0_rows": upstream_expected,
+                "transaction": "SERIALIZABLE",
+                "database_write_attempted": deleted_stale > 0,
+                "ddl_executed": False,
+                "dml_executed": deleted_stale > 0,
             }
 
         by_capture: dict[int, list[tuple]] = defaultdict(list)
@@ -948,7 +1192,8 @@ def persist_source_rps_pulse_t0_change_facts(
                 cursor,
                 target=target_session,
                 previous=previous_session,
-                source_capture_id=source_capture_id,
+                source_capture_id=current_capture,
+                previous_source_capture_id=previous_source_capture_id,
                 research_cutoff=research_cutoff,
                 official_sessions=official_sessions,
                 history_session_count=history_session_count,
@@ -1169,6 +1414,12 @@ def persist_source_rps_pulse_t0_change_facts(
         inserted_or_updated = int(cursor.rowcount)
         fact_ids = [row[0] for row in expected_rows]
         cursor.execute(
+            """DELETE FROM source_rps_pulse_t0_change_facts
+               WHERE target_session=%s AND NOT (source_t0_fact_id=ANY(%s))""",
+            (target_session, fact_ids),
+        )
+        deleted_stale = int(cursor.rowcount)
+        cursor.execute(
             """SELECT source_t0_fact_id,target_session,previous_session,
                       source_capture_id,previous_source_capture_id,
                       enrollment_id,source_symbol,board_kind,board_native_id,
@@ -1198,6 +1449,7 @@ def persist_source_rps_pulse_t0_change_facts(
         "source_capture_id": source_capture_id,
         "rows_expected": len(expected_rows),
         "rows_inserted_or_updated": inserted_or_updated,
+        "deleted_stale_rows": deleted_stale,
         "readback_rows": len(readback),
         "unmapped_t0_rows": unmapped_rows,
         "source_status_counts": dict(Counter(row[16] for row in expected_rows)),
@@ -1240,7 +1492,7 @@ def _read_saved_rps_pulse_t0_date_counts_cursor(
                       s.history_session_count,s.d1_history_session_count,
                       s.event_window_start,s.calendar_revision
                FROM source_cohort_group_stats s
-               WHERE s.research_cutoff=%s AND s.source_capture_id=%s
+               WHERE s.research_cutoff=%s
                  AND s.rule_id=%s AND s.rule_version=%s
                  AND s.path_rule_version=%s AND s.horizon=%s
                  AND s.target_session<=%s
@@ -1269,10 +1521,9 @@ def _read_saved_rps_pulse_t0_date_counts_cursor(
                       o.rule_fact_id,o.membership_status,o.board_kind,
                       o.pulse_status,o.pulse_state
                FROM source_t0_early_observation_facts o
-               WHERE o.source_capture_id=%s
-                 AND o.target_session IN (
-                     SELECT target_session FROM cohort_scopes
-                 )
+               JOIN cohort_scopes cs
+                 ON cs.target_session=o.target_session
+                AND cs.source_capture_id=o.source_capture_id
                ORDER BY o.target_session,o.enrollment_id,o.board_context_key,
                         o.recorded_at DESC,o.id DESC
            )
@@ -1307,13 +1558,11 @@ def _read_saved_rps_pulse_t0_date_counts_cursor(
                     r.state,r.rule_id,r.rule_version""",
         (
             research_cutoff,
-            source_capture_id,
             rule_id,
             RULE_VERSION,
             PATH_VERSION,
             5,
             research_cutoff,
-            source_capture_id,
             RULE_VERSION,
             rule_id,
             _CALCULATION_VERSION,
@@ -1398,7 +1647,10 @@ def _select_rps_pulse_forward_rows(
     for identity, candidates in sorted(grouped.items()):
         horizon = identity[1]
         due_session = expected_endpoints[horizon]
-        base_rows = {tuple(row[:26]) + (row[34],) for row in candidates}
+        base_rows = {
+            tuple(tuple(v) if isinstance(v, list) else v for v in (*row[:26], row[34]))
+            for row in candidates
+        }
         if len(base_rows) != 1:
             raise ResearchFactConflict("同一T0/期限Forward候选绑定了不同关系事实")
 

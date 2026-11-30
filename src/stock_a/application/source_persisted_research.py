@@ -349,10 +349,20 @@ def read_persisted_cohort(
                 horizon=horizon,
                 scenario=rule,
             )
-        # 旧版 source_research_events 表已退役删除；单股 Cohort 详情不再强制查旧表。
+        # 旧版 source_research_events 表已退役删除；单股 Cohort 详情改读现役 D1 稳定锚逐日观察。
+        from stock_a.storage.postgres.research_day_facts import (
+            read_d1_symbol_anchor_day_facts,
+        )
         from stock_a.storage.postgres.research_facts import ResearchFactNotFound
 
-        anchor_events = None
+        target_cal_idx = calendar.index(target)
+        previous_session = calendar[target_cal_idx - 1] if target_cal_idx > 0 else None
+        anchor_events = read_d1_symbol_anchor_day_facts(
+            config,
+            target_session=target,
+            previous_session=previous_session,
+            source_symbol=symbol,
+        )
         if include_risk:
             if rule == "LAUNCH_CONFIRM":
                 launch_rows = rows

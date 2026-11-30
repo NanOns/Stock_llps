@@ -3085,6 +3085,131 @@ def read_d1_active_support_observations(
         return grouped
 
 
+def read_d1_symbol_anchor_day_facts(
+    config: Mapping[str, Any],
+    *,
+    target_session: date,
+    previous_session: date | None,
+    source_symbol: str,
+) -> list[dict[str, Any]]:
+    """只读读取单股当日现役 D1 稳定锚逐日观察，并仅在同锚前日存在真实观察时关联前态。"""
+    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+        _,
+        cursor,
+        _,
+    ):
+        rows = cursor.execute(
+            """
+            SELECT o.anchor_id, o.anchor_uid, o.source_symbol, o.structure_type,
+                   a.relation, a.created_session, a.available_from_session,
+                   a.test_from_session, a.coordinate_id,
+                   a.lower_numerator, a.lower_denominator,
+                   a.upper_numerator, a.upper_denominator,
+                   o.observation_status, o.state AS target_state,
+                   o.quality AS target_quality, o.is_active,
+                   o.reason, o.comparability_status,
+                   prev.state AS previous_state,
+                   prev.quality AS previous_quality,
+                   prev.observation_status AS previous_observation_status
+            FROM stock.source_d1_anchor_day_observations o
+            JOIN stock.source_d1_anchors a ON a.id = o.anchor_id
+            LEFT JOIN stock.source_d1_anchor_day_observations prev
+              ON prev.anchor_id = o.anchor_id
+             AND prev.target_session = %s
+            WHERE o.target_session = %s
+              AND o.source_symbol = %s
+            ORDER BY a.created_session DESC, o.structure_type, o.anchor_id
+            """,
+            (previous_session, target_session, source_symbol),
+        ).fetchall()
+        cols = [d[0] for d in cursor.description]
+        results: list[dict[str, Any]] = []
+        for raw_row in rows:
+            item = dict(zip(cols, raw_row))
+            lower_val = (
+                str(
+                    Fraction(Decimal(item["lower_numerator"]))
+                    / Fraction(Decimal(item["lower_denominator"]))
+                )
+                if item["lower_numerator"] is not None and item["lower_denominator"]
+                else None
+            )
+            upper_val = (
+                str(
+                    Fraction(Decimal(item["upper_numerator"]))
+                    / Fraction(Decimal(item["upper_denominator"]))
+                )
+                if item["upper_numerator"] is not None and item["upper_denominator"]
+                else None
+            )
+            created_day = item["created_session"]
+            prev_state = item["previous_state"]
+            target_state = item["target_state"]
+            if prev_state is not None:
+                prev_state_out = str(prev_state)
+                if target_state is not None and item["comparability_status"] not in {
+                    "NOT_COMPARABLE",
+                    "UNKNOWN",
+                }:
+                    change_cls = (
+                        "UNCHANGED" if prev_state == target_state else "STATE_CHANGED"
+                    )
+                else:
+                    change_cls = "NOT_COMPARABLE"
+            elif created_day == target_session:
+                prev_state_out = "NOT_APPLICABLE"
+                change_cls = "NEW_ANCHOR"
+            else:
+                prev_state_out = "NOT_COMPUTED"
+                change_cls = "NOT_COMPUTED"
+            results.append(
+                {
+                    "anchor_id": int(item["anchor_id"]),
+                    "anchor_uid": item["anchor_uid"],
+                    "structure_type": item["structure_type"],
+                    "relation": item["relation"],
+                    "anchor_session": (
+                        created_day.isoformat()
+                        if isinstance(created_day, date)
+                        else str(created_day)
+                    ),
+                    "available_from_session": (
+                        item["available_from_session"].isoformat()
+                        if isinstance(item["available_from_session"], date)
+                        else None
+                    ),
+                    "test_from_session": (
+                        item["test_from_session"].isoformat()
+                        if isinstance(item["test_from_session"], date)
+                        else None
+                    ),
+                    "coordinate_id": item["coordinate_id"],
+                    "generation_status": item["observation_status"],
+                    "previous_session": (
+                        previous_session.isoformat()
+                        if isinstance(previous_session, date)
+                        else None
+                    ),
+                    "previous_state": prev_state_out,
+                    "target_state": target_state,
+                    "target_quality": item["target_quality"],
+                    "is_active": bool(item["is_active"]),
+                    "comparability_status": item["comparability_status"],
+                    "change_classification": change_cls,
+                    "reason": item["reason"],
+                    "lower": lower_val,
+                    "upper": upper_val,
+                    "lower_touch_followup": {
+                        "first_touch_status": "NOT_APPLICABLE",
+                        "first_proved_touch": None,
+                        "note": "旧source_research_events已退役；本项展示现役D1稳定锚逐日观察，不伪造源级触线。",
+                    },
+                    "fact_source": "source_d1_anchor_day_observations",
+                }
+            )
+        return results
+
+
 def read_source_research_day_scope(
     config: Mapping[str, Any],
     *,

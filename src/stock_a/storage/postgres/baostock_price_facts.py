@@ -4017,12 +4017,64 @@ def _basic_name_content_matches(
     )
 
 
+def sync_display_names_from_stored_basic(
+    config: Mapping[str, Any],
+    *,
+    source_capture_id: int,
+) -> dict[str, Any]:
+    """仅从已存合法 stock.source_baostock_stock_basic 复用真实名称与捕获时钟同步显示名，不发起外部采集。"""
+    if type(source_capture_id) is not int or source_capture_id <= 0:
+        raise BaoStockPriceFactsError("CAPTURE_ID_INVALID", "名称同步捕获数字键无效")
+    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+        _,
+        cursor,
+        _,
+    ):
+        cursor.execute(
+            """SELECT source_symbol, code_name, captured_at
+               FROM stock.source_baostock_stock_basic
+               WHERE source_capture_id=%s
+                 AND security_type='STOCK'
+                 AND board IN ('MAIN_BOARD','GEM','STAR_BOARD','BEIJING_BOARD')
+                 AND code_name IS NOT NULL
+                 AND btrim(code_name)<>''
+               ORDER BY source_symbol""",
+            (source_capture_id,),
+        )
+        rows = cursor.fetchall()
+    if not rows:
+        return {
+            "status": "NO_STORED_BASIC_NAMES",
+            "source_capture_id": source_capture_id,
+            "stored_name_count": 0,
+            "inserted_rows": 0,
+            "database_write_attempted": False,
+            "source_io_attempted": False,
+        }
+    names_payload = [
+        {"code": str(sym).lower(), "code_name": str(name).strip()}
+        for sym, name, _ in rows
+    ]
+    from datetime import timezone as _tz
+
+    captured_times = [ts for _, _, ts in rows if isinstance(ts, datetime)]
+    captured_at = max(captured_times) if captured_times else datetime.now(_tz.utc)
+    return persist_baostock_basic_names(
+        config,
+        source_capture_id=source_capture_id,
+        names=names_payload,
+        captured_at=captured_at,
+        allow_replace_same_capture=True,
+    )
+
+
 def persist_baostock_basic_names(
     config: Mapping[str, Any],
     *,
     source_capture_id: int,
     names: Sequence[Mapping[str, Any]],
     captured_at: datetime,
+    allow_replace_same_capture: bool = False,
 ) -> dict[str, Any]:
     """以同次BaoStock基本资料捕获替换当前code_name显示快照。"""
     if type(source_capture_id) is not int or source_capture_id <= 0:
@@ -4149,10 +4201,11 @@ def persist_baostock_basic_names(
                     "database_write_attempted": False,
                     "source_io_attempted": False,
                 }
-            raise BaoStockPriceFactsError(
-                "BASIC_NAMES_CAPTURE_CONFLICT",
-                "同一BaoStock基本资料捕获已保存不同code_name内容",
-            )
+            if not allow_replace_same_capture:
+                raise BaoStockPriceFactsError(
+                    "BASIC_NAMES_CAPTURE_CONFLICT",
+                    "同一BaoStock基本资料捕获已保存不同code_name内容",
+                )
         cursor.execute("DELETE FROM stock.source_symbol_display_names")
         insert_sql = """INSERT INTO stock.source_symbol_display_names
             (source_symbol,market,display_name,source_file,parser_contract,

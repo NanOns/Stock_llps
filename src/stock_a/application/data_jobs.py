@@ -1489,6 +1489,15 @@ def build_data_job_plan(
         "RPS_PULSE_GROUPS",
     ):
         required_raw_sessions.update(module_output_sessions.get(module, ()))
+    if "RPS_PULSE_GROUPS" in selected_research_modules:
+        official_through_cutoff = tuple(
+            session for session in all_sessions if session <= cutoff
+        )
+        for rps_day in module_output_sessions.get("RPS_PULSE_GROUPS", ()):
+            if rps_day in official_through_cutoff:
+                rps_idx = official_through_cutoff.index(rps_day)
+                if rps_idx > 0:
+                    required_raw_sessions.add(official_through_cutoff[rps_idx - 1])
     # C03：单选 CROSS_SECTION 时自动纳入最多 24 个官方会话预热（覆盖 rps20_delta3 = target - 23）
     if "CROSS_SECTION" in selected_base_modules:
         official_through_cutoff = tuple(
@@ -3701,6 +3710,7 @@ class DataJobCoordinator:
                     if (
                         tbl == "stock.source_baostock_stock_basic"
                         and univ_status["basic_complete"]
+                        and univ_status.get("display_names_complete", True)
                     ) or (
                         tbl == "stock.source_baostock_session_directory"
                         and (
@@ -3859,16 +3869,70 @@ class DataJobCoordinator:
                     status="NOT_STARTED",
                 )
         if "RPS_PULSE_GROUPS" in request["selected_modules"]:
+            from stock_a.storage.postgres.source_rps_pulse_groups import (
+                inspect_rps_pulse_groups_day_completeness,
+            )
+
             rps_days = plan.get("module_output_sessions", {}).get(
                 "RPS_PULSE_GROUPS", ()
             )
+            rps_cutoff = date.fromisoformat(plan["research_cutoff"])
+            _, _, _, rps_official = _load_calendar(rps_cutoff)
+            rps_pos = {d: i for i, d in enumerate(rps_official)}
+            upstream_pending_days: set[date] = {
+                u["target_session"]
+                for u in plan.get("stage_units", ())
+                if u.get("status") == "NOT_STARTED"
+                and u.get("stage_code")
+                in {
+                    "CORE_PROFILE",
+                    "CROSS_SECTION",
+                    "D0",
+                    "D1",
+                    "FOCUS_FORMAL",
+                    "FOCUS_RESEARCH_CONTEXT",
+                    "SECTOR_PULSE",
+                    "SECTOR_TRANSITION",
+                    "SOURCE_BAOSTOCK_PRICES",
+                    "SOURCE_SECTOR_MEMBERS",
+                }
+                and isinstance(u.get("target_session"), date)
+            }
+            ep_caps_plan = plan.get("endpoint_capture_ids_by_session") or {}
             for day_text in rps_days:
+                day_obj = date.fromisoformat(day_text)
+                prev_obj = (
+                    rps_official[rps_pos[day_obj] - 1]
+                    if day_obj in rps_pos and rps_pos[day_obj] > 0
+                    else None
+                )
+                rps_status = "NOT_STARTED"
+                upstream_dirty = day_obj in upstream_pending_days or (
+                    prev_obj is not None and prev_obj in upstream_pending_days
+                )
+                if request["operation"] == "FILL_MISSING" and not upstream_dirty:
+                    day_qfq_cap = (
+                        int(ep_caps_plan[day_text])
+                        if day_text in ep_caps_plan
+                        else None
+                    )
+                    try:
+                        rps_check = inspect_rps_pulse_groups_day_completeness(
+                            self.config,
+                            target_session=day_obj,
+                            research_cutoff=rps_cutoff,
+                            source_capture_id=day_qfq_cap,
+                        )
+                        if rps_check.get("is_complete"):
+                            rps_status = "NO_CHANGE"
+                    except Exception:  # noqa: BLE001 - 上游异常时交执行阶段按真实依赖处理。
+                        rps_status = "NOT_STARTED"
                 _unit(
                     plan["stage_units"],
                     stage="RPS_PULSE_GROUPS",
-                    target_session=date.fromisoformat(day_text),
+                    target_session=day_obj,
                     business_table="stock.source_rps_pulse_t0_change_facts",
-                    status="NOT_STARTED",
+                    status=rps_status,
                 )
         if "SECTOR_TRANSITION" in request["selected_modules"]:
             sector_source_will_generate = (
@@ -6285,6 +6349,7 @@ def _check_baostock_universe_complete(
     *,
     sessions: Sequence[date],
     cutoff: date | None = None,
+    exclude_job_id: UUID | None = None,
 ) -> dict[str, Any]:
     """按现役PG事实、来源捕获边界与完成证据独立核验BaoStock基本资料与逐日名录完整。"""
     from stock_a.storage.postgres import source_raw as _sr_univ
@@ -6334,14 +6399,15 @@ def _check_baostock_universe_complete(
                WHERE p.stage_code='SOURCE_BAOSTOCK_UNIVERSE'
                  AND p.business_table='stock.source_baostock_stock_basic'
                  AND p.target_session<=%s
+                 AND (%s::uuid IS NULL OR p.job_id<>%s::uuid)
                  AND NOT (
-                     p.status='NO_CHANGE'
+                     p.status IN ('NO_CHANGE', 'NOT_STARTED')
                      AND p.completed_at IS NULL
                      AND p.expected_rows IS NULL
                  )
                ORDER BY COALESCE(p.updated_at, j.updated_at) DESC, p.job_id DESC
                LIMIT 1""",
-            (effective_cutoff,),
+            (effective_cutoff, exclude_job_id, exclude_job_id),
         )
         basic_prog = cur.fetchone()
 
@@ -6495,8 +6561,43 @@ def _check_baostock_universe_complete(
                 basic_capture_id = int(b_cap_id)
                 basic_row_count = len(actual_basic_rows)
 
+    display_names_ok = False
+    if basic_ok and basic_capture_id is not None:
+        with _sr_univ._transaction(config, write=False, statement_timeout_ms=10000) as (
+            _,
+            dn_cur,
+            _,
+        ):
+            dn_cur.execute(
+                """SELECT source_symbol, btrim(code_name)
+                   FROM stock.source_baostock_stock_basic
+                   WHERE source_capture_id=%s
+                     AND security_type='STOCK'
+                     AND board IN ('MAIN_BOARD','GEM','STAR_BOARD','BEIJING_BOARD')
+                     AND code_name IS NOT NULL
+                     AND btrim(code_name)<>''
+                   ORDER BY source_symbol""",
+                (basic_capture_id,),
+            )
+            expected_names = {str(r[0]): str(r[1]) for r in dn_cur.fetchall()}
+            if not expected_names:
+                display_names_ok = True
+            else:
+                dn_cur.execute(
+                    """SELECT source_symbol, display_name, source_capture_id
+                       FROM stock.source_symbol_display_names
+                       ORDER BY source_symbol"""
+                )
+                stored_dn = dn_cur.fetchall()
+                stored_names = {str(r[0]): str(r[1]) for r in stored_dn}
+                stored_caps = {int(r[2]) for r in stored_dn if r[2] is not None}
+                display_names_ok = stored_names == expected_names and stored_caps == {
+                    basic_capture_id
+                }
+
     return {
         "basic_complete": basic_ok,
+        "display_names_complete": display_names_ok,
         "directory_complete": directory_ok,
         "directory_complete_by_day": directory_complete_by_day,
         "basic_capture_id": basic_capture_id,
@@ -6813,6 +6914,30 @@ def _execute_baostock_universe_stage(
         # 来源任务没有显式历史窗口时只取目标会话，不自行扩展预热范围。
         dir_sessions = (target_day,)
 
+    basic_unit = next(
+        (
+            u
+            for u in stage_units
+            if u["business_table"] == "stock.source_baostock_stock_basic"
+        ),
+        None,
+    )
+    dir_units = [
+        u
+        for u in stage_units
+        if u["business_table"] == "stock.source_baostock_session_directory"
+    ]
+    existing_univ_status = _check_baostock_universe_complete(
+        config, sessions=dir_sessions, cutoff=cutoff, exclude_job_id=job_id
+    )
+    basic_names_only_repair = (
+        basic_unit is not None
+        and plan.get("operation") == "FILL_MISSING"
+        and bool(existing_univ_status.get("basic_complete"))
+        and not bool(existing_univ_status.get("display_names_complete"))
+        and existing_univ_status.get("basic_capture_id") is not None
+    )
+
     transport = plan.get("_baostock_transport")
     all_universe_units = [
         u
@@ -6827,44 +6952,52 @@ def _execute_baostock_universe_stage(
         ),
         None,
     )
-    capture_id = (
-        reused_capture_id
-        if reused_capture_id is not None
-        else _allocate_baostock_aux_capture(
-            config,
-            job_id=job_id,
-            stage_kind="BAOSTOCK_UNIVERSE",
-            range_start_session=dir_sessions[0],
-            range_end_session=dir_sessions[-1],
-            requested_symbol_count=len(dir_sessions),
-            parser_contract="BAOSTOCK_UNIVERSE_BASIC_AND_DIRECTORY_R1",
+    if basic_names_only_repair and not dir_units:
+        capture_id = int(existing_univ_status["basic_capture_id"])
+    else:
+        capture_id = (
+            reused_capture_id
+            if reused_capture_id is not None
+            else _allocate_baostock_aux_capture(
+                config,
+                job_id=job_id,
+                stage_kind="BAOSTOCK_UNIVERSE",
+                range_start_session=dir_sessions[0],
+                range_end_session=dir_sessions[-1],
+                requested_symbol_count=len(dir_sessions),
+                parser_contract="BAOSTOCK_UNIVERSE_BASIC_AND_DIRECTORY_R1",
+            )
         )
-    )
     begin_callback(job_id=job_id, units=stage_units)
-    basic_unit = next(
-        (
-            u
-            for u in stage_units
-            if u["business_table"] == "stock.source_baostock_stock_basic"
-        ),
-        None,
-    )
-    dir_units = [
-        u
-        for u in stage_units
-        if u["business_table"] == "stock.source_baostock_session_directory"
-    ]
-
-    existing_univ_status = (
-        _check_baostock_universe_complete(config, sessions=dir_sessions, cutoff=cutoff)
-        if basic_unit is None or not dir_units
-        else None
-    )
     basic_write: dict[str, Any] | None = None
     basic_row_count: int | None = None
     basic_source_capture_id: int | None = None
 
-    if basic_unit is not None:
+    if basic_unit is not None and basic_names_only_repair:
+        from stock_a.storage.postgres import baostock_price_facts
+
+        reused_basic_cap = int(existing_univ_status["basic_capture_id"])
+        baostock_price_facts.sync_display_names_from_stored_basic(
+            dict(config), source_capture_id=reused_basic_cap
+        )
+        basic_row_count = int(existing_univ_status.get("basic_row_count") or 0)
+        basic_source_capture_id = reused_basic_cap
+        progress_callback(
+            job_id=job_id,
+            stage_code="SOURCE_BAOSTOCK_UNIVERSE",
+            target_session=target_day,
+            business_table="stock.source_baostock_stock_basic",
+            source_capture_id=reused_basic_cap,
+            profile_history_session_count=None,
+            d1_history_session_count=None,
+            expected_rows=basic_row_count,
+            inserted_rows=0,
+            quality_status="NON_PIT_OBSERVED_DISPLAY_NAMES_SYNCED",
+            no_change=False,
+            producer_version="BAOSTOCK_STOCK_BASIC_R1",
+            calendar_revision=plan.get("calendar_revision"),
+        )
+    elif basic_unit is not None:
         basic_res = query_stock_basic_catalog(
             config=config,
             transport=transport,
@@ -6950,6 +7083,7 @@ def _execute_baostock_universe_stage(
                 source_capture_id=capture_id,
                 names=universe_basic_names,
                 captured_at=datetime.now(timezone.utc),
+                allow_replace_same_capture=True,
             )
         progress_callback(
             job_id=job_id,
@@ -13127,7 +13261,9 @@ def _execute_shared_production_chain_impl(
             _CALCULATION_VERSION as RPS_PULSE_CALC_VERSION,
         )
 
-        _, _, cal_revision, _ = _load_calendar(cutoff)
+        _, _, cal_revision, official_sessions = _load_calendar(cutoff)
+        official_pos = {d: i for i, d in enumerate(official_sessions)}
+        ep_caps_map = plan.get("endpoint_capture_ids_by_session")
         rps_units = [
             unit
             for unit in plan.get("stage_units", ())
@@ -13138,20 +13274,52 @@ def _execute_shared_production_chain_impl(
             begin_callback(job_id=job_id, units=rps_units)
             for unit in rps_units:
                 day = unit["target_session"]
+                day_text = day.isoformat()
+                day_cap = _day_qfq_capture(day_text)
+                prev_day = (
+                    official_sessions[official_pos[day] - 1]
+                    if day in official_pos and official_pos[day] > 0
+                    else None
+                )
+                prev_cap = (
+                    int(ep_caps_map[prev_day.isoformat()])
+                    if prev_day is not None
+                    and isinstance(ep_caps_map, Mapping)
+                    and prev_day.isoformat() in ep_caps_map
+                    else None
+                )
                 try:
                     res = persist_source_rps_pulse_t0_groups_from_saved(
                         config,
                         target_session=day,
                         research_cutoff=cutoff,
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_cap,
+                        previous_source_capture_id=prev_cap,
                     )
+                    res_status = str(res.get("status") or "")
+                    if res_status not in {"PERSISTED", "LEGITIMATE_ZERO"}:
+                        raise DataJobError(
+                            str(
+                                res.get("reason_code")
+                                or "RPS_PULSE_GROUPS_UPSTREAM_INCOMPLETE"
+                            ),
+                            f"RPS×PULSE关系事实({day})上游输入未完成({res_status})，禁止按零行登记完成。",
+                            status=409,
+                        )
                     expected_rows = int(res.get("rows_expected", 0))
                     inserted_rows = int(res.get("rows_inserted_or_updated", 0))
+                    deleted_stale = int(res.get("deleted_stale_rows", 0))
+                    if res_status == "LEGITIMATE_ZERO" and expected_rows != 0:
+                        raise DataJobError(
+                            "RPS_PULSE_GROUPS_LEGITIMATE_ZERO_INVALID",
+                            f"RPS×PULSE合法零结果({day})预期行数不为0。",
+                            status=409,
+                        )
                     actual_rows = data_job_pg.read_business_table_count(
                         config,
                         business_table=unit["business_table"],
                         target_session=day,
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_cap,
                         calendar_revision=cal_revision,
                         producer_version=RPS_PULSE_CALC_VERSION,
                         research_cutoff=cutoff,
@@ -13162,18 +13330,27 @@ def _execute_shared_production_chain_impl(
                             f"RPS×PULSE关系事实({day})独立读回行数({actual_rows})与预期({expected_rows})不一致。",
                             status=409,
                         )
+                    quality_status = (
+                        "COMPLETE_RPS_PULSE_LEGITIMATE_ZERO"
+                        if res_status == "LEGITIMATE_ZERO"
+                        else "COMPLETE_RPS_PULSE_CROSS_TRANSACTION_READBACK"
+                    )
                     progress_callback(
                         job_id=job_id,
                         stage_code="RPS_PULSE_GROUPS",
                         target_session=day,
                         business_table=unit["business_table"],
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_cap,
                         profile_history_session_count=None,
                         d1_history_session_count=None,
                         expected_rows=expected_rows,
                         inserted_rows=inserted_rows,
-                        quality_status="COMPLETE_RPS_PULSE_CROSS_TRANSACTION_READBACK",
-                        no_change=(inserted_rows == 0),
+                        quality_status=quality_status,
+                        no_change=(
+                            res_status == "PERSISTED"
+                            and inserted_rows == 0
+                            and deleted_stale == 0
+                        ),
                         producer_version=RPS_PULSE_CALC_VERSION,
                         calendar_revision=cal_revision,
                     )

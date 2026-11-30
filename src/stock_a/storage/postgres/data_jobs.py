@@ -2236,6 +2236,59 @@ def _forward_path_cleanup_details(
     }
 
 
+def _select_deletable_d1_anchors_in_cursor(
+    cursor: Any,
+    *,
+    target_sessions: Sequence[date],
+    exclude_formal_admission_sessions: Sequence[date] = (),
+) -> list[tuple[int, date]]:
+    """预览与执行共用的可删 D1 锚选择：仅删创建日命中、删后无剩余观察且无真实后继引用的锚。"""
+    sessions = sorted({day for day in target_sessions if type(day) is date})
+    if not sessions:
+        return []
+    excl_fa = sorted(
+        {day for day in exclude_formal_admission_sessions if type(day) is date}
+    )
+    cursor.execute(
+        """SELECT a.id, a.created_session
+           FROM stock.source_d1_anchors a
+           WHERE a.created_session = ANY(%s::date[])
+             AND NOT EXISTS (
+                 SELECT 1 FROM stock.source_d1_anchor_day_observations o
+                 WHERE o.anchor_id = a.id
+                   AND NOT (o.target_session = ANY(%s::date[]))
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM stock.d2_episodes e
+                 WHERE e.linked_anchor_id = a.anchor_uid
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM stock.formal_focus_episode_day_facts f
+                 WHERE f.linked_anchor_id = a.anchor_uid
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM stock.formal_research_observations ro
+                 WHERE ro.linked_anchor_id = a.anchor_uid
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM stock.formal_cohort_event_subrows cs
+                 WHERE cs.linked_anchor_id = a.anchor_uid
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM stock.d0_parent_scenario_detail_facts dp
+                 WHERE dp.linked_anchor_id = a.anchor_uid
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM stock.source_d0_formal_admission_day_facts fa
+                 WHERE fa.linked_anchor_id = a.anchor_uid
+                   AND NOT (fa.target_session = ANY(%s::date[]))
+             )
+           ORDER BY a.created_session, a.id""",
+        (sessions, sessions, excl_fa),
+    )
+    return [(int(row[0]), row[1]) for row in cursor.fetchall()]
+
+
 def _cross_section_cleanup_details(
     cursor: Any,
     *,
@@ -2243,9 +2296,7 @@ def _cross_section_cleanup_details(
     source_capture_id: int | None = None,
     cutoff: date,
 ) -> dict[str, Any]:
-    """一次解析横截面直接后继和其R4实际历史窗口覆盖的D1链（按日期与父子数字ID，不限同捕获）。"""
-    from stock_a.storage.postgres.research_day_facts import _D1_PRODUCER_VERSION_7
-
+    """一次解析横截面直接后继和其实际历史窗口覆盖的D1链（按日期与父子数字ID，不限同捕获/旧版本常量）。"""
     selected = tuple(sorted(set(target_sessions)))
     cursor.execute(
         """WITH RECURSIVE scope AS (
@@ -2259,8 +2310,7 @@ def _cross_section_cleanup_details(
                       d.d1_history_session_count,d.calendar_revision,
                       d.history_window_start
                FROM stock.source_d1_structure_day_facts d
-               WHERE d.producer_version=%s
-                 AND d.target_session<=%s
+               WHERE d.target_session<=%s
                  AND EXISTS (
                      SELECT 1 FROM scope s
                      WHERE d.history_window_start<=s.target_session
@@ -2436,7 +2486,6 @@ def _cross_section_cleanup_details(
                        FROM affected_fep_baselines),ARRAY[]::bigint[])""",
         (
             list(selected),
-            _D1_PRODUCER_VERSION_7,
             cutoff,
             cutoff,
             list(selected),
@@ -2476,6 +2525,33 @@ def _cross_section_cleanup_details(
         "d1_structure_ids",
         "observation_segment_ids",
     )
+    d1_structure_ids = tuple(row[22] or ())
+    profile_sessions = tuple(row[15] or ())
+    d1_anchor_obs_count = 0
+    d1_anchors_count = 0
+    if d1_structure_ids:
+        cursor.execute(
+            """SELECT DISTINCT target_session
+               FROM stock.source_d1_structure_day_facts
+               WHERE id = ANY(%s::bigint[])
+               ORDER BY target_session""",
+            (list(d1_structure_ids),),
+        )
+        affected_d1_sessions = [r[0] for r in cursor.fetchall() if r[0] is not None]
+        if affected_d1_sessions:
+            cursor.execute(
+                """SELECT count(*)
+                   FROM stock.source_d1_anchor_day_observations
+                   WHERE target_session = ANY(%s::date[])""",
+                (affected_d1_sessions,),
+            )
+            d1_anchor_obs_count = int(cursor.fetchone()[0] or 0)
+            deletable_anchors = _select_deletable_d1_anchors_in_cursor(
+                cursor,
+                target_sessions=affected_d1_sessions,
+                exclude_formal_admission_sessions=profile_sessions,
+            )
+            d1_anchors_count = len(deletable_anchors)
     return {
         "dependent_rows": {
             **{table: int(row[index]) for index, table in enumerate(table_names[:12])},
@@ -2483,6 +2559,8 @@ def _cross_section_cleanup_details(
                 table: int(row[12 + index])
                 for index, table in enumerate(table_names[12:])
             },
+            "stock.source_d1_anchor_day_observations": d1_anchor_obs_count,
+            "stock.source_d1_anchors": d1_anchors_count,
         },
         **{name: tuple(row[14 + index] or ()) for index, name in enumerate(id_names)},
         "fep_baseline_ids": tuple(row[24] or ()),
@@ -3262,6 +3340,24 @@ def _cleanup_version_rows(
             (list(target_sessions), cutoff),
         )
         rows = cursor.fetchall()
+        d1_all_sessions = [row[0] for row in rows if row[0] is not None]
+        obs_count_by_day: dict[date, int] = {}
+        anchor_count_by_day: dict[date, int] = {}
+        if d1_all_sessions:
+            cursor.execute(
+                """SELECT target_session, count(*)::integer
+                   FROM stock.source_d1_anchor_day_observations
+                   WHERE target_session = ANY(%s::date[])
+                   GROUP BY target_session""",
+                (d1_all_sessions,),
+            )
+            obs_count_by_day = {r[0]: int(r[1]) for r in cursor.fetchall()}
+            for _aid, created_day in _select_deletable_d1_anchors_in_cursor(
+                cursor, target_sessions=d1_all_sessions
+            ):
+                anchor_count_by_day[created_day] = (
+                    anchor_count_by_day.get(created_day, 0) + 1
+                )
         versions = []
         for row in rows:
             target_session = row[0]
@@ -3316,6 +3412,12 @@ def _cleanup_version_rows(
                     "dependent_rows": {
                         "stock.source_rule_evaluations": rule_rows,
                         "stock.source_research_enrollments": enrollment_rows,
+                        "stock.source_d1_anchor_day_observations": obs_count_by_day.get(
+                            target_session, 0
+                        ),
+                        "stock.source_d1_anchors": anchor_count_by_day.get(
+                            target_session, 0
+                        ),
                     },
                     "dependent_target_sessions": [],
                     "blocking_dependent_target_sessions": later_sessions,
@@ -6300,19 +6402,6 @@ def clear_derived_module(
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_d1_anchor_day_observations"
                 ] += cursor.rowcount
-                cursor.execute(
-                    """DELETE FROM stock.source_d1_anchors a
-                       WHERE a.created_session=%s
-                         AND NOT EXISTS (
-                             SELECT 1 FROM stock.source_d1_anchor_day_observations o
-                             WHERE o.anchor_id=a.id
-                         )""",
-                    (target_session,),
-                )
-                deleted_rows["stock.source_d1_anchors"] += cursor.rowcount
-                deleted_by_session[target_session.isoformat()][
-                    "stock.source_d1_anchors"
-                ] += cursor.rowcount
             elif module_code == "MARKET_PARTICIPATION":
                 cursor.execute(
                     """DELETE FROM stock.source_market_participation_unknown_reasons r
@@ -7264,18 +7353,18 @@ def clear_derived_module(
                     record_deletion(
                         "stock.source_d1_anchor_day_observations", 1, row[0]
                     )
-                cursor.execute(
-                    """DELETE FROM stock.source_d1_anchors a
-                       WHERE a.created_session=ANY(%s::date[])
-                         AND NOT EXISTS (
-                             SELECT 1 FROM stock.source_d1_anchor_day_observations o
-                             WHERE o.anchor_id=a.id
-                         )
-                       RETURNING created_session""",
-                    (d1_session_list,),
+                deletable_d1_anchors = _select_deletable_d1_anchors_in_cursor(
+                    cursor, target_sessions=d1_session_list
                 )
-                for row in cursor.fetchall():
-                    record_deletion("stock.source_d1_anchors", 1, row[0])
+                if deletable_d1_anchors:
+                    cursor.execute(
+                        """DELETE FROM stock.source_d1_anchors
+                           WHERE id=ANY(%s::bigint[])
+                           RETURNING created_session""",
+                        ([aid for aid, _ in deletable_d1_anchors],),
+                    )
+                    for row in cursor.fetchall():
+                        record_deletion("stock.source_d1_anchors", 1, row[0])
 
             cursor.execute(
                 """DELETE FROM stock.source_pool_seed_day_facts
@@ -7304,6 +7393,30 @@ def clear_derived_module(
                 )
                 for row in cursor.fetchall():
                     record_deletion("stock.source_symbol_price_profiles", 1, row[0])
+
+        if module_code == "D1" and preview["versions"]:
+            d1_cleared_sessions = [
+                date.fromisoformat(v["target_session"])
+                for v in preview["versions"]
+                if v.get("target_session")
+            ]
+            deletable_d1_anchors = _select_deletable_d1_anchors_in_cursor(
+                cursor, target_sessions=d1_cleared_sessions
+            )
+            if deletable_d1_anchors:
+                cursor.execute(
+                    """DELETE FROM stock.source_d1_anchors
+                       WHERE id=ANY(%s::bigint[])
+                       RETURNING created_session""",
+                    ([aid for aid, _ in deletable_d1_anchors],),
+                )
+                for row in cursor.fetchall():
+                    deleted_rows["stock.source_d1_anchors"] += 1
+                    if row[0] is not None:
+                        deleted_by_session.setdefault(
+                            row[0].isoformat(),
+                            {table: 0 for table in cleanup_count_tables},
+                        )["stock.source_d1_anchors"] += 1
 
         expected_counts = {
             table: int(preview.get("affected_rows_by_table", {}).get(table, 0))

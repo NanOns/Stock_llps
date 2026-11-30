@@ -6423,6 +6423,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     else server_cutoff
                 )
                 _require_research_cutoff(max_t0, server_cutoff)
+                if t0 is not None and t0 > max_t0:
+                    raise PreviewHttpError(
+                        400,
+                        "FORMAL_OBSERVATIONS_DATE_RANGE_INVALID",
+                        f"T0交易日({t0.isoformat()})晚于回看截止日({max_t0.isoformat()})，禁止提前读取未来事实",
+                    )
                 result = read_formal_observations(
                     self.preview_server.state.config,
                     t0_session=t0,

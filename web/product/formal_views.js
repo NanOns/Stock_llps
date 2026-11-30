@@ -1196,7 +1196,14 @@ export function createFormalViewsController({
         .filter(Boolean)
         .join(" · ");
 
-      statusEl.textContent = `正式观察（${scopeLabel}）：${status} · 共 ${total} 条（NON_PIT 事后观察）。`;
+      const incompleteScopes = Array.isArray(data.incomplete_scopes)
+        ? data.incomplete_scopes
+        : [];
+      const incompleteNote =
+        status === "INCOMPLETE" && incompleteScopes.length
+          ? ` · 未完成范围 ${incompleteScopes.length} 项（仅展示已完成规则观察）`
+          : "";
+      statusEl.textContent = `正式观察（${scopeLabel}）：${status}${incompleteNote} · 共 ${total} 条（NON_PIT 事后观察）。`;
       root.replaceChildren();
       if (!rows.length) {
         root.append(
