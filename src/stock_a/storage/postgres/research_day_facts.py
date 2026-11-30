@@ -1823,6 +1823,15 @@ def read_source_research_day(
             "results": [],
             "reason": reason,
             "integrity_details": details,
+            "r04_formal_summary": _read_r04_formal_summary_readonly(
+                config,
+                target_session=target_session,
+                selected_symbols=(symbol,) if symbol else (),
+                priority_page=priority_page,
+                priority_page_size=priority_page_size,
+                priority_status_filter=priority_status_filter,
+                symbol_filter=symbol,
+            ),
         }
 
     with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
@@ -1843,6 +1852,15 @@ def read_source_research_day(
                 "d1_history_session_count": d1_history_session_count,
                 "results": [],
                 "reason": "R06事实迁移尚未应用",
+                "r04_formal_summary": _read_r04_formal_summary_readonly(
+                    config,
+                    target_session=target_session,
+                    selected_symbols=(symbol,) if symbol else (),
+                    priority_page=priority_page,
+                    priority_page_size=priority_page_size,
+                    priority_status_filter=priority_status_filter,
+                    symbol_filter=symbol,
+                ),
             }
         cursor.execute(
             "SELECT DISTINCT target_capture_id, d1_history_session_count, "
@@ -2622,9 +2640,7 @@ def _read_r04_formal_summary_readonly(
             ),
             "session_date": target_session.isoformat(),
         }
-    target_entity = symbol_filter or (
-        selected_symbols[0] if len(selected_symbols) == 1 else None
-    )
+    target_entity = symbol_filter or None
     primaries = read_d2_primary_projections(
         config,
         session_date=target_session,
@@ -2646,14 +2662,23 @@ def _read_r04_formal_summary_readonly(
     radar_nm = read_stock_radar_and_near_miss(
         config, session_date=target_session, source_symbol=target_entity
     )
-    selected_set = set(selected_symbols)
+    priority_symbols = {
+        str(item["source_symbol"])
+        for item in priority_page_data.get("items", ())
+        if isinstance(item, Mapping) and item.get("source_symbol")
+    }
+    if target_entity is not None:
+        projection_set = {target_entity}
+    else:
+        projection_set = set(selected_symbols) | priority_symbols
     return {
         "status": "AVAILABLE",
         "session_date": target_session.isoformat(),
+        "scope": "SINGLE_SYMBOL" if target_entity is not None else "FULL_MARKET",
         "d2_primary_by_symbol": {
             row["entity_id"]: row
             for row in primaries
-            if not selected_set or row["entity_id"] in selected_set
+            if not projection_set or row["entity_id"] in projection_set
         },
         "stock_risk_summary": {
             "total": risk_summary["total"],
@@ -2663,7 +2688,7 @@ def _read_r04_formal_summary_readonly(
             "by_symbol": {
                 row["source_symbol"]: row
                 for row in risk_summary["items"]
-                if not selected_set or row["source_symbol"] in selected_set
+                if not projection_set or row["source_symbol"] in projection_set
             },
         },
         "stock_priority": priority_page_data,

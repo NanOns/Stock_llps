@@ -159,32 +159,46 @@ def run_source_sector_pulse_followup_day(
         target_capture_ids=resolved_target_capture_ids or None,
     )
     t0_source = context.get("t0_source_version")
+    t0_coords = (
+        set(t0_source.get("price_coordinates", ()))
+        if isinstance(t0_source, Mapping)
+        else set()
+    )
     if (
         not isinstance(t0_source, Mapping)
         or t0_source.get("source_capture_id") != source_capture_id
-        or set(t0_source.get("price_coordinates", ()))
-        != {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
+        or "FORWARD_ADJUSTED" not in t0_coords
+        or not t0_coords.issubset({"RAW_UNADJUSTED", "FORWARD_ADJUSTED"})
         or t0_source.get("source_time_quality") != "NON_PIT_OBSERVED"
         or t0_source.get("source_clock_role") != "BAOSTOCK_QUERY_CAPTURED_NON_PIT"
         or t0_source.get("source_available_at") is not None
     ):
         raise SourceSectorPulseFollowupError(
             "PULSE_FOLLOWUP_T0_CAPTURE_INVALID",
-            "T0 PULSE来源不是完整、成对且NON_PIT的BaoStock捕获",
+            "T0 PULSE来源不是包含合法QFQ且NON_PIT的BaoStock捕获",
         )
     for horizon, version in context.get("target_source_versions", {}).items():
+        target_coords = (
+            set(version.get("price_coordinates", ()))
+            if isinstance(version, Mapping)
+            else set()
+        )
         if (
-            horizon in resolved_target_capture_ids
-            and version.get("source_capture_id") != resolved_target_capture_ids[horizon]
-            or set(version.get("price_coordinates", ()))
-            != {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
+            not isinstance(version, Mapping)
+            or (
+                horizon in resolved_target_capture_ids
+                and version.get("source_capture_id")
+                != resolved_target_capture_ids[horizon]
+            )
+            or "FORWARD_ADJUSTED" not in target_coords
+            or not target_coords.issubset({"RAW_UNADJUSTED", "FORWARD_ADJUSTED"})
             or version.get("source_time_quality") != "NON_PIT_OBSERVED"
             or version.get("source_clock_role") != "BAOSTOCK_QUERY_CAPTURED_NON_PIT"
             or version.get("source_available_at") is not None
         ):
             raise SourceSectorPulseFollowupError(
                 "PULSE_FOLLOWUP_TARGET_CAPTURE_INVALID",
-                f"{horizon}会话未绑定本批成对NON_PIT BaoStock捕获",
+                f"{horizon}会话未绑定包含合法QFQ且NON_PIT的BaoStock捕获",
             )
     pulse_states = Counter(row["pulse_state"] for row in context["pulse_rows"])
     outcomes: list[dict[str, Any]] = []

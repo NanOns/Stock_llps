@@ -2738,6 +2738,116 @@ def read_formal_cohort_observation_manifest(
         }
 
 
+def _formal_cohort_completed_rules_in_cursor(
+    cursor: Any,
+    *,
+    target_session: date,
+    rule_id: str | None = None,
+    time_lane: str = "H",
+) -> tuple[str, str | None, list[str], dict[str, str]]:
+    """按规则切片逐一判定完成态，返回 (overall_status, reason, completed_rules, incomplete_rules)。"""
+    rules = (rule_id,) if rule_id is not None else ALL_FORMAL_COHORT_RULES
+    if any(item not in ALL_FORMAL_COHORT_RULES for item in rules):
+        return (
+            "NOT_COMPUTED",
+            "FORMAL_COHORT_RULE_UNKNOWN",
+            [],
+            {item: "FORMAL_COHORT_RULE_UNKNOWN" for item in rules},
+        )
+    cursor.execute(
+        """SELECT DISTINCT ON (p.stage_code,p.business_table)
+                  p.stage_code,p.business_table,p.status,p.expected_rows,
+                  p.verified_rows,p.completed_at
+           FROM stock.data_job_progress p
+           JOIN stock.data_jobs j ON j.job_id=p.job_id
+           WHERE p.target_session=%s
+             AND p.business_table=ANY(%s::text[])
+             AND p.stage_code LIKE 'FORMAL_COHORT:%%'
+             AND NOT (p.status='NO_CHANGE' AND p.completed_at IS NULL
+                      AND p.expected_rows IS NULL)
+           ORDER BY p.stage_code,p.business_table,
+                    COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC""",
+        (target_session, list(_FORMAL_COHORT_PROGRESS_TABLES)),
+    )
+    progress_by_rule_table: dict[tuple[str, str], tuple[Any, ...]] = {}
+    for (
+        stage_code,
+        table,
+        status,
+        expected,
+        verified,
+        completed_at,
+    ) in cursor.fetchall():
+        if not isinstance(stage_code, str) or not stage_code.startswith(
+            "FORMAL_COHORT:"
+        ):
+            continue
+        selected_rule = stage_code.removeprefix("FORMAL_COHORT:")
+        if selected_rule in rules:
+            progress_by_rule_table[(selected_rule, str(table))] = (
+                status,
+                expected,
+                verified,
+                completed_at,
+            )
+    if not progress_by_rule_table:
+        return (
+            "NOT_COMPUTED",
+            "FORMAL_COHORT_NOT_COMPUTED",
+            [],
+            {item: "FORMAL_COHORT_NOT_COMPUTED" for item in rules},
+        )
+    completed_rules: list[str] = []
+    incomplete_rules: dict[str, str] = {}
+    for selected_rule in rules:
+        rule_reason: str | None = None
+        for table in _FORMAL_COHORT_PROGRESS_TABLES:
+            entry = progress_by_rule_table.get((selected_rule, table))
+            if entry is None:
+                rule_reason = "FORMAL_COHORT_PROGRESS_MISSING"
+                break
+            status, expected, verified, completed_at = entry
+            if (
+                status not in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+                or expected is None
+                or verified is None
+                or completed_at is None
+                or int(expected) != int(verified)
+            ):
+                rule_reason = "FORMAL_COHORT_PROGRESS_NOT_COMPLETE"
+                break
+            if table == "stock.formal_cohort_evaluations":
+                cursor.execute(
+                    """SELECT count(*) FROM stock.formal_cohort_evaluations
+                       WHERE target_session=%s AND rule_id=%s""",
+                    (target_session, selected_rule),
+                )
+            elif table == "stock.formal_cohort_event_subrows":
+                cursor.execute(
+                    """SELECT count(*) FROM stock.formal_cohort_event_subrows
+                       WHERE target_session=%s AND rule_id=%s""",
+                    (target_session, selected_rule),
+                )
+            else:
+                cursor.execute(
+                    """SELECT count(*) FROM stock.formal_research_observations
+                       WHERE t0_session=%s AND rule_id=%s AND time_lane=%s""",
+                    (target_session, selected_rule, time_lane),
+                )
+            actual = int(cursor.fetchone()[0] or 0)
+            if actual != int(expected):
+                rule_reason = "FORMAL_COHORT_FACT_COUNT_MISMATCH"
+                break
+        if rule_reason is None:
+            completed_rules.append(selected_rule)
+        else:
+            incomplete_rules[selected_rule] = rule_reason
+    if not incomplete_rules:
+        return "AVAILABLE", None, completed_rules, {}
+    first_reason = next(iter(incomplete_rules.values()))
+    return "INCOMPLETE", first_reason, completed_rules, incomplete_rules
+
+
 def read_formal_cohort_summary(
     config: Mapping[str, Any],
     *,
@@ -2745,7 +2855,7 @@ def read_formal_cohort_summary(
     rule_id: str | None = None,
     entity_type: str | None = None,
 ) -> dict[str, Any]:
-    """只读查询 13 类正式 Cohort 评价汇总（区分 MATCH/NO_MATCH/UNKNOWN 及隔离未映射分母）。"""
+    """只读查询 13 类正式 Cohort 评价汇总（区分 MATCH/NO_MATCH/UNKNOWN 及隔离未映射分母；未完成规则仅局部展示已完成规则）。"""
     if rule_id is not None and rule_id not in ALL_FORMAL_COHORT_RULES:
         raise ValueError(f"正式Cohort规则枚举无效：{rule_id}")
     if entity_type is not None and entity_type not in {"STOCK", "SECTOR"}:
@@ -2755,21 +2865,28 @@ def read_formal_cohort_summary(
         cursor,
         _,
     ):
-        output_status, output_reason = _formal_cohort_output_status_in_cursor(
+        (
+            output_status,
+            output_reason,
+            completed_rules,
+            incomplete_rules,
+        ) = _formal_cohort_completed_rules_in_cursor(
             cursor, target_session=target_session, rule_id=rule_id
         )
-        if output_status == "NOT_COMPUTED":
+        if output_status == "NOT_COMPUTED" or not completed_rules:
             return {
                 "status": output_status,
                 "reason_code": output_reason,
                 "target_session": target_session.isoformat(),
+                "total_rule_count": len(ALL_FORMAL_COHORT_RULES)
+                if rule_id is None
+                else 1,
+                "completed_rules": completed_rules,
+                "incomplete_rules": incomplete_rules,
                 "rules": [],
             }
-        where = ["target_session=%s"]
-        params: list[Any] = [target_session]
-        if rule_id is not None:
-            where.append("rule_id=%s")
-            params.append(rule_id)
+        where = ["target_session=%s", "rule_id=ANY(%s::text[])"]
+        params: list[Any] = [target_session, completed_rules]
         if entity_type is not None:
             where.append("entity_type=%s")
             params.append(entity_type)
@@ -2813,7 +2930,11 @@ def read_formal_cohort_summary(
                 entry["excluded_count"] += c_int
         return {
             "status": output_status,
+            "reason_code": output_reason,
             "target_session": target_session.isoformat(),
+            "total_rule_count": len(ALL_FORMAL_COHORT_RULES) if rule_id is None else 1,
+            "completed_rules": completed_rules,
+            "incomplete_rules": incomplete_rules,
             "rules": list(by_rule.values()),
         }
 
@@ -2945,40 +3066,63 @@ def read_formal_cohort_members(
 def read_formal_observations(
     config: Mapping[str, Any],
     *,
-    t0_session: date,
+    t0_session: date | None = None,
     rule_id: str | None = None,
     time_lane: str | None = None,
     entity_id: str | None = None,
+    episode_id: str | None = None,
+    max_t0_session: date | None = None,
     offset: int = 0,
     limit: int = 50,
 ) -> dict[str, Any]:
-    """只读查询冻结 T0 观察与登记明细（含父子重入、左截断、暂停、退出与冻结特征）。"""
+    """只读查询冻结 T0 观察与登记明细（含父子重入、左截断、暂停、退出与冻结特征；支持精确 episode_id 导航）。"""
     if offset < 0 or not 1 <= limit <= 100:
         raise ValueError("正式观察分页参数无效")
     if time_lane is not None and time_lane not in {"H", "L", "LATE"}:
         raise ValueError("正式观察time_lane必须为H/L/LATE")
+    if t0_session is None and not episode_id:
+        raise ValueError("正式观察查询须提供t0_session或episode_id")
     with _transaction(config, write=False, statement_timeout_ms=15000) as (
         _,
         cursor,
         _,
     ):
-        output_status, output_reason = _formal_cohort_output_status_in_cursor(
-            cursor, target_session=t0_session, rule_id=rule_id
-        )
-        if output_status == "NOT_COMPUTED":
-            return {
-                "status": output_status,
-                "reason_code": output_reason,
-                "t0_session": t0_session.isoformat(),
-                "total": 0,
-                "items": [],
-                "page": {"offset": offset, "limit": limit, "next_offset": None},
-            }
-        where = ["t0_session=%s"]
-        params: list[Any] = [t0_session]
-        if rule_id is not None:
-            where.append("rule_id=%s")
-            params.append(rule_id)
+        completed_rules: list[str] | None = None
+        if t0_session is not None:
+            (
+                output_status,
+                output_reason,
+                completed_rules,
+                _incomplete_rules,
+            ) = _formal_cohort_completed_rules_in_cursor(
+                cursor, target_session=t0_session, rule_id=rule_id
+            )
+            if output_status == "NOT_COMPUTED" or not completed_rules:
+                return {
+                    "status": output_status,
+                    "reason_code": output_reason,
+                    "t0_session": t0_session.isoformat(),
+                    "episode_id": episode_id,
+                    "total": 0,
+                    "items": [],
+                    "page": {"offset": offset, "limit": limit, "next_offset": None},
+                }
+            where = ["t0_session=%s", "rule_id=ANY(%s::text[])"]
+            params: list[Any] = [t0_session, completed_rules]
+        else:
+            output_status = "AVAILABLE"
+            output_reason = None
+            where = ["episode_id=%s"]
+            params = [episode_id]
+            if max_t0_session is not None:
+                where.append("t0_session<=%s")
+                params.append(max_t0_session)
+            if rule_id is not None:
+                where.append("rule_id=%s")
+                params.append(rule_id)
+        if t0_session is not None and episode_id is not None:
+            where.append("episode_id=%s")
+            params.append(episode_id)
         if time_lane is not None:
             where.append("time_lane=%s")
             params.append(time_lane)
@@ -2992,7 +3136,7 @@ def read_formal_observations(
         )
         total = int(cursor.fetchone()[0] or 0)
         cursor.execute(
-            f"""SELECT id, time_lane, rule_id, entity_type, entity_id, observation_sub_key,
+            f"""SELECT id, t0_session, time_lane, rule_id, entity_type, entity_id, observation_sub_key,
                        source_symbol, enrollment_kind, parent_observation_id, episode_id,
                        event_id, linked_anchor_id, t0_p0_numerator, t0_p0_denominator,
                        t0_qfq_coordinate_id, t0_industry_id, t0_board_type, t0_is_st,
@@ -3005,59 +3149,59 @@ def read_formal_observations(
                        t0_failure_level_quality
                 FROM stock.formal_research_observations
                 WHERE {where_sql}
-                ORDER BY rule_id, entity_type, entity_id, observation_sub_key
+                ORDER BY t0_session DESC, rule_id, entity_type, entity_id, observation_sub_key
                 LIMIT %s OFFSET %s""",
             (*params, limit, offset),
         )
         items = [
             {
                 "observation_id": int(r[0]),
-                "t0_session": t0_session.isoformat(),
-                "time_lane": r[1],
-                "rule_id": r[2],
-                "entity_type": r[3],
-                "entity_id": r[4],
-                "observation_sub_key": r[5],
-                "source_symbol": r[6],
-                "enrollment_kind": r[7],
-                "parent_observation_id": int(r[8]) if r[8] is not None else None,
-                "episode_id": r[9],
-                "event_id": r[10],
-                "linked_anchor_id": r[11],
+                "t0_session": r[1].isoformat() if isinstance(r[1], date) else str(r[1]),
+                "time_lane": r[2],
+                "rule_id": r[3],
+                "entity_type": r[4],
+                "entity_id": r[5],
+                "observation_sub_key": r[6],
+                "source_symbol": r[7],
+                "enrollment_kind": r[8],
+                "parent_observation_id": int(r[9]) if r[9] is not None else None,
+                "episode_id": r[10],
+                "event_id": r[11],
+                "linked_anchor_id": r[12],
                 "t0_p0": (
-                    {"numerator": str(r[12]), "denominator": str(r[13])}
-                    if r[12] is not None and r[13] is not None
+                    {"numerator": str(r[13]), "denominator": str(r[14])}
+                    if r[13] is not None and r[14] is not None
                     else None
                 ),
-                "t0_qfq_coordinate_id": r[14],
-                "t0_industry_id": r[15],
-                "t0_board_type": r[16],
-                "t0_is_st": r[17],
-                "t0_safety_gate_passed": r[18],
-                "source_available_at": r[19].isoformat() if r[19] else None,
-                "first_captured_at": r[20].isoformat() if r[20] else None,
-                "reason_codes": list(r[21] or ()),
+                "t0_qfq_coordinate_id": r[15],
+                "t0_industry_id": r[16],
+                "t0_board_type": r[17],
+                "t0_is_st": r[18],
+                "t0_safety_gate_passed": r[19],
+                "source_available_at": r[20].isoformat() if r[20] else None,
+                "first_captured_at": r[21].isoformat() if r[21] else None,
+                "reason_codes": list(r[22] or ()),
                 "quality": {
-                    "p0": r[22],
-                    "qfq_coordinate": r[23],
-                    "rps20": r[24],
-                    "pos60": r[25],
-                    "amount20": r[26],
-                    "industry": r[27],
-                    "safety_gate": r[28],
-                    "identity": r[29],
-                    "board": r[30],
-                    "is_st": r[31],
-                    "failure_level": r[35],
+                    "p0": r[23],
+                    "qfq_coordinate": r[24],
+                    "rps20": r[25],
+                    "pos60": r[26],
+                    "amount20": r[27],
+                    "industry": r[28],
+                    "safety_gate": r[29],
+                    "identity": r[30],
+                    "board": r[31],
+                    "is_st": r[32],
+                    "failure_level": r[36],
                 },
                 "t0_failure_level": (
                     {
-                        "numerator": str(r[32]),
-                        "denominator": str(r[33]),
-                        "coordinate": r[34],
-                        "quality": r[35],
+                        "numerator": str(r[33]),
+                        "denominator": str(r[34]),
+                        "coordinate": r[35],
+                        "quality": r[36],
                     }
-                    if r[32] is not None and r[33] is not None
+                    if r[33] is not None and r[34] is not None
                     else None
                 ),
             }
@@ -3066,7 +3210,8 @@ def read_formal_observations(
     return {
         "status": output_status,
         "reason_code": output_reason,
-        "t0_session": t0_session.isoformat(),
+        "t0_session": t0_session.isoformat() if t0_session is not None else None,
+        "episode_id": episode_id,
         "total": total,
         "items": items,
         "page": {

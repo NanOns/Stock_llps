@@ -1433,7 +1433,17 @@ def read_enrollments_for_symbols(
                     "price_coordinate": coordinate,
                 }
             )
-        if rule_scope is not None:
+        _required_rule_scope_keys = (
+            "rule_version",
+            "profile_revision",
+            "history_session_count",
+            "d1_history_session_count",
+            "event_window_start",
+            "calendar_revision",
+        )
+        if isinstance(rule_scope, Mapping) and all(
+            rule_scope.get(k) is not None for k in _required_rule_scope_keys
+        ):
             cursor.execute(
                 """SELECT r.source_symbol,e.id,e.enrollment_kind,e.reason_code,
                           e.parent_enrollment_id,r.id,
@@ -2043,7 +2053,7 @@ def _enrollment_forward_paths(
     _, _, official_revision_chain, _ = _load_calendar(cutoff)
     result = []
     for horizon in (1, 3, 5, 10, 20):
-        due_session = due_by_horizon[horizon]
+        due_session = due_by_horizon.get(horizon)
         item: dict[str, Any] = {
             "horizon": horizon,
             "due_session": due_session.isoformat() if due_session else None,

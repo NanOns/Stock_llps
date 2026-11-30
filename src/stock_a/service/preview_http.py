@@ -6395,23 +6395,42 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     self.path,
                     {
                         "t0_session",
+                        "as_of_date",
                         "rule_id",
                         "time_lane",
                         "entity_id",
+                        "episode_id",
                         "offset",
                         "limit",
                     },
                 )
-                if "t0_session" not in values:
-                    raise PreviewHttpError(400, "QUERY_REQUIRED", "须提供T0交易日")
-                t0 = _iso_date(values["t0_session"])
-                _require_research_cutoff(t0, self.preview_server.state.research_cutoff)
+                episode_id = values.get("episode_id") or None
+                if "t0_session" not in values and not episode_id:
+                    raise PreviewHttpError(
+                        400, "QUERY_REQUIRED", "须提供T0交易日或episode_id"
+                    )
+                server_cutoff = self.preview_server.state.research_cutoff
+                t0 = (
+                    _iso_date(values["t0_session"])
+                    if "t0_session" in values and values["t0_session"]
+                    else None
+                )
+                if t0 is not None:
+                    _require_research_cutoff(t0, server_cutoff)
+                max_t0 = (
+                    _iso_date(values["as_of_date"], "as_of_date")
+                    if "as_of_date" in values and values["as_of_date"]
+                    else server_cutoff
+                )
+                _require_research_cutoff(max_t0, server_cutoff)
                 result = read_formal_observations(
                     self.preview_server.state.config,
                     t0_session=t0,
                     rule_id=values.get("rule_id") or None,
                     time_lane=values.get("time_lane") or None,
                     entity_id=values.get("entity_id") or None,
+                    episode_id=episode_id,
+                    max_t0_session=max_t0 if t0 is None else None,
                     offset=_nonnegative_int(values.get("offset", "0"), "offset"),
                     limit=_positive_int(
                         _nonnegative_int(values.get("limit", "50"), "limit", 100),

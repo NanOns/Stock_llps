@@ -225,22 +225,22 @@
             <section
               id="formalPriorityCard"
               class="card"
-              aria-label="正式选股与Priority摘要"
+              aria-label="正式选股与Priority静态排序"
             >
               <div class="card-head">
                 <div>
                   <span class="section-kicker">FORMAL PRIORITY &amp; RISK</span>
-                  <h3>正式选股（Priority / 风险 / 雷达 / 近失）</h3>
+                  <h3>全市场正式 Priority 静态排序（独立于上方今日变化）</h3>
                   <p>
-                    仅读取 PG 已保存的正式 R04
-                    业务事实，按服务端稳定分页展示；未计算与合法零结果明确区分。
+                    仅读取 PG 已保存的全市场正式 R04（Priority / 风险 / 雷达 /
+                    近失）业务事实，按服务端稳定分页展示；属静态研究排序入口，不冒充今日新增变化；未计算与合法零结果明确区分。
                   </p>
                 </div>
                 <label class="inline-filter" for="formalPriorityStatusFilter">
                   状态筛选
                   <select id="formalPriorityStatusFilter">
                     <option value="">全部状态</option>
-                    <option value="ELIGIBLE">ELIGIBLE（入选）</option>
+                    <option value="RANKABLE">RANKABLE（可排序）</option>
                     <option value="EXCLUDED">EXCLUDED（排除）</option>
                     <option value="UNKNOWN">UNKNOWN（未知）</option>
                   </select>
@@ -564,11 +564,45 @@
               <div id="formalCohortSummary" class="list-empty"></div>
               <div class="filters">
                 <label class="inline-filter">
+                  规则成员状态
+                  <select id="formalCohortMemberState">
+                    <option value="">全部（MATCH / NO_MATCH / UNKNOWN）</option>
+                    <option value="TRUE">MATCH (TRUE)</option>
+                    <option value="FALSE">NO_MATCH (FALSE)</option>
+                    <option value="UNKNOWN">UNKNOWN</option>
+                  </select>
+                </label>
+              </div>
+              <p id="formalCohortMembersStatus" role="status">
+                选择一条已完成规则的“规则成员”以查看全部 MATCH / NO_MATCH /
+                UNKNOWN 评价及子事件。
+              </p>
+              <div id="formalCohortMembersRows" class="list-empty"></div>
+              <div class="pagination">
+                <button
+                  id="formalCohortMembersPrev"
+                  class="button subtle"
+                  disabled
+                >
+                  上一页
+                </button>
+                <span id="formalCohortMembersPage">—</span>
+                <button
+                  id="formalCohortMembersNext"
+                  class="button subtle"
+                  disabled
+                >
+                  下一页
+                </button>
+              </div>
+              <div class="filters">
+                <label class="inline-filter">
                   Lane
                   <select id="formalObsLane">
                     <option value="">全部 Lane</option>
                     <option value="H">Lane H</option>
                     <option value="L">Lane L</option>
+                    <option value="LATE">Lane LATE</option>
                   </select>
                 </label>
                 <input id="formalObsEntity" placeholder="按实体筛选（可选）" />
@@ -576,11 +610,20 @@
                   读取正式观察
                 </button>
                 <button id="formalObsResetRule" class="button subtle">
-                  重置规则/实体筛选
+                  重置规则/实体/Episode筛选
                 </button>
               </div>
               <p id="formalObsStatus" role="status">等待读取正式观察。</p>
               <div id="formalObsRows" class="list-empty"></div>
+              <div class="pagination">
+                <button id="formalObsPrev" class="button subtle" disabled>
+                  上一页
+                </button>
+                <span id="formalObsPage">—</span>
+                <button id="formalObsNext" class="button subtle" disabled>
+                  下一页
+                </button>
+              </div>
               <p id="formalObsDetailStatus" role="status">
                 选择一条正式观察以查看目标收益、四类基准、M5 对照与结构首事件。
               </p>

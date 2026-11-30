@@ -371,21 +371,26 @@ def _project_r04_symbol_summary(
         for item in (r04_formal_summary.get("near_miss_items") or ())
         if isinstance(item, Mapping) and item.get("source_symbol") == source_symbol
     ]
-    formal_episode_status = (
-        str(d2_primary.get("primary_state") or "ACTIVE")
-        if isinstance(d2_primary, Mapping)
-        else "NO_ACTIVE_EPISODE"
-    )
-    risk_status = (
-        str(stock_risk.get("risk_status") or "AVAILABLE")
-        if isinstance(stock_risk, Mapping)
-        else "NOT_IN_FORMAL_UNIVERSE"
-    )
-    priority_status = (
-        str(stock_priority.get("priority_status") or "AVAILABLE")
-        if isinstance(stock_priority, Mapping)
-        else "NOT_IN_FORMAL_UNIVERSE"
-    )
+    if isinstance(d2_primary, Mapping):
+        raw_primary_status = d2_primary.get("primary_status")
+        formal_episode_status = (
+            str(raw_primary_status) if raw_primary_status else "UNKNOWN"
+        )
+    else:
+        formal_episode_status = "NO_ACTIVE_EPISODE"
+    if isinstance(stock_risk, Mapping):
+        rq = stock_risk.get("risk_quality")
+        rl = stock_risk.get("risk_level")
+        risk_status = (
+            str(rl) if rq == "OBSERVED" and rl else str(rq) if rq else "UNKNOWN"
+        )
+    else:
+        risk_status = "NOT_IN_FORMAL_UNIVERSE"
+    if isinstance(stock_priority, Mapping):
+        raw_priority_status = stock_priority.get("priority_status")
+        priority_status = str(raw_priority_status) if raw_priority_status else "UNKNOWN"
+    else:
+        priority_status = "NOT_IN_FORMAL_UNIVERSE"
     return {
         "status": "AVAILABLE",
         "reason": None,

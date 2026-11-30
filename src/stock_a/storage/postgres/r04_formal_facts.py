@@ -381,26 +381,48 @@ def read_d2_primary_projections(
     """只读查询指定交易日D2唯一主选择投影（按单一业务键读取，rule_identity仅作元数据）。"""
     with source_raw._transaction(config, write=False) as (_conn, cursor, _scope):
         where = [
-            "entity_type = %s",
-            "calendar_id = %s",
-            "session_date = %s",
+            "p.entity_type = %s",
+            "p.calendar_id = %s",
+            "p.session_date = %s",
         ]
         params: list[Any] = [entity_type, calendar_id, session_date]
         if entity_id is not None:
-            where.append("entity_id = %s")
+            where.append("p.entity_id = %s")
             params.append(entity_id)
         rows = cursor.execute(
             f"""
-            SELECT entity_type, entity_id, calendar_id, session_date, ordinal, rule_identity,
-                   primary_status, primary_reason, primary_episode_id, candidate_count
-            FROM stock.d2_primary_episode_day_facts
+            SELECT p.entity_type, p.entity_id, p.calendar_id, p.session_date, p.ordinal,
+                   p.rule_identity, p.primary_status, p.primary_reason,
+                   p.primary_episode_id, p.candidate_count,
+                   e.scenario, e.kind, e.birth_session, e.parent_episode_id,
+                   e.event_id, e.linked_anchor_id, e.effective_from_session,
+                   s.display_maturity, s.tracking, s.effective_bucket,
+                   s.validity_value, s.freshness, s.exit_reason
+            FROM stock.d2_primary_episode_day_facts p
+            LEFT JOIN stock.d2_episodes e
+              ON e.episode_id = p.primary_episode_id
+            LEFT JOIN stock.d2_episode_day_states s
+              ON s.episode_id = p.primary_episode_id
+             AND s.session_date = p.session_date
+             AND s.calendar_id = p.calendar_id
+             AND s.entity_type = p.entity_type
             WHERE {" AND ".join(where)}
-            ORDER BY entity_id
+            ORDER BY p.entity_id
             """,
             tuple(params),
         ).fetchall()
         cols = [d[0] for d in cursor.description]
-        return [dict(zip(cols, r)) for r in rows]
+        result = []
+        for r in rows:
+            item = dict(zip(cols, r))
+            if isinstance(item.get("birth_session"), date):
+                item["birth_session"] = item["birth_session"].isoformat()
+            if isinstance(item.get("effective_from_session"), date):
+                item["effective_from_session"] = item[
+                    "effective_from_session"
+                ].isoformat()
+            result.append(item)
+        return result
 
 
 def read_d2_parent_peaks_before(
