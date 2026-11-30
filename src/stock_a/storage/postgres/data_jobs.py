@@ -4832,6 +4832,149 @@ def apply_r03_upstream_cascade_invalidation(
     return r03_cascade_counts, r03_cascade_sessions, invalidated_rows
 
 
+def invalidate_sector_derived_for_tdx_revision(
+    config: Mapping[str, Any],
+    *,
+    target_session: date,
+    cutoff: date,
+    current_job_id: UUID | None = None,
+) -> dict[str, Any]:
+    """同日TDX行业/GN成员来源修订时，按真实依赖精准失效受影响的板块派生及进度。
+
+    仅处理 >= target_session 且 <= cutoff 的板块派生（R03 Native/Rotation/Overlap/LOO 及
+    SECTOR_PULSE/TRANSITION/FOLLOWUP），严格保留 < target_session 的历史快照、历史日事实、
+    已冻结 T0 篮子及独立股票/Core/Profile/CrossSection 事实；不触发任何研究生产。
+    """
+    error_code = "TDX_SECTOR_MEMBERS_REVISED"
+    error_message = (
+        "同日TDX行业/GN板块成员来源已修订；受影响的板块派生及后继需重新生成。"
+    )
+    deleted_counts: dict[str, int] = {}
+    affected_sessions: set[date] = set()
+    invalidated_progress: list[tuple[Any, str]] = []
+
+    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        r03_plan = _resolve_r03_upstream_cascade_plan(
+            cursor,
+            module_code="TDX_SECTOR_MEMBERS",
+            versions=[{"target_session": target_session}],
+            cutoff=cutoff,
+        )
+        r03_counts, r03_sessions, r03_inv = apply_r03_upstream_cascade_invalidation(
+            cursor,
+            r03_plan=r03_plan,
+            cutoff=cutoff,
+            current_job_id=current_job_id,
+            error_code=error_code,
+            error_message=error_message,
+        )
+        for tbl, cnt in r03_counts.items():
+            deleted_counts[tbl] = deleted_counts.get(tbl, 0) + int(cnt)
+        affected_sessions.update(r03_sessions)
+        invalidated_progress.extend(r03_inv)
+
+        # 同步处理实际存在的 SECTOR_PULSE / SECTOR_TRANSITION / SECTOR_FOLLOWUP（仅 >= target_session 且 <= cutoff）
+        cursor.execute(
+            """SELECT DISTINCT target_session
+               FROM stock.source_sector_cross_period_pulse_facts
+               WHERE target_session >= %s AND target_session <= %s""",
+            (target_session, cutoff),
+        )
+        pulse_sessions = sorted({row[0] for row in cursor.fetchall()})
+        if pulse_sessions:
+            affected_sessions.update(pulse_sessions)
+            cursor.execute(
+                """DELETE FROM stock.source_sector_pulse_adjacent_transitions t
+                   USING stock.source_sector_cross_period_pulse_facts p
+                   WHERE (t.target_pulse_id = p.id OR t.previous_pulse_id = p.id)
+                     AND p.target_session >= %s AND p.target_session <= %s""",
+                (target_session, cutoff),
+            )
+            if cursor.rowcount:
+                deleted_counts["stock.source_sector_pulse_adjacent_transitions"] = int(
+                    cursor.rowcount
+                )
+            cursor.execute(
+                """DELETE FROM stock.source_sector_pulse_cohort_reason_facts r
+                   USING stock.source_sector_pulse_cohort_group_facts g
+                   WHERE r.group_fact_id = g.id
+                     AND g.t0_session >= %s AND g.t0_session <= %s""",
+                (target_session, cutoff),
+            )
+            if cursor.rowcount:
+                deleted_counts["stock.source_sector_pulse_cohort_reason_facts"] = int(
+                    cursor.rowcount
+                )
+            cursor.execute(
+                """DELETE FROM stock.source_sector_pulse_cohort_group_facts
+                   WHERE t0_session >= %s AND t0_session <= %s""",
+                (target_session, cutoff),
+            )
+            if cursor.rowcount:
+                deleted_counts["stock.source_sector_pulse_cohort_group_facts"] = int(
+                    cursor.rowcount
+                )
+            cursor.execute(
+                """DELETE FROM stock.source_sector_pulse_followup_facts
+                   WHERE t0_session >= %s AND t0_session <= %s""",
+                (target_session, cutoff),
+            )
+            if cursor.rowcount:
+                deleted_counts["stock.source_sector_pulse_followup_facts"] = int(
+                    cursor.rowcount
+                )
+            cursor.execute(
+                """DELETE FROM stock.source_sector_cross_period_pulse_facts
+                   WHERE target_session >= %s AND target_session <= %s""",
+                (target_session, cutoff),
+            )
+            if cursor.rowcount:
+                deleted_counts["stock.source_sector_cross_period_pulse_facts"] = int(
+                    cursor.rowcount
+                )
+
+        pulse_prog_tables = [
+            "stock.source_sector_cross_period_pulse_facts",
+            "stock.source_sector_pulse_adjacent_transitions",
+            "stock.source_sector_pulse_followup_facts",
+            "stock.source_sector_pulse_cohort_group_facts",
+            "stock.source_sector_pulse_cohort_reason_facts",
+        ]
+        cursor.execute(
+            """UPDATE stock.data_job_progress AS p
+               SET status='NOT_COMPUTED',completed_units=0,expected_rows=NULL,
+                   verified_rows=NULL,inserted_rows=0,updated_rows=0,
+                   quality_status=NULL,error_code=%s,error_message=%s,
+                   deleted_rows=0,
+                   updated_at=clock_timestamp(),completed_at=NULL,verified_at=NULL
+               WHERE p.target_session >= %s AND p.target_session <= %s
+                 AND p.business_table=ANY(%s)
+                 AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                 AND (%s::uuid IS NULL OR p.job_id<>%s)
+               RETURNING p.job_id, p.business_table""",
+            (
+                error_code,
+                error_message,
+                target_session,
+                cutoff,
+                pulse_prog_tables,
+                current_job_id,
+                current_job_id,
+            ),
+        )
+        invalidated_progress.extend(cursor.fetchall())
+
+    return {
+        "deleted_counts": deleted_counts,
+        "affected_sessions": sorted(d.isoformat() for d in affected_sessions),
+        "invalidated_progress_count": len(invalidated_progress),
+    }
+
+
 def _cleanup_preview_in_cursor(
     cursor: Any,
     *,
@@ -10508,94 +10651,109 @@ def read_formal_cohort_evaluation_keys(
         stock_roster_error: str | None = None
         if set(rules) & set(FORMAL_STOCK_RULES):
             cursor.execute(
-                """SELECT DISTINCT ON (p.source_capture_id)
-                          p.source_capture_id,p.expected_rows,p.verified_rows,
-                          p.completed_at,c.validated_at,c.range_start_session,
-                          c.range_end_session
-                   FROM stock.data_job_progress p
-                   JOIN stock.data_jobs j ON j.job_id=p.job_id
-                   JOIN stock.source_captures c ON c.capture_id=p.source_capture_id
-                   WHERE p.target_session<=%s
-                     AND p.business_table='stock.source_baostock_session_directory'
-                     AND p.source_capture_id IS NOT NULL
-                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                     AND p.completed_at IS NOT NULL
-                     AND p.expected_rows IS NOT NULL
-                     AND p.verified_rows=p.expected_rows
+                """SELECT d.source_capture_id, count(*)::bigint
+                   FROM stock.source_baostock_session_directory d
+                   JOIN stock.source_captures c ON c.capture_id=d.source_capture_id
+                   WHERE d.session_date=%s
                      AND c.provider='BAOSTOCK'
                      AND c.range_start_session<=%s
                      AND c.range_end_session>=%s
                      AND c.range_end_session<=%s
-                   ORDER BY p.source_capture_id,
-                            COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC""",
-                (research_cutoff, target_session, target_session, research_cutoff),
+                   GROUP BY d.source_capture_id""",
+                (target_session, target_session, target_session, research_cutoff),
             )
-            captures = cursor.fetchall()
-            candidates = sorted(
-                captures,
-                key=lambda row: (
-                    row[4] or datetime.min.replace(tzinfo=timezone.utc),
-                    row[3] or datetime.min.replace(tzinfo=timezone.utc),
-                ),
-                reverse=True,
-            )
-            selected_directory: list[tuple[Any, ...]] | None = None
-            selected_rank: tuple[Any, Any] | None = None
-            for (
-                capture_id,
-                expected,
-                verified,
-                completed_at,
-                validated_at,
-                *_,
-            ) in candidates:
-                if (
-                    expected is None
-                    or verified is None
-                    or int(expected) != int(verified)
-                    or completed_at is None
-                ):
-                    continue
-                cursor.execute(
-                    """SELECT count(*)::bigint
-                       FROM stock.source_baostock_session_directory
-                       WHERE source_capture_id=%s""",
-                    (capture_id,),
-                )
-                if int(cursor.fetchone()[0] or 0) != int(expected):
-                    continue
-                cursor.execute(
-                    """SELECT source_symbol,market,board,session_code_name,trade_status
-                       FROM stock.source_baostock_session_directory
-                       WHERE source_capture_id=%s AND session_date=%s
-                       ORDER BY source_symbol""",
-                    (capture_id, target_session),
-                )
-                candidate_rows = list(cursor.fetchall())
-                if not candidate_rows or len(
-                    {str(row[0]) for row in candidate_rows}
-                ) != len(candidate_rows):
-                    continue
-                rank = (validated_at, completed_at)
-                if (
-                    selected_rank is not None
-                    and rank == selected_rank
-                    and candidate_rows != selected_directory
-                ):
-                    stock_roster_error = "BAOSTOCK_SESSION_DIRECTORY_CAPTURE_AMBIGUOUS"
-                    selected_directory = None
-                    break
-                if selected_directory is None:
-                    selected_directory = candidate_rows
-                    selected_rank = rank
-            if selected_directory is None:
-                stock_roster_error = (
-                    stock_roster_error or "BAOSTOCK_SESSION_DIRECTORY_NOT_COMPLETE"
-                )
+            day_caps = [
+                (int(r[0]), int(r[1]))
+                for r in cursor.fetchall()
+                if r[0] is not None and int(r[1]) > 0
+            ]
+            if not day_caps:
+                stock_roster_error = "BAOSTOCK_SESSION_DIRECTORY_NOT_COMPLETE"
+            elif len(day_caps) > 1:
+                stock_roster_error = "BAOSTOCK_SESSION_DIRECTORY_CAPTURE_AMBIGUOUS"
             else:
-                source_symbols = [str(row[0]) for row in selected_directory]
-                if len(set(source_symbols)) != len(source_symbols):
-                    stock_roster_error = "BAOSTOCK_SESSION_DIRECTORY_DUPLICATE_SYMBOL"
+                capture_id, day_actual_cnt = day_caps[0]
+                day_verified = False
+                # 1) 优先核验逐日完成证据（支持正常滚动窗口部分日期被后续合法捕获替换）
+                cursor.execute(
+                    """SELECT p.status,p.completed_at,p.expected_rows,p.verified_rows
+                       FROM stock.data_job_progress p
+                       JOIN stock.data_jobs j ON j.job_id=p.job_id
+                       WHERE p.target_session=%s
+                         AND p.business_table='stock.source_baostock_session_directory'
+                         AND p.source_capture_id=%s
+                         AND NOT (
+                             p.status='NO_CHANGE'
+                             AND p.completed_at IS NULL
+                             AND p.expected_rows IS NULL
+                         )
+                       ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                       LIMIT 1""",
+                    (target_session, capture_id),
+                )
+                day_prog = cursor.fetchone()
+                if (
+                    day_prog is not None
+                    and str(day_prog[0])
+                    in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+                    and day_prog[1] is not None
+                    and day_prog[2] is not None
+                    and day_prog[3] is not None
+                    and int(day_prog[2]) == int(day_prog[3])
+                    and int(day_prog[2]) == day_actual_cnt
+                ):
+                    day_verified = True
+                else:
+                    # 2) 兼容既有未被滚动替换的历史整窗累计完成证据
+                    cursor.execute(
+                        """SELECT p.target_session,p.status,p.completed_at,
+                                  p.expected_rows,p.verified_rows
+                           FROM stock.data_job_progress p
+                           JOIN stock.data_jobs j ON j.job_id=p.job_id
+                           WHERE p.target_session<=%s
+                             AND p.business_table='stock.source_baostock_session_directory'
+                             AND p.source_capture_id=%s
+                             AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                             AND p.completed_at IS NOT NULL
+                             AND p.expected_rows IS NOT NULL
+                             AND p.verified_rows=p.expected_rows
+                           ORDER BY p.target_session DESC,
+                                    COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                           LIMIT 1""",
+                        (research_cutoff, capture_id),
+                    )
+                    win_prog = cursor.fetchone()
+                    if win_prog is not None and win_prog[0] >= target_session:
+                        cursor.execute(
+                            """SELECT count(*)::bigint
+                               FROM stock.source_baostock_session_directory
+                               WHERE source_capture_id=%s AND session_date<=%s""",
+                            (capture_id, win_prog[0]),
+                        )
+                        if int(cursor.fetchone()[0] or 0) == int(win_prog[3]):
+                            day_verified = True
+                if not day_verified:
+                    stock_roster_error = "BAOSTOCK_SESSION_DIRECTORY_NOT_COMPLETE"
+                else:
+                    cursor.execute(
+                        """SELECT source_symbol,market,board,session_code_name,trade_status
+                           FROM stock.source_baostock_session_directory
+                           WHERE source_capture_id=%s AND session_date=%s
+                           ORDER BY source_symbol""",
+                        (capture_id, target_session),
+                    )
+                    selected_directory = list(cursor.fetchall())
+                    if (
+                        not selected_directory
+                        or len(selected_directory) != day_actual_cnt
+                    ):
+                        stock_roster_error = "BAOSTOCK_SESSION_DIRECTORY_NOT_COMPLETE"
+                    else:
+                        source_symbols = [str(row[0]) for row in selected_directory]
+                        if len(set(source_symbols)) != len(source_symbols):
+                            stock_roster_error = (
+                                "BAOSTOCK_SESSION_DIRECTORY_DUPLICATE_SYMBOL"
+                            )
 
         board_keys: list[tuple[str, str]] = []
         sector_roster_error: str | None = None
@@ -11301,7 +11459,7 @@ def read_business_table_count(
         ),
         "stock.source_baostock_session_directory": (
             """SELECT count(*) FROM stock.source_baostock_session_directory
-               WHERE source_capture_id=%s AND session_date<=%s""",
+               WHERE source_capture_id=%s AND session_date=%s""",
             lambda: (source_capture_id, target_session),
         ),
         "stock.source_market_index_daily": (

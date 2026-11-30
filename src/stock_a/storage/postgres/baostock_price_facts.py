@@ -1707,6 +1707,7 @@ def _persist_capture_requests(
     request_rows: Mapping[tuple[str, str], Mapping[str, Any]],
     batch_started_at: datetime,
     batch_completed_at: datetime,
+    allow_revision: bool = False,
 ) -> tuple[
     dict[tuple[str, str], dict[str, Any]],
     dict[tuple[str, str], str | None],
@@ -1800,7 +1801,8 @@ def _persist_capture_requests(
             old_resolved = old_status in {"COMPLETED", "NO_DATA"}
             new_resolved = status in {"COMPLETED", "NO_DATA"}
             if (
-                old_resolved
+                not allow_revision
+                and old_resolved
                 and new_resolved
                 and (
                     old_status != status
@@ -2056,8 +2058,9 @@ def _merge_price_row(
     qfq_attempt_status: str,
     prior_statuses: Mapping[tuple[str, str], str | None],
     source_code: str,
+    allow_revision: bool = False,
 ) -> tuple[dict[str, Any], bool]:
-    """只补齐失败坐标；同一已成功捕获坐标内容变化即拒绝。"""
+    """只补齐失败坐标；未授权修订时同一已成功捕获坐标内容变化即拒绝，授权修订时允许合法新响应替换且失败响应不覆盖旧好值。"""
     if existing is None:
         return dict(incoming), True
     merged = dict(existing)
@@ -2099,14 +2102,16 @@ def _merge_price_row(
     incoming_capture_id = incoming.get("source_capture_id")
     raw_same_capture = existing.get("raw_source_capture_id") == incoming_capture_id
     qfq_same_capture = existing.get("qfq_source_capture_id") == incoming_capture_id
-    raw_was_complete = raw_same_capture and prior_statuses.get(raw_key) in {
-        "COMPLETED",
-        "NO_DATA",
-    }
-    qfq_was_complete = qfq_same_capture and prior_statuses.get(qfq_key) in {
-        "COMPLETED",
-        "NO_DATA",
-    }
+    raw_was_complete = (
+        not allow_revision
+        and raw_same_capture
+        and prior_statuses.get(raw_key) in {"COMPLETED", "NO_DATA"}
+    )
+    qfq_was_complete = (
+        not allow_revision
+        and qfq_same_capture
+        and prior_statuses.get(qfq_key) in {"COMPLETED", "NO_DATA"}
+    )
     groups = (
         (_RAW_PRICE_COLUMNS, raw_incoming_complete, raw_was_complete, True),
         (_RAW_ACTIVITY_COLUMNS, raw_incoming_complete, raw_was_complete, True),
@@ -2182,6 +2187,7 @@ def persist_baostock_price_batch(
     batch_completed_at: datetime,
     on_persisted_in_tx: Callable[[Any, Mapping[str, Any]], Mapping[str, Any] | None]
     | None = None,
+    allow_revision: bool = False,
 ) -> dict[str, Any]:
     """在一笔Stock A事务内写请求状态、双坐标Raw行并逐字段读回。"""
     if type(source_capture_id) is not int or source_capture_id <= 0:
@@ -2275,6 +2281,7 @@ def persist_baostock_price_batch(
                 request_rows=attempts,
                 batch_started_at=started,
                 batch_completed_at=completed,
+                allow_revision=allow_revision,
             )
         )
 
@@ -2389,6 +2396,7 @@ def persist_baostock_price_batch(
                 qfq_attempt_status=str(qfq_row_request["request_status"]),
                 prior_statuses=previous_request_statuses,
                 source_code=source_code,
+                allow_revision=allow_revision,
             )
             desired_rows[key] = merged
             if _price_row_business_changed(existing, merged):

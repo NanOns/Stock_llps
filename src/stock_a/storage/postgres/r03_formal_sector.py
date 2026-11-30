@@ -53,11 +53,32 @@ def write_r03_native_day_facts(
     inserted = 0
     updated = 0
     skipped = 0
+    deleted = 0
     with source_raw._transaction(config, write=True, statement_timeout_ms=15000) as (
         _conn,
         cur,
         _,
     ):
+        if allow_revision:
+            incoming_keys = {(str(r["board_kind"]), str(r["board_id"])) for r in rows}
+            cur.execute(
+                """SELECT board_kind, board_id
+                   FROM stock.r03_sector_native_day_facts
+                   WHERE trade_date=%s""",
+                (trade_date,),
+            )
+            stale_keys = [
+                (str(bk), str(bid))
+                for bk, bid in cur.fetchall()
+                if (str(bk), str(bid)) not in incoming_keys
+            ]
+            for bk, bid in stale_keys:
+                cur.execute(
+                    """DELETE FROM stock.r03_sector_native_day_facts
+                       WHERE trade_date=%s AND board_kind=%s AND board_id=%s""",
+                    (trade_date, bk, bid),
+                )
+                deleted += int(cur.rowcount or 0)
         for row in rows:
             conc = row.get("concentration") or {}
             rq = row["raw_qualification"]
@@ -328,7 +349,12 @@ def write_r03_native_day_facts(
                 updated += 1
             else:
                 inserted += 1
-    return {"inserted": inserted, "updated": updated, "skipped": skipped}
+    return {
+        "inserted": inserted,
+        "updated": updated,
+        "skipped": skipped,
+        "deleted": deleted,
+    }
 
 
 def _read_r03_partition_progress_state(
@@ -934,6 +960,23 @@ def write_r03_rotation_day(
                 (episode_pg_id, trade_date) + vals,
             )
             states_inserted += 1
+        if allow_revision:
+            incoming_board_keys = {
+                (str(rec["board_kind"]), str(rec["board_id"])) for rec in records
+            }
+            cur.execute(
+                """SELECT board_kind, board_id
+                   FROM stock.r03_sector_rotation_board_day_facts
+                   WHERE trade_date=%s""",
+                (trade_date,),
+            )
+            for bk, bid in cur.fetchall():
+                if (str(bk), str(bid)) not in incoming_board_keys:
+                    cur.execute(
+                        """DELETE FROM stock.r03_sector_rotation_board_day_facts
+                           WHERE trade_date=%s AND board_kind=%s AND board_id=%s""",
+                        (trade_date, str(bk), str(bid)),
+                    )
     return {
         "episodes_inserted": episodes_inserted,
         "states_inserted": states_inserted,
@@ -1609,6 +1652,64 @@ def write_r03_overlap_results(
                 (trade_date, pr["board_kind"], pr["board_id_a"], pr["board_id_b"])
                 + p_vals,
             )
+        if allow_revision:
+            incoming_cluster_keys = {
+                (str(c["board_kind"]), str(c["cluster_id"])) for c in clusters
+            }
+            cur.execute(
+                """SELECT board_kind, cluster_id
+                   FROM stock.r03_sector_overlap_clusters
+                   WHERE trade_date=%s""",
+                (trade_date,),
+            )
+            for bk, cid in cur.fetchall():
+                if (str(bk), str(cid)) not in incoming_cluster_keys:
+                    cur.execute(
+                        """DELETE FROM stock.r03_sector_overlap_clusters
+                           WHERE trade_date=%s AND board_kind=%s AND cluster_id=%s""",
+                        (trade_date, str(bk), str(cid)),
+                    )
+            incoming_board_keys = {
+                (str(nr["board_kind"]), str(nr["board_id"]))
+                for nr in native_rows
+                if (str(nr["board_kind"]), str(nr["board_id"])) in cluster_by_board
+                or str(nr["board_id"]) in unique_shares
+            }
+            cur.execute(
+                """SELECT board_kind, board_id
+                   FROM stock.r03_sector_overlap_board_facts
+                   WHERE trade_date=%s""",
+                (trade_date,),
+            )
+            for bk, bid in cur.fetchall():
+                if (str(bk), str(bid)) not in incoming_board_keys:
+                    cur.execute(
+                        """DELETE FROM stock.r03_sector_overlap_board_facts
+                           WHERE trade_date=%s AND board_kind=%s AND board_id=%s""",
+                        (trade_date, str(bk), str(bid)),
+                    )
+            incoming_pair_keys = {
+                (
+                    str(pr["board_kind"]),
+                    str(pr["board_id_a"]),
+                    str(pr["board_id_b"]),
+                )
+                for pr in overlap.get("pair_facts", ())
+            }
+            cur.execute(
+                """SELECT board_kind, board_id_a, board_id_b
+                   FROM stock.r03_sector_overlap_pair_facts
+                   WHERE trade_date=%s""",
+                (trade_date,),
+            )
+            for bk, ba, bb in cur.fetchall():
+                if (str(bk), str(ba), str(bb)) not in incoming_pair_keys:
+                    cur.execute(
+                        """DELETE FROM stock.r03_sector_overlap_pair_facts
+                           WHERE trade_date=%s AND board_kind=%s
+                             AND board_id_a=%s AND board_id_b=%s""",
+                        (trade_date, str(bk), str(ba), str(bb)),
+                    )
     return {
         "clusters_inserted": c_ins,
         "clusters_updated": c_upd,
@@ -1793,6 +1894,32 @@ def write_r03_loo_day_batch(
         cur,
         _,
     ):
+        if allow_revision:
+            incoming_loo_keys = {
+                (str(bk), str(lr["target_board_id"])) for bk, lr in targets_and_results
+            }
+            cur.execute(
+                """SELECT id, board_kind, target_board_id
+                   FROM stock.r03_sector_loo_support_facts
+                   WHERE trade_date=%s""",
+                (trade_date,),
+            )
+            stale_loo_ids = [
+                int(fid)
+                for fid, bk, tbid in cur.fetchall()
+                if (str(bk), str(tbid)) not in incoming_loo_keys
+            ]
+            if stale_loo_ids:
+                cur.execute(
+                    """DELETE FROM stock.r03_sector_loo_candidate_facts
+                       WHERE loo_fact_id=ANY(%s::bigint[])""",
+                    (stale_loo_ids,),
+                )
+                cur.execute(
+                    """DELETE FROM stock.r03_sector_loo_support_facts
+                       WHERE id=ANY(%s::bigint[])""",
+                    (stale_loo_ids,),
+                )
         for bk, loo_result in targets_and_results:
             res = _write_r03_loo_support_in_cursor(
                 cur,

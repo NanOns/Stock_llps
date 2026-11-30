@@ -186,112 +186,111 @@ def _enrollment_transition(
 def _read_completed_directory_rows(
     cursor: Any, *, target_session: date, research_cutoff: date
 ) -> tuple[int | None, list[tuple[Any, ...]], str | None]:
-    """从已完成名录任务的单一真实捕获读取目标日全代码集合。"""
+    """从已完成名录任务的单一真实捕获读取目标日全代码集合（支持正常滚动窗口逐日完成证据）。"""
     cursor.execute(
-        """SELECT DISTINCT ON (p.source_capture_id)
-                  p.source_capture_id,p.expected_rows,p.verified_rows,p.status,
-                  p.completed_at,c.validated_at,c.range_start_session,
-                  c.range_end_session,c.requested_symbol_count
-           FROM stock.data_job_progress p
-           JOIN stock.data_jobs j ON j.job_id=p.job_id
-           JOIN stock.source_captures c ON c.capture_id=p.source_capture_id
-           WHERE p.target_session<=%s
-             AND p.business_table='stock.source_baostock_session_directory'
-             AND p.source_capture_id IS NOT NULL
-             AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-             AND p.completed_at IS NOT NULL
+        """SELECT d.source_capture_id, count(*)::bigint
+           FROM stock.source_baostock_session_directory d
+           JOIN stock.source_captures c ON c.capture_id=d.source_capture_id
+           WHERE d.session_date=%s
              AND c.provider='BAOSTOCK'
              AND c.range_start_session<=%s
              AND c.range_end_session>=%s
              AND c.range_end_session<=%s
-           ORDER BY p.source_capture_id,COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC""",
-        (research_cutoff, target_session, target_session, research_cutoff),
+           GROUP BY d.source_capture_id""",
+        (target_session, target_session, target_session, research_cutoff),
     )
-    candidates = [
-        row for row in cursor.fetchall() if row[1] is not None and row[2] is not None
+    day_caps = [
+        (int(r[0]), int(r[1]))
+        for r in cursor.fetchall()
+        if r[0] is not None and int(r[1]) > 0
     ]
-    candidates.sort(
-        key=lambda row: (
-            _capture_timestamp_rank(row[4]),
-            _capture_timestamp_rank(row[5]),
-        ),
-        reverse=True,
+    if not day_caps:
+        return None, [], "BAOSTOCK_SESSION_DIRECTORY_NOT_COMPLETE"
+    if len(day_caps) > 1:
+        return None, [], "BAOSTOCK_SESSION_DIRECTORY_CAPTURE_AMBIGUOUS"
+    capture_id, day_actual_cnt = day_caps[0]
+    day_verified = False
+    # 1) 优先核验逐日完成证据
+    cursor.execute(
+        """SELECT p.status,p.completed_at,p.expected_rows,p.verified_rows
+           FROM stock.data_job_progress p
+           JOIN stock.data_jobs j ON j.job_id=p.job_id
+           WHERE p.target_session=%s
+             AND p.business_table='stock.source_baostock_session_directory'
+             AND p.source_capture_id=%s
+             AND NOT (
+                 p.status='NO_CHANGE'
+                 AND p.completed_at IS NULL
+                 AND p.expected_rows IS NULL
+             )
+           ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+           LIMIT 1""",
+        (target_session, capture_id),
     )
-    _, _, _, official_sessions = _load_calendar(research_cutoff)
-    for (
-        capture_id,
-        expected,
-        verified,
-        status,
-        completed_at,
-        _validated_at,
-        range_start,
-        range_end,
-        requested_session_count,
-    ) in candidates:
-        if int(expected) != int(verified):
-            continue
-        span_sessions = tuple(
-            day for day in official_sessions if range_start <= day <= range_end
-        )
-        if (
-            requested_session_count is None
-            or int(requested_session_count) != len(span_sessions)
-            or target_session not in span_sessions
-        ):
-            continue
+    day_prog = cursor.fetchone()
+    if (
+        day_prog is not None
+        and str(day_prog[0]) in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+        and day_prog[1] is not None
+        and day_prog[2] is not None
+        and day_prog[3] is not None
+        and int(day_prog[2]) == int(day_prog[3])
+        and int(day_prog[2]) == day_actual_cnt
+    ):
+        day_verified = True
+    else:
+        # 2) 兼容既有未被滚动替换的历史整窗累计完成证据
         cursor.execute(
-            """SELECT count(*) FROM stock.source_baostock_session_directory
-               WHERE source_capture_id=%s AND session_date BETWEEN %s AND %s
-                 AND session_date<=%s""",
-            (capture_id, range_start, range_end, research_cutoff),
+            """SELECT p.target_session,p.expected_rows,p.verified_rows,
+                      c.range_start_session,c.range_end_session,c.requested_symbol_count
+               FROM stock.data_job_progress p
+               JOIN stock.data_jobs j ON j.job_id=p.job_id
+               JOIN stock.source_captures c ON c.capture_id=p.source_capture_id
+               WHERE p.target_session<=%s
+                 AND p.business_table='stock.source_baostock_session_directory'
+                 AND p.source_capture_id=%s
+                 AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                 AND p.completed_at IS NOT NULL
+                 AND p.expected_rows IS NOT NULL
+                 AND p.verified_rows=p.expected_rows
+               ORDER BY p.target_session DESC,
+                        COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+               LIMIT 1""",
+            (research_cutoff, capture_id),
         )
-        captured_rows = int(cursor.fetchone()[0] or 0)
-        if captured_rows != int(expected):
-            continue
-        cursor.execute(
-            """SELECT source_symbol,market,board,session_code_name,trade_status
-               FROM stock.source_baostock_session_directory
-               WHERE session_date=%s AND source_capture_id=%s
-               ORDER BY source_symbol""",
-            (target_session, capture_id),
-        )
-        rows = cursor.fetchall()
-        if completed_at is not None and rows:
-            selected_rows = list(rows)
-            selected_rank = (
-                _capture_timestamp_rank(completed_at),
-                _capture_timestamp_rank(_validated_at),
+        win_prog = cursor.fetchone()
+        if win_prog is not None and win_prog[0] >= target_session:
+            _, _, _, official_sessions = _load_calendar(research_cutoff)
+            range_start, range_end, req_cnt = win_prog[3], win_prog[4], win_prog[5]
+            span_sessions = tuple(
+                day for day in official_sessions if range_start <= day <= range_end
             )
-            for peer in candidates:
-                peer_rank = (
-                    _capture_timestamp_rank(peer[4]),
-                    _capture_timestamp_rank(peer[5]),
-                )
-                if peer[0] == capture_id or peer_rank != selected_rank:
-                    continue
-                if int(peer[1] or -1) != int(peer[2] or -2):
-                    continue
+            if (
+                req_cnt is not None
+                and int(req_cnt) == len(span_sessions)
+                and target_session in span_sessions
+            ):
                 cursor.execute(
                     """SELECT count(*) FROM stock.source_baostock_session_directory
                        WHERE source_capture_id=%s AND session_date BETWEEN %s AND %s
                          AND session_date<=%s""",
-                    (peer[0], peer[6], peer[7], research_cutoff),
+                    (capture_id, range_start, range_end, research_cutoff),
                 )
-                if int(cursor.fetchone()[0] or 0) != int(peer[1]):
-                    continue
-                cursor.execute(
-                    """SELECT source_symbol,market,board,session_code_name,trade_status
-                       FROM stock.source_baostock_session_directory
-                       WHERE session_date=%s AND source_capture_id=%s
-                       ORDER BY source_symbol""",
-                    (target_session, peer[0]),
-                )
-                peer_rows = list(cursor.fetchall())
-                if peer_rows != selected_rows:
-                    return None, [], "BAOSTOCK_SESSION_DIRECTORY_CAPTURE_AMBIGUOUS"
-            return int(capture_id), list(rows), None
-    return None, [], "BAOSTOCK_SESSION_DIRECTORY_NOT_COMPLETE"
+                if int(cursor.fetchone()[0] or 0) == int(win_prog[1]):
+                    day_verified = True
+    if not day_verified:
+        return None, [], "BAOSTOCK_SESSION_DIRECTORY_NOT_COMPLETE"
+    cursor.execute(
+        """SELECT source_symbol,market,board,session_code_name,trade_status
+           FROM stock.source_baostock_session_directory
+           WHERE session_date=%s AND source_capture_id=%s
+           ORDER BY source_symbol""",
+        (target_session, capture_id),
+    )
+    rows = list(cursor.fetchall())
+    if not rows or len(rows) != day_actual_cnt:
+        return None, [], "BAOSTOCK_SESSION_DIRECTORY_NOT_COMPLETE"
+    return int(capture_id), rows, None
 
 
 def _read_completed_stock_basic(
