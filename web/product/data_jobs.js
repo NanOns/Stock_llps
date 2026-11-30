@@ -3,87 +3,81 @@ const STATUS_LABELS = {
   BLOCKED_NOT_AUTHORIZED: "受限：数据服务未开放行情执行",
   BLOCKED_SOURCE_NOT_AVAILABLE: "受限：来源不可用",
   BLOCKED_BAOSTOCK_REQUEST_NOT_ENABLED: "BaoStock股票价格请求未启用",
-  RESET_SOURCE_PREFLIGHT_REQUIRED: "清理前来源核验待执行",
-  RESET_PREVIEW_STALE: "清理范围已变化，请重新预览",
   BLOCKED_HISTORY_INSUFFICIENT: "受限：历史会话不足",
+  BLOCKED_HISTORY_WINDOW: "受限：超出历史窗口上限",
+  BLOCKED_REQUEST_BUDGET: "受限：超出来源请求预算",
+  BLOCKED_INPUT_UNAVAILABLE: "受限：输入配置不可用",
   HISTORY_INSUFFICIENT: "历史会话不足",
+  NOT_INITIALIZED: "尚未初始化",
   READY: "可执行",
   READY_SOURCE_CHECK_REQUIRED: "等待开始后核验来源",
   READY_WITH_INCOMPLETE_UNITS: "部分输出受限",
   RUNNING: "运行中",
-  COMPLETED: "完成",
+  COMPLETED: "已完成",
   ALREADY_COMPLETE: "同输入已完成",
-  NO_CHANGE: "无变化",
+  NO_CHANGE: "已完整无变化",
   CLEARED: "已清理",
   NOT_COMPUTED: "未计算",
   NOT_DUE: "未到期",
-  INCOMPLETE: "不完整",
+  INCOMPLETE: "部分完成",
   BLOCKED: "受限",
   FAILED: "失败",
   INTERRUPTED: "中断",
-  NOT_STARTED: "未开始",
+  NOT_STARTED: "待执行",
   SKIPPED_BY_USER: "用户跳过",
-  SKIPPED_NOT_IMPLEMENTED: "生产者未实现",
+  SKIPPED_NOT_IMPLEMENTED: "未实现",
 };
 
-const STAGE_LABELS = {
+const DAILY_KIND_LABELS = {
+  CONTINUOUS_DAILY: "连续日更",
+  GAP_BACKFILL: "断档 / 内部缺口补齐",
+  NO_CHANGE: "已完整无变化",
+  NOT_INITIALIZED: "尚未初始化",
+};
+
+const PHASE_LABELS = {
+  STARTING: "正在初始化任务",
+  FETCHING: "下载行情中",
+  PERSISTING: "写入PG中",
+  VERIFYING: "独立读回核验中",
+  RUNNING: "执行中",
+};
+
+const FALLBACK_STAGE_LABELS = {
   BUSINESS_RESET: "清理业务事实",
-  SOURCE_RAW: "BaoStock股票价格",
-  SOURCE_BAOSTOCK: "BaoStock股票价格",
-  SOURCE_SECTOR_MEMBERS: "行业 / GN成员来源",
-  CORE_PROFILE: "Core / Profile",
+  SOURCE_BAOSTOCK_PRICES: "BaoStock股票日线价格",
+  SOURCE_BAOSTOCK_UNIVERSE: "BaoStock证券主资料与逐日名录",
+  SOURCE_BAOSTOCK_MARKET_INDICES: "BaoStock通用参考指数日线",
+  SOURCE_SECTOR_MEMBERS: "TDX行业 / GN概念成员快照",
+  CORE_PROFILE: "Core / Profile基础画像",
+  CROSS_SECTION: "全市场横截面10因子",
   PRICE_LIMITS: "涨跌停限价",
-  STATIC_RESEARCH: "静态研究",
-  D0_D1: "D0 / D1",
+  LIMIT_UP_LADDER: "连板梯队",
   MARKET_BREADTH: "市场宽度",
   MARKET_PARTICIPATION: "成交参与",
+  MARKET_INDICES_ENV: "参考指数因子与市场复合环境",
+  STATIC_RESEARCH: "D0场景与Seed池",
+  D0_D1: "D0启动与D1结构材料",
   FOCUS_FORMAL: "Focus正式准入",
-  FOCUS_RESEARCH_CONTEXT: "Focus规则与早期板内观察",
-  SECTOR_PULSE: "行业 / 概念 PULSE",
+  FOCUS_RESEARCH_CONTEXT: "冻结规则与T0早期板内观察",
+  SECTOR_PULSE: "行业 / 概念PULSE",
   SECTOR_TRANSITION: "行业 / 概念相邻变化",
   SECTOR_FOLLOWUP: "板块跨日跟踪",
+  R03_SECTOR_NATIVE: "R03正式板块Native与资格",
+  R03_SECTOR_ROTATION: "R03正式Rotation生命周期",
+  R03_SECTOR_OVERLAP: "R03正式Overlap簇与代表",
+  R03_SECTOR_LOO: "R03正式LOO与支持板块",
+  D2_LIFECYCLE: "D2生命周期、风险排序与雷达",
   FORWARD_PATH: "Forward路径",
   COHORT_STATS: "Cohort分组统计",
+  FORMAL_FOCUS: "R05正式Focus自动跟踪",
+  FORMAL_COHORT: "R05正式13规则Cohort与T0登记",
+  FORMAL_BENCHMARK_M5: "R05固定基准与M5对照",
+  FORMAL_STRUCTURE_EVENTS: "R05原T0结构首事件",
   FEP_BASELINE: "FEP条件基线",
   OBSERVATION_SEGMENTS: "观察持续分段",
+  RPS_PULSE_GROUPS: "RPS位次变化×板块PULSE分组",
 };
-
-const LAYER_LABELS = {
-  SOURCE: "第一层 · 基础来源",
-  BASE: "第二层 · 基础画像与指标",
-  RESEARCH: "第三层 · 研究算法",
-};
-const CURRENT_MODULE_CODES = {
-  SOURCE: new Set(["BAOSTOCK_PRICES", "TDX_SECTOR_MEMBERS"]),
-  BASE: new Set([
-    "CORE_PROFILE",
-    "PRICE_LIMITS",
-    "MARKET_BREADTH",
-    "MARKET_PARTICIPATION",
-  ]),
-  RESEARCH: new Set([
-    "D0",
-    "D1",
-    "FOCUS_FORMAL",
-    "SECTOR_PULSE",
-    "SECTOR_TRANSITION",
-    "SECTOR_FOLLOWUP",
-    "FORWARD_PATH",
-    "COHORT_STATS",
-    "FEP_BASELINE",
-    "OBSERVATION_SEGMENTS",
-  ]),
-};
-
-const CLOSED_UNIT_STATUSES = [
-  "COMPLETED",
-  "ALREADY_COMPLETE",
-  "NO_CHANGE",
-  "CLEARED",
-  "NOT_DUE",
-  "SKIPPED_BY_USER",
-  "SKIPPED_NOT_IMPLEMENTED",
-];
 
 function byId(id) {
   return document.getElementById(id);
@@ -106,667 +100,226 @@ function count(value) {
     : Number(value).toLocaleString("zh-CN");
 }
 
-function plainValue(value) {
-  if (value === null || value === undefined || value === "") return "未知";
-  if (typeof value === "string" || typeof value === "number") {
-    return String(value);
-  }
-  if (Array.isArray(value)) return value.map(plainValue).join("、");
-  return JSON.stringify(value);
+function formatDateList(sessions) {
+  if (!Array.isArray(sessions) || !sessions.length) return "无";
+  if (sessions.length <= 4) return sessions.join("、");
+  return `${sessions[0]} 至 ${sessions[sessions.length - 1]}（共 ${sessions.length} 日）`;
 }
 
-function dependencySummary(dependency) {
-  if (typeof dependency === "string") return `依赖项：${dependency}`;
-  if (!dependency || typeof dependency !== "object") {
-    return `依赖项：${plainValue(dependency)}`;
-  }
-  const table =
-    dependency.table ||
-    dependency.business_table ||
-    dependency.table_name ||
-    dependency.relation_table;
-  const relation =
-    dependency.relation ||
-    dependency.relation_type ||
-    dependency.dependency_type;
-  const relationLabels = {
-    FK: "外键依赖",
-    FOREIGN_KEY: "外键依赖",
-    DOWNSTREAM: "下游派生依赖",
-    DERIVED_FROM: "派生来源依赖",
-    READER: "读取依赖",
-    API: "接口读取依赖",
-    SQL: "SQL读取依赖",
-  };
-  const reason =
-    dependency.reason ||
-    dependency.reason_text ||
-    dependency.reason_code ||
-    dependency.description;
-  const parts = [];
-  if (table) parts.push(`业务表：${plainValue(table)}`);
-  if (relation) {
-    const relationText = plainValue(relation);
-    parts.push(
-      `依赖关系：${relationLabels[relationText.toUpperCase()] || relationText}`,
-    );
-  }
-  if (reason) parts.push(`原因：${plainValue(reason)}`);
-  return parts.join("；") || "依赖关系：未提供详细信息";
+function formatDuration(startedAt, completedAt) {
+  if (!startedAt) return "未开始";
+  const startMs = Date.parse(startedAt);
+  if (!Number.isFinite(startMs)) return "未知";
+  const endMs = completedAt ? Date.parse(completedAt) : Date.now();
+  const sec = Math.max(0, Math.floor((endMs - startMs) / 1000));
+  if (sec < 60) return `${sec}秒`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${min}分${rem}秒`;
 }
 
-function renderProgress(root, job) {
-  root.replaceChildren();
-  if (!job) {
-    root.append(
-      element(
-        "p",
-        "PostgreSQL中还没有数据任务记录。受限预检不会创建任务。",
-        "muted",
-      ),
-    );
-    return;
-  }
-  const units = Array.isArray(job.progress) ? job.progress : [];
-  const completedUnits = units.length
-    ? units.filter((unit) => CLOSED_UNIT_STATUSES.includes(unit.status)).length
-    : job.completed_units;
-  const plannedUnits = job.planned_units ?? (units.length || null);
-  const workflowMode =
-    job.daily_mode ||
-    job.initialization_mode ||
-    job.request?.daily_mode ||
-    job.request?.initialization_mode;
-  const workflowLabel =
-    workflowMode === "FULL_THREE_LAYERS"
-      ? "完整三层日更"
-      : workflowMode === "SOURCE_ONLY"
-        ? "仅第一层来源"
-        : workflowMode === "RESET_ALL_BUSINESS_FACTS"
-          ? "清空业务事实后重初始化"
-          : workflowMode === "REUSE_RAW"
-            ? "复用行情补算派生"
-            : workflowMode || "";
-  const heading = element("div", null, "job-progress-heading");
-  heading.append(
-    element(
-      "div",
-      (job.mode === "INITIALIZE" ? "数据初始化" : "数据日更") +
-        (workflowLabel ? ` · ${workflowLabel}` : "") +
-        " · " +
-        (job.target_session || "目标会话未知"),
-      "job-progress-title",
-    ),
-    element(
-      "p",
-      statusLabel(job.status) +
-        " · 已闭合单元 " +
-        count(completedUnits) +
-        "/" +
-        count(plannedUnits) +
-        "（" +
-        (plannedUnits && completedUnits !== null && completedUnits !== undefined
-          ? Math.floor((completedUnits / plannedUnits) * 100) + "%"
-          : "未知") +
-        "）",
-      "job-progress-summary",
-    ),
-    element(
-      "p",
-      "开始 " +
-        (job.started_at || "未开始") +
-        " · 更新 " +
-        (job.updated_at || "未知") +
-        " · 结束 " +
-        (job.completed_at || "运行中"),
-      "muted",
-    ),
-  );
-  root.append(heading);
-  if (String(job.request_key || "").startsWith("SYNTHETIC_ORACLE")) {
-    root.append(
-      element(
-        "p",
-        "合成Oracle测试任务：只展示控制表与截止内已存行数，不代表真实初始化或日更成功。",
-        "job-synthetic-note",
-      ),
-    );
-  }
-  if (job.last_error_code || job.last_error_message) {
-    root.append(
-      element(
-        "p",
-        (job.last_error_code || "任务异常") +
-          "：" +
-          (job.last_error_message || "原因未知"),
-        "job-error",
-      ),
-    );
-  }
-  if (!units.length) {
-    root.append(element("p", "此任务没有阶段与业务表单元。", "muted"));
-    return;
-  }
-  const groups = new Map();
-  for (const unit of units) {
-    if (!groups.has(unit.stage_code)) groups.set(unit.stage_code, []);
-    groups.get(unit.stage_code).push(unit);
-  }
-  for (const [stage, rows] of groups) {
-    const done = rows.filter((row) =>
-      CLOSED_UNIT_STATUSES.includes(row.status),
-    ).length;
-    const details = document.createElement("details");
-    details.className = "job-stage";
-    details.open = rows.some((row) =>
-      [
-        "RUNNING",
-        "FAILED",
-        "INTERRUPTED",
-        "INCOMPLETE",
-        "BLOCKED",
-        "NOT_COMPUTED",
-      ].includes(row.status),
-    );
-    const summaryNode = document.createElement("summary");
-    summaryNode.textContent =
-      (STAGE_LABELS[stage] || stage) + " · 已闭合 " + done + "/" + rows.length;
-    details.append(summaryNode);
-    const tableWrap = element("div", null, "job-table-scroll");
-    const table = document.createElement("table");
-    table.className = "job-progress-table";
-    const header = document.createElement("tr");
-    for (const title of [
-      "业务表",
-      "计划会话",
-      "已核验会话",
-      "预期行",
-      "PG读回行",
-      "新增 / 变更",
-      "删除行",
-      "质量",
-      "状态 / 原因",
-    ]) {
-      header.append(element("th", title));
-    }
-    const thead = document.createElement("thead");
-    thead.append(header);
-    table.append(thead);
-    const tbody = document.createElement("tbody");
-    for (const row of rows) {
-      const tr = document.createElement("tr");
-      tr.append(
-        element("td", String(row.business_table || "")),
-        element("td", row.target_session || "未知"),
-        element(
-          "td",
-          row.verified_at &&
-            ["COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE", "CLEARED"].includes(
-              row.status,
-            )
-            ? row.target_session
-            : "—",
-        ),
-        element("td", count(row.expected_rows)),
-        element("td", count(row.verified_rows)),
-        element(
-          "td",
-          count(row.inserted_rows) + " / " + count(row.updated_rows),
-        ),
-        element("td", count(row.deleted_rows)),
-        element("td", row.quality_status || "未知"),
-        element(
-          "td",
-          statusLabel(row.status) +
-            (row.error_code ? " · " + row.error_code : "") +
-            (row.error_message ? "：" + row.error_message : ""),
-        ),
-      );
-      tbody.append(tr);
-    }
-    table.append(tbody);
-    tableWrap.append(table);
-    details.append(tableWrap);
-    root.append(details);
-  }
+function modeForPage(page) {
+  return page === "initialize" ? "INITIALIZE" : "MANUAL_DAILY";
 }
 
-function renderRecent(root, jobs) {
-  root.replaceChildren();
-  if (!Array.isArray(jobs) || !jobs.length) {
-    root.append(element("p", "暂无已提交任务记录。", "muted"));
-    return;
+function resolveStageLabel(stageCode, stageLabelsMap) {
+  if (!stageCode) return "未知阶段";
+  const map = stageLabelsMap || FALLBACK_STAGE_LABELS;
+  if (map[stageCode]) return map[stageCode];
+  if (FALLBACK_STAGE_LABELS[stageCode]) return FALLBACK_STAGE_LABELS[stageCode];
+  if (String(stageCode).includes(":")) {
+    const [base, sub] = String(stageCode).split(":", 2);
+    const baseLabel = map[base] || FALLBACK_STAGE_LABELS[base] || base;
+    return `${baseLabel}（${sub}）`;
   }
-  const table = document.createElement("table");
-  table.className = "job-recent-table";
-  const head = document.createElement("tr");
-  for (const title of [
-    "模式",
-    "目标会话",
-    "输入范围",
-    "状态",
-    "更新时间",
-    "错误",
-  ]) {
-    head.append(element("th", title));
-  }
-  const thead = document.createElement("thead");
-  thead.append(head);
-  table.append(thead);
-  const tbody = document.createElement("tbody");
-  for (const job of jobs) {
-    const windowLabel =
-      "未复权行情 " +
-      job.history_session_count +
-      " · D0 " +
-      job.d0_output_session_count +
-      " · D1 " +
-      job.d1_output_session_count;
-    const tr = document.createElement("tr");
-    tr.append(
-      element(
-        "td",
-        job.mode === "INITIALIZE"
-          ? job.initialization_mode === "RESET_ALL_BUSINESS_FACTS"
-            ? "重置后初始化"
-            : "复用BaoStock行情初始化"
-          : job.daily_mode || "手动日更",
-      ),
-      element("td", job.target_session || "未知"),
-      element("td", windowLabel),
-      element("td", statusLabel(job.status)),
-      element("td", job.updated_at || "未知"),
-      element(
-        "td",
-        [job.last_error_code, job.last_error_message]
-          .filter(Boolean)
-          .join("：") || "无",
-      ),
+  return String(stageCode);
+}
+
+function jobScopeSummaryText(job) {
+  if (!job) return "—";
+  if (job.mode === "INITIALIZE") {
+    const opLabel =
+      job.operation === "RECOMPUTE"
+        ? "重算业务"
+        : job.operation === "CLEAR_DERIVED"
+          ? "清除业务"
+          : "初始化/补缺";
+    const mods = Array.isArray(job.selected_modules)
+      ? job.selected_modules
+      : [];
+    const counts = Array.isArray(job.module_output_session_counts)
+      ? job.module_output_session_counts
+      : [];
+    const hasSource = mods.includes("BAOSTOCK_PRICES");
+    const baseN = hasSource ? Number(job.history_session_count || 0) : 0;
+    const bizIdx = mods.findIndex(
+      (m) =>
+        ![
+          "BAOSTOCK_PRICES",
+          "BAOSTOCK_UNIVERSE",
+          "BAOSTOCK_MARKET_INDICES",
+          "TDX_SECTOR_MEMBERS",
+        ].includes(m),
     );
-    tbody.append(tr);
+    const bizM = bizIdx >= 0 ? Number(counts[bizIdx] || 0) : 0;
+    return `${opLabel} · 基础 ${baseN} 日 / 业务 ${bizM} 日`;
   }
-  table.append(tbody);
-  root.append(table);
-}
-
-function currentPageBody(page) {
-  const modules = selectedModules(page);
-  const moduleOutputSessionCounts = Object.fromEntries(
-    modules
-      .filter((item) => item.outputSessionCount !== null)
-      .map((item) => [item.code, item.outputSessionCount]),
-  );
-  const countFor = (codes) =>
-    modules.find((item) => codes.includes(item.code))?.outputSessionCount || 0;
-  if (page === "initialize") {
-    return {
-      mode: "INITIALIZE",
-      initialization_mode: byId("dataInitMode").value,
-      target_session: byId("dataInitTarget").value || undefined,
-      history_session_count: Number(byId("dataInitHistory").value),
-      profile_history_session_count:
-        Number(byId("dataInitProfileHistory").value) || null,
-      source_modules: modules
-        .filter((item) => item.layer === "SOURCE")
-        .map((item) => item.code),
-      base_modules: modules
-        .filter((item) => item.layer === "BASE")
-        .map((item) => item.code),
-      research_modules: modules
-        .filter((item) => item.layer === "RESEARCH")
-        .map((item) => item.code),
-      module_output_session_counts: moduleOutputSessionCounts,
-      d0_output_session_count: countFor(["D0", "SOURCE_D0", "D0_RESEARCH"]),
-      d1_output_session_count: countFor(["D1", "SOURCE_D1", "D1_RESEARCH"]),
-      operation: byId("dataInitOperation").value,
-    };
-  }
-  return {
-    mode: "MANUAL_DAILY",
-    daily_mode: byId("dataDailyMode").value,
-    source_modules: modules
-      .filter((item) => item.layer === "SOURCE")
-      .map((item) => item.code),
-    base_modules: modules
-      .filter((item) => item.layer === "BASE")
-      .map((item) => item.code),
-    research_modules: modules
-      .filter((item) => item.layer === "RESEARCH")
-      .map((item) => item.code),
-    output_session_count:
-      modules.find((item) => item.outputSessionCount !== null)
-        ?.outputSessionCount || 1,
-    module_output_session_counts: Object.fromEntries(
-      modules
-        .filter((item) => item.outputSessionCount !== null)
-        .map((item) => [item.code, item.outputSessionCount]),
-    ),
-    operation: byId("dataDailyOperation").value,
-  };
-}
-
-function selectedModules(page) {
-  const root = byId(
-    page === "initialize" ? "dataInitModules" : "dataDailyModules",
-  );
-  return [...root.querySelectorAll("[data-module-code]:checked")].map(
-    (input) => ({
-      code: input.dataset.moduleCode,
-      layer: input.dataset.moduleLayer,
-      cleanupAllowed: input.dataset.cleanupAllowed === "true",
-      outputSessionCount: input.dataset.outputCountId
-        ? Number(byId(input.dataset.outputCountId).value)
-        : null,
-    }),
-  );
+  return `全链日更 · 目标 ${job.target_session || "未知"}`;
 }
 
 export function mountDataJobPages(api) {
   const state = {
-    page: null,
-    plan: null,
-    latestJobId: null,
-    timer: null,
-    loading: false,
-    planBody: null,
-    resetPreviewBody: null,
-    resetResumeFingerprint: null,
-    resetDialogOpen: false,
+    activePage: null,
+    stageLabels: { ...FALLBACK_STAGE_LABELS },
+    capabilities: null,
+    pageState: {
+      initialize: {
+        plan: null,
+        planBody: null,
+        selectedJobId: null,
+        requestSeq: 0,
+        pollFailCount: 0,
+        initializedInputs: false,
+      },
+      daily: {
+        plan: null,
+        planBody: null,
+        selectedJobId: null,
+        requestSeq: 0,
+        pollFailCount: 0,
+      },
+    },
+    pollTimer: null,
     startPending: false,
-    profileHistoryTouched: false,
+    loadedStageDetails: new Map(),
   };
 
-  function normalizeModules(capabilities) {
-    const raw = capabilities.modules ||
-      capabilities.available_modules ||
-      capabilities.module_options || [
-        ...(capabilities.source_modules || []).map((item) => ({
-          layer: "SOURCE",
-          ...item,
-        })),
-        ...(capabilities.base_modules || []).map((item) => ({
-          layer: "BASE",
-          ...item,
-        })),
-        ...(capabilities.research_modules || []).map((item) => ({
-          layer: "RESEARCH",
-          ...item,
-        })),
-      ];
-    let modules = raw;
-    if (raw && !Array.isArray(raw) && typeof raw === "object") {
-      modules = Object.entries(raw).flatMap(([layer, entries]) =>
-        Array.isArray(entries)
-          ? entries.map((entry) => ({ layer, ...entry }))
-          : [],
-      );
+  function clearPollTimer() {
+    if (state.pollTimer) {
+      window.clearTimeout(state.pollTimer);
+      state.pollTimer = null;
     }
-    if (!Array.isArray(modules)) return [];
-    const normalized = new Map();
-    for (const item of modules) {
-      const code = String(item.code || item.module_code || "").toUpperCase();
-      if (!code) continue;
-      const layer = String(item.layer || item.layer_code || "").toUpperCase();
-      if (!CURRENT_MODULE_CODES[layer]?.has(code)) continue;
-      const key = `${layer}:${code}`;
-      const module = {
-        ...item,
-        code,
-        module_code: code,
-        label:
-          code === "BAOSTOCK_PRICES"
-            ? "BaoStock股票价格"
-            : item.label || item.title || code,
-      };
-      const previous = normalized.get(key);
-      if (!previous) normalized.set(key, module);
-    }
-    return [...normalized.values()];
   }
 
-  function renderModulePicker(page, capabilities) {
-    const root = byId(
-      page === "initialize" ? "dataInitModules" : "dataDailyModules",
-    );
-    const previous = new Map(
-      [...root.querySelectorAll("[data-module-code]")].map((input) => [
-        input.dataset.moduleCode,
-        input.checked,
-      ]),
-    );
-    const previousCounts = new Map(
-      [...root.querySelectorAll("[data-output-for]")].map((input) => [
-        input.dataset.outputFor,
-        input.value,
-      ]),
-    );
-    const modules = normalizeModules(capabilities).filter((item) => {
-      const layer = String(item.layer || item.layer_code || "").toUpperCase();
-      return Object.hasOwn(LAYER_LABELS, layer);
-    });
-    root.replaceChildren();
-    if (!modules.length) {
-      root.append(
-        element(
-          "p",
-          "服务尚未返回可执行模块清单；当前不允许按猜测启动生产者。",
-          "job-error",
-        ),
-      );
-      return;
-    }
-    for (const layer of ["SOURCE", "BASE", "RESEARCH"]) {
-      const rows = modules.filter(
-        (item) =>
-          String(item.layer || item.layer_code || "").toUpperCase() === layer,
-      );
-      if (!rows.length) continue;
-      const group = document.createElement("fieldset");
-      group.className = "job-module-group";
-      const legend = element("legend", LAYER_LABELS[layer]);
-      group.append(legend);
-      const options = element("div", null, "job-module-options");
-      for (const item of rows) {
-        const code = String(item.code || item.module_code || "");
-        if (!code) continue;
-        const implemented = item.implemented !== false;
-        const available = item.available !== false && implemented;
-        const wrapper = element("div", null, "job-module-option");
-        const checkbox = document.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.dataset.moduleCode = code;
-        checkbox.dataset.moduleLayer = layer;
-        checkbox.dataset.moduleAvailable = String(available);
-        checkbox.dataset.cleanupAllowed = String(item.cleanup_allowed === true);
-        checkbox.dataset.cleanupReason = item.cleanup_reason || "";
-        checkbox.disabled = !available;
-        const defaultSelected =
-          page === "daily"
-            ? byId("dataDailyMode").value === "SOURCE_ONLY"
-              ? layer === "SOURCE"
-              : true
-            : Boolean(item.default_selected);
-        checkbox.checked = previous.has(code)
-          ? previous.get(code)
-          : defaultSelected && available;
-        const moduleLabel = element("label", null, "job-module-label");
-        moduleLabel.append(
-          checkbox,
-          element("span", item.label || item.title || code),
-        );
-        wrapper.append(moduleLabel);
-        if (!available) {
-          const reason = item.reason || item.status || "当前不可执行";
-          checkbox.dataset.unavailableReason = reason;
-          const note = element("small", reason, "job-module-unavailable");
-          note.dataset.moduleReason = "true";
-          wrapper.append(note);
-        } else if (layer !== "SOURCE") {
-          const countId = `dataJobCount_${page}_${code.replace(/[^A-Za-z0-9_-]/g, "_")}`;
-          const countLabel = element("span", "最近输出");
-          const countInput = document.createElement("input");
-          countInput.type = "number";
-          countInput.min = "1";
-          countInput.max = "32767";
-          countInput.step = "1";
-          countInput.value =
-            previousCounts.get(code) || (page === "daily" ? "1" : "5");
-          countInput.id = countId;
-          countInput.setAttribute(
-            "aria-label",
-            `${item.label || code}输出会话数`,
-          );
-          countInput.dataset.outputFor = code;
-          countInput.disabled = !checkbox.checked;
-          checkbox.dataset.outputCountId = countId;
-          checkbox.addEventListener("change", () => {
-            countInput.disabled = !checkbox.checked;
-            invalidateStart(page);
-          });
-          countInput.addEventListener("input", () => invalidateStart(page));
-          wrapper.append(countLabel, countInput, element("span", "个官方会话"));
-        }
-        checkbox.addEventListener("change", () => {
-          if (page === "daily") byId("dataDailyMode").value = "CUSTOM";
-          invalidateStart(page);
-        });
-        options.append(wrapper);
-      }
-      group.append(options);
-      root.append(group);
-    }
-    updateCleanupAvailability(page);
-  }
-
-  function applyDailyPreset() {
-    const sourceOnly = byId("dataDailyMode").value === "SOURCE_ONLY";
-    if (byId("dataDailyMode").value === "CUSTOM") {
-      invalidateStart("daily");
-      return;
-    }
-    for (const checkbox of byId("dataDailyModules").querySelectorAll(
-      "[data-module-code]",
-    )) {
-      const isSource = checkbox.dataset.moduleLayer === "SOURCE";
-      const available = checkbox.dataset.moduleAvailable === "true";
-      checkbox.checked = available && (sourceOnly ? isSource : true);
-      if (checkbox.dataset.outputCountId) {
-        byId(checkbox.dataset.outputCountId).disabled = !checkbox.checked;
-      }
-    }
-    byId("dataDailyOperation").value = "FILL_MISSING";
-    invalidateStart("daily");
-  }
-
-  function updateInitializationMode() {
-    const reset = byId("dataInitMode").value === "RESET_ALL_BUSINESS_FACTS";
-    if (
-      reset &&
-      ["CLEAR_DERIVED", "CLEAR_AND_REGENERATE"].includes(
-        byId("dataInitOperation").value,
-      )
-    ) {
-      byId("dataInitOperation").value = "FILL_MISSING";
-    }
-    if (reset) {
-      const modules = byId("dataInitModules");
-      for (const moduleCode of ["BAOSTOCK_PRICES", "TDX_SECTOR_MEMBERS"]) {
-        const checkbox = modules.querySelector(
-          `[data-module-code="${moduleCode}"]`,
-        );
-        if (checkbox) checkbox.checked = true;
-      }
-    }
-    byId("dataInitResetNotice").hidden = !reset;
-    byId("dataInitOperationWrap").hidden = reset;
-    byId("dataInitOperation").disabled = reset;
-    updateCleanupAvailability("initialize");
-    invalidateStart("initialize");
-  }
-
-  function updateCleanupAvailability(page) {
-    const root = byId(
-      page === "initialize" ? "dataInitModules" : "dataDailyModules",
-    );
-    const operation = byId(
-      page === "initialize" ? "dataInitOperation" : "dataDailyOperation",
-    ).value;
-    const cleanupRequested = ["CLEAR_DERIVED", "CLEAR_AND_REGENERATE"].includes(
-      operation,
-    );
-    for (const checkbox of root.querySelectorAll("[data-module-code]")) {
-      const wrapper = checkbox.closest(".job-module-option");
-      const available = checkbox.dataset.moduleAvailable === "true";
-      const sourceLayer = checkbox.dataset.moduleLayer === "SOURCE";
-      const cleanupAllowed = checkbox.dataset.cleanupAllowed === "true";
-      const canClean = !sourceLayer && cleanupAllowed;
-      const allowed = available && (!cleanupRequested || canClean);
-      checkbox.disabled = !allowed;
-      if (!allowed && checkbox.checked) checkbox.checked = false;
-      if (checkbox.dataset.outputCountId) {
-        const outputCount = byId(checkbox.dataset.outputCountId);
-        outputCount.disabled = !checkbox.checked;
-      }
-
-      let reason = wrapper.querySelector("[data-module-reason]");
-      if (cleanupRequested && !canClean) {
-        if (!reason) {
-          reason = element("small", null, "job-module-unavailable");
-          reason.dataset.moduleReason = "true";
-          wrapper.append(reason);
-        }
-        const configuredReason = checkbox.dataset.cleanupReason;
-        const cleanupReason = sourceLayer
-          ? "基础来源为保留层，不允许通过派生清理操作删除。"
-          : /[\u3400-\u9fff]/.test(configuredReason)
-            ? configuredReason
-            : `该模块未声明受控派生清理能力，不能清理。${configuredReason ? `（原因码：${configuredReason}）` : ""}`;
-        reason.textContent = available
-          ? cleanupReason
-          : `模块当前不可执行；${cleanupReason}`;
-      } else if (reason && checkbox.dataset.moduleAvailable === "false") {
-        reason.textContent =
-          checkbox.dataset.unavailableReason || "当前不可执行";
-      } else if (reason) {
-        reason.remove();
-      }
-    }
+  function leave() {
+    state.activePage = null;
+    clearPollTimer();
   }
 
   function invalidateStart(page) {
-    byId(page === "initialize" ? "startDataInit" : "startDataDaily").disabled =
-      true;
-    state.planBody = null;
-    if (page === "initialize") {
-      state.resetResumeFingerprint = null;
-      state.resetPreviewBody = null;
-    }
+    const btn = byId(
+      page === "initialize" ? "startDataInit" : "startDataDaily",
+    );
+    if (btn) btn.disabled = true;
+    state.pageState[page].planBody = null;
+    state.pageState[page].plan = null;
   }
 
-  function requestBodyForPage(page) {
-    const body = currentPageBody(page);
+  function parseNonNegativeInt(rawValue, label, maxLimit) {
+    const trimmed = String(rawValue ?? "").trim();
+    if (trimmed === "") {
+      return { ok: false, message: `${label}不能为空。` };
+    }
+    if (!/^\d+$/.test(trimmed)) {
+      return { ok: false, message: `${label}必须是非负整数。` };
+    }
+    const num = Number(trimmed);
+    if (!Number.isSafeInteger(num) || num < 0) {
+      return { ok: false, message: `${label}必须是非负整数。` };
+    }
+    if (maxLimit && num > maxLimit) {
+      return {
+        ok: false,
+        message: `${label}不能超过当前配置上限（${maxLimit} 个官方交易日）。`,
+      };
+    }
+    return { ok: true, value: num };
+  }
+
+  function buildRequestBody(page) {
+    if (page === "daily") {
+      return { body: { mode: "MANUAL_DAILY" } };
+    }
+    const maxBase =
+      state.capabilities?.history_session_count_limits?.maximum || 250;
+    const baseParsed = parseNonNegativeInt(
+      byId("dataInitBaseSessions").value,
+      "基础数据交易日数",
+      maxBase,
+    );
+    if (!baseParsed.ok) return { error: baseParsed.message };
+    const bizParsed = parseNonNegativeInt(
+      byId("dataInitBusinessSessions").value,
+      "系统业务数据交易日数",
+      32767,
+    );
+    if (!bizParsed.ok) return { error: bizParsed.message };
+    const operation = byId("dataInitOperation").value || "FILL_MISSING";
+    if (baseParsed.value === 0 && bizParsed.value === 0) {
+      return { error: "基础数据与系统业务数据交易日数不能同时为 0。" };
+    }
+    if (
+      (operation === "RECOMPUTE" || operation === "CLEAR_DERIVED") &&
+      bizParsed.value <= 0
+    ) {
+      return {
+        error: "重算或清除系统业务数据时，系统业务数据交易日数必须大于 0。",
+      };
+    }
+    const target = byId("dataInitTarget").value || undefined;
     return {
-      ...body,
-      ...(page === "initialize" && state.resetResumeFingerprint
-        ? { reset_preview_fingerprint: state.resetResumeFingerprint }
-        : {}),
+      body: {
+        mode: "INITIALIZE",
+        target_session: target,
+        history_session_count:
+          operation === "RECOMPUTE" || operation === "CLEAR_DERIVED"
+            ? 0
+            : baseParsed.value,
+        business_output_session_count: bizParsed.value,
+        operation,
+      },
     };
+  }
+
+  function renderRunningBanner(page, runningJob) {
+    const banner = byId(
+      page === "initialize"
+        ? "dataInitRunningBanner"
+        : "dataDailyRunningBanner",
+    );
+    if (!banner) return;
+    if (!runningJob || runningJob.status !== "RUNNING") {
+      banner.hidden = true;
+      banner.replaceChildren();
+      return;
+    }
+    const isSameType = runningJob.mode === modeForPage(page);
+    const live = runningJob.live_progress;
+    const stageText = live?.stage_label
+      ? ` · 当前阶段：${live.stage_label}`
+      : "";
+    banner.hidden = false;
+    banner.replaceChildren(
+      element(
+        "span",
+        isSameType
+          ? `当前后台正在执行本类型任务（${jobScopeSummaryText(runningJob)}${stageText}），刷新或切页不会中断。`
+          : `当前后台正在执行另一类型任务（${runningJob.mode === "INITIALIZE" ? "数据初始化" : "数据日更"} · ${jobScopeSummaryText(runningJob)}${stageText}），本机同一时间仅允许一个写入任务。`,
+      ),
+    );
   }
 
   function populateTargets(capabilities) {
     const select = byId("dataInitTarget");
+    if (!select) return;
     const cutoff = capabilities.research_cutoff || "9999-12-31";
-    const sessions = (
-      capabilities.available_target_sessions ||
-      capabilities.official_calendar_sessions ||
-      capabilities.price_coverage?.closed_sessions ||
-      capabilities.raw_coverage?.closed_sessions ||
-      []
-    ).filter((session) => String(session) <= cutoff);
+    const sessions = (capabilities.available_target_sessions || []).filter(
+      (session) => String(session) <= cutoff,
+    );
     const previous = select.value;
     select.replaceChildren();
     if (!sessions.length) {
-      select.append(element("option", "没有已存官方会话", ""));
+      select.append(element("option", "没有可用官方会话", ""));
       select.disabled = true;
       return;
     }
@@ -782,574 +335,189 @@ export function mountDataJobPages(api) {
   }
 
   function renderCapabilities(capabilities) {
-    const raw = capabilities.price_coverage || capabilities.raw_coverage || {};
-    const summary =
-      "PG闭合BaoStock未复权行情 " +
-      count(raw.stored_session_count) +
-      " 个官方会话 · " +
-      (raw.first_stored_session || "未知") +
-      " 至 " +
-      (raw.last_stored_session || "未知") +
-      " · 研究截止 " +
-      capabilities.research_cutoff;
-    for (const id of ["dataInitCoverage", "dataDailyCoverage"]) {
-      byId(id).textContent = summary;
+    state.capabilities = capabilities;
+    if (
+      capabilities.stage_labels &&
+      typeof capabilities.stage_labels === "object"
+    ) {
+      state.stageLabels = {
+        ...FALLBACK_STAGE_LABELS,
+        ...capabilities.stage_labels,
+      };
     }
-    const completedSession =
-      raw.last_completed_research_session ||
-      raw.latest_complete_profile_session;
+    const summary = capabilities.coverage_summary || {};
+    const baseCov = summary.base_coverage || {};
+    const bizCov = summary.business_coverage || {};
+    const baseText = baseCov.initialized
+      ? `基础数据连续完成至 ${baseCov.contiguous_through || "存在前段缺口"}（已覆盖 ${count(baseCov.covered_count)}/${count(baseCov.expected_count)} 日${baseCov.missing_sessions?.length ? `，缺 ${baseCov.missing_sessions.length} 日` : ""}）`
+      : "基础数据尚未初始化";
+    const bizText = bizCov.initialized
+      ? `系统业务连续完成至 ${bizCov.contiguous_through || "存在前段缺口"}（已覆盖 ${count(bizCov.covered_count)}/${count(bizCov.expected_count)} 日${bizCov.missing_sessions?.length ? `，缺 ${bizCov.missing_sessions.length} 日` : ""}）`
+      : "系统业务尚未初始化";
+    const targetText = `目标官方日 ${summary.target_session || "未知"} · 研究截止 ${capabilities.research_cutoff || "未知"}`;
+
+    byId("dataInitCoverage").textContent =
+      `${targetText} · ${baseText} · ${bizText}`;
+    const dailyKindLabel =
+      DAILY_KIND_LABELS[summary.daily_kind] || summary.daily_kind || "待检查";
     byId("dataDailyCoverage").textContent =
-      "最近完成研究会话 " +
-      (completedSession || "未知") +
-      " · 来源捕获 " +
-      (raw.last_completed_source_capture_id ||
-        raw.last_completed_capture_id ||
-        "未知") +
-      " · 页面只显示研究截止内已完成会话 · " +
-      summary;
-    const gate = capabilities.execution_authorized
-      ? "本机运行许可已启用；开始后仍会核验来源、会话窗口与PG覆盖。"
-      : "当前数据服务未开放真实行情执行。预检只读PG与官方日历，不请求来源、不写行情；初始化和日更无法启动。";
+      `${targetText} · ${baseText} · ${bizText} · 本次判定：${dailyKindLabel}`;
+
+    const gateText = capabilities.execution_authorized
+      ? "本机运行许可已启用；实际启动前后端将再次核验日历、来源与PG覆盖。"
+      : "当前服务未开放真实行情采集许可。预检仅只读核验PG与官方日历，不发起外部请求、不写库。";
     for (const id of ["dataInitGate", "dataDailyGate"]) {
-      byId(id).textContent = gate;
-      byId(id).classList.toggle(
+      const el = byId(id);
+      el.textContent = gateText;
+      el.classList.toggle(
         "job-gate-blocked",
         !capabilities.execution_authorized,
       );
     }
-    byId("dataInitStatus").textContent = capabilities.execution_authorized
-      ? "待预检"
-      : "受限";
-    byId("dataDailyStatus").textContent = capabilities.execution_authorized
-      ? "未启动"
-      : "受限";
-    populateTargets(capabilities);
-    if (!state.profileHistoryTouched) {
-      const profileWindow =
-        capabilities.current_profile_history_session_count ??
-        capabilities.core_max_actual_lookback;
-      const normalizedProfileWindow = Number(profileWindow);
-      byId("dataInitProfileHistory").value =
-        Number.isInteger(normalizedProfileWindow) && normalizedProfileWindow > 0
-          ? String(normalizedProfileWindow)
-          : "";
-    }
-    renderModulePicker("initialize", capabilities);
-    renderModulePicker("daily", capabilities);
-    renderRecent(byId("dataInitRecent"), capabilities.recent_jobs);
-    renderRecent(byId("dataDailyRecent"), capabilities.recent_jobs);
-  }
 
-  function renderBusinessResetPreview(root, preview, body) {
-    if (!preview) return;
-    root.replaceChildren();
-    const title = element(
-      "h3",
-      preview.resume_existing_reset
-        ? "恢复既有重初始化任务"
-        : "业务事实清理与重初始化预览",
-    );
-    root.append(title);
-    const database =
-      preview.database_name ||
-      preview.database_identity ||
-      preview.database ||
-      "未提供";
-    const schema = preview.schema || preview.schema_name || "未提供";
-    const targets =
-      preview.target_sessions ||
-      (preview.target_session ? [preview.target_session] : []);
-    const targetRange =
-      Array.isArray(targets) && targets.length
-        ? `${targets.length}个官方会话（${targets[0]} 至 ${targets[targets.length - 1]}）`
-        : "未提供";
-    const sourceModules = Array.isArray(body.source_modules)
-      ? body.source_modules
-      : [];
-    const rawCount = body.history_session_count;
-    const outputs = Object.entries(body.module_output_session_counts || {}).map(
-      ([module, sessions]) => `${module}：${sessions}个输出会话`,
-    );
-    const scope = document.createElement("dl");
-    scope.className = "job-cleanup-preview";
-    for (const [label, value] of [
-      ["PG数据库", database],
-      ["业务schema", schema],
-      ["目标官方会话", targetRange],
-      ["基础行情目标", `${rawCount || "未提供"}个官方会话`],
-      [
-        "Core/Profile历史输入窗口",
-        body.profile_history_session_count
-          ? `${body.profile_history_session_count}个官方会话`
-          : "未提供当前算法窗口",
-      ],
-      ["来源选择", sourceModules.join("、") || "未选择"],
-      ["画像与算法输出", outputs.join("；") || "未选择派生模块"],
-      ["范围预检", preview.complete === true ? "完整" : "未完成"],
-      [
-        "必需来源可用性",
-        preview.source_ready === true || preview.sources_ready === true
-          ? "已确认可用"
-          : preview.source_preflight_required_before_delete === true
-            ? preview.resume_existing_reset
-              ? "恢复前逐项核验；清理步骤已提交"
-              : "任务启动后逐项核验；未通过则保留现有事实"
-            : "未证明可重建",
-      ],
-    ]) {
-      scope.append(element("dt", label), element("dd", value));
+    const maxLimit = capabilities.history_session_count_limits?.maximum;
+    if (maxLimit) {
+      byId("dataInitBaseSessions").max = String(maxLimit);
+      byId("dataInitBaseHelp").textContent =
+        `涵盖 BaoStock RAW/QFQ 行情、证券基本资料、逐日名录、参考指数与 TDX 行业/GN 成员快照（当前上限 ${maxLimit} 日）；填 0 表示仅复用已存基础数据。`;
     }
-    root.append(scope);
-
-    const tableRows = Array.isArray(preview.affected_tables)
-      ? preview.affected_tables
-      : [];
-    root.append(
-      element(
-        "h3",
-        preview.resume_existing_reset
-          ? "当前已重建表与PG读回行数"
-          : "将清除的业务表与预计行数",
-      ),
-    );
-    if (!tableRows.length) {
-      root.append(
-        element(
-          "p",
-          "后端尚未返回精确业务表清单；在清单完整前不能确认或清理。",
-          "job-error",
-        ),
-      );
-    } else {
-      const table = document.createElement("table");
-      const head = document.createElement("tr");
-      head.append(element("th", "业务表"), element("th", "预计行数"));
-      const thead = document.createElement("thead");
-      thead.append(head);
-      table.append(thead);
-      const tbody = document.createElement("tbody");
-      for (const row of tableRows) {
-        const name =
-          typeof row === "string"
-            ? row
-            : row.table || row.table_name || row.business_table || "未知";
-        const rows =
-          typeof row === "string" ? null : (row.row_count ?? row.rows);
-        const tr = document.createElement("tr");
-        tr.append(element("td", name), element("td", count(rows)));
-        tbody.append(tr);
-      }
-      table.append(tbody);
-      root.append(table);
-    }
-    root.append(
-      element("p", "预计清理总行数：" + count(preview.affected_rows)),
-    );
-    const retained =
-      preview.retained_objects ||
-      preview.retained_identity_migration_config ||
-      preview.preserved_objects ||
-      preview.retained ||
-      [];
-    const retainedItems = Array.isArray(retained)
-      ? retained.map(plainValue)
-      : Object.entries(retained).map(
-          ([name, value]) => `${name}：${plainValue(value)}`,
-        );
-    root.append(
-      element("h3", "将保留的运行基础"),
-      element(
-        "p",
-        retainedItems.join("；") ||
-          "后端尚未明确身份、迁移记录及运行配置保留范围。",
-        retainedItems.length ? "" : "job-error",
-      ),
-    );
-    if (preview.blocked_reasons?.length) {
-      root.append(
-        element(
-          "p",
-          "预检阻断：" + preview.blocked_reasons.join("、"),
-          "job-error",
-        ),
-      );
-    }
-    if (preview.irreversible_warning) {
-      root.append(element("p", preview.irreversible_warning, "job-error"));
-    } else {
-      root.append(
-        element(
-          "p",
-          preview.resume_existing_reset
-            ? "原清理事务已经提交；本次只验证来源并从已完成PG单元继续，不会再次清空。"
-            : "此操作会先清除已列出的业务事实，清除结果无法直接撤销；只有预检完整且所选必需来源可以合法重建时才会继续。",
-          "job-error",
-        ),
-      );
-    }
-  }
-
-  function resetPreviewReady(preview) {
     if (
-      preview?.complete !== true ||
-      (preview.source_ready !== true &&
-        preview.sources_ready !== true &&
-        preview.source_preflight_required_before_delete !== true) ||
-      typeof preview.reset_preview_fingerprint !== "string" ||
-      preview.reset_preview_fingerprint.length === 0 ||
-      !Number.isFinite(Number(preview.affected_rows))
+      !state.pageState.initialize.initializedInputs &&
+      capabilities.default_initialize_counts
     ) {
-      return false;
+      const defBase =
+        capabilities.default_initialize_counts.base_sessions ?? 200;
+      const defBiz =
+        capabilities.default_initialize_counts.business_sessions ?? 5;
+      byId("dataInitBaseSessions").value = String(
+        maxLimit ? Math.min(defBase, maxLimit) : defBase,
+      );
+      byId("dataInitBusinessSessions").value = String(defBiz);
+      state.pageState.initialize.initializedInputs = true;
     }
-    const tables = preview.affected_tables;
-    const retained =
-      preview.retained_objects ||
-      preview.retained_identity_migration_config ||
-      preview.preserved_objects ||
-      preview.retained;
-    const retainedPresent = Array.isArray(retained)
-      ? retained.length > 0
-      : retained && typeof retained === "object"
-        ? Object.keys(retained).length > 0
-        : Boolean(retained);
-    return (
-      Array.isArray(tables) &&
-      tables.length > 0 &&
-      tables.every((row) => {
-        const name =
-          typeof row === "string"
-            ? row
-            : row?.table || row?.table_name || row?.business_table;
-        const rowCount =
-          typeof row === "string" ? null : (row?.row_count ?? row?.rows);
-        return (
-          Boolean(name) &&
-          rowCount !== null &&
-          rowCount !== undefined &&
-          Number.isFinite(Number(rowCount))
-        );
-      }) &&
-      retainedPresent
+
+    populateTargets(capabilities);
+    renderRunningBanner("initialize", capabilities.running_job);
+    renderRunningBanner("daily", capabilities.running_job);
+    renderRecent(
+      byId("dataInitRecent"),
+      capabilities.recent_initialize_jobs,
+      "initialize",
+    );
+    renderRecent(
+      byId("dataDailyRecent"),
+      capabilities.recent_daily_jobs,
+      "daily",
     );
   }
 
-  function renderPlan(plan, page) {
-    state.plan = plan;
-    state.planBody = JSON.stringify(requestBodyForPage(page));
+  function renderPlan(plan, page, requestBodyObj) {
+    const ps = state.pageState[page];
+    ps.plan = plan;
+    ps.planBody = requestBodyObj ? JSON.stringify(requestBodyObj) : null;
     const root = byId(page === "initialize" ? "dataInitPlan" : "dataDailyPlan");
     root.replaceChildren();
     byId(
       page === "initialize" ? "dataInitStatus" : "dataDailyStatus",
     ).textContent = statusLabel(plan.status);
-    if (plan.baostock_request_status) {
-      const request = plan.baostock_request_status;
-      const budget = plan.baostock_request_budget;
-      const budgetText = budget
-        ? `登录批次需要 ${budget.required_login_batches}，当前允许 ${budget.allowed_login_batches}，代码会话数 ${budget.symbol_session_units}。`
-        : "尚无可用的BaoStock行情请求预算。";
-      root.append(
+
+    const headline = element(
+      "p",
+      `预检状态：${statusLabel(plan.status)}${plan.target_session ? ` · 目标官方日 ${plan.target_session}` : ""}`,
+      plan.executable ? "job-plan-ready" : "job-plan-blocked",
+    );
+    root.append(headline);
+
+    if (page === "daily" && plan.daily_scope_summary) {
+      const ds = plan.daily_scope_summary;
+      const grid = element("div", null, "job-summary-grid");
+      const kindText = DAILY_KIND_LABELS[ds.kind] || ds.kind || "未知";
+      grid.append(
+        element("div", `本次类型：${kindText}`),
         element(
-          "p",
-          `BaoStock来源可用性：${request.source_availability}；请求策略：${request.request_policy}；本次采集授权：${request.execution_authorized ? "允许" : "未授权"}。${budgetText}未联网检查来源状态，也未发送网络请求。`,
-          "muted",
+          "div",
+          `待补基础日：${formatDateList(ds.baostock_price_sessions)}`,
+        ),
+        element(
+          "div",
+          `待补业务日：${formatDateList(ds.missing_business_sessions)}`,
+        ),
+        element(
+          "div",
+          `内部缺口日：${formatDateList(ds.internal_gap_sessions)}`,
         ),
       );
-    }
-    root.append(
-      element(
-        "p",
-        "计划状态：" +
-          statusLabel(plan.status) +
-          (plan.target_session ? " · 目标会话 " + plan.target_session : ""),
-        plan.executable ? "job-plan-ready" : "job-plan-blocked",
-      ),
-    );
-    if (page === "daily") {
-      byId("startDataDaily").textContent = plan.resume_existing_job
-        ? "恢复未完成日更"
-        : "手动开始日更";
-    } else {
-      const resetPreview = plan.reset_preview || plan.business_reset_preview;
-      byId("startDataInit").textContent =
-        currentPageBody(page).initialization_mode ===
-          "RESET_ALL_BUSINESS_FACTS" &&
-        !plan.executable &&
-        resetPreviewReady(resetPreview)
-          ? "查看清理确认"
-          : "开始数据初始化";
-    }
-    if (
-      page === "initialize" &&
-      currentPageBody(page).initialization_mode === "RESET_ALL_BUSINESS_FACTS"
-    ) {
-      const preview = plan.reset_preview || plan.business_reset_preview;
-      if (preview) {
-        byId("startDataInit").textContent =
-          plan.resume_existing_job || preview.resume_existing_reset
-            ? "恢复未完成重初始化"
-            : !plan.executable && resetPreviewReady(preview)
-              ? "查看清理确认"
-              : "清空后重初始化";
-        const previewRoot = element("section", null, "job-reset-summary");
-        renderBusinessResetPreview(previewRoot, preview, currentPageBody(page));
-        root.append(previewRoot);
-      } else {
-        root.append(
+      if (ds.mature_followup_sessions?.length) {
+        grid.append(
           element(
-            "p",
-            "后端尚未返回全库重初始化预览；未提供完整表/行数和来源可用性时不能启动。",
-            "job-error",
+            "div",
+            `到期后继更新日：${formatDateList(ds.mature_followup_sessions)}`,
           ),
         );
       }
-    }
-    if (plan.resume_existing_job) {
-      root.append(
-        element(
-          "p",
-          "检测到未完成任务，将沿用原任务输入并从已提交读回的单元继续。",
-          "muted",
-        ),
-      );
-    }
-    if (plan.raw_history_session_count_available !== undefined) {
-      root.append(
-        element(
-          "p",
-          "基础BaoStock未复权行情窗口 " +
-            plan.raw_history_session_count_available +
-            " 个本次计算输入官方会话；精确可复用同捕获已闭合 " +
-            plan.raw_history_sessions_in_pg +
-            " 个，未在PG中找到 " +
-            (plan.missing_raw_sessions || []).length +
-            " 个；截止内PG总BaoStock未复权行情会话 " +
-            (plan.source_coverage?.pg_closed_raw_session_count ?? "未知") +
-            " 个；当前画像来源捕获 " +
-            (plan.source_coverage?.active_pg_source_capture_id ||
-              plan.source_coverage?.active_source_capture_id ||
-              "未唯一绑定") +
-            "。来源覆盖：" +
-            (plan.source_coverage?.status || "未知") +
-            "。",
-        ),
-      );
-    }
-    if (Number.isInteger(currentPageBody(page).profile_history_session_count)) {
-      root.append(
-        element(
-          "p",
-          "Core/Profile每个输出日分别使用 " +
-            currentPageBody(page).profile_history_session_count +
-            " 个官方历史会话；该窗口独立于基础行情输入量和输出保存范围。",
-          "muted",
-        ),
-      );
-    }
-    if (plan.market_breadth_sessions?.length) {
-      root.append(
-        element(
-          "p",
-          "市场宽度计划覆盖 " +
-            plan.market_breadth_sessions.length +
-            " 个会话（" +
-            plan.market_breadth_sessions[0] +
-            " 至 " +
-            plan.market_breadth_sessions[
-              plan.market_breadth_sessions.length - 1
-            ] +
-            "）；成交参与计划覆盖 " +
-            (plan.market_participation_sessions || []).length +
-            " 个已选Profile输出日。",
-          "muted",
-        ),
-      );
-    }
-    const selectedResearchModules = new Set(
-      (currentPageBody(page).research_modules || []).map((item) =>
-        String(item).toUpperCase(),
-      ),
-    );
-    if (
-      plan.d1_calculation_session_count &&
-      (selectedResearchModules.has("D1") || plan.legacy_request === true)
-    ) {
-      root.append(
-        element(
-          "p",
-          "D1算法窗口沿用PG中唯一已存合同 " +
-            plan.d1_calculation_session_count +
-            " 个会话；此值与D1输出保存范围分开。",
-        ),
-      );
-    } else if (
-      plan.d1_output_session_count > 0 &&
-      (selectedResearchModules.has("D1") || plan.legacy_request === true)
-    ) {
-      root.append(element("p", "没有唯一已存D1算法窗口；D1输出保留为未计算。"));
-    }
-    const outputs = [];
-    if (plan.d0_output_sessions?.length) {
-      outputs.push(
-        "D0：" +
-          plan.d0_output_sessions[0] +
-          " 至 " +
-          plan.d0_output_sessions[plan.d0_output_sessions.length - 1] +
-          "（" +
-          plan.d0_output_sessions.length +
-          "日）",
-      );
-    }
-    if (plan.d1_output_sessions?.length) {
-      outputs.push(
-        "D1：" +
-          plan.d1_output_sessions[0] +
-          " 至 " +
-          plan.d1_output_sessions[plan.d1_output_sessions.length - 1] +
-          "（" +
-          plan.d1_output_sessions.length +
-          "日）",
-      );
-    }
-    if (outputs.length) root.append(element("p", outputs.join("；")));
-    const moduleOutputSessions = plan.module_output_sessions || {};
-    const moduleTargets = selectedModules(page).map((item) => {
-      const sessions = moduleOutputSessions[item.code];
-      const range =
-        Array.isArray(sessions) && sessions.length
-          ? `${sessions[0]} 至 ${sessions[sessions.length - 1]}（${sessions.length}个官方会话）`
-          : "计划未返回目标会话";
-      return `${item.code}：${range}`;
-    });
-    if (moduleTargets.length) {
-      const list = document.createElement("ul");
-      list.className = "job-reasons";
-      for (const target of moduleTargets) list.append(element("li", target));
-      root.append(element("h3", "所选模块目标会话"), list);
-    }
-    const currentBody = currentPageBody(page);
-    const isCleanupOperation = [
-      "CLEAR_DERIVED",
-      "CLEAR_AND_REGENERATE",
-    ].includes(currentBody.operation);
-    const plannedModules = Array.isArray(plan.selected_modules)
-      ? plan.selected_modules
-      : selectedModules(page);
-    const plannedModuleCodes = plannedModules.map((item) =>
-      typeof item === "string" ? item : item.module_code || item.code || "",
-    );
-    const sectorModuleSelected = plannedModuleCodes.some((code) =>
-      ["SECTOR_PULSE", "SECTOR_FOLLOWUP"].some((sectorCode) =>
-        String(code).toUpperCase().includes(sectorCode),
-      ),
-    );
-    const snapshotPair = plan.sector_snapshot_pair;
-    if (snapshotPair && sectorModuleSelected) {
-      const snapshotIds = snapshotPair.snapshot_ids || {};
-      const snapshotDetails = [
-        `观察时间：${snapshotPair.observed_at || "未知"}`,
-        `行业快照：${snapshotIds.INDUSTRY || "不可用"}`,
-        `GN概念快照：${snapshotIds.CONCEPT || "不可用"}`,
-        `成员时态：${snapshotPair.membership_mode || "UNKNOWN"}`,
-      ];
-      for (const snapshot of snapshotPair.snapshots || []) {
-        snapshotDetails.push(
-          `${snapshot.source_kind || "来源"}：${snapshot.source_quality || "UNKNOWN"} · ${snapshot.research_mode || "时态未知"}`,
-        );
+      if (ds.reason) {
+        root.append(element("p", ds.reason, "job-error"));
       }
-      root.append(
-        element("h3", "行业 / GN概念快照配对"),
-        element("p", snapshotDetails.join("；"), "muted"),
-      );
+      root.append(grid);
     }
-    const stageUnits = Array.isArray(plan.stage_units) ? plan.stage_units : [];
-    const notReadyUnits = stageUnits.filter((unit) =>
-      ["NOT_DUE", "NOT_COMPUTED"].includes(unit.status || unit.status_code),
-    );
-    if (notReadyUnits.length) {
-      const list = document.createElement("ul");
-      list.className = "job-reasons";
-      for (const unit of notReadyUnits) {
-        const module = unit.module_code || unit.stage_code || "研究模块";
-        const targets = Array.isArray(unit.target_sessions)
-          ? unit.target_sessions.join("、")
-          : unit.target_session || "目标会话未知";
-        const reason =
-          unit.reason_code || unit.error_code || unit.reason || unit.message;
-        list.append(
+
+    if (plan.two_layer_summary) {
+      const base = plan.two_layer_summary.base || {};
+      const biz = plan.two_layer_summary.business || {};
+      const grid = element("div", null, "job-summary-grid");
+      grid.append(
+        element(
+          "div",
+          `基础数据：请求 ${count(base.requested_session_count)} 日${base.start_session ? `（${base.start_session} 至 ${base.end_session}）` : ""} · 待补单元 ${count(base.pending_units)} · 已完整 ${count(base.no_change_units)}`,
+        ),
+        element(
+          "div",
+          `系统业务数据：目标 ${count(biz.planned_sessions_count)} 日${biz.start_session ? `（${biz.start_session} 至 ${biz.end_session}）` : ""} · 待补单元 ${count(biz.pending_units)} · 已完整 ${count(biz.no_change_units)} · 未到期 ${count(biz.not_due_units)}`,
+        ),
+      );
+      if (base.warmup_earlier_sessions?.length) {
+        grid.append(
           element(
-            "li",
-            `${module} · ${targets} · ${statusLabel(unit.status || unit.status_code)}${reason ? ` · ${reason}` : ""}`,
+            "div",
+            `自动预热更早日期：${formatDateList(base.warmup_earlier_sessions)}（自动复用已存合法基础数据）`,
           ),
         );
       }
-      root.append(element("h3", "未到期 / 未计算单元"), list);
+      if (base.missing_price_sessions?.length) {
+        grid.append(
+          element(
+            "div",
+            `缺失价格会话：${formatDateList(base.missing_price_sessions)}`,
+          ),
+        );
+      }
+      root.append(grid);
     }
-    const newModuleRequest =
-      Array.isArray(currentBody.source_modules) ||
-      Array.isArray(currentBody.base_modules) ||
-      Array.isArray(currentBody.research_modules) ||
-      Array.isArray(plan.selected_modules);
-    const legacyRequest =
-      plan.legacy_request === true ||
-      plan.request_kind === "LEGACY" ||
-      plan.request_version === 1 ||
-      !newModuleRequest;
-    const d0ExplicitlyDisabled =
-      plan.d0_skipped_by_user === true ||
-      plan.d0_enabled === false ||
-      currentBody.d0_enabled === false;
-    const d1ExplicitlyDisabled =
-      plan.d1_skipped_by_user === true ||
-      plan.d1_enabled === false ||
-      currentBody.d1_enabled === false;
-    if (
-      plan.d0_output_session_count === 0 &&
-      (legacyRequest || d0ExplicitlyDisabled)
-    ) {
-      root.append(
-        element("p", "D0：SKIPPED_BY_USER（用户关闭D0输出）", "muted"),
+
+    if (plan.cleanup_preview) {
+      const cp = plan.cleanup_preview;
+      const box = element("div", null, "job-cleanup-box");
+      box.append(
+        element(
+          "p",
+          `清理预览：${cp.module_label || cp.module_code} · 目标日 ${formatDateList(cp.target_sessions)} · 影响表 ${count(cp.affected_tables?.length)} 张 · 预计清理 ${count(cp.affected_rows)} 行 · 基础来源保留不变：${cp.raw_rows_untouched === true ? "是" : "未确认"}`,
+        ),
       );
+      root.append(box);
     }
-    if (
-      plan.d1_output_session_count === 0 &&
-      (legacyRequest || d1ExplicitlyDisabled)
-    ) {
-      root.append(
-        element("p", "D1：SKIPPED_BY_USER（用户关闭D1输出）", "muted"),
-      );
-    }
-    const incomplete = [
-      ...(plan.d0_insufficient_previous_sessions || []).map(
-        (day) => "D0 " + day + "：前序价格历史不足",
-      ),
-      ...(plan.d1_insufficient_history_sessions || []).map(
-        (day) => "D1 " + day + "：算法价格窗口不足",
-      ),
-      ...(plan.profile_insufficient_history_sessions || []).map(
-        (day) => "Profile " + day + "：历史窗口不足",
-      ),
-      ...(plan.market_breadth_insufficient_history_sessions || []).map(
-        (day) => "市场宽度 " + day + "：T-4官方BaoStock前复权窗口不足",
-      ),
-      ...(plan.market_participation_insufficient_sessions || []).map(
-        (day) => "成交参与 " + day + "：宽度或Profile未闭合",
-      ),
-    ];
-    if (incomplete.length) {
-      const list = document.createElement("ul");
-      list.className = "job-reasons";
-      for (const reason of incomplete) list.append(element("li", reason));
-      root.append(list);
-    }
+
     const reasons = plan.blocked_reasons || [];
     if (reasons.length) {
       const messages = {
-        DATA_EXECUTION_NOT_AUTHORIZED: "当前任务未获真实行情执行授权。",
+        DATA_EXECUTION_NOT_AUTHORIZED: "当前服务未开放真实行情采集许可。",
+        INITIALIZATION_REQUIRED:
+          "尚未完成数据初始化；请先在“数据初始化”菜单完成初始化。",
         NO_AUTHORIZED_NEW_OFFICIAL_SESSION: "研究截止内没有待更新的官方会话。",
-        D1_HISTORY_WINDOW_NOT_ESTABLISHED: "PG中尚无唯一的D1计算窗口。",
-        D1_HISTORY_WINDOW_AMBIGUOUS: "PG中存在多个D1计算窗口，不能自动选择。",
         HISTORY_INSUFFICIENT_FOR_SOME_OUTPUT_DATES:
-          "部分输出日期缺少所需前序会话。",
+          "部分输出日期缺少所需预热历史，将保留未计算。",
+        HISTORY_SESSION_COUNT_EXCEEDS_BAOSTOCK_POLICY:
+          "请求的基础数据日数超过当前配置上限。",
+        BAOSTOCK_REQUEST_BUDGET_EXCEEDED: "预计来源请求超出当前预算上限。",
       };
       root.append(
         element(
@@ -1359,391 +527,593 @@ export function mountDataJobPages(api) {
         ),
       );
     }
-    for (const item of plan.unplanned_producers || []) {
+
+    // 可展开模块与阶段明细
+    const stageUnits = Array.isArray(plan.stage_units) ? plan.stage_units : [];
+    if (stageUnits.length) {
+      const details = document.createElement("details");
+      details.className = "job-stage";
+      const byStage = new Map();
+      for (const u of stageUnits) {
+        const key = u.stage_code || "UNKNOWN";
+        if (!byStage.has(key))
+          byStage.set(key, {
+            total: 0,
+            pending: 0,
+            noChange: 0,
+            notDue: 0,
+            notComp: 0,
+          });
+        const item = byStage.get(key);
+        item.total += 1;
+        if (u.status === "NOT_STARTED") item.pending += 1;
+        else if (u.status === "NO_CHANGE") item.noChange += 1;
+        else if (u.status === "NOT_DUE") item.notDue += 1;
+        else if (u.status === "NOT_COMPUTED") item.notComp += 1;
+      }
+      details.append(
+        element(
+          "summary",
+          `展开预计执行阶段（共 ${byStage.size} 个阶段 / ${count(stageUnits.length)} 个业务表单元）`,
+        ),
+      );
+      const list = element("ul", null, "job-reasons");
+      for (const [code, stat] of byStage) {
+        list.append(
+          element(
+            "li",
+            `${resolveStageLabel(code, state.stageLabels)}：待执行 ${stat.pending} · 已完整 ${stat.noChange} · 未到期 ${stat.notDue}${stat.notComp ? ` · 未计算 ${stat.notComp}` : ""}`,
+          ),
+        );
+      }
+      details.append(list);
+      root.append(details);
+    }
+
+    const startBtn = byId(
+      page === "initialize" ? "startDataInit" : "startDataDaily",
+    );
+    if (page === "initialize") {
+      const op = byId("dataInitOperation").value;
+      startBtn.textContent =
+        op === "RECOMPUTE"
+          ? "重新计算系统业务数据"
+          : op === "CLEAR_DERIVED"
+            ? "确认清除所选系统业务数据"
+            : "开始初始化 / 补缺";
+    } else {
+      const lastDaily = state.capabilities?.latest_daily_job;
+      const canRetry =
+        lastDaily &&
+        ["FAILED", "INTERRUPTED", "INCOMPLETE"].includes(lastDaily.status);
+      startBtn.textContent = canRetry ? "继续补缺 / 重试" : "开始日更";
+    }
+    const hasRunning = state.capabilities?.running_job?.status === "RUNNING";
+    startBtn.disabled = !plan.executable || hasRunning || state.startPending;
+  }
+
+  async function loadStageRows(jobId, stageCode, container) {
+    const cacheKey = `${jobId}:${stageCode}`;
+    if (state.loadedStageDetails.has(cacheKey)) {
+      renderStageRowsTable(container, state.loadedStageDetails.get(cacheKey));
+      return;
+    }
+    container.replaceChildren(
+      element("p", "正在从 PostgreSQL 读取该阶段明细…", "muted"),
+    );
+    try {
+      const res = await api(
+        `/api/product/data-jobs?id=${encodeURIComponent(jobId)}&include_progress=1&stage=${encodeURIComponent(stageCode)}`,
+      );
+      const rows = res.job?.progress || [];
+      state.loadedStageDetails.set(cacheKey, rows);
+      renderStageRowsTable(container, rows);
+    } catch (error) {
+      container.replaceChildren(
+        element("p", `读取阶段明细失败：${error.message}`, "job-error"),
+      );
+    }
+  }
+
+  function renderStageRowsTable(container, rows) {
+    container.replaceChildren();
+    if (!rows.length) {
+      container.append(element("p", "该阶段暂无明细行。", "muted"));
+      return;
+    }
+    const tableWrap = element("div", null, "job-table-scroll");
+    const table = document.createElement("table");
+    table.className = "job-progress-table";
+    const thead = document.createElement("thead");
+    const header = document.createElement("tr");
+    for (const title of [
+      "业务表",
+      "计划会话",
+      "预期行",
+      "PG读回行",
+      "新增 / 变更 / 删除",
+      "质量",
+      "状态 / 原因",
+    ]) {
+      header.append(element("th", title));
+    }
+    thead.append(header);
+    table.append(thead);
+    const tbody = document.createElement("tbody");
+    for (const row of rows) {
+      const tr = document.createElement("tr");
+      tr.append(
+        element("td", String(row.business_table || "")),
+        element("td", row.target_session || "—"),
+        element("td", count(row.expected_rows)),
+        element("td", count(row.verified_rows)),
+        element(
+          "td",
+          `${count(row.inserted_rows)} / ${count(row.updated_rows)} / ${count(row.deleted_rows)}`,
+        ),
+        element("td", row.quality_status || "—"),
+        element(
+          "td",
+          statusLabel(row.status) +
+            (row.error_code ? ` · ${row.error_code}` : "") +
+            (row.error_message ? `：${row.error_message}` : ""),
+        ),
+      );
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    tableWrap.append(table);
+    container.append(tableWrap);
+  }
+
+  function renderProgress(root, job, page) {
+    root.replaceChildren();
+    if (!job) {
       root.append(
         element(
           "p",
-          (item.stage_code || "研究生产者") +
-            "：" +
-            statusLabel(item.status) +
-            " · " +
-            (item.message || item.reason_code || "所需输入未绑定"),
+          page === "initialize"
+            ? "PostgreSQL 中暂无数据初始化任务记录。"
+            : "PostgreSQL 中暂无数据日更任务记录。",
           "muted",
         ),
       );
+      return;
     }
-    if (plan.cleanup_preview) {
-      const preview = plan.cleanup_preview;
-      const details = document.createElement("dl");
-      details.className = "job-cleanup-preview";
-      const dependents = Array.isArray(preview.dependents)
-        ? preview.dependents.map(dependencySummary)
-        : preview.dependents
-          ? [dependencySummary(preview.dependents)]
-          : [];
-      const entries = [
-        ["模块", preview.module_label || preview.module_code || "未知"],
-        [
-          "来源 / 算法版本",
-          [preview.source_version, preview.algorithm_version]
-            .filter(Boolean)
-            .join(" / ") || "按计划输入",
-        ],
-        ["目标会话", (preview.target_sessions || []).join("、") || "未知"],
-        ["影响表", (preview.affected_tables || []).join("、") || "未知"],
-        ["预计影响行", count(preview.affected_rows)],
-        ["下游依赖", dependents.join("；") || "无 / 未声明"],
-        [
-          "基础BaoStock行情",
-          preview.raw_rows_untouched === true ? "不变" : "需要后端明确说明",
-        ],
-      ];
-      for (const [label, value] of entries) {
-        details.append(element("dt", label), element("dd", value));
-      }
-      root.append(element("h3", "派生结果清理预览"), details);
-    }
-    const body = currentPageBody(page);
-    const derivedModules =
-      body.base_modules.length + body.research_modules.length;
-    const selected = selectedModules(page);
-    const cleanupRequested = ["CLEAR_DERIVED", "CLEAR_AND_REGENERATE"].includes(
-      body.operation,
+    const counts = job.unit_counts || {
+      total: job.planned_units || 0,
+      succeeded: job.completed_units || 0,
+      no_change: 0,
+      not_due: 0,
+      failed: 0,
+      incomplete: 0,
+      running: 0,
+      not_started: 0,
+    };
+    const closedTotal =
+      counts.succeeded + counts.not_due + (counts.skipped || 0);
+    const pct =
+      counts.total > 0
+        ? Math.min(100, Math.floor((closedTotal / counts.total) * 100))
+        : 0;
+
+    const heading = element("div", null, "job-progress-heading");
+    heading.append(
+      element(
+        "div",
+        `${job.mode === "INITIALIZE" ? "数据初始化" : "数据日更"} · ${jobScopeSummaryText(job)} · ${statusLabel(job.status)}`,
+        "job-progress-title",
+      ),
+      element(
+        "p",
+        `总进度 ${count(closedTotal)}/${count(counts.total)}（${pct}%） · 成功 ${count(counts.succeeded)}${counts.no_change ? `（含无变化 ${count(counts.no_change)}）` : ""} · 未到期 ${count(counts.not_due)} · 运行中 ${count(counts.running)} · 失败/未完成 ${count(counts.failed + counts.incomplete)}`,
+        "job-progress-summary",
+      ),
+      element(
+        "p",
+        `开始：${job.started_at || "未开始"} · 已耗时：${formatDuration(job.started_at, job.completed_at)} · 最后更新：${job.updated_at || "未知"}${job.completed_at ? ` · 结束：${job.completed_at}` : ""}`,
+        "muted",
+      ),
     );
-    if (!(body.source_modules.length + derivedModules)) {
-      root.append(element("p", "至少选择一个实际可用模块。", "job-error"));
+    const barWrap = element("div", null, "job-progress-bar");
+    const barFill = element("div", null, "job-progress-bar-fill");
+    barFill.style.width = `${pct}%`;
+    barWrap.append(barFill);
+    heading.append(barWrap);
+    root.append(heading);
+
+    // 实时下载 / 当前阶段卡片
+    if (job.status === "RUNNING" && job.live_progress) {
+      const live = job.live_progress;
+      const liveBox = element("div", null, "job-live-box");
+      const phaseText = PHASE_LABELS[live.phase] || live.phase || "执行中";
+      const parts = [
+        `当前阶段：${live.stage_label || resolveStageLabel(live.stage_code, state.stageLabels)}（${phaseText}）`,
+      ];
+      if (live.coordinate) {
+        parts.push(
+          `坐标：${live.coordinate === "RAW_UNADJUSTED" ? "未复权 RAW" : "前复权 QFQ"}`,
+        );
+      }
+      if (live.total_symbols !== undefined && live.total_symbols !== null) {
+        parts.push(
+          `证券请求：${count(live.processed_symbols)}/${live.total_symbols > 0 ? count(live.total_symbols) : "总数待确定"}`,
+        );
+      }
+      if (live.batch_index && live.total_batches) {
+        parts.push(`批次：${live.batch_index}/${live.total_batches}`);
+      }
+      if (live.succeeded_symbols !== undefined) {
+        parts.push(`成功 ${count(live.succeeded_symbols)}`);
+      }
+      if (live.failed_symbols) {
+        parts.push(`失败 ${count(live.failed_symbols)}`);
+      }
+      if (live.retry_count) {
+        parts.push(`重试 ${count(live.retry_count)}`);
+      }
+      if (live.session_range) {
+        parts.push(`会话范围：${live.session_range}`);
+      }
+      liveBox.append(element("p", parts.join(" · ")));
+      root.append(liveBox);
     }
-    if (cleanupRequested && body.source_modules.length) {
+
+    if (job.last_error_code || job.last_error_message) {
       root.append(
         element(
           "p",
-          "基础来源（包括BaoStock行情）不能从此处清理；取消来源选择并仅选择一个派生模块。",
+          `${job.last_error_code || "任务异常"}：${job.last_error_message || "原因未知"}`,
           "job-error",
         ),
       );
     }
-    if (cleanupRequested && derivedModules !== 1) {
-      root.append(
-        element(
-          "p",
-          "局部清理必须只选择一个基础画像或研究模块，以便核对精确依赖。",
-          "job-error",
-        ),
-      );
+
+    // 两类汇总进度（初始化页面尤为直观）
+    const stages = Array.isArray(job.stage_summary) ? job.stage_summary : [];
+    if (stages.length) {
+      const baseStages = stages.filter((s) => s.layer === "BASE_SOURCE");
+      const bizStages = stages.filter((s) => s.layer !== "BASE_SOURCE");
+      const layerGrid = element("div", null, "job-summary-grid");
+      if (baseStages.length) {
+        const bTot = baseStages.reduce((a, s) => a + s.total, 0);
+        const bDone = baseStages.reduce((a, s) => a + s.succeeded, 0);
+        const bFail = baseStages.reduce(
+          (a, s) => a + s.failed + s.incomplete,
+          0,
+        );
+        layerGrid.append(
+          element(
+            "div",
+            `基础数据进度：${count(bDone)}/${count(bTot)} 单元已完成${bFail ? ` · 异常 ${count(bFail)}` : ""}`,
+          ),
+        );
+      }
+      if (bizStages.length) {
+        const zTot = bizStages.reduce((a, s) => a + s.total, 0);
+        const zDone = bizStages.reduce(
+          (a, s) => a + s.succeeded + s.not_due,
+          0,
+        );
+        const zFail = bizStages.reduce(
+          (a, s) => a + s.failed + s.incomplete,
+          0,
+        );
+        layerGrid.append(
+          element(
+            "div",
+            `系统业务数据进度：${count(zDone)}/${count(zTot)} 单元已闭合${zFail ? ` · 异常 ${count(zFail)}` : ""}`,
+          ),
+        );
+      }
+      if (layerGrid.childNodes.length) root.append(layerGrid);
+
+      // 按阶段折叠明细（长明细按需懒加载）
+      const inlineRowsByStage = new Map();
+      for (const row of job.progress || []) {
+        const key = row.stage_code || "UNKNOWN";
+        if (!inlineRowsByStage.has(key)) inlineRowsByStage.set(key, []);
+        inlineRowsByStage.get(key).push(row);
+      }
+
+      for (const stage of stages) {
+        const details = document.createElement("details");
+        details.className = "job-stage";
+        const hasIssueOrRunning =
+          stage.running > 0 || stage.failed > 0 || stage.incomplete > 0;
+        const doneCount = stage.succeeded + stage.not_due;
+        const rangeText =
+          stage.first_session && stage.last_session
+            ? stage.first_session === stage.last_session
+              ? stage.first_session
+              : `${stage.first_session} 至 ${stage.last_session}`
+            : "";
+        const summaryNode = document.createElement("summary");
+        summaryNode.textContent =
+          `${stage.stage_label || resolveStageLabel(stage.stage_code, state.stageLabels)} · ${doneCount}/${stage.total}` +
+          (rangeText ? ` · ${rangeText}` : "") +
+          (stage.verified_rows
+            ? ` · PG读回 ${count(stage.verified_rows)} 行`
+            : "") +
+          (stage.failed ? ` · 失败 ${stage.failed}` : "") +
+          (stage.incomplete ? ` · 未完成 ${stage.incomplete}` : "");
+        details.append(summaryNode);
+
+        const bodyWrap = element("div", null, "job-stage-body");
+        details.append(bodyWrap);
+
+        const inlineRows = inlineRowsByStage.get(stage.stage_code);
+        if (inlineRows && inlineRows.length && !job.progress_omitted) {
+          renderStageRowsTable(bodyWrap, inlineRows);
+        } else {
+          bodyWrap.append(element("p", "展开后按需读取该阶段明细。", "muted"));
+          details.addEventListener("toggle", () => {
+            if (details.open) {
+              void loadStageRows(job.job_id, stage.stage_code, bodyWrap);
+            }
+          });
+        }
+        if (hasIssueOrRunning && inlineRows && inlineRows.length) {
+          details.open = true;
+        }
+        root.append(details);
+      }
     }
-    if (
-      cleanupRequested &&
-      selected.some((item) => item.layer === "SOURCE" || !item.cleanupAllowed)
-    ) {
-      root.append(
-        element(
-          "p",
-          "清理计划包含未标记 cleanup_allowed=true 的模块；请只选择明确允许清理的派生模块。",
-          "job-error",
-        ),
-      );
-    }
-    const cleanupScopeValid =
-      !cleanupRequested ||
-      (body.source_modules.length === 0 &&
-        derivedModules === 1 &&
-        selected.every(
-          (item) => item.layer !== "SOURCE" && item.cleanupAllowed,
-        ));
-    const resetPreview = plan.reset_preview || plan.business_reset_preview;
-    const resetReviewOnly =
-      page === "initialize" &&
-      currentBody.initialization_mode === "RESET_ALL_BUSINESS_FACTS" &&
-      !plan.executable &&
-      resetPreviewReady(resetPreview);
-    const resetReady =
-      page !== "initialize" ||
-      currentBody.initialization_mode !== "RESET_ALL_BUSINESS_FACTS" ||
-      resetPreviewReady(resetPreview);
-    byId(page === "initialize" ? "startDataInit" : "startDataDaily").disabled =
-      (!plan.executable && !resetReviewOnly) ||
-      !(
-        body.source_modules.length +
-        body.base_modules.length +
-        body.research_modules.length
-      ) ||
-      !cleanupScopeValid ||
-      (cleanupRequested &&
-        (!plan.cleanup_preview || plan.cleanup_preview.complete !== true)) ||
-      !resetReady;
   }
 
-  async function loadJob(jobId, page) {
-    if (!page || !["initialize", "daily"].includes(page)) return;
+  function renderRecent(root, jobs, page) {
+    root.replaceChildren();
+    if (!Array.isArray(jobs) || !jobs.length) {
+      root.append(element("p", "暂无本类型任务记录。", "muted"));
+      return;
+    }
+    const table = document.createElement("table");
+    table.className = "job-recent-table";
+    const thead = document.createElement("thead");
+    const head = document.createElement("tr");
+    for (const title of [
+      "范围摘要",
+      "目标官方日",
+      "状态",
+      "更新时间",
+      "错误",
+    ]) {
+      head.append(element("th", title));
+    }
+    thead.append(head);
+    table.append(thead);
+    const tbody = document.createElement("tbody");
+    for (const job of jobs) {
+      const tr = document.createElement("tr");
+      tr.className = "job-recent-row-clickable";
+      tr.tabIndex = 0;
+      tr.dataset.jobId = String(job.job_id);
+      if (
+        String(job.job_id) === String(state.pageState[page].selectedJobId || "")
+      ) {
+        tr.classList.add("is-selected");
+      }
+      tr.append(
+        element("td", jobScopeSummaryText(job)),
+        element("td", job.target_session || "未知"),
+        element("td", statusLabel(job.status)),
+        element("td", job.updated_at || "未知"),
+        element(
+          "td",
+          [job.last_error_code, job.last_error_message]
+            .filter(Boolean)
+            .join("：") || "无",
+        ),
+      );
+      tr.addEventListener("click", () => {
+        state.pageState[page].selectedJobId = String(job.job_id);
+        void loadJob(String(job.job_id), page, { includeProgress: true });
+      });
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    root.append(table);
+  }
+
+  function schedulePoll(page, jobId, delayMs = 2000) {
+    clearPollTimer();
+    state.pollTimer = window.setTimeout(() => {
+      if (state.activePage !== page) return;
+      void loadJob(jobId, page, { includeProgress: false, isPoll: true });
+    }, delayMs);
+  }
+
+  async function loadJob(
+    jobId,
+    page,
+    { includeProgress = false, isPoll = false } = {},
+  ) {
+    if (!["initialize", "daily"].includes(page)) return;
+    const ps = state.pageState[page];
+    const reqSeq = ++ps.requestSeq;
+    const mode = modeForPage(page);
     const path = jobId
-      ? "/api/product/data-jobs?id=" + encodeURIComponent(jobId)
-      : "/api/product/data-jobs/latest";
+      ? `/api/product/data-jobs?id=${encodeURIComponent(jobId)}&include_progress=${includeProgress ? "1" : "0"}`
+      : `/api/product/data-jobs/latest?mode=${encodeURIComponent(mode)}&include_progress=${includeProgress ? "1" : "0"}`;
     try {
       const result = await api(path);
+      if (state.activePage !== page || ps.requestSeq !== reqSeq) return;
+      ps.pollFailCount = 0;
       const job = result.job || null;
-      state.latestJobId = job?.job_id || null;
+      if (job?.job_id) {
+        ps.selectedJobId = String(job.job_id);
+      }
+      renderRunningBanner(page, result.running_job);
       renderProgress(
         byId(page === "initialize" ? "dataInitProgress" : "dataDailyProgress"),
         job,
+        page,
       );
       if (job) {
         byId(
           page === "initialize" ? "dataInitStatus" : "dataDailyStatus",
         ).textContent = statusLabel(job.status);
       }
-      if (job && job.status === "RUNNING") schedulePoll();
+      if (job && job.status === "RUNNING") {
+        schedulePoll(page, String(job.job_id), 1500);
+      } else if (isPoll && job && job.status !== "RUNNING") {
+        // 终态立即刷新覆盖、预检与历史列表
+        state.loadedStageDetails.clear();
+        await refreshAfterTerminal(page, String(job.job_id));
+      }
     } catch (error) {
-      byId(
+      if (state.activePage !== page || ps.requestSeq !== reqSeq) return;
+      ps.pollFailCount += 1;
+      const root = byId(
         page === "initialize" ? "dataInitProgress" : "dataDailyProgress",
-      ).replaceChildren(
-        element("p", "任务状态读取失败：" + error.message, "job-error"),
       );
+      const errBanner = element(
+        "p",
+        `任务状态读取失败（第 ${ps.pollFailCount} 次，将自动重试，任务状态未改为完成）：${error.message}`,
+        "job-error",
+      );
+      if (root.firstChild) root.prepend(errBanner);
+      else root.replaceChildren(errBanner);
+      if (isPoll || ps.selectedJobId) {
+        const backoff = Math.min(10000, 2000 * ps.pollFailCount);
+        schedulePoll(page, ps.selectedJobId, backoff);
+      }
     }
   }
 
-  function schedulePoll() {
-    if (state.timer) window.clearTimeout(state.timer);
-    state.timer = window.setTimeout(() => {
-      if (["initialize", "daily"].includes(state.page)) {
-        void loadJob(state.latestJobId, state.page);
-      }
-    }, 5000);
-  }
-
-  async function load(page) {
-    if (!["initialize", "daily"].includes(page) || state.loading) return;
-    state.page = page;
-    state.loading = true;
-    const planRoot = byId(
-      page === "initialize" ? "dataInitPlan" : "dataDailyPlan",
-    );
-    planRoot.replaceChildren(
-      element("p", "正在读取PG任务状态与截止内BaoStock行情覆盖…", "muted"),
-    );
+  async function refreshAfterTerminal(page, completedJobId) {
     try {
       const capabilities = await api("/api/product/data-jobs/capabilities");
-      let resumableResetJob = null;
-      if (page === "initialize") {
-        resumableResetJob = (capabilities.recent_jobs || []).find(
-          (job) =>
-            job.mode === "INITIALIZE" &&
-            job.initialization_mode === "RESET_ALL_BUSINESS_FACTS" &&
-            [
-              "RUNNING",
-              "FAILED",
-              "INTERRUPTED",
-              "INCOMPLETE",
-              "BLOCKED",
-            ].includes(job.status) &&
-            typeof job.reset_preview_fingerprint === "string",
-        );
-        state.resetResumeFingerprint =
-          resumableResetJob?.reset_preview_fingerprint || null;
-      }
+      if (state.activePage !== page) return;
       renderCapabilities(capabilities);
-      if (resumableResetJob) {
-        byId("dataInitMode").value = "RESET_ALL_BUSINESS_FACTS";
-        byId("dataInitTarget").value = resumableResetJob.target_session || "";
-        byId("dataInitHistory").value = String(
-          resumableResetJob.history_session_count || "",
-        );
-        byId("dataInitProfileHistory").value = String(
-          resumableResetJob.profile_history_session_count || "",
-        );
-        const savedCounts = Object.fromEntries(
-          (resumableResetJob.selected_modules || []).map((code, index) => [
-            code,
-            resumableResetJob.module_output_session_counts?.[index],
-          ]),
-        );
-        for (const checkbox of byId("dataInitModules").querySelectorAll(
-          "[data-module-code]",
-        )) {
-          checkbox.checked = (
-            resumableResetJob.selected_modules || []
-          ).includes(checkbox.dataset.moduleCode);
-          const countInput = byId(checkbox.dataset.outputCountId || "");
-          if (
-            countInput &&
-            Number.isInteger(savedCounts[checkbox.dataset.moduleCode])
-          ) {
-            countInput.value = String(savedCounts[checkbox.dataset.moduleCode]);
-            countInput.disabled = !checkbox.checked;
-          }
-        }
-        byId("dataInitOperation").value =
-          resumableResetJob.operation || "FILL_MISSING";
-        updateInitializationMode();
-        state.resetResumeFingerprint =
-          resumableResetJob.reset_preview_fingerprint;
-      }
-      await loadJob(null, page);
-      const result = await api(
-        "/api/product/data-jobs/plan",
-        requestBodyForPage(page),
-      );
-      renderPlan(result.plan, page);
-    } catch (error) {
-      planRoot.replaceChildren(
-        element("p", "预检失败：" + error.message, "job-error"),
-      );
-      byId(
-        page === "initialize" ? "startDataInit" : "startDataDaily",
-      ).disabled = true;
-    } finally {
-      state.loading = false;
+      await loadJob(completedJobId, page, {
+        includeProgress: false,
+        isPoll: false,
+      });
+      await preview(page);
+    } catch {
+      // 已展示终态，后续手动刷新仍可恢复
     }
   }
 
   async function preview(page) {
+    const built = buildRequestBody(page);
+    const planRoot = byId(
+      page === "initialize" ? "dataInitPlan" : "dataDailyPlan",
+    );
+    if (built.error) {
+      invalidateStart(page);
+      planRoot.replaceChildren(element("p", built.error, "job-error"));
+      return;
+    }
+    const ps = state.pageState[page];
+    const reqSeq = ++ps.requestSeq;
     try {
-      const body = requestBodyForPage(page);
-      const result = await api("/api/product/data-jobs/plan", body);
-      renderPlan(result.plan, page);
+      const result = await api("/api/product/data-jobs/plan", built.body);
+      if (state.activePage !== page || ps.requestSeq !== reqSeq) return;
+      renderPlan(result.plan, page, built.body);
     } catch (error) {
-      renderPlan(
-        {
-          status: "FAILED",
-          executable: false,
-          blocked_reasons: [error.message],
-        },
-        page,
+      if (state.activePage !== page || ps.requestSeq !== reqSeq) return;
+      invalidateStart(page);
+      planRoot.replaceChildren(
+        element("p", `预检失败：${error.message}`, "job-error"),
       );
     }
   }
 
-  function openResetConfirmation(body) {
-    const preview =
-      state.plan?.reset_preview || state.plan?.business_reset_preview;
-    const ready = resetPreviewReady(preview);
-    if (!ready) {
-      throw new Error("全库清理范围或必需来源尚未完整核验；没有执行清理。");
+  async function load(page) {
+    if (!["initialize", "daily"].includes(page)) return;
+    clearPollTimer();
+    state.activePage = page;
+    const ps = state.pageState[page];
+    const reqSeq = ++ps.requestSeq;
+    const planRoot = byId(
+      page === "initialize" ? "dataInitPlan" : "dataDailyPlan",
+    );
+    planRoot.replaceChildren(
+      element("p", "正在读取 PG 覆盖、任务状态与执行范围…", "muted"),
+    );
+    try {
+      const capabilities = await api("/api/product/data-jobs/capabilities");
+      if (state.activePage !== page || ps.requestSeq !== reqSeq) return;
+      renderCapabilities(capabilities);
+      const latestForPage =
+        page === "initialize"
+          ? capabilities.latest_initialize_job
+          : capabilities.latest_daily_job;
+      const targetJobId = latestForPage?.job_id
+        ? String(latestForPage.job_id)
+        : null;
+      ps.selectedJobId = targetJobId;
+      await loadJob(targetJobId, page, {
+        includeProgress: false,
+        isPoll: false,
+      });
+      if (state.activePage !== page) return;
+      await preview(page);
+    } catch (error) {
+      if (state.activePage !== page || ps.requestSeq !== reqSeq) return;
+      planRoot.replaceChildren(
+        element("p", `加载失败：${error.message}`, "job-error"),
+      );
+      invalidateStart(page);
     }
-    state.resetPreviewBody = JSON.stringify(body);
-    renderBusinessResetPreview(byId("dataInitResetSummary"), preview, body);
-    byId("dataInitResetStepOne").hidden = false;
-    byId("dataInitResetStepTwo").hidden = true;
-    byId("dataInitResetReviewed").checked = false;
-    byId("dataInitResetPhrase").value = "";
-    byId("dataInitResetFinalAck").checked = false;
-    byId("dataInitResetContinue").disabled = true;
-    byId("dataInitResetConfirm").disabled = true;
-    state.resetDialogOpen = true;
-    byId("dataInitResetDialog").showModal();
   }
 
-  function updateResetConfirmAvailability() {
-    byId("dataInitResetContinue").disabled =
-      !byId("dataInitResetReviewed").checked || state.startPending;
-    byId("dataInitResetConfirm").disabled =
-      byId("dataInitResetPhrase").value !== "清空本项目全部业务事实" ||
-      !byId("dataInitResetFinalAck").checked ||
-      state.startPending;
-  }
-
-  async function start(page, { resetConfirmed = false } = {}) {
+  async function start(page) {
     if (state.startPending) return;
     state.startPending = true;
-    updateResetConfirmAvailability();
-    const button = byId(
+    const btn = byId(
       page === "initialize" ? "startDataInit" : "startDataDaily",
     );
-    button.disabled = true;
-    let startError = null;
+    btn.disabled = true;
     try {
-      const body = requestBodyForPage(page);
-      if (state.planBody !== JSON.stringify(body)) {
+      const built = buildRequestBody(page);
+      if (built.error) {
+        throw new Error(built.error);
+      }
+      const ps = state.pageState[page];
+      if (ps.planBody !== JSON.stringify(built.body)) {
         await preview(page);
       }
-      const resetMode =
-        page === "initialize" &&
-        body.initialization_mode === "RESET_ALL_BUSINESS_FACTS";
-      if (!state.plan?.executable) {
-        const preview =
-          state.plan?.reset_preview || state.plan?.business_reset_preview;
-        if (resetMode && resetPreviewReady(preview) && !resetConfirmed) {
-          openResetConfirmation(body);
-          return;
+      if (!ps.plan?.executable) {
+        throw new Error("当前预检未通过或无需执行，未启动任务。");
+      }
+      if (page === "initialize" && built.body.operation === "CLEAR_DERIVED") {
+        const cp = ps.plan.cleanup_preview;
+        if (!cp || cp.complete !== true || cp.raw_rows_untouched !== true) {
+          throw new Error("清理预检不完整或未确认保留基础来源；未执行清理。");
         }
-        if (resetMode && resetConfirmed) {
-          throw new Error(
-            "当前来源/执行前置条件未通过；未创建任务，也未清理业务事实。",
-          );
-        }
+        const ok = window.confirm(
+          `确认清除以下系统业务数据（基础数据保持不变）？\n目标日期：${formatDateList(cp.target_sessions)}\n影响表：${count(cp.affected_tables?.length)} 张\n预计行数：${count(cp.affected_rows)} 行`,
+        );
+        if (!ok) return;
+      }
+      const result = await api("/api/product/data-jobs/start", built.body);
+      if (result.accepted === false) {
+        if (result.plan) renderPlan(result.plan, page, built.body);
         return;
       }
-      if (resetMode && !resetConfirmed) {
-        openResetConfirmation(body);
-        return;
+      const jobId = result.job_id || result.job?.job_id;
+      if (!jobId) {
+        throw new Error("服务端未返回有效任务ID。");
       }
-      let requestBody = body;
-      if (resetMode) {
-        const preview =
-          state.plan.reset_preview || state.plan.business_reset_preview;
-        if (
-          state.resetPreviewBody !== JSON.stringify(body) ||
-          !preview?.reset_preview_fingerprint
-        ) {
-          throw new Error("初始化范围已改变；请重新检查清理预览后再确认。");
-        }
-        requestBody = {
-          ...body,
-          reset_preview_fingerprint: preview.reset_preview_fingerprint,
-          reset_confirmed: true,
-        };
-        state.resetResumeFingerprint = preview.reset_preview_fingerprint;
-      }
-      if (["CLEAR_DERIVED", "CLEAR_AND_REGENERATE"].includes(body.operation)) {
-        if (
-          selectedModules(page).some(
-            (item) => item.layer === "SOURCE" || !item.cleanupAllowed,
-          )
-        ) {
-          throw new Error("清理模块未声明 cleanup_allowed=true；未执行清理。");
-        }
-        if (
-          body.source_modules.length ||
-          body.base_modules.length + body.research_modules.length !== 1
-        ) {
-          throw new Error("清理仅允许一个派生模块且不可包含基础来源。");
-        }
-        const preview = state.plan.cleanup_preview;
-        if (!preview || preview.complete !== true) {
-          throw new Error("清理范围没有完整预检；未执行清理。");
-        }
-        const summary = [
-          `模块：${preview.module_label || preview.module_code || "未知"}`,
-          `目标会话：${(preview.target_sessions || []).join("、") || "未知"}`,
-          `影响表：${(preview.affected_tables || []).join("、") || "未知"}`,
-          `预计行数：${count(preview.affected_rows)}`,
-          `基础行情行保持：${preview.raw_rows_untouched === true ? "是" : "未证明"}`,
-        ].join("\n");
-        if (
-          preview.raw_rows_untouched !== true ||
-          !window.confirm(`确认只处理以下派生结果？\n${summary}`)
-        )
-          return;
-      }
-      const result = await api("/api/product/data-jobs/start", requestBody);
-      state.latestJobId = result.job_id || result.job?.job_id || null;
-      if (resetMode) byId("dataInitResetDialog").close();
-      await loadJob(state.latestJobId, page);
-      const recent = await api("/api/product/data-jobs/capabilities");
-      renderRecent(
-        byId(page === "initialize" ? "dataInitRecent" : "dataDailyRecent"),
-        recent.recent_jobs,
-      );
+      state.loadedStageDetails.clear();
+      ps.selectedJobId = String(jobId);
+      await loadJob(String(jobId), page, {
+        includeProgress: false,
+        isPoll: true,
+      });
+      const caps = await api("/api/product/data-jobs/capabilities");
+      if (state.activePage === page) renderCapabilities(caps);
     } catch (error) {
-      startError = error;
       byId(
         page === "initialize" ? "dataInitPlan" : "dataDailyPlan",
       ).replaceChildren(
-        element("p", "启动被拒绝：" + error.message, "job-error"),
+        element("p", `启动被拒绝：${error.message}`, "job-error"),
       );
     } finally {
       state.startPending = false;
-      updateResetConfirmAvailability();
-      if (!state.resetDialogOpen && !startError) await preview(page);
     }
   }
 
@@ -1755,78 +1125,25 @@ export function mountDataJobPages(api) {
     "click",
     () => void start("initialize"),
   );
-  byId("planDataDaily").addEventListener("click", () => void preview("daily"));
-  byId("startDataDaily").addEventListener("click", () => void start("daily"));
   byId("refreshDataInit").addEventListener(
     "click",
     () => void load("initialize"),
   );
+  byId("planDataDaily").addEventListener("click", () => void preview("daily"));
+  byId("startDataDaily").addEventListener("click", () => void start("daily"));
   byId("refreshDataDaily").addEventListener("click", () => void load("daily"));
-  byId("dataInitOperation").addEventListener("change", () => {
-    updateCleanupAvailability("initialize");
-  });
-  byId("dataDailyOperation").addEventListener("change", () => {
-    if (
-      ["CLEAR_DERIVED", "CLEAR_AND_REGENERATE"].includes(
-        byId("dataDailyOperation").value,
-      )
-    ) {
-      byId("dataDailyMode").value = "CUSTOM";
-    }
-    updateCleanupAvailability("daily");
-  });
-  byId("dataInitMode").addEventListener("change", updateInitializationMode);
-  byId("dataInitProfileHistory").addEventListener("input", () => {
-    state.profileHistoryTouched = true;
-  });
-  byId("dataDailyMode").addEventListener("change", applyDailyPreset);
-  byId("dataInitResetReviewed").addEventListener(
-    "change",
-    updateResetConfirmAvailability,
-  );
-  byId("dataInitResetPhrase").addEventListener(
-    "input",
-    updateResetConfirmAvailability,
-  );
-  byId("dataInitResetFinalAck").addEventListener(
-    "change",
-    updateResetConfirmAvailability,
-  );
-  byId("dataInitResetContinue").addEventListener("click", () => {
-    byId("dataInitResetStepOne").hidden = true;
-    byId("dataInitResetStepTwo").hidden = false;
-    byId("dataInitResetPhrase").focus();
-  });
-  byId("dataInitResetConfirm").addEventListener("click", () => {
-    void start("initialize", { resetConfirmed: true });
-  });
-  byId("dataInitResetDialog").addEventListener("close", () => {
-    state.resetDialogOpen = false;
-  });
-  for (const button of document.querySelectorAll("[data-history-sessions]")) {
-    button.addEventListener("click", () => {
-      byId("dataInitHistory").value = button.dataset.historySessions;
-    });
-  }
+
   for (const id of [
+    "dataInitBaseSessions",
+    "dataInitBusinessSessions",
     "dataInitTarget",
-    "dataInitHistory",
-    "dataInitProfileHistory",
-    "dataInitMode",
-    "dataDailyMode",
     "dataInitOperation",
-    "dataDailyOperation",
   ]) {
-    byId(id).addEventListener("input", () => {
-      byId("startDataInit").disabled = true;
-      byId("startDataDaily").disabled = true;
-      state.planBody = null;
-    });
-    byId(id).addEventListener("change", () => {
-      byId("startDataInit").disabled = true;
-      byId("startDataDaily").disabled = true;
-      state.planBody = null;
-    });
+    const el = byId(id);
+    if (!el) continue;
+    el.addEventListener("input", () => invalidateStart("initialize"));
+    el.addEventListener("change", () => invalidateStart("initialize"));
   }
-  return { load };
+
+  return { load, leave };
 }

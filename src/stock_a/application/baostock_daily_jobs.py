@@ -399,6 +399,7 @@ def fetch_baostock_price_window(
     transport: object | None = None,
     request_attempt_offsets: Mapping[str, Mapping[str, int]] | None = None,
     config: Mapping[str, Any] | None = None,
+    progress_callback: Any | None = None,
 ) -> dict[str, Any]:
     """按显式证券和官方会话读取并配对BaoStock未复权/前复权价格。"""
     if (
@@ -946,6 +947,36 @@ def fetch_baostock_price_window(
                         captured_at if last is None else max(last, captured_at)
                     )
                 errors.extend(batch_errors)
+                if callable(progress_callback):
+                    try:
+                        batch_succeeded = sum(
+                            1
+                            for sym in batch_symbols
+                            if sym in coordinate_rows[coordinate]
+                        )
+                        progress_callback(
+                            {
+                                "phase": "FETCHING",
+                                "coordinate": coordinate,
+                                "batch_index": (offset // max_api_calls_per_batch) + 1,
+                                "total_batches": max(
+                                    1,
+                                    (len(pending_symbols) + max_api_calls_per_batch - 1)
+                                    // max_api_calls_per_batch,
+                                ),
+                                "processed_symbols": min(
+                                    len(pending_symbols), offset + len(batch_symbols)
+                                ),
+                                "total_symbols": len(pending_symbols),
+                                "succeeded_symbols": len(coordinate_rows[coordinate]),
+                                "batch_succeeded": batch_succeeded,
+                                "batch_failed": len(batch_errors),
+                                "retry_count": attempt,
+                                "api_calls": api_calls,
+                            }
+                        )
+                    except Exception:  # noqa: BLE001 - 进度回调不得阻断价格采集
+                        pass
 
             coordinate_stats[coordinate]["elapsed_seconds"] += max(
                 0.0, perf_counter() - coordinate_started

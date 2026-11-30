@@ -936,7 +936,7 @@
                 <div>
                   <h2>数据初始化</h2>
                   <p>
-                    选择官方目标会话、需要运行的来源与算法模块，以及每个模块最近需要生成的输出会话数。
+                    仅需设置基础数据与系统业务数据两类范围；全部31个现役模块、算法预热与内部依赖由后端自动展开与管理。
                   </p>
                 </div>
                 <span id="dataInitStatus" class="job-status-pill"
@@ -947,106 +947,89 @@
               <p id="dataInitGate" class="job-gate-blocked" role="status">
                 正在读取运行许可…
               </p>
-              <div class="job-controls">
+              <div
+                id="dataInitRunningBanner"
+                class="job-running-banner"
+                hidden
+              ></div>
+              <div class="job-controls job-two-layer-controls">
                 <label>
-                  初始化范围
-                  <select id="dataInitMode">
-                    <option value="REUSE_RAW">
-                      复用已有BaoStock行情，补算或重算派生结果
-                    </option>
-                    <option value="RESET_ALL_BUSINESS_FACTS">
-                      清空本项目全部业务事实后重新初始化
-                    </option>
-                  </select>
-                </label>
-                <label>
-                  研究截止官方交易会话
-                  <select
-                    id="dataInitTarget"
-                    aria-label="研究截止官方交易会话"
-                  ></select>
-                </label>
-                <label>
-                  BaoStock未复权行情历史会话数
+                  基础数据（最近 N 个官方交易日）
                   <input
-                    id="dataInitHistory"
+                    id="dataInitBaseSessions"
                     type="number"
-                    min="1"
-                    max="32767"
+                    min="0"
+                    max="250"
                     step="1"
                     value="200"
+                    aria-describedby="dataInitBaseHelp"
                   />
+                  <small id="dataInitBaseHelp" class="muted">
+                    涵盖 BaoStock RAW/QFQ
+                    行情、证券基本资料、逐日名录、参考指数与 TDX 行业/GN
+                    成员快照；填 0 表示仅复用已存基础数据。
+                  </small>
                 </label>
                 <label>
-                  Core/Profile共享历史输入窗口
+                  系统业务数据（最近 M 个官方交易日）
                   <input
-                    id="dataInitProfileHistory"
+                    id="dataInitBusinessSessions"
                     type="number"
-                    min="1"
+                    min="0"
                     max="32767"
                     step="1"
-                    placeholder="读取当前算法窗口配置"
-                    aria-describedby="dataInitProfileHistoryHelp"
+                    value="5"
+                    aria-describedby="dataInitBusinessHelp"
                   />
+                  <small id="dataInitBusinessHelp" class="muted">
+                    涵盖全部 7 个基础画像/市场模块与 20
+                    个研究算法模块及内部子阶段；填 0 表示仅补基础数据。
+                  </small>
                 </label>
-                <div class="job-quick-values" aria-label="历史会话快捷值">
-                  <button
-                    class="button subtle"
-                    type="button"
-                    data-history-sessions="200"
-                  >
-                    200日
-                  </button>
-                  <button
-                    class="button subtle"
-                    type="button"
-                    data-history-sessions="250"
-                  >
-                    250日
-                  </button>
-                  <span>或输入自定义正整数</span>
+                <label>
+                  目标官方交易日（截止内）
+                  <select
+                    id="dataInitTarget"
+                    aria-label="目标官方交易日"
+                  ></select>
+                </label>
+              </div>
+              <details id="dataInitMaintenance" class="job-maintenance-details">
+                <summary>
+                  高级维护操作（仅针对系统业务数据，保留全部基础数据）
+                </summary>
+                <div class="job-controls job-scope-controls">
+                  <label>
+                    执行方式
+                    <select id="dataInitOperation">
+                      <option value="FILL_MISSING">
+                        初始化 / 仅补缺（默认，复用已有合法数据）
+                      </option>
+                      <option value="RECOMPUTE">
+                        重新计算系统业务数据（仅所选 M
+                        日及真实后继，不清理基础数据）
+                      </option>
+                      <option value="CLEAR_DERIVED">
+                        清除所选范围系统业务数据（保留全部基础数据，需预览确认）
+                      </option>
+                    </select>
+                  </label>
                 </div>
-              </div>
-              <p class="muted">
-                默认读取最近200个官方会话作为基础BaoStock行情和预热输入；画像及每个已实现算法分别默认只保存最近5个输出会话，可在模块项中单独调整。
-              </p>
-              <p id="dataInitProfileHistoryHelp" class="muted">
-                此窗口单独控制Core/Profile逐个输出日读取的历史长度，不随基础行情输入量或输出会话数变化；初始值取当前Profile窗口配置，若没有该值则取Core最大实际回看窗口。
-              </p>
-              <div
-                id="dataInitModules"
-                class="job-module-picker"
-                aria-label="初始化模块"
-              >
-                <p class="muted">正在读取实际可用的来源与算法模块…</p>
-              </div>
-              <div class="job-controls job-scope-controls">
-                <label id="dataInitOperationWrap">
-                  执行方式
-                  <select id="dataInitOperation">
-                    <option value="FILL_MISSING">仅补齐缺失结果</option>
-                    <option value="RECOMPUTE">按范围重算</option>
-                    <option value="CLEAR_DERIVED">清理派生结果</option>
-                    <option value="CLEAR_AND_REGENERATE">清理后重新生成</option>
-                  </select>
-                </label>
-              </div>
-              <p class="muted">
-                基础行情窗口用于来源读取与必要预热；每个已选模块只保存其指定的最近N个官方输出会话。“复用现有行情”模式只补算或清理预览中的派生事实；整库清理必须选择上方的显式重初始化模式。
-              </p>
-              <p id="dataInitResetNotice" class="job-reset-notice" hidden>
-                整库重初始化会清除预览中列出的本项目业务事实，并保留数据库结构、迁移记录、运行身份和必要配置。必须通过来源与范围预检，再逐步确认后提交一个可跟踪任务。
-              </p>
+                <p class="muted">
+                  维护操作不会删除 BaoStock 行情、证券资料、参考指数或 TDX
+                  成员快照；整库 RESET 已从普通菜单移除。
+                </p>
+              </details>
               <div class="job-actions">
                 <button
                   id="refreshDataInit"
                   class="button subtle"
                   type="button"
                 >
-                  刷新任务状态
+                  刷新状态
                 </button>
                 <button id="planDataInit" class="button subtle" type="button">
-                  检查数据与执行计划
+                  检查范围
                 </button>
                 <button
                   id="startDataInit"
@@ -1054,24 +1037,25 @@
                   type="button"
                   disabled
                 >
-                  开始初始化
+                  开始初始化 / 补缺
                 </button>
               </div>
               <div id="dataInitPlan" class="job-plan" role="status">
-                选择范围后检查官方日历与截止内 BaoStock 未复权行情覆盖。
+                设置两类范围后点击“检查范围”核验官方日历、预热依赖与 PG 覆盖。
               </div>
             </section>
             <section class="card">
               <h2>运行进度</h2>
               <p class="muted">
-                刷新页面后从PostgreSQL读取任务、阶段和实际业务表进度。
+                实时读取本机后台任务进展与 PostgreSQL
+                核验读回；刷新或切页不会中断后台任务。
               </p>
               <div id="dataInitProgress" class="job-progress">
-                正在读取最近任务…
+                正在读取最近初始化任务…
               </div>
             </section>
             <section class="card">
-              <h2>最近任务</h2>
+              <h2>初始化任务历史</h2>
               <div id="dataInitRecent" class="job-recent">正在读取…</div>
             </section>
           </section>
@@ -1081,7 +1065,8 @@
                 <div>
                   <h2>数据日更</h2>
                   <p>
-                    手动检查最近已完成会话之后的连续官方交易会话，并选择本次需要更新的来源和算法模块。
+                    自动识别连续日更、断档补齐、内部缺口、部分完成及到期后继，完整
+                    31 个现役模块全链一次运行。
                   </p>
                 </div>
                 <span id="dataDailyStatus" class="job-status-pill">未启动</span>
@@ -1090,51 +1075,18 @@
               <p id="dataDailyGate" class="job-gate-blocked" role="status">
                 正在读取运行许可…
               </p>
-              <p>
-                来源更新与算法生成分别记录；未选择的模块不会启动。页面只发起任务并读取PG进度，不定时采集。
-              </p>
-              <div class="job-controls job-scope-controls">
-                <label>
-                  日更范围
-                  <select id="dataDailyMode">
-                    <option value="FULL_THREE_LAYERS">
-                      FULL_THREE_LAYERS · 完整三层日更
-                    </option>
-                    <option value="SOURCE_ONLY">
-                      SOURCE_ONLY · 仅增量更新第一层来源
-                    </option>
-                    <option value="CUSTOM">自定义模块范围</option>
-                  </select>
-                </label>
-                <label>
-                  执行方式
-                  <select id="dataDailyOperation">
-                    <option value="FILL_MISSING">仅补齐缺失结果</option>
-                    <option value="RECOMPUTE">按范围重算</option>
-                    <option value="CLEAR_DERIVED">清理派生结果</option>
-                    <option value="CLEAR_AND_REGENERATE">清理后重新生成</option>
-                  </select>
-                </label>
-              </div>
               <div
-                id="dataDailyModules"
-                class="job-module-picker"
-                aria-label="日更模块"
-              >
-                <p class="muted">正在读取实际可用的来源与算法模块…</p>
-              </div>
-              <p class="muted">
-                FULL_THREE_LAYERS
-                选择全部可执行来源、基础画像和研究模块；SOURCE_ONLY
-                只选择第一层来源，第二、三层生产者不会启动。
-              </p>
+                id="dataDailyRunningBanner"
+                class="job-running-banner"
+                hidden
+              ></div>
               <div class="job-actions">
                 <button
                   id="refreshDataDaily"
                   class="button subtle"
                   type="button"
                 >
-                  刷新任务状态
+                  刷新状态
                 </button>
                 <button id="planDataDaily" class="button subtle" type="button">
                   检查本次日更
@@ -1145,24 +1097,24 @@
                   type="button"
                   disabled
                 >
-                  手动开始日更
+                  开始日更
                 </button>
               </div>
               <div id="dataDailyPlan" class="job-plan" role="status">
-                检查截止内下一组连续官方会话与PG来源覆盖。
+                正在自动检查连续覆盖、断档缺口与到期后继…
               </div>
             </section>
             <section class="card">
               <h2>运行进度</h2>
               <p class="muted">
-                任务在服务后台继续运行；切页或刷新不会重启任务。
+                任务在服务后台继续运行；切页或刷新不会取消或重启任务。
               </p>
               <div id="dataDailyProgress" class="job-progress">
-                正在读取最近任务…
+                正在读取最近日更任务…
               </div>
             </section>
             <section class="card">
-              <h2>最近任务</h2>
+              <h2>日更任务历史</h2>
               <div id="dataDailyRecent" class="job-recent">正在读取…</div>
             </section>
           </section>
@@ -1277,77 +1229,6 @@
           查看该代码的关注观察
         </button>
         <div id="stockContent"></div>
-      </div>
-    </dialog>
-    <dialog id="dataInitResetDialog" class="modal data-reset-dialog">
-      <div class="dialog-head">
-        <div>
-          <span class="section-kicker">BUSINESS FACT RESET</span>
-          <h2>清空业务事实并重新初始化</h2>
-          <p>再次核对数据库范围、来源和输出会话后提交单个任务。</p>
-        </div>
-        <button
-          class="icon-button"
-          data-close="dataInitResetDialog"
-          aria-label="取消并关闭"
-        >
-          ×
-        </button>
-      </div>
-      <div class="dialog-body">
-        <div id="dataInitResetSummary" class="job-reset-summary"></div>
-        <section id="dataInitResetStepOne" class="job-reset-step">
-          <h3>第一步：核对清理范围</h3>
-          <label class="job-reset-check">
-            <input id="dataInitResetReviewed" type="checkbox" />
-            <span>我已核对目标数据库、业务表、预计行数、来源及保留对象。</span>
-          </label>
-          <div class="job-actions">
-            <button
-              id="dataInitResetContinue"
-              class="button primary"
-              type="button"
-              disabled
-            >
-              继续第二步
-            </button>
-          </div>
-        </section>
-        <section id="dataInitResetStepTwo" class="job-reset-step" hidden>
-          <h3>第二步：明确确认不可直接撤销的清理</h3>
-          <label class="job-reset-phrase-label" for="dataInitResetPhrase">
-            输入“清空本项目全部业务事实”继续
-          </label>
-          <input
-            id="dataInitResetPhrase"
-            type="text"
-            autocomplete="off"
-            spellcheck="false"
-          />
-          <label class="job-reset-check">
-            <input id="dataInitResetFinalAck" type="checkbox" />
-            <span>我确认按当前预检范围清空业务事实并开始初始化。</span>
-          </label>
-          <div class="job-actions">
-            <button
-              id="dataInitResetConfirm"
-              class="button danger"
-              type="button"
-              disabled
-            >
-              确认清空并初始化
-            </button>
-          </div>
-        </section>
-        <div class="job-actions">
-          <button
-            class="button subtle"
-            data-close="dataInitResetDialog"
-            type="button"
-          >
-            取消，不清理
-          </button>
-        </div>
       </div>
     </dialog>
   </body>

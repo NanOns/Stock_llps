@@ -8120,15 +8120,31 @@ def _progress_rows(cursor: Any, job_id: UUID) -> list[dict[str, Any]]:
 
 
 def read_job(
-    config: Mapping[str, Any], *, job_id: UUID | None = None
+    config: Mapping[str, Any],
+    *,
+    job_id: UUID | None = None,
+    mode: str | None = None,
+    include_progress: bool = True,
 ) -> dict[str, Any] | None:
     """从唯一PG只读读取一项任务及其真实阶段/表进度。"""
+    if mode is not None and mode not in {"INITIALIZE", "MANUAL_DAILY"}:
+        raise DataJobPgError(
+            "DATA_JOB_MODE_INVALID", "任务模式筛选须为INITIALIZE或MANUAL_DAILY"
+        )
     with source_raw._transaction(config, write=False) as (_connection, cursor, _scope):
         if job_id is None:
-            cursor.execute(
-                """SELECT job_id FROM stock.data_jobs
-                   ORDER BY created_at DESC,job_id DESC LIMIT 1"""
-            )
+            if mode is not None:
+                cursor.execute(
+                    """SELECT job_id FROM stock.data_jobs
+                       WHERE mode=%s
+                       ORDER BY created_at DESC,job_id DESC LIMIT 1""",
+                    (mode,),
+                )
+            else:
+                cursor.execute(
+                    """SELECT job_id FROM stock.data_jobs
+                       ORDER BY created_at DESC,job_id DESC LIMIT 1"""
+                )
             row = cursor.fetchone()
             if row is None:
                 return None
@@ -8136,8 +8152,25 @@ def read_job(
         task = _job_row(cursor, job_id)
         if task is None:
             return None
-        task["progress"] = _progress_rows(cursor, job_id)
+        if include_progress:
+            task["progress"] = _progress_rows(cursor, job_id)
+        else:
+            task["progress"] = []
     return task
+
+
+def read_running_job(config: Mapping[str, Any]) -> dict[str, Any] | None:
+    """从唯一PG只读读取当前全局运行中任务摘要。"""
+    with source_raw._transaction(config, write=False) as (_connection, cursor, _scope):
+        cursor.execute(
+            """SELECT job_id FROM stock.data_jobs
+               WHERE status='RUNNING'
+               ORDER BY created_at DESC,job_id DESC LIMIT 1"""
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        return _job_row(cursor, row[0])
 
 
 def read_progress_unit(
@@ -8169,25 +8202,46 @@ def read_progress_unit(
 
 
 def read_recent_jobs(
-    config: Mapping[str, Any], *, limit: int = 8
+    config: Mapping[str, Any], *, limit: int = 8, mode: str | None = None
 ) -> list[dict[str, Any]]:
     if type(limit) is not int or not 1 <= limit <= 20:
         raise DataJobPgError("DATA_JOB_PAGE_INVALID", "最近任务读取范围须为1至20")
-    with source_raw._transaction(config, write=False) as (_connection, cursor, _scope):
-        cursor.execute(
-            """SELECT job_id,request_key,mode,initialization_mode,daily_mode,
-                      profile_history_session_count,reset_preview_fingerprint,
-                      target_session,research_cutoff,
-                      history_session_count,d0_output_session_count,d1_output_session_count,
-                      operation,selected_modules,module_output_session_counts,
-                      source_version_fingerprint,
-                      calendar_id,calendar_revision,status,planned_units,completed_units,
-                      source_capture_id,created_at,started_at,updated_at,completed_at,
-                      last_error_code,last_error_message
-               FROM stock.data_jobs
-               ORDER BY created_at DESC,job_id DESC LIMIT %s""",
-            (limit,),
+    if mode is not None and mode not in {"INITIALIZE", "MANUAL_DAILY"}:
+        raise DataJobPgError(
+            "DATA_JOB_MODE_INVALID", "任务模式筛选须为INITIALIZE或MANUAL_DAILY"
         )
+    with source_raw._transaction(config, write=False) as (_connection, cursor, _scope):
+        if mode is not None:
+            cursor.execute(
+                """SELECT job_id,request_key,mode,initialization_mode,daily_mode,
+                          profile_history_session_count,reset_preview_fingerprint,
+                          target_session,research_cutoff,
+                          history_session_count,d0_output_session_count,d1_output_session_count,
+                          operation,selected_modules,module_output_session_counts,
+                          source_version_fingerprint,
+                          calendar_id,calendar_revision,status,planned_units,completed_units,
+                          source_capture_id,created_at,started_at,updated_at,completed_at,
+                          last_error_code,last_error_message
+                   FROM stock.data_jobs
+                   WHERE mode=%s
+                   ORDER BY created_at DESC,job_id DESC LIMIT %s""",
+                (mode, limit),
+            )
+        else:
+            cursor.execute(
+                """SELECT job_id,request_key,mode,initialization_mode,daily_mode,
+                          profile_history_session_count,reset_preview_fingerprint,
+                          target_session,research_cutoff,
+                          history_session_count,d0_output_session_count,d1_output_session_count,
+                          operation,selected_modules,module_output_session_counts,
+                          source_version_fingerprint,
+                          calendar_id,calendar_revision,status,planned_units,completed_units,
+                          source_capture_id,created_at,started_at,updated_at,completed_at,
+                          last_error_code,last_error_message
+                   FROM stock.data_jobs
+                   ORDER BY created_at DESC,job_id DESC LIMIT %s""",
+                (limit,),
+            )
         names = [column.name for column in cursor.description]
         rows = [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
     for row in rows:
@@ -13582,23 +13636,48 @@ def mark_progress_unavailable(
 def finish_job(config: Mapping[str, Any], *, job_id: UUID) -> dict[str, Any]:
     with source_raw._transaction(config, write=True) as (_connection, cursor, _scope):
         cursor.execute(
-            """SELECT count(*),count(*) FILTER (
-                    WHERE status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE','CLEARED',
-                                     'SKIPPED_BY_USER','SKIPPED_NOT_IMPLEMENTED','NOT_DUE')),
-                    count(*) FILTER (WHERE status='NO_CHANGE')
+            """SELECT count(*),
+                      count(*) FILTER (
+                          WHERE status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE','CLEARED')),
+                      count(*) FILTER (WHERE status='NO_CHANGE'),
+                      count(*) FILTER (WHERE status='NOT_DUE'),
+                      count(*) FILTER (WHERE status='SKIPPED_BY_USER'),
+                      count(*) FILTER (WHERE status='SKIPPED_NOT_IMPLEMENTED'),
+                      count(*) FILTER (WHERE status='FAILED'),
+                      count(*) FILTER (
+                          WHERE status IN ('INCOMPLETE','BLOCKED','NOT_COMPUTED','INTERRUPTED','RUNNING','NOT_STARTED'))
                FROM stock.data_job_progress WHERE job_id=%s""",
             (job_id,),
         )
-        total, complete, no_change = (int(value) for value in cursor.fetchone())
-        status = "COMPLETED" if total == complete else "INCOMPLETE"
-        if total > 0 and no_change == total:
+        (
+            total,
+            succeeded,
+            no_change,
+            not_due,
+            skipped_by_user,
+            skipped_not_impl,
+            failed,
+            incomplete,
+        ) = (int(value) for value in cursor.fetchone())
+        closed_for_display = succeeded + not_due + skipped_by_user
+        if failed > 0:
+            status = "FAILED"
+        elif incomplete > 0 or skipped_not_impl > 0 or closed_for_display != total:
+            status = "INCOMPLETE"
+        elif (
+            total > 0
+            and (no_change + not_due + skipped_by_user) == total
+            and succeeded == no_change
+        ):
             status = "NO_CHANGE"
+        else:
+            status = "COMPLETED"
         cursor.execute(
             """UPDATE stock.data_jobs
                SET status=%s,planned_units=%s,completed_units=%s,
                    updated_at=clock_timestamp(),completed_at=clock_timestamp()
                WHERE job_id=%s AND status='RUNNING'""",
-            (status, total, complete, job_id),
+            (status, total, closed_for_display, job_id),
         )
         if cursor.rowcount != 1:
             raise DataJobPgError("DATA_JOB_STATE_CONFLICT", "任务无法完成状态转换")
@@ -13606,7 +13685,13 @@ def finish_job(config: Mapping[str, Any], *, job_id: UUID) -> dict[str, Any]:
         "job_id": job_id,
         "status": status,
         "planned_units": total,
-        "completed_units": complete,
+        "completed_units": closed_for_display,
+        "succeeded_units": succeeded,
+        "no_change_units": no_change,
+        "not_due_units": not_due,
+        "skipped_units": skipped_by_user + skipped_not_impl,
+        "failed_units": failed,
+        "incomplete_units": incomplete,
     }
 
 

@@ -4353,21 +4353,33 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 )
                 return
             if parsed.path == "/api/product/data-jobs/latest":
-                if parsed.query:
+                values = _query(self.path, {"mode", "include_progress"})
+                mode_filter = values.get("mode")
+                if mode_filter is not None and mode_filter not in {
+                    "INITIALIZE",
+                    "MANUAL_DAILY",
+                }:
                     raise PreviewHttpError(
-                        400, "DATA_JOB_QUERY_INVALID", "最近任务读取不接受查询参数。"
+                        400,
+                        "DATA_JOB_QUERY_INVALID",
+                        "mode筛选须为INITIALIZE或MANUAL_DAILY。",
                     )
+                include_progress = values.get("include_progress", "1") != "0"
                 self._send_json(
                     200,
                     {
                         "ok": True,
-                        "job": self.preview_server.state.data_jobs.read_job(),
+                        "job": self.preview_server.state.data_jobs.read_job(
+                            mode=mode_filter,
+                            include_progress=include_progress,
+                        ),
+                        "running_job": self.preview_server.state.data_jobs.read_running_job(),
                     },
                 )
                 return
             if parsed.path == "/api/product/data-jobs":
-                values = _query(self.path, {"id"})
-                if set(values) != {"id"}:
+                values = _query(self.path, {"id", "include_progress", "stage"})
+                if "id" not in values:
                     raise PreviewHttpError(
                         400, "DATA_JOB_ID_REQUIRED", "任务进度查询必须提供任务ID。"
                     )
@@ -4377,12 +4389,25 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     raise PreviewHttpError(
                         400, "DATA_JOB_ID_INVALID", "任务ID格式无效。"
                     ) from error
-                job = self.preview_server.state.data_jobs.read_job(job_id)
+                include_progress = values.get("include_progress", "1") != "0"
+                stage_filter = values.get("stage")
+                job = self.preview_server.state.data_jobs.read_job(
+                    job_id,
+                    include_progress=include_progress,
+                    stage=stage_filter,
+                )
                 if job is None:
                     raise PreviewHttpError(
                         404, "DATA_JOB_NOT_FOUND", "PostgreSQL中没有该数据任务。"
                     )
-                self._send_json(200, {"ok": True, "job": job})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "job": job,
+                        "running_job": self.preview_server.state.data_jobs.read_running_job(),
+                    },
+                )
                 return
             if parsed.path == "/api/product/research-day":
                 values = _query(

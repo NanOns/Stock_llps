@@ -328,7 +328,10 @@ def _read_latest_mapped_t0(
 
 
 def _check_t0_upstream_complete_in_cursor(
-    cursor: Any, *, target_session: date
+    cursor: Any,
+    *,
+    target_session: date,
+    source_capture_id: int | None = None,
 ) -> tuple[bool, str | None, int | None]:
     """核验当日上游 source_t0_early_observation_facts 是否已有完整闭合的业务完成证据。"""
     cursor.execute(
@@ -369,6 +372,16 @@ def _check_t0_upstream_complete_in_cursor(
     actual_total = int(cursor.fetchone()[0] or 0)
     if actual_total != int(expected_rows):
         return False, "UPSTREAM_T0_OBSERVATION_COUNT_MISMATCH", None
+    if source_capture_id is not None and actual_total > 0:
+        cursor.execute(
+            """SELECT count(*)::integer
+               FROM stock.source_t0_early_observation_facts
+               WHERE target_session=%s AND source_capture_id=%s""",
+            (target_session, source_capture_id),
+        )
+        matched_capture_rows = int(cursor.fetchone()[0] or 0)
+        if matched_capture_rows == 0:
+            return False, "UPSTREAM_T0_CAPTURE_MISMATCH", actual_total
     return True, None, int(expected_rows)
 
 
@@ -386,7 +399,11 @@ def inspect_rps_pulse_groups_day_completeness(
         _,
     ):
         upstream_ok, upstream_reason, upstream_expected = (
-            _check_t0_upstream_complete_in_cursor(cursor, target_session=target_session)
+            _check_t0_upstream_complete_in_cursor(
+                cursor,
+                target_session=target_session,
+                source_capture_id=source_capture_id,
+            )
         )
         if not upstream_ok:
             return {
@@ -1133,7 +1150,11 @@ def persist_source_rps_pulse_t0_change_facts(
         _,
     ):
         upstream_ok, upstream_reason, upstream_expected = (
-            _check_t0_upstream_complete_in_cursor(cursor, target_session=target_session)
+            _check_t0_upstream_complete_in_cursor(
+                cursor,
+                target_session=target_session,
+                source_capture_id=source_capture_id,
+            )
         )
         latest_rows = _read_latest_mapped_t0(
             cursor, target=target_session, source_capture_id=source_capture_id

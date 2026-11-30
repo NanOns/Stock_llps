@@ -1785,8 +1785,10 @@ function gotoPage(page) {
     d1MaterialState.data && renderD1Stocks(d1MaterialState.data, openD1Stock);
   if (page === "market") renderMarketD0Summary();
   if (operationPage) void dataJobPages.load(page);
-  else if (["focus", "market", "diagnostics"].includes(page))
-    void loadExtra(page);
+  else {
+    dataJobPages.leave();
+    if (["focus", "market", "diagnostics"].includes(page)) void loadExtra(page);
+  }
   formalViews.onPageActive(page, state.selected);
 }
 document
