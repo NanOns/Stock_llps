@@ -11174,11 +11174,30 @@ def read_business_table_count(
         ),
         "stock.source_raw_daily": (
             """SELECT count(*) FROM stock.source_raw_daily d
-               JOIN stock.source_captures c ON c.capture_id=d.source_capture_id
-               WHERE d.session_date=%s AND d.source_capture_id=%s
-                 AND d.session_date<=%s AND c.provider='BAOSTOCK'""",
+               WHERE d.session_date=%s
+                 AND d.session_date<=%s
+                 AND (
+                     %s::bigint IS NULL
+                     OR d.source_capture_id=%s
+                     OR d.raw_source_capture_id=%s
+                     OR d.qfq_source_capture_id=%s
+                 )
+                 AND EXISTS (
+                     SELECT 1 FROM stock.source_captures c
+                     WHERE c.capture_id IN (
+                         d.source_capture_id,
+                         d.raw_source_capture_id,
+                         d.qfq_source_capture_id
+                     )
+                       AND c.provider='BAOSTOCK'
+                       AND c.range_end_session<=%s
+                 )""",
             lambda: (
                 target_session,
+                effective_cutoff,
+                source_capture_id,
+                source_capture_id,
+                source_capture_id,
                 source_capture_id,
                 effective_cutoff,
             ),

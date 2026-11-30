@@ -3649,7 +3649,9 @@ class DataJobCoordinator:
             if univ_units:
                 dir_sessions = _resolve_authorized_source_window(plan)
                 univ_status = _check_baostock_universe_complete(
-                    self.config, sessions=dir_sessions
+                    self.config,
+                    sessions=dir_sessions,
+                    cutoff=date.fromisoformat(plan["research_cutoff"]),
                 )
                 for u in univ_units:
                     tbl = u.get("business_table")
@@ -3671,36 +3673,14 @@ class DataJobCoordinator:
                 if u.get("stage_code") == "SOURCE_SECTOR_MEMBERS"
                 and u.get("status") == "NOT_STARTED"
             ]
-            if tdx_units and sector_pair.get("status") == "AVAILABLE":
-                from stock_a.storage.postgres import source_raw as _sr_tdx
-
-                t_day = date.fromisoformat(plan["target_session"])
-                with _sr_tdx._transaction(
-                    self.config, write=False, statement_timeout_ms=5000
-                ) as (_, _tcur, _):
-                    _tcur.execute(
-                        """SELECT p.industry_snapshot_id, p.concept_snapshot_id
-                           FROM stock.data_job_progress p
-                           WHERE p.stage_code='SOURCE_SECTOR_MEMBERS'
-                             AND p.target_session=%s
-                             AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                             AND p.industry_snapshot_id IS NOT NULL
-                             AND p.concept_snapshot_id IS NOT NULL
-                           ORDER BY p.updated_at DESC
-                           LIMIT 1""",
-                        (t_day,),
-                    )
-                    tdx_prog = _tcur.fetchone()
-                    if tdx_prog is not None:
-                        _tcur.execute(
-                            """SELECT count(*)
-                               FROM stock.tdx_sector_source_snapshots
-                               WHERE snapshot_id=ANY(%s::bigint[])""",
-                            ([int(tdx_prog[0]), int(tdx_prog[1])],),
-                        )
-                        if int(_tcur.fetchone()[0]) == 2:
-                            for u in tdx_units:
-                                u["status"] = "NO_CHANGE"
+            if tdx_units and _check_tdx_sector_members_complete(
+                self.config,
+                target_session=date.fromisoformat(plan["target_session"]),
+                cutoff=date.fromisoformat(plan["research_cutoff"]),
+                sector_pair=sector_pair,
+            ):
+                for u in tdx_units:
+                    u["status"] = "NO_CHANGE"
         if (
             request["operation"] == "FILL_MISSING"
             and "BAOSTOCK_PRICES" in request["source_modules"]
@@ -5665,6 +5645,41 @@ def _persist_sector_membership_stage(
                 "catalog_rows": int(snapshot["catalog_rows"]),
                 "member_rows": int(snapshot["member_rows"]),
             }
+        # 核对同次观察配对一致性，并防止历史已受损快照（目录或成员行少于历史独立读回记录）被复用洗白为完成。
+        if snapshots[0].get("observed_at") != snapshots[1].get("observed_at"):
+            raise DataJobError(
+                "SECTOR_REUSE_SNAPSHOT_PAIR_MISMATCH",
+                "复用的行业与GN快照不是同一次来源观察配对，拒绝静默替换。",
+                status=409,
+            )
+        actual_pair_catalog = sum(int(s["catalog_rows"]) for s in snapshots)
+        actual_pair_members = sum(int(s["member_rows"]) for s in snapshots)
+        from stock_a.storage.postgres import source_raw as _sr_tdx_reuse
+
+        with _sr_tdx_reuse._transaction(
+            config, write=False, statement_timeout_ms=5000
+        ) as (_, _rcur, _):
+            _rcur.execute(
+                """SELECT business_table, max(expected_rows)::bigint
+                   FROM stock.data_job_progress
+                   WHERE stage_code='SOURCE_SECTOR_MEMBERS'
+                     AND industry_snapshot_id=%s
+                     AND concept_snapshot_id=%s
+                     AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                     AND expected_rows IS NOT NULL
+                     AND expected_rows > 0
+                   GROUP BY business_table""",
+                (snapshot_ids["INDUSTRY"], snapshot_ids["CONCEPT"]),
+            )
+            hist_expected = {str(r[0]): int(r[1]) for r in _rcur.fetchall()}
+        if actual_pair_catalog < hist_expected.get(
+            "stock.tdx_sector_catalog", 0
+        ) or actual_pair_members < hist_expected.get("stock.tdx_sector_members", 0):
+            raise DataJobError(
+                "SECTOR_REUSE_SNAPSHOT_DAMAGED",
+                "复用的历史行业/GN快照目录或成员行已受损且不可用当前远端伪造历史，保留未完成。",
+                status=409,
+            )
         result = {
             "status": "IDEMPOTENT_ZERO_WRITE",
             "snapshots": snapshots,
@@ -5716,6 +5731,21 @@ def _persist_sector_membership_stage(
     if isinstance(plan, dict):
         old_sector_reason = plan.get("sector_snapshot_pair", {}).get("reason_code")
         plan["sector_snapshot_ids"] = snapshot_ids
+        if isinstance(plan.get("sector_snapshot_ids_by_session"), dict):
+            target_day_key = plan.get("target_session")
+            if isinstance(target_day_key, str) and target_day_key:
+                plan["sector_snapshot_ids_by_session"][target_day_key] = dict(
+                    snapshot_ids
+                )
+            for unit in units:
+                u_day = unit.get("target_session")
+                u_day_key = (
+                    u_day.isoformat() if isinstance(u_day, date) else str(u_day or "")
+                )
+                if u_day_key:
+                    plan["sector_snapshot_ids_by_session"][u_day_key] = dict(
+                        snapshot_ids
+                    )
         plan["sector_snapshot_pair"] = {
             "status": "AVAILABLE",
             "snapshot_ids": snapshot_ids,
@@ -6168,31 +6198,299 @@ def _check_baostock_universe_complete(
     config: Mapping[str, Any],
     *,
     sessions: Sequence[date],
-) -> dict[str, bool]:
-    """按当前PG事实核验BaoStock证券基本资料与逐日名录真实完整。"""
+    cutoff: date | None = None,
+) -> dict[str, Any]:
+    """按现役PG事实、来源捕获边界与完成证据独立核验BaoStock基本资料与逐日名录完整。"""
     from stock_a.storage.postgres import source_raw as _sr_univ
+    from stock_a.storage.postgres.baostock_universe import (
+        read_baostock_stock_basic_scope,
+    )
 
     session_set = set(sessions)
     if not session_set:
-        return {"basic_complete": False, "directory_complete": False}
+        return {
+            "basic_complete": False,
+            "directory_complete": False,
+            "basic_capture_id": None,
+            "basic_row_count": None,
+            "directory_capture_ids": {},
+            "directory_row_count": None,
+        }
+    window_end = max(session_set)
+    effective_cutoff = cutoff if cutoff is not None else window_end
+    complete_statuses = ("COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE")
+
+    basic_ok = False
+    basic_capture_id: int | None = None
+    basic_row_count: int | None = None
+    directory_ok = False
+    directory_capture_ids: dict[str, int] = {}
+    directory_row_count: int | None = None
+
     with _sr_univ._transaction(config, write=False, statement_timeout_ms=10000) as (
         _,
         cur,
         _,
     ):
-        cur.execute("SELECT 1 FROM stock.source_baostock_stock_basic LIMIT 1")
-        basic_ok = cur.fetchone() is not None
+        # 1) 核验 stock.source_baostock_stock_basic：要求存在覆盖当前窗口末日的最新有效完成进度，
+        #    且对应合法 BAOSTOCK 捕获在 PG 中实际读回行数严格等于 expected_rows（>0）。
         cur.execute(
-            """SELECT DISTINCT session_date
-               FROM stock.source_baostock_session_directory
-               WHERE session_date=ANY(%s::date[])""",
-            (sorted(session_set),),
+            """SELECT p.status, p.completed_at, p.expected_rows, p.verified_rows,
+                      p.source_capture_id, p.target_session,
+                      c.provider, c.range_end_session
+               FROM stock.data_job_progress p
+               JOIN stock.data_jobs j ON j.job_id=p.job_id
+               LEFT JOIN stock.source_captures c ON c.capture_id=p.source_capture_id
+               WHERE p.stage_code='SOURCE_BAOSTOCK_UNIVERSE'
+                 AND p.business_table='stock.source_baostock_stock_basic'
+                 AND p.target_session<=%s
+                 AND NOT (
+                     p.status='NO_CHANGE'
+                     AND p.completed_at IS NULL
+                     AND p.expected_rows IS NULL
+                 )
+               ORDER BY COALESCE(p.updated_at, j.updated_at) DESC, p.job_id DESC
+               LIMIT 1""",
+            (effective_cutoff,),
         )
-        actual_days = {row[0] for row in cur.fetchall()}
+        basic_prog = cur.fetchone()
+
+        # 2) 核验 stock.source_baostock_session_directory：
+        #    要求所有目标官方日均有合法 BAOSTOCK 捕获事实，且每个涉及捕获均具备最新有效完成进度，
+        #    同时该捕获截至其 target_session 的真实落库总行数严格等于 expected_rows。
+        cur.execute(
+            """SELECT d.session_date, d.source_capture_id, count(*)::bigint
+               FROM stock.source_baostock_session_directory d
+               JOIN stock.source_captures c ON c.capture_id=d.source_capture_id
+               WHERE d.session_date=ANY(%s::date[])
+                 AND c.provider='BAOSTOCK'
+                 AND c.range_start_session<=d.session_date
+                 AND c.range_end_session>=d.session_date
+                 AND c.range_end_session<=%s
+               GROUP BY d.session_date, d.source_capture_id""",
+            (sorted(session_set), effective_cutoff),
+        )
+        dir_day_rows = cur.fetchall()
+        by_day_caps: dict[date, list[tuple[int, int]]] = {}
+        involved_dir_caps: set[int] = set()
+        for sess_d, cap_id_val, cnt_val in dir_day_rows:
+            if sess_d is None or cap_id_val is None or int(cnt_val) <= 0:
+                continue
+            cap_int = int(cap_id_val)
+            by_day_caps.setdefault(sess_d, []).append((cap_int, int(cnt_val)))
+            involved_dir_caps.add(cap_int)
+
+        if set(by_day_caps) == session_set and involved_dir_caps:
+            cur.execute(
+                """SELECT DISTINCT ON (p.target_session)
+                          p.target_session, p.status, p.completed_at,
+                          p.expected_rows, p.verified_rows, p.source_capture_id
+                   FROM stock.data_job_progress p
+                   JOIN stock.data_jobs j ON j.job_id=p.job_id
+                   WHERE p.stage_code='SOURCE_BAOSTOCK_UNIVERSE'
+                     AND p.business_table='stock.source_baostock_session_directory'
+                     AND p.target_session<=%s
+                     AND NOT (
+                         p.status='NO_CHANGE'
+                         AND p.completed_at IS NULL
+                         AND p.expected_rows IS NULL
+                     )
+                   ORDER BY p.target_session,
+                            COALESCE(p.updated_at, j.updated_at) DESC,
+                            p.job_id DESC""",
+                (effective_cutoff,),
+            )
+            valid_dir_prog_by_cap: dict[int, tuple[date, int]] = {}
+            for (
+                prog_session,
+                prog_status,
+                prog_completed_at,
+                prog_expected,
+                prog_verified,
+                prog_cap_id,
+            ) in cur.fetchall():
+                if (
+                    prog_status in complete_statuses
+                    and prog_completed_at is not None
+                    and prog_expected is not None
+                    and int(prog_expected) > 0
+                    and prog_verified == prog_expected
+                    and prog_cap_id is not None
+                ):
+                    cap_int = int(prog_cap_id)
+                    prev = valid_dir_prog_by_cap.get(cap_int)
+                    if prev is None or prog_session > prev[0]:
+                        valid_dir_prog_by_cap[cap_int] = (
+                            prog_session,
+                            int(prog_expected),
+                        )
+
+            if involved_dir_caps.issubset(set(valid_dir_prog_by_cap)):
+                all_caps_verified = True
+                for cap_int in sorted(involved_dir_caps):
+                    prog_session, expected_total = valid_dir_prog_by_cap[cap_int]
+                    cur.execute(
+                        """SELECT count(*)::bigint
+                           FROM stock.source_baostock_session_directory d
+                           JOIN stock.source_captures c ON c.capture_id=d.source_capture_id
+                           WHERE d.source_capture_id=%s
+                             AND d.session_date<=%s
+                             AND c.provider='BAOSTOCK'
+                             AND c.range_end_session<=%s""",
+                        (cap_int, prog_session, effective_cutoff),
+                    )
+                    actual_total = int(cur.fetchone()[0])
+                    if actual_total != expected_total:
+                        all_caps_verified = False
+                        break
+                if all_caps_verified:
+                    directory_ok = True
+                    directory_row_count = sum(
+                        cnt for entries in by_day_caps.values() for _, cnt in entries
+                    )
+                    for sess_d in sorted(session_set):
+                        entries = by_day_caps[sess_d]
+                        if len(entries) == 1:
+                            directory_capture_ids[sess_d.isoformat()] = entries[0][0]
+
+    if basic_prog is not None:
+        (
+            b_status,
+            b_completed_at,
+            b_expected,
+            b_verified,
+            b_cap_id,
+            b_target_session,
+            b_provider,
+            b_range_end,
+        ) = basic_prog
+        if (
+            b_status in complete_statuses
+            and b_completed_at is not None
+            and b_expected is not None
+            and int(b_expected) > 0
+            and b_verified == b_expected
+            and b_cap_id is not None
+            and b_provider == "BAOSTOCK"
+            and b_range_end is not None
+            and b_range_end <= effective_cutoff
+            and (b_range_end >= window_end or b_target_session >= window_end)
+        ):
+            actual_basic_rows = read_baostock_stock_basic_scope(
+                config,
+                source_capture_id=int(b_cap_id),
+                cutoff=effective_cutoff,
+            )
+            if len(actual_basic_rows) == int(b_expected):
+                basic_ok = True
+                basic_capture_id = int(b_cap_id)
+                basic_row_count = len(actual_basic_rows)
+
     return {
         "basic_complete": basic_ok,
-        "directory_complete": actual_days == session_set,
+        "directory_complete": directory_ok,
+        "basic_capture_id": basic_capture_id,
+        "basic_row_count": basic_row_count,
+        "directory_capture_ids": directory_capture_ids,
+        "directory_row_count": directory_row_count,
     }
+
+
+def _check_tdx_sector_members_complete(
+    config: Mapping[str, Any],
+    *,
+    target_session: date,
+    cutoff: date,
+    sector_pair: Mapping[str, Any],
+) -> bool:
+    """复用现役水位与快照目录独立核验TDX三表完整且与本次合法行业/GN快照对一致。"""
+    if not isinstance(sector_pair, Mapping) or sector_pair.get("status") != "AVAILABLE":
+        return False
+    snap_ids = sector_pair.get("snapshot_ids")
+    if not isinstance(snap_ids, Mapping):
+        return False
+    ind_id = snap_ids.get("INDUSTRY")
+    con_id = snap_ids.get("CONCEPT")
+    if (
+        type(ind_id) is not int
+        or type(con_id) is not int
+        or ind_id <= 0
+        or con_id <= 0
+        or ind_id == con_id
+    ):
+        return False
+
+    watermarks = data_job_pg.read_module_completion_watermarks(config, cutoff=cutoff)
+    completed_tdx = watermarks.get("completed_units_by_module", {}).get(
+        "TDX_SECTOR_MEMBERS", ()
+    )
+    target_iso = target_session.isoformat()
+    matched_unit = next(
+        (
+            unit
+            for unit in completed_tdx
+            if isinstance(unit, Mapping)
+            and unit.get("target_session") == target_iso
+            and unit.get("industry_snapshot_id") == ind_id
+            and unit.get("concept_snapshot_id") == con_id
+        ),
+        None,
+    )
+    if matched_unit is None:
+        return False
+    # 确认三张业务表在完成单元中均存在且预期行数 > 0（实际PG行数已由 read_module_completion_watermarks 精确核对）
+    tables_by_name = {
+        str(tbl.get("business_table")): tbl
+        for tbl in matched_unit.get("business_tables", ())
+        if isinstance(tbl, Mapping)
+    }
+    required_tables = (
+        "stock.tdx_sector_source_snapshots",
+        "stock.tdx_sector_catalog",
+        "stock.tdx_sector_members",
+    )
+    if any(
+        tbl not in tables_by_name
+        or int(tables_by_name[tbl].get("expected_rows") or 0) <= 0
+        or int(tables_by_name[tbl].get("verified_rows") or 0)
+        != int(tables_by_name[tbl].get("expected_rows") or 0)
+        for tbl in required_tables
+    ):
+        return False
+
+    from stock_a.application.tdx_sector_members import (
+        read_tdx_sector_source_snapshot_catalog,
+    )
+
+    catalog = read_tdx_sector_source_snapshot_catalog(dict(config))
+    if catalog.get("status") != "AVAILABLE":
+        return False
+    by_id = {
+        int(item["snapshot_id"]): item
+        for item in catalog.get("snapshots", ())
+        if isinstance(item, Mapping) and type(item.get("snapshot_id")) is int
+    }
+    ind_snap = by_id.get(ind_id)
+    con_snap = by_id.get(con_id)
+    if (
+        not isinstance(ind_snap, Mapping)
+        or not isinstance(con_snap, Mapping)
+        or ind_snap.get("source_kind") != "TDX_TDXHY_CFG"
+        or con_snap.get("source_kind") != "TDX_INFOHARBOR_BLOCK_DAT"
+        or int(ind_snap.get("catalog_rows", 0)) <= 0
+        or int(ind_snap.get("member_rows", 0)) <= 0
+        or int(ind_snap.get("invalid_membership_quality_rows", 0)) != 0
+        or int(con_snap.get("catalog_rows", 0)) <= 0
+        or int(con_snap.get("member_rows", 0)) <= 0
+        or int(con_snap.get("invalid_membership_quality_rows", 0)) != 0
+        or ind_snap.get("observed_at") != con_snap.get("observed_at")
+    ):
+        return False
+    return int(ind_snap["catalog_rows"]) + int(con_snap["catalog_rows"]) == int(
+        tables_by_name["stock.tdx_sector_catalog"]["expected_rows"]
+    ) and int(ind_snap["member_rows"]) + int(con_snap["member_rows"]) == int(
+        tables_by_name["stock.tdx_sector_members"]["expected_rows"]
+    )
 
 
 def _check_baostock_prices_window_complete(
@@ -6216,6 +6514,13 @@ def _check_baostock_prices_window_complete(
             "endpoint_capture_ids_by_session": {},
             "price_capture_inputs": [],
             "target_capture_id": None,
+            "coordinate_complete": {
+                "RAW_UNADJUSTED": False,
+                "FORWARD_ADJUSTED": False,
+            },
+            "session_complete_by_day": {},
+            "session_row_count_by_day": {},
+            "incomplete_reasons": ["EMPTY_SESSION_WINDOW"],
         }
     catalog = baostock_price_facts.read_baostock_price_catalog(
         config,
@@ -6234,9 +6539,18 @@ def _check_baostock_prices_window_complete(
     }
     endpoint_by_session: dict[str, int] = {}
     price_capture_inputs: list[dict[str, Any]] = []
+    coordinate_complete: dict[str, bool] = {
+        "RAW_UNADJUSTED": True,
+        "FORWARD_ADJUSTED": True,
+    }
+    session_complete_by_day: dict[str, bool] = {}
+    session_row_count_by_day: dict[str, int] = {}
+    incomplete_reasons: list[str] = []
     complete = True
     for day in ordered_sessions:
         day_text = day.isoformat()
+        day_ok = True
+        coord_row_counts: list[int] = []
         for coord in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
             ver = by_session_coord.get((day_text, coord))
             cap_id = ver.get("source_capture_id") if isinstance(ver, Mapping) else None
@@ -6248,6 +6562,20 @@ def _check_baostock_prices_window_complete(
                 or cap_id <= 0
             ):
                 complete = False
+                day_ok = False
+                coordinate_complete[coord] = False
+                if not isinstance(ver, Mapping):
+                    incomplete_reasons.append(f"{day_text}:{coord}:MISSING")
+                elif ver.get("capture_count") != 1:
+                    incomplete_reasons.append(
+                        f"{day_text}:{coord}:CAPTURE_CONFLICT(caps={ver.get('capture_count')})"
+                    )
+                else:
+                    incomplete_reasons.append(
+                        f"{day_text}:{coord}:INCOMPLETE(rows={ver.get('row_count')}/{ver.get('expected_row_count')})"
+                    )
+            else:
+                coord_row_counts.append(int(ver.get("row_count", 0)))
             if (
                 isinstance(ver, Mapping)
                 and ver.get("capture_count") == 1
@@ -6262,6 +6590,10 @@ def _check_baostock_prices_window_complete(
                         "price_coordinate": coord,
                     }
                 )
+        session_complete_by_day[day_text] = day_ok
+        session_row_count_by_day[day_text] = (
+            min(coord_row_counts) if len(coord_row_counts) == 2 else 0
+        )
         qfq_cap = endpoint_by_coord["FORWARD_ADJUSTED"].get(day_text)
         if qfq_cap is not None:
             endpoint_by_session[day_text] = qfq_cap
@@ -6291,6 +6623,10 @@ def _check_baostock_prices_window_complete(
         "endpoint_capture_ids_by_session": endpoint_by_session,
         "price_capture_inputs": price_capture_inputs,
         "target_capture_id": target_cap,
+        "coordinate_complete": coordinate_complete,
+        "session_complete_by_day": session_complete_by_day,
+        "session_row_count_by_day": session_row_count_by_day,
+        "incomplete_reasons": incomplete_reasons,
     }
 
 
@@ -6408,6 +6744,15 @@ def _execute_baostock_universe_stage(
         None,
     )
 
+    existing_univ_status = (
+        _check_baostock_universe_complete(config, sessions=dir_sessions, cutoff=cutoff)
+        if basic_unit is None or dir_unit is None
+        else None
+    )
+    basic_write: dict[str, Any] | None = None
+    basic_row_count: int | None = None
+    basic_source_capture_id: int | None = None
+
     if basic_unit is not None:
         basic_res = query_stock_basic_catalog(
             config=config,
@@ -6456,6 +6801,8 @@ def _execute_baostock_universe_stage(
                 "证券基本资料独立读回总数与本次响应独立预期不一致",
                 status=409,
             )
+        basic_row_count = int(basic_write["row_count"])
+        basic_source_capture_id = capture_id
         progress_callback(
             job_id=job_id,
             stage_code="SOURCE_BAOSTOCK_UNIVERSE",
@@ -6465,22 +6812,43 @@ def _execute_baostock_universe_stage(
             profile_history_session_count=None,
             d1_history_session_count=None,
             expected_rows=len(expected_basic_symbols),
-            inserted_rows=int(basic_write["row_count"]),
+            inserted_rows=basic_row_count,
             quality_status="NON_PIT_OBSERVED",
             no_change=basic_write.get("status") == "NO_CHANGE",
             producer_version="BAOSTOCK_STOCK_BASIC_R1",
             calendar_revision=plan.get("calendar_revision") or "",
         )
     else:
-        actual_basic_rows = read_baostock_stock_basic_scope(
-            config, source_capture_id=capture_id, cutoff=cutoff
+        # basic 未列入本轮补缺时保留既有独立 basic 捕获，不用新分配的 directory capture_id 误读或重写。
+        existing_basic_cap = (
+            existing_univ_status.get("basic_capture_id")
+            if isinstance(existing_univ_status, Mapping)
+            else None
         )
+        if type(existing_basic_cap) is int and existing_basic_cap > 0:
+            actual_basic_rows = read_baostock_stock_basic_scope(
+                config, source_capture_id=existing_basic_cap, cutoff=cutoff
+            )
+            basic_source_capture_id = existing_basic_cap
+            basic_row_count = len(actual_basic_rows)
+        else:
+            actual_basic_rows = ()
 
     if dir_unit is None:
+        existing_dir_count = (
+            existing_univ_status.get("directory_row_count")
+            if isinstance(existing_univ_status, Mapping)
+            else None
+        )
         return {
+            "status": "COMPLETED",
             "source_capture_id": capture_id,
-            "basic_row_count": len(actual_basic_rows),
-            "directory_row_count": 0,
+            "basic_source_capture_id": basic_source_capture_id,
+            "basic_row_count": basic_row_count if basic_row_count is not None else 0,
+            "directory_row_count": (
+                int(existing_dir_count) if type(existing_dir_count) is int else 0
+            ),
+            "directory_sessions": [],
         }
 
     dir_res = query_session_directory_rows(
@@ -6570,7 +6938,9 @@ def _execute_baostock_universe_stage(
     return {
         "status": "COMPLETED",
         "source_capture_id": capture_id,
-        "basic_row_count": int(basic_write["row_count"]),
+        "basic_source_capture_id": basic_source_capture_id,
+        "directory_source_capture_id": capture_id,
+        "basic_row_count": basic_row_count,
         "directory_row_count": total_dir_rows,
         "directory_sessions": [d.isoformat() for d in dir_sessions],
     }
@@ -7166,8 +7536,28 @@ def _execute_baostock_source_stage(
         }
         for coordinate in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED")
     }
-    # 核实 source_raw_daily 实际坐标行未丢失：旧 request_status='COMPLETED' 但事实行丢失不得阻止补缺。
-    if any(request_complete_symbols.values()):
+    # 核实各坐标在当前窗口是否已完整，以及已存坐标行是否丢失或存在异捕获缺行冲突：
+    # 1) 全窗口已完整且唯一捕获的坐标直接保留不动（零重复查询）；
+    # 2) 旧 request_status='COMPLETED' 但事实行丢失不得阻止补缺；
+    # 3) 若某日该坐标缺失且同日其他股位于不同捕获，则需重取该坐标窗口以闭合单一捕获。
+    pre_px_check = _check_baostock_prices_window_complete(
+        config,
+        sessions=sessions,
+        cutoff=cutoff,
+    )
+    pre_coord_complete = pre_px_check.get("coordinate_complete", {})
+    for coordinate in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
+        if pre_coord_complete.get(coordinate) is True:
+            request_complete_symbols[coordinate] = set(universe)
+
+    incomplete_coords = [
+        coord
+        for coord in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED")
+        if pre_coord_complete.get(coord) is not True
+    ]
+    if incomplete_coords and any(
+        request_complete_symbols[c] for c in incomplete_coords
+    ):
         from stock_a.storage.postgres import source_raw as _sr_verify
 
         with _sr_verify._transaction(
@@ -7175,8 +7565,8 @@ def _execute_baostock_source_stage(
         ) as (_, _vcur, _):
             _vcur.execute(
                 """SELECT source_symbol, session_date,
-                          raw_source_capture_id IS NOT NULL AND price_quality IS NOT NULL,
-                          qfq_source_capture_id IS NOT NULL AND qfq_price_quality IS NOT NULL
+                          raw_source_capture_id, price_quality,
+                          qfq_source_capture_id, qfq_price_quality
                    FROM stock.source_raw_daily
                    WHERE session_date=ANY(%s::date[])
                      AND source_symbol=ANY(%s::text[])""",
@@ -7186,15 +7576,33 @@ def _execute_baostock_source_stage(
                 "RAW_UNADJUSTED": {},
                 "FORWARD_ADJUSTED": {},
             }
-            for sym_v, day_v, has_raw_v, has_qfq_v in _vcur.fetchall():
+            caps_by_coord_day: dict[str, dict[date, set[int]]] = {
+                "RAW_UNADJUSTED": {},
+                "FORWARD_ADJUSTED": {},
+            }
+            for (
+                sym_v,
+                day_v,
+                raw_cap_v,
+                raw_qual_v,
+                qfq_cap_v,
+                qfq_qual_v,
+            ) in _vcur.fetchall():
                 sym_str = str(sym_v)
-                if has_raw_v:
+                if raw_cap_v is not None and raw_qual_v is not None:
                     present_days["RAW_UNADJUSTED"].setdefault(sym_str, set()).add(day_v)
-                if has_qfq_v:
+                    caps_by_coord_day["RAW_UNADJUSTED"].setdefault(day_v, set()).add(
+                        int(raw_cap_v)
+                    )
+                if qfq_cap_v is not None and qfq_qual_v is not None:
                     present_days["FORWARD_ADJUSTED"].setdefault(sym_str, set()).add(
                         day_v
                     )
-        for coordinate in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
+                    caps_by_coord_day["FORWARD_ADJUSTED"].setdefault(day_v, set()).add(
+                        int(qfq_cap_v)
+                    )
+        for coordinate in incomplete_coords:
+            missing_days_in_coord: set[date] = set()
             for symbol in list(request_complete_symbols[coordinate]):
                 req_row = (
                     roster_by_symbol.get(symbol, {})
@@ -7205,8 +7613,31 @@ def _execute_baostock_source_stage(
                     continue
                 needed_days = set(eligible_sessions_by_symbol.get(symbol, ()))
                 actual_days = present_days[coordinate].get(symbol, set())
-                if not needed_days.issubset(actual_days):
+                missing = needed_days - actual_days
+                if missing:
                     request_complete_symbols[coordinate].discard(symbol)
+                    missing_days_in_coord.update(missing)
+            # 若缺行日（或同日已有不同捕获）包含不属于本次 source_capture_id 的旧捕获，
+            # 仅补单股会导致同日同坐标出现多捕获冲突，须统一重取该坐标以保持唯一捕获闭合。
+            conflict_days = {
+                d
+                for d in sessions
+                if (
+                    d in missing_days_in_coord
+                    and any(
+                        cid != source_capture_id
+                        for cid in caps_by_coord_day[coordinate].get(d, ())
+                    )
+                )
+                or len(caps_by_coord_day[coordinate].get(d, ())) > 1
+            }
+            if conflict_days:
+                for symbol in list(request_complete_symbols[coordinate]):
+                    if any(
+                        d in conflict_days
+                        for d in eligible_sessions_by_symbol.get(symbol, ())
+                    ):
+                        request_complete_symbols[coordinate].discard(symbol)
     persisted_attempts: dict[str, dict[str, Mapping[str, Any]]] = {
         "RAW_UNADJUSTED": {},
         "FORWARD_ADJUSTED": {},
@@ -7466,31 +7897,13 @@ def _execute_baostock_source_stage(
         )
         for session in sessions
     }
-    final_roster = baostock_price_facts.read_baostock_capture_roster(
-        dict(config), source_capture_id=source_capture_id, cutoff=cutoff
+    # 复用统一现役价格目录完整性核验（按真实日期×双坐标覆盖与唯一捕获判断），
+    # 不再以单一通用 d.source_capture_id 计数否定合法独立坐标，也不放行不完整或捕获冲突窗口。
+    final_px_check = _check_baostock_prices_window_complete(
+        config,
+        sessions=sessions,
+        cutoff=cutoff,
     )
-    final_roster_by_symbol = {
-        str(item.get("source_symbol")): item
-        for item in final_roster.get("symbols", ())
-        if isinstance(item, Mapping) and isinstance(item.get("source_symbol"), str)
-    }
-    request_scope_closed = (
-        final_roster.get("status") == "AVAILABLE"
-        and final_roster.get("requested_symbol_count") == len(universe)
-        and final_roster.get("registration_complete") is True
-        and set(final_roster_by_symbol) == set(universe)
-        and all(
-            item.get("eligible_windows_match") is True
-            and item.get("request_complete") is True
-            and item.get("eligible_start_session")
-            == eligible_sessions_by_symbol[symbol][0].isoformat()
-            and item.get("eligible_end_session")
-            == eligible_sessions_by_symbol[symbol][-1].isoformat()
-            for symbol, item in final_roster_by_symbol.items()
-            if eligible_sessions_by_symbol.get(symbol)
-        )
-    )
-    incomplete = not request_scope_closed
     all_session_rows_complete = True
     business_inserted_by_session: dict[str, int] = {}
     business_updated_by_session: dict[str, int] = {}
@@ -7507,20 +7920,27 @@ def _execute_baostock_source_stage(
                 business_updated_by_session[str(day_text)] = (
                     business_updated_by_session.get(str(day_text), 0) + int(count)
                 )
+    ep_by_session = final_px_check.get("endpoint_capture_ids_by_session", {})
+    ep_raw_by_session = final_px_check.get(
+        "endpoint_capture_ids_by_session_coordinate", {}
+    ).get("RAW_UNADJUSTED", {})
+    day_complete_map = final_px_check.get("session_complete_by_day", {})
+    day_row_count_map = final_px_check.get("session_row_count_by_day", {})
     for unit in source_units:
         session = unit["target_session"]
-        actual_rows = data_job_pg.read_business_table_count(
-            config,
-            business_table="stock.source_raw_daily",
-            target_session=session,
-            source_capture_id=source_capture_id,
-            research_cutoff=cutoff,
-        )
+        session_text = session.isoformat()
         expected_rows = expected_by_session[session]
-        complete = not incomplete and actual_rows == expected_rows
+        day_capture_id = (
+            ep_by_session.get(session_text)
+            or ep_raw_by_session.get(session_text)
+            or source_capture_id
+        )
+        actual_rows = int(day_row_count_map.get(session_text, 0))
+        complete = (
+            day_complete_map.get(session_text) is True and actual_rows == expected_rows
+        )
         all_session_rows_complete = all_session_rows_complete and complete
         if complete:
-            session_text = session.isoformat()
             inserted_count_for_session = business_inserted_by_session.get(
                 session_text, 0
             )
@@ -7530,7 +7950,7 @@ def _execute_baostock_source_stage(
                 stage_code="SOURCE_BAOSTOCK_PRICES",
                 target_session=session,
                 business_table="stock.source_raw_daily",
-                source_capture_id=source_capture_id,
+                source_capture_id=int(day_capture_id),
                 profile_history_session_count=None,
                 d1_history_session_count=None,
                 expected_rows=expected_rows,
@@ -7543,6 +7963,16 @@ def _execute_baostock_source_stage(
                 producer_version="STOCK_A_BAOSTOCK_SOURCE_CAPTURE_R2",
             )
         else:
+            day_reasons = [
+                r
+                for r in final_px_check.get("incomplete_reasons", ())
+                if str(r).startswith(f"{session_text}:")
+            ]
+            reason_detail = (
+                "; ".join(day_reasons)
+                if day_reasons
+                else "双坐标覆盖不完整或存在捕获冲突"
+            )
             data_job_pg.mark_progress_unavailable(
                 config,
                 job_id=job_id,
@@ -7552,37 +7982,51 @@ def _execute_baostock_source_stage(
                 status="INCOMPLETE",
                 error_code="BAOSTOCK_CAPTURE_COVERAGE_INCOMPLETE",
                 error_message=(
-                    f"paired capture {source_capture_id} 该会话读回{actual_rows}/{expected_rows}行，"
-                    "或至少一个证券×坐标请求未完成。"
+                    f"会话 {session_text} 双坐标独立读回 {actual_rows}/{expected_rows} 行，"
+                    f"完整性核验未通过：{reason_detail}。"
                 ),
-                source_capture_id=source_capture_id,
+                source_capture_id=int(day_capture_id),
             )
-    if incomplete or not all_session_rows_complete:
+    if not final_px_check.get("complete") or not all_session_rows_complete:
         return {
             "status": "INCOMPLETE",
-            "source_capture_id": source_capture_id,
+            "source_capture_id": final_px_check.get("target_capture_id")
+            or source_capture_id,
             "capture_uuid": str(capture_uuid),
             "universe_count": len(universe),
             "identity_scope": identity_scope,
             "batch_results": batch_results,
             "names_result": names_result,
+            "price_window_state": final_px_check,
             "reason_code": "BAOSTOCK_CAPTURE_COVERAGE_INCOMPLETE",
         }
+    resolved_target_capture = (
+        final_px_check.get("target_capture_id") or source_capture_id
+    )
     if isinstance(plan, dict):
-        plan["_paired_source_capture_id"] = source_capture_id
+        plan["_paired_source_capture_id"] = resolved_target_capture
         plan["_paired_capture_uuid"] = str(capture_uuid)
         plan["_source_symbols"] = tuple(universe)
         plan["_eligible_sessions_by_symbol"] = eligible_sessions_by_symbol
 
     return {
         "status": "COMPLETED",
-        "source_capture_id": source_capture_id,
+        "source_capture_id": resolved_target_capture,
         "capture_uuid": str(capture_uuid),
         "universe_count": len(universe),
         "identity_scope": identity_scope,
         "batch_results": batch_results,
         "names_result": names_result,
+        "price_window_state": final_px_check,
     }
+
+
+def _current_shanghai_date() -> date:
+    """返回当前上海时区自然日，用于区分历史日与当日TDX快照语义。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    return datetime.now(ZoneInfo("Asia/Shanghai")).date()
 
 
 def _execute_shared_production_chain(
@@ -7774,11 +8218,8 @@ def _execute_shared_production_chain_impl(
                 "reuse_existing_snapshot_ids": dict(snapshot_ids)
             }
     if prepared_sector_snapshots is None and plan.get("mode") == "MANUAL_DAILY":
-        from datetime import datetime
-        from zoneinfo import ZoneInfo
-
         cutoff_day = date.fromisoformat(plan["research_cutoff"])
-        if cutoff_day < datetime.now(ZoneInfo("Asia/Shanghai")).date():
+        if cutoff_day < _current_shanghai_date():
             snapshot_pair = plan.get("sector_snapshot_pair")
             snapshot_ids = (
                 snapshot_pair.get("snapshot_ids")
@@ -7790,7 +8231,7 @@ def _execute_shared_production_chain_impl(
                     "reuse_existing_snapshot_ids": dict(snapshot_ids)
                 }
     try:
-        _persist_sector_membership_stage(
+        tdx_res = _persist_sector_membership_stage(
             config=config,
             job_id=job_id,
             plan=plan,
@@ -7798,7 +8239,15 @@ def _execute_shared_production_chain_impl(
             begin_callback=begin_callback,
             prepared_snapshots=prepared_sector_snapshots,
         )
-    except Exception as error:  # noqa: BLE001 - 独立来源失败仅记录本来源，不阻断不相关的BaoStock来源。
+        if isinstance(tdx_res, Mapping) and isinstance(plan, dict):
+            ws = tdx_res.get("write_summary")
+            ws_map = ws if isinstance(ws, Mapping) else tdx_res
+            if (
+                int(ws_map.get("inserted_snapshot_rows", 0) or 0) > 0
+                or int(ws_map.get("inserted_member_rows", 0) or 0) > 0
+            ):
+                plan["_tdx_sector_membership_changed"] = True
+    except Exception as error:  # noqa: BLE001 - 独立来源失败仅阻断依赖它的板块派生，不阻断不相关的BaoStock来源。
         failed_sources.add("TDX_SECTOR_MEMBERS")
         tdx_units = [
             unit
@@ -7812,6 +8261,28 @@ def _execute_shared_production_chain_impl(
             error=error,
             message_prefix="TDX行业/GN板块成员来源未完成",
         )
+        sector_dependent_units = [
+            unit
+            for unit in plan.get("stage_units", ())
+            if unit.get("status") == "NOT_STARTED"
+            and unit.get("stage_code")
+            in {
+                "R03_SECTOR_NATIVE",
+                "R03_SECTOR_ROTATION",
+                "R03_SECTOR_OVERLAP",
+                "R03_SECTOR_LOO",
+                "SECTOR_PULSE",
+                "SECTOR_TRANSITION",
+                "SECTOR_FOLLOWUP",
+            }
+        ]
+        if sector_dependent_units:
+            mark_units_incomplete(
+                sector_dependent_units,
+                stage_code=None,
+                error=error,
+                message_prefix="前置TDX行业/GN板块成员来源未完成，依赖板块派生保持未执行",
+            )
         incomplete_stage_errors.append(
             (
                 str(getattr(error, "code", type(error).__name__)),
@@ -7941,6 +8412,18 @@ def _execute_shared_production_chain_impl(
                     cutoff=date.fromisoformat(plan["research_cutoff"]),
                 )
             )
+            if not px_state.get("complete"):
+                reasons = "; ".join(
+                    str(r) for r in (px_state.get("incomplete_reasons") or ())
+                )
+                raise DataJobError(
+                    "BAOSTOCK_PRICE_WINDOW_INCOMPLETE",
+                    (
+                        f"BaoStock双坐标价格窗口未通过独立完整性核验（{px_state.get('window_status')}）："
+                        f"{reasons or '存在覆盖不完整或同日同坐标捕获冲突'}；依赖它的研究阶段保持未执行。"
+                    ),
+                    status=409,
+                )
             resolved_target_cap = px_state.get("target_capture_id")
             source_capture_id = (
                 int(resolved_target_cap)
@@ -10709,7 +11192,10 @@ def _execute_shared_production_chain_impl(
                     snapshot_ids=resolved_snapshots,
                     snapshot_ids_by_session=snaps_for_endpoints,
                     modules=day_modules,
-                    allow_revision=bool(plan.get("allow_revision", False)),
+                    allow_revision=bool(
+                        plan.get("allow_revision", False)
+                        or plan.get("_tdx_sector_membership_changed", False)
+                    ),
                 )
                 expected_map = r03_res.get("expected_rows")
                 if not isinstance(expected_map, Mapping):
