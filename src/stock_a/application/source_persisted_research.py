@@ -16,7 +16,6 @@ from stock_a.research.source_forward_path import (
     exploratory_raw_path,
     forward_calendar_revision_compatible,
 )
-from stock_a.storage.postgres.research_events import read_source_events
 from stock_a.storage.postgres.cohort_stats import read_cohort_page
 from stock_a.storage.postgres.research_facts import (
     read_research_keys,
@@ -350,92 +349,10 @@ def read_persisted_cohort(
                 horizon=horizon,
                 scenario=rule,
             )
+        # 旧版 source_research_events 表已退役删除；单股 Cohort 详情不再强制查旧表。
         from stock_a.storage.postgres.research_facts import ResearchFactNotFound
 
-        d1_rows = None
-        if rule == "D1_ANCHOR_WINDOW":
-            d1_rows = rows
-        else:
-            try:
-                d1_rows = read_cohort_page(
-                    **common, rule="D1_ANCHOR_WINDOW", offset=0, limit=1, symbol=symbol
-                )[2]
-            except ResearchFactNotFound:
-                d1_rows = None
-        d1 = (
-            next((row for row in d1_rows if row[0] == symbol), None)
-            if d1_rows
-            else None
-        )
-        if d1 is not None:
-            events = read_source_events(
-                config,
-                target=target,
-                source_capture_id=source_capture_id,
-                symbol=symbol,
-                d1_history_session_count=d1_history_session_count,
-                calendar_revision=rule_calendar_revision,
-                event_window_start=event_window_start,
-            )
-            if (
-                d1[21] != selected[21]
-                or len(events) != d1[3]
-                or any(event[14] != selected[21] for event in events)
-            ):
-                raise ValueError("逐锚事实与冻结D1事件数或来源捕获不一致")
-        else:
-            events = []
-        anchor_events = [] if d1 is not None else None
-        for event in events:
-            lower = (
-                {"numerator": str(event[3]), "denominator": str(event[4])}
-                if event[3] is not None
-                else None
-            )
-            if event[0].isoformat() != target.isoformat():
-                lower_touch_followup = {
-                    "status": "NOT_COMPUTED",
-                    "reason_code": "ANCHOR_T0_DIFFERS_FROM_CURRENT_T0",
-                    "role": "SOURCE_PRICE_DIAGNOSTIC_NOT_FORMAL_INVALIDATION",
-                }
-            elif event[2] != "GENERATED_AND_OBSERVED":
-                lower_touch_followup = {
-                    "status": "NOT_COMPUTED",
-                    "reason_code": "D1_PLATFORM_NOT_GENERATED_AND_OBSERVED",
-                    "role": "SOURCE_PRICE_DIAGNOSTIC_NOT_FORMAL_INVALIDATION",
-                }
-            else:
-                lower_touch_followup = _frozen_line_followup(
-                    {
-                        "state": "TRUE",
-                        "failure_line_candidate": {
-                            "value": lower,
-                            "source": "D1_PLATFORM_LOWER",
-                            "price_coordinate": QFQ_COORDINATE,
-                            "scope": "NON_PIT_EXPLORATORY",
-                        },
-                    },
-                    path,
-                )
-            anchor_events.append(
-                {
-                    "anchor_session": event[0].isoformat(),
-                    "anchor_capture_id": event[1],
-                    "generation_status": event[2],
-                    "lower": lower,
-                    "upper": {"numerator": str(event[5]), "denominator": str(event[6])}
-                    if event[5] is not None
-                    else None,
-                    "previous_session": event[7].isoformat(),
-                    "previous_state": event[8],
-                    "previous_quality": event[9],
-                    "target_state": event[10],
-                    "target_quality": event[11],
-                    "change_classification": event[12],
-                    "reason": event[13],
-                    "lower_touch_followup": lower_touch_followup,
-                }
-            )
+        anchor_events = None
         if include_risk:
             if rule == "LAUNCH_CONFIRM":
                 launch_rows = rows

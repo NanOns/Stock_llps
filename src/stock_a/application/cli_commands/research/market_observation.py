@@ -43,7 +43,6 @@ from stock_a.storage.postgres.research_facts import (
     prepare_research_rows,
     write_research_rows,
 )
-from stock_a.storage.postgres.research_events import prepare_source_events
 from stock_a.application.source_d0_raw import (
     SourceD0RawError,
     attach_stock_risk_readiness,
@@ -285,7 +284,6 @@ def _run_source_market_observation(args) -> int:
             or args.symbol
             or args.risk_readiness
             or args.persist_research_facts
-            or args.persist_research_events
         ):
             raise ValueError("FEP只接受完整来源池只读研究")
         if args.view == "fep" and any(
@@ -301,7 +299,6 @@ def _run_source_market_observation(args) -> int:
                 or args.signal
                 or args.risk_readiness
                 or args.persist_research_facts
-                or args.persist_research_events
                 or args.rule_id
                 or args.fep_condition
             ):
@@ -318,8 +315,10 @@ def _run_source_market_observation(args) -> int:
             raise ValueError("持久化只接受完整来源池cohort计算")
         if args.persist_research_facts and start != end:
             raise ValueError("多会话研究只支持只读计算")
-        if args.persist_research_events and not args.persist_research_facts:
-            raise ValueError("来源锚事件必须与完整来源规则及路径一同写入")
+        if getattr(args, "persist_research_events", False):
+            raise ValueError(
+                "source_research_events表已退役删除，不再支持--persist-research-events"
+            )
         if args.risk_readiness and (
             args.view not in {"persisted", "cohort"} or not args.symbol
         ):
@@ -555,16 +554,6 @@ def _run_source_market_observation(args) -> int:
                     d1_history_session_count=args.d1_history_session_count,
                     event_window_start=event_start,
                 )
-                events = None
-                if args.persist_research_events:
-                    events = prepare_source_events(
-                        target=facts["target"],
-                        source=facts["source"],
-                        calendar_revision=facts["calendar_revision"],
-                        frozen=facts["frozen"],
-                        source_package_id=args.source_package_id,
-                        d1_history_session_count=args.d1_history_session_count,
-                    )
                 from stock_a.application.research_window import (
                     resolve_pg_history_window,
                 )
@@ -577,7 +566,6 @@ def _run_source_market_observation(args) -> int:
                     rules=rules,
                     paths=paths,
                     previous_session=adjacent[0],
-                    events=events,
                 )
                 from stock_a.application.source_cohort_stats import persist_cohort_stats
 

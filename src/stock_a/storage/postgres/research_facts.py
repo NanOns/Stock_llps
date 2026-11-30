@@ -1340,19 +1340,8 @@ def write_research_rows(config, *, rules, paths, previous_session, events=None):
             )
         event_result = None
         if events is not None:
-            from stock_a.storage.postgres.research_events import insert_source_events
-
-            event_result = insert_source_events(
-                cursor,
-                rows=events,
-                target=target,
-                source_capture_id=source_capture_id,
-                target_capture_id=source_capture_id,
-                profile_revision=first[5],
-                history_session_count=first[6],
-                d1_history_session_count=first[7],
-                event_window_start=first[8],
-                calendar_revision=first[9],
+            raise ValueError(
+                "source_research_events表已退役删除，不再支持写入旧D1锚事件"
             )
         from stock_a.storage.postgres.research_enrollment import insert_rule_enrollments
 

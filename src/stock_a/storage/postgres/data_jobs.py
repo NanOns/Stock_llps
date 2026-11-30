@@ -162,6 +162,7 @@ _MODULE_PROGRESS_TABLES = {
     "OBSERVATION_SEGMENTS": frozenset(
         {"stock.source_research_observation_segment_days"}
     ),
+    "RPS_PULSE_GROUPS": frozenset({"stock.source_rps_pulse_t0_change_facts"}),
 }
 
 _CLEANUP_MODULES = {
@@ -197,6 +198,8 @@ _CLEANUP_MODULES = {
         "cleanup_tables": (
             "stock.source_research_enrollments",
             "stock.source_rule_evaluations",
+            "stock.source_d1_anchor_day_observations",
+            "stock.source_d1_anchors",
             "stock.source_d1_material_anchor_day_facts",
             "stock.source_d1_structure_day_facts",
         ),
@@ -509,8 +512,9 @@ _CLEANUP_MODULES = {
             "stock.source_rule_evaluations",
             "stock.source_cohort_group_stats",
             "stock.source_fep_baseline_facts",
-            "stock.source_research_events",
             "stock.source_d0_launch_day_facts",
+            "stock.source_d1_anchor_day_observations",
+            "stock.source_d1_anchors",
             "stock.source_d1_material_anchor_day_facts",
             "stock.source_d1_structure_day_facts",
             "stock.source_pool_seed_day_facts",
@@ -581,9 +585,15 @@ _CLEANUP_MODULES = {
     },
     "MARKET_INDICES_ENV": {
         "parent_table": "stock.source_market_environment_day_facts",
-        "child_table": None,
-        "cleanup_tables": ("stock.source_market_environment_day_facts",),
-        "progress_tables": ("stock.source_market_environment_day_facts",),
+        "child_table": "stock.source_market_index_day_facts",
+        "cleanup_tables": (
+            "stock.source_market_index_day_facts",
+            "stock.source_market_environment_day_facts",
+        ),
+        "progress_tables": (
+            "stock.source_market_index_day_facts",
+            "stock.source_market_environment_day_facts",
+        ),
         "algorithm_column": "rule_version",
         "algorithm_label": "市场复合环境展示规则版本",
     },
@@ -623,6 +633,14 @@ _CLEANUP_MODULES = {
         "progress_tables": ("stock.source_research_observation_segment_days",),
         "algorithm_column": "rule_version",
         "algorithm_label": "观察持续分段规则版本",
+    },
+    "RPS_PULSE_GROUPS": {
+        "parent_table": "stock.source_rps_pulse_t0_change_facts",
+        "child_table": None,
+        "cleanup_tables": ("stock.source_rps_pulse_t0_change_facts",),
+        "progress_tables": ("stock.source_rps_pulse_t0_change_facts",),
+        "algorithm_column": "calculation_version",
+        "algorithm_label": "RPS位次变化×PULSE计算版本",
     },
     "MARKET_PARTICIPATION": {
         "parent_table": "stock.source_market_participation_days",
@@ -1311,6 +1329,10 @@ _FACT_DATE_COUNT_QUERIES: dict[str, tuple[str, bool]] = {
     ),
     "stock.source_research_observation_segment_days": (
         "SELECT t0_session, count(*)::bigint FROM stock.source_research_observation_segment_days WHERE t0_session<=%s GROUP BY t0_session",
+        True,
+    ),
+    "stock.source_rps_pulse_t0_change_facts": (
+        "SELECT target_session, count(*)::bigint FROM stock.source_rps_pulse_t0_change_facts WHERE target_session<=%s GROUP BY target_session",
         True,
     ),
     "stock.source_market_breadth_symbols": (
@@ -2307,14 +2329,6 @@ def _cross_section_cleanup_details(
                  AND j.research_cutoff IN (
                      SELECT DISTINCT research_cutoff FROM affected_fep_baselines
                  )
-            ), affected_research_events AS (
-               SELECT DISTINCT e.id,e.target_session
-               FROM stock.source_research_events e
-               JOIN root_d1 d
-                 ON e.target_session=d.target_session
-                AND e.d1_history_session_count=d.d1_history_session_count
-                AND e.calendar_revision=d.calendar_revision
-               WHERE e.event_version='SOURCE_D1_ANCHOR_R1'
             ), root_d0 AS (
                SELECT DISTINCT d.id,d.target_session
                FROM stock.source_d0_launch_day_facts d
@@ -2405,7 +2419,6 @@ def _cross_section_cleanup_details(
              (SELECT count(*) FROM affected_observation_segments),
              (SELECT count(*) FROM affected_cohort_stats),
              (SELECT count(*) FROM affected_fep_baselines),
-             (SELECT count(*) FROM affected_research_events),
              COALESCE((SELECT array_agg(target_session ORDER BY target_session)
                        FROM dependent_sessions),ARRAY[]::date[]),
              COALESCE((SELECT array_agg(DISTINCT target_session ORDER BY target_session)
@@ -2419,8 +2432,6 @@ def _cross_section_cleanup_details(
              COALESCE((SELECT array_agg(id ORDER BY id) FROM root_d1),ARRAY[]::bigint[]),
              COALESCE((SELECT array_agg(id ORDER BY id)
                        FROM affected_observation_segments),ARRAY[]::bigint[]),
-             COALESCE((SELECT array_agg(id ORDER BY id)
-                       FROM affected_research_events),ARRAY[]::bigint[]),
              COALESCE((SELECT array_agg(id ORDER BY id)
                        FROM affected_fep_baselines),ARRAY[]::bigint[])""",
         (
@@ -2452,7 +2463,6 @@ def _cross_section_cleanup_details(
         "stock.source_research_observation_segment_days",
         "stock.source_cohort_group_stats",
         "stock.source_fep_baseline_facts",
-        "stock.source_research_events",
     )
     id_names = (
         "dependent_target_sessions",
@@ -2474,9 +2484,8 @@ def _cross_section_cleanup_details(
                 for index, table in enumerate(table_names[12:])
             },
         },
-        **{name: tuple(row[15 + index] or ()) for index, name in enumerate(id_names)},
-        "research_event_ids": tuple(row[25] or ()),
-        "fep_baseline_ids": tuple(row[26] or ()),
+        **{name: tuple(row[14 + index] or ()) for index, name in enumerate(id_names)},
+        "fep_baseline_ids": tuple(row[24] or ()),
     }
 
 
@@ -3897,23 +3906,56 @@ def _cleanup_version_rows(
                ORDER BY target_session""",
             (list(target_sessions), cutoff),
         )
+        env_by_day = {row[0]: row for row in cursor.fetchall()}
+        cursor.execute(
+            """SELECT target_session, max(index_capture_id), max(contract_version), count(*)
+               FROM stock.source_market_index_day_facts
+               WHERE target_session=ANY(%s) AND target_session<=%s
+               GROUP BY target_session
+               ORDER BY target_session""",
+            (list(target_sessions), cutoff),
+        )
+        idx_by_day = {row[0]: row for row in cursor.fetchall()}
         env_versions = []
-        for row in cursor.fetchall():
-            idx_cap = int(row[2]) if row[2] is not None else None
+        for day in sorted(set(env_by_day) | set(idx_by_day)):
+            env_row = env_by_day.get(day)
+            idx_row = idx_by_day.get(day)
+            env_cnt = int(env_row[4]) if env_row is not None else 0
+            idx_cnt = int(idx_row[3]) if idx_row is not None else 0
+            stock_cap = (
+                int(env_row[1])
+                if env_row is not None and env_row[1] is not None
+                else None
+            )
+            idx_cap = (
+                int(env_row[2])
+                if env_row is not None and env_row[2] is not None
+                else (
+                    int(idx_row[1])
+                    if idx_row is not None and idx_row[1] is not None
+                    else None
+                )
+            )
+            alg_ver = (
+                str(env_row[3] or "")
+                if env_row is not None
+                else (str(idx_row[2] or "") if idx_row is not None else "")
+            )
             env_versions.append(
                 {
-                    "target_session": row[0],
+                    "target_session": day,
                     "source_version": {
-                        "stock_capture_id": int(row[1]) if row[1] is not None else None,
+                        "stock_capture_id": stock_cap,
                         "index_capture_id": idx_cap,
                     },
-                    "algorithm_version": str(row[3] or ""),
-                    "parent_rows": int(row[4]),
-                    "child_rows": 0,
+                    "algorithm_version": alg_ver,
+                    "parent_rows": env_cnt,
+                    "child_rows": idx_cnt,
                     "table_counts": {
-                        "stock.source_market_environment_day_facts": int(row[4]),
+                        "stock.source_market_environment_day_facts": env_cnt,
+                        "stock.source_market_index_day_facts": idx_cnt,
                     },
-                    "version_key": {"target_session": row[0].isoformat()},
+                    "version_key": {"target_session": day.isoformat()},
                 }
             )
         return env_versions
@@ -4004,6 +4046,29 @@ def _cleanup_version_rows(
                WHERE t0_session=ANY(%s) AND t0_session<=%s
                GROUP BY t0_session
                ORDER BY t0_session""",
+            (list(target_sessions), cutoff),
+        )
+        return [
+            {
+                "target_session": row[0],
+                "source_version": (
+                    {"source_capture_id": int(row[1])} if row[1] is not None else {}
+                ),
+                "algorithm_version": str(row[2] or ""),
+                "parent_rows": int(row[3]),
+                "child_rows": 0,
+                "version_key": {"target_session": row[0].isoformat()},
+            }
+            for row in cursor.fetchall()
+        ]
+
+    if module_code == "RPS_PULSE_GROUPS":
+        cursor.execute(
+            """SELECT target_session,max(source_capture_id),max(calculation_version),count(*)
+               FROM stock.source_rps_pulse_t0_change_facts
+               WHERE target_session=ANY(%s) AND target_session<=%s
+               GROUP BY target_session
+               ORDER BY target_session""",
             (list(target_sessions), cutoff),
         )
         return [
@@ -5215,7 +5280,6 @@ def _cleanup_preview_in_cursor(
                 "d1_structure_ids",
                 "observation_segment_ids",
                 "fep_baseline_ids",
-                "research_event_ids",
             )
         }
         versions[0]["dependent_rows"] = details["dependent_rows"]
@@ -6225,6 +6289,30 @@ def clear_derived_module(
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_d1_structure_day_facts"
                 ] += cursor.rowcount
+                cursor.execute(
+                    """DELETE FROM stock.source_d1_anchor_day_observations
+                       WHERE target_session=%s""",
+                    (target_session,),
+                )
+                deleted_rows["stock.source_d1_anchor_day_observations"] += (
+                    cursor.rowcount
+                )
+                deleted_by_session[target_session.isoformat()][
+                    "stock.source_d1_anchor_day_observations"
+                ] += cursor.rowcount
+                cursor.execute(
+                    """DELETE FROM stock.source_d1_anchors a
+                       WHERE a.created_session=%s
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_d1_anchor_day_observations o
+                             WHERE o.anchor_id=a.id
+                         )""",
+                    (target_session,),
+                )
+                deleted_rows["stock.source_d1_anchors"] += cursor.rowcount
+                deleted_by_session[target_session.isoformat()][
+                    "stock.source_d1_anchors"
+                ] += cursor.rowcount
             elif module_code == "MARKET_PARTICIPATION":
                 cursor.execute(
                     """DELETE FROM stock.source_market_participation_unknown_reasons r
@@ -6560,6 +6648,16 @@ def clear_derived_module(
                 ] += cursor.rowcount
             elif module_code == "MARKET_INDICES_ENV":
                 cursor.execute(
+                    """DELETE FROM stock.source_market_index_day_facts
+                       WHERE target_session=%s
+                       RETURNING target_session""",
+                    (target_session,),
+                )
+                deleted_rows["stock.source_market_index_day_facts"] += cursor.rowcount
+                deleted_by_session[target_session.isoformat()][
+                    "stock.source_market_index_day_facts"
+                ] += cursor.rowcount
+                cursor.execute(
                     """DELETE FROM stock.source_market_environment_day_facts
                        WHERE target_session=%s
                        RETURNING target_session""",
@@ -6635,6 +6733,18 @@ def clear_derived_module(
                 )
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_research_observation_segment_days"
+                ] += cursor.rowcount
+            elif module_code == "RPS_PULSE_GROUPS":
+                cursor.execute(
+                    """DELETE FROM stock.source_rps_pulse_t0_change_facts
+                       WHERE target_session=%s""",
+                    (target_session,),
+                )
+                deleted_rows["stock.source_rps_pulse_t0_change_facts"] += (
+                    cursor.rowcount
+                )
+                deleted_by_session[target_session.isoformat()][
+                    "stock.source_rps_pulse_t0_change_facts"
                 ] += cursor.rowcount
             elif module_code == "SECTOR_FOLLOWUP":
                 cursor.execute(
@@ -7071,15 +7181,6 @@ def clear_derived_module(
                 record_deletion("stock.source_fep_baseline_facts", 1, row[0])
 
             cursor.execute(
-                """DELETE FROM stock.source_research_events
-                   WHERE id=ANY(%s::bigint[])
-                   RETURNING target_session""",
-                (list(target_ids["research_event_ids"]),),
-            )
-            for row in cursor.fetchall():
-                record_deletion("stock.source_research_events", 1, row[0])
-
-            cursor.execute(
                 """DELETE FROM stock.source_t0_early_observation_facts
                    WHERE id=ANY(%s::bigint[])
                    RETURNING target_session""",
@@ -7146,8 +7247,35 @@ def clear_derived_module(
                    RETURNING target_session""",
                 (list(target_ids["d1_structure_ids"]),),
             )
+            deleted_d1_sessions: set[date] = set()
             for row in cursor.fetchall():
                 record_deletion("stock.source_d1_structure_day_facts", 1, row[0])
+                if row[0] is not None:
+                    deleted_d1_sessions.add(row[0])
+            if deleted_d1_sessions:
+                d1_session_list = sorted(deleted_d1_sessions)
+                cursor.execute(
+                    """DELETE FROM stock.source_d1_anchor_day_observations
+                       WHERE target_session=ANY(%s::date[])
+                       RETURNING target_session""",
+                    (d1_session_list,),
+                )
+                for row in cursor.fetchall():
+                    record_deletion(
+                        "stock.source_d1_anchor_day_observations", 1, row[0]
+                    )
+                cursor.execute(
+                    """DELETE FROM stock.source_d1_anchors a
+                       WHERE a.created_session=ANY(%s::date[])
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_d1_anchor_day_observations o
+                             WHERE o.anchor_id=a.id
+                         )
+                       RETURNING created_session""",
+                    (d1_session_list,),
+                )
+                for row in cursor.fetchall():
+                    record_deletion("stock.source_d1_anchors", 1, row[0])
 
             cursor.execute(
                 """DELETE FROM stock.source_pool_seed_day_facts
@@ -11763,6 +11891,11 @@ def read_business_table_count(
                WHERE target_session=%s""",
             lambda: (target_session,),
         ),
+        "stock.source_rps_pulse_t0_change_facts": (
+            """SELECT count(*) FROM stock.source_rps_pulse_t0_change_facts
+               WHERE target_session=%s""",
+            lambda: (target_session,),
+        ),
         "stock.source_market_breadth_change_days": (
             """SELECT count(*) FROM stock.source_market_breadth_change_days
                WHERE target_session=%s""",
@@ -12905,6 +13038,9 @@ def mark_progress_cleared(
         ),
         "stock.source_t0_early_observation_facts": (
             "SELECT count(*) FROM stock.source_t0_early_observation_facts WHERE target_session=%s AND target_session<=%s",
+        ),
+        "stock.source_rps_pulse_t0_change_facts": (
+            "SELECT count(*) FROM stock.source_rps_pulse_t0_change_facts WHERE target_session=%s AND target_session<=%s",
         ),
         "stock.source_market_participation_days": (
             "SELECT count(*) FROM stock.source_market_participation_days WHERE target_session=%s AND target_session<=%s",

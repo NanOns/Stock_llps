@@ -257,6 +257,7 @@ _STAGE_TABLES = {
     "FORMAL_STRUCTURE_EVENTS": ("stock.formal_structure_first_events",),
     "FEP_BASELINE": ("stock.source_fep_baseline_facts",),
     "OBSERVATION_SEGMENTS": ("stock.source_research_observation_segment_days",),
+    "RPS_PULSE_GROUPS": ("stock.source_rps_pulse_t0_change_facts",),
 }
 
 
@@ -436,6 +437,7 @@ _STAGE_ORDER = {
     "FORMAL_STRUCTURE_EVENTS": 17,
     "FEP_BASELINE": 18,
     "OBSERVATION_SEGMENTS": 19,
+    "RPS_PULSE_GROUPS": 20,
 }
 _RAW_JOB_SCOPE = "STOCK_A_R08_BIZ08_DATA_JOB_RAW_IMPORT_R1"
 
@@ -470,6 +472,7 @@ _MODULES = {
     "FORMAL_STRUCTURE_EVENTS": ("RESEARCH", "R05原T0结构首事件", True, True),
     "FEP_BASELINE": ("RESEARCH", "FEP条件基线", True, True),
     "OBSERVATION_SEGMENTS": ("RESEARCH", "观察持续分段", True, True),
+    "RPS_PULSE_GROUPS": ("RESEARCH", "RPS位次变化×板块PULSE分组", True, True),
 }
 _ALL_SOURCE_MODULES = frozenset(
     {
@@ -1283,6 +1286,7 @@ def build_data_job_plan(
                     "COHORT_STATS",
                     "FEP_BASELINE",
                     "OBSERVATION_SEGMENTS",
+                    "RPS_PULSE_GROUPS",
                 }
                 else 5
             )
@@ -1482,6 +1486,7 @@ def build_data_job_plan(
         "FORMAL_STRUCTURE_EVENTS",
         "FEP_BASELINE",
         "OBSERVATION_SEGMENTS",
+        "RPS_PULSE_GROUPS",
     ):
         required_raw_sessions.update(module_output_sessions.get(module, ()))
     # C03：单选 CROSS_SECTION 时自动纳入最多 24 个官方会话预热（覆盖 rps20_delta3 = target - 23）
@@ -3851,6 +3856,18 @@ class DataJobCoordinator:
                     stage="OBSERVATION_SEGMENTS",
                     target_session=date.fromisoformat(day_text),
                     business_table="stock.source_research_observation_segment_days",
+                    status="NOT_STARTED",
+                )
+        if "RPS_PULSE_GROUPS" in request["selected_modules"]:
+            rps_days = plan.get("module_output_sessions", {}).get(
+                "RPS_PULSE_GROUPS", ()
+            )
+            for day_text in rps_days:
+                _unit(
+                    plan["stage_units"],
+                    stage="RPS_PULSE_GROUPS",
+                    target_session=date.fromisoformat(day_text),
+                    business_table="stock.source_rps_pulse_t0_change_facts",
                     status="NOT_STARTED",
                 )
         if "SECTOR_TRANSITION" in request["selected_modules"]:
@@ -6897,6 +6914,43 @@ def _execute_baostock_universe_stage(
             )
         basic_row_count = int(basic_write["row_count"])
         basic_source_capture_id = capture_id
+        from datetime import datetime, timezone
+
+        from stock_a.sources.baostock.identity import classify_baostock_board
+        from stock_a.storage.postgres import baostock_price_facts
+
+        universe_basic_names: list[dict[str, str]] = []
+        seen_display_symbols: set[str] = set()
+        for raw_row in basic_res.get("rows", ()):
+            if not isinstance(raw_row, Mapping):
+                continue
+            if str(raw_row.get("type", "")).strip() != "1":
+                continue
+            raw_code = raw_row.get("code", raw_row.get("source_code"))
+            norm_sym = (
+                baostock_price_facts.normalize_baostock_symbol(raw_code)
+                if raw_code is not None
+                else None
+            )
+            if norm_sym is None or norm_sym in seen_display_symbols:
+                continue
+            board_info = classify_baostock_board(norm_sym)
+            if board_info is None or board_info[1] not in _BAOSTOCK_SOURCE_BOARDS:
+                continue
+            raw_name = raw_row.get("code_name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                continue
+            seen_display_symbols.add(norm_sym)
+            universe_basic_names.append(
+                {"code": norm_sym.lower(), "code_name": raw_name.strip()}
+            )
+        if universe_basic_names:
+            baostock_price_facts.persist_baostock_basic_names(
+                dict(config),
+                source_capture_id=capture_id,
+                names=universe_basic_names,
+                captured_at=datetime.now(timezone.utc),
+            )
         progress_callback(
             job_id=job_id,
             stage_code="SOURCE_BAOSTOCK_UNIVERSE",
@@ -13064,6 +13118,79 @@ def _execute_shared_production_chain_impl(
                         f"观察持续分段未闭合：{str(error)[:300]}",
                     )
                 )
+
+    if "RPS_PULSE_GROUPS" in research_modules:
+        from stock_a.application.source_rps_pulse_groups import (
+            persist_source_rps_pulse_t0_groups_from_saved,
+        )
+        from stock_a.storage.postgres.source_rps_pulse_groups import (
+            _CALCULATION_VERSION as RPS_PULSE_CALC_VERSION,
+        )
+
+        _, _, cal_revision, _ = _load_calendar(cutoff)
+        rps_units = [
+            unit
+            for unit in plan.get("stage_units", ())
+            if unit.get("stage_code") == "RPS_PULSE_GROUPS"
+            and unit.get("status") == "NOT_STARTED"
+        ]
+        if rps_units:
+            begin_callback(job_id=job_id, units=rps_units)
+            for unit in rps_units:
+                day = unit["target_session"]
+                try:
+                    res = persist_source_rps_pulse_t0_groups_from_saved(
+                        config,
+                        target_session=day,
+                        research_cutoff=cutoff,
+                        source_capture_id=source_capture_id,
+                    )
+                    expected_rows = int(res.get("rows_expected", 0))
+                    inserted_rows = int(res.get("rows_inserted_or_updated", 0))
+                    actual_rows = data_job_pg.read_business_table_count(
+                        config,
+                        business_table=unit["business_table"],
+                        target_session=day,
+                        source_capture_id=source_capture_id,
+                        calendar_revision=cal_revision,
+                        producer_version=RPS_PULSE_CALC_VERSION,
+                        research_cutoff=cutoff,
+                    )
+                    if actual_rows != expected_rows:
+                        raise DataJobError(
+                            "RPS_PULSE_GROUPS_READBACK_MISMATCH",
+                            f"RPS×PULSE关系事实({day})独立读回行数({actual_rows})与预期({expected_rows})不一致。",
+                            status=409,
+                        )
+                    progress_callback(
+                        job_id=job_id,
+                        stage_code="RPS_PULSE_GROUPS",
+                        target_session=day,
+                        business_table=unit["business_table"],
+                        source_capture_id=source_capture_id,
+                        profile_history_session_count=None,
+                        d1_history_session_count=None,
+                        expected_rows=expected_rows,
+                        inserted_rows=inserted_rows,
+                        quality_status="COMPLETE_RPS_PULSE_CROSS_TRANSACTION_READBACK",
+                        no_change=(inserted_rows == 0),
+                        producer_version=RPS_PULSE_CALC_VERSION,
+                        calendar_revision=cal_revision,
+                    )
+                    resolved_unit_keys.add(unit_key(unit))
+                except Exception as error:  # noqa: BLE001
+                    mark_units_incomplete(
+                        [unit],
+                        stage_code="RPS_PULSE_GROUPS",
+                        error=error,
+                        message_prefix=f"RPS×PULSE关系事实({day})未闭合",
+                    )
+                    incomplete_stage_errors.append(
+                        (
+                            str(getattr(error, "code", type(error).__name__)),
+                            f"RPS×PULSE关系事实({day})未闭合：{str(error)[:300]}",
+                        )
+                    )
 
     pending_units = []
     for unit in plan.get("stage_units", ()):

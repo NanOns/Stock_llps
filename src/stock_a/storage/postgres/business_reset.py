@@ -85,7 +85,6 @@ _BASE_BUSINESS_FACT_TABLES = frozenset(
         "source_price_limit_day_facts",
         "source_raw_daily",
         "source_research_enrollments",
-        "source_research_events",
         "source_research_observation_segment_days",
         "source_rps_pulse_t0_change_facts",
         "source_rule_evaluations",
@@ -109,6 +108,7 @@ _SOURCE_SWITCH_RETIRED_TABLES = frozenset(
         "source_baostock_daily",
         "source_adjusted_daily_prices",
         "source_corporate_action_events",
+        "source_research_events",
     }
 )
 
