@@ -2746,6 +2746,10 @@ def read_formal_cohort_summary(
     entity_type: str | None = None,
 ) -> dict[str, Any]:
     """只读查询 13 类正式 Cohort 评价汇总（区分 MATCH/NO_MATCH/UNKNOWN 及隔离未映射分母）。"""
+    if rule_id is not None and rule_id not in ALL_FORMAL_COHORT_RULES:
+        raise ValueError(f"正式Cohort规则枚举无效：{rule_id}")
+    if entity_type is not None and entity_type not in {"STOCK", "SECTOR"}:
+        raise ValueError(f"正式Cohort实体类型枚举无效：{entity_type}")
     with _transaction(config, write=False, statement_timeout_ms=15000) as (
         _,
         cursor,
@@ -2827,6 +2831,12 @@ def read_formal_cohort_members(
     """只读分页查询指定正式规则的成员评价及 D0 子行明细。"""
     if offset < 0 or not 1 <= limit <= 100:
         raise ValueError("正式Cohort分页参数无效")
+    if rule_id not in ALL_FORMAL_COHORT_RULES:
+        raise ValueError(f"正式Cohort规则枚举无效：{rule_id}")
+    if entity_type is not None and entity_type not in {"STOCK", "SECTOR"}:
+        raise ValueError(f"正式Cohort实体类型枚举无效：{entity_type}")
+    if state_filter is not None and state_filter not in {"TRUE", "FALSE", "UNKNOWN"}:
+        raise ValueError(f"正式Cohort状态枚举无效：{state_filter}")
     with _transaction(config, write=False, statement_timeout_ms=15000) as (
         _,
         cursor,

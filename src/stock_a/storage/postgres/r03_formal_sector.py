@@ -362,12 +362,22 @@ def read_r03_native_day_facts(
     limit: int | None = None,
     offset: int = 0,
     include_risk_summary: bool = False,
+    cursor: Any | None = None,
 ) -> dict[str, Any]:
     """只读目标日单一有效 R03 Native 日级事实，支持稳定分页并返回状态与总分母。"""
-    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
-        _conn,
-        cur,
-        _,
+    from contextlib import nullcontext
+
+    tx_ctx = (
+        nullcontext((None, cursor, None))
+        if cursor is not None
+        else source_raw._transaction(config, write=False, statement_timeout_ms=10000)
+    )
+    with (
+        tx_ctx as (
+            _conn,
+            cur,
+            _,
+        )
     ):
         full_where_sql = "WHERE trade_date=%s"
         full_params: list[Any] = [trade_date]
@@ -1614,12 +1624,22 @@ def read_r03_overlap_day(
     *,
     trade_date: date,
     board_kind: str | None = None,
+    cursor: Any | None = None,
 ) -> dict[str, Any]:
     """只读目标日单一有效 Overlap 簇、代表与板块 unique_share 事实。"""
-    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
-        _conn,
-        cur,
-        _,
+    from contextlib import nullcontext
+
+    tx_ctx = (
+        nullcontext((None, cursor, None))
+        if cursor is not None
+        else source_raw._transaction(config, write=False, statement_timeout_ms=10000)
+    )
+    with (
+        tx_ctx as (
+            _conn,
+            cur,
+            _,
+        )
     ):
         where_sql = "WHERE trade_date=%s"
         params: list[Any] = [trade_date]

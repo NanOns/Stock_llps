@@ -600,13 +600,15 @@ def read_baostock_capture_roster(
             source_time_quality,
             source_clock_role,
         ) = capture
+        coord_tuple = tuple(coordinates or ())
         if (
             type(capture_uuid) is not UUID
             or type(range_start) is not date
             or type(range_end) is not date
             or range_start > range_end
-            or len(tuple(coordinates or ())) != 2
-            or set(coordinates or ()) != {RAW_COORDINATE, QFQ_COORDINATE}
+            or not 1 <= len(coord_tuple) <= 2
+            or len(set(coord_tuple)) != len(coord_tuple)
+            or not set(coord_tuple).issubset({RAW_COORDINATE, QFQ_COORDINATE})
             or type(requested_symbol_count) is not int
             or requested_symbol_count <= 0
             or not isinstance(unit_contract_version, str)
@@ -615,7 +617,7 @@ def read_baostock_capture_roster(
         ):
             raise BaoStockPriceFactsError(
                 "CAPTURE_ROSTER_IDENTITY_INVALID",
-                "paired BaoStock capture身份或NON_PIT时钟无效",
+                "BaoStock capture身份、价格坐标或NON_PIT时钟无效",
             )
         cursor.execute(
             """SELECT source_code,adjustment_flag,eligible_start_session,
@@ -684,14 +686,17 @@ def read_baostock_capture_roster(
             and raw["eligible_start_session"] == qfq["eligible_start_session"]
             and raw["eligible_end_session"] == qfq["eligible_end_session"]
         )
+        primary_req = raw or qfq
         symbols.append(
             {
                 "source_code": source_code,
                 "source_symbol": normalize_baostock_symbol(source_code),
-                "eligible_start_session": raw["eligible_start_session"]
-                if raw
+                "eligible_start_session": primary_req["eligible_start_session"]
+                if primary_req
                 else None,
-                "eligible_end_session": raw["eligible_end_session"] if raw else None,
+                "eligible_end_session": primary_req["eligible_end_session"]
+                if primary_req
+                else None,
                 "eligible_windows_match": windows_match,
                 "request_complete": windows_match
                 and all(
@@ -3681,11 +3686,11 @@ def resolve_baostock_stock_code(
     research_cutoff: date,
     source_capture_id: int | None = None,
 ) -> dict[str, Any]:
-    """在精确paired BaoStock捕获中按六位代码唯一解析来源代码。"""
+    """按六位代码、带市场前缀代码或中文名称解析合法证券来源代码及独立坐标状态。"""
     if (
         not isinstance(stock_code, str)
-        or not stock_code.isdigit()
-        or len(stock_code) != 6
+        or not stock_code.strip()
+        or len(stock_code.strip()) > 40
         or type(target_session) is not date
         or type(research_cutoff) is not date
         or target_session > research_cutoff
@@ -3694,69 +3699,202 @@ def resolve_baostock_stock_code(
             and (type(source_capture_id) is not int or source_capture_id <= 0)
         )
     ):
-        raise BaoStockPriceFactsError(
-            "STOCK_CODE_INVALID", "股票代码或精确捕获查询键无效"
-        )
+        raise BaoStockPriceFactsError("STOCK_CODE_INVALID", "股票代码/名称或查询键无效")
+    raw_query = stock_code.strip()
+    upper_query = raw_query.upper()
+    import re
+
+    is_full_symbol = bool(re.fullmatch(r"(SH|SZ|BJ)\.\d{6}", upper_query))
+    is_six_digit = raw_query.isdigit() and len(raw_query) == 6
+    from stock_a.sources.baostock.identity import eligible_research_board
+
     with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
         _connection,
         cursor,
         _scope,
     ):
-        cursor.execute(
-            """SELECT DISTINCT d.source_symbol,d.source_capture_id,
-                              d.raw_source_capture_id,d.qfq_source_capture_id
-               FROM stock.source_raw_daily d
-               JOIN stock.source_captures c ON c.capture_id=d.source_capture_id
-               LEFT JOIN stock.source_captures raw_capture
-                 ON raw_capture.capture_id=d.raw_source_capture_id
-               LEFT JOIN stock.source_captures qfq_capture
-                 ON qfq_capture.capture_id=d.qfq_source_capture_id
-               WHERE d.session_date=%s AND d.session_date<=%s
-                 AND c.provider='BAOSTOCK'
-                 AND (d.raw_source_capture_id IS NULL OR (
-                     raw_capture.range_end_session<=%s
-                     AND raw_capture.price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[]))
-                 AND (d.qfq_source_capture_id IS NULL OR (
-                     qfq_capture.range_end_session<=%s
-                     AND qfq_capture.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]))
-                 AND (d.raw_source_capture_id IS NOT NULL OR d.qfq_source_capture_id IS NOT NULL)
-                 AND right(d.source_symbol,6)=%s
-                 AND (%s::bigint IS NULL OR d.source_capture_id=%s
-                      OR d.raw_source_capture_id=%s OR d.qfq_source_capture_id=%s)
-               ORDER BY d.source_symbol,d.source_capture_id LIMIT 3""",
-            (
-                target_session,
-                research_cutoff,
-                research_cutoff,
-                research_cutoff,
-                stock_code,
-                source_capture_id,
-                source_capture_id,
-                source_capture_id,
-                source_capture_id,
-            ),
-        )
-        matches = cursor.fetchall()
-    if not matches:
-        raise BaoStockPriceFactsError(
-            "STOCK_CODE_NOT_FOUND", "该BaoStock捕获中没有此六位代码"
-        )
-    symbols = {row[0] for row in matches}
-    if len(symbols) != 1 or len(matches) != 1:
-        raise BaoStockPriceFactsError(
-            "STOCK_CODE_AMBIGUOUS", "六位代码对应多个真实来源证券键"
-        )
-    symbol, row_capture_id, raw_capture_id, qfq_capture_id = matches[0]
+        # 1. 先按目标日有效价格事实表匹配（代码或精确前缀）
+        matches: list[tuple[str, int | None, int | None, int | None]] = []
+        if is_full_symbol or is_six_digit:
+            code_cond = (
+                "upper(d.source_symbol)=%s"
+                if is_full_symbol
+                else "right(d.source_symbol,6)=%s"
+            )
+            code_param = upper_query if is_full_symbol else raw_query
+            cursor.execute(
+                f"""SELECT DISTINCT d.source_symbol,d.source_capture_id,
+                                  d.raw_source_capture_id,d.qfq_source_capture_id
+                   FROM stock.source_raw_daily d
+                   JOIN stock.source_captures c ON c.capture_id=d.source_capture_id
+                   LEFT JOIN stock.source_captures raw_capture
+                     ON raw_capture.capture_id=d.raw_source_capture_id
+                   LEFT JOIN stock.source_captures qfq_capture
+                     ON qfq_capture.capture_id=d.qfq_source_capture_id
+                   WHERE d.session_date=%s AND d.session_date<=%s
+                     AND c.provider='BAOSTOCK'
+                     AND (d.raw_source_capture_id IS NULL OR (
+                         raw_capture.range_end_session<=%s
+                         AND raw_capture.price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[]))
+                     AND (d.qfq_source_capture_id IS NULL OR (
+                         qfq_capture.range_end_session<=%s
+                         AND qfq_capture.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]))
+                     AND (d.raw_source_capture_id IS NOT NULL OR d.qfq_source_capture_id IS NOT NULL)
+                     AND {code_cond}
+                     AND (%s::bigint IS NULL OR d.source_capture_id=%s
+                          OR d.raw_source_capture_id=%s OR d.qfq_source_capture_id=%s)
+                   ORDER BY d.source_symbol,d.source_capture_id LIMIT 10""",
+                (
+                    target_session,
+                    research_cutoff,
+                    research_cutoff,
+                    research_cutoff,
+                    code_param,
+                    source_capture_id,
+                    source_capture_id,
+                    source_capture_id,
+                    source_capture_id,
+                ),
+            )
+            matches = list(cursor.fetchall())
+
+        resolution_scope = "SINGLE_EFFECTIVE_BAOSTOCK_FACT"
+        target_bar_present = bool(matches)
+        matched_display_names: dict[str, str | None] = {}
+
+        # 2. 若按中文名称查询，或目标日缺Bar时，查已存显示名称表与历史BaoStock名录/行情
+        if not matches:
+            resolution_scope = "HISTORICAL_ROSTER_OR_DISPLAY_NAME"
+            candidate_symbols: list[str] = []
+            if is_full_symbol or is_six_digit:
+                code_cond_h = (
+                    "upper(d.source_symbol)=%s"
+                    if is_full_symbol
+                    else "right(d.source_symbol,6)=%s"
+                )
+                code_param_h = upper_query if is_full_symbol else raw_query
+                cursor.execute(
+                    f"""SELECT DISTINCT d.source_symbol
+                       FROM stock.source_raw_daily d
+                       JOIN stock.source_captures c ON c.capture_id=d.source_capture_id
+                       WHERE d.session_date<=%s AND c.provider='BAOSTOCK'
+                         AND {code_cond_h}
+                       ORDER BY d.source_symbol LIMIT 10""",
+                    (research_cutoff, code_param_h),
+                )
+                candidate_symbols = [str(r[0]) for r in cursor.fetchall()]
+                if not candidate_symbols:
+                    code_cond_n = (
+                        "upper(source_symbol)=%s"
+                        if is_full_symbol
+                        else "right(source_symbol,6)=%s"
+                    )
+                    cursor.execute(
+                        f"""SELECT source_symbol, display_name
+                           FROM stock.source_symbol_display_names
+                           WHERE {code_cond_n}
+                           ORDER BY source_symbol LIMIT 10""",
+                        (code_param_h,),
+                    )
+                    for sym, dname in cursor.fetchall():
+                        candidate_symbols.append(str(sym))
+                        matched_display_names[str(sym)] = dname
+            else:
+                # 名称查询：优先精确匹配显示名，再匹配包含子串（不任选歧义项）
+                cursor.execute(
+                    """SELECT source_symbol, display_name
+                       FROM stock.source_symbol_display_names
+                       WHERE display_name=%s
+                       ORDER BY source_symbol LIMIT 10""",
+                    (raw_query,),
+                )
+                exact_rows = cursor.fetchall()
+                if exact_rows:
+                    for sym, dname in exact_rows:
+                        candidate_symbols.append(str(sym))
+                        matched_display_names[str(sym)] = dname
+                else:
+                    cursor.execute(
+                        """SELECT source_symbol, display_name
+                           FROM stock.source_symbol_display_names
+                           WHERE display_name ILIKE %s
+                           ORDER BY source_symbol LIMIT 10""",
+                        (f"%{raw_query}%",),
+                    )
+                    for sym, dname in cursor.fetchall():
+                        candidate_symbols.append(str(sym))
+                        matched_display_names[str(sym)] = dname
+
+            candidate_symbols = sorted(set(candidate_symbols))
+            if not candidate_symbols:
+                raise BaoStockPriceFactsError(
+                    "STOCK_CODE_NOT_FOUND",
+                    f"未在已存BaoStock价格事实或证券名录中找到“{raw_query}”",
+                )
+            if len(candidate_symbols) > 1:
+                candidates_desc = "、".join(
+                    f"{sym}({matched_display_names[sym]})"
+                    if matched_display_names.get(sym)
+                    else sym
+                    for sym in candidate_symbols[:8]
+                )
+                raise BaoStockPriceFactsError(
+                    "STOCK_CODE_AMBIGUOUS",
+                    f"输入“{raw_query}”匹配多个候选证券，请明确指定：{candidates_desc}",
+                )
+            sym = candidate_symbols[0]
+            # 查目标日是否有价格记录
+            cursor.execute(
+                """SELECT DISTINCT d.source_symbol,d.source_capture_id,
+                                  d.raw_source_capture_id,d.qfq_source_capture_id
+                   FROM stock.source_raw_daily d
+                   JOIN stock.source_captures c ON c.capture_id=d.source_capture_id
+                   WHERE d.session_date=%s AND d.session_date<=%s
+                     AND c.provider='BAOSTOCK' AND d.source_symbol=%s
+                   ORDER BY d.source_capture_id LIMIT 3""",
+                (target_session, research_cutoff, sym),
+            )
+            day_rows = list(cursor.fetchall())
+            if day_rows:
+                matches = day_rows
+                target_bar_present = True
+                resolution_scope = "SINGLE_EFFECTIVE_BAOSTOCK_FACT"
+            else:
+                matches = [(sym, None, None, None)]
+                target_bar_present = False
+
+        symbols = sorted({row[0] for row in matches})
+        if len(symbols) != 1 or len(matches) != 1:
+            raise BaoStockPriceFactsError(
+                "STOCK_CODE_AMBIGUOUS",
+                f"输入“{raw_query}”对应多个真实来源证券键：{'、'.join(symbols[:8])}",
+            )
+        symbol, row_capture_id, raw_capture_id, qfq_capture_id = matches[0]
+        display_name = matched_display_names.get(symbol)
+        if display_name is None:
+            cursor.execute(
+                "SELECT display_name FROM stock.source_symbol_display_names WHERE source_symbol=%s",
+                (symbol,),
+            )
+            dn_row = cursor.fetchone()
+            display_name = dn_row[0] if dn_row else None
+
+    formal_board = eligible_research_board(symbol)
     return {
-        "stock_code": stock_code,
+        "stock_code": symbol.split(".")[-1] if "." in symbol else raw_query,
+        "query": raw_query,
         "source_symbol": symbol,
+        "display_name": display_name,
+        "target_bar_present": target_bar_present,
+        "formal_research_eligible": formal_board is not None,
+        "formal_research_board": formal_board,
         "source_capture_id": row_capture_id,
         "source_capture_ids_by_coordinate": {
             RAW_COORDINATE: raw_capture_id,
             QFQ_COORDINATE: qfq_capture_id,
         },
         "target_session": target_session.isoformat(),
-        "resolution_scope": "SINGLE_EFFECTIVE_BAOSTOCK_FACT",
+        "resolution_scope": resolution_scope,
         "price_coordinates": [RAW_COORDINATE, QFQ_COORDINATE],
         "database_write_attempted": False,
         "source_io_attempted": False,

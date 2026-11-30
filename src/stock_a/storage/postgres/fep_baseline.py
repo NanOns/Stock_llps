@@ -1326,6 +1326,10 @@ def read_fep_baseline(
         )
     ):
         raise ValueError("FEP只读查询参数无效")
+    if target_session is not None and (
+        period_start is not None or period_end is not None
+    ):
+        raise ValueError("FEP单日target_session与区间period_start/period_end参数互斥")
     effective_end = (
         min(period_end, research_cutoff) if period_end is not None else research_cutoff
     )
@@ -1402,6 +1406,27 @@ def read_fep_baseline(
         missing_expected_sessions = sorted(expected_t0_sessions - stored_t0_sessions)
         if missing_expected_sessions and stored_t0_sessions:
             integrity_reasons.append("FEP_EXPECTED_T0_SESSIONS_MISSING")
+        # 若用户显式指定了区间 [period_start, period_end]，校验区间内官方交易日是否整日缺失，
+        # 绝不静默缩短请求区间并宣称 AVAILABLE。
+        if (
+            target_session is None
+            and (period_start is not None or period_end is not None)
+            and stored_t0_sessions
+        ):
+            range_start = period_start or min(stored_t0_sessions)
+            try:
+                from stock_a.research.entry_context import sessions as _entry_sessions
+
+                _cal_payload, _meta, _cal_rev, cal_sessions = (
+                    _entry_sessions._load_calendar(effective_end)
+                )
+                official_in_range = {
+                    s for s in cal_sessions if range_start <= s <= effective_end
+                }
+                if official_in_range and (official_in_range - stored_t0_sessions):
+                    integrity_reasons.append("FEP_REQUESTED_RANGE_SESSIONS_MISSING")
+            except Exception:
+                pass
 
         target_sessions = {row[index["target_session"]] for row in t0_rows}
         if target_sessions:

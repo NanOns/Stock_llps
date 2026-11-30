@@ -527,7 +527,8 @@ def research_stock_pg_support_followup_preview(
                 and (
                     row.get("session_date") != day
                     or row.get("source_symbol") != normalized
-                    or row.get("source_capture_id") != source_capture_id
+                    or type(row.get("source_capture_id")) is not int
+                    or row.get("source_capture_id") <= 0
                 )
             )
         ):

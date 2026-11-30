@@ -1969,9 +1969,10 @@ function closedRawEntryForDate(date) {
     state.versions.find(
       (v) =>
         v.session_date === date &&
-        v.price_coordinate === "RAW_UNADJUSTED" &&
-        v.version_status === "CLOSED" &&
-        v.source_capture_id != null,
+        (v.raw_coverage_status === "COMPLETE" ||
+          (v.price_coordinate === "RAW_UNADJUSTED" &&
+            v.version_status === "CLOSED")) &&
+        (v.raw_source_capture_id ?? v.source_capture_id) != null,
     ) || null
   );
 }
@@ -1990,17 +1991,30 @@ async function selectDate(target_session) {
   state.contextController = controller;
   const version = closedRawEntryForDate(target_session);
   if (!version) {
-    message(
-      "contextText",
-      `${target_session} 的BaoStock未复权行情尚未闭合，无法读取研究事实。`,
+    const rawEntry = state.versions.find(
+      (v) => v.session_date === target_session,
     );
+    const conflictText =
+      rawEntry?.raw_coverage_status === "CONFLICT" ||
+      rawEntry?.version_status === "CONFLICT"
+        ? `${target_session} 的BaoStock未复权行情存在多捕获冲突（CONFLICT），拒绝猜测捕获。`
+        : `${target_session} 的BaoStock未复权行情尚未闭合，无法读取研究事实。`;
+    message("contextText", conflictText);
     message("observationLabel", "来源不可用");
     return;
   }
-  const source_capture_id = version.source_capture_id;
+  const raw_source_capture_id =
+    version.raw_source_capture_id ?? version.source_capture_id;
+  const qfq_source_capture_id = version.qfq_source_capture_id ?? null;
+  const source_capture_id = qfq_source_capture_id ?? raw_source_capture_id;
   const selected = {
     target_session,
     source_capture_id,
+    raw_source_capture_id,
+    qfq_source_capture_id,
+    raw_coverage_status: version.raw_coverage_status || "COMPLETE",
+    qfq_coverage_status: version.qfq_coverage_status || "UNKNOWN",
+    display_history_session_count: 75,
     contextReady: false,
   };
   state.selected = selected;
@@ -2031,7 +2045,6 @@ async function selectDate(target_session) {
   try {
     const contextQuery = new URLSearchParams({
       target_session,
-      source_capture_id,
       price_coordinate: "FORWARD_ADJUSTED",
     });
     const c = await api(
@@ -2042,22 +2055,24 @@ async function selectDate(target_session) {
     if (token !== state.contextRequest || state.selected !== selected) return;
     applyDisplayNameContext(c.display_name_context);
     state.context = c;
+    const allSnapshots = c.snapshots || [];
     const snapshotTimes = [
       ...new Set(
-        (c.snapshots || [])
+        allSnapshots
           .map((snapshot) => snapshot.observed_at)
           .filter((value) => typeof value === "string" && value),
       ),
     ].sort((left, right) => Date.parse(right) - Date.parse(left));
     let industry = null;
     let concept = null;
+    let pairedSnapshotAvailable = false;
     for (const observedAt of snapshotTimes) {
-      const industryMatches = (c.snapshots || []).filter(
+      const industryMatches = allSnapshots.filter(
         (snapshot) =>
           snapshot.source_kind === "TDX_TDXHY_CFG" &&
           snapshot.observed_at === observedAt,
       );
-      const conceptMatches = (c.snapshots || []).filter(
+      const conceptMatches = allSnapshots.filter(
         (snapshot) =>
           snapshot.source_kind === "TDX_INFOHARBOR_BLOCK_DAT" &&
           snapshot.observed_at === observedAt,
@@ -2065,21 +2080,51 @@ async function selectDate(target_session) {
       if (industryMatches.length === 1 && conceptMatches.length === 1) {
         [industry] = industryMatches;
         [concept] = conceptMatches;
+        pairedSnapshotAvailable = true;
         break;
       }
+    }
+    if (!pairedSnapshotAvailable) {
+      const latestByKind = (kind) =>
+        allSnapshots
+          .filter((snapshot) => snapshot.source_kind === kind)
+          .sort(
+            (left, right) =>
+              Date.parse(right.observed_at || 0) -
+              Date.parse(left.observed_at || 0),
+          )[0] || null;
+      industry = latestByKind("TDX_TDXHY_CFG");
+      concept = latestByKind("TDX_INFOHARBOR_BLOCK_DAT");
     }
     const profileStatus =
       c.profile_observation?.status === "PG_SOURCE_PROFILE_STORED"
         ? "AVAILABLE"
         : c.profile_observation?.status || "NOT_COMPUTED";
+    const resolvedQfqCaptureId =
+      c.qfq_source_capture_id ?? selected.qfq_source_capture_id ?? null;
+    const resolvedRawCaptureId =
+      c.raw_source_capture_id ?? selected.raw_source_capture_id ?? null;
+    const displayHistorySessions = Math.min(
+      75,
+      Math.max(1, Number(c.display_history_session_count) || 75),
+    );
     Object.assign(selected, {
       profile_status: profileStatus,
+      raw_source_capture_id: resolvedRawCaptureId,
+      qfq_source_capture_id: resolvedQfqCaptureId,
+      source_capture_id: resolvedQfqCaptureId ?? resolvedRawCaptureId,
+      raw_coverage_status:
+        c.raw_coverage_status || selected.raw_coverage_status,
+      qfq_coverage_status:
+        c.qfq_coverage_status || selected.qfq_coverage_status,
       industry_snapshot_id: industry?.snapshot_id || null,
       concept_snapshot_id: concept?.snapshot_id || null,
+      paired_snapshot_available: pairedSnapshotAvailable,
       previous_session: c.previous_session,
       event_window_start: c.source_history_start,
       pg_history_session_count: c.source_history_session_count,
       stock_history_session_count: c.source_history_session_count,
+      display_history_session_count: displayHistorySessions,
       d1_history_session_count: Number.isInteger(c.d1_history_session_count)
         ? c.d1_history_session_count
         : null,
@@ -2094,9 +2139,13 @@ async function selectDate(target_session) {
       )
       .join("；");
     selected.snapshotText = snapshotText;
+    const qfqNotice =
+      selected.qfq_coverage_status === "COMPLETE"
+        ? "QFQ 完整"
+        : `QFQ ${selected.qfq_coverage_status || "MISSING"}`;
     message(
       "contextText",
-      `${target_session} · 当前成员回看 NON_PIT ${snapshotText || "成员不可用"} · 画像 ${selected.profile_status}`,
+      `${target_session} · RAW 完整 / ${qfqNotice} · 当前成员回看 NON_PIT ${snapshotText || "成员不可用"} · 画像 ${selected.profile_status}`,
     );
     configureD1Filters();
     $("contextNotice").hidden = ["focus", "market", "diagnostics"].includes(
@@ -2730,24 +2779,33 @@ function renderMarketD0Summary() {
 }
 
 async function loadFocusMarketContext(context) {
-  if (!context?.target_session || !context?.source_capture_id) return;
-  const key = `${context.target_session}:${context.source_capture_id}`;
+  if (!context?.target_session) return;
+  const key = `${context.target_session}`;
   if (state.focusMarketKey === key) return;
   state.focusMarketKey = key;
   const request = ++state.focusMarketRequest;
-  message("focusMarketContext", "读取已保存的市场宽度事实…");
+  message("focusMarketContext", "读取已保存的市场环境与宽度事实…");
   try {
     const params = new URLSearchParams({
       target_session: context.target_session,
-      source_capture_id: String(context.source_capture_id),
     });
     const result = await api(`/api/product/market?${params}`);
     if (request !== state.focusMarketRequest || state.selected !== context)
       return;
+    const formalBreadth = result.formal_market_breadth;
+    const formalText = !formalBreadth
+      ? "正式市场宽度 NOT_COMPUTED"
+      : formalBreadth.status === "OBSERVED"
+        ? `正式市场宽度 OBSERVED（Research Universe ${format(formalBreadth.denominator?.N_eligible ?? formalBreadth.assessable_count)} / ${format(formalBreadth.denominator?.N_universe ?? formalBreadth.universe_count)}，与来源池分母不同）`
+        : `正式市场宽度 ${formalBreadth.status || "UNKNOWN"}`;
+    const partAxis = result.market_axes?.participation;
+    const pressureAxis = result.market_axes?.pressure;
+    const trendAxis = result.market_axes?.trend;
+    const extraAxesText = `成交参与 ${marketStatusText(partAxis?.status)} · 趋势 ${trendAxis?.status || "NOT_COMPUTED"} · 压力 ${marketStatusText(pressureAxis?.status)}`;
     if (!result.denominator) {
       message(
         "focusMarketContext",
-        `市场宽度 ${result.status || "UNKNOWN"}：${result.reason || "精确日期与来源没有已保存的宽度事实。"}`,
+        `来源宽度 ${result.status || "UNKNOWN"}（${result.reason || "该日期无已保存来源宽度"}）· ${extraAxesText} · ${formalText}。`,
       );
       return;
     }
@@ -2757,12 +2815,12 @@ async function loadFocusMarketContext(context) {
       Number(counts.COMPARABLE_BOTH_POSITIVE || 0);
     message(
       "focusMarketContext",
-      `市场环境（来源宽度 ${result.status}）· BaoStock来源池 ${format(result.denominator.N_source)} · 可评价 ${format(result.denominator.N_eligible)} · 目标日正收益 ${format(positive)} · UNKNOWN ${format(result.denominator.UNKNOWN)}。观察分组以来源池为分母；两种分母不等同，正式市场阶段为 NOT_READY。`,
+      `市场环境（来源宽度 ${result.status}）· BaoStock来源池 ${format(result.denominator.N_source)} · 可评价 ${format(result.denominator.N_eligible)} · 目标日正收益 ${format(positive)} · UNKNOWN ${format(result.denominator.UNKNOWN)} · ${extraAxesText} · ${formalText}。来源观察分组分母与正式Research Universe分母不等同。`,
     );
   } catch (error) {
     if (request === state.focusMarketRequest && state.selected === context) {
       state.focusMarketKey = null;
-      message("focusMarketContext", `市场宽度 UNKNOWN：${error.message}`);
+      message("focusMarketContext", `市场环境 UNKNOWN：${error.message}`);
     }
   }
 }
@@ -4734,8 +4792,9 @@ async function loadD0Overview(c) {
         before_session: c.previous_session,
         target_session: c.target_session,
         research_cutoff: c.research_cutoff,
-        before_source_capture_id: before.source_capture_id,
-        source_capture_id: c.source_capture_id,
+        before_source_capture_id:
+          before.qfq_source_capture_id ?? before.source_capture_id,
+        source_capture_id: c.qfq_source_capture_id ?? c.source_capture_id,
         industry_snapshot_id: c.industry_snapshot_id,
         concept_snapshot_id: c.concept_snapshot_id,
         watch_group: "D0_NEW",
@@ -4967,13 +5026,15 @@ async function openD0Board(board, offset = 0) {
         before_session: c.previous_session,
         target_session: c.target_session,
         research_cutoff: c.research_cutoff,
-        before_source_capture_id: beforeVersion.source_capture_id,
-        source_capture_id: c.source_capture_id,
+        before_source_capture_id:
+          beforeVersion.qfq_source_capture_id ??
+          beforeVersion.source_capture_id,
+        source_capture_id: c.qfq_source_capture_id ?? c.source_capture_id,
         industry_snapshot_id: c.industry_snapshot_id,
         concept_snapshot_id: c.concept_snapshot_id,
         ...(Number.isInteger(c.d1_history_session_count) &&
-        c.d1_history_session_count >= 1 &&
-        c.d1_history_session_count <= 75
+        c.d1_history_session_count >= 2 &&
+        c.d1_history_session_count <= 60
           ? { d1_history_session_count: c.d1_history_session_count }
           : {}),
         ...(Number.isInteger(c.stock_history_session_count) &&
@@ -4998,22 +5059,27 @@ async function openD0Board(board, offset = 0) {
       return;
     const researchQuery = {
       target_session: c.target_session,
-      d1_history_session_count: Number.isInteger(c.d1_history_session_count)
-        ? c.d1_history_session_count
-        : c.stock_history_session_count || c.source_history_session_count || 1,
-      industry_snapshot_id: c.industry_snapshot_id,
-      concept_snapshot_id: c.concept_snapshot_id,
+      ...(Number.isInteger(c.d1_history_session_count) &&
+      c.d1_history_session_count >= 2
+        ? { d1_history_session_count: String(c.d1_history_session_count) }
+        : { d1_history_session_count: "2" }),
+      ...(c.industry_snapshot_id != null
+        ? { industry_snapshot_id: String(c.industry_snapshot_id) }
+        : {}),
+      ...(c.concept_snapshot_id != null
+        ? { concept_snapshot_id: String(c.concept_snapshot_id) }
+        : {}),
       ...(Number.isInteger(c.stock_history_session_count) &&
       c.stock_history_session_count >= 1 &&
       c.stock_history_session_count <= 250
         ? {
-            history_session_count: c.stock_history_session_count,
+            history_session_count: String(c.stock_history_session_count),
           }
         : {}),
       board_kind: board.board_kind,
       board_native_id: board.board_native_id,
-      offset,
-      limit: 20,
+      offset: String(offset),
+      limit: "20",
     };
     const saved = await api(
       `/api/product/research-day?${new URLSearchParams(researchQuery)}`,
@@ -5682,7 +5748,7 @@ async function loadProfileChanges() {
         const types = (item.change_types || []).map(profileChangeTypeLabel);
         return rowButton(
           displayStockName(item),
-          `代码 ${displayStockCode(item)} · ${previousDate} → ${context.target_session} · ${types.join("、") || "状态不可比较"} · RAW_UNADJUSTED · NON_PIT`,
+          `代码 ${displayStockCode(item)} · ${previousDate} → ${context.target_session} · ${types.join("、") || "状态不可比较"} · ${result.price_coordinate || "FORWARD_ADJUSTED"}（量额按RAW_UNADJUSTED）· NON_PIT`,
           (item.change_types || []).length,
           "项变化",
           () =>
@@ -5859,16 +5925,14 @@ function sourceCaptureIdFrom(...values) {
 }
 
 async function resolveStockCodeInput(value, context) {
-  const input = value.trim().toUpperCase();
-  if (/^(SH|SZ|BJ)\.\d{6}$/.test(input))
-    return { source_symbol: input, display_name: null };
-  if (!/^\d{6}$/.test(input))
-    throw new Error("请输入六位数字股票代码，无需市场前缀。");
-  if (!context?.contextReady)
-    throw new Error("当前研究日期的真实来源池尚未就绪。");
+  const input = value.trim();
+  const upper = input.toUpperCase();
+  if (!input)
+    throw new Error("请输入六位数字股票代码、带市场前缀代码或股票名称。");
+  if (!context?.target_session) throw new Error("当前研究日期尚未选择。");
   const query = {
     target_session: context.target_session,
-    stock_code: input,
+    query: /^(SH|SZ|BJ)\.\d{6}$/.test(upper) ? upper : input,
   };
   const result = await api(
     `/api/product/resolve-stock-code?${new URLSearchParams(query)}`,
@@ -5879,30 +5943,35 @@ async function openStock(symbol, row = {}) {
   state.stockController?.abort();
   const resolveToken = ++state.stockRequest;
   const selected = state.selected;
-  if (!state.selected) {
+  if (!state.selected?.target_session) {
     message("contextText", "当前日期的研究上下文尚未就绪。");
     message("stockSearchStatus", "研究日期上下文尚未就绪，请稍后重试。");
     return;
   }
-  if (!state.selected.contextReady) {
-    message("contextText", "当前日期的研究上下文尚未就绪。");
-    message("stockSearchStatus", "研究日期上下文尚未就绪，请稍后重试。");
-    return;
-  }
-  let selectedCaptureId = sourceCaptureIdFrom(selected.source_capture_id);
+  let resolvedRawCaptureId = sourceCaptureIdFrom(
+    selected.raw_source_capture_id,
+    selected.source_capture_id,
+  );
+  let resolvedQfqCaptureId = sourceCaptureIdFrom(
+    selected.qfq_source_capture_id,
+  );
+  let resolvedInfo = null;
   try {
-    const resolved = await resolveStockCodeInput(symbol, selected);
-    selectedCaptureId = sourceCaptureIdFrom(
-      resolved.source_capture_ids_by_coordinate?.RAW_UNADJUSTED,
-      resolved.source_capture_id,
-      selectedCaptureId,
+    resolvedInfo = await resolveStockCodeInput(symbol, selected);
+    resolvedRawCaptureId = sourceCaptureIdFrom(
+      resolvedInfo.source_capture_ids_by_coordinate?.RAW_UNADJUSTED,
+      resolvedRawCaptureId,
     );
-    symbol = resolved.source_symbol;
-    if (resolved.display_name)
-      row = { ...row, display_name: resolved.display_name };
+    resolvedQfqCaptureId = sourceCaptureIdFrom(
+      resolvedInfo.source_capture_ids_by_coordinate?.FORWARD_ADJUSTED,
+      resolvedQfqCaptureId,
+    );
+    symbol = resolvedInfo.source_symbol;
+    if (resolvedInfo.display_name)
+      row = { ...row, display_name: resolvedInfo.display_name };
   } catch (error) {
     if (resolveToken === state.stockRequest)
-      message("stockSearchStatus", `股票代码解析失败：${error.message}`);
+      message("stockSearchStatus", `股票解析失败：${error.message}`);
     return;
   }
   if (resolveToken !== state.stockRequest || selected !== state.selected)
@@ -5910,35 +5979,41 @@ async function openStock(symbol, row = {}) {
   currentStockSymbol = symbol;
   currentStockSource = {
     target_session: selected.target_session,
-    source_capture_id: selectedCaptureId,
+    source_capture_id: resolvedQfqCaptureId ?? resolvedRawCaptureId,
+    raw_source_capture_id: resolvedRawCaptureId,
+    qfq_source_capture_id: resolvedQfqCaptureId,
   };
-  if (
-    /^BJ\.\d{6}$/.test(symbol) &&
-    (row.change_state || row.source_pool_status)
-  ) {
+  if (/^BJ\.\d{6}$/.test(symbol)) {
     ++state.stockRequest;
     message("stockTitle", displayStockTitle(row, symbol));
     message(
       "stockMeta",
-      `${state.selected.target_session} · 当前成员快照 · NON_PIT`,
+      `${state.selected.target_session} · 北交所基础信息 · 不纳入正式选股 · NON_PIT`,
     );
     message(
       "stockStatus",
-      "该成员未映射到本次沪深来源池，无法读取同日个股研究；不推断停牌、退市或正式未入选。",
+      resolvedInfo?.target_bar_present
+        ? "北交所保留合法基础事实及搜索，不纳入沪深主板/创业板正式选股。"
+        : "该北交所证券在当日无已保存BaoStock日线行情；不伪造价格，不推断停牌、退市或正式未入选。",
     );
     $("stockContent").replaceChildren(
       node(
         "div",
-        `D1 ${row.change_state} · ${(row.unknown_reasons || []).join("、") || "来源数据不可用"}；LAUNCH / RECOVERY / Priority：NOT_EVALUATED。`,
+        row.change_state
+          ? `D1 ${row.change_state} · ${(row.unknown_reasons || []).join("、") || "来源数据不可用"}；正式选股范围：排除（北交所）。`
+          : `代码 ${symbol} · 名称 ${resolvedInfo?.display_name || row.display_name || "未知"} · 当日Bar ${resolvedInfo?.target_bar_present ? "有" : "缺失（不推断停牌或退市）"} · 正式研究资格：不纳入（北交所）。`,
         "rule",
       ),
     );
-    message("stockSearchStatus", "该成员已打开；未映射到本次沪深来源池。");
+    message(
+      "stockSearchStatus",
+      `${displayStockTitle(row, symbol)} 已打开（北交所）。`,
+    );
     if (!$("stockDialog").open) $("stockDialog").showModal();
     return;
   }
   if (!/^(SH|SZ)\.\d{6}$/.test(symbol)) {
-    message("stockSearchStatus", "请输入六位数字股票代码。");
+    message("stockSearchStatus", "未解析出有效的沪深或北交所证券代码。");
     return;
   }
   const c = state.selected,
@@ -5946,10 +6021,14 @@ async function openStock(symbol, row = {}) {
   const controller = new AbortController();
   state.stockController = controller;
   const stockApi = (path, body) => api(path, body, controller.signal);
+  const displaySessions = Math.min(
+    75,
+    Math.max(1, Number(c.display_history_session_count) || 75),
+  );
   message("stockTitle", displayStockTitle(row, symbol));
   message(
     "stockMeta",
-    `${c.target_session} · RAW_UNADJUSTED · SOURCE_SYMBOL_ONLY · NON_PIT`,
+    `${c.target_session} · RAW(真实价/量额) + QFQ(跨日结构) · SOURCE_SYMBOL_ONLY · NON_PIT`,
   );
   message("stockStatus", "正在读取同日 BaoStock 行情、Core 与 Profile…");
   $("stockContent").replaceChildren();
@@ -5962,37 +6041,43 @@ async function openStock(symbol, row = {}) {
     const stockRequest = {
       symbol,
       target_session: c.target_session,
-      session_count: c.stock_history_session_count,
+      session_count: displaySessions,
       d1_history_session_count: Number.isInteger(c.d1_history_session_count)
         ? c.d1_history_session_count
         : null,
-      industry_snapshot_id: c.industry_snapshot_id,
-      concept_snapshot_id: c.concept_snapshot_id,
+      industry_snapshot_id: c.industry_snapshot_id ?? null,
+      concept_snapshot_id: c.concept_snapshot_id ?? null,
     };
-    if (selectedCaptureId) stockRequest.source_capture_id = selectedCaptureId;
+    if (resolvedQfqCaptureId)
+      stockRequest.source_capture_id = resolvedQfqCaptureId;
     const data = await stockApi("/api/preview/stock", stockRequest);
     if (token !== state.stockRequest) return;
     const detailCoordinateCaptureIds =
       data.source_capture_ids_by_coordinate ||
+      data.source_version?.source_capture_ids_by_coordinate ||
       data.raw?.source_capture_ids_by_coordinate ||
       {};
-    const detailCaptureId = sourceCaptureIdFrom(
+    const detailRawCaptureId = sourceCaptureIdFrom(
       detailCoordinateCaptureIds.RAW_UNADJUSTED,
-      data.raw?.source_capture_id,
+      resolvedRawCaptureId,
+    );
+    const detailQfqCaptureId = sourceCaptureIdFrom(
+      detailCoordinateCaptureIds.FORWARD_ADJUSTED,
       data.source_capture_id,
       data.source_version?.source_capture_id,
-      data.raw?.source_capture_id,
-      data.raw?.capture_id,
-      selectedCaptureId,
+      resolvedQfqCaptureId,
     );
+    const detailCaptureId = detailQfqCaptureId ?? detailRawCaptureId;
     if (!detailCaptureId) throw new Error("个股详情响应缺少来源捕获身份");
     if (
-      selectedCaptureId &&
-      detailCaptureId &&
-      detailCaptureId !== selectedCaptureId
+      resolvedQfqCaptureId &&
+      detailQfqCaptureId &&
+      detailQfqCaptureId !== resolvedQfqCaptureId
     )
-      throw new Error("个股详情来源捕获与请求不一致");
+      throw new Error("个股详情QFQ来源捕获与请求不一致");
     currentStockSource.source_capture_id = detailCaptureId;
+    currentStockSource.raw_source_capture_id = detailRawCaptureId;
+    currentStockSource.qfq_source_capture_id = detailQfqCaptureId;
     const storedEvidence = data.stored_research_evidence;
     const d1State = storedEvidence?.d1?.status || "NOT_COMPUTED";
     const d1Scope = storedEvidence?.d1?.scope || {};
@@ -6188,13 +6273,13 @@ async function openStock(symbol, row = {}) {
       const queryValues = {
         target_session: c.target_session,
         symbol,
-        session_count: String(c.stock_history_session_count),
+        session_count: String(displaySessions),
         price_coordinate: coordinate,
       };
       const timelineRequest = {
         symbol,
         target_session: c.target_session,
-        session_count: c.stock_history_session_count,
+        session_count: displaySessions,
         price_coordinate: coordinate,
       };
       const query = new URLSearchParams(queryValues);
@@ -6412,7 +6497,8 @@ async function openStock(symbol, row = {}) {
       symbol,
       limit: "1",
     });
-    if (detailCaptureId) profileQuery.set("source_capture_id", detailCaptureId);
+    if (detailQfqCaptureId)
+      profileQuery.set("source_capture_id", detailQfqCaptureId);
     stockApi(`/api/source-symbol-price-profiles?${profileQuery}`)
       .then((result) => {
         if (token !== state.stockRequest) return;
@@ -6422,11 +6508,11 @@ async function openStock(symbol, row = {}) {
           return;
         }
         if (
-          detailCaptureId &&
-          sourceCaptureIdFrom(item.source_capture_id) !== detailCaptureId
+          detailQfqCaptureId &&
+          sourceCaptureIdFrom(item.source_capture_id) !== detailQfqCaptureId
         ) {
           storedProfiles.textContent =
-            "画像来源捕获与个股详情不一致；没有展示该画像。";
+            "画像QFQ来源捕获与个股详情不一致；没有展示该画像。";
           return;
         }
         storedProfiles.replaceChildren();
@@ -6451,13 +6537,16 @@ async function openStock(symbol, row = {}) {
 }
 $("stockSearch").addEventListener("submit", (e) => {
   e.preventDefault();
-  const stockCode = $("stockSymbol").value.trim();
-  if (!/^\d{6}$/.test(stockCode)) {
-    message("stockSearchStatus", "请输入六位数字股票代码，无需市场前缀。");
+  const stockQuery = $("stockSymbol").value.trim();
+  if (!stockQuery) {
+    message(
+      "stockSearchStatus",
+      "请输入六位数字股票代码、带市场前缀代码或股票名称。",
+    );
     return;
   }
-  message("stockSearchStatus", "正在按所选交易日的真实来源池解析代码…");
-  void openStock(stockCode);
+  message("stockSearchStatus", "正在按所选交易日与证券名录解析代码或名称…");
+  void openStock(stockQuery);
 });
 $("stockDialog").addEventListener("close", () => {
   ++state.stockRequest;
@@ -7337,44 +7426,67 @@ async function loadExtra(page) {
   };
   try {
     if (page === "market") {
-      const data = await api(
-        `/api/product/market?${new URLSearchParams(common)}`,
-      );
+      const marketQuery = new URLSearchParams({
+        target_session: c.target_session,
+      });
+      const data = await api(`/api/product/market?${marketQuery}`);
       if (token !== extraRequest || activePage !== page) return;
       state.marketResult = data;
       renderMarketD0Summary();
-      if (["NOT_COMPUTED", "INCOMPLETE"].includes(data.status)) {
-        message(
-          id,
-          `${data.status}：${data.reason || "该来源的市场宽度尚不可用。"}`,
-        );
-        return;
-      }
+      const breadthAvailable =
+        !["NOT_COMPUTED", "INCOMPLETE"].includes(data.status) &&
+        Boolean(data.denominator);
       detailRows($(id), [
-        ["状态", data.status],
-        ["目标日 / 截止", `${data.target_session} / ${data.research_cutoff}`],
-        ["观察范围 / 时态", `${data.analysis_scope} / ${data.pit_status}`],
-        ["价格坐标", data.price_coordinate],
-        ["公式", data.metric.formula],
-        ["精确值", data.metric.exact?.fraction],
+        [
+          "来源宽度状态",
+          breadthAvailable
+            ? data.status
+            : `${data.status || "NOT_COMPUTED"}：${data.reason || "该日期来源宽度尚不可用（其它已保存市场轴独立展示）。"}`,
+        ],
+        [
+          "目标日 / 截止",
+          `${data.target_session || c.target_session} / ${data.research_cutoff || c.research_cutoff || "—"}`,
+        ],
+        [
+          "观察范围 / 时态",
+          `${data.analysis_scope || "SOURCE_MARKET_AXES"} / ${data.pit_status || "NON_PIT_RETROSPECTIVE"}`,
+        ],
+        ["价格坐标", data.price_coordinate || "FORWARD_ADJUSTED"],
+        ["公式", data.metric?.formula || "—"],
+        ["精确值", data.metric?.exact?.fraction || "—"],
         [
           "宽度分类",
           `${marketClassText(data.market_axes?.breadth?.classification)} · B_fixed_source`,
         ],
-        ["来源分母", data.denominator.N_source],
+        ["来源分母", data.denominator?.N_source ?? "—"],
         [
           "来源读取覆盖",
-          `目标日有价 ${data.source_cohort.target_present_count} · 缺价 ${data.source_cohort.target_missing_count} · 读取失败 ${data.source_cohort.read_failed_count} · 价格行 ${data.source_cohort.price_row_count}`,
+          data.source_cohort
+            ? `目标日有价 ${data.source_cohort.target_present_count} · 缺价 ${data.source_cohort.target_missing_count} · 读取失败 ${data.source_cohort.read_failed_count} · 价格行 ${data.source_cohort.price_row_count}`
+            : "来源宽度未计算",
         ],
-        ["可评价分母", data.denominator.N_eligible],
-        ["UNKNOWN", data.denominator.UNKNOWN],
-        ["覆盖", data.denominator.coverage?.fraction],
-        ["宽度分类分母", marketBreadthCountText(data.denominator.counts)],
+        ["可评价分母", data.denominator?.N_eligible ?? "—"],
+        ["UNKNOWN", data.denominator?.UNKNOWN ?? "—"],
+        ["覆盖", data.denominator?.coverage?.fraction || "—"],
+        [
+          "宽度分类分母",
+          data.denominator
+            ? marketBreadthCountText(data.denominator.counts)
+            : "—",
+        ],
         [
           "宽度未知原因",
-          marketBreadthReasonText(data.denominator.unknown_reason_counts),
+          data.denominator
+            ? marketBreadthReasonText(data.denominator.unknown_reason_counts)
+            : "—",
         ],
         ["市场宽度跨日变化", marketBreadthChangeText(data.breadth_change)],
+        [
+          "正式市场宽度（Research Universe）",
+          data.formal_market_breadth
+            ? `${data.formal_market_breadth.status || "UNKNOWN"} · 分母与来源池B_fixed_source独立`
+            : "NOT_COMPUTED",
+        ],
         [
           "成交参与中位数",
           data.market_axes?.participation?.metric?.exact
@@ -7457,17 +7569,18 @@ async function loadExtra(page) {
       cohortOffset = 0;
     } else {
       const version = state.versions.find(
-        (v) =>
-          v.session_date === c.target_session &&
-          v.source_capture_id === c.source_capture_id,
+        (v) => v.session_date === c.target_session,
       );
       const context = await api(
-        `/api/preview/sector-change-context?${new URLSearchParams({ target_session: c.target_session, source_capture_id: c.source_capture_id, price_coordinate: "FORWARD_ADJUSTED" })}`,
+        `/api/preview/sector-change-context?${new URLSearchParams({ target_session: c.target_session, price_coordinate: "FORWARD_ADJUSTED" })}`,
       );
       if (token !== extraRequest || activePage !== page) return;
       const snapshots = context.snapshots || [];
       detailRows($(id), [
-        ["目标日 / 来源捕获", `${c.target_session} / ${c.source_capture_id}`],
+        [
+          "目标日 / 双坐标捕获",
+          `${c.target_session} / RAW:${context.raw_source_capture_id ?? "无"} · QFQ:${context.qfq_source_capture_id ?? "无"}`,
+        ],
         [
           "BaoStock行情覆盖",
           version
@@ -7732,8 +7845,8 @@ $("stockToFocus").addEventListener("click", () => {
 $("focusBackStock").addEventListener("click", () => {
   const c = focusSourceSelection(),
     stockCode = $("cohortSymbol").value.trim();
-  if (!c || !/^\d{6}$/.test(stockCode)) {
-    message("focusStockStatus", "请等待交易日就绪并输入六位数字股票代码。");
+  if (!c || !stockCode) {
+    message("focusStockStatus", "请等待交易日就绪并输入股票代码或名称。");
     return;
   }
   gotoPage("stocks");
@@ -7742,24 +7855,25 @@ $("focusBackStock").addEventListener("click", () => {
 });
 $("focusReadStock").addEventListener("click", async () => {
   const c = focusSourceSelection(),
-    stockCode = $("cohortSymbol").value.trim().toUpperCase();
+    stockCode = $("cohortSymbol").value.trim();
   const token = ++focusStockRequest;
   $("focusStockResult").replaceChildren();
-  if (!c || !/^\d{6}$/.test(stockCode)) {
-    message("focusStockStatus", "请等待交易日就绪并输入六位数字股票代码。");
+  if (!c || !stockCode) {
+    message("focusStockStatus", "请等待交易日就绪并输入股票代码或名称。");
     return;
   }
   message(
     "focusStockStatus",
-    "正在解析六位代码并读取该来源价格；不等待全池 D1。",
+    "正在解析代码/名称并读取该来源价格；不等待全池 D1。",
   );
   try {
     const resolved = await resolveStockCodeInput(stockCode, c);
     const symbol = resolved.source_symbol;
     if (token !== focusStockRequest || activePage !== "focus") return;
-    const sessionCount = c.stock_history_session_count;
-    if (!Number.isInteger(sessionCount) || sessionCount <= 0)
-      throw new Error("所选日期的股票历史窗口不可用");
+    const sessionCount = Math.min(
+      75,
+      Math.max(1, Number(c.display_history_session_count) || 75),
+    );
     const focusStockBody = {
       symbol,
       target_session: c.target_session,
@@ -7769,21 +7883,20 @@ $("focusReadStock").addEventListener("click", async () => {
       concept_snapshot_id: c.concept_snapshot_id,
     };
     const focusCaptureId = sourceCaptureIdFrom(
-      c.source_capture_id,
-      resolved.source_capture_id,
+      resolved.source_capture_ids_by_coordinate?.FORWARD_ADJUSTED,
+      c.qfq_source_capture_id,
     );
     if (focusCaptureId) focusStockBody.source_capture_id = focusCaptureId;
     const data = await api("/api/preview/stock", focusStockBody);
     if (token !== focusStockRequest || activePage !== "focus") return;
     const echoedFocusCaptureId = sourceCaptureIdFrom(
+      data.source_capture_ids_by_coordinate?.FORWARD_ADJUSTED,
       data.source_capture_id,
       data.source_version?.source_capture_id,
-      data.raw?.source_capture_id,
-      data.raw?.capture_id,
     );
     if (!echoedFocusCaptureId) throw new Error("个股详情响应缺少来源捕获身份");
     if (focusCaptureId && echoedFocusCaptureId !== focusCaptureId)
-      throw new Error("个股详情来源捕获与请求不一致");
+      throw new Error("个股详情QFQ来源捕获与请求不一致");
     message(
       "focusStockStatus",
       `${displayStockTitle({ ...data, display_name: resolved.display_name }, stockCode)} · ${c.target_session} · RAW_UNADJUSTED · SOURCE_SYMBOL_ONLY · NON_PIT；来源观察已计算，冻结规则及正式 Focus 的状态分别以规则结果为准。`,

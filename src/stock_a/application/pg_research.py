@@ -94,47 +94,100 @@ def read_source_version_context(
         raise PgResearchBindingError(
             "PG_RESEARCH_CAPTURE_ID_INVALID", "source_capture_id必须为正整数或空值"
         )
+    if price_coordinate is not None and price_coordinate not in {
+        "RAW_UNADJUSTED",
+        "FORWARD_ADJUSTED",
+    }:
+        raise PgResearchBindingError(
+            "PG_RESEARCH_PRICE_COORDINATE_INVALID", "价格坐标不在固定BaoStock坐标枚举中"
+        )
     try:
         coordinate_scoped = price_coordinate is not None
         catalog = read_baostock_price_catalog(
             config,
             cutoff=cutoff,
-            # 指定坐标时先读该坐标的完整当前有效事实总体，不能用任务捕获
-            # 截掉由其它合法请求捕获写入的证券行。
-            source_capture_id=source_capture_id,
+            # 先读该目标日完整当前有效事实目录，绝不用传入捕获截掉
+            # 其它坐标或其它合法请求捕获写入的证券行。
+            source_capture_id=None,
         )
     except BaoStockPriceFactsError as error:
         raise PgResearchBindingError(error.code, str(error)) from error
-    versions = [
+    day_versions = [
         item
         for item in catalog.get("price_coordinate_versions", [])
         if item.get("session_date") == target_session.isoformat()
-        and (
-            source_capture_id is None
-            or item.get("source_capture_id") == source_capture_id
-        )
-        and (
-            price_coordinate is None or item.get("price_coordinate") == price_coordinate
-        )
     ]
-    capture_ids = {item.get("source_capture_id") for item in versions}
-    if not versions:
-        raise PgResearchBindingError(
-            "PG_RESEARCH_SOURCE_VERSION_UNAVAILABLE",
-            "该日期没有可读的paired BaoStock价格捕获。",
-        )
-    if not coordinate_scoped and (len(capture_ids) != 1 or None in capture_ids):
-        raise PgResearchBindingError(
-            "PG_RESEARCH_SOURCE_VERSION_AMBIGUOUS",
-            "该目标日对应多个BaoStock捕获，必须明确指定source_capture_id。",
-        )
-    capture_id = next(iter(capture_ids)) if len(capture_ids) == 1 else None
-    if coordinate_scoped and source_capture_id is not None and capture_id is not None:
-        if source_capture_id != capture_id:
+    by_coordinate = {item.get("price_coordinate"): item for item in day_versions}
+    raw = by_coordinate.get("RAW_UNADJUSTED")
+    qfq = by_coordinate.get("FORWARD_ADJUSTED")
+    if coordinate_scoped:
+        selected = by_coordinate.get(price_coordinate)
+        if selected is None:
+            raise PgResearchBindingError(
+                "PG_RESEARCH_SOURCE_VERSION_UNAVAILABLE",
+                f"该日期没有可读的 {price_coordinate} BaoStock价格捕获。",
+            )
+        if (
+            selected.get("capture_count") != 1
+            or selected.get("source_capture_id") is None
+        ):
+            raise PgResearchBindingError(
+                "PG_RESEARCH_SOURCE_VERSION_AMBIGUOUS",
+                f"该目标日 {price_coordinate} 对应多个BaoStock捕获，存在来源冲突。",
+            )
+        capture_id = int(selected["source_capture_id"])
+        if source_capture_id is not None and source_capture_id != capture_id:
             raise PgResearchBindingError(
                 "PG_RESEARCH_COORDINATE_CAPTURE_MISMATCH",
                 "指定捕获与目标价格坐标的唯一真实来源捕获不一致。",
             )
+        raw_capture_id = (
+            int(raw["source_capture_id"])
+            if raw is not None
+            and raw.get("capture_count") == 1
+            and raw.get("source_capture_id") is not None
+            else None
+        )
+        qfq_capture_id = (
+            int(qfq["source_capture_id"])
+            if qfq is not None
+            and qfq.get("capture_count") == 1
+            and qfq.get("source_capture_id") is not None
+            else None
+        )
+    else:
+        if raw is None or qfq is None:
+            raise PgResearchBindingError(
+                "PG_RESEARCH_PAIRED_COORDINATE_MISSING",
+                "目标日缺少RAW_UNADJUSTED或FORWARD_ADJUSTED目录事实。",
+            )
+        if (
+            raw.get("capture_count") != 1
+            or raw.get("source_capture_id") is None
+            or qfq.get("capture_count") != 1
+            or qfq.get("source_capture_id") is None
+        ):
+            raise PgResearchBindingError(
+                "PG_RESEARCH_SOURCE_VERSION_AMBIGUOUS",
+                "该目标日某坐标对应多个BaoStock捕获，存在来源冲突。",
+            )
+        raw_capture_id = int(raw["source_capture_id"])
+        qfq_capture_id = int(qfq["source_capture_id"])
+        valid_capture_ids = {raw_capture_id, qfq_capture_id}
+        if source_capture_id is not None:
+            if source_capture_id not in valid_capture_ids:
+                raise PgResearchBindingError(
+                    "PG_RESEARCH_COORDINATE_CAPTURE_MISMATCH",
+                    "指定捕获与目标日RAW或QFQ真实来源捕获均不一致。",
+                )
+            capture_id = source_capture_id
+        else:
+            capture_id = raw_capture_id
+        selected = (
+            qfq
+            if capture_id == qfq_capture_id and capture_id != raw_capture_id
+            else raw
+        )
     roster = None
     if capture_id is not None:
         try:
@@ -155,17 +208,6 @@ def read_source_version_context(
             "PG_RESEARCH_CAPTURE_CLOCK_UNAVAILABLE",
             "BaoStock capture roster缺少已存的真实read_started_at/validated_at。",
         )
-    by_coordinate = {item.get("price_coordinate"): item for item in versions}
-    raw = by_coordinate.get("RAW_UNADJUSTED")
-    qfq = by_coordinate.get("FORWARD_ADJUSTED")
-    if (not coordinate_scoped and (raw is None or qfq is None)) or (
-        coordinate_scoped and price_coordinate not in by_coordinate
-    ):
-        raise PgResearchBindingError(
-            "PG_RESEARCH_PAIRED_COORDINATE_MISSING",
-            "目标日paired捕获缺少RAW_UNADJUSTED或FORWARD_ADJUSTED目录事实。",
-        )
-    selected = by_coordinate.get(price_coordinate) if coordinate_scoped else raw
     raw_rows = selected.get("row_count") if selected is not None else None
     expected_rows = selected.get("expected_row_count") if selected is not None else None
     if (
@@ -173,32 +215,32 @@ def read_source_version_context(
         and price_coordinate in (None, "RAW_UNADJUSTED")
         and (
             type(expected_raw_row_count) is not int
-            or expected_raw_row_count != raw_rows
+            or expected_raw_row_count
+            != (raw.get("row_count") if raw is not None else None)
         )
     ):
         raise PgResearchBindingError(
             "PG_RESEARCH_RAW_COUNT_MISMATCH",
             "目标日RAW行数与BaoStock捕获目录不一致。",
         )
-    if price_coordinate is not None and price_coordinate not in {
-        "RAW_UNADJUSTED",
-        "FORWARD_ADJUSTED",
-    }:
-        raise PgResearchBindingError(
-            "PG_RESEARCH_PRICE_COORDINATE_INVALID", "价格坐标不在固定BaoStock坐标枚举中"
-        )
     if target_raw_rows and capture_id is not None:
+        allowed_row_captures = (
+            {capture_id}
+            if coordinate_scoped
+            else {cid for cid in (raw_capture_id, qfq_capture_id) if cid is not None}
+        )
         target_rows = [
             row
             for row in target_raw_rows
             if _is_target_session(row.get("session_date"), target_session)
         ]
         if not target_rows or any(
-            row.get("source_capture_id") != capture_id for row in target_rows
+            row.get("source_capture_id") not in allowed_row_captures
+            for row in target_rows
         ):
             raise PgResearchBindingError(
                 "PG_RESEARCH_PRICE_REFERENCE_MISMATCH",
-                "读取的目标价格行与paired捕获身份不一致。",
+                "读取的目标价格行与BaoStock捕获身份不一致。",
             )
     from stock_a.sources.baostock.identity import eligible_research_board
 
@@ -229,6 +271,12 @@ def read_source_version_context(
         "status": "AVAILABLE",
         "target_session": target_session.isoformat(),
         "source_capture_id": capture_id,
+        "raw_source_capture_id": raw_capture_id,
+        "qfq_source_capture_id": qfq_capture_id,
+        "source_capture_ids_by_coordinate": {
+            "RAW_UNADJUSTED": raw_capture_id,
+            "FORWARD_ADJUSTED": qfq_capture_id,
+        },
         "capture_read_started_at": (roster or {}).get("captured_at_start"),
         "capture_validated_at": (roster or {}).get("captured_at_validated"),
         "capture_started_at": (roster or {}).get("captured_at_start"),

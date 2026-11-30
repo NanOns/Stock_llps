@@ -587,13 +587,15 @@ def _resolve_default_source_capture_id(
     *,
     target_session: date,
     research_cutoff: date,
+    price_coordinate: str | None = None,
 ) -> int:
-    """当请求未显式指定来源捕获ID时，自动解析目标日当前有效BaoStock捕获ID。"""
+    """当请求未显式指定来源捕获ID时，按目标日及可选价格坐标解析唯一有效BaoStock捕获ID。"""
     ctx = read_source_version_context(
         config,
         target_session=target_session,
         research_cutoff=research_cutoff,
         source_capture_id=None,
+        price_coordinate=price_coordinate,
     )
     cid = ctx.get("source_capture_id")
     if type(cid) is not int or cid <= 0:
@@ -972,47 +974,79 @@ def _baostock_source_context(
     *,
     target_session: date,
     research_cutoff: date,
-    source_capture_id: int,
+    source_capture_id: int | None,
     target_price_rows: Sequence[Mapping[str, Any]],
     price_coordinate: str,
 ) -> dict[str, Any]:
-    """用BaoStock捕获目录核对RAW/QFQ共用捕获及目标行身份。"""
+    """按目标日与独立坐标核对BaoStock目录与目标日行身份，不要求双坐标同捕获或全历史同捕获。"""
     catalog = read_baostock_price_catalog(
         config,
         cutoff=research_cutoff,
-        source_capture_id=source_capture_id,
+        source_capture_id=None,
     )
     versions = [
         item
         for item in catalog["price_coordinate_versions"]
         if item["session_date"] == target_session.isoformat()
-        and item["source_capture_id"] == source_capture_id
     ]
     by_coordinate = {item["price_coordinate"]: item for item in versions}
     raw_version = by_coordinate.get("RAW_UNADJUSTED")
     qfq_version = by_coordinate.get("FORWARD_ADJUSTED")
-    if not raw_version or not qfq_version:
+    selected_version = by_coordinate.get(price_coordinate)
+    if not selected_version:
         raise PreviewHttpError(
             409,
             "BAOSTOCK_CAPTURE_COVERAGE_INCOMPLETE",
-            "目标日缺少同一BaoStock捕获的RAW/QFQ双坐标价格目录事实",
+            f"目标日缺少 {price_coordinate} 坐标的BaoStock价格目录事实",
         )
-    supplied_rows = list(target_price_rows)
-    if any(
-        not isinstance(row, Mapping)
-        or row.get("source_capture_id") != source_capture_id
-        for row in supplied_rows
+    if (
+        selected_version.get("capture_count") != 1
+        or selected_version.get("source_capture_id") is None
     ):
         raise PreviewHttpError(
             409,
+            "BAOSTOCK_CAPTURE_AMBIGUOUS",
+            f"目标日 {price_coordinate} 坐标存在多个BaoStock捕获冲突",
+        )
+    resolved_capture_id = int(selected_version["source_capture_id"])
+    if source_capture_id is not None and source_capture_id != resolved_capture_id:
+        raise PreviewHttpError(
+            409,
             "BAOSTOCK_TARGET_ROW_CAPTURE_MISMATCH",
-            "价格行捕获ID与所选BaoStock来源上下文不一致",
+            f"指定捕获 {source_capture_id} 与目标日 {price_coordinate} 唯一有效捕获 {resolved_capture_id} 不一致",
+        )
+    raw_capture_id = (
+        int(raw_version["source_capture_id"])
+        if raw_version
+        and raw_version.get("capture_count") == 1
+        and raw_version.get("source_capture_id") is not None
+        else None
+    )
+    qfq_capture_id = (
+        int(qfq_version["source_capture_id"])
+        if qfq_version
+        and qfq_version.get("capture_count") == 1
+        and qfq_version.get("source_capture_id") is not None
+        else None
+    )
+    supplied_rows = list(target_price_rows)
+    if any(not isinstance(row, Mapping) for row in supplied_rows):
+        raise PreviewHttpError(
+            409,
+            "BAOSTOCK_TARGET_ROW_IDENTITY_INVALID",
+            "BaoStock价格行结构无效",
         )
     rows = [
         row
         for row in supplied_rows
         if row.get("session_date") in (target_session, target_session.isoformat())
     ]
+    if any(row.get("source_capture_id") != resolved_capture_id for row in rows):
+        raise PreviewHttpError(
+            409,
+            "BAOSTOCK_TARGET_ROW_CAPTURE_MISMATCH",
+            "目标日价格行捕获ID与所选BaoStock坐标来源上下文不一致",
+        )
     if any(
         not isinstance(row.get("source_symbol"), str)
         or _SYMBOL.fullmatch(row["source_symbol"]) is None
@@ -1031,10 +1065,7 @@ def _baostock_source_context(
             "BaoStock目标日期来源代码重复",
         )
     first = rows[0] if rows else {}
-    complete = (
-        raw_version.get("coverage_status") == "COMPLETE"
-        and qfq_version.get("coverage_status") == "COMPLETE"
-    )
+    complete = selected_version.get("coverage_status") == "COMPLETE"
     from stock_a.sources.baostock.identity import eligible_research_board
     from stock_a.storage.postgres.baostock_price_facts import (
         read_baostock_capture_roster,
@@ -1042,7 +1073,7 @@ def _baostock_source_context(
 
     roster = read_baostock_capture_roster(
         config,
-        source_capture_id=source_capture_id,
+        source_capture_id=resolved_capture_id,
         cutoff=research_cutoff,
     )
     target_iso = target_session.isoformat()
@@ -1058,18 +1089,28 @@ def _baostock_source_context(
         "status": "AVAILABLE",
         "coverage_status": "COMPLETE" if complete else "INCOMPLETE",
         "target_session": target_session.isoformat(),
-        "source_capture_id": source_capture_id,
+        "source_capture_id": resolved_capture_id,
+        "raw_source_capture_id": raw_capture_id,
+        "qfq_source_capture_id": qfq_capture_id,
+        "source_capture_ids_by_coordinate": {
+            "RAW_UNADJUSTED": raw_capture_id,
+            "FORWARD_ADJUSTED": qfq_capture_id,
+        },
         "provider": "BAOSTOCK",
         "price_coordinate": price_coordinate,
         "price_coordinates": ["RAW_UNADJUSTED", "FORWARD_ADJUSTED"],
-        "source_capture_expected_row_count": raw_version.get("expected_row_count"),
+        "source_capture_expected_row_count": selected_version.get("expected_row_count"),
         "research_expected_row_count": research_expected_row_count,
         "target_rows_status": "AVAILABLE" if rows else "EMPTY",
         "target_row_count": len(rows),
-        "raw_price_row_count": raw_version.get("row_count"),
-        "qfq_price_row_count": qfq_version.get("row_count"),
-        "raw_coverage_status": raw_version.get("coverage_status"),
-        "qfq_coverage_status": qfq_version.get("coverage_status"),
+        "raw_price_row_count": raw_version.get("row_count") if raw_version else 0,
+        "qfq_price_row_count": qfq_version.get("row_count") if qfq_version else 0,
+        "raw_coverage_status": (
+            raw_version.get("coverage_status") if raw_version else "MISSING"
+        ),
+        "qfq_coverage_status": (
+            qfq_version.get("coverage_status") if qfq_version else "MISSING"
+        ),
         "source_time_quality": first.get("source_time_quality"),
         "source_clock_role": first.get("capture_clock_role"),
         "capture_started_at": _json_value(first.get("capture_read_started_at")),
@@ -1717,12 +1758,14 @@ class _PreviewHandler(BaseHTTPRequestHandler):
             target_session=before_session,
             source_capture_id=before_source_capture_id,
             research_cutoff=research_cutoff,
+            price_coordinate="FORWARD_ADJUSTED",
         )
         after_source = read_source_version_context(
             config,
             target_session=target_session,
             source_capture_id=source_capture_id,
             research_cutoff=research_cutoff,
+            price_coordinate="FORWARD_ADJUSTED",
         )
         if (
             before_source.get("status") != "AVAILABLE"
@@ -1731,12 +1774,15 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 before_source_capture_id is not None
                 and before_source.get("source_capture_id") != before_source_capture_id
             )
-            or after_source.get("source_capture_id") != source_capture_id
+            or (
+                source_capture_id is not None
+                and after_source.get("source_capture_id") != source_capture_id
+            )
         ):
             raise PreviewHttpError(
                 409,
                 "SOURCE_LAUNCH_WATCH_SOURCE_IDENTITY_MISMATCH",
-                "相邻BaoStock价格捕获不完整，不能读取来源观察分页",
+                "相邻BaoStock前复权价格捕获不完整，不能读取来源观察分页",
             )
         board_snapshot_id = (
             industry_snapshot_id
@@ -4882,24 +4928,32 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "INVALID_PAGINATION",
                         "limit 须在 [1, 500] 且 offset >= 0。",
                     )
+                from stock_a.storage.postgres import source_raw
                 from stock_a.storage.postgres.r03_formal_sector import (
                     read_r03_native_day_facts,
                     read_r03_overlap_day,
                 )
 
-                native_res = read_r03_native_day_facts(
+                with source_raw._transaction(
                     self.preview_server.state.config,
-                    trade_date=trade_d,
-                    board_kind=b_kind,
-                    limit=limit_val,
-                    offset=offset_val,
-                    include_risk_summary=True,
-                )
-                overlap_res = read_r03_overlap_day(
-                    self.preview_server.state.config,
-                    trade_date=trade_d,
-                    board_kind=b_kind,
-                )
+                    write=False,
+                    statement_timeout_ms=15000,
+                ) as (_conn, shared_cur, _scope):
+                    native_res = read_r03_native_day_facts(
+                        self.preview_server.state.config,
+                        trade_date=trade_d,
+                        board_kind=b_kind,
+                        limit=limit_val,
+                        offset=offset_val,
+                        include_risk_summary=True,
+                        cursor=shared_cur,
+                    )
+                    overlap_res = read_r03_overlap_day(
+                        self.preview_server.state.config,
+                        trade_date=trade_d,
+                        board_kind=b_kind,
+                        cursor=shared_cur,
+                    )
                 n_items = native_res.get("items") or ()
                 risk_summary = native_res.pop("risk_summary", None) or {
                     "total_boards": int(native_res.get("total_count", len(n_items))),
@@ -5620,13 +5674,19 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, **result})
                 return
             if parsed.path == "/api/product/resolve-stock-code":
-                allowed = {"target_session", "source_capture_id", "stock_code"}
+                allowed = {
+                    "target_session",
+                    "source_capture_id",
+                    "stock_code",
+                    "query",
+                }
                 values = _query(self.path, allowed)
-                if not {"target_session", "stock_code"}.issubset(values):
+                stock_query = values.get("query") or values.get("stock_code")
+                if "target_session" not in values or not stock_query:
                     raise PreviewHttpError(
                         400,
                         "QUERY_REQUIRED",
-                        "须提供目标交易日和六位股票代码",
+                        "须提供目标交易日和股票代码或名称",
                     )
                 target = _iso_date(values["target_session"])
                 _require_research_cutoff(
@@ -5635,7 +5695,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 try:
                     resolved = resolve_baostock_stock_code(
                         self.preview_server.state.config,
-                        stock_code=values["stock_code"],
+                        stock_code=stock_query,
                         target_session=target,
                         research_cutoff=self.preview_server.state.research_cutoff,
                         source_capture_id=(
@@ -5831,7 +5891,9 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     )
                     return
                 result["storage_status"] = (
-                    "SAVED" if result["source_pool_count"] else "NO_STORED_FACT"
+                    "SAVED"
+                    if result.get("source_pool_count") is not None
+                    else "NO_STORED_FACT"
                 )
                 self._send_json(200, {"ok": True, **result})
                 return
@@ -6238,26 +6300,35 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     target, self.preview_server.state.research_cutoff
                 )
                 rule_id = values.get("rule_id") or None
-                if rule_id is not None:
-                    result = read_formal_cohort_members(
-                        self.preview_server.state.config,
-                        target_session=target,
-                        rule_id=rule_id,
-                        entity_type=values.get("entity_type") or None,
-                        state_filter=values.get("state") or None,
-                        offset=_nonnegative_int(values.get("offset", "0"), "offset"),
-                        limit=_positive_int(
-                            _nonnegative_int(values.get("limit", "30"), "limit", 100),
-                            "limit",
-                            100,
-                        ),
-                    )
-                else:
-                    result = read_formal_cohort_summary(
-                        self.preview_server.state.config,
-                        target_session=target,
-                        entity_type=values.get("entity_type") or None,
-                    )
+                try:
+                    if rule_id is not None:
+                        result = read_formal_cohort_members(
+                            self.preview_server.state.config,
+                            target_session=target,
+                            rule_id=rule_id,
+                            entity_type=values.get("entity_type") or None,
+                            state_filter=values.get("state") or None,
+                            offset=_nonnegative_int(
+                                values.get("offset", "0"), "offset"
+                            ),
+                            limit=_positive_int(
+                                _nonnegative_int(
+                                    values.get("limit", "30"), "limit", 100
+                                ),
+                                "limit",
+                                100,
+                            ),
+                        )
+                    else:
+                        result = read_formal_cohort_summary(
+                            self.preview_server.state.config,
+                            target_session=target,
+                            entity_type=values.get("entity_type") or None,
+                        )
+                except ValueError as error:
+                    raise PreviewHttpError(
+                        400, "FORMAL_COHORT_QUERY_INVALID", str(error)
+                    ) from error
                 self._send_json(200, {"ok": True, **result})
                 return
             if parsed.path == "/api/product/formal-observations":
@@ -6395,13 +6466,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 )
                 if not {
                     "target_session",
-                    "source_capture_id",
                     "price_coordinate",
                 }.issubset(values):
                     raise PreviewHttpError(
                         400,
                         "SECTOR_CHANGE_CONTEXT_QUERY_INVALID",
-                        "板块变化目录须精确提供target_session、source_capture_id和price_coordinate",
+                        "板块变化目录须提供target_session和price_coordinate",
                     )
                 target = _iso_date(values["target_session"])
                 _require_research_cutoff(
@@ -6414,7 +6484,11 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "SECTOR_CHANGE_PRICE_COORDINATE_INVALID",
                         "板块变化及跨会话画像固定使用BaoStock FORWARD_ADJUSTED坐标",
                     )
-                requested_source_capture_id = _capture_id(values["source_capture_id"])
+                requested_source_capture_id = (
+                    _capture_id(values["source_capture_id"])
+                    if "source_capture_id" in values
+                    else None
+                )
                 requested_history_session_count = (
                     _positive_int(
                         _nonnegative_int(
@@ -6431,24 +6505,74 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 catalog = read_tdx_sector_source_snapshot_catalog(
                     self.preview_server.state.config
                 )
+                price_catalog = read_baostock_price_catalog(
+                    self.preview_server.state.config,
+                    cutoff=self.preview_server.state.research_cutoff,
+                    source_capture_id=None,
+                )
+                day_versions = {
+                    item["price_coordinate"]: item
+                    for item in price_catalog.get("price_coordinate_versions", [])
+                    if item.get("session_date") == target.isoformat()
+                }
+                raw_day = day_versions.get("RAW_UNADJUSTED")
+                qfq_day = day_versions.get("FORWARD_ADJUSTED")
+                raw_conflict = bool(raw_day) and (
+                    raw_day.get("capture_count") != 1
+                    or raw_day.get("source_capture_id") is None
+                )
+                qfq_conflict = bool(qfq_day) and (
+                    qfq_day.get("capture_count") != 1
+                    or qfq_day.get("source_capture_id") is None
+                )
+                raw_source_capture_id = (
+                    int(raw_day["source_capture_id"])
+                    if raw_day and not raw_conflict
+                    else None
+                )
+                qfq_source_capture_id = (
+                    int(qfq_day["source_capture_id"])
+                    if qfq_day and not qfq_conflict
+                    else None
+                )
+                raw_coverage_status = (
+                    "CONFLICT"
+                    if raw_conflict
+                    else raw_day.get("coverage_status", "MISSING")
+                    if raw_day
+                    else "MISSING"
+                )
+                qfq_coverage_status = (
+                    "CONFLICT"
+                    if qfq_conflict
+                    else qfq_day.get("coverage_status", "MISSING")
+                    if qfq_day
+                    else "MISSING"
+                )
+                if (
+                    requested_source_capture_id is not None
+                    and qfq_source_capture_id is not None
+                    and requested_source_capture_id != qfq_source_capture_id
+                ):
+                    raise PreviewHttpError(
+                        409,
+                        "PG_RESEARCH_COORDINATE_CAPTURE_MISMATCH",
+                        "指定source_capture_id与目标日FORWARD_ADJUSTED唯一有效捕获不一致",
+                    )
                 profile_observation = None
                 history_session_count = None
                 d1_history_session_count = None
-                if "source_capture_id" in values:
-                    source_capture_id = requested_source_capture_id
-                    source_context = read_source_version_context(
-                        self.preview_server.state.config,
-                        target_session=target,
-                        source_capture_id=source_capture_id,
-                        research_cutoff=self.preview_server.state.research_cutoff,
-                        price_coordinate=price_coordinate,
-                    )
+                d1_scope_status = "NOT_COMPUTED"
+                if (
+                    qfq_source_capture_id is not None
+                    and qfq_coverage_status == "COMPLETE"
+                ):
                     try:
                         profile_observation = read_source_symbol_price_profile_observation(
                             self.preview_server.state.config,
                             self.preview_server.state.profile_contract,
                             target_session=target,
-                            source_capture_id=source_context["source_capture_id"],
+                            source_capture_id=qfq_source_capture_id,
                             research_cutoff=self.preview_server.state.research_cutoff,
                             history_session_count=requested_history_session_count,
                         )
@@ -6466,14 +6590,61 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         d1_scope = read_source_research_day_scope(
                             self.preview_server.state.config,
                             target_session=target,
-                            source_capture_id=source_capture_id,
+                            source_capture_id=qfq_source_capture_id,
                         )
+                        d1_scope_status = str(d1_scope.get("status") or "NOT_COMPUTED")
+                        if d1_scope.get("status") == "SAVED_SCOPE_UNIQUE":
+                            d1_history_session_count = d1_scope[
+                                "d1_history_session_count"
+                            ]
                     except ResearchDayPgError as error:
-                        raise PreviewHttpError(409, error.code, str(error)) from error
-                    if d1_scope.get("status") == "SAVED_SCOPE_UNIQUE":
-                        d1_history_session_count = d1_scope["d1_history_session_count"]
-                sessions = ()
+                        d1_scope_status = error.code
+                        d1_history_session_count = None
+                else:
+                    profile_observation = {
+                        "status": "NOT_COMPUTED",
+                        "reason_code": (
+                            "QFQ_CAPTURE_CONFLICT"
+                            if qfq_conflict
+                            else "QFQ_COORDINATE_INCOMPLETE"
+                            if qfq_day
+                            else "QFQ_COORDINATE_MISSING"
+                        ),
+                        "reason": (
+                            "目标日FORWARD_ADJUSTED存在多捕获冲突，跨日画像不可用"
+                            if qfq_conflict
+                            else "目标日缺少完整FORWARD_ADJUSTED价格，跨日画像未计算"
+                        ),
+                    }
+                # 官方相邻交易日和展示窗口独立于Profile是否已生成
+                previous_session = None
                 calendar_revision = None
+                try:
+                    _resolved_pair_target, pair_sessions, calendar_revision = (
+                        resolve_pg_history_window(target.isoformat(), 2)
+                    )
+                    if len(pair_sessions) >= 2:
+                        previous_session = pair_sessions[-2].isoformat()
+                except ResearchEntryError:
+                    try:
+                        _resolved_one, _one_sessions, calendar_revision = (
+                            resolve_pg_history_window(target.isoformat(), 1)
+                        )
+                    except ResearchEntryError as error:
+                        raise PreviewHttpError(409, error.code, str(error)) from error
+                stored_raw_sessions = sorted(
+                    {
+                        item["session_date"]
+                        for item in price_catalog.get("price_coordinate_versions", [])
+                        if item.get("price_coordinate") == "RAW_UNADJUSTED"
+                        and item.get("session_date")
+                        and item["session_date"] <= target.isoformat()
+                    }
+                )
+                display_history_session_count = min(
+                    75, max(1, len(stored_raw_sessions))
+                )
+                sessions = ()
                 if history_session_count is not None:
                     try:
                         _resolved_target, sessions, calendar_revision = (
@@ -6522,18 +6693,26 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "ok": True,
                         "target_session": target.isoformat(),
                         "research_cutoff": self.preview_server.state.research_cutoff.isoformat(),
-                        "source_capture_id": requested_source_capture_id,
+                        "source_capture_id": qfq_source_capture_id,
+                        "raw_source_capture_id": raw_source_capture_id,
+                        "qfq_source_capture_id": qfq_source_capture_id,
+                        "source_capture_ids_by_coordinate": {
+                            "RAW_UNADJUSTED": raw_source_capture_id,
+                            "FORWARD_ADJUSTED": qfq_source_capture_id,
+                        },
+                        "raw_coverage_status": raw_coverage_status,
+                        "qfq_coverage_status": qfq_coverage_status,
                         "price_coordinate": price_coordinate,
                         "time_role": "NON_PIT_RETROSPECTIVE",
                         "official_calendar_revision": calendar_revision,
-                        "previous_session": sessions[-2].isoformat()
-                        if len(sessions) >= 2
-                        else None,
+                        "previous_session": previous_session,
                         "source_history_start": sessions[0].isoformat()
                         if sessions
                         else None,
                         "source_history_session_count": history_session_count,
+                        "display_history_session_count": display_history_session_count,
                         "d1_history_session_count": d1_history_session_count,
+                        "d1_scope_status": d1_scope_status,
                         "profile_observation": profile_observation,
                         "last_service_error": self.preview_server.state.last_service_error,
                         "window_options": window_options,
@@ -6566,68 +6745,141 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     self.preview_server.state.config,
                     cutoff=self.preview_server.state.research_cutoff,
                 )
-                grouped: dict[tuple[str, int], dict[str, Mapping[str, Any]]] = {}
+                grouped_by_session: dict[str, dict[str, Mapping[str, Any]]] = {}
                 for item in catalog.get("price_coordinate_versions", []):
                     session_text = item.get("session_date")
                     if not isinstance(session_text, str):
                         continue
                     if year is not None and int(session_text[:4]) != year:
                         continue
-                    key = (session_text, int(item["source_capture_id"]))
-                    grouped.setdefault(key, {})[item["price_coordinate"]] = item
+                    coord = item.get("price_coordinate")
+                    if coord in {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}:
+                        grouped_by_session.setdefault(session_text, {})[coord] = item
                 all_versions = []
-                for (session_text, capture_id), coordinates in sorted(grouped.items()):
-                    raw_version = coordinates.get("RAW_UNADJUSTED", {})
-                    qfq_version = coordinates.get("FORWARD_ADJUSTED", {})
-                    expected_rows = raw_version.get("expected_row_count")
+                for session_text, coordinates in sorted(grouped_by_session.items()):
+                    raw_version = coordinates.get("RAW_UNADJUSTED") or {}
+                    qfq_version = coordinates.get("FORWARD_ADJUSTED") or {}
+                    raw_capture_count = int(raw_version.get("capture_count", 0))
+                    qfq_capture_count = int(qfq_version.get("capture_count", 0))
+                    raw_capture_id = raw_version.get("source_capture_id")
+                    qfq_capture_id = qfq_version.get("source_capture_id")
+                    raw_conflict = bool(raw_version) and (
+                        raw_capture_count != 1 or raw_capture_id is None
+                    )
+                    qfq_conflict = bool(qfq_version) and (
+                        qfq_capture_count != 1 or qfq_capture_id is None
+                    )
+                    raw_complete = (
+                        bool(raw_version)
+                        and not raw_conflict
+                        and raw_version.get("coverage_status") == "COMPLETE"
+                    )
+                    qfq_complete = (
+                        bool(qfq_version)
+                        and not qfq_conflict
+                        and qfq_version.get("coverage_status") == "COMPLETE"
+                    )
+                    raw_coverage_status = (
+                        "CONFLICT"
+                        if raw_conflict
+                        else raw_version.get("coverage_status", "MISSING")
+                        if raw_version
+                        else "MISSING"
+                    )
+                    qfq_coverage_status = (
+                        "CONFLICT"
+                        if qfq_conflict
+                        else qfq_version.get("coverage_status", "MISSING")
+                        if qfq_version
+                        else "MISSING"
+                    )
+                    version_status = (
+                        "CONFLICT"
+                        if raw_conflict
+                        else "CLOSED"
+                        if raw_complete
+                        else "INCOMPLETE"
+                    )
+                    raw_row_count = int(raw_version.get("row_count", 0))
+                    expected_rows = int(raw_version.get("expected_row_count") or 0)
+                    raw_observed_count = int(
+                        raw_version.get("observed_value_row_count", 0)
+                    )
                     all_versions.append(
                         {
                             "session_date": session_text,
-                            "source_capture_id": capture_id,
+                            "source_capture_id": (
+                                int(raw_capture_id)
+                                if raw_capture_id is not None and not raw_conflict
+                                else None
+                            ),
+                            "raw_source_capture_id": (
+                                int(raw_capture_id)
+                                if raw_capture_id is not None and not raw_conflict
+                                else None
+                            ),
+                            "qfq_source_capture_id": (
+                                int(qfq_capture_id)
+                                if qfq_capture_id is not None and not qfq_conflict
+                                else None
+                            ),
+                            "source_capture_ids_by_coordinate": {
+                                "RAW_UNADJUSTED": (
+                                    int(raw_capture_id)
+                                    if raw_capture_id is not None and not raw_conflict
+                                    else None
+                                ),
+                                "FORWARD_ADJUSTED": (
+                                    int(qfq_capture_id)
+                                    if qfq_capture_id is not None and not qfq_conflict
+                                    else None
+                                ),
+                            },
+                            "raw_capture_count": raw_capture_count,
+                            "qfq_capture_count": qfq_capture_count,
+                            "raw_coverage_status": raw_coverage_status,
+                            "qfq_coverage_status": qfq_coverage_status,
+                            "paired_closed": bool(raw_complete and qfq_complete),
                             "price_coordinate": "RAW_UNADJUSTED",
                             "price_coordinates": [
                                 "RAW_UNADJUSTED",
                                 "FORWARD_ADJUSTED",
                             ],
-                            "version_status": (
-                                "CLOSED"
-                                if raw_version.get("coverage_status") == "COMPLETE"
-                                and qfq_version.get("coverage_status") == "COMPLETE"
-                                else "INCOMPLETE"
+                            "version_status": version_status,
+                            "row_count": raw_row_count,
+                            "expected_row_count": expected_rows,
+                            "qfq_row_count": int(qfq_version.get("row_count", 0)),
+                            "qfq_expected_row_count": int(
+                                qfq_version.get("expected_row_count", 0)
                             ),
-                            "row_count": raw_version.get("row_count", 0),
-                            "expected_row_count": expected_rows or 0,
-                            "qfq_row_count": qfq_version.get("row_count", 0),
-                            "qfq_expected_row_count": qfq_version.get(
-                                "expected_row_count", 0
-                            ),
-                            "raw_observed_value_row_count": raw_version.get(
-                                "observed_value_row_count", 0
-                            ),
-                            "qfq_observed_value_row_count": qfq_version.get(
-                                "observed_value_row_count", 0
+                            "raw_observed_value_row_count": raw_observed_count,
+                            "qfq_observed_value_row_count": int(
+                                qfq_version.get("observed_value_row_count", 0)
                             ),
                             "bar_status_counts": {
-                                "TARGET_PRESENT": raw_version.get("row_count", 0),
-                                "TARGET_MISSING": 0,
+                                "TARGET_PRESENT": raw_observed_count,
+                                "TARGET_PRICE_UNKNOWN": max(
+                                    0, raw_row_count - raw_observed_count
+                                ),
+                                "TARGET_MISSING": max(0, expected_rows - raw_row_count),
                             },
                         }
                     )
                 total_version_count = len(all_versions)
                 versions = all_versions[offset : offset + limit]
                 for version in versions:
-                    if (
-                        not isinstance(version, Mapping)
-                        or version.get("price_coordinates")
-                        != ["RAW_UNADJUSTED", "FORWARD_ADJUSTED"]
-                        or version.get("source_capture_id") is None
-                    ):
+                    if not isinstance(version, Mapping) or version.get(
+                        "price_coordinates"
+                    ) != ["RAW_UNADJUSTED", "FORWARD_ADJUSTED"]:
                         raise PreviewHttpError(
                             503,
                             "PRICE_CAPTURE_CATALOG_IDENTITY_INCOMPLETE",
-                            "BaoStock价格目录缺少真实捕获ID或坐标",
+                            "BaoStock价格目录缺少真实坐标结构",
                         )
-                    _capture_id(version["source_capture_id"])
+                    if version.get("raw_source_capture_id") is not None:
+                        _capture_id(version["raw_source_capture_id"])
+                    if version.get("qfq_source_capture_id") is not None:
+                        _capture_id(version["qfq_source_capture_id"])
                 self._send_json(
                     200,
                     {
@@ -7363,29 +7615,16 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     self.preview_server.state.config,
                     source_symbol=symbol,
                     target_session=target,
-                    source_capture_id=requested_capture_id,
+                    source_capture_id=None,
                     price_coordinate=price_coordinate,
                     sessions=sessions,
                     cutoff=self.preview_server.state.research_cutoff,
                 )
-                source_capture_id = _capture_id(history.get("source_capture_id"))
-                if (
-                    requested_capture_id is not None
-                    and source_capture_id != requested_capture_id
-                ) or history.get("price_coordinate") != price_coordinate:
-                    self._raw_period_request_context["identity_status"] = (
-                        "REQUEST_IDENTITY_MISMATCH"
-                    )
-                    raise PreviewHttpError(
-                        409,
-                        "PRICE_PERIOD_IDENTITY_MISMATCH",
-                        "BaoStock周期捕获或价格坐标与请求不一致",
-                    )
                 source_context = _baostock_source_context(
                     self.preview_server.state.config,
                     target_session=target,
                     research_cutoff=self.preview_server.state.research_cutoff,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=requested_capture_id,
                     target_price_rows=history["history_rows"],
                     price_coordinate=price_coordinate,
                 )
@@ -7399,6 +7638,19 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         409,
                         "PREVIEW_SOURCE_IDENTITY_MISMATCH",
                         "周期返回的BaoStock捕获与请求不一致",
+                    )
+                source_capture_id = _capture_id(source_context.get("source_capture_id"))
+                if (
+                    requested_capture_id is not None
+                    and source_capture_id != requested_capture_id
+                ) or history.get("price_coordinate") != price_coordinate:
+                    self._raw_period_request_context["identity_status"] = (
+                        "REQUEST_IDENTITY_MISMATCH"
+                    )
+                    raise PreviewHttpError(
+                        409,
+                        "PRICE_PERIOD_IDENTITY_MISMATCH",
+                        "BaoStock周期捕获或价格坐标与请求不一致",
                     )
                 calendar_payload, _metadata, _year_revision, _ = (
                     research_entry._load_calendar(target)
@@ -7415,22 +7667,28 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     calendar_coverage_start=coverage_start,
                     calendar_coverage_end=coverage_end,
                 )
-                qfq_period_bars = (
-                    period_bars
-                    if price_coordinate == "FORWARD_ADJUSTED"
-                    else build_source_symbol_raw_periods(
+                # 独立读取真实 FORWARD_ADJUSTED 历史用于周/月趋势，绝不把 RAW 行改标成 QFQ
+                if price_coordinate == "FORWARD_ADJUSTED":
+                    qfq_history_rows = history["history_rows"]
+                    qfq_capture_id = source_capture_id
+                else:
+                    qfq_history = _read_baostock_history(
+                        self.preview_server.state.config,
+                        source_symbol=symbol,
                         target_session=target,
-                        session_dates=sessions,
-                        calendar_sessions=calendar_sessions,
-                        history_rows=tuple(
-                            {**row, "price_coordinate": "FORWARD_ADJUSTED"}
-                            for row in history["history_rows"]
-                        ),
+                        source_capture_id=None,
                         price_coordinate="FORWARD_ADJUSTED",
-                        calendar_coverage_start=coverage_start,
-                        calendar_coverage_end=coverage_end,
+                        sessions=sessions,
+                        cutoff=self.preview_server.state.research_cutoff,
                     )
-                )
+                    qfq_history_rows = qfq_history["history_rows"]
+                    qfq_capture_id = source_context.get("qfq_source_capture_id")
+                qfq_row_capture_ids = {
+                    int(r["source_capture_id"])
+                    for r in qfq_history_rows
+                    if r.get("source_capture_id") is not None
+                }
+                qfq_cross_capture_unknown = len(qfq_row_capture_ids) > 1
                 history_summary = summarize_raw_history_rows(
                     session_dates=sessions,
                     history_rows=history["history_rows"],
@@ -7439,37 +7697,80 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 profile_contract = self.preview_server.state.profile_contract
                 profile_rules = profile_contract.get("profile_expression_registry", {})
                 field_registry = profile_contract.get("field_registry", [])
-                trends = {
-                    kind.lower(): evaluate_raw_period_trend(
-                        kind=kind,
-                        periods=qfq_period_bars[kind],
-                        target_session=target,
-                        calendar_id=calendar_payload["calendar_id"],
-                        calendar_revision=calendar_revision,
-                        source_cutoff=(
-                            f"BAOSTOCK_CAPTURE:{source_capture_id}:FORWARD_ADJUSTED:THROUGH:{target.isoformat()}"
-                        ),
-                        profile_rules=profile_rules,
-                        field_registry=field_registry,
-                        price_coordinate="FORWARD_ADJUSTED",
+                if not qfq_history_rows or qfq_capture_id is None:
+                    trends = {}
+                    trend_override_status = ("NOT_COMPUTED", "QFQ_COORDINATE_MISSING")
+                elif qfq_cross_capture_unknown:
+                    trends = {}
+                    trend_override_status = (
+                        "UNKNOWN",
+                        "QFQ_CROSS_CAPTURE_BASIS_UNKNOWN",
                     )
-                    for kind in ("WEEK", "MONTH")
-                }
+                else:
+                    qfq_period_bars = (
+                        period_bars
+                        if price_coordinate == "FORWARD_ADJUSTED"
+                        else build_source_symbol_raw_periods(
+                            target_session=target,
+                            session_dates=sessions,
+                            calendar_sessions=calendar_sessions,
+                            history_rows=qfq_history_rows,
+                            price_coordinate="FORWARD_ADJUSTED",
+                            calendar_coverage_start=coverage_start,
+                            calendar_coverage_end=coverage_end,
+                        )
+                    )
+                    trend_override_status = None
+                    trends = {
+                        kind.lower(): evaluate_raw_period_trend(
+                            kind=kind,
+                            periods=qfq_period_bars[kind],
+                            target_session=target,
+                            calendar_id=calendar_payload["calendar_id"],
+                            calendar_revision=calendar_revision,
+                            source_cutoff=(
+                                f"BAOSTOCK_CAPTURE:{qfq_capture_id}:FORWARD_ADJUSTED:THROUGH:{target.isoformat()}"
+                            ),
+                            profile_rules=profile_rules,
+                            field_registry=field_registry,
+                            price_coordinate="FORWARD_ADJUSTED",
+                        )
+                        for kind in ("WEEK", "MONTH")
+                    }
 
-                def trend_payload(item):
+                def trend_payload(item, kind_label: str = "WEEK"):
+                    if item is None:
+                        st, rsn = trend_override_status or (
+                            "UNKNOWN",
+                            "QFQ_TREND_UNAVAILABLE",
+                        )
+                        return {
+                            "kind": kind_label,
+                            "rule_id": None,
+                            "status": st,
+                            "value": None,
+                            "reason": rsn,
+                            "source_capture_id": qfq_capture_id,
+                            "price_coordinate": "FORWARD_ADJUSTED",
+                            "time_role": "NON_PIT_RETROSPECTIVE",
+                            "required_period_count": 5 if kind_label == "WEEK" else 3,
+                            "complete_period_count": 0,
+                            "input_period_keys": [],
+                        }
                     item_capture_id = _capture_id(item.source_capture_id)
                     item_coordinate = _price_coordinate(item.price_coordinate)
                     time_role = item.time_role
                     if (
-                        item_capture_id != source_capture_id
-                        or item_coordinate != "FORWARD_ADJUSTED"
+                        qfq_capture_id is not None and item_capture_id != qfq_capture_id
+                    ) or (
+                        item_coordinate != "FORWARD_ADJUSTED"
                         or not isinstance(time_role, str)
                         or not time_role.strip()
                     ):
                         raise PreviewHttpError(
                             409,
                             "PRICE_PERIOD_TREND_IDENTITY_MISMATCH",
-                            "周月趋势必须绑定同一paired capture的QFQ坐标和有效time_role",
+                            "周月趋势必须绑定真实QFQ捕获和有效time_role",
                         )
                     return {
                         "kind": item.kind,
@@ -7494,31 +7795,29 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             "周期价格Reader未返回对象",
                         )
                     returned_coordinate = payload.get("price_coordinate")
-                    returned_capture = payload.get("source_capture_id")
                     returned_time_role = payload.get("time_role")
-                    trend = trends[kind.lower()]
-                    time_role = trend.time_role
+                    trend = trends.get(kind.lower())
+                    time_role = (
+                        trend.time_role
+                        if trend is not None
+                        else "NON_PIT_RETROSPECTIVE"
+                    )
                     if (
-                        (
-                            returned_coordinate is not None
-                            and returned_coordinate != price_coordinate
-                        )
-                        or (
-                            returned_capture is not None
-                            and _capture_id(returned_capture) != source_capture_id
-                        )
-                        or (
-                            returned_time_role is not None
-                            and returned_time_role != time_role
-                        )
+                        returned_coordinate is not None
+                        and returned_coordinate != price_coordinate
+                    ) or (
+                        returned_time_role is not None
+                        and returned_time_role != time_role
                     ):
                         raise PreviewHttpError(
                             409,
                             "PRICE_PERIOD_IDENTITY_MISMATCH",
-                            "周期价格条目的捕获或坐标与请求不一致",
+                            "周期价格条目的坐标或时态与请求不一致",
                         )
                     payload["price_coordinate"] = price_coordinate
-                    payload["source_capture_id"] = source_capture_id
+                    payload["source_capture_id"] = (
+                        payload.get("source_capture_id") or source_capture_id
+                    )
                     payload["time_role"] = time_role
                     return payload
 
@@ -7585,7 +7884,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             ],
                         },
                         "trends": {
-                            name: trend_payload(item) for name, item in trends.items()
+                            "week": trend_payload(trends.get("week"), "WEEK"),
+                            "month": trend_payload(trends.get("month"), "MONTH"),
                         },
                         "formal_period_profile": {
                             "closed_week": "UNKNOWN",
@@ -8309,12 +8609,20 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 self.preview_server.state.config,
                 source_symbol=symbol,
                 target_session=target,
-                source_capture_id=requested_source_capture_id,
+                source_capture_id=None,
                 price_coordinate=price_coordinate,
                 sessions=sessions,
                 cutoff=self.preview_server.state.research_cutoff,
             )
-            source_capture_id = _capture_id(history.get("source_capture_id"))
+            source_context = _baostock_source_context(
+                self.preview_server.state.config,
+                target_session=target,
+                research_cutoff=self.preview_server.state.research_cutoff,
+                source_capture_id=requested_source_capture_id,
+                target_price_rows=history["history_rows"],
+                price_coordinate=price_coordinate,
+            )
+            source_capture_id = _capture_id(source_context.get("source_capture_id"))
             if (
                 requested_source_capture_id is not None
                 and source_capture_id != requested_source_capture_id
@@ -8347,14 +8655,6 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     ),
                     profile_contract=self.preview_server.state.profile_contract,
                 )
-                source_context = _baostock_source_context(
-                    self.preview_server.state.config,
-                    target_session=target,
-                    research_cutoff=self.preview_server.state.research_cutoff,
-                    source_capture_id=source_capture_id,
-                    target_price_rows=history["history_rows"],
-                    price_coordinate=price_coordinate,
-                )
                 if source_context["status"] != "AVAILABLE":
                     raise PreviewHttpError(
                         409,
@@ -8383,10 +8683,18 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 normalized_points = []
                 for point in points:
                     point = dict(point)
+                    point_capture = point.get("source_capture_id")
                     if (
                         point.get("price_coordinate") != price_coordinate
-                        or _capture_id(point.get("source_capture_id"))
-                        != source_capture_id
+                        or (
+                            point_capture is not None
+                            and _capture_id(point_capture) <= 0
+                        )
+                        or (
+                            point.get("session_date") == target.isoformat()
+                            and point_capture is not None
+                            and _capture_id(point_capture) != source_capture_id
+                        )
                         or point.get("time_role") != "NON_PIT_RETROSPECTIVE"
                     ):
                         raise PreviewHttpError(
@@ -8398,6 +8706,9 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 result["points"] = normalized_points
                 result["price_coordinate"] = price_coordinate
                 result["source_capture_id"] = source_capture_id
+                result["source_capture_ids_by_coordinate"] = source_context.get(
+                    "source_capture_ids_by_coordinate"
+                )
                 if source_change_opt_in:
                     try:
                         membership = read_tdx_sector_symbol_membership(
@@ -8459,14 +8770,6 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         )
                 self._send_json(200, result)
                 return
-            source_context = _baostock_source_context(
-                self.preview_server.state.config,
-                target_session=target,
-                research_cutoff=self.preview_server.state.research_cutoff,
-                source_capture_id=source_capture_id,
-                target_price_rows=history["history_rows"],
-                price_coordinate=price_coordinate,
-            )
             result = research_entry.research_stock_pg_history_preview(
                 symbol=symbol,
                 target_session=target.isoformat(),
@@ -8491,6 +8794,9 @@ class _PreviewHandler(BaseHTTPRequestHandler):
             result["snapshot_identity"] = identity
             result["source_version"] = source_context
             result["source_capture_id"] = source_capture_id
+            result["source_capture_ids_by_coordinate"] = source_context.get(
+                "source_capture_ids_by_coordinate"
+            )
             result["price_coordinate"] = "FORWARD_ADJUSTED"
             result["time_role"] = "NON_PIT_RETROSPECTIVE"
             result["price_coordinates"] = {

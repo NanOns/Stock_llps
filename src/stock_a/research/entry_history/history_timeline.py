@@ -1318,13 +1318,18 @@ def research_stock_pg_history_timeline(
         or any(day not in sessions for day in row_dates)
         or any(
             row.get("source_symbol") != normalized
-            or row.get("source_capture_id") != source_capture_id
+            or type(row.get("source_capture_id")) is not int
+            or row.get("source_capture_id") <= 0
+            or (
+                row.get("session_date") == target
+                and row.get("source_capture_id") != source_capture_id
+            )
             for row in rows
         )
     ):
         raise ResearchEntryError(
             "PG_TIMELINE_HISTORY_INVALID",
-            "轨迹价格行重复、越界或未绑定同一代码及paired捕获。",
+            "轨迹价格行重复、越界、缺合法捕获ID或目标日捕获不一致。",
         )
     rows_by_session = {row["session_date"]: row for row in rows}
     missing = tuple(day for day in sessions if day not in rows_by_session)
@@ -1391,10 +1396,15 @@ def research_stock_pg_history_timeline(
             prefix_missing = tuple(
                 day for day in prefix_sessions if day not in rows_by_session
             )
+            day_capture_id = (
+                int(row["source_capture_id"])
+                if row is not None and row.get("source_capture_id") is not None
+                else source_capture_id
+            )
             preview = research_stock_pg_history_preview(
                 symbol=normalized,
                 target_session=session.isoformat(),
-                source_capture_id=source_capture_id,
+                source_capture_id=day_capture_id,
                 price_coordinate=price_coordinate,
                 session_dates=prefix_sessions,
                 history_rows=prefix_rows,
