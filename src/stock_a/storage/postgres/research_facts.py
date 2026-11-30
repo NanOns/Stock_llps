@@ -345,34 +345,36 @@ def _invalidate_downstream_stats_in_cursor(
     horizon: int | None = None,
     rule_ids: Sequence[str] | None = None,
     invalidate_s2_t1: bool = False,
+    fep_only: bool = False,
 ) -> None:
     """在当前写事务内清除受影响Cohort/S2-T1/FEP统计并失效对应任务完成进度。"""
     affected_cutoffs: set[date] = set()
-    if rule_ids:
-        cursor.execute(
-            """DELETE FROM source_cohort_group_stats
-               WHERE target_session=%s AND rule_id=ANY(%s)""",
-            (target_session, list(rule_ids)),
-        )
-    elif horizon is not None:
-        cursor.execute(
-            """DELETE FROM source_cohort_group_stats
-               WHERE target_session=%s AND horizon=%s""",
-            (target_session, horizon),
-        )
-    else:
-        cursor.execute(
-            """DELETE FROM source_cohort_group_stats
-               WHERE target_session=%s""",
-            (target_session,),
-        )
+    if not fep_only:
+        if rule_ids:
+            cursor.execute(
+                """DELETE FROM source_cohort_group_stats
+                   WHERE target_session=%s AND rule_id=ANY(%s)""",
+                (target_session, list(rule_ids)),
+            )
+        elif horizon is not None:
+            cursor.execute(
+                """DELETE FROM source_cohort_group_stats
+                   WHERE target_session=%s AND horizon=%s""",
+                (target_session, horizon),
+            )
+        else:
+            cursor.execute(
+                """DELETE FROM source_cohort_group_stats
+                   WHERE target_session=%s""",
+                (target_session,),
+            )
 
-    if invalidate_s2_t1:
-        cursor.execute(
-            """DELETE FROM source_s2_t1_cohort_stats
-               WHERE target_session=%s""",
-            (target_session,),
-        )
+        if invalidate_s2_t1:
+            cursor.execute(
+                """DELETE FROM source_s2_t1_cohort_stats
+                   WHERE target_session=%s""",
+                (target_session,),
+            )
 
     fep_filters = ["summary_scope='T0'", "target_session=%s"]
     fep_params: list[Any] = [target_session]
@@ -383,30 +385,33 @@ def _invalidate_downstream_stats_in_cursor(
         fep_filters.append("rule_id=ANY(%s)")
         fep_params.append(list(rule_ids))
     where_fep = " AND ".join(fep_filters)
+    # B1: 0104 单一有效事实后，T0 与 EQUAL_DATE 可能具有不同 research_cutoff，
+    # 且 T0 仅含 condition_code='ALL' 而 EQUAL_DATE 含四个条件，必须按业务分区+区间覆盖关联失效。
     cursor.execute(
         f"""WITH affected_t0 AS (
                 SELECT id, research_cutoff, rule_id, rule_version, profile_family,
                        calendar_revision, path_rule_version, source_time_quality,
-                       parser_contract, lane, horizon, group_code, metric_code, condition_code
+                       parser_contract, lane, horizon
                 FROM source_fep_baseline_facts
                 WHERE {where_fep}
+            ), affected_t0_partitions AS (
+                SELECT DISTINCT rule_id, rule_version, profile_family,
+                       calendar_revision, path_rule_version, source_time_quality,
+                       parser_contract, lane, horizon
+                FROM affected_t0
             ), affected_all AS (
                 SELECT id, research_cutoff FROM affected_t0
                 UNION
                 SELECT f.id, f.research_cutoff
                 FROM source_fep_baseline_facts f
-                JOIN affected_t0 t0
-                  ON f.research_cutoff=t0.research_cutoff
-                 AND f.rule_id=t0.rule_id AND f.rule_version=t0.rule_version
+                JOIN affected_t0_partitions t0
+                  ON f.rule_id=t0.rule_id AND f.rule_version=t0.rule_version
                  AND f.profile_family=t0.profile_family
                  AND f.calendar_revision=t0.calendar_revision
                  AND f.path_rule_version=t0.path_rule_version
                  AND f.source_time_quality=t0.source_time_quality
                  AND f.parser_contract=t0.parser_contract
                  AND f.lane=t0.lane AND f.horizon=t0.horizon
-                 AND f.group_code=t0.group_code
-                 AND f.metric_code=t0.metric_code
-                 AND f.condition_code=t0.condition_code
                 WHERE f.summary_scope='EQUAL_DATE'
                   AND f.source_capture_id IS NULL
                   AND f.period_start_session<=%s
@@ -421,20 +426,21 @@ def _invalidate_downstream_stats_in_cursor(
     affected_cutoffs.update(row[0] for row in cursor.fetchall() if row[0] is not None)
 
     invalidated_job_ids: set[Any] = set()
-    cursor.execute(
-        """UPDATE stock.data_job_progress
-           SET status='NOT_COMPUTED', completed_units=0, expected_rows=NULL,
-               verified_rows=NULL, inserted_rows=0, updated_rows=0,
-               quality_status=NULL, error_code='DERIVED_RESULT_CLEARED',
-               error_message='上游Forward或规则事实已修订，对应Cohort统计失效。',
-               updated_at=clock_timestamp(), completed_at=NULL, verified_at=NULL
-           WHERE target_session=%s
-             AND business_table='stock.source_cohort_group_stats'
-             AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-           RETURNING job_id""",
-        (target_session,),
-    )
-    invalidated_job_ids.update(row[0] for row in cursor.fetchall())
+    if not fep_only:
+        cursor.execute(
+            """UPDATE stock.data_job_progress
+               SET status='NOT_COMPUTED', completed_units=0, expected_rows=NULL,
+                   verified_rows=NULL, inserted_rows=0, updated_rows=0,
+                   quality_status=NULL, error_code='DERIVED_RESULT_CLEARED',
+                   error_message='上游Forward或规则事实已修订，对应Cohort统计失效。',
+                   updated_at=clock_timestamp(), completed_at=NULL, verified_at=NULL
+               WHERE target_session=%s
+                 AND business_table='stock.source_cohort_group_stats'
+                 AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+               RETURNING job_id""",
+            (target_session,),
+        )
+        invalidated_job_ids.update(row[0] for row in cursor.fetchall())
 
     if affected_cutoffs:
         cursor.execute(

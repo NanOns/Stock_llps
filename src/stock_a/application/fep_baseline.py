@@ -634,6 +634,9 @@ def prepare_fep_baseline(
         rule_ids=rule_ids,
         horizons=horizons,
         lanes=lanes,
+        requested_target_sessions=(
+            tuple(sorted(set(target_sessions))) if target_sessions is not None else None
+        ),
     )
 
 
@@ -645,9 +648,19 @@ def _prepare_fep_from_contexts(
     rule_ids: tuple[str, ...],
     horizons: tuple[int, ...],
     lanes: tuple[str, ...],
+    requested_target_sessions: tuple[date, ...] | None = None,
 ) -> dict[str, Any]:
     """按已读取的同一事实快照计算FEP，供常规生产及受控纠错复用。"""
     if not contexts:
+        missing_contexts = (
+            [
+                {"target_session": day.isoformat(), "rule_id": rule}
+                for day in requested_target_sessions
+                for rule in rule_ids
+            ]
+            if requested_target_sessions is not None
+            else []
+        )
         return {
             "status": "NOT_COMPUTED",
             "reason_codes": ["FEP_SOURCE_RULE_FACTS_NOT_SAVED"],
@@ -656,6 +669,14 @@ def _prepare_fep_from_contexts(
             "rule_ids": list(rule_ids),
             "horizons": list(horizons),
             "lanes": list(lanes),
+            "requested_target_sessions": (
+                [day.isoformat() for day in requested_target_sessions]
+                if requested_target_sessions is not None
+                else []
+            ),
+            "missing_contexts": missing_contexts,
+            "incomplete_horizons": [],
+            "request_scope_complete": False,
             "input_date_count": 0,
             "typed_row_count": 0,
             "capability": "DESCRIPTIVE_ONLY",
@@ -907,13 +928,57 @@ def _prepare_fep_from_contexts(
 
     if not typed_rows:
         raise ValueError("FEP没有形成可持久化的目标分区")
+    produced_pairs = {
+        (context["target_session"], context["rule_id"]) for context in contexts
+    }
+    missing_contexts: list[dict[str, str]] = []
+    if requested_target_sessions is not None:
+        for req_day in requested_target_sessions:
+            for req_rule in rule_ids:
+                if (req_day, req_rule) not in produced_pairs:
+                    missing_contexts.append(
+                        {"target_session": req_day.isoformat(), "rule_id": req_rule}
+                    )
+    else:
+        observed_days = sorted({context["target_session"] for context in contexts})
+        for obs_day in observed_days:
+            for req_rule in rule_ids:
+                if (obs_day, req_rule) not in produced_pairs:
+                    missing_contexts.append(
+                        {"target_session": obs_day.isoformat(), "rule_id": req_rule}
+                    )
+    incomplete_horizons: list[dict[str, Any]] = []
+    for item in coverage:
+        for h_key, h_info in item.get("horizons", {}).items():
+            if h_info.get("status") == "INCOMPLETE":
+                incomplete_horizons.append(
+                    {
+                        "target_session": item["target_session"],
+                        "horizon": int(h_key),
+                    }
+                )
+    request_scope_complete = (not missing_contexts) and (not incomplete_horizons)
+    reason_codes: list[str] = []
+    if missing_contexts:
+        reason_codes.append("FEP_REQUEST_SCOPE_CONTEXTS_MISSING")
+    if incomplete_horizons:
+        reason_codes.append("FEP_UPSTREAM_FORWARD_INCOMPLETE")
     return {
-        "status": "PREPARED",
+        "status": "PREPARED" if request_scope_complete else "PARTIAL_PREPARED",
+        "reason_codes": reason_codes,
         "research_cutoff": research_cutoff.isoformat(),
         "source_capture_id": source_capture_id,
         "rule_ids": list(rule_ids),
         "horizons": list(horizons),
         "lanes": list(lanes),
+        "requested_target_sessions": (
+            [day.isoformat() for day in requested_target_sessions]
+            if requested_target_sessions is not None
+            else sorted({context["target_session"].isoformat() for context in contexts})
+        ),
+        "missing_contexts": missing_contexts,
+        "incomplete_horizons": incomplete_horizons,
+        "request_scope_complete": request_scope_complete,
         "input_date_count": len(contexts),
         "typed_row_count": len(typed_rows),
         "capability": "DESCRIPTIVE_ONLY",
@@ -949,7 +1014,12 @@ def produce_fep_baseline(
     write_result = persist_fep_baseline_rows(
         config, prepared["typed_rows"], allow_statistical_restatement=True
     )
+    final_status = (
+        "PERSISTED"
+        if prepared.get("request_scope_complete", True)
+        else "PARTIAL_PERSISTED"
+    )
     return {key: value for key, value in prepared.items() if key != "typed_rows"} | {
-        "status": "PERSISTED",
+        "status": final_status,
         "write": write_result,
     }

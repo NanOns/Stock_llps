@@ -3619,20 +3619,102 @@ class DataJobCoordinator:
                             else None
                         ),
                     )
+        if (
+            request["operation"] == "FILL_MISSING"
+            and "BAOSTOCK_MARKET_INDICES" in request["source_modules"]
+        ):
+            idx_units = [
+                u
+                for u in plan["stage_units"]
+                if u.get("stage_code") == "SOURCE_BAOSTOCK_MARKET_INDICES"
+                and u.get("status") == "NOT_STARTED"
+            ]
+            if idx_units:
+                from stock_a.storage.postgres import source_raw as _sr_idx
+
+                with _sr_idx._transaction(
+                    self.config, write=False, statement_timeout_ms=5000
+                ) as (_, _icur, _):
+                    for u in idx_units:
+                        t_day = u["target_session"]
+                        _icur.execute(
+                            """SELECT count(*) FROM stock.source_market_index_daily
+                               WHERE session_date=%s""",
+                            (t_day,),
+                        )
+                        has_rows = int(_icur.fetchone()[0]) > 0
+                        if has_rows:
+                            _icur.execute(
+                                """SELECT 1 FROM stock.data_job_progress
+                                   WHERE stage_code='SOURCE_BAOSTOCK_MARKET_INDICES'
+                                     AND target_session=%s
+                                     AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                                   LIMIT 1""",
+                                (t_day,),
+                            )
+                            if _icur.fetchone() is not None:
+                                u["status"] = "NO_CHANGE"
+        if (
+            request["operation"] == "FILL_MISSING"
+            and "BAOSTOCK_PRICES" in request["source_modules"]
+        ):
+            price_units = [
+                u
+                for u in plan["stage_units"]
+                if u.get("stage_code") == "SOURCE_BAOSTOCK_PRICES"
+                and u.get("status") == "NOT_STARTED"
+            ]
+            if price_units:
+                from stock_a.storage.postgres import source_raw as _sr_px
+
+                raw_days_needed = [
+                    date.fromisoformat(d) if isinstance(d, str) else d
+                    for d in (
+                        plan.get("raw_history_sessions") or plan.get("raw_window") or ()
+                    )
+                ]
+                with _sr_px._transaction(
+                    self.config, write=False, statement_timeout_ms=5000
+                ) as (_, _pcur, _):
+                    window_complete = True
+                    if raw_days_needed:
+                        _pcur.execute(
+                            """SELECT count(DISTINCT session_date)
+                               FROM stock.source_raw_daily
+                               WHERE session_date=ANY(%s::date[])
+                                 AND bar_status IS NOT NULL
+                                 AND qfq_bar_status IS NOT NULL
+                                 AND raw_source_capture_id IS NOT NULL
+                                 AND qfq_source_capture_id IS NOT NULL""",
+                            (raw_days_needed,),
+                        )
+                        window_complete = int(_pcur.fetchone()[0]) == len(
+                            set(raw_days_needed)
+                        )
+                    if window_complete:
+                        for u in price_units:
+                            t_day = u["target_session"]
+                            _pcur.execute(
+                                """SELECT 1 FROM stock.data_job_progress
+                                   WHERE stage_code='SOURCE_BAOSTOCK_PRICES'
+                                     AND target_session=%s
+                                     AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                                   LIMIT 1""",
+                                (t_day,),
+                            )
+                            if _pcur.fetchone() is not None:
+                                u["status"] = "NO_CHANGE"
         if "FEP_BASELINE" in request["selected_modules"]:
             fep_days = plan.get("module_output_sessions", {}).get("FEP_BASELINE", ())
             if fep_days:
                 fep_target_dates = tuple(date.fromisoformat(d) for d in fep_days)
                 fep_status = "NOT_STARTED"
                 if request["operation"] == "FILL_MISSING":
-                    from stock_a.application.fep_baseline import prepare_fep_baseline
+                    # C1: 计划阶段严禁调用 prepare_fep_baseline 重算完整统计，
+                    # 统一复用轻量只读完整性核验 inspect_fep_baseline_scope_completeness。
                     from stock_a.storage.postgres.fep_baseline import (
-                        _COLUMNS as _FEP_COLS,
-                        _TABLE as _FEP_TABLE,
-                        _fep_business_key,
-                        _row_values as _fep_row_values,
+                        inspect_fep_baseline_scope_completeness,
                     )
-                    from stock_a.storage.postgres import source_raw as _sr_fep
 
                     fep_rules = (
                         "LAUNCH_CONFIRM",
@@ -3643,76 +3725,15 @@ class DataJobCoordinator:
                     )
                     fep_horizons = (1, 3, 5)
                     try:
-                        prepared_check = prepare_fep_baseline(
+                        scope_check = inspect_fep_baseline_scope_completeness(
                             self.config,
                             research_cutoff=date.fromisoformat(plan["research_cutoff"]),
-                            source_capture_id=None,
+                            target_sessions=fep_target_dates,
                             rule_ids=fep_rules,
                             horizons=fep_horizons,
-                            target_sessions=fep_target_dates,
                         )
-                        if prepared_check.get(
-                            "status"
-                        ) == "PREPARED" and prepared_check.get("typed_rows"):
-                            expected_map = {
-                                _fep_business_key(_fep_row_values(r)): _fep_row_values(
-                                    r
-                                )
-                                for r in prepared_check["typed_rows"]
-                            }
-                            t0_set = sorted(
-                                {
-                                    r["target_session"]
-                                    for r in prepared_check["typed_rows"]
-                                    if r.get("summary_scope") == "T0"
-                                    and r.get("target_session") is not None
-                                }
-                            )
-                            eq_set = sorted(
-                                {
-                                    (r["period_start_session"], r["period_end_session"])
-                                    for r in prepared_check["typed_rows"]
-                                    if r.get("summary_scope") == "EQUAL_DATE"
-                                }
-                            )
-                            with _sr_fep._transaction(
-                                self.config, write=False, statement_timeout_ms=10000
-                            ) as (_, _fcur, _):
-                                existing_rows: list[tuple[Any, ...]] = []
-                                if t0_set:
-                                    _fcur.execute(
-                                        f"""SELECT {",".join(_FEP_COLS)} FROM {_FEP_TABLE}
-                                            WHERE summary_scope='T0'
-                                              AND target_session=ANY(%s::date[])
-                                              AND rule_id=ANY(%s) AND horizon=ANY(%s)""",
-                                        (t0_set, list(fep_rules), list(fep_horizons)),
-                                    )
-                                    existing_rows.extend(_fcur.fetchall())
-                                if eq_set:
-                                    _fcur.execute(
-                                        f"""SELECT {",".join(_FEP_COLS)} FROM {_FEP_TABLE}
-                                            WHERE summary_scope='EQUAL_DATE'
-                                              AND (period_start_session, period_end_session) IN (
-                                                  SELECT * FROM unnest(%s::date[], %s::date[])
-                                              )
-                                              AND rule_id=ANY(%s) AND horizon=ANY(%s)""",
-                                        (
-                                            [p[0] for p in eq_set],
-                                            [p[1] for p in eq_set],
-                                            list(fep_rules),
-                                            list(fep_horizons),
-                                        ),
-                                    )
-                                    existing_rows.extend(_fcur.fetchall())
-                            existing_map = {
-                                _fep_business_key(tuple(r)): tuple(r)
-                                for r in existing_rows
-                            }
-                            if len(expected_map) > 0 and all(
-                                existing_map.get(k) == v
-                                for k, v in expected_map.items()
-                            ):
-                                fep_status = "NO_CHANGE"
+                        if scope_check.get("is_complete"):
+                            fep_status = "NO_CHANGE"
                     except Exception:  # noqa: BLE001 - 上游未就绪或冲突时交由执行阶段按真实依赖处理。
                         fep_status = "NOT_STARTED"
                 _unit(
@@ -7672,7 +7693,7 @@ def _execute_shared_production_chain_impl(
             )
         code, message = incomplete_stage_errors[0]
         raise DataJobError(code, message, status=409)
-    elif base_modules or research_modules:
+    elif source_capture_id is None and (base_modules or research_modules):
         capture_inputs = plan.get("price_capture_inputs", ())
         capture_ids = {
             item.get("source_capture_id")
@@ -11809,37 +11830,52 @@ def _execute_shared_production_chain_impl(
                     if isinstance(write_result, Mapping)
                     else None
                 )
-                with _sr_fep_exec._transaction(
-                    config, write=False, statement_timeout_ms=10000
-                ) as (_, _fcur_rb, _):
-                    if fep_target_sessions:
-                        _fcur_rb.execute(
-                            """SELECT count(*) FROM stock.source_fep_baseline_facts
-                               WHERE rule_id=ANY(%s) AND horizon=ANY(%s)
-                                 AND (
-                                     (summary_scope='T0' AND target_session=ANY(%s::date[]))
-                                     OR (
-                                         summary_scope='EQUAL_DATE'
-                                         AND period_start_session>=%s
-                                         AND period_end_session<=%s
-                                     )
-                                 )""",
-                            (
-                                list(fep_rule_ids),
-                                list(fep_horizons),
-                                list(fep_target_sessions),
-                                min(fep_target_sessions),
-                                max(fep_target_sessions),
-                            ),
+                # A2: 统一复用独立只读范围完整性核验，禁止仅以 actual_rows >= verified_rows 判定完成。
+                from stock_a.storage.postgres.fep_baseline import (
+                    inspect_fep_baseline_scope_completeness,
+                )
+
+                readback_sessions = (
+                    fep_target_sessions
+                    if fep_target_sessions
+                    else tuple(
+                        date.fromisoformat(d)
+                        for d in res.get("requested_target_sessions", ())
+                    )
+                )
+                scope_check = inspect_fep_baseline_scope_completeness(
+                    config,
+                    research_cutoff=cutoff,
+                    target_sessions=readback_sessions,
+                    rule_ids=fep_rule_ids,
+                    horizons=fep_horizons,
+                )
+                actual_rows = int(scope_check.get("existing_row_count", 0) or 0)
+                if not res.get("request_scope_complete", True) or not scope_check.get(
+                    "is_complete", False
+                ):
+                    missing_ctx = res.get("missing_contexts") or scope_check.get(
+                        "missing_upstream_contexts", []
+                    )
+                    missing_t0 = scope_check.get("missing_t0_scopes", [])
+                    missing_eq = scope_check.get("missing_equal_date_scopes", [])
+                    detail_parts = []
+                    if missing_ctx:
+                        detail_parts.append(f"缺失上游上下文{len(missing_ctx)}项")
+                    if missing_t0:
+                        detail_parts.append(f"缺失T0统计范围{len(missing_t0)}项")
+                    if missing_eq:
+                        detail_parts.append(f"缺失区间汇总{len(missing_eq)}项")
+                    if scope_check.get("reason_codes"):
+                        detail_parts.append(
+                            "原因=" + ",".join(scope_check["reason_codes"])
                         )
-                    else:
-                        _fcur_rb.execute(
-                            """SELECT count(*) FROM stock.source_fep_baseline_facts
-                               WHERE rule_id=ANY(%s) AND horizon=ANY(%s)
-                                 AND research_cutoff<=%s""",
-                            (list(fep_rule_ids), list(fep_horizons), cutoff),
-                        )
-                    actual_rows = int(_fcur_rb.fetchone()[0])
+                    raise DataJobError(
+                        "FEP_BASELINE_SCOPE_INCOMPLETE",
+                        "FEP条件基线已保存合法部分结果，但完整请求范围未闭合："
+                        + ("；".join(detail_parts) if detail_parts else "存在缺失范围"),
+                        status=409,
+                    )
                 for unit in fep_units:
                     if actual_rows <= 0:
                         raise DataJobError(
@@ -11867,6 +11903,7 @@ def _execute_shared_production_chain_impl(
                         no_change=(inserted_rows == 0 and restated_rows == 0),
                         producer_version=RULE_VERSION,
                         calendar_revision=cal_revision,
+                        followup_target_sessions=readback_sessions,
                     )
                     resolved_unit_keys.add(unit_key(unit))
             except Exception as error:  # noqa: BLE001

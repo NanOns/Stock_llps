@@ -359,6 +359,13 @@ def _persist_market_breadth_once(
                     day,
                 )
                 parent_id = cursor.fetchone()[0]
+                from stock_a.storage.postgres.research_facts import (
+                    _invalidate_downstream_stats_in_cursor,
+                )
+
+                _invalidate_downstream_stats_in_cursor(
+                    cursor, target_session=target_session, fep_only=True
+                )
             else:
                 _insert_rows(
                     cursor, _DAY_TABLE, _DAY_COLUMNS, ("target_session",), [day]

@@ -2131,29 +2131,28 @@ def _forward_path_cleanup_details(
                SELECT id, research_cutoff, target_session,
                       rule_id, rule_version, profile_family,
                       calendar_revision, path_rule_version,
-                      source_time_quality, parser_contract, lane, horizon,
-                      group_code, metric_code, condition_code
+                      source_time_quality, parser_contract, lane, horizon
                FROM stock.source_fep_baseline_facts
                WHERE summary_scope='T0'
                  AND target_session=ANY(%s::date[])
-                 AND research_cutoff<=%s
+           ), affected_t0_fep_partitions AS (
+               SELECT DISTINCT target_session, rule_id, rule_version, profile_family,
+                      calendar_revision, path_rule_version,
+                      source_time_quality, parser_contract, lane, horizon
+               FROM affected_t0_fep
            ), affected_fep AS (
                SELECT id, research_cutoff FROM affected_t0_fep
                UNION
                SELECT DISTINCT f.id, f.research_cutoff
                FROM stock.source_fep_baseline_facts f
-               JOIN affected_t0_fep t0
-                 ON f.research_cutoff=t0.research_cutoff
-                AND f.rule_id=t0.rule_id AND f.rule_version=t0.rule_version
+               JOIN affected_t0_fep_partitions t0
+                 ON f.rule_id=t0.rule_id AND f.rule_version=t0.rule_version
                 AND f.profile_family=t0.profile_family
                 AND f.calendar_revision=t0.calendar_revision
                 AND f.path_rule_version=t0.path_rule_version
                 AND f.source_time_quality=t0.source_time_quality
                 AND f.parser_contract=t0.parser_contract
                 AND f.lane=t0.lane AND f.horizon=t0.horizon
-                AND f.group_code=t0.group_code
-                AND f.metric_code=t0.metric_code
-                AND f.condition_code=t0.condition_code
                WHERE f.summary_scope='EQUAL_DATE'
                  AND f.source_capture_id IS NULL
                  AND f.period_start_session<=t0.target_session
@@ -2175,7 +2174,7 @@ def _forward_path_cleanup_details(
                        FROM affected_fep_progress_sessions),ARRAY[]::date[]),
              COALESCE((SELECT array_agg(id ORDER BY id)
                        FROM affected_fep),ARRAY[]::bigint[])""",
-        (selected, cutoff, selected, cutoff, selected, cutoff),
+        (selected, cutoff, selected, cutoff, selected),
     )
     row = cursor.fetchone()
     dep_rows: dict[str, int] = {}
@@ -2250,30 +2249,30 @@ def _cross_section_cleanup_details(
                SELECT DISTINCT f.id,f.research_cutoff,f.target_session,
                       f.rule_id,f.rule_version,f.profile_family,
                       f.calendar_revision,f.path_rule_version,
-                      f.source_time_quality,f.parser_contract,f.lane,f.horizon,
-                      f.group_code,f.metric_code,f.condition_code
+                      f.source_time_quality,f.parser_contract,f.lane,f.horizon
                FROM stock.source_fep_baseline_facts f
                JOIN root_rules r
                  ON f.target_session=r.target_session
                 AND f.rule_id=r.rule_id
-               WHERE f.summary_scope='T0' AND f.research_cutoff<=%s
+               WHERE f.summary_scope='T0' AND f.research_cutoff IS NOT NULL
+            ), affected_t0_fep_partitions AS (
+               SELECT DISTINCT target_session, rule_id, rule_version, profile_family,
+                      calendar_revision, path_rule_version,
+                      source_time_quality, parser_contract, lane, horizon
+               FROM affected_t0_fep
             ), affected_fep_baselines AS (
                SELECT id,research_cutoff FROM affected_t0_fep
                UNION
                SELECT DISTINCT f.id,f.research_cutoff
                FROM stock.source_fep_baseline_facts f
-               JOIN affected_t0_fep t0
-                 ON f.research_cutoff=t0.research_cutoff
-                AND f.rule_id=t0.rule_id AND f.rule_version=t0.rule_version
+               JOIN affected_t0_fep_partitions t0
+                 ON f.rule_id=t0.rule_id AND f.rule_version=t0.rule_version
                 AND f.profile_family=t0.profile_family
                 AND f.calendar_revision=t0.calendar_revision
                 AND f.path_rule_version=t0.path_rule_version
                 AND f.source_time_quality=t0.source_time_quality
                 AND f.parser_contract=t0.parser_contract
                 AND f.lane=t0.lane AND f.horizon=t0.horizon
-                AND f.group_code=t0.group_code
-                AND f.metric_code=t0.metric_code
-                AND f.condition_code=t0.condition_code
                WHERE f.summary_scope='EQUAL_DATE'
                  AND f.source_capture_id IS NULL
                  AND f.period_start_session<=t0.target_session
@@ -2405,7 +2404,6 @@ def _cross_section_cleanup_details(
         (
             list(selected),
             _D1_PRODUCER_VERSION_7,
-            cutoff,
             cutoff,
             cutoff,
             list(selected),
@@ -5841,6 +5839,14 @@ def clear_derived_module(
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_market_breadth_days"
                 ] += cursor.rowcount
+                if cursor.rowcount > 0:
+                    from stock_a.storage.postgres.research_facts import (
+                        _invalidate_downstream_stats_in_cursor,
+                    )
+
+                    _invalidate_downstream_stats_in_cursor(
+                        cursor, target_session=target_session, fep_only=True
+                    )
                 cursor.execute(
                     """DELETE FROM stock.r03_formal_market_breadth_facts
                        WHERE trade_date=%s""",
@@ -11371,8 +11377,31 @@ def read_business_table_count(
         ),
         "stock.source_fep_baseline_facts": (
             """SELECT count(*) FROM stock.source_fep_baseline_facts
-               WHERE research_cutoff=%s""",
-            lambda: (effective_cutoff,),
+               WHERE (
+                   %s=true AND (
+                       (summary_scope='T0' AND target_session=ANY(%s::date[]))
+                       OR (
+                           summary_scope='EQUAL_DATE'
+                           AND source_capture_id IS NULL
+                           AND period_start_session=%s
+                           AND period_end_session=%s
+                       )
+                   )
+               ) OR (
+                   %s=false AND research_cutoff=%s
+               )""",
+            lambda: (
+                bool(followup_target_sessions),
+                list(followup_target_sessions or ()),
+                min(followup_target_sessions)
+                if followup_target_sessions
+                else target_session,
+                max(followup_target_sessions)
+                if followup_target_sessions
+                else target_session,
+                bool(followup_target_sessions),
+                effective_cutoff,
+            ),
         ),
         "stock.source_research_observation_segment_days": (
             """SELECT count(*) FROM stock.source_research_observation_segment_days
@@ -13902,6 +13931,23 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         horizon=int(fwd_h),
                         invalidate_s2_t1=(int(fwd_h) == 1),
                     )
+
+        # B1: 若 Raw 变化实际删除了市场宽度、规则评价或研究登记，确保对应日期的 FEP T0 及覆盖 EQUAL_DATE 一并失效
+        fep_upstream_invalidated_days: set[date] = set()
+        for up_tbl in (
+            "stock.source_market_breadth_days",
+            "stock.source_rule_evaluations",
+            "stock.source_research_enrollments",
+        ):
+            fep_upstream_invalidated_days.update(
+                affected_by_table_sessions.get(up_tbl, set())
+            )
+        for up_day in sorted(fep_upstream_invalidated_days):
+            _invalidate_downstream_stats_in_cursor(
+                cursor,
+                target_session=up_day,
+                fep_only=True,
+            )
 
         r03_versions: list[tuple[str, list[dict[str, Any]]]] = []
         if prof_list:

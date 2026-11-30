@@ -687,23 +687,57 @@ def persist_fep_baseline_rows(
             raise ResearchFactConflict("FEP已存范围存在重复业务键；事务已回滚")
         restated = 0
         protected_mature = 0
+        not_due_count_index = _COLUMNS.index("not_due_count")
+        not_due_date_count_index = _COLUMNS.index("not_due_date_count")
+        valid_date_count_index = _COLUMNS.index("valid_date_count")
+        target_session_index = _COLUMNS.index("target_session")
+        rule_id_index = _COLUMNS.index("rule_id")
+        rule_version_index = _COLUMNS.index("rule_version")
+        profile_family_index = _COLUMNS.index("profile_family")
+        calendar_revision_index = _COLUMNS.index("calendar_revision")
+        path_rule_version_index = _COLUMNS.index("path_rule_version")
+        source_time_quality_index = _COLUMNS.index("source_time_quality")
+        parser_contract_index = _COLUMNS.index("parser_contract")
+        lane_index = _COLUMNS.index("lane")
+        horizon_index = _COLUMNS.index("horizon")
+        restated_t0_partitions: set[tuple[Any, ...]] = set()
+        t0_semantic_indexes = tuple(
+            i for i, col in enumerate(_COLUMNS) if col != "research_cutoff"
+        )
         for key, expected in expected_by_key.items():
             actual = stored_by_key.get(key)
             if actual is None:
                 raise ResearchFactConflict("FEP业务键写入后未读回")
             if actual == expected:
                 continue
-            # 保护已成熟事实不被较早 research_cutoff 覆盖为 NOT_DUE
-            if (
-                expected[summary_scope_index] == "T0"
-                and actual[cutoff_index] is not None
+            # B3: 保护已成熟 T0 及 EQUAL_DATE 事实不被较早 research_cutoff 降级或覆盖
+            is_earlier_cutoff = (
+                actual[cutoff_index] is not None
                 and expected[cutoff_index] is not None
                 and actual[cutoff_index] > expected[cutoff_index]
-                and expected[status_index] == "NOT_DUE"
-                and actual[status_index] != "NOT_DUE"
-            ):
-                protected_mature += 1
-                continue
+            )
+            if is_earlier_cutoff:
+                if expected[summary_scope_index] == "T0" and (
+                    (
+                        expected[status_index] == "NOT_DUE"
+                        and actual[status_index] != "NOT_DUE"
+                    )
+                    or int(expected[not_due_count_index] or 0)
+                    > int(actual[not_due_count_index] or 0)
+                ):
+                    protected_mature += 1
+                    continue
+                if expected[summary_scope_index] == "EQUAL_DATE" and (
+                    int(expected[not_due_date_count_index] or 0)
+                    > int(actual[not_due_date_count_index] or 0)
+                    or (
+                        int(expected[not_due_date_count_index] or 0) > 0
+                        and int(expected[valid_date_count_index] or 0)
+                        < int(actual[valid_date_count_index] or 0)
+                    )
+                ):
+                    protected_mature += 1
+                    continue
             if not allow_statistical_restatement:
                 raise ResearchFactConflict(
                     "同一FEP业务键的已存typed内容不同；事务已回滚"
@@ -724,20 +758,138 @@ def persist_fep_baseline_rows(
             if cursor.rowcount != 1:
                 raise ResearchFactConflict("FEP同键定点修订未更新唯一业务行")
             restated += 1
+            if expected[summary_scope_index] == "T0" and any(
+                actual[idx] != expected[idx] for idx in t0_semantic_indexes
+            ):
+                restated_t0_partitions.add(
+                    (
+                        expected[target_session_index],
+                        expected[rule_id_index],
+                        expected[rule_version_index],
+                        expected[profile_family_index],
+                        expected[calendar_revision_index],
+                        expected[path_rule_version_index],
+                        expected[source_time_quality_index],
+                        expected[parser_contract_index],
+                        expected[lane_index],
+                        expected[horizon_index],
+                    )
+                )
+        # B2: 若单日 T0 发生真实数值修订，事务内同步失效覆盖该日但未在本次批次重算的其他旧 EQUAL_DATE 汇总
+        invalidated_stale_equal_count = 0
+        invalidated_equal_cutoffs: set[date] = set()
+        if restated_t0_partitions:
+            batch_equal_periods = set(equal_periods)
+            for (
+                t0_day,
+                r_id,
+                r_ver,
+                p_fam,
+                c_rev,
+                p_ver,
+                stq,
+                p_ctr,
+                ln,
+                hrz,
+            ) in sorted(restated_t0_partitions):
+                if batch_equal_periods:
+                    cursor.execute(
+                        f"""DELETE FROM {_TABLE}
+                            WHERE summary_scope='EQUAL_DATE'
+                              AND source_capture_id IS NULL
+                              AND rule_id=%s AND rule_version=%s
+                              AND profile_family=%s AND calendar_revision=%s
+                              AND path_rule_version=%s AND source_time_quality=%s
+                              AND parser_contract=%s AND lane=%s AND horizon=%s
+                              AND period_start_session<=%s AND %s<=period_end_session
+                              AND NOT (
+                                  (period_start_session, period_end_session) IN (
+                                      SELECT * FROM unnest(%s::date[], %s::date[])
+                                  )
+                              )
+                            RETURNING research_cutoff""",
+                        (
+                            r_id,
+                            r_ver,
+                            p_fam,
+                            c_rev,
+                            p_ver,
+                            stq,
+                            p_ctr,
+                            ln,
+                            hrz,
+                            t0_day,
+                            t0_day,
+                            [p[0] for p in batch_equal_periods],
+                            [p[1] for p in batch_equal_periods],
+                        ),
+                    )
+                else:
+                    cursor.execute(
+                        f"""DELETE FROM {_TABLE}
+                            WHERE summary_scope='EQUAL_DATE'
+                              AND source_capture_id IS NULL
+                              AND rule_id=%s AND rule_version=%s
+                              AND profile_family=%s AND calendar_revision=%s
+                              AND path_rule_version=%s AND source_time_quality=%s
+                              AND parser_contract=%s AND lane=%s AND horizon=%s
+                              AND period_start_session<=%s AND %s<=period_end_session
+                            RETURNING research_cutoff""",
+                        (
+                            r_id,
+                            r_ver,
+                            p_fam,
+                            c_rev,
+                            p_ver,
+                            stq,
+                            p_ctr,
+                            ln,
+                            hrz,
+                            t0_day,
+                            t0_day,
+                        ),
+                    )
+                deleted_cutoffs = cursor.fetchall()
+                invalidated_stale_equal_count += len(deleted_cutoffs)
+                invalidated_equal_cutoffs.update(
+                    row[0] for row in deleted_cutoffs if row[0] is not None
+                )
+        if invalidated_equal_cutoffs:
+            cursor.execute(
+                """UPDATE stock.data_job_progress p
+                   SET status='NOT_COMPUTED', completed_units=0, expected_rows=NULL,
+                       verified_rows=NULL, inserted_rows=0, updated_rows=0,
+                       quality_status=NULL, error_code='DERIVED_RESULT_CLEARED',
+                       error_message='单日FEP统计已修订，覆盖该日的旧区间汇总已失效。',
+                       updated_at=clock_timestamp(), completed_at=NULL, verified_at=NULL
+                   FROM stock.data_jobs j
+                   WHERE p.job_id=j.job_id
+                     AND p.business_table='stock.source_fep_baseline_facts'
+                     AND j.research_cutoff=ANY(%s)
+                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')""",
+                (sorted(invalidated_equal_cutoffs),),
+            )
     return {
         "inserted_row_count": inserted,
         "verified_row_count": len(expected_by_key),
         "restated_row_count": restated,
         "protected_mature_count": protected_mature,
+        "invalidated_stale_equal_date_count": invalidated_stale_equal_count,
         "status": "PERSISTED_AND_IDEMPOTENT",
         "database_write_attempted": True,
         "transaction": "SERIALIZABLE_SINGLE_BATCH",
     }
 
 
-def _validate_fep_baseline_closure(rows: list[tuple[Any, ...]]) -> list[str]:
-    """证明每个T0三组、比较行及四个条件日期分区都完整且唯一。"""
+def _validate_fep_baseline_closure(
+    rows: list[tuple[Any, ...]],
+    *,
+    require_equal_date: bool = True,
+) -> list[str]:
+    """证明每个T0三组、比较行及（在跨日模式下）四个条件日期分区都完整且唯一。"""
     reasons = []
+    if not rows:
+        return ["FEP_READER_T0_ROWS_MISSING"]
     keys = [_fep_business_key(tuple(row)) for row in rows]
     if len(keys) != len(set(keys)):
         reasons.append("FEP_READER_DUPLICATE_BUSINESS_SCOPE")
@@ -896,40 +1048,41 @@ def _validate_fep_baseline_closure(rows: list[tuple[Any, ...]]) -> list[str]:
         if by_scope.get(("MATCH_VS_NO_MATCH", "RAW_CLOSE_RETURN", "ALL")) is None:
             reasons.append("FEP_READER_T0_COMPARISON_MISSING")
 
-    expected_conditions = {
-        ("MATCH_VS_NO_MATCH", "RAW_CLOSE_RETURN", condition)
-        for condition in (
-            "ALL",
-            "B_FIXED_POSITIVE",
-            "B_FIXED_NON_POSITIVE",
-            "B_FIXED_UNKNOWN",
-        )
-    }
-    equal_scopes = [
-        (
-            row[index["group_code"]],
-            row[index["metric_code"]],
-            row[index["condition_code"]],
-        )
-        for row in equal_rows
-    ]
-    if (
-        len(equal_scopes) != len(set(equal_scopes))
-        or set(equal_scopes) != expected_conditions
-    ):
-        reasons.append("FEP_READER_EQUAL_DATE_CONDITIONS_INCOMPLETE")
-    if equal_rows:
-        expected_start = min(targets) if targets else None
-        expected_end = max(targets) if targets else None
-        requested = len(targets)
-        for row in equal_rows:
-            if (
-                row[index["period_start_session"]] != expected_start
-                or row[index["period_end_session"]] != expected_end
-                or row[index["requested_date_count"]] != requested
-            ):
-                reasons.append("FEP_READER_EQUAL_DATE_RANGE_MISMATCH")
-                break
+    if require_equal_date:
+        expected_conditions = {
+            ("MATCH_VS_NO_MATCH", "RAW_CLOSE_RETURN", condition)
+            for condition in (
+                "ALL",
+                "B_FIXED_POSITIVE",
+                "B_FIXED_NON_POSITIVE",
+                "B_FIXED_UNKNOWN",
+            )
+        }
+        equal_scopes = [
+            (
+                row[index["group_code"]],
+                row[index["metric_code"]],
+                row[index["condition_code"]],
+            )
+            for row in equal_rows
+        ]
+        if (
+            len(equal_scopes) != len(set(equal_scopes))
+            or set(equal_scopes) != expected_conditions
+        ):
+            reasons.append("FEP_READER_EQUAL_DATE_CONDITIONS_INCOMPLETE")
+        if equal_rows:
+            expected_start = min(targets) if targets else None
+            expected_end = max(targets) if targets else None
+            requested = len(targets)
+            for row in equal_rows:
+                if (
+                    row[index["period_start_session"]] != expected_start
+                    or row[index["period_end_session"]] != expected_end
+                    or row[index["requested_date_count"]] != requested
+                ):
+                    reasons.append("FEP_READER_EQUAL_DATE_RANGE_MISMATCH")
+                    break
     return sorted(set(reasons))
 
 
@@ -1314,9 +1467,11 @@ def read_fep_baseline(
                 if tuple(row[index[name]] for name in context_columns) in t0_contexts
             ]
 
-    # 早 as-of 投影：不泄露官方到期日晚于 research_cutoff 的晚期限统计。
+    # 早 as-of 投影：不泄露官方到期日晚于 research_cutoff 的晚期限统计，
+    # 同时保留合法零样本(member_count==0 -> NOT_EVALUABLE)语义且不取消完整性核验。
     _, _, _, cal_sessions = _load_calendar(research_cutoff)
     cal_idx_map = {s: idx for idx, s in enumerate(cal_sessions)}
+    raw_lane_t0_rows = [row for row in t0_rows if row[index["lane"]] == lane]
     projected_t0_rows: list[tuple[Any, ...]] = []
     projected_not_due_any = False
     for row in t0_rows:
@@ -1331,8 +1486,13 @@ def read_fep_baseline(
             projected_not_due_any = True
             row_list = list(row)
             row_list[index["research_cutoff"]] = research_cutoff
-            row_list[index["status"]] = "NOT_DUE"
             member_cnt = int(row_list[index["member_count"]] or 0)
+            is_zero_sample_group = (
+                row_list[index["group_code"]] != "MATCH_VS_NO_MATCH" and member_cnt == 0
+            )
+            row_list[index["status"]] = (
+                "NOT_EVALUABLE" if is_zero_sample_group else "NOT_DUE"
+            )
             row_list[index["due_count"]] = 0
             row_list[index["not_due_count"]] = member_cnt
             row_list[index["observed_count"]] = 0
@@ -1427,11 +1587,16 @@ def read_fep_baseline(
     partitions = {
         tuple(row[_COLUMNS.index(name)] for name in partition_columns) for row in rows
     }
-    closure_reasons = (
-        []
-        if target_session is not None or projected_not_due_any
-        else _validate_fep_baseline_closure(rows)
+    # A1: 单日查询不需要 EQUAL_DATE，但必须保留适用的 T0 完整键、分母、质量与比较条目检查；
+    # 早截止投影同样不得取消 T0 原始及投影后的完整性核验。
+    require_equal_date = target_session is None and not projected_not_due_any
+    closure_reasons = _validate_fep_baseline_closure(
+        rows, require_equal_date=require_equal_date
     )
+    if projected_not_due_any and raw_lane_t0_rows:
+        closure_reasons.extend(
+            _validate_fep_baseline_closure(raw_lane_t0_rows, require_equal_date=False)
+        )
     closure_reasons.extend(integrity_reasons)
     if len(partitions) != 1:
         closure_reasons.append("FEP_READER_MULTIPLE_INPUT_PARTITIONS")
@@ -1483,11 +1648,21 @@ def read_fep_baseline(
         counterpart_rows = [
             row for row in comparison_rows if row[_COLUMNS.index("lane")] == counterpart
         ]
-        counterpart_reasons = (
-            _validate_fep_baseline_closure(counterpart_rows)
-            if counterpart_rows and target_session is None and not projected_not_due_any
-            else []
-        )
+        raw_counterpart_t0 = [
+            row for row in t0_rows if row[_COLUMNS.index("lane")] == counterpart
+        ]
+        if not counterpart_rows:
+            counterpart_reasons = ["FEP_READER_COUNTERPART_LANE_MISSING"]
+        else:
+            counterpart_reasons = _validate_fep_baseline_closure(
+                counterpart_rows, require_equal_date=require_equal_date
+            )
+            if projected_not_due_any and raw_counterpart_t0:
+                counterpart_reasons.extend(
+                    _validate_fep_baseline_closure(
+                        raw_counterpart_t0, require_equal_date=False
+                    )
+                )
         if (
             counterpart_rows
             and len(
@@ -1512,3 +1687,351 @@ def read_fep_baseline(
             counterpart_closure_reasons=sorted(set(counterpart_reasons)),
         )
     return result
+
+
+def inspect_fep_baseline_scope_completeness(
+    config: Mapping[str, Any],
+    *,
+    research_cutoff: date,
+    target_sessions: Sequence[date],
+    rule_ids: tuple[str, ...],
+    horizons: tuple[int, ...],
+    lanes: tuple[str, ...] = ("ENTRY", "DAILY_LANDMARK", "REENTRY"),
+) -> dict[str, Any]:
+    """轻量只读核验指定请求范围的 FEP 统计完整性，不触发任何金融统计重算。
+
+    供计划阶段(_complete_plan)与执行后独立读回共同复用，统一完成判据：
+    1. 核对请求的 target_sessions × rule_ids 上游 source_rule_evaluations 与已到期 Forward 是否齐全；
+    2. 核对已存 T0 行的全部 13 个必要业务键、分母/质量闭合及与当前上游身份一致性；
+    3. 核对研究截止推进后已到期 (target_session, horizon) 不得停留在 NOT_DUE；
+    4. 核对覆盖 [min(target_sessions), max(target_sessions)] 的 EQUAL_DATE 四条件键完整。
+    """
+    selected_sessions = tuple(sorted(set(target_sessions)))
+    if not selected_sessions or not rule_ids or not horizons or not lanes:
+        return {
+            "is_complete": False,
+            "status": "INVALID_SCOPE",
+            "reason_codes": ["FEP_SCOPE_EMPTY"],
+            "missing_upstream_contexts": [],
+            "incomplete_upstream_forward": [],
+            "missing_t0_scopes": [],
+            "invalid_t0_scopes": [],
+            "stale_t0_scopes": [],
+            "missing_equal_date_scopes": [],
+            "existing_row_count": 0,
+            "expected_min_row_count": 0,
+        }
+
+    _, _, _, cal_sessions = _load_calendar(research_cutoff)
+    cal_idx_map = {s: idx for idx, s in enumerate(cal_sessions)}
+    due_by_day_horizon: dict[tuple[date, int], bool] = {}
+    endpoint_by_day_horizon: dict[tuple[date, int], date | None] = {}
+    for day in selected_sessions:
+        idx = cal_idx_map.get(day)
+        for h in horizons:
+            if idx is None or idx + h >= len(cal_sessions):
+                due_by_day_horizon[(day, h)] = False
+                endpoint_by_day_horizon[(day, h)] = None
+            else:
+                ep = cal_sessions[idx + h]
+                due_by_day_horizon[(day, h)] = ep <= research_cutoff
+                endpoint_by_day_horizon[(day, h)] = ep
+
+    p_start = selected_sessions[0]
+    p_end = selected_sessions[-1]
+    requested_day_count = len(selected_sessions)
+    index = {name: _COLUMNS.index(name) for name in _COLUMNS}
+    expected_equal_conditions = {
+        ("MATCH_VS_NO_MATCH", "RAW_CLOSE_RETURN", cond)
+        for cond in (
+            "ALL",
+            "B_FIXED_POSITIVE",
+            "B_FIXED_NON_POSITIVE",
+            "B_FIXED_UNKNOWN",
+        )
+    }
+
+    with _transaction(config, write=False, statement_timeout_ms=15000) as (
+        _,
+        cursor,
+        _,
+    ):
+        # 1. 轻量核验上游 source_rule_evaluations 覆盖及最新身份
+        cursor.execute(
+            """SELECT r.target_session, r.rule_id, r.source_capture_id,
+                      r.rule_version, r.profile_revision, r.calendar_revision,
+                      count(DISTINCT r.source_symbol)::int
+               FROM stock.source_rule_evaluations r
+               JOIN stock.source_captures c
+                 ON c.capture_id=r.source_capture_id
+                AND c.provider='BAOSTOCK'
+                AND c.range_start_session<=r.target_session
+                AND c.range_end_session>=r.target_session
+                AND c.range_end_session<=%s
+               WHERE r.target_session=ANY(%s::date[])
+                 AND r.rule_id=ANY(%s)
+                 AND r.scope='NON_PIT_EXPLORATORY'
+               GROUP BY r.target_session, r.rule_id, r.source_capture_id,
+                        r.rule_version, r.profile_revision, r.calendar_revision""",
+            (research_cutoff, list(selected_sessions), list(rule_ids)),
+        )
+        upstream_rules: dict[
+            tuple[date, str], list[tuple[int, str, str, str, int]]
+        ] = {}
+        for row in cursor.fetchall():
+            upstream_rules.setdefault((row[0], str(row[1])), []).append(
+                (int(row[2]), str(row[3]), str(row[4]), str(row[5]), int(row[6]))
+            )
+
+        # 2. 轻量核验已到期 horizon 的上游 Forward 覆盖
+        cursor.execute(
+            """SELECT target_session, source_capture_id, horizon, count(DISTINCT source_symbol)::int
+               FROM stock.source_forward_path_facts
+               WHERE target_session=ANY(%s::date[])
+                 AND horizon=ANY(%s)
+                 AND price_coordinate='FORWARD_ADJUSTED'
+                 AND scope='NON_PIT_EXPLORATORY'
+                 AND path_rule_version=%s
+               GROUP BY target_session, source_capture_id, horizon""",
+            (list(selected_sessions), list(horizons), PATH_VERSION),
+        )
+        forward_counts = {
+            (row[0], int(row[1]), int(row[2])): int(row[3]) for row in cursor.fetchall()
+        }
+
+        # 3. 轻量读取目标范围已存 T0 行
+        cursor.execute(
+            f"""SELECT {",".join(_COLUMNS)} FROM {_TABLE}
+                WHERE summary_scope='T0'
+                  AND target_session=ANY(%s::date[])
+                  AND rule_id=ANY(%s)
+                  AND horizon=ANY(%s)
+                  AND lane=ANY(%s)""",
+            (list(selected_sessions), list(rule_ids), list(horizons), list(lanes)),
+        )
+        t0_rows = [tuple(row) for row in cursor.fetchall()]
+
+        # 4. 轻量读取覆盖精确请求区间的 EQUAL_DATE 行
+        cursor.execute(
+            f"""SELECT {",".join(_COLUMNS)} FROM {_TABLE}
+                WHERE summary_scope='EQUAL_DATE'
+                  AND source_capture_id IS NULL
+                  AND period_start_session=%s
+                  AND period_end_session=%s
+                  AND rule_id=ANY(%s)
+                  AND horizon=ANY(%s)
+                  AND lane=ANY(%s)""",
+            (p_start, p_end, list(rule_ids), list(horizons), list(lanes)),
+        )
+        equal_rows = [tuple(row) for row in cursor.fetchall()]
+
+    missing_upstream_contexts: list[dict[str, str]] = []
+    incomplete_upstream_forward: list[dict[str, Any]] = []
+    for day in selected_sessions:
+        for rule in rule_ids:
+            meta_list = upstream_rules.get((day, rule), [])
+            if len(meta_list) != 1:
+                missing_upstream_contexts.append(
+                    {"target_session": day.isoformat(), "rule_id": rule}
+                )
+                continue
+            cap_id, _rver, _prev, _crev, sym_cnt = meta_list[0]
+            for h in horizons:
+                if due_by_day_horizon[(day, h)]:
+                    fwd_cnt = forward_counts.get((day, cap_id, h), 0)
+                    if fwd_cnt < sym_cnt:
+                        incomplete_upstream_forward.append(
+                            {
+                                "target_session": day.isoformat(),
+                                "rule_id": rule,
+                                "horizon": h,
+                                "expected_symbols": sym_cnt,
+                                "forward_symbols": fwd_cnt,
+                            }
+                        )
+
+    t0_by_scope: dict[tuple[date, str, int, str], list[tuple[Any, ...]]] = {}
+    for row in t0_rows:
+        t0_by_scope.setdefault(
+            (
+                row[index["target_session"]],
+                str(row[index["rule_id"]]),
+                int(row[index["horizon"]]),
+                str(row[index["lane"]]),
+            ),
+            [],
+        ).append(row)
+
+    missing_t0_scopes: list[dict[str, Any]] = []
+    invalid_t0_scopes: list[dict[str, Any]] = []
+    stale_t0_scopes: list[dict[str, Any]] = []
+    for day in selected_sessions:
+        for rule in rule_ids:
+            meta_list = upstream_rules.get((day, rule), [])
+            up_meta = meta_list[0] if len(meta_list) == 1 else None
+            for h in horizons:
+                is_due = due_by_day_horizon[(day, h)]
+                for ln in lanes:
+                    scope_rows = t0_by_scope.get((day, rule, h, ln), [])
+                    if not scope_rows:
+                        missing_t0_scopes.append(
+                            {
+                                "target_session": day.isoformat(),
+                                "rule_id": rule,
+                                "horizon": h,
+                                "lane": ln,
+                            }
+                        )
+                        continue
+                    closure_err = _validate_fep_baseline_closure(
+                        scope_rows, require_equal_date=False
+                    )
+                    if closure_err:
+                        invalid_t0_scopes.append(
+                            {
+                                "target_session": day.isoformat(),
+                                "rule_id": rule,
+                                "horizon": h,
+                                "lane": ln,
+                                "reasons": closure_err,
+                            }
+                        )
+                        continue
+                    sample = scope_rows[0]
+                    if up_meta is not None:
+                        cap_id, rver, prev, crev, sym_cnt = up_meta
+                        if (
+                            int(sample[index["source_capture_id"]] or 0) != cap_id
+                            or str(sample[index["rule_version"]]) != rver
+                            or str(sample[index["profile_revision"]]) != prev
+                            or str(sample[index["calendar_revision"]]) != crev
+                            or int(sample[index["source_pool_count"]] or 0) != sym_cnt
+                        ):
+                            stale_t0_scopes.append(
+                                {
+                                    "target_session": day.isoformat(),
+                                    "rule_id": rule,
+                                    "horizon": h,
+                                    "lane": ln,
+                                    "reason": "UPSTREAM_IDENTITY_CHANGED",
+                                }
+                            )
+                            continue
+                    if is_due and any(
+                        r[index["status"]] == "NOT_DUE"
+                        and int(r[index["member_count"]] or 0) > 0
+                        for r in scope_rows
+                    ):
+                        stale_t0_scopes.append(
+                            {
+                                "target_session": day.isoformat(),
+                                "rule_id": rule,
+                                "horizon": h,
+                                "lane": ln,
+                                "reason": "HORIZON_NOW_DUE_AT_CUTOFF",
+                            }
+                        )
+
+    eq_by_scope: dict[tuple[str, int, str], list[tuple[Any, ...]]] = {}
+    for row in equal_rows:
+        eq_by_scope.setdefault(
+            (
+                str(row[index["rule_id"]]),
+                int(row[index["horizon"]]),
+                str(row[index["lane"]]),
+            ),
+            [],
+        ).append(row)
+
+    missing_equal_date_scopes: list[dict[str, Any]] = []
+    for rule in rule_ids:
+        for h in horizons:
+            due_days_for_h = sum(
+                1 for day in selected_sessions if due_by_day_horizon[(day, h)]
+            )
+            expected_not_due_days = requested_day_count - due_days_for_h
+            for ln in lanes:
+                scope_eq = eq_by_scope.get((rule, h, ln), [])
+                eq_keys = [
+                    (
+                        r[index["group_code"]],
+                        r[index["metric_code"]],
+                        r[index["condition_code"]],
+                    )
+                    for r in scope_eq
+                ]
+                if (
+                    len(eq_keys) != len(set(eq_keys))
+                    or set(eq_keys) != expected_equal_conditions
+                    or any(
+                        int(r[index["requested_date_count"]] or 0)
+                        != requested_day_count
+                        for r in scope_eq
+                    )
+                ):
+                    missing_equal_date_scopes.append(
+                        {
+                            "rule_id": rule,
+                            "horizon": h,
+                            "lane": ln,
+                            "reason": "EQUAL_DATE_CONDITIONS_OR_RANGE_INCOMPLETE",
+                        }
+                    )
+                    continue
+                all_eq_row = next(
+                    (r for r in scope_eq if r[index["condition_code"]] == "ALL"), None
+                )
+                if (
+                    all_eq_row is not None
+                    and int(all_eq_row[index["not_due_date_count"]] or 0)
+                    > expected_not_due_days
+                ):
+                    missing_equal_date_scopes.append(
+                        {
+                            "rule_id": rule,
+                            "horizon": h,
+                            "lane": ln,
+                            "reason": "EQUAL_DATE_STALE_NOT_DUE_AT_CUTOFF",
+                        }
+                    )
+
+    reason_codes: list[str] = []
+    if missing_upstream_contexts:
+        reason_codes.append("FEP_UPSTREAM_CONTEXTS_MISSING")
+    if incomplete_upstream_forward:
+        reason_codes.append("FEP_UPSTREAM_FORWARD_INCOMPLETE")
+    if missing_t0_scopes:
+        reason_codes.append("FEP_T0_SCOPES_MISSING")
+    if invalid_t0_scopes:
+        reason_codes.append("FEP_T0_SCOPES_INVALID")
+    if stale_t0_scopes:
+        reason_codes.append("FEP_T0_SCOPES_STALE")
+    if missing_equal_date_scopes:
+        reason_codes.append("FEP_EQUAL_DATE_SCOPES_MISSING")
+
+    is_complete = not reason_codes
+    expected_min_row_count = (
+        len(selected_sessions) * len(rule_ids) * len(horizons) * len(lanes) * 13
+        + len(rule_ids) * len(horizons) * len(lanes) * 4
+    )
+    return {
+        "is_complete": is_complete,
+        "status": (
+            "COMPLETE"
+            if is_complete
+            else "UPSTREAM_INCOMPLETE"
+            if (missing_upstream_contexts or incomplete_upstream_forward)
+            else "PARTIAL"
+            if (t0_rows or equal_rows)
+            else "MISSING"
+        ),
+        "reason_codes": reason_codes,
+        "missing_upstream_contexts": missing_upstream_contexts,
+        "incomplete_upstream_forward": incomplete_upstream_forward,
+        "missing_t0_scopes": missing_t0_scopes,
+        "invalid_t0_scopes": invalid_t0_scopes,
+        "stale_t0_scopes": stale_t0_scopes,
+        "missing_equal_date_scopes": missing_equal_date_scopes,
+        "existing_row_count": len(t0_rows) + len(equal_rows),
+        "expected_min_row_count": expected_min_row_count,
+    }

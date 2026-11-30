@@ -407,27 +407,26 @@ def aggregate_days(days):
     keys = sorted({(c["rule"], c["horizon"]) for d in days for c in d["comparisons"]})
     output = []
     for rule, horizon in keys:
-        conditions = [("ALL", None)] + [
-            (condition, quality)
-            for condition in (
-                "B_FIXED_POSITIVE",
-                "B_FIXED_NON_POSITIVE",
-                "B_FIXED_UNKNOWN",
-            )
-            for quality in sorted(
-                {(d.get("market") or {}).get("status", "UNKNOWN") for d in days}
-            )
-        ]
-        for condition, market_quality in conditions:
+        # 严格保持冻结的四条件分层：不同真实市场质量通过 market_quality_date_counts 披露，
+        # 绝不将 market_quality 与 condition 做笛卡尔积，避免同一 condition_code 产生重复正式结果。
+        conditions = (
+            "ALL",
+            "B_FIXED_POSITIVE",
+            "B_FIXED_NON_POSITIVE",
+            "B_FIXED_UNKNOWN",
+        )
+        for condition in conditions:
             selected = []
+            selected_market_qualities: Counter[str] = Counter()
             for day in days:
                 market = day.get("market") or {}
+                day_market_status = str(market.get("status") or "UNKNOWN")
                 metric = (market.get("metric") or {}).get("exact")
                 value = (
                     Fraction(metric["fraction"])
                     if metric
                     and metric.get("fraction") is not None
-                    and market.get("status") not in {"UNKNOWN", "UNKNOWN_DATA"}
+                    and day_market_status not in {"UNKNOWN", "UNKNOWN_DATA"}
                     else None
                 )
                 label = (
@@ -439,11 +438,7 @@ def aggregate_days(days):
                 )
                 if condition != "ALL" and condition != label:
                     continue
-                if (
-                    market_quality is not None
-                    and market.get("status", "UNKNOWN") != market_quality
-                ):
-                    continue
+                selected_market_qualities[day_market_status] += 1
                 comparison = next(
                     (
                         c
@@ -485,6 +480,14 @@ def aggregate_days(days):
                 "POSITIVE" if value > 0 else "NEGATIVE" if value < 0 else "ZERO"
                 for value in valid
             )
+            quality_keys = sorted(selected_market_qualities)
+            market_quality = (
+                None
+                if condition == "ALL" or not quality_keys
+                else quality_keys[0]
+                if len(quality_keys) == 1
+                else "MIXED"
+            )
             output.append(
                 {
                     "rule": rule,
@@ -495,15 +498,15 @@ def aggregate_days(days):
                     "condition": condition,
                     "condition_scope": "完整来源描述基线，包含市场条件未知日；不代表已知市场环境"
                     if condition == "ALL"
-                    else "按T0市场条件和质量分层",
+                    else "按T0市场条件分层（质量分布单独披露）",
                     "market_quality_date_counts": dict(
                         Counter(
-                            (d.get("market") or {}).get("status", "UNKNOWN")
+                            str((d.get("market") or {}).get("status") or "UNKNOWN")
                             for d in days
                         )
                     )
                     if condition == "ALL"
-                    else None,
+                    else dict(selected_market_qualities),
                     "market_quality": market_quality,
                     "dates": selected,
                     "requested_date_count": len(days),

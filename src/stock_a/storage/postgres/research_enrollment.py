@@ -781,6 +781,30 @@ def _insert_rule_enrollments(
         )
         if cursor.rowcount != 1:
             raise EnrollmentConflict("规则登记纠错目标不再唯一，事务已回滚")
+    if corrections:
+        corrected_rule_fact_ids = [row[1] for row in corrections if row[1] is not None]
+        if corrected_rule_fact_ids:
+            cursor.execute(
+                """SELECT DISTINCT target_session, rule_id
+                   FROM source_rule_evaluations
+                   WHERE id=ANY(%s)""",
+                (corrected_rule_fact_ids,),
+            )
+            by_day: dict[date, list[str]] = {}
+            for t_day, r_id in cursor.fetchall():
+                by_day.setdefault(t_day, []).append(str(r_id))
+            if by_day:
+                from stock_a.storage.postgres.research_facts import (
+                    _invalidate_downstream_stats_in_cursor,
+                )
+
+                for t_day, r_ids in sorted(by_day.items()):
+                    _invalidate_downstream_stats_in_cursor(
+                        cursor,
+                        target_session=t_day,
+                        rule_ids=tuple(sorted(set(r_ids))),
+                        fep_only=True,
+                    )
     inserted = _insert_enrollments(cursor, rows)
     return inserted, len(corrections)
 
