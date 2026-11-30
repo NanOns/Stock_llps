@@ -1106,10 +1106,14 @@ def _baostock_source_context(
         "raw_price_row_count": raw_version.get("row_count") if raw_version else 0,
         "qfq_price_row_count": qfq_version.get("row_count") if qfq_version else 0,
         "raw_coverage_status": (
-            raw_version.get("coverage_status") if raw_version else "MISSING"
+            "CONFLICT"
+            if raw_version and raw_version.get("capture_count", 0) != 1
+            else (raw_version.get("coverage_status") if raw_version else "MISSING")
         ),
         "qfq_coverage_status": (
-            qfq_version.get("coverage_status") if qfq_version else "MISSING"
+            "CONFLICT"
+            if qfq_version and qfq_version.get("capture_count", 0) != 1
+            else (qfq_version.get("coverage_status") if qfq_version else "MISSING")
         ),
         "source_time_quality": first.get("source_time_quality"),
         "source_clock_role": first.get("capture_clock_role"),
@@ -8620,6 +8624,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "前后日期必须是同一日历版本中的相邻官方会话",
                     )
             raw_only_degraded = False
+            qfq_degrade_status = "NOT_COMPUTED"
+            qfq_degrade_reason = "BAOSTOCK_QFQ_CAPTURE_MISSING"
             history = _read_baostock_history(
                 self.preview_server.state.config,
                 source_symbol=symbol,
@@ -8638,33 +8644,60 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     target_price_rows=history["history_rows"],
                     price_coordinate=price_coordinate,
                 )
+                if (
+                    post_path == "/api/preview/stock"
+                    and requested_source_capture_id is None
+                    and price_coordinate == "FORWARD_ADJUSTED"
+                    and source_context.get("coverage_status") != "COMPLETE"
+                ):
+                    raw_only_degraded = True
+                    qfq_degrade_status = "NOT_COMPUTED"
+                    qfq_degrade_reason = "BAOSTOCK_QFQ_COVERAGE_INCOMPLETE"
             except PreviewHttpError as context_error:
                 if (
                     post_path == "/api/preview/stock"
                     and requested_source_capture_id is None
-                    and context_error.code == "BAOSTOCK_CAPTURE_COVERAGE_INCOMPLETE"
+                    and price_coordinate == "FORWARD_ADJUSTED"
+                    and context_error.code
+                    in (
+                        "BAOSTOCK_CAPTURE_COVERAGE_INCOMPLETE",
+                        "BAOSTOCK_CAPTURE_AMBIGUOUS",
+                    )
                 ):
-                    price_coordinate = "RAW_UNADJUSTED"
                     raw_only_degraded = True
-                    history = _read_baostock_history(
-                        self.preview_server.state.config,
-                        source_symbol=symbol,
-                        target_session=target,
-                        source_capture_id=None,
-                        price_coordinate="RAW_UNADJUSTED",
-                        sessions=sessions,
-                        cutoff=self.preview_server.state.research_cutoff,
-                    )
-                    source_context = _baostock_source_context(
-                        self.preview_server.state.config,
-                        target_session=target,
-                        research_cutoff=self.preview_server.state.research_cutoff,
-                        source_capture_id=None,
-                        target_price_rows=history["history_rows"],
-                        price_coordinate="RAW_UNADJUSTED",
-                    )
+                    if context_error.code == "BAOSTOCK_CAPTURE_AMBIGUOUS":
+                        qfq_degrade_status = "CONFLICT"
+                        qfq_degrade_reason = "BAOSTOCK_QFQ_CAPTURE_CONFLICT"
+                    else:
+                        qfq_degrade_status = "NOT_COMPUTED"
+                        qfq_degrade_reason = "BAOSTOCK_QFQ_CAPTURE_MISSING"
                 else:
                     raise
+            if raw_only_degraded:
+                price_coordinate = "RAW_UNADJUSTED"
+                history = _read_baostock_history(
+                    self.preview_server.state.config,
+                    source_symbol=symbol,
+                    target_session=target,
+                    source_capture_id=None,
+                    price_coordinate="RAW_UNADJUSTED",
+                    sessions=sessions,
+                    cutoff=self.preview_server.state.research_cutoff,
+                )
+                source_context = _baostock_source_context(
+                    self.preview_server.state.config,
+                    target_session=target,
+                    research_cutoff=self.preview_server.state.research_cutoff,
+                    source_capture_id=None,
+                    target_price_rows=history["history_rows"],
+                    price_coordinate="RAW_UNADJUSTED",
+                )
+                source_context = dict(source_context)
+                source_context["qfq_source_capture_id"] = None
+                source_context["source_capture_ids_by_coordinate"] = {
+                    "RAW_UNADJUSTED": source_context.get("raw_source_capture_id"),
+                    "FORWARD_ADJUSTED": None,
+                }
             source_capture_id = _capture_id(source_context.get("source_capture_id"))
             if (
                 requested_source_capture_id is not None
@@ -8847,12 +8880,16 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         or "UNKNOWN_HISTORY_SESSION_NOT_STORED",
                     }
 
-                qfq_missing_reason = "BAOSTOCK_QFQ_CAPTURE_MISSING"
-                core_reason = "CORE_REQUIRES_FORWARD_ADJUSTED_COORDINATE"
+                qfq_missing_reason = qfq_degrade_reason
+                core_reason = (
+                    qfq_degrade_reason
+                    if qfq_degrade_status == "CONFLICT"
+                    else "CORE_REQUIRES_FORWARD_ADJUSTED_COORDINATE"
+                )
                 core_fields = {
                     field_id: {
                         "value": None,
-                        "quality": "NOT_COMPUTED",
+                        "quality": qfq_degrade_status,
                         "reason": core_reason,
                     }
                     for field_id in (
@@ -8925,7 +8962,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     "status": (
                         "NOT_IN_FORMAL_RESEARCH_UNIVERSE"
                         if out_of_scope
-                        else "NOT_COMPUTED"
+                        else qfq_degrade_status
                     ),
                     "reason": (
                         "OUT_OF_FORMAL_RESEARCH_MARKET_OR_BOARD"
@@ -8935,9 +8972,13 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 }
                 result = {
                     "ok": True,
-                    "status": "RAW_ONLY_QFQ_NOT_COMPUTED",
+                    "status": (
+                        "RAW_ONLY_QFQ_CONFLICT"
+                        if qfq_degrade_status == "CONFLICT"
+                        else "RAW_ONLY_QFQ_NOT_COMPUTED"
+                    ),
                     "degraded_mode": "RAW_ONLY_QFQ_UNAVAILABLE",
-                    "qfq_status": "NOT_COMPUTED",
+                    "qfq_status": qfq_degrade_status,
                     "qfq_reason": qfq_missing_reason,
                     "symbol": symbol,
                     "source_symbol": symbol,
@@ -8954,7 +8995,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     },
                     "price_coordinates": {
                         "absolute_spot": "RAW_UNADJUSTED",
-                        "cross_session_research": "NOT_COMPUTED",
+                        "cross_session_research": qfq_degrade_status,
                     },
                     "raw": {
                         "price_coordinate": "RAW_UNADJUSTED",
@@ -8974,22 +9015,26 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         },
                     },
                     "qfq": {
-                        "status": "NOT_COMPUTED",
+                        "status": qfq_degrade_status,
                         "reason": qfq_missing_reason,
                         "close": {
                             "value": None,
-                            "quality": "NOT_COMPUTED",
+                            "quality": qfq_degrade_status,
                             "reason": qfq_missing_reason,
                         },
                     },
                     "core": {
-                        "status": "NOT_COMPUTED",
+                        "status": qfq_degrade_status,
                         "reason": core_reason,
                         "fields": core_fields,
                     },
                     "profile_preview": {
-                        "status": "NOT_COMPUTED",
-                        "reason": "PROFILE_REQUIRES_FORWARD_ADJUSTED_COORDINATE",
+                        "status": qfq_degrade_status,
+                        "reason": (
+                            qfq_missing_reason
+                            if qfq_degrade_status == "CONFLICT"
+                            else "PROFILE_REQUIRES_FORWARD_ADJUSTED_COORDINATE"
+                        ),
                         "components": [],
                     },
                     "window": {
@@ -9023,10 +9068,14 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         }
                         if out_of_scope
                         else {
-                            "status": "NOT_COMPUTED",
+                            "status": qfq_degrade_status,
                             "source_symbol": symbol,
                             "reason": qfq_missing_reason,
-                            "message": "目标日缺少前复权(QFQ)捕获，来源Seed诊断未计算；未复权基础价格独立可用。",
+                            "message": (
+                                "目标日前复权(QFQ)存在多捕获冲突，拒绝猜测捕获；未复权基础价格独立可用。"
+                                if qfq_degrade_status == "CONFLICT"
+                                else "目标日前复权(QFQ)缺失或覆盖不完整，来源Seed诊断未计算；未复权基础价格独立可用。"
+                            ),
                         }
                     ),
                     "seed_t1_outcome": dict(not_computed_block),
@@ -9036,19 +9085,25 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "formal_d0_admission": dict(not_computed_block),
                     },
                     "stored_research_evidence": {
-                        "d0": {"status": "NOT_COMPUTED", "reason": qfq_missing_reason},
-                        "seed": {
-                            "status": "NOT_COMPUTED",
+                        "d0": {
+                            "status": qfq_degrade_status,
                             "reason": qfq_missing_reason,
                         },
-                        "d1": {"status": "NOT_COMPUTED", "reason": qfq_missing_reason},
+                        "seed": {
+                            "status": qfq_degrade_status,
+                            "reason": qfq_missing_reason,
+                        },
+                        "d1": {
+                            "status": qfq_degrade_status,
+                            "reason": qfq_missing_reason,
+                        },
                         "rules": {
-                            "status": "NOT_COMPUTED",
+                            "status": qfq_degrade_status,
                             "reason": qfq_missing_reason,
                         },
                         "formal_d0_admission": dict(not_computed_block),
                     },
-                    "stored_research_evidence_status": "NOT_COMPUTED",
+                    "stored_research_evidence_status": qfq_degrade_status,
                     "database_write": False,
                     "ddl_executed": False,
                 }
@@ -9217,16 +9272,17 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 config = self.preview_server.state.config
                 _, pair, _ = resolve_pg_history_window(target.isoformat(), 2)
                 before = pair[-2] if len(pair) == 2 else None
-                before_source = (
-                    read_source_version_context(
-                        config,
-                        target_session=before,
-                        source_capture_id=None,
-                        research_cutoff=self.preview_server.state.research_cutoff,
-                    )
-                    if before is not None
-                    else {}
-                )
+                before_source: dict[str, Any] = {}
+                if before is not None:
+                    try:
+                        before_source = read_source_version_context(
+                            config,
+                            target_session=before,
+                            source_capture_id=None,
+                            research_cutoff=self.preview_server.state.research_cutoff,
+                        )
+                    except PgResearchBindingError:
+                        before_source = {}
                 entries = []
                 if before_source.get("status") == "AVAILABLE":
                     entries = read_enrollments_for_symbols(

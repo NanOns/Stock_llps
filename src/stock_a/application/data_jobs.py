@@ -3630,29 +3630,76 @@ class DataJobCoordinator:
                 and u.get("status") == "NOT_STARTED"
             ]
             if idx_units:
-                from stock_a.storage.postgres import source_raw as _sr_idx
-
-                with _sr_idx._transaction(
-                    self.config, write=False, statement_timeout_ms=5000
-                ) as (_, _icur, _):
+                idx_sessions = _resolve_authorized_source_window(plan)
+                if _check_baostock_market_indices_complete(
+                    self.config, sessions=idx_sessions
+                ):
                     for u in idx_units:
-                        t_day = u["target_session"]
-                        _icur.execute(
-                            """SELECT count(*) FROM stock.source_market_index_daily
-                               WHERE session_date=%s""",
-                            (t_day,),
+                        u["status"] = "NO_CHANGE"
+        if (
+            request["operation"] == "FILL_MISSING"
+            and "BAOSTOCK_UNIVERSE" in request["source_modules"]
+        ):
+            univ_units = [
+                u
+                for u in plan["stage_units"]
+                if u.get("stage_code") == "SOURCE_BAOSTOCK_UNIVERSE"
+                and u.get("status") == "NOT_STARTED"
+            ]
+            if univ_units:
+                dir_sessions = _resolve_authorized_source_window(plan)
+                univ_status = _check_baostock_universe_complete(
+                    self.config, sessions=dir_sessions
+                )
+                for u in univ_units:
+                    tbl = u.get("business_table")
+                    if (
+                        tbl == "stock.source_baostock_stock_basic"
+                        and univ_status["basic_complete"]
+                    ) or (
+                        tbl == "stock.source_baostock_session_directory"
+                        and univ_status["directory_complete"]
+                    ):
+                        u["status"] = "NO_CHANGE"
+        if (
+            request["operation"] == "FILL_MISSING"
+            and "TDX_SECTOR_MEMBERS" in request["source_modules"]
+        ):
+            tdx_units = [
+                u
+                for u in plan["stage_units"]
+                if u.get("stage_code") == "SOURCE_SECTOR_MEMBERS"
+                and u.get("status") == "NOT_STARTED"
+            ]
+            if tdx_units and sector_pair.get("status") == "AVAILABLE":
+                from stock_a.storage.postgres import source_raw as _sr_tdx
+
+                t_day = date.fromisoformat(plan["target_session"])
+                with _sr_tdx._transaction(
+                    self.config, write=False, statement_timeout_ms=5000
+                ) as (_, _tcur, _):
+                    _tcur.execute(
+                        """SELECT p.industry_snapshot_id, p.concept_snapshot_id
+                           FROM stock.data_job_progress p
+                           WHERE p.stage_code='SOURCE_SECTOR_MEMBERS'
+                             AND p.target_session=%s
+                             AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                             AND p.industry_snapshot_id IS NOT NULL
+                             AND p.concept_snapshot_id IS NOT NULL
+                           ORDER BY p.updated_at DESC
+                           LIMIT 1""",
+                        (t_day,),
+                    )
+                    tdx_prog = _tcur.fetchone()
+                    if tdx_prog is not None:
+                        _tcur.execute(
+                            """SELECT count(*)
+                               FROM stock.tdx_sector_source_snapshots
+                               WHERE snapshot_id=ANY(%s::bigint[])""",
+                            ([int(tdx_prog[0]), int(tdx_prog[1])],),
                         )
-                        has_rows = int(_icur.fetchone()[0]) > 0
-                        if has_rows:
-                            _icur.execute(
-                                """SELECT 1 FROM stock.data_job_progress
-                                   WHERE stage_code='SOURCE_BAOSTOCK_MARKET_INDICES'
-                                     AND target_session=%s
-                                     AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                                   LIMIT 1""",
-                                (t_day,),
-                            )
-                            if _icur.fetchone() is not None:
+                        if int(_tcur.fetchone()[0]) == 2:
+                            for u in tdx_units:
                                 u["status"] = "NO_CHANGE"
         if (
             request["operation"] == "FILL_MISSING"
@@ -3665,45 +3712,75 @@ class DataJobCoordinator:
                 and u.get("status") == "NOT_STARTED"
             ]
             if price_units:
-                from stock_a.storage.postgres import source_raw as _sr_px
-
-                raw_days_needed = [
+                raw_days_needed = tuple(
                     date.fromisoformat(d) if isinstance(d, str) else d
-                    for d in (
-                        plan.get("raw_history_sessions") or plan.get("raw_window") or ()
+                    for d in plan.get("raw_history_sessions", ())
+                )
+                px_check = _check_baostock_prices_window_complete(
+                    self.config,
+                    sessions=raw_days_needed,
+                    cutoff=date.fromisoformat(plan["research_cutoff"]),
+                )
+                if px_check["complete"]:
+                    for u in price_units:
+                        u["status"] = "NO_CHANGE"
+        if request["operation"] == "FILL_MISSING" and not bool(
+            request.get("replace_known_incomplete_observation_successors")
+        ):
+            prices_pending = any(
+                u.get("stage_code") == "SOURCE_BAOSTOCK_PRICES"
+                and u.get("status") == "NOT_STARTED"
+                for u in plan["stage_units"]
+            )
+            tdx_pending = any(
+                u.get("stage_code") == "SOURCE_SECTOR_MEMBERS"
+                and u.get("status") == "NOT_STARTED"
+                for u in plan["stage_units"]
+            )
+            if not prices_pending:
+                completed_by_mod = coverage.get("module_completed_sessions", {})
+                watermarks = data_job_pg.read_module_completion_watermarks(
+                    self.config,
+                    cutoff=date.fromisoformat(plan["research_cutoff"]),
+                ).get("completed_sessions_by_module", {})
+                for u in plan["stage_units"]:
+                    if u.get("status") != "NOT_STARTED":
+                        continue
+                    stage = str(u.get("stage_code") or "")
+                    day_iso = (
+                        u["target_session"].isoformat()
+                        if isinstance(u.get("target_session"), date)
+                        else str(u.get("target_session") or "")
                     )
-                ]
-                with _sr_px._transaction(
-                    self.config, write=False, statement_timeout_ms=5000
-                ) as (_, _pcur, _):
-                    window_complete = True
-                    if raw_days_needed:
-                        _pcur.execute(
-                            """SELECT count(DISTINCT session_date)
-                               FROM stock.source_raw_daily
-                               WHERE session_date=ANY(%s::date[])
-                                 AND bar_status IS NOT NULL
-                                 AND qfq_bar_status IS NOT NULL
-                                 AND raw_source_capture_id IS NOT NULL
-                                 AND qfq_source_capture_id IS NOT NULL""",
-                            (raw_days_needed,),
+                    tbl = str(u.get("business_table") or "")
+                    mod_key: str | None = None
+                    if stage in {"CORE_PROFILE", "CROSS_SECTION"}:
+                        mod_key = stage
+                    elif stage == "STATIC_RESEARCH":
+                        mod_key = (
+                            "SEED"
+                            if tbl == "stock.source_pool_seed_day_facts"
+                            else "D0"
                         )
-                        window_complete = int(_pcur.fetchone()[0]) == len(
-                            set(raw_days_needed)
+                    elif stage == "D0_D1":
+                        mod_key = (
+                            "D1"
+                            if tbl
+                            in {
+                                "stock.source_d1_structure_day_facts",
+                                "stock.source_d1_material_anchor_day_facts",
+                            }
+                            else "D0"
                         )
-                    if window_complete:
-                        for u in price_units:
-                            t_day = u["target_session"]
-                            _pcur.execute(
-                                """SELECT 1 FROM stock.data_job_progress
-                                   WHERE stage_code='SOURCE_BAOSTOCK_PRICES'
-                                     AND target_session=%s
-                                     AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                                   LIMIT 1""",
-                                (t_day,),
-                            )
-                            if _pcur.fetchone() is not None:
-                                u["status"] = "NO_CHANGE"
+                    elif stage in {"FOCUS_FORMAL", "FOCUS_RESEARCH_CONTEXT"}:
+                        mod_key = stage
+                    elif stage in _R03_TABLE_BY_MODULE and not tdx_pending:
+                        mod_key = stage
+                    if mod_key is not None and (
+                        day_iso in set(completed_by_mod.get(mod_key, ()))
+                        or day_iso in set(watermarks.get(mod_key, ()))
+                    ):
+                        u["status"] = "NO_CHANGE"
         if "FEP_BASELINE" in request["selected_modules"]:
             fep_days = plan.get("module_output_sessions", {}).get("FEP_BASELINE", ())
             if fep_days:
@@ -4992,8 +5069,6 @@ def _prepare_reset_source_inputs(
     if (
         not isinstance(identity, Mapping)
         or identity.get("status") != "RESPONSE_RECEIVED"
-        or type(identity.get("verified_source_capture_id")) is not int
-        or identity.get("verified_source_capture_id", 0) <= 0
         or identity.get("login_attempted") is not True
         or identity.get("logout_attempted") is not True
         or identity.get("logout_error_code") != "0"
@@ -5752,8 +5827,6 @@ def _baostock_universe_from_identity(
     target_list = all_stock.get(target_text) if isinstance(all_stock, Mapping) else None
     if (
         identity.get("status") != "RESPONSE_RECEIVED"
-        or type(identity.get("verified_source_capture_id")) is not int
-        or identity.get("verified_source_capture_id", 0) <= 0
         or identity.get("login_attempted") is not True
         or identity.get("logout_attempted") is not True
         or identity.get("logout_error_code") != "0"
@@ -6032,6 +6105,195 @@ def _selected_source_modules(plan: Mapping[str, Any]) -> set[str]:
     return set()
 
 
+def _resolve_authorized_source_window(plan: Mapping[str, Any]) -> tuple[date, ...]:
+    """统一解析现役授权来源窗口：优先 raw_history_sessions，无显式历史窗时取目标会话。"""
+    raw_sessions = tuple(
+        date.fromisoformat(d) if isinstance(d, str) else d
+        for d in plan.get("raw_history_sessions", ())
+    )
+    if raw_sessions:
+        return raw_sessions
+    target_val = plan.get("target_session")
+    if isinstance(target_val, date):
+        return (target_val,)
+    if isinstance(target_val, str) and target_val:
+        return (date.fromisoformat(target_val),)
+    return ()
+
+
+def _check_baostock_market_indices_complete(
+    config: Mapping[str, Any],
+    *,
+    sessions: Sequence[date],
+) -> bool:
+    """按合同启用指数列表与授权官方会话键集合核验指数日线真实完整。"""
+    from pathlib import Path
+
+    from stock_a.contracts.loader import load_market_reference_indices_contract
+    from stock_a.storage.postgres import source_raw as _sr_idx
+
+    session_set = set(sessions)
+    if not session_set:
+        return False
+    cfg_root = config.get("paths", {}).get("configuration_root")
+    if not cfg_root:
+        return False
+    index_contract = load_market_reference_indices_contract(Path(cfg_root))
+    enabled_symbols = tuple(
+        str(item["source_symbol"])
+        for item in index_contract.get("indices", ())
+        if item.get("enabled")
+    )
+    if not enabled_symbols:
+        return False
+    expected_keys = {(sym, day) for sym in enabled_symbols for day in session_set}
+    with _sr_idx._transaction(config, write=False, statement_timeout_ms=10000) as (
+        _,
+        cur,
+        _,
+    ):
+        cur.execute(
+            """SELECT source_symbol, session_date
+               FROM stock.source_market_index_daily
+               WHERE session_date=ANY(%s::date[])
+                 AND source_symbol=ANY(%s::text[])
+                 AND price_quality IS NOT NULL""",
+            (sorted(session_set), list(enabled_symbols)),
+        )
+        actual_keys = {(str(row[0]), row[1]) for row in cur.fetchall()}
+    return actual_keys == expected_keys
+
+
+def _check_baostock_universe_complete(
+    config: Mapping[str, Any],
+    *,
+    sessions: Sequence[date],
+) -> dict[str, bool]:
+    """按当前PG事实核验BaoStock证券基本资料与逐日名录真实完整。"""
+    from stock_a.storage.postgres import source_raw as _sr_univ
+
+    session_set = set(sessions)
+    if not session_set:
+        return {"basic_complete": False, "directory_complete": False}
+    with _sr_univ._transaction(config, write=False, statement_timeout_ms=10000) as (
+        _,
+        cur,
+        _,
+    ):
+        cur.execute("SELECT 1 FROM stock.source_baostock_stock_basic LIMIT 1")
+        basic_ok = cur.fetchone() is not None
+        cur.execute(
+            """SELECT DISTINCT session_date
+               FROM stock.source_baostock_session_directory
+               WHERE session_date=ANY(%s::date[])""",
+            (sorted(session_set),),
+        )
+        actual_days = {row[0] for row in cur.fetchall()}
+    return {
+        "basic_complete": basic_ok,
+        "directory_complete": actual_days == session_set,
+    }
+
+
+def _check_baostock_prices_window_complete(
+    config: Mapping[str, Any],
+    *,
+    sessions: Sequence[date],
+    cutoff: date,
+) -> dict[str, Any]:
+    """复用read_baostock_price_catalog按真实日期×坐标覆盖与唯一捕获核验股票价格完整性。"""
+    from stock_a.storage.postgres import baostock_price_facts
+
+    ordered_sessions = tuple(sorted(set(sessions)))
+    if not ordered_sessions:
+        return {
+            "complete": False,
+            "window_status": "PAIRED_CAPTURE_INCOMPLETE",
+            "endpoint_capture_ids_by_session_coordinate": {
+                "RAW_UNADJUSTED": {},
+                "FORWARD_ADJUSTED": {},
+            },
+            "endpoint_capture_ids_by_session": {},
+            "price_capture_inputs": [],
+            "target_capture_id": None,
+        }
+    catalog = baostock_price_facts.read_baostock_price_catalog(
+        config,
+        cutoff=cutoff,
+        source_capture_id=None,
+    )
+    by_session_coord: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for item in catalog.get("price_coordinate_versions", ()):
+        if isinstance(item, Mapping):
+            by_session_coord[
+                (str(item.get("session_date")), str(item.get("price_coordinate")))
+            ] = item
+    endpoint_by_coord: dict[str, dict[str, int]] = {
+        "RAW_UNADJUSTED": {},
+        "FORWARD_ADJUSTED": {},
+    }
+    endpoint_by_session: dict[str, int] = {}
+    price_capture_inputs: list[dict[str, Any]] = []
+    complete = True
+    for day in ordered_sessions:
+        day_text = day.isoformat()
+        for coord in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
+            ver = by_session_coord.get((day_text, coord))
+            cap_id = ver.get("source_capture_id") if isinstance(ver, Mapping) else None
+            if (
+                not isinstance(ver, Mapping)
+                or ver.get("coverage_status") != "COMPLETE"
+                or ver.get("capture_count") != 1
+                or type(cap_id) is not int
+                or cap_id <= 0
+            ):
+                complete = False
+            if (
+                isinstance(ver, Mapping)
+                and ver.get("capture_count") == 1
+                and type(cap_id) is int
+                and cap_id > 0
+            ):
+                endpoint_by_coord[coord][day_text] = cap_id
+                price_capture_inputs.append(
+                    {
+                        "session_date": day_text,
+                        "source_capture_id": cap_id,
+                        "price_coordinate": coord,
+                    }
+                )
+        qfq_cap = endpoint_by_coord["FORWARD_ADJUSTED"].get(day_text)
+        if qfq_cap is not None:
+            endpoint_by_session[day_text] = qfq_cap
+    unique_caps = {
+        item["source_capture_id"]
+        for item in price_capture_inputs
+        if type(item.get("source_capture_id")) is int
+    }
+    if not complete:
+        window_status = (
+            "NO_CAPTURE_YET"
+            if not price_capture_inputs
+            else "PAIRED_CAPTURE_INCOMPLETE"
+        )
+    elif len(unique_caps) == 1:
+        window_status = "PAIRED_CAPTURE_ID_AVAILABLE"
+    else:
+        window_status = "PER_SESSION_COORDINATE_CAPTURES"
+    target_day_text = ordered_sessions[-1].isoformat()
+    target_cap = endpoint_by_session.get(target_day_text) or endpoint_by_coord[
+        "RAW_UNADJUSTED"
+    ].get(target_day_text)
+    return {
+        "complete": complete,
+        "window_status": window_status,
+        "endpoint_capture_ids_by_session_coordinate": endpoint_by_coord,
+        "endpoint_capture_ids_by_session": endpoint_by_session,
+        "price_capture_inputs": price_capture_inputs,
+        "target_capture_id": target_cap,
+    }
+
+
 def _execute_baostock_universe_stage(
     *,
     config: Mapping[str, Any],
@@ -6082,7 +6344,7 @@ def _execute_baostock_universe_stage(
         )
     raw_window = [
         date.fromisoformat(d) if isinstance(d, str) else d
-        for d in plan.get("raw_window", ())
+        for d in plan.get("raw_history_sessions", ())
     ]
     if raw_window:
         approved_end = min(target_day, cutoff)
@@ -6363,7 +6625,7 @@ def _execute_baostock_market_indices_stage(
     # 只请求明确获准的官方窗口；短窗不足时因子按原合同保留未知，不向外扩展预热。
     raw_window = [
         date.fromisoformat(d) if isinstance(d, str) else d
-        for d in plan.get("raw_window", ())
+        for d in plan.get("raw_history_sessions", ())
     ]
     if raw_window:
         approved_end = min(target_day, cutoff)
@@ -6663,6 +6925,28 @@ def _execute_baostock_source_stage(
             status=409,
         )
     prepared = plan.get("_prepared_baostock_reset_inputs")
+    pending_price_units = [
+        unit
+        for unit in plan.get("stage_units", ())
+        if unit.get("stage_code") == "SOURCE_BAOSTOCK_PRICES"
+        and unit.get("status") == "NOT_STARTED"
+    ]
+    if not isinstance(prepared, Mapping) and not pending_price_units:
+        px_check = _check_baostock_prices_window_complete(
+            config,
+            sessions=sessions,
+            cutoff=cutoff,
+        )
+        if px_check["complete"]:
+            target_cap = px_check.get("target_capture_id")
+            if isinstance(plan, dict) and target_cap is not None:
+                plan["_paired_source_capture_id"] = target_cap
+            return {
+                "status": "ALREADY_COMPLETE",
+                "skipped_no_change": True,
+                "source_capture_id": target_cap,
+                "price_window_state": px_check,
+            }
     source_policy = config.get("source_policy", {})
     primary = (
         source_policy.get("baostock_primary")
@@ -6882,6 +7166,47 @@ def _execute_baostock_source_stage(
         }
         for coordinate in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED")
     }
+    # 核实 source_raw_daily 实际坐标行未丢失：旧 request_status='COMPLETED' 但事实行丢失不得阻止补缺。
+    if any(request_complete_symbols.values()):
+        from stock_a.storage.postgres import source_raw as _sr_verify
+
+        with _sr_verify._transaction(
+            config, write=False, statement_timeout_ms=10000
+        ) as (_, _vcur, _):
+            _vcur.execute(
+                """SELECT source_symbol, session_date,
+                          raw_source_capture_id IS NOT NULL AND price_quality IS NOT NULL,
+                          qfq_source_capture_id IS NOT NULL AND qfq_price_quality IS NOT NULL
+                   FROM stock.source_raw_daily
+                   WHERE session_date=ANY(%s::date[])
+                     AND source_symbol=ANY(%s::text[])""",
+                (list(sessions), list(universe)),
+            )
+            present_days: dict[str, dict[str, set[date]]] = {
+                "RAW_UNADJUSTED": {},
+                "FORWARD_ADJUSTED": {},
+            }
+            for sym_v, day_v, has_raw_v, has_qfq_v in _vcur.fetchall():
+                sym_str = str(sym_v)
+                if has_raw_v:
+                    present_days["RAW_UNADJUSTED"].setdefault(sym_str, set()).add(day_v)
+                if has_qfq_v:
+                    present_days["FORWARD_ADJUSTED"].setdefault(sym_str, set()).add(
+                        day_v
+                    )
+        for coordinate in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
+            for symbol in list(request_complete_symbols[coordinate]):
+                req_row = (
+                    roster_by_symbol.get(symbol, {})
+                    .get("coordinates", {})
+                    .get(coordinate, {})
+                )
+                if req_row.get("request_status") == "NO_DATA":
+                    continue
+                needed_days = set(eligible_sessions_by_symbol.get(symbol, ()))
+                actual_days = present_days[coordinate].get(symbol, set())
+                if not needed_days.issubset(actual_days):
+                    request_complete_symbols[coordinate].discard(symbol)
     persisted_attempts: dict[str, dict[str, Mapping[str, Any]]] = {
         "RAW_UNADJUSTED": {},
         "FORWARD_ADJUSTED": {},
@@ -7602,50 +7927,48 @@ def _execute_shared_production_chain_impl(
                     "BaoStock paired capture未完成；依赖它的研究阶段保持未执行。",
                     status=409,
                 )
-            source_capture_id = int(source_result["source_capture_id"])
-            if isinstance(plan, dict):
-                # 本次完整paired来源覆盖优先于任务启动前的旧目录；后续生产器仍按
-                # 各自需要的RAW/QFQ坐标读取，捕获号只记录本次来源溯源。
-                source_sessions = tuple(plan.get("raw_history_sessions", ()))
-                coordinate_caps = plan.setdefault(
-                    "endpoint_capture_ids_by_session_coordinate",
-                    {"RAW_UNADJUSTED": {}, "FORWARD_ADJUSTED": {}},
+            source_sessions = tuple(plan.get("raw_history_sessions", ()))
+            source_session_dates = tuple(
+                date.fromisoformat(s) if isinstance(s, str) else s
+                for s in source_sessions
+            )
+            px_state = (
+                source_result.get("price_window_state")
+                if isinstance(source_result.get("price_window_state"), Mapping)
+                else _check_baostock_prices_window_complete(
+                    config,
+                    sessions=source_session_dates,
+                    cutoff=date.fromisoformat(plan["research_cutoff"]),
                 )
-                if not isinstance(coordinate_caps, dict):
-                    coordinate_caps = {"RAW_UNADJUSTED": {}, "FORWARD_ADJUSTED": {}}
-                    plan["endpoint_capture_ids_by_session_coordinate"] = coordinate_caps
-                for coordinate in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
-                    by_day = coordinate_caps.setdefault(coordinate, {})
-                    if not isinstance(by_day, dict):
-                        by_day = {}
-                        coordinate_caps[coordinate] = by_day
-                    for session_text in source_sessions:
-                        by_day[str(session_text)] = source_capture_id
-                qfq_capture_ids = coordinate_caps.get("FORWARD_ADJUSTED", {})
-                plan["endpoint_capture_ids_by_session"] = {
-                    str(session_text): int(qfq_capture_ids[str(session_text)])
-                    for session_text in source_sessions
-                    if isinstance(qfq_capture_ids, Mapping)
-                    and type(qfq_capture_ids.get(str(session_text))) is int
-                }
-                price_inputs = plan.get("price_capture_inputs", ())
-                if isinstance(price_inputs, Sequence) and not isinstance(
-                    price_inputs, (str, bytes)
-                ):
-                    plan["price_capture_inputs"] = [
-                        {
-                            **dict(item),
-                            "source_capture_id": source_capture_id,
-                        }
-                        if isinstance(item, Mapping)
-                        and item.get("session_date") in set(source_sessions)
-                        else item
-                        for item in price_inputs
-                    ]
+            )
+            resolved_target_cap = px_state.get("target_capture_id")
+            source_capture_id = (
+                int(resolved_target_cap)
+                if type(resolved_target_cap) is int and resolved_target_cap > 0
+                else (
+                    int(source_result["source_capture_id"])
+                    if type(source_result.get("source_capture_id")) is int
+                    else None
+                )
+            )
+            if isinstance(plan, dict):
+                # 从当前PG真实目录事实逐日逐坐标解析捕获映射，严禁用单一capture覆盖全历史窗口。
+                plan["endpoint_capture_ids_by_session_coordinate"] = dict(
+                    px_state["endpoint_capture_ids_by_session_coordinate"]
+                )
+                plan["endpoint_capture_ids_by_session"] = dict(
+                    px_state["endpoint_capture_ids_by_session"]
+                )
+                plan["price_capture_inputs"] = list(px_state["price_capture_inputs"])
                 preview = plan.get("source_capture_preview")
                 if isinstance(preview, dict):
                     preview["versions"] = plan["price_capture_inputs"]
-                    preview["window_status"] = "PAIRED_CAPTURE_ID_AVAILABLE"
+                    preview["window_status"] = px_state["window_status"]
+                    preview["source_capture_id"] = (
+                        source_capture_id
+                        if px_state["window_status"] == "PAIRED_CAPTURE_ID_AVAILABLE"
+                        else None
+                    )
         except Exception as error:  # noqa: BLE001 - 价格来源失败仅阻断依赖它的后继，不回滚已提交的独立来源。
             failed_sources.add("BAOSTOCK_PRICES")
             price_units = [

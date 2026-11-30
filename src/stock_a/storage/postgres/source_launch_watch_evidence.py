@@ -1080,6 +1080,7 @@ def read_source_seed_t1_outcomes(
 ) -> dict[str, dict[str, Any]]:
     """按当前页读取已存Seed条件、QFQ收盘与共享T+1 typed结果。"""
     from stock_a.domain.tri_state import reduce_seed_with_safety
+    from stock_a.research.source_forward_path import _same_economic_coordinate
     from stock_a.storage.postgres import source_raw
     from stock_a.storage.postgres.research_facts import PATH_VERSION
 
@@ -1156,16 +1157,25 @@ def read_source_seed_t1_outcomes(
         endpoint_capture_status = "NOT_DUE" if next_session is None else "UNKNOWN"
         if next_session is not None:
             cursor.execute(
-                """SELECT c.capture_id,
-                          (SELECT count(*) FROM source_raw_daily d
-                           WHERE d.qfq_source_capture_id=c.capture_id AND d.session_date=%s),
+                """WITH t1_qfq_caps AS (
+                       SELECT d.qfq_source_capture_id AS capture_id,
+                              count(*) FILTER (
+                                  WHERE d.board IN ('MAIN_BOARD', 'GEM')
+                              )::bigint AS research_row_count
+                       FROM source_raw_daily d
+                       WHERE d.session_date=%s
+                         AND d.qfq_source_capture_id IS NOT NULL
+                       GROUP BY d.qfq_source_capture_id
+                   )
+                   SELECT c.capture_id,
+                          q.research_row_count,
                           c.provider,c.parser_contract,c.source_time_quality,
                           c.source_clock_role,c.source_available_at,c.price_coordinates
-                   FROM source_captures c
+                   FROM t1_qfq_caps q
+                   JOIN source_captures c ON c.capture_id=q.capture_id
                    WHERE c.range_start_session<=%s AND c.range_end_session>=%s
-                     AND c.capture_id=%s
                    ORDER BY c.capture_id""",
-                (next_session, next_session, next_session, source_capture_id),
+                (next_session, next_session, next_session),
             )
             endpoint_captures = cursor.fetchall()
             if len(endpoint_captures) == 1:
@@ -1178,13 +1188,11 @@ def read_source_seed_t1_outcomes(
                     and endpoint_capture[4] == "NON_PIT_OBSERVED"
                     and endpoint_capture[5] == "BAOSTOCK_QUERY_CAPTURED_NON_PIT"
                     and endpoint_capture[6] is None
-                    and set(endpoint_capture[7] or ())
-                    == {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
+                    and "FORWARD_ADJUSTED" in set(endpoint_capture[7] or ())
                     and t0_capture[5] == "NON_PIT_OBSERVED"
                     and t0_capture[6] == "BAOSTOCK_QUERY_CAPTURED_NON_PIT"
                     and t0_capture[7] is None
-                    and set(t0_capture[8] or ())
-                    == {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
+                    and "FORWARD_ADJUSTED" in set(t0_capture[8] or ())
                 ):
                     endpoint_capture_status = "AVAILABLE"
                 else:
@@ -1286,7 +1294,7 @@ def read_source_seed_t1_outcomes(
                           s.price_coordinate, s.calendar_revision,
                           r0.qfq_close_quality, r0.qfq_close, r0.qfq_close_reason,
                           r1.qfq_close_quality, r1.qfq_close, r1.qfq_close_reason,
-                          r1.source_capture_id, p.endpoint_session, p.maturity,
+                          r1.qfq_source_capture_id, p.endpoint_session, p.maturity,
                           p.endpoint_quality, p.endpoint_reason,
                           p.endpoint_numerator, p.endpoint_denominator,
                           p.path_quality, p.path_reasons,
@@ -1308,7 +1316,7 @@ def read_source_seed_t1_outcomes(
                     AND r0.source_symbol=s.source_symbol
                    LEFT JOIN source_raw_daily r1
                      ON r1.session_date=%s
-                    AND r1.qfq_source_capture_id=s.source_capture_id
+                    AND r1.qfq_source_capture_id=%s
                     AND r1.source_symbol=s.source_symbol
                    LEFT JOIN source_forward_path_facts p
                      ON p.target_session=s.target_session
@@ -1326,6 +1334,7 @@ def read_source_seed_t1_outcomes(
                    ORDER BY s.source_symbol""",
                 (
                     next_session,
+                    endpoint_capture_id,
                     PATH_VERSION,
                     next_session,
                     target_session,
@@ -1476,6 +1485,16 @@ def read_source_seed_t1_outcomes(
                             if reason
                         )
                     )
+                elif not _same_economic_coordinate(
+                    f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{source_capture_id}:{symbol}",
+                    (
+                        f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{t1_capture_id}:{symbol}"
+                        if t1_capture_id is not None
+                        else None
+                    ),
+                ):
+                    status = "UNKNOWN"
+                    status_reasons = ["QFQ_CROSS_CAPTURE_CONTINUITY_UNPROVEN"]
                 elif (
                     t0_quality != "OBSERVED"
                     or t1_quality != "OBSERVED"

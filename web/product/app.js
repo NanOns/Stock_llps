@@ -6012,6 +6012,11 @@ async function openStock(symbol, row = {}) {
   );
   if (!$("stockDialog").open) $("stockDialog").showModal();
   try {
+    const prePlan = planOpenStockCoordinateRequests(
+      selected,
+      resolvedInfo,
+      null,
+    );
     const stockRequest = {
       symbol,
       target_session: c.target_session,
@@ -6022,8 +6027,8 @@ async function openStock(symbol, row = {}) {
       industry_snapshot_id: c.industry_snapshot_id ?? null,
       concept_snapshot_id: c.concept_snapshot_id ?? null,
     };
-    if (resolvedQfqCaptureId)
-      stockRequest.source_capture_id = resolvedQfqCaptureId;
+    if (prePlan.qfqAvailable && prePlan.resolvedQfqCaptureId)
+      stockRequest.source_capture_id = prePlan.resolvedQfqCaptureId;
     const data = await stockApi("/api/preview/stock", stockRequest);
     if (token !== state.stockRequest) return;
     const coordPlan = planOpenStockCoordinateRequests(

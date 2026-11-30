@@ -749,9 +749,9 @@ def _persist_profile_records_once(
     requested = {item["source_symbol"]: item for item in prepared}
     with _transaction(config, write=True) as (_connection, cursor, _scope):
         cursor.execute(
-            """SELECT id, source_symbol, market, board, source_capture_id
+            """SELECT id, source_symbol, market, board, qfq_source_capture_id
 FROM source_raw_daily
-WHERE session_date=%s AND source_capture_id=%s
+WHERE session_date=%s AND qfq_source_capture_id=%s
 ORDER BY source_symbol""",
             (
                 target_session,

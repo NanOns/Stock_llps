@@ -404,10 +404,27 @@ export function planOpenStockCoordinateRequests(
     resolvedInfo?.source_capture_ids_by_coordinate?.RAW_UNADJUSTED,
     selected?.raw_source_capture_id,
   );
-  const resolvedQfqCaptureId = pickId(
-    resolvedInfo?.source_capture_ids_by_coordinate?.FORWARD_ADJUSTED,
-    selected?.qfq_source_capture_id,
-  );
+  const selectedQfq = resolveQfqContextState(selected);
+  const infoQfqCoverage = resolvedInfo?.qfq_coverage_status || null;
+  const infoQfqUnavailable =
+    infoQfqCoverage === "MISSING" ||
+    infoQfqCoverage === "INCOMPLETE" ||
+    infoQfqCoverage === "CONFLICT";
+  const selectedQfqExplicitlyUnavailable =
+    selected &&
+    typeof selected.qfq_coverage_status === "string" &&
+    selected.qfq_coverage_status !== "" &&
+    !selectedQfq.ready;
+  const resolvedQfqCaptureId =
+    infoQfqUnavailable || selectedQfqExplicitlyUnavailable
+      ? null
+      : pickId(
+          resolvedInfo?.source_capture_ids_by_coordinate?.FORWARD_ADJUSTED,
+          selectedQfq.ready ? selectedQfq.captureId : null,
+          !selected?.qfq_coverage_status
+            ? selected?.qfq_source_capture_id
+            : null,
+        );
   const detailCoords =
     detail?.source_capture_ids_by_coordinate ||
     detail?.source_version?.source_capture_ids_by_coordinate ||
@@ -421,21 +438,47 @@ export function planOpenStockCoordinateRequests(
       : null,
     resolvedRawCaptureId,
   );
-  const detailQfqCaptureId = pickId(
-    detailCoords.FORWARD_ADJUSTED,
-    detail?.qfq_source_capture_id,
-    detail?.price_coordinate === "FORWARD_ADJUSTED"
-      ? detail?.source_capture_id
-      : null,
-    resolvedQfqCaptureId,
-  );
+  const detailQfqCoverage =
+    detail?.source_version?.qfq_coverage_status ||
+    detail?.qfq_coverage_status ||
+    null;
+  const detailQfqStatusRaw = detail?.qfq_status || detail?.qfq?.status || null;
+  const detailExplicitlyDegraded =
+    detail !== null &&
+    (detail.degraded_mode === "RAW_ONLY_QFQ_UNAVAILABLE" ||
+      detailQfqStatusRaw === "NOT_COMPUTED" ||
+      detailQfqStatusRaw === "CONFLICT" ||
+      detailQfqCoverage === "MISSING" ||
+      detailQfqCoverage === "INCOMPLETE" ||
+      detailQfqCoverage === "CONFLICT");
+  const detailQfqCaptureId = detailExplicitlyDegraded
+    ? null
+    : detail !== null
+      ? pickId(
+          detailCoords.FORWARD_ADJUSTED,
+          detail?.qfq_source_capture_id,
+          detail?.price_coordinate === "FORWARD_ADJUSTED"
+            ? detail?.source_capture_id
+            : null,
+        )
+      : resolvedQfqCaptureId;
   const qfqAvailable = Boolean(detailQfqCaptureId);
+  const qfqStatus = qfqAvailable
+    ? "AVAILABLE"
+    : detailQfqStatusRaw === "CONFLICT" ||
+        detailQfqCoverage === "CONFLICT" ||
+        infoQfqCoverage === "CONFLICT" ||
+        selectedQfq.status === "CONFLICT"
+      ? "CONFLICT"
+      : "NOT_COMPUTED";
   return {
     resolvedRawCaptureId,
     resolvedQfqCaptureId,
     detailRawCaptureId,
     detailQfqCaptureId,
     qfqAvailable,
+    qfqStatus,
+    qfqReason: detail?.qfq_reason || null,
     defaultHistoryCoordinate: qfqAvailable
       ? "FORWARD_ADJUSTED"
       : "RAW_UNADJUSTED",
