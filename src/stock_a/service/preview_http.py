@@ -5993,15 +5993,29 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 )
 
                 try:
-                    seg_capture_id = (
+                    requested_seg_capture_id = (
                         _capture_id(values["source_capture_id"])
                         if "source_capture_id" in values
-                        else _resolve_default_source_capture_id(
-                            self.preview_server.state.config,
-                            target_session=as_of,
-                            research_cutoff=cutoff,
-                        )
+                        else None
                     )
+                    seg_source = read_source_version_context(
+                        self.preview_server.state.config,
+                        target_session=as_of,
+                        source_capture_id=requested_seg_capture_id,
+                        research_cutoff=cutoff,
+                        price_coordinate="FORWARD_ADJUSTED",
+                    )
+                    if seg_source.get("status") != "AVAILABLE" or (
+                        requested_seg_capture_id is not None
+                        and seg_source.get("source_capture_id")
+                        != requested_seg_capture_id
+                    ):
+                        raise PreviewHttpError(
+                            409,
+                            "SOURCE_OBSERVATION_SEGMENT_CAPTURE_MISMATCH",
+                            "指定来源捕获与观察日BaoStock前复权(QFQ)唯一有效捕获不一致",
+                        )
+                    seg_capture_id = int(seg_source["source_capture_id"])
                     result = read_source_observation_segments(
                         self.preview_server.state.config,
                         as_of=as_of,
@@ -8605,6 +8619,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "PREVIEW_SOURCE_CHANGE_SESSIONS_NOT_ADJACENT",
                         "前后日期必须是同一日历版本中的相邻官方会话",
                     )
+            raw_only_degraded = False
             history = _read_baostock_history(
                 self.preview_server.state.config,
                 source_symbol=symbol,
@@ -8614,14 +8629,42 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 sessions=sessions,
                 cutoff=self.preview_server.state.research_cutoff,
             )
-            source_context = _baostock_source_context(
-                self.preview_server.state.config,
-                target_session=target,
-                research_cutoff=self.preview_server.state.research_cutoff,
-                source_capture_id=requested_source_capture_id,
-                target_price_rows=history["history_rows"],
-                price_coordinate=price_coordinate,
-            )
+            try:
+                source_context = _baostock_source_context(
+                    self.preview_server.state.config,
+                    target_session=target,
+                    research_cutoff=self.preview_server.state.research_cutoff,
+                    source_capture_id=requested_source_capture_id,
+                    target_price_rows=history["history_rows"],
+                    price_coordinate=price_coordinate,
+                )
+            except PreviewHttpError as context_error:
+                if (
+                    post_path == "/api/preview/stock"
+                    and requested_source_capture_id is None
+                    and context_error.code == "BAOSTOCK_CAPTURE_COVERAGE_INCOMPLETE"
+                ):
+                    price_coordinate = "RAW_UNADJUSTED"
+                    raw_only_degraded = True
+                    history = _read_baostock_history(
+                        self.preview_server.state.config,
+                        source_symbol=symbol,
+                        target_session=target,
+                        source_capture_id=None,
+                        price_coordinate="RAW_UNADJUSTED",
+                        sessions=sessions,
+                        cutoff=self.preview_server.state.research_cutoff,
+                    )
+                    source_context = _baostock_source_context(
+                        self.preview_server.state.config,
+                        target_session=target,
+                        research_cutoff=self.preview_server.state.research_cutoff,
+                        source_capture_id=None,
+                        target_price_rows=history["history_rows"],
+                        price_coordinate="RAW_UNADJUSTED",
+                    )
+                else:
+                    raise
             source_capture_id = _capture_id(source_context.get("source_capture_id"))
             if (
                 requested_source_capture_id is not None
@@ -8684,8 +8727,11 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 for point in points:
                     point = dict(point)
                     point_capture = point.get("source_capture_id")
+                    row_present = bool(point.get("raw_row_present"))
                     if (
                         point.get("price_coordinate") != price_coordinate
+                        or (row_present and point_capture is None)
+                        or (not row_present and point_capture is not None)
                         or (
                             point_capture is not None
                             and _capture_id(point_capture) <= 0
@@ -8768,6 +8814,244 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 ],
                             }
                         )
+                self._send_json(200, result)
+                return
+            if raw_only_degraded:
+                raw_timeline = research_entry.research_stock_pg_history_timeline(
+                    symbol=symbol,
+                    target_session=target.isoformat(),
+                    source_capture_id=source_capture_id,
+                    price_coordinate="RAW_UNADJUSTED",
+                    session_dates=sessions,
+                    history_rows=history["history_rows"],
+                    missing_history_sessions=tuple(
+                        date.fromisoformat(item)
+                        for item in history["missing_history_sessions"]
+                    ),
+                    profile_contract=self.preview_server.state.profile_contract,
+                )
+                target_point = (
+                    raw_timeline["points"][-1] if raw_timeline.get("points") else {}
+                )
+                raw_ohlc = target_point.get("raw_ohlc") or {}
+                raw_activity = target_point.get("raw_activity") or {}
+
+                def _raw_field(name: str) -> dict[str, Any]:
+                    field = raw_ohlc.get(name)
+                    if isinstance(field, Mapping):
+                        return dict(field)
+                    return {
+                        "value": field,
+                        "quality": target_point.get("raw_price_quality") or "UNKNOWN",
+                        "reason": target_point.get("raw_price_reason")
+                        or "UNKNOWN_HISTORY_SESSION_NOT_STORED",
+                    }
+
+                qfq_missing_reason = "BAOSTOCK_QFQ_CAPTURE_MISSING"
+                core_reason = "CORE_REQUIRES_FORWARD_ADJUSTED_COORDINATE"
+                core_fields = {
+                    field_id: {
+                        "value": None,
+                        "quality": "NOT_COMPUTED",
+                        "reason": core_reason,
+                    }
+                    for field_id in (
+                        "core.ma5",
+                        "core.ma10",
+                        "core.ma20",
+                        "core.ma60",
+                        "core.atr20",
+                        "core.ret20",
+                        "core.prior_high20",
+                        "core.amount_ratio20",
+                        "core.volume_ratio20",
+                    )
+                }
+                from stock_a.sources.baostock.identity import eligible_research_board
+                from stock_a.storage.postgres.baostock_price_facts import (
+                    read_baostock_basic_names_for_capture,
+                    read_baostock_price_detail,
+                )
+
+                display_name = None
+                try:
+                    names_payload = read_baostock_basic_names_for_capture(
+                        self.preview_server.state.config,
+                        source_capture_id=source_capture_id,
+                    )
+                    if isinstance(names_payload, Mapping):
+                        names_dict = names_payload.get("names") or {}
+                        if isinstance(names_dict, Mapping):
+                            entry = names_dict.get(symbol)
+                            if isinstance(entry, Mapping):
+                                display_name = entry.get("display_name")
+                            elif isinstance(entry, str):
+                                display_name = entry
+                except Exception:
+                    display_name = None
+                try:
+                    baostock_price_source = read_baostock_price_detail(
+                        self.preview_server.state.config,
+                        source_symbol=symbol,
+                        target_session=target,
+                        research_cutoff=research_cutoff,
+                        source_capture_id=source_capture_id,
+                    )
+                except Exception as error:
+                    baostock_price_source = {
+                        "status": "UNKNOWN",
+                        "reason_code": getattr(error, "code", type(error).__name__),
+                        "message": "BaoStock未复权价格来源读回失败；没有替换为其它价格来源。",
+                        "source": "BAOSTOCK",
+                        "source_symbol": symbol,
+                        "target_session": target.isoformat(),
+                        "research_cutoff": research_cutoff.isoformat(),
+                        "price_coordinate": "RAW_UNADJUSTED",
+                        "source_capture_id": source_capture_id,
+                        "pit_status": "NON_PIT",
+                        "source_network_called": False,
+                        "database_write_attempted": False,
+                    }
+                identity = self.preview_server.state.snapshot_identity(
+                    target_session=target.isoformat(),
+                    source_capture_id=source_capture_id,
+                    price_coordinate="RAW_UNADJUSTED",
+                    session_count=session_count,
+                    session_start=sessions[0].isoformat(),
+                    calendar_revision=calendar_revision,
+                )
+                out_of_scope = eligible_research_board(symbol) is None
+                not_computed_block = {
+                    "status": (
+                        "NOT_IN_FORMAL_RESEARCH_UNIVERSE"
+                        if out_of_scope
+                        else "NOT_COMPUTED"
+                    ),
+                    "reason": (
+                        "OUT_OF_FORMAL_RESEARCH_MARKET_OR_BOARD"
+                        if out_of_scope
+                        else qfq_missing_reason
+                    ),
+                }
+                result = {
+                    "ok": True,
+                    "status": "RAW_ONLY_QFQ_NOT_COMPUTED",
+                    "degraded_mode": "RAW_ONLY_QFQ_UNAVAILABLE",
+                    "qfq_status": "NOT_COMPUTED",
+                    "qfq_reason": qfq_missing_reason,
+                    "symbol": symbol,
+                    "source_symbol": symbol,
+                    "display_name": display_name,
+                    "target_session": target.isoformat(),
+                    "price_coordinate": "RAW_UNADJUSTED",
+                    "time_role": "NON_PIT_RETROSPECTIVE",
+                    "source_capture_id": source_capture_id,
+                    "raw_source_capture_id": source_capture_id,
+                    "qfq_source_capture_id": None,
+                    "source_capture_ids_by_coordinate": {
+                        "RAW_UNADJUSTED": source_capture_id,
+                        "FORWARD_ADJUSTED": None,
+                    },
+                    "price_coordinates": {
+                        "absolute_spot": "RAW_UNADJUSTED",
+                        "cross_session_research": "NOT_COMPUTED",
+                    },
+                    "raw": {
+                        "price_coordinate": "RAW_UNADJUSTED",
+                        "source_capture_id": target_point.get("source_capture_id"),
+                        "bar_status": target_point.get("raw_status"),
+                        "price_quality": target_point.get("raw_price_quality"),
+                        "price_reason": target_point.get("raw_price_reason"),
+                        "open": _raw_field("open"),
+                        "high": _raw_field("high"),
+                        "low": _raw_field("low"),
+                        "close": _raw_field("close"),
+                        "volume": raw_activity.get("volume"),
+                        "amount": raw_activity.get("amount"),
+                        "source_capture_ids_by_coordinate": {
+                            "RAW_UNADJUSTED": source_capture_id,
+                            "FORWARD_ADJUSTED": None,
+                        },
+                    },
+                    "qfq": {
+                        "status": "NOT_COMPUTED",
+                        "reason": qfq_missing_reason,
+                        "close": {
+                            "value": None,
+                            "quality": "NOT_COMPUTED",
+                            "reason": qfq_missing_reason,
+                        },
+                    },
+                    "core": {
+                        "status": "NOT_COMPUTED",
+                        "reason": core_reason,
+                        "fields": core_fields,
+                    },
+                    "profile_preview": {
+                        "status": "NOT_COMPUTED",
+                        "reason": "PROFILE_REQUIRES_FORWARD_ADJUSTED_COORDINATE",
+                        "components": [],
+                    },
+                    "window": {
+                        "requested_sessions": session_count,
+                        "real_bar_count": raw_timeline.get("valid_price_bar_count", 0),
+                        "raw_row_count": raw_timeline.get("raw_row_count", 0),
+                        "missing_row_count": raw_timeline.get("missing_row_count", 0),
+                    },
+                    "snapshot_identity": identity,
+                    "source_version": source_context,
+                    "selection": {
+                        "source_symbol": symbol,
+                        "target_session": target.isoformat(),
+                        "source_capture_id": source_capture_id,
+                        "session_count": session_count,
+                        "calendar_revision": calendar_revision,
+                        "price_coordinate": "RAW_UNADJUSTED",
+                    },
+                    "population_status": {
+                        "source_candidates": "PG_SOURCE_CANDIDATES_NON_PIT",
+                        "official_listing_population": "UNKNOWN_NOT_CONNECTED",
+                        "selected_or_excluded": "NOT_EVALUATED",
+                    },
+                    "baostock_price_source": baostock_price_source,
+                    "source_seed": (
+                        {
+                            "status": "OUT_OF_FORMAL_RESEARCH_SCOPE",
+                            "source_symbol": symbol,
+                            "reason": "OUT_OF_FORMAL_RESEARCH_MARKET_OR_BOARD",
+                            "message": "该证券属于科创板或非正式研究板别，仅保留底层来源检索与基础价格画像。",
+                        }
+                        if out_of_scope
+                        else {
+                            "status": "NOT_COMPUTED",
+                            "source_symbol": symbol,
+                            "reason": qfq_missing_reason,
+                            "message": "目标日缺少前复权(QFQ)捕获，来源Seed诊断未计算；未复权基础价格独立可用。",
+                        }
+                    ),
+                    "seed_t1_outcome": dict(not_computed_block),
+                    "formal_d0_admission": dict(not_computed_block),
+                    "t0_observation": {
+                        **not_computed_block,
+                        "formal_d0_admission": dict(not_computed_block),
+                    },
+                    "stored_research_evidence": {
+                        "d0": {"status": "NOT_COMPUTED", "reason": qfq_missing_reason},
+                        "seed": {
+                            "status": "NOT_COMPUTED",
+                            "reason": qfq_missing_reason,
+                        },
+                        "d1": {"status": "NOT_COMPUTED", "reason": qfq_missing_reason},
+                        "rules": {
+                            "status": "NOT_COMPUTED",
+                            "reason": qfq_missing_reason,
+                        },
+                        "formal_d0_admission": dict(not_computed_block),
+                    },
+                    "stored_research_evidence_status": "NOT_COMPUTED",
+                    "database_write": False,
+                    "ddl_executed": False,
+                }
                 self._send_json(200, result)
                 return
             result = research_entry.research_stock_pg_history_preview(
@@ -9152,7 +9436,10 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         source_symbol=symbol,
                         target_session=target,
                         research_cutoff=research_cutoff,
-                        source_capture_id=source_context["source_capture_id"],
+                        source_capture_id=(
+                            source_context.get("raw_source_capture_id")
+                            or source_context["source_capture_id"]
+                        ),
                     )
                 except Exception as error:
                     result["baostock_price_source"] = {

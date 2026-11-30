@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from fractions import Fraction
 from typing import Any, Iterable, Mapping, Sequence
 from stock_a.domain import ContractError, FieldValue, exact_number, unknown
@@ -28,6 +28,16 @@ _PRICE_RELATION_FIELDS = (
     "core.prior_high20",
 )
 _PRICE_RELATION_VALUES = frozenset({"BELOW", "EQUAL", "ABOVE"})
+
+
+def _iso_timestamp(value: Any) -> str | None:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
 
 
 def _timeline_valid_qfq_bar(row: Mapping[str, Any] | None) -> bool:
@@ -333,11 +343,30 @@ def _raw_coordinate_price_timeline(
             "quality": "NOT_APPLICABLE",
             "reason": reason,
         }
+        row_capture_id = (
+            int(row["source_capture_id"])
+            if row is not None and row.get("source_capture_id") is not None
+            else None
+        )
+        point_coordinate_id = (
+            f"RAW_UNADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{row_capture_id}:{symbol}"
+            if row_capture_id is not None
+            else None
+        )
         points.append(
             {
                 "session_date": session.isoformat(),
                 "source_symbol": symbol,
-                "source_capture_id": source_capture_id,
+                "source_capture_id": row_capture_id,
+                "source_time_quality": row.get("source_time_quality") if row else None,
+                "source_available_at": (
+                    _iso_timestamp(
+                        row.get("source_available_at")
+                        or row.get("capture_available_at")
+                    )
+                    if row
+                    else None
+                ),
                 "price_coordinate": "RAW_UNADJUSTED",
                 "time_role": "NON_PIT_RETROSPECTIVE",
                 "raw_row_present": row is not None,
@@ -403,7 +432,7 @@ def _raw_coordinate_price_timeline(
                 },
                 "prior_high20_window": dict(prior_window),
                 "prior_high20_excludes_target_session": True,
-                "coordinate_id": coordinate_id,
+                "coordinate_id": point_coordinate_id,
                 "producer": "stock_a.storage.postgres.baostock_price_facts",
                 "semantic_version": "BAOSTOCK_RAW_PRICE_ONLY_R1",
                 "comparison": {
@@ -448,10 +477,8 @@ def _raw_coordinate_price_timeline(
         "calendar_id": calendar_id,
         "calendar_revision": calendar_revision,
         "total_session_count": len(sessions),
-        "raw_row_count": sum(
-            row.get("source_capture_id") == source_capture_id
-            for row in rows_by_session.values()
-        ),
+        "raw_row_count": len(rows_by_session),
+        "missing_row_count": len(sessions) - len(rows_by_session),
         "valid_price_bar_count": valid_count,
         "known_count": 0,
         "unknown_count": 0,
@@ -1387,6 +1414,16 @@ def research_stock_pg_history_timeline(
         raw_quality_counts[raw_quality] = raw_quality_counts.get(raw_quality, 0) + 1
         qfq_ohlc = _timeline_qfq_ohlc(row)
         raw_ohlc = _timeline_raw_ohlc(row)
+        row_capture_id = (
+            int(row["source_capture_id"])
+            if row is not None and row.get("source_capture_id") is not None
+            else None
+        )
+        point_coordinate_id = (
+            f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{row_capture_id}:{normalized}"
+            if row_capture_id is not None
+            else None
+        )
         preview = None
         if row is not None:
             prefix_sessions = sessions[: index + 1]
@@ -1396,11 +1433,7 @@ def research_stock_pg_history_timeline(
             prefix_missing = tuple(
                 day for day in prefix_sessions if day not in rows_by_session
             )
-            day_capture_id = (
-                int(row["source_capture_id"])
-                if row is not None and row.get("source_capture_id") is not None
-                else source_capture_id
-            )
+            day_capture_id = row_capture_id
             preview = research_stock_pg_history_preview(
                 symbol=normalized,
                 target_session=session.isoformat(),
@@ -1531,7 +1564,15 @@ def research_stock_pg_history_timeline(
         point = {
             "session_date": session.isoformat(),
             "source_symbol": normalized,
-            "source_capture_id": source_capture_id,
+            "source_capture_id": row_capture_id,
+            "source_time_quality": row.get("source_time_quality") if row else None,
+            "source_available_at": (
+                _iso_timestamp(
+                    row.get("source_available_at") or row.get("capture_available_at")
+                )
+                if row
+                else None
+            ),
             "price_coordinate": price_coordinate,
             "time_role": "NON_PIT_RETROSPECTIVE",
             "raw_row_present": row is not None,
@@ -1589,7 +1630,7 @@ def research_stock_pg_history_timeline(
             "atr20_window": atr20_window,
             "prior_high20_window": prior_window,
             "prior_high20_excludes_target_session": True,
-            "coordinate_id": coordinate_id,
+            "coordinate_id": point_coordinate_id,
             "producer": "stock_a.research.core:calculate_core",
             "semantic_version": "CORE_PRIMITIVES_FIELDSET_R2",
         }
@@ -1634,6 +1675,7 @@ def research_stock_pg_history_timeline(
         "calendar_revision": calendar_revision,
         "total_session_count": len(sessions),
         "raw_row_count": len(rows),
+        "missing_row_count": len(missing),
         "valid_price_bar_count": valid_price_bar_count,
         "known_count": known_count,
         "unknown_count": len(points) - known_count,

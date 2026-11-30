@@ -1,13 +1,19 @@
 import { requestD1Material } from "./api.js";
 import { mountDataJobPages } from "./data_jobs.js";
 import {
+  buildAdjacentQfqSourceLaunchWatchRequest,
   buildD1MaterialRequest,
+  buildFocusObservationSegmentsQuery,
+  buildMarketDetailRows,
   byId,
   d1MaterialState,
   displayBoardName,
   displayStockCode,
   displayStockName,
   displayStockTitle,
+  planOpenStockCoordinateRequests,
+  qfqCaptureStateForDate,
+  resolveQfqContextState,
 } from "./state.js";
 import { renderD1MaterialMarket, setD1MaterialStatus } from "./market.js";
 import { renderD1Boards, renderD1Members } from "./sectors.js";
@@ -3706,16 +3712,21 @@ async function loadFocusAuto(context, offset = 0) {
       "当前未按板块筛选；可从观察对象的行业/GN标签进入板内名单。";
   }
   void loadFocusMarketContext(context);
-  const previousPriceVersion = closedRawEntryForDate(context?.previous_session);
-  if (
-    !context?.previous_session ||
-    !context?.source_capture_id ||
-    !previousPriceVersion?.source_capture_id
-  ) {
-    message("focusAutoStatus", "相邻同源会话不可用；自动观察范围 UNKNOWN。");
+  const adjacentQfq = buildAdjacentQfqSourceLaunchWatchRequest(
+    context,
+    state.versions,
+    {
+      watch_group: state.focusAutoGroup,
+      board: state.focusAutoBoard,
+      offset,
+      limit: 15,
+    },
+  );
+  if (!adjacentQfq.ok) {
+    message("focusAutoStatus", `${adjacentQfq.status}：${adjacentQfq.message}`);
     renderFocusS2T1Cohort({
-      status: "UNKNOWN",
-      reason_codes: ["ADJACENT_SOURCE_CONTEXT_UNAVAILABLE"],
+      status: adjacentQfq.status,
+      reason_codes: [adjacentQfq.reason_code],
     });
     return;
   }
@@ -3724,36 +3735,10 @@ async function loadFocusAuto(context, offset = 0) {
     "正在读取已保存 D0 与来源级 Seed、D1、九规则观察…",
   );
   try {
-    const result = await api("/api/preview/source-launch-watch", {
-      before_session: context.previous_session,
-      target_session: context.target_session,
-      research_cutoff: context.research_cutoff,
-      before_source_capture_id: previousPriceVersion.source_capture_id,
-      source_capture_id: context.source_capture_id,
-      industry_snapshot_id: context.industry_snapshot_id,
-      concept_snapshot_id: context.concept_snapshot_id,
-      ...(Number.isInteger(context.d1_history_session_count) &&
-      context.d1_history_session_count >= 2 &&
-      context.d1_history_session_count <= 60
-        ? { d1_history_session_count: context.d1_history_session_count }
-        : {}),
-      ...(Number.isInteger(context.stock_history_session_count) &&
-      context.stock_history_session_count >= 1 &&
-      context.stock_history_session_count <= 250
-        ? {
-            history_session_count: context.stock_history_session_count,
-          }
-        : {}),
-      watch_group: state.focusAutoGroup,
-      ...(state.focusAutoBoard
-        ? {
-            board_kind: state.focusAutoBoard.board_kind,
-            board_native_id: state.focusAutoBoard.board_native_id,
-          }
-        : {}),
-      offset,
-      limit: 15,
-    });
+    const result = await api(
+      "/api/preview/source-launch-watch",
+      adjacentQfq.request,
+    );
     if (
       token !== state.focusAutoRequest ||
       state.selected !== context ||
@@ -4486,30 +4471,11 @@ async function loadFocusObservationSegments(context, offset = 0) {
     true;
   message("focusSegmentPage", "—");
   message("focusSegmentEventPage", "—");
-  if (!context?.contextReady || !context?.source_capture_id) {
-    message(
-      "focusSegmentOutcomeStatus",
-      "T0日期或BaoStock捕获不可用；观察结局 UNKNOWN。",
-    );
-    message(
-      "focusSegmentStatus",
-      "研究日期或BaoStock捕获不可用；观察段状态 UNKNOWN。",
-    );
-    message(
-      "focusSegmentEventStatus",
-      "事件日期或BaoStock捕获不可用；事件状态 UNKNOWN。",
-    );
-    return;
-  }
-  message("focusSegmentStatus", "正在读取已完成的PG来源观察段…");
   const requestedRule = state.focusSegmentRule;
   const status = $("focusSegmentStatusFilter").value;
   const selectedEvent = $("focusSegmentEventFilter").value;
   const eventOffset = state.focusSegmentEventOffset;
-  const query = {
-    as_of: context.target_session,
-    research_cutoff: context.research_cutoff,
-    source_capture_id: context.source_capture_id,
+  const segmentQueryResult = buildFocusObservationSegmentsQuery(context, {
     rule: requestedRule || "ALL",
     status,
     event: selectedEvent,
@@ -4518,7 +4484,24 @@ async function loadFocusObservationSegments(context, offset = 0) {
     event_offset: eventOffset,
     event_limit: 20,
     outcome_horizon: $("focusSegmentOutcomeHorizon").value,
-  };
+  });
+  if (!segmentQueryResult.ok) {
+    message(
+      "focusSegmentOutcomeStatus",
+      `${segmentQueryResult.status}：${segmentQueryResult.message}`,
+    );
+    message(
+      "focusSegmentStatus",
+      `${segmentQueryResult.status}：${segmentQueryResult.message}`,
+    );
+    message(
+      "focusSegmentEventStatus",
+      `${segmentQueryResult.status}：${segmentQueryResult.message}`,
+    );
+    return;
+  }
+  message("focusSegmentStatus", "正在读取已完成的PG来源观察段…");
+  const query = segmentQueryResult.query;
   try {
     const result = await api(
       `/api/product/source-observation-segments?${new URLSearchParams(query)}`,
@@ -4570,7 +4553,7 @@ async function loadFocusObservationSegments(context, offset = 0) {
         : "";
     message(
       "focusSegmentStatus",
-      `${context.target_session} · 来源捕获 ${context.source_capture_id} · ${result.rule_id || selectedRule} · 已登记观察段 ${denominator.enrollment_count ?? 0} / 独立来源代码 ${denominator.independent_source_symbol_count ?? 0} · ${summary || "没有已存状态分布"} · ${result.identity_status || "SOURCE_SYMBOL_ONLY"} / ${result.scope || "NON_PIT_EXPLORATORY"} / ${result.price_coordinate || "RAW_UNADJUSTED"}${nextSessionStatus}`,
+      `${context.target_session} · QFQ捕获 ${segmentQueryResult.qfq_capture_id} · ${result.rule_id || selectedRule} · 已登记观察段 ${denominator.enrollment_count ?? 0} / 独立来源代码 ${denominator.independent_source_symbol_count ?? 0} · ${summary || "没有已存状态分布"} · ${result.identity_status || "SOURCE_SYMBOL_ONLY"} / ${result.scope || "NON_PIT_EXPLORATORY"} / ${result.price_coordinate || "FORWARD_ADJUSTED"}${nextSessionStatus}`,
     );
     const items = Array.isArray(result.results) ? result.results : [];
     for (const item of items)
@@ -4757,19 +4740,30 @@ async function loadD0Overview(c) {
   const token = ++state.d0Request;
   if (c?.profileResolution) await c.profileResolution;
   if (token !== state.d0Request || state.selected !== c) return;
-  const before = closedRawEntryForDate(c.previous_session);
-  if (!before || !c.source_capture_id) {
+  const adjacentQfq = buildAdjacentQfqSourceLaunchWatchRequest(
+    c,
+    state.versions,
+    {
+      watch_group: "D0_NEW",
+      offset: state.d0Offset,
+      limit: 30,
+    },
+  );
+  if (!adjacentQfq.ok) {
     state.d0Result = null;
-    state.d0Status = "UNKNOWN";
-    state.d0Error = "相邻官方会话缺少唯一BaoStock价格捕获";
+    state.d0Status = adjacentQfq.status;
+    state.d0Error = adjacentQfq.message;
+    message("d0Status", `${adjacentQfq.status}：${adjacentQfq.message}`);
     message(
-      "d0Status",
-      "相邻官方会话缺少唯一BaoStock价格捕获，D0新增状态为UNKNOWN。",
+      "overviewBoards",
+      `${adjacentQfq.status}：相邻官方会话QFQ捕获不可用，板块变化未计算。`,
     );
-    message("overviewBoards", "相邻官方会话价格捕获不可用，板块变化UNKNOWN。");
-    message("overviewStocks", "相邻官方会话价格捕获不可用，个股变化UNKNOWN。");
+    message(
+      "overviewStocks",
+      `${adjacentQfq.status}：相邻官方会话QFQ捕获不可用，个股变化未计算。`,
+    );
     $("metrics").lastElementChild.replaceWith(
-      countCard("D0 新增", "UNKNOWN", "相邻会话价格捕获不可用"),
+      countCard("D0 新增", adjacentQfq.status, "相邻会话QFQ捕获不可用"),
     );
     renderD0Boards();
     renderMarketD0Summary();
@@ -4788,31 +4782,7 @@ async function loadD0Overview(c) {
   try {
     const result = await api(
       "/api/preview/source-launch-watch",
-      {
-        before_session: c.previous_session,
-        target_session: c.target_session,
-        research_cutoff: c.research_cutoff,
-        before_source_capture_id:
-          before.qfq_source_capture_id ?? before.source_capture_id,
-        source_capture_id: c.qfq_source_capture_id ?? c.source_capture_id,
-        industry_snapshot_id: c.industry_snapshot_id,
-        concept_snapshot_id: c.concept_snapshot_id,
-        watch_group: "D0_NEW",
-        ...(Number.isInteger(c.d1_history_session_count) &&
-        c.d1_history_session_count >= 2 &&
-        c.d1_history_session_count <= 60
-          ? { d1_history_session_count: c.d1_history_session_count }
-          : {}),
-        ...(Number.isInteger(c.stock_history_session_count) &&
-        c.stock_history_session_count >= 1 &&
-        c.stock_history_session_count <= 250
-          ? {
-              history_session_count: c.stock_history_session_count,
-            }
-          : {}),
-        offset: state.d0Offset,
-        limit: 30,
-      },
+      adjacentQfq.request,
       controller.signal,
     );
     if (token !== state.d0Request || state.selected !== c) return;
@@ -4833,7 +4803,7 @@ async function loadD0Overview(c) {
         homeRows.length === Math.min(candidateCount, homeFeaturedCount)
           ? {
               target_session: c.target_session,
-              source_capture_id: c.source_capture_id,
+              source_capture_id: adjacentQfq.target_qfq_capture_id,
               candidate_count: candidateCount,
               home_featured_count: homeFeaturedCount,
               rows: new Map(homeRows.map((item) => [item.source_symbol, item])),
@@ -5001,7 +4971,6 @@ async function openD0Board(board, offset = 0) {
   message("memberList", "正在读取…");
   $("memberPrev").disabled = $("memberNext").disabled = true;
   if (!$("boardDialog").open) $("boardDialog").showModal();
-  const beforeVersion = closedRawEntryForDate(c.previous_session);
   try {
     let result;
     if (board.pulse_followup_only) {
@@ -5020,35 +4989,21 @@ async function openD0Board(board, offset = 0) {
         filter: { filtered_total: null, global_total: null },
       };
     } else {
-      if (!beforeVersion?.source_capture_id || !c.source_capture_id)
-        throw new Error("相邻官方会话缺少唯一BaoStock价格捕获");
-      result = await api("/api/preview/source-launch-watch", {
-        before_session: c.previous_session,
-        target_session: c.target_session,
-        research_cutoff: c.research_cutoff,
-        before_source_capture_id:
-          beforeVersion.qfq_source_capture_id ??
-          beforeVersion.source_capture_id,
-        source_capture_id: c.qfq_source_capture_id ?? c.source_capture_id,
-        industry_snapshot_id: c.industry_snapshot_id,
-        concept_snapshot_id: c.concept_snapshot_id,
-        ...(Number.isInteger(c.d1_history_session_count) &&
-        c.d1_history_session_count >= 2 &&
-        c.d1_history_session_count <= 60
-          ? { d1_history_session_count: c.d1_history_session_count }
-          : {}),
-        ...(Number.isInteger(c.stock_history_session_count) &&
-        c.stock_history_session_count >= 1 &&
-        c.stock_history_session_count <= 250
-          ? {
-              history_session_count: c.stock_history_session_count,
-            }
-          : {}),
-        board_kind: board.board_kind,
-        board_native_id: board.board_native_id,
-        offset: 0,
-        limit: 1,
-      });
+      const adjacentQfq = buildAdjacentQfqSourceLaunchWatchRequest(
+        c,
+        state.versions,
+        {
+          board,
+          offset: 0,
+          limit: 1,
+        },
+      );
+      if (!adjacentQfq.ok)
+        throw new Error(`${adjacentQfq.status}：${adjacentQfq.message}`);
+      result = await api(
+        "/api/preview/source-launch-watch",
+        adjacentQfq.request,
+      );
     }
     if (
       token !== state.d0BoardRequest ||
@@ -5401,6 +5356,14 @@ async function toggleBoardComparison(board) {
   const selected = [...state.boardComparison];
   const request = ++state.boardComparisonRequest;
   const context = state.selected;
+  const targetQfq = resolveQfqContextState(context);
+  if (!targetQfq.ready) {
+    message(
+      "boardCompareStatus",
+      `${targetQfq.status === "CONFLICT" ? "CONFLICT" : "NOT_COMPUTED"}：目标日缺少唯一闭合的QFQ捕获，无法比较已保存研究事实。`,
+    );
+    return;
+  }
   message(
     "boardCompareStatus",
     "正在比较 " +
@@ -5413,7 +5376,7 @@ async function toggleBoardComparison(board) {
     const result = await api("/api/product/board-comparison", {
       target_session: context.target_session,
       research_cutoff: context.research_cutoff,
-      source_capture_id: context.source_capture_id,
+      source_capture_id: targetQfq.captureId,
       d1_history_session_count: context.d1_history_session_count,
       industry_snapshot_id: context.industry_snapshot_id,
       concept_snapshot_id: context.concept_snapshot_id,
@@ -5542,6 +5505,13 @@ function clearD1MaterialView(symbol = null) {
 async function loadD1Material(symbol = null) {
   if (!state.selected?.contextReady) {
     message("contextText", "当前日期的研究上下文尚未就绪。");
+    return;
+  }
+  const targetQfq = resolveQfqContextState(state.selected);
+  if (!targetQfq.ready) {
+    setD1MaterialStatus(
+      `${targetQfq.status === "CONFLICT" ? "CONFLICT" : "NOT_COMPUTED"}：目标日缺少唯一闭合的BaoStock前复权(QFQ)捕获，D1 材料变化未计算。`,
+    );
     return;
   }
   const token = ++d1MaterialState.request;
@@ -5707,12 +5677,17 @@ async function loadProfileChanges() {
     message("profileChangeList", "当前范围没有可用的此前官方会话。");
     return;
   }
-  const beforeRaw = closedRawEntryForDate(previousDate);
-  if (!beforeRaw) {
-    message("profileChangeSummary", "NOT_COMPARABLE");
+  const beforeQfq = qfqCaptureStateForDate(previousDate, state.versions);
+  const targetQfq = resolveQfqContextState(context);
+  if (!beforeQfq.ready || !targetQfq.ready) {
+    const statusLabel =
+      beforeQfq.status === "CONFLICT" || targetQfq.status === "CONFLICT"
+        ? "CONFLICT"
+        : "NOT_COMPUTED";
+    message("profileChangeSummary", statusLabel);
     message(
       "profileChangeList",
-      "相邻会话来源不可唯一绑定；不能判断画像状态变化。",
+      `相邻会话前复权(QFQ)捕获不可唯一绑定（${statusLabel}）；不能判断画像状态变化。`,
     );
     return;
   }
@@ -5950,7 +5925,6 @@ async function openStock(symbol, row = {}) {
   }
   let resolvedRawCaptureId = sourceCaptureIdFrom(
     selected.raw_source_capture_id,
-    selected.source_capture_id,
   );
   let resolvedQfqCaptureId = sourceCaptureIdFrom(
     selected.qfq_source_capture_id,
@@ -6052,21 +6026,13 @@ async function openStock(symbol, row = {}) {
       stockRequest.source_capture_id = resolvedQfqCaptureId;
     const data = await stockApi("/api/preview/stock", stockRequest);
     if (token !== state.stockRequest) return;
-    const detailCoordinateCaptureIds =
-      data.source_capture_ids_by_coordinate ||
-      data.source_version?.source_capture_ids_by_coordinate ||
-      data.raw?.source_capture_ids_by_coordinate ||
-      {};
-    const detailRawCaptureId = sourceCaptureIdFrom(
-      detailCoordinateCaptureIds.RAW_UNADJUSTED,
-      resolvedRawCaptureId,
+    const coordPlan = planOpenStockCoordinateRequests(
+      selected,
+      resolvedInfo,
+      data,
     );
-    const detailQfqCaptureId = sourceCaptureIdFrom(
-      detailCoordinateCaptureIds.FORWARD_ADJUSTED,
-      data.source_capture_id,
-      data.source_version?.source_capture_id,
-      resolvedQfqCaptureId,
-    );
+    const detailRawCaptureId = coordPlan.detailRawCaptureId;
+    const detailQfqCaptureId = coordPlan.detailQfqCaptureId;
     const detailCaptureId = detailQfqCaptureId ?? detailRawCaptureId;
     if (!detailCaptureId) throw new Error("个股详情响应缺少来源捕获身份");
     if (
@@ -6145,7 +6111,7 @@ async function openStock(symbol, row = {}) {
       dayError: null,
       week: null,
       month: null,
-      coordinate: "FORWARD_ADJUSTED",
+      coordinate: coordPlan.defaultHistoryCoordinate,
       coordinateRequest: 0,
       selected: "day",
       periodStatus: "LOADING",
@@ -6269,7 +6235,25 @@ async function openStock(symbol, row = {}) {
         {};
       const expectedCaptureId = sourceCaptureIdFrom(
         coordinateCaptureIds[coordinate],
+        coordinate === "RAW_UNADJUSTED"
+          ? detailRawCaptureId
+          : detailQfqCaptureId,
       );
+      if (coordinate === "FORWARD_ADJUSTED" && !expectedCaptureId) {
+        history.day = null;
+        history.week = null;
+        history.month = null;
+        history.dayError =
+          "目标日缺少前复权(QFQ)捕获，前复权日线 NOT_COMPUTED。";
+        history.periodStatus = "READ_FAILED";
+        dayErrorNotice.textContent = `日线 NOT_COMPUTED：${history.dayError}`;
+        dayErrorNotice.hidden = false;
+        periodErrorNotice.textContent =
+          "周 / 月 NOT_COMPUTED：目标日缺少前复权(QFQ)捕获，未发送错绑请求。";
+        periodErrorNotice.hidden = false;
+        showHistory(history.selected);
+        return;
+      }
       const queryValues = {
         target_session: c.target_session,
         symbol,
@@ -6282,6 +6266,10 @@ async function openStock(symbol, row = {}) {
         session_count: displaySessions,
         price_coordinate: coordinate,
       };
+      if (expectedCaptureId) {
+        queryValues.source_capture_id = expectedCaptureId;
+        timelineRequest.source_capture_id = Number(expectedCaptureId);
+      }
       const query = new URLSearchParams(queryValues);
       const [periodResult, dayResult] = await Promise.allSettled([
         stockApi(`/api/source-symbol/raw-periods?${query}`),
@@ -6452,6 +6440,11 @@ async function openStock(symbol, row = {}) {
     deepen.type = "button";
     materialDetail.append(materialStatus, deepen);
     deepen.addEventListener("click", () => {
+      if (!detailQfqCaptureId) {
+        materialStatus.textContent =
+          "NOT_COMPUTED：目标日缺少前复权(QFQ)捕获，D1 材料变化未计算。";
+        return;
+      }
       deepen.disabled = true;
       deepen.textContent = "正在读取 D1 材料变化…";
       materialStatus.textContent = "正在读取PG已保存的完整来源池 D1 事实…";
@@ -6465,7 +6458,7 @@ async function openStock(symbol, row = {}) {
         },
         symbol,
       );
-      if (detailCaptureId) materialRequest.source_capture_id = detailCaptureId;
+      materialRequest.source_capture_id = detailQfqCaptureId;
       waitForD1Material(materialRequest, controller.signal, () => {
         if (token === state.stockRequest && state.selected === c)
           materialStatus.textContent =
@@ -6489,46 +6482,52 @@ async function openStock(symbol, row = {}) {
     });
     message(
       "stockStatus",
-      `已读取 ${data.window?.real_bar_count ?? "—"} / ${data.window?.requested_sessions ?? "—"} 个实际 Bar；来源级诊断不构成正式选股。`,
+      detailQfqCaptureId
+        ? `已读取 ${data.window?.real_bar_count ?? "—"} / ${data.window?.requested_sessions ?? "—"} 个实际 Bar；来源级诊断不构成正式选股。`
+        : `RAW_ONLY 局部降级：已读取 ${data.window?.real_bar_count ?? "—"} / ${data.window?.requested_sessions ?? "—"} 个未复权实际 Bar；前复权(QFQ)缺失，趋势/画像/选股证据为 NOT_COMPUTED。`,
     );
-    const profileQuery = new URLSearchParams({
-      target_session: c.target_session,
-      price_coordinate: "FORWARD_ADJUSTED",
-      symbol,
-      limit: "1",
-    });
-    if (detailQfqCaptureId)
-      profileQuery.set("source_capture_id", detailQfqCaptureId);
-    stockApi(`/api/source-symbol-price-profiles?${profileQuery}`)
-      .then((result) => {
-        if (token !== state.stockRequest) return;
-        const item = result.rows?.[0];
-        if (!item) {
-          storedProfiles.textContent = "该代码当日没有已保存的持久画像记录。";
-          return;
-        }
-        if (
-          detailQfqCaptureId &&
-          sourceCaptureIdFrom(item.source_capture_id) !== detailQfqCaptureId
-        ) {
-          storedProfiles.textContent =
-            "画像QFQ来源捕获与个股详情不一致；没有展示该画像。";
-          return;
-        }
-        storedProfiles.replaceChildren();
-        for (let i = 0; i < (item.profile_field_ids || []).length; i++) {
-          storedProfiles.append(
-            node(
-              "div",
-              `${profileLabel(item.profile_field_ids[i])} · ${qualityLabel(item.profile_statuses?.[i])} · ${qualityLabel(item.profile_qualities?.[i])} · ${item.profile_reasons?.[i] || "—"}`,
-            ),
-          );
-        }
-      })
-      .catch((error) => {
-        if (token === state.stockRequest)
-          storedProfiles.textContent = `所选画像 UNKNOWN：${error.message}`;
+    if (!detailQfqCaptureId) {
+      storedProfiles.textContent =
+        "NOT_COMPUTED：目标日缺少前复权(QFQ)捕获，已保存前复权画像不可用。";
+    } else {
+      const profileQuery = new URLSearchParams({
+        target_session: c.target_session,
+        price_coordinate: "FORWARD_ADJUSTED",
+        symbol,
+        limit: "1",
+        source_capture_id: detailQfqCaptureId,
       });
+      stockApi(`/api/source-symbol-price-profiles?${profileQuery}`)
+        .then((result) => {
+          if (token !== state.stockRequest) return;
+          const item = result.rows?.[0];
+          if (!item) {
+            storedProfiles.textContent = "该代码当日没有已保存的持久画像记录。";
+            return;
+          }
+          if (
+            detailQfqCaptureId &&
+            sourceCaptureIdFrom(item.source_capture_id) !== detailQfqCaptureId
+          ) {
+            storedProfiles.textContent =
+              "画像QFQ来源捕获与个股详情不一致；没有展示该画像。";
+            return;
+          }
+          storedProfiles.replaceChildren();
+          for (let i = 0; i < (item.profile_field_ids || []).length; i++) {
+            storedProfiles.append(
+              node(
+                "div",
+                `${profileLabel(item.profile_field_ids[i])} · ${qualityLabel(item.profile_statuses?.[i])} · ${qualityLabel(item.profile_qualities?.[i])} · ${item.profile_reasons?.[i] || "—"}`,
+              ),
+            );
+          }
+        })
+        .catch((error) => {
+          if (token === state.stockRequest)
+            storedProfiles.textContent = `所选画像 UNKNOWN：${error.message}`;
+        });
+    }
     void loadCoordinateHistory(history.coordinate, ++history.coordinateRequest);
   } catch (error) {
     if (token === state.stockRequest)
@@ -7241,8 +7240,18 @@ function cohortDateComparisonDisclosure(context, key, token) {
     }
     content.replaceChildren(node("p", "正在读取跨 T0 对照…", "muted"));
     try {
+      const targetQfq = resolveQfqContextState(context);
+      if (!targetQfq.ready) {
+        content.replaceChildren(
+          node(
+            "p",
+            `${targetQfq.status === "CONFLICT" ? "CONFLICT" : "NOT_COMPUTED"}：目标日缺少唯一闭合的QFQ捕获，跨 T0 对照未计算。`,
+          ),
+        );
+        return;
+      }
       const comparisonQuery = {
-        source_capture_id: context.source_capture_id,
+        source_capture_id: targetQfq.captureId,
         rule: key.rule,
         horizon,
       };
@@ -7420,10 +7429,7 @@ async function loadExtra(page) {
     void loadFocusAuto(c, 0);
     void loadFocusObservationSegments(c, 0);
   }
-  const common = {
-    target_session: c.target_session,
-    source_capture_id: c.source_capture_id,
-  };
+  const targetQfq = resolveQfqContextState(c);
   try {
     if (page === "market") {
       const marketQuery = new URLSearchParams({
@@ -7433,118 +7439,38 @@ async function loadExtra(page) {
       if (token !== extraRequest || activePage !== page) return;
       state.marketResult = data;
       renderMarketD0Summary();
-      const breadthAvailable =
-        !["NOT_COMPUTED", "INCOMPLETE"].includes(data.status) &&
-        Boolean(data.denominator);
-      detailRows($(id), [
-        [
-          "来源宽度状态",
-          breadthAvailable
-            ? data.status
-            : `${data.status || "NOT_COMPUTED"}：${data.reason || "该日期来源宽度尚不可用（其它已保存市场轴独立展示）。"}`,
-        ],
-        [
-          "目标日 / 截止",
-          `${data.target_session || c.target_session} / ${data.research_cutoff || c.research_cutoff || "—"}`,
-        ],
-        [
-          "观察范围 / 时态",
-          `${data.analysis_scope || "SOURCE_MARKET_AXES"} / ${data.pit_status || "NON_PIT_RETROSPECTIVE"}`,
-        ],
-        ["价格坐标", data.price_coordinate || "FORWARD_ADJUSTED"],
-        ["公式", data.metric?.formula || "—"],
-        ["精确值", data.metric?.exact?.fraction || "—"],
-        [
-          "宽度分类",
-          `${marketClassText(data.market_axes?.breadth?.classification)} · B_fixed_source`,
-        ],
-        ["来源分母", data.denominator?.N_source ?? "—"],
-        [
-          "来源读取覆盖",
-          data.source_cohort
-            ? `目标日有价 ${data.source_cohort.target_present_count} · 缺价 ${data.source_cohort.target_missing_count} · 读取失败 ${data.source_cohort.read_failed_count} · 价格行 ${data.source_cohort.price_row_count}`
-            : "来源宽度未计算",
-        ],
-        ["可评价分母", data.denominator?.N_eligible ?? "—"],
-        ["UNKNOWN", data.denominator?.UNKNOWN ?? "—"],
-        ["覆盖", data.denominator?.coverage?.fraction || "—"],
-        [
-          "宽度分类分母",
-          data.denominator
-            ? marketBreadthCountText(data.denominator.counts)
-            : "—",
-        ],
-        [
-          "宽度未知原因",
-          data.denominator
-            ? marketBreadthReasonText(data.denominator.unknown_reason_counts)
-            : "—",
-        ],
-        ["市场宽度跨日变化", marketBreadthChangeText(data.breadth_change)],
-        [
-          "正式市场宽度（Research Universe）",
-          data.formal_market_breadth
-            ? `${data.formal_market_breadth.status || "UNKNOWN"} · 分母与来源池B_fixed_source独立`
-            : "NOT_COMPUTED",
-        ],
-        [
-          "成交参与中位数",
-          data.market_axes?.participation?.metric?.exact
-            ? `${data.market_axes.participation.metric.exact.display_decimal_12dp} · ${marketClassText(data.market_axes.participation.metric.classification)}`
-            : `${marketStatusText(data.market_axes?.participation?.status)} · ${data.market_axes?.participation?.reason || "尚无同日保存事实。"}`,
-        ],
-        [
-          "成交参与分母",
-          data.market_axes?.participation?.denominator
-            ? `${marketStatusText(data.market_axes.participation.status)} · 画像 ${data.market_axes.participation.denominator.profile_count}/${data.market_axes.participation.denominator.source_pool_count} · 可评价 ${data.market_axes.participation.denominator.assessable_count} · UNKNOWN ${data.market_axes.participation.denominator.unknown_count}`
-            : "无已保存成交参与分母",
-        ],
-        [
-          "成交参与未知原因",
-          data.market_axes?.participation?.denominator?.unknown_reason_counts
-            ? Object.entries(
-                data.market_axes.participation.denominator
-                  .unknown_reason_counts,
-              )
-                .map(
-                  ([reason, count]) =>
-                    `${marketUnknownReasonText(reason)} ${count}`,
-                )
-                .join("；")
-            : "无",
-        ],
-        [
-          "成交参与口径",
-          data.market_axes?.participation?.metric?.exact
-            ? `amount_ratio20中位数 · ${data.market_axes.participation.price_coordinate} · ${data.market_axes.participation.pit_status} · 原生金额单位 ${data.market_axes.participation.profile?.amount_unit_status || "UNKNOWN"}（比值无量纲）`
-            : "RAW_UNADJUSTED · NON_PIT_RETROSPECTIVE",
-        ],
-        [
-          "趋势轴",
-          `${data.market_axes?.trend?.status || "NOT_COMPUTED"} · ${data.market_axes?.trend?.reason || "无合法PRIMARY_MARKET参考序列。"}`,
-        ],
-        [
-          "压力轴",
-          data.market_axes?.pressure?.status === "OBSERVED"
-            ? `${marketClassText(data.market_axes.pressure.classification)} · 跌停 ${data.market_axes.pressure.limit_down_count}/${data.market_axes.pressure.assessable_count}（${data.market_axes.pressure.exact?.fraction || "UNKNOWN"}）· 覆盖 ${data.market_axes.pressure.coverage?.fraction || "UNKNOWN"} · 总体 ${data.market_axes.pressure.research_pool_count} · 停牌 ${data.market_axes.pressure.suspended_count} · UNKNOWN ${data.market_axes.pressure.unknown_count}`
-            : `${marketStatusText(data.market_axes?.pressure?.status)} · ${data.market_axes?.pressure?.reason || "缺少日期有效限价制度事实。"}`,
-        ],
-        [
-          "综合研究环境",
-          `${data.market_axes?.composite?.status || "UNKNOWN"}${data.market_axes?.composite?.label ? ` · ${data.market_axes.composite.label}` : ""} · 可能标签 ${data.market_axes?.composite?.possible_labels?.join("、") || "UNKNOWN"}`,
-        ],
-        [
-          "来源质量 / 可得时间",
-          `${data.source_cohort.source_time_quality} / ${data.source_cohort.source_available_at}`,
-        ],
-        [
-          "窗口",
-          marketLookbackSessionsText(data.official_calendar?.lookback_sessions),
-        ],
-      ]);
+      detailRows(
+        $(id),
+        buildMarketDetailRows(data, c, {
+          marketClassText,
+          marketBreadthCountText,
+          marketBreadthReasonText,
+          marketBreadthChangeText,
+          marketStatusText,
+          marketUnknownReasonText,
+          marketLookbackSessionsText,
+        }),
+      );
     } else if (page === "focus") {
+      if (!targetQfq.ready) {
+        const select = $("cohortKey");
+        select.replaceChildren();
+        select.disabled = true;
+        focusKeysLoading = false;
+        message(
+          id,
+          `${targetQfq.status === "CONFLICT" ? "CONFLICT" : "NOT_COMPUTED"}：目标日缺少唯一闭合的BaoStock前复权(QFQ)捕获，未发送冻结规则键查询。`,
+        );
+        $("cohortSummary").replaceChildren();
+        $("cohortRows").replaceChildren();
+        cohortOffset = 0;
+        return;
+      }
       const data = await api(
-        `/api/product/cohort-keys?${new URLSearchParams(common)}`,
+        `/api/product/cohort-keys?${new URLSearchParams({
+          target_session: c.target_session,
+          source_capture_id: targetQfq.captureId,
+        })}`,
       );
       if (token !== extraRequest || activePage !== page) return;
       const select = $("cohortKey");
@@ -7648,6 +7574,14 @@ async function readCohort(includeRpsPulseGroups = cohortRpsPulseRequested) {
   $("cohortSymbolForward").replaceChildren();
   $("cohortRows").replaceChildren();
   try {
+    const targetQfq = resolveQfqContextState(c);
+    if (!targetQfq.ready) {
+      message(
+        "focusStatus",
+        `${targetQfq.status === "CONFLICT" ? "CONFLICT" : "NOT_COMPUTED"}：目标日缺少唯一闭合的QFQ捕获，无法读取冻结规则 Cohort。`,
+      );
+      return;
+    }
     const resolved = stockCode
       ? await resolveStockCodeInput(stockCode, c)
       : null;
@@ -7655,7 +7589,7 @@ async function readCohort(includeRpsPulseGroups = cohortRpsPulseRequested) {
     if (token !== cohortRequest || activePage !== "focus") return;
     const query = {
       target_session: c.target_session,
-      source_capture_id: c.source_capture_id,
+      source_capture_id: targetQfq.captureId,
       rule: key.rule,
       history: key.history,
       d1_history: key.d1_history,
@@ -7677,7 +7611,7 @@ async function readCohort(includeRpsPulseGroups = cohortRpsPulseRequested) {
       try {
         const forwardQuery = {
           target_session: c.target_session,
-          source_capture_id: c.source_capture_id,
+          source_capture_id: targetQfq.captureId,
           history: key.history,
           d1_history: key.d1_history,
           window: key.window,
@@ -7795,9 +7729,17 @@ $("readCohortEnrollment").addEventListener("click", async () => {
   );
   $("cohortEnrollmentSummary").replaceChildren();
   try {
+    const targetQfq = resolveQfqContextState(c);
+    if (!targetQfq.ready) {
+      message(
+        "cohortEnrollmentStatus",
+        `${targetQfq.status === "CONFLICT" ? "CONFLICT" : "NOT_COMPUTED"}：目标日缺少唯一闭合的QFQ捕获，无法读取登记生命周期。`,
+      );
+      return;
+    }
     const query = {
       target_session: c.target_session,
-      source_capture_id: c.source_capture_id,
+      source_capture_id: targetQfq.captureId,
       history: key.history,
       d1_history: key.d1_history,
       window: key.window,

@@ -1158,7 +1158,7 @@ def read_source_seed_t1_outcomes(
             cursor.execute(
                 """SELECT c.capture_id,
                           (SELECT count(*) FROM source_raw_daily d
-                           WHERE d.source_capture_id=c.capture_id AND d.session_date=%s),
+                           WHERE d.qfq_source_capture_id=c.capture_id AND d.session_date=%s),
                           c.provider,c.parser_contract,c.source_time_quality,
                           c.source_clock_role,c.source_available_at,c.price_coordinates
                    FROM source_captures c
@@ -1304,11 +1304,11 @@ def read_source_seed_t1_outcomes(
                    FROM source_pool_seed_day_facts s
                    LEFT JOIN source_raw_daily r0
                      ON r0.session_date=s.target_session
-                    AND r0.source_capture_id=s.source_capture_id
+                    AND r0.qfq_source_capture_id=s.source_capture_id
                     AND r0.source_symbol=s.source_symbol
                    LEFT JOIN source_raw_daily r1
                      ON r1.session_date=%s
-                    AND r1.source_capture_id=s.source_capture_id
+                    AND r1.qfq_source_capture_id=s.source_capture_id
                     AND r1.source_symbol=s.source_symbol
                    LEFT JOIN source_forward_path_facts p
                      ON p.target_session=s.target_session
@@ -2176,8 +2176,8 @@ def read_source_launch_watch_page(
     SELECT r.source_symbol, r.market
     FROM source_raw_daily r CROSS JOIN params p
     WHERE r.session_date=p.target_session
-      AND r.source_capture_id=p.source_capture_id
-      AND r.source_capture_id=p.target_capture_id
+      AND r.qfq_source_capture_id=p.source_capture_id
+      AND r.qfq_source_capture_id=p.target_capture_id
       AND r.board IN ('MAIN_BOARD', 'GEM')
 ), d0_scope_candidates AS MATERIALIZED (
     SELECT d.producer_version, d.algorithm_contract, d.session_contract,
@@ -3076,7 +3076,7 @@ def read_source_launch_watch_board_rps_comparisons(
     SELECT r.source_symbol
     FROM source_raw_daily r CROSS JOIN params p
     WHERE r.session_date=p.target_session
-      AND r.source_capture_id=p.source_capture_id
+      AND r.qfq_source_capture_id=p.source_capture_id
 ), source_count AS (
     SELECT count(*)::numeric AS expected_source_count FROM source_scope
 ), seed AS MATERIALIZED (

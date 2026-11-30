@@ -2895,8 +2895,8 @@ def _price_row_payload(row: Mapping[str, Any], price_coordinate: str) -> dict[st
             ),
             "time_role": "NON_PIT_RETROSPECTIVE",
             "pit_status": "NON_PIT",
-            "source_available_at": row["capture_available_at"],
-            "capture_clock_role": row["capture_clock_role"],
+            "source_available_at": row.get(f"{prefix}_capture_available_at"),
+            "capture_clock_role": row.get(f"{prefix}_capture_clock_role"),
         }
     )
     return result
