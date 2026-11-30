@@ -380,7 +380,7 @@ export function renderD1StockDetail(stock, root = byId("stockContent")) {
   );
   if (root.id === "stockContent")
     byId("stockStatus").textContent =
-      `已读取 ${anchors.length} 条所选范围材料锚点；正式候选、上涨预测、Risk、Priority 未计算。`;
+      `已读取 ${anchors.length} 条所选范围 D1 材料锚点（来源级诊断，独立于正式研究结果）。`;
 }
 
 function fact(label, value) {

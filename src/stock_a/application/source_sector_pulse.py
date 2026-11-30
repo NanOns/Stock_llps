@@ -505,10 +505,28 @@ def run_source_sector_pulse_transition_day(
     source_capture_id: int,
     industry_snapshot_id: int,
     concept_snapshot_id: int,
+    previous_source_capture_id: int | None = None,
+    previous_industry_snapshot_id: int | None = None,
+    previous_concept_snapshot_id: int | None = None,
 ) -> dict[str, Any]:
     """补齐必要的缺失日PULSE，并原子保存严格相邻的板块变化。"""
     from stock_a.application.source_d0_raw import _official_calendar
 
+    resolved_prev_capture_id = (
+        source_capture_id
+        if previous_source_capture_id is None
+        else previous_source_capture_id
+    )
+    resolved_prev_industry_snapshot_id = (
+        industry_snapshot_id
+        if previous_industry_snapshot_id is None
+        else previous_industry_snapshot_id
+    )
+    resolved_prev_concept_snapshot_id = (
+        concept_snapshot_id
+        if previous_concept_snapshot_id is None
+        else previous_concept_snapshot_id
+    )
     inputs = (
         previous_session,
         target_session,
@@ -520,11 +538,18 @@ def run_source_sector_pulse_transition_day(
         or target_session > research_cutoff
         or type(source_capture_id) is not int
         or source_capture_id <= 0
+        or type(resolved_prev_capture_id) is not int
+        or resolved_prev_capture_id <= 0
         or type(industry_snapshot_id) is not int
         or industry_snapshot_id <= 0
         or type(concept_snapshot_id) is not int
         or concept_snapshot_id <= 0
         or industry_snapshot_id == concept_snapshot_id
+        or type(resolved_prev_industry_snapshot_id) is not int
+        or resolved_prev_industry_snapshot_id <= 0
+        or type(resolved_prev_concept_snapshot_id) is not int
+        or resolved_prev_concept_snapshot_id <= 0
+        or resolved_prev_industry_snapshot_id == resolved_prev_concept_snapshot_id
     ):
         raise SourceSectorPulseError(
             "SECTOR_PULSE_TRANSITION_SCOPE_INVALID", "相邻变化日期、来源或快照参数无效"
@@ -534,6 +559,15 @@ def run_source_sector_pulse_transition_day(
         industry_snapshot_id=industry_snapshot_id,
         concept_snapshot_id=concept_snapshot_id,
     )
+    if (
+        resolved_prev_industry_snapshot_id != industry_snapshot_id
+        or resolved_prev_concept_snapshot_id != concept_snapshot_id
+    ):
+        _require_source_sector_snapshot_pair(
+            config,
+            industry_snapshot_id=resolved_prev_industry_snapshot_id,
+            concept_snapshot_id=resolved_prev_concept_snapshot_id,
+        )
     calendar = _official_calendar(target_session)
     sessions = calendar["sessions"]
     if target_session not in sessions:
@@ -557,20 +591,24 @@ def run_source_sector_pulse_transition_day(
             "相邻两端必须使用同一官方日历合同",
         )
 
-    snapshots = {
+    previous_snapshots = {
+        "INDUSTRY": resolved_prev_industry_snapshot_id,
+        "CONCEPT": resolved_prev_concept_snapshot_id,
+    }
+    target_snapshots = {
         "INDUSTRY": industry_snapshot_id,
         "CONCEPT": concept_snapshot_id,
     }
     generated_pulses: dict[str, Any] = {}
 
     def load_exact_day(
-        session: date, source_capture_id: int
+        session: date, day_capture_id: int, day_snapshots: Mapping[str, int]
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         source_version = read_source_version_context(
             config,
             target_session=session,
             research_cutoff=research_cutoff,
-            source_capture_id=source_capture_id,
+            source_capture_id=day_capture_id,
             price_coordinate="FORWARD_ADJUSTED",
         )
         if (
@@ -583,14 +621,14 @@ def run_source_sector_pulse_transition_day(
         ):
             raise SourceSectorPulseError(
                 "SECTOR_PULSE_TRANSITION_CAPTURE_NOT_CLOSED",
-                f"{session}缺少唯一且闭合的BaoStock paired capture",
+                f"{session}缺少唯一且闭合的BaoStock QFQ capture",
             )
         pulse = read_source_sector_pulse_day(
             config,
             target_session=session,
-            source_capture_id=source_capture_id,
+            source_capture_id=day_capture_id,
             source_pool_count=source_version["coordinate_row_count"],
-            snapshot_ids=snapshots,
+            snapshot_ids=day_snapshots,
         )
         pulse["target_session"] = session.isoformat()
         pulse["source_version"] = source_version
@@ -598,19 +636,22 @@ def run_source_sector_pulse_transition_day(
 
     previous_source, previous_pulse = load_exact_day(
         previous_session,
-        source_capture_id,
+        resolved_prev_capture_id,
+        previous_snapshots,
     )
     target_source, target_pulse = load_exact_day(
         target_session,
         source_capture_id,
+        target_snapshots,
     )
-    for session, source_version, pulse in (
+    for session, source_version, pulse, day_snapshots in (
         (
             previous_session,
             previous_source,
             previous_pulse,
+            previous_snapshots,
         ),
-        (target_session, target_source, target_pulse),
+        (target_session, target_source, target_pulse, target_snapshots),
     ):
         if pulse.get("status") == "AVAILABLE":
             continue
@@ -632,10 +673,12 @@ def run_source_sector_pulse_transition_day(
             target_session=session,
             research_cutoff=research_cutoff,
             source_capture_id=source_version["source_capture_id"],
-            industry_snapshot_id=industry_snapshot_id,
-            concept_snapshot_id=concept_snapshot_id,
+            industry_snapshot_id=day_snapshots["INDUSTRY"],
+            concept_snapshot_id=day_snapshots["CONCEPT"],
         )
-        _, refreshed = load_exact_day(session, source_version["source_capture_id"])
+        _, refreshed = load_exact_day(
+            session, source_version["source_capture_id"], day_snapshots
+        )
         if refreshed.get("status") != "AVAILABLE":
             raise SourceSectorPulseError(
                 "SECTOR_PULSE_TRANSITION_RECALCULATION_NOT_CLOSED",

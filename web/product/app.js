@@ -22,6 +22,12 @@ import {
   renderD1StockDetail,
   renderD1Stocks,
 } from "./stocks.js";
+import {
+  createFormalViewsController,
+  formatFormalD0AdmissionHeadline,
+  formatFormalD0AdmissionSummary,
+  renderFormalStockResearchPanel,
+} from "./formal_views.js";
 const $ = (id) => document.getElementById(id);
 const state = {
   versions: [],
@@ -1719,6 +1725,17 @@ async function waitForD1Material(body, signal, onBusy) {
 }
 let activePage = "overview";
 const dataJobPages = mountDataJobPages(api);
+const formalViews = createFormalViewsController({
+  api,
+  byId,
+  openStock: (sym) => {
+    gotoPage("stocks");
+    void openStock(sym);
+  },
+  openFocusForSymbol: () => {
+    gotoPage("focus");
+  },
+});
 let extraRequest = 0;
 let cohortRequest = 0;
 let focusStockRequest = 0;
@@ -1770,6 +1787,7 @@ function gotoPage(page) {
   if (operationPage) void dataJobPages.load(page);
   else if (["focus", "market", "diagnostics"].includes(page))
     void loadExtra(page);
+  formalViews.onPageActive(page, state.selected);
 }
 document
   .querySelectorAll("[data-page]")
@@ -2162,6 +2180,7 @@ async function selectDate(target_session) {
     if (["market", "diagnostics"].includes(activePage))
       void loadExtra(activePage);
     void loadD0Overview(selected);
+    formalViews.onDateChange(selected, activePage);
     if (state.d0BoardView === "PULSE") void loadD0PulseDirectoryPage();
   } catch (error) {
     if (token === state.contextRequest && error.name !== "AbortError") {
@@ -2239,6 +2258,7 @@ async function loadD0PulseDirectoryPage() {
       search: $("d0BoardSearch").value.trim(),
       offset: String(state.d0BoardPage * 15),
       limit: "15",
+      sort_mode: $("d0BoardSortMode")?.value || "source_pulse",
     });
     const result = await api(`/api/product/sector-pulse-directory?${query}`);
     if (
@@ -3356,58 +3376,11 @@ function sourceD0SummaryText(d0) {
 }
 
 function formalD0AdmissionSummaryText(admission) {
-  if (!admission)
-    return "正式D0准入 NOT_COMPUTED · 正式episode、D2、Risk与Priority未计算。";
-  const scenarioNames = {
-    LAUNCH_CONFIRM: "LAUNCH",
-    RECOVERY_TURN: "RECOVERY",
-    STRONG_PULLBACK: "PULLBACK",
-    TREND_CONTINUE: "CONTINUE",
-  };
-  const states = admission.scenarios || {};
-  const launch = states.LAUNCH_CONFIRM || {};
-  const scenarios = Object.entries(states).map(([name, item]) => {
-    const raw = item.raw_state || item.raw_status || "NOT_COMPUTED";
-    const formal = item.formal_state || "NOT_COMPUTED";
-    const reasons = [
-      ...new Set([
-        item.reason_code,
-        ...(item.reason_codes || []),
-        ...(item.raw_reason_codes || []),
-      ]),
-    ]
-      .filter(Boolean)
-      .join("、");
-    const line = item.frozen_line;
-    const lineText = line?.value
-      ? ` · 冻结${line.source || "T0_PHC20"} ${line.value.numerator}/${line.value.denominator} ${line.coordinate || "RAW_UNADJUSTED"} · 严格前${line.source_window_session_count || 20}会话自 ${line.source_window_start || "UNKNOWN"} · 事件 ${line.source_event_ref || "UNKNOWN"} · 下一会话 ${line.effective_from_session || "UNKNOWN"} · 后继比较 ${item.forward_line_check_status || "NOT_DUE"}`
-      : "";
-    return `${scenarioNames[name] || name} ${item.message_zh || `Raw ${raw} → 正式 ${formal}/${item.admission_status || "NOT_COMPUTED"}`}${reasons ? ` · ${reasons}` : ""}${lineText}`;
-  });
-  return [
-    scenarios.join("；") || "LAUNCH / RECOVERY 原始事实 NOT_COMPUTED",
-    `角色边界 ${admission.source_role_boundary?.formal_admission_role || "FORMAL"}准入 / ${admission.source_role_boundary?.source_d0_raw_reader_role || "DIAGNOSTIC"}原始读取 · ${admission.identity_scope || "SOURCE_SYMBOL_ONLY"} · ${admission.research_mode || "NON_PIT_EXPLORATORY"} · ${admission.price_coordinate || "RAW_UNADJUSTED"}`,
-    `来源捕获 ${launch.source_capture_id ?? admission.source_capture_id ?? "UNKNOWN"} · ${launch.source_time_quality || "UNKNOWN"} / ${launch.source_clock_role || "UNKNOWN"} · ${launch.capture_started_at || "UNKNOWN"} → ${launch.capture_validated_at || "UNKNOWN"} · source_available_at ${launch.source_available_at || "UNKNOWN"}`,
-    `Episode ${admission.formal_episode_status || "NOT_COMPUTED"} · D2 ${admission.d2_status || "NOT_COMPUTED"} · Risk ${admission.risk_status || "NOT_COMPUTED"} · Priority ${admission.priority_status || "NOT_COMPUTED"}`,
-    `准入原因 ${(admission.reason_codes || []).join("、") || "无额外原因码"}`,
-  ].join("；");
+  return formatFormalD0AdmissionSummary(admission);
 }
 
 function formalD0AdmissionHeadline(admission) {
-  if (!admission) return "正式D0 / D2 / Risk / Priority NOT_COMPUTED";
-  const launch = admission.scenarios?.LAUNCH_CONFIRM || {};
-  const recovery = admission.scenarios?.RECOVERY_TURN || {};
-  const blockers = [
-    ...new Set([launch.reason_code, ...(launch.reason_codes || [])]),
-  ]
-    .filter(Boolean)
-    .slice(0, 3)
-    .join("、");
-  const line = launch.frozen_line;
-  const lineText = line?.value
-    ? ` · ${line.source || "T0_PHC20"}冻结 ${line.value.numerator}/${line.value.denominator} ${line.coordinate || "RAW_UNADJUSTED"} · 严格前${line.source_window_session_count || 20}会话自 ${line.source_window_start || "UNKNOWN"} · 事件 ${line.source_event_ref || "UNKNOWN"} · 生效 ${line.effective_from_session || "UNKNOWN"}`
-    : "";
-  return `正式D0 LAUNCH ${launch.raw_state || "NOT_COMPUTED"}→${launch.formal_state || "NOT_COMPUTED"}/${launch.admission_status || "NOT_COMPUTED"}；RECOVERY ${recovery.raw_state || "NOT_COMPUTED"}→${recovery.formal_state || "NOT_COMPUTED"}/${recovery.admission_status || "NOT_COMPUTED"}${blockers ? ` · ${blockers}` : ""}${lineText}；Episode / D2 / Risk / Priority NOT_COMPUTED`;
+  return formatFormalD0AdmissionHeadline(admission);
 }
 
 function sourceCandidateCohortKey(rule, ruleScope, sourceCaptureId) {
@@ -4737,6 +4710,13 @@ $("viewD0Boards").addEventListener("click", () => setD0BoardView("D0"));
 $("viewPulseBoards").addEventListener("click", () => setD0BoardView("PULSE"));
 $("searchD0Boards").addEventListener("click", applyD0BoardFilters);
 $("d0BoardKind").addEventListener("change", applyD0BoardFilters);
+$("d0BoardSortMode")?.addEventListener("change", () => {
+  if (state.d0BoardView !== "PULSE") setD0BoardView("PULSE");
+  else {
+    state.d0BoardPage = 0;
+    void loadD0PulseDirectoryPage();
+  }
+});
 $("d0BoardSearch").addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     event.preventDefault();
@@ -6433,8 +6413,15 @@ async function openStock(symbol, row = {}) {
       node("strong", "来源级诊断"),
       seedInfo,
       renderStoredD0Evidence(evidenceRow),
-      node("p", "正式 Priority / Risk / D2 / Focus：NOT_EVALUATED"),
     );
+    const formalAdmissionForStock =
+      data.formal_d0_admission ||
+      data.t0_observation?.formal_d0_admission ||
+      storedEvidence?.formal_d0_admission ||
+      null;
+    renderFormalStockResearchPanel(formalAdmissionForStock, root, {
+      onOpenFocus: (sym) => formalViews.focusOnSymbol(sym),
+    });
     const d1Info = node(
       "p",
       `D1 已存结构 ${evidenceStatusLabel(d1State)} · ${d1Scope.history_window_start || "UNKNOWN"} 至 ${d1Scope.history_window_end || "UNKNOWN"} · ${storedEvidence?.d1?.structure_fact_count ?? 0}/${storedEvidence?.d1?.expected_structure_fact_count ?? 5} 类；正式 D1 事件评估不在本次替代计算。`,
@@ -7938,7 +7925,7 @@ $("focusReadStock").addEventListener("click", async () => {
       ),
       [
         "后续状态",
-        `${data.t0_observation?.followup_status || "NOT_COMPUTED"}；正式 Focus Episode、D2、Risk 与 Priority 未计算。`,
+        `${data.t0_observation?.followup_status || "NOT_COMPUTED"}；${formalD0AdmissionHeadline(data.formal_d0_admission || data.t0_observation?.formal_d0_admission)}`,
       ],
     ]);
     const stockEvidence = data.stored_research_evidence || {};

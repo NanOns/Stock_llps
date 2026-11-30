@@ -235,6 +235,172 @@ def prepare_source_d0_launch_formal_admission(
 prepare_source_d0_formal_admission = prepare_source_d0_launch_formal_admission
 
 
+_SCENARIO_LABELS_ZH = {
+    "LAUNCH_CONFIRM": "LAUNCH",
+    "RECOVERY_TURN": "RECOVERY",
+    "STRONG_PULLBACK": "PULLBACK",
+    "TREND_CONTINUE": "CONTINUE",
+}
+
+
+def _project_scenario_admission(
+    *,
+    scenario: str,
+    stored_day: Mapping[str, Any] | None,
+    source_symbol: str,
+    raw_fact: Mapping[str, Any],
+) -> dict[str, Any]:
+    label = _SCENARIO_LABELS_ZH.get(scenario, scenario)
+    stored = (
+        (stored_day.get("by_symbol") or {}).get(source_symbol)
+        if isinstance(stored_day, Mapping)
+        else None
+    )
+    if stored is None:
+        raw_state = raw_fact.get("scenario_raw", "NOT_COMPUTED")
+        day_status = (
+            stored_day.get("status") if isinstance(stored_day, Mapping) else None
+        )
+        missing_reason = (
+            stored_day.get("reason_code") if isinstance(stored_day, Mapping) else None
+        ) or (
+            "FORMAL_ADMISSION_SOURCE_SYMBOL_NOT_IN_PARTITION"
+            if day_status == "AVAILABLE"
+            else "FORMAL_ADMISSION_NOT_COMPUTED_FOR_EXACT_INPUT"
+        )
+        return {
+            "raw_status": "AVAILABLE"
+            if raw_state in {"TRUE", "FALSE", "UNKNOWN"}
+            else "NOT_COMPUTED",
+            "raw_state": raw_state,
+            "formal_state": "NOT_COMPUTED",
+            "admission_status": "NOT_COMPUTED",
+            "message_zh": f"{label}正式准入typed事实未对该精确输入完成生产。",
+            "reason_code": missing_reason,
+            "reason_codes": [missing_reason],
+            "raw_reason_codes": [raw_fact.get("main_reason")]
+            if raw_fact.get("main_reason")
+            else [],
+            "event_status": "NOT_CREATED",
+            "frozen_line_status": "NOT_CREATED",
+            "effective_from_session": None,
+            "frozen_line": None,
+        }
+    status = stored["admission_status"]
+    formal_state = (
+        "TRUE"
+        if status == "READY"
+        else "FALSE"
+        if status in {"BLOCKED", "NOT_REQUIRED"}
+        else "UNKNOWN"
+    )
+    message = {
+        "READY": f"{label}原始条件与公共准入门均已证实；已创建正式事件与冻结参考线。",
+        "BLOCKED": f"{label}原始条件为TRUE，但至少一个公共硬门已证FALSE；未创建事件或冻结线。",
+        "NOT_READY": f"{label}正式准入仍有必需输入未知；未创建事件或冻结线。",
+        "NOT_REQUIRED": f"{label}原始条件已证FALSE；本场景正式准入为NOT_REQUIRED。",
+    }.get(status, f"{label}正式准入状态为{status}。")
+    return {
+        **stored,
+        "raw_status": "AVAILABLE",
+        "raw_state": stored["raw_state"],
+        "formal_state": formal_state,
+        "message_zh": message,
+        "reason_code": stored["admission_reason"],
+        "event_status": stored["event_status"],
+        "frozen_line_status": "FROZEN"
+        if status == "READY" and stored.get("frozen_line")
+        else "NOT_REQUIRED"
+        if status == "NOT_REQUIRED"
+        else "NOT_CREATED",
+        "effective_from_session": (stored.get("frozen_line") or {}).get(
+            "effective_from_session"
+        ),
+    }
+
+
+def _project_r04_symbol_summary(
+    r04_formal_summary: Mapping[str, Any] | None,
+    source_symbol: str,
+) -> dict[str, Any]:
+    if (
+        not isinstance(r04_formal_summary, Mapping)
+        or r04_formal_summary.get("status") != "AVAILABLE"
+    ):
+        reason = (
+            r04_formal_summary.get("reason")
+            if isinstance(r04_formal_summary, Mapping)
+            else "R04_FORMAL_LIFECYCLE_NOT_COMPUTED"
+        )
+        return {
+            "status": "NOT_COMPUTED",
+            "reason": reason,
+            "formal_episode_status": "NOT_COMPUTED",
+            "d2_status": "NOT_COMPUTED",
+            "risk_status": "NOT_COMPUTED",
+            "priority_status": "NOT_COMPUTED",
+            "d2_primary": None,
+            "stock_risk": None,
+            "stock_priority": None,
+            "radar_events": [],
+            "near_miss_items": [],
+        }
+    d2_primary = (r04_formal_summary.get("d2_primary_by_symbol") or {}).get(
+        source_symbol
+    )
+    risk_by_symbol = (r04_formal_summary.get("stock_risk_summary") or {}).get(
+        "by_symbol"
+    ) or {}
+    stock_risk = risk_by_symbol.get(source_symbol)
+    priority_items = (r04_formal_summary.get("stock_priority") or {}).get("items") or ()
+    stock_priority = next(
+        (
+            item
+            for item in priority_items
+            if isinstance(item, Mapping) and item.get("source_symbol") == source_symbol
+        ),
+        None,
+    )
+    radar_events = [
+        item
+        for item in (r04_formal_summary.get("radar_events") or ())
+        if isinstance(item, Mapping) and item.get("source_symbol") == source_symbol
+    ]
+    near_miss_items = [
+        item
+        for item in (r04_formal_summary.get("near_miss_items") or ())
+        if isinstance(item, Mapping) and item.get("source_symbol") == source_symbol
+    ]
+    formal_episode_status = (
+        str(d2_primary.get("primary_state") or "ACTIVE")
+        if isinstance(d2_primary, Mapping)
+        else "NO_ACTIVE_EPISODE"
+    )
+    risk_status = (
+        str(stock_risk.get("risk_status") or "AVAILABLE")
+        if isinstance(stock_risk, Mapping)
+        else "NOT_IN_FORMAL_UNIVERSE"
+    )
+    priority_status = (
+        str(stock_priority.get("priority_status") or "AVAILABLE")
+        if isinstance(stock_priority, Mapping)
+        else "NOT_IN_FORMAL_UNIVERSE"
+    )
+    return {
+        "status": "AVAILABLE",
+        "reason": None,
+        "formal_episode_status": formal_episode_status,
+        "d2_status": "AVAILABLE",
+        "risk_status": risk_status,
+        "priority_status": priority_status,
+        "d2_primary": d2_primary,
+        "stock_risk": stock_risk,
+        "stock_priority": stock_priority,
+        "radar_events": radar_events,
+        "near_miss_items": near_miss_items,
+    }
+
+
 def present_source_formal_admission(
     *,
     stored_day: Mapping[str, Any],
@@ -242,98 +408,52 @@ def present_source_formal_admission(
     target_session: date,
     source_capture_id: int,
     d0_evidence: Mapping[str, Any] | None = None,
+    stored_days_by_scenario: Mapping[str, Mapping[str, Any]] | None = None,
+    r04_formal_summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """将PG完成事实或明确未计算状态投影给Focus和单股解释器。"""
+    """将PG完成事实或明确未计算状态投影给Focus和单股解释器（覆盖四场景与R04正式域）。"""
     if (
         not isinstance(source_symbol, str)
         or type(target_session) is not date
         or type(source_capture_id) is not int
     ):
         raise ValueError("准入页面投影必须绑定来源代码、日期、来源包和捕获")
-    stored = (stored_day.get("by_symbol") or {}).get(source_symbol)
     d0_scenarios = (d0_evidence or {}).get("scenarios") or {}
-    launch_raw = d0_scenarios.get("LAUNCH_CONFIRM") or {}
-    other: dict[str, Any] = {}
+    days_by_scenario: dict[str, Mapping[str, Any] | None] = {
+        "LAUNCH_CONFIRM": stored_day
+    }
+    if isinstance(stored_days_by_scenario, Mapping):
+        for sc, day_data in stored_days_by_scenario.items():
+            if sc in SCENARIOS and isinstance(day_data, Mapping):
+                days_by_scenario[sc] = day_data
+    projected_scenarios: dict[str, Any] = {}
+    counts_by_scenario: dict[str, Any] = {}
     for scenario in SCENARIOS:
-        if scenario == "LAUNCH_CONFIRM":
-            continue
-        raw_fact = d0_scenarios.get(scenario) or {}
-        other[scenario] = {
-            "raw_status": "AVAILABLE"
-            if raw_fact.get("scenario_raw") in {"TRUE", "FALSE", "UNKNOWN"}
-            else "NOT_COMPUTED",
-            "raw_state": raw_fact.get("scenario_raw", "NOT_COMPUTED"),
-            "formal_state": "NOT_IMPLEMENTED",
-            "admission_status": "NOT_IMPLEMENTED",
-            "message_zh": "该场景本批未实现正式准入。",
-            "reason_code": "FORMAL_SCENARIO_NOT_IMPLEMENTED_IN_SCOPE",
-            "reason_codes": ["FORMAL_SCENARIO_NOT_IMPLEMENTED_IN_SCOPE"],
-            "event_status": "NOT_CREATED",
-            "frozen_line_status": "NOT_CREATED",
-            "effective_from_session": None,
-        }
-    if stored is None:
-        raw_state = launch_raw.get("scenario_raw", "NOT_COMPUTED")
-        missing_reason = stored_day.get("reason_code") or (
-            "FORMAL_ADMISSION_SOURCE_SYMBOL_NOT_IN_PARTITION"
-            if stored_day.get("status") == "AVAILABLE"
-            else "FORMAL_ADMISSION_NOT_COMPUTED_FOR_EXACT_INPUT"
+        sc_day = days_by_scenario.get(scenario)
+        projected_scenarios[scenario] = _project_scenario_admission(
+            scenario=scenario,
+            stored_day=sc_day,
+            source_symbol=source_symbol,
+            raw_fact=d0_scenarios.get(scenario) or {},
         )
-        launch = {
-            "raw_status": "AVAILABLE"
-            if raw_state in {"TRUE", "FALSE", "UNKNOWN"}
-            else "NOT_COMPUTED",
-            "raw_state": raw_state,
-            "formal_state": "NOT_COMPUTED",
-            "admission_status": "NOT_COMPUTED",
-            "message_zh": "LAUNCH正式准入typed事实未对该精确输入完成生产。",
-            "reason_code": missing_reason,
-            "reason_codes": [missing_reason],
-            "raw_reason_codes": [launch_raw.get("main_reason")]
-            if launch_raw.get("main_reason")
-            else [],
-            "event_status": "NOT_CREATED",
-            "frozen_line_status": "NOT_CREATED",
-            "effective_from_session": None,
-            "frozen_line": None,
-        }
-    else:
-        status = stored["admission_status"]
-        formal_state = (
-            "TRUE"
-            if status == "READY"
-            else "FALSE"
-            if status in {"BLOCKED", "NOT_REQUIRED"}
-            else "UNKNOWN"
-        )
-        message = {
-            "READY": "LAUNCH原始条件与公共准入门均已证实；T0的PHC20冻结线从下一官方会话生效。",
-            "BLOCKED": "LAUNCH原始条件为TRUE，但至少一个公共硬门已证FALSE；未创建事件或冻结线。",
-            "NOT_READY": "LAUNCH正式准入仍有必需输入未知；未创建事件或冻结线。",
-            "NOT_REQUIRED": "LAUNCH原始条件已证FALSE；本场景正式准入为NOT_REQUIRED。",
-        }[status]
-        launch = {
-            **stored,
-            "raw_status": "AVAILABLE",
-            "raw_state": stored["raw_state"],
-            "formal_state": formal_state,
-            "message_zh": message,
-            "reason_code": stored["admission_reason"],
-            "event_status": stored["event_status"],
-            "frozen_line_status": "FROZEN"
-            if status == "READY"
-            else "NOT_REQUIRED"
-            if status == "NOT_REQUIRED"
-            else "NOT_CREATED",
-            "effective_from_session": (stored.get("frozen_line") or {}).get(
-                "effective_from_session"
-            ),
-        }
+        if isinstance(sc_day, Mapping):
+            counts_by_scenario[scenario] = sc_day.get("counts")
+    r04_proj = _project_r04_symbol_summary(r04_formal_summary, source_symbol)
+    any_scenario_available = any(
+        isinstance(days_by_scenario.get(sc), Mapping)
+        and days_by_scenario[sc].get("status") == "AVAILABLE"
+        for sc in SCENARIOS
+    )
+    overall_status = (
+        "AVAILABLE"
+        if any_scenario_available or r04_proj["status"] == "AVAILABLE"
+        else stored_day.get("status", "NOT_COMPUTED")
+    )
     counts = stored_day.get("counts")
     total = stored_day.get("source_count")
     return {
         "contract": "STOCK_A_D0_EVENT_ADMISSION_R1",
-        "status": stored_day.get("status", "NOT_COMPUTED"),
+        "status": overall_status,
         "scope": "SOURCE_SYMBOL_FORMAL_ADMISSION",
         "target_session": target_session.isoformat(),
         "source_capture_id": source_capture_id,
@@ -348,15 +468,24 @@ def present_source_formal_admission(
         },
         "source_count": total,
         "admission_counts": counts,
-        "scenarios": {"LAUNCH_CONFIRM": launch, **other},
-        "formal_episode_status": "NOT_IMPLEMENTED",
-        "d2_status": "NOT_IMPLEMENTED",
-        "risk_status": "NOT_IMPLEMENTED",
-        "priority_status": "NOT_IMPLEMENTED",
-        "qualification_status": "NOT_A_SECURITY_OR_TRADING_QUALIFICATION",
+        "admission_counts_by_scenario": counts_by_scenario,
+        "scenarios": projected_scenarios,
+        "formal_episode_status": r04_proj["formal_episode_status"],
+        "d2_status": r04_proj["d2_status"],
+        "risk_status": r04_proj["risk_status"],
+        "priority_status": r04_proj["priority_status"],
+        "r04_formal": r04_proj,
+        "qualification_status": (
+            r04_proj["priority_status"]
+            if r04_proj["status"] == "AVAILABLE"
+            else "NOT_COMPUTED"
+        ),
         "reason_codes": _unique(
-            list(launch.get("reason_codes", ()))
-            + [code for item in other.values() for code in item.get("reason_codes", ())]
+            [
+                code
+                for item in projected_scenarios.values()
+                for code in item.get("reason_codes", ())
+            ]
         ),
         "database_write_attempted": False,
     }

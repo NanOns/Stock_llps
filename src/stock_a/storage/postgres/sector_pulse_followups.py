@@ -229,7 +229,7 @@ def _source_version(
         or capture[3] is None
         or capture[4] is None
         or not capture[3] <= session <= capture[4] <= research_cutoff
-        or set(capture[5] or ()) != {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
+        or "FORWARD_ADJUSTED" not in set(capture[5] or ())
         or capture[7] != "NON_PIT_OBSERVED"
         or capture[8] != "BAOSTOCK_QUERY_CAPTURED_NON_PIT"
         or capture[9] is not None
@@ -239,9 +239,7 @@ def _source_version(
     cursor.execute(
         """WITH request_codes AS (
                SELECT source_code,
-                      count(*)=2 AND count(DISTINCT adjustment_flag)=2
-                        AND count(DISTINCT eligible_start_session)=1
-                        AND count(DISTINCT eligible_end_session)=1
+                      count(*)=1
                         AND bool_and(
                             request_status IN ('COMPLETED','NO_DATA')
                             AND (request_status='NO_DATA' OR
@@ -250,7 +248,7 @@ def _source_version(
                       min(eligible_start_session) AS eligible_start,
                       max(eligible_end_session) AS eligible_end
                FROM source_capture_requests
-               WHERE capture_id=%s AND range_end_session<=%s
+               WHERE capture_id=%s AND adjustment_flag='2' AND range_end_session<=%s
                GROUP BY source_code
            )
            SELECT count(*) FILTER (
@@ -265,13 +263,12 @@ def _source_version(
     expected_count, complete_count = (int(value or 0) for value in cursor.fetchone())
     cursor.execute(
         """SELECT count(*)::bigint,count(DISTINCT source_symbol)::bigint,
-                  count(*) FILTER (WHERE price_quality IS NOT NULL)::bigint,
                   count(*) FILTER (WHERE qfq_price_quality IS NOT NULL)::bigint
            FROM source_raw_daily
-           WHERE session_date=%s AND source_capture_id=%s AND session_date<=%s""",
+           WHERE session_date=%s AND qfq_source_capture_id=%s AND session_date<=%s""",
         (session, source_capture_id, research_cutoff),
     )
-    row_count, symbol_count, raw_quality_count, qfq_quality_count = (
+    row_count, symbol_count, qfq_quality_count = (
         int(value or 0) for value in cursor.fetchone()
     )
     if (
@@ -279,7 +276,6 @@ def _source_version(
         or expected_count != complete_count
         or row_count != expected_count
         or symbol_count != row_count
-        or raw_quality_count != row_count
         or qfq_quality_count != row_count
     ):
         return "INCOMPLETE", None
@@ -321,12 +317,10 @@ def _target_version(
     cursor.execute(
         """SELECT DISTINCT c.capture_id
            FROM source_captures c
-           JOIN source_raw_daily r ON r.source_capture_id=c.capture_id
+           JOIN source_raw_daily r ON r.qfq_source_capture_id=c.capture_id
            WHERE r.session_date=%s AND c.provider='BAOSTOCK'
              AND c.range_start_session<=%s AND c.range_end_session<=%s
-             AND c.price_coordinates @> ARRAY[
-                 'RAW_UNADJUSTED','FORWARD_ADJUSTED'
-             ]::text[]
+             AND c.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]
            ORDER BY c.capture_id""",
         (session, session, research_cutoff),
     )
@@ -403,8 +397,9 @@ def read_source_sector_pulse_followup_inputs(
             )
         cursor.execute(
             """SELECT count(*)::bigint FROM source_raw_daily
-               WHERE session_date=%s AND source_capture_id=%s
-                 AND board IN ('MAIN_BOARD', 'GEM')""",
+               WHERE session_date=%s AND qfq_source_capture_id=%s
+                 AND board IN ('MAIN_BOARD', 'GEM')
+                 AND qfq_price_quality IS NOT NULL""",
             (t0_session, source_capture_id),
         )
         research_expected_count = int(cursor.fetchone()[0])

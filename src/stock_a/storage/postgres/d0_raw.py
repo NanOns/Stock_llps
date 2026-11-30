@@ -91,18 +91,16 @@ def _read_source_version(
             "Raw来源捕获的数值身份、范围、坐标、单位或NON_PIT时钟不合法。",
         )
     cursor.execute(
-        """WITH request_codes AS (
+        """WITH qfq_request_codes AS (
                SELECT source_code,
-                      count(*)=2 AND count(DISTINCT adjustment_flag)=2
+                      count(*)=1
                         AND bool_and(request_status IN ('COMPLETED','NO_DATA')
                           AND (request_status='NO_DATA'
                                OR completed_through_session>=range_end_session)) AS complete,
                       min(eligible_start_session) AS eligible_start,
-                      max(eligible_end_session) AS eligible_end,
-                      count(DISTINCT eligible_start_session)=1
-                        AND count(DISTINCT eligible_end_session)=1 AS same_window
+                      max(eligible_end_session) AS eligible_end
                FROM stock.source_capture_requests
-               WHERE capture_id=%s AND range_end_session<=%s
+               WHERE capture_id=%s AND adjustment_flag='2' AND range_end_session<=%s
                GROUP BY source_code
            )
            SELECT count(*) FILTER (
@@ -110,32 +108,72 @@ def _read_source_version(
                   )::bigint,
                   count(*) FILTER (
                       WHERE %s BETWEEN eligible_start AND eligible_end AND complete
-                        AND same_window
                   )::bigint
-           FROM request_codes""",
+           FROM qfq_request_codes""",
         (source_capture_id, research_cutoff, target_session, target_session),
     )
     eligible_count, complete_count = (int(value) for value in cursor.fetchone())
     if eligible_count <= 0 or eligible_count != complete_count:
         raise D0RawPgError(
             "D0_SOURCE_CAPTURE_REQUESTS_INCOMPLETE",
-            "目标会话的RAW/QFQ来源请求或证券有效窗口没有闭合。",
+            "目标会话的QFQ来源请求或证券有效窗口没有闭合。",
         )
     cursor.execute(
         """SELECT count(*)::bigint,count(DISTINCT source_symbol)::bigint,
-                  count(*) FILTER (WHERE board IN ('MAIN_BOARD', 'GEM'))::bigint
+                  count(*) FILTER (WHERE board IN ('MAIN_BOARD', 'GEM'))::bigint,
+                  count(DISTINCT raw_source_capture_id)::bigint,
+                  min(raw_source_capture_id),
+                  count(*) FILTER (WHERE price_quality IS NOT NULL)::bigint
            FROM stock.source_raw_daily
-           WHERE source_capture_id=%s AND session_date=%s
-             AND price_quality IS NOT NULL AND qfq_price_quality IS NOT NULL""",
+           WHERE qfq_source_capture_id=%s AND session_date=%s
+             AND qfq_price_quality IS NOT NULL""",
         (source_capture_id, target_session),
     )
-    stored_rows, stored_symbols, research_expected_rows = (
-        int(value) for value in cursor.fetchone()
-    )
-    if stored_rows != eligible_count or stored_symbols != eligible_count:
+    (
+        stored_rows,
+        stored_symbols,
+        research_expected_rows,
+        raw_cap_count,
+        resolved_raw_cap_id,
+        raw_quality_rows,
+    ) = cursor.fetchone()
+    stored_rows = int(stored_rows)
+    stored_symbols = int(stored_symbols)
+    research_expected_rows = int(research_expected_rows)
+    raw_coord_closed = False
+    if (
+        int(raw_cap_count or 0) == 1
+        and resolved_raw_cap_id is not None
+        and int(raw_quality_rows or 0) == stored_rows
+    ):
+        cursor.execute(
+            """WITH raw_request_codes AS (
+                   SELECT source_code,
+                          count(*)=1
+                            AND bool_and(request_status IN ('COMPLETED','NO_DATA')
+                              AND (request_status='NO_DATA'
+                                   OR completed_through_session>=range_end_session)) AS complete,
+                          min(eligible_start_session) AS eligible_start,
+                          max(eligible_end_session) AS eligible_end
+                   FROM stock.source_capture_requests
+                   WHERE capture_id=%s AND adjustment_flag='3' AND range_end_session<=%s
+                   GROUP BY source_code
+               )
+               SELECT count(*) FILTER (WHERE %s BETWEEN eligible_start AND eligible_end)::bigint,
+                      count(*) FILTER (WHERE %s BETWEEN eligible_start AND eligible_end AND complete)::bigint
+               FROM raw_request_codes""",
+            (int(resolved_raw_cap_id), research_cutoff, target_session, target_session),
+        )
+        raw_exp, raw_comp = (int(v or 0) for v in cursor.fetchone())
+        raw_coord_closed = raw_exp == stored_rows and raw_comp == stored_rows
+    if (
+        stored_rows != eligible_count
+        or stored_symbols != eligible_count
+        or not raw_coord_closed
+    ):
         raise D0RawPgError(
             "D0_SOURCE_CAPTURE_ROWS_INCOMPLETE",
-            "双坐标Raw目标会话行数未闭合到当前有效证券总体。",
+            "双坐标QFQ/RAW目标会话行数未闭合到当前有效证券总体。",
         )
     return {
         "target_session": target_session,
@@ -213,7 +251,7 @@ def _validate_target_rows(
     for row in target_rows:
         if (
             row["session_date"] != target_session
-            or row.get("source_capture_id") != source_capture_id
+            or row.get("qfq_source_capture_id") != source_capture_id
             or row.get("price_quality") is None
             or row.get("qfq_price_quality") is None
         ):
@@ -229,6 +267,7 @@ def _read_target_rows(
 ) -> list[dict[str, Any]]:
     cursor.execute(
         """SELECT source_symbol,market,board,session_date,source_capture_id,
+                  raw_source_capture_id,qfq_source_capture_id,
                   bar_status,bar_reason,qfq_bar_status,qfq_bar_reason,
                   raw_open,raw_high,raw_low,raw_close,
                   price_quality,price_reason,raw_preclose,raw_preclose_quality,
@@ -244,7 +283,7 @@ def _read_target_rows(
                   source_code,returned_fields,unit_contract_version,observed_started_at,
                   observed_completed_at,source_clock_role,source_available_at
            FROM stock.source_raw_daily
-           WHERE session_date=%s AND source_capture_id=%s
+           WHERE session_date=%s AND qfq_source_capture_id=%s
              AND board IN ('MAIN_BOARD', 'GEM')
              AND price_quality IS NOT NULL AND qfq_price_quality IS NOT NULL
            ORDER BY source_symbol""",
@@ -308,16 +347,15 @@ def _read_history_grid(
                CROSS JOIN unnest(%s::date[]) AS d(session_date)
                LEFT JOIN stock.source_raw_daily r
                  ON r.source_symbol=p.source_symbol AND r.session_date=d.session_date
-                AND r.source_capture_id=%s
+                AND r.qfq_source_capture_id IS NOT NULL
                LEFT JOIN stock.source_capture_requests q
-                 ON q.capture_id=r.source_capture_id
-                AND q.source_code=r.source_code AND q.adjustment_flag='2'
-               LEFT JOIN stock.source_captures c ON c.capture_id=r.source_capture_id
+                 ON q.capture_id=r.qfq_source_capture_id
+                AND upper(q.source_code)=upper(r.source_code) AND q.adjustment_flag='2'
+               LEFT JOIN stock.source_captures c ON c.capture_id=r.qfq_source_capture_id
                ORDER BY p.source_symbol COLLATE "C",d.session_date""",
             (
                 list(source_symbols[start : start + chunk_size]),
                 list(sessions),
-                source_capture_id,
             ),
         )
         column_names = [column.name for column in cursor.description]

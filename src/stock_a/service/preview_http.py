@@ -1846,11 +1846,18 @@ class _PreviewHandler(BaseHTTPRequestHandler):
 
         page_rows = page_result["results"]
         page_symbols = [item["source_symbol"] for item in page_rows]
+        from stock_a.application.source_formal_admission import (
+            SCENARIOS as _FORMAL_SCENARIOS,
+        )
         from stock_a.storage.postgres.formal_admission import (
             read_source_formal_admission_day,
         )
+        from stock_a.storage.postgres.research_day_facts import (
+            _read_r04_formal_summary_readonly,
+        )
 
         d0_scope = page_result.get("d0_scope")
+        formal_admission_by_scenario: dict[str, dict[str, Any]] = {}
         if not isinstance(d0_scope, Mapping):
             formal_admission_day = {
                 "status": "NOT_COMPUTED",
@@ -1858,20 +1865,33 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 "by_symbol": {},
                 "counts": None,
             }
+            for sc in _FORMAL_SCENARIOS:
+                formal_admission_by_scenario[sc] = formal_admission_day
         else:
             seed_scope = page_result.get("seed_scope") or {}
-            formal_admission_day = read_source_formal_admission_day(
-                config,
-                target_session=target_session,
-                source_capture_id=after_source["source_capture_id"],
-                expected_source_count=after_source["research_expected_row_count"],
-                algorithm_contract=d0_scope["algorithm_contract"],
-                session_contract=d0_scope["session_contract"],
-                calendar_revision=d0_scope["calendar_revision"],
-                seed_producer_version=seed_scope.get("producer_version"),
-                source_symbols=sorted(page_symbols),
-                profile_history_session_count=history_session_count,
-            )
+            sorted_page_symbols = sorted(page_symbols)
+            for sc in _FORMAL_SCENARIOS:
+                formal_admission_by_scenario[sc] = read_source_formal_admission_day(
+                    config,
+                    target_session=target_session,
+                    source_capture_id=after_source["source_capture_id"],
+                    expected_source_count=after_source["research_expected_row_count"],
+                    algorithm_contract=d0_scope["algorithm_contract"],
+                    session_contract=d0_scope["session_contract"],
+                    calendar_revision=d0_scope["calendar_revision"],
+                    seed_producer_version=seed_scope.get("producer_version"),
+                    source_symbols=sorted_page_symbols,
+                    profile_history_session_count=history_session_count,
+                    scenario=sc,
+                )
+            formal_admission_day = formal_admission_by_scenario["LAUNCH_CONFIRM"]
+        r04_page_formal_summary = _read_r04_formal_summary_readonly(
+            config,
+            target_session=target_session,
+            selected_symbols=page_symbols,
+            priority_page=1,
+            priority_page_size=max(30, len(page_symbols)),
+        )
         t0_summary_query_started = time.perf_counter()
         from stock_a.storage.postgres.t0_early_observations import (
             read_source_t0_early_triage_summaries_for_symbols,
@@ -2688,6 +2708,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 target_session=target_session,
                 source_capture_id=after_source["source_capture_id"],
                 d0_evidence=item_evidence.get("d0"),
+                stored_days_by_scenario=formal_admission_by_scenario,
+                r04_formal_summary=r04_page_formal_summary,
             )
             item_evidence = {
                 **item_evidence,
@@ -4405,6 +4427,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         self.preview_server.state.config,
                         target_session=target,
                         research_cutoff=self.preview_server.state.research_cutoff,
+                        price_coordinate="FORWARD_ADJUSTED",
                     )
                 )
                 symbol = values.get("symbol") or None
@@ -5128,6 +5151,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             self.preview_server.state.config,
                             target_session=target,
                             research_cutoff=cutoff,
+                            price_coordinate="FORWARD_ADJUSTED",
                         )
                     )
                     if "snapshot_id" in values:
@@ -5271,6 +5295,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             self.preview_server.state.config,
                             target_session=target,
                             research_cutoff=self.preview_server.state.research_cutoff,
+                            price_coordinate="FORWARD_ADJUSTED",
                         )
                     )
                     source = read_source_version_context(
@@ -5278,17 +5303,18 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         target_session=target,
                         source_capture_id=resolved_dir_capture_id,
                         research_cutoff=self.preview_server.state.research_cutoff,
+                        price_coordinate="FORWARD_ADJUSTED",
                     )
                     if (
                         source.get("status") != "AVAILABLE"
                         or source.get("version_status") != "COMPLETE"
-                        or source.get("raw_row_count")
-                        != source.get("capture_expected_row_count")
+                        or source.get("coordinate_row_count")
+                        != source.get("coordinate_expected_row_count")
                     ):
                         raise PreviewHttpError(
                             409,
                             "SECTOR_PULSE_DIRECTORY_SOURCE_NOT_CLOSED",
-                            "目标会话没有唯一且闭合的精确Raw来源",
+                            "目标会话没有唯一且闭合的精确QFQ来源",
                         )
                     from stock_a.storage.postgres.sector_pulse_directory import (
                         read_source_sector_pulse_directory_page,
@@ -5376,6 +5402,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         }
 
                     if sort_mode == "formal_priority":
+                        formal_early_result: dict[str, Any] | None = None
                         with _sr_dir._transaction(
                             self.preview_server.state.config,
                             write=False,
@@ -5421,6 +5448,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     "boards": [],
                                     "sort_mode": "formal_priority",
                                 }
+                                formal_early_result = result
                                 r03_native_status = formal_status
                                 r03_overlap = {"status": formal_status}
                                 r03_rot_summary = {"status": formal_status}
@@ -5534,68 +5562,75 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                             )
                                             else "INCOMPLETE",
                                         }
-                        r03_overlap = read_r03_overlap_day(
-                            self.preview_server.state.config,
-                            trade_date=target,
-                        )
-                        r03_rot_summary = read_r03_rotation_board_day_summary(
-                            self.preview_server.state.config,
-                            trade_date=target,
-                        )
-                        rot_by_key = dict(r03_rot_summary.get("items") or {})
-                        boards_out: list[dict[str, Any]] = []
-                        for pr in page_rows:
-                            dk = (str(pr["board_kind"]), str(pr["board_id"]))
-                            cat_id = (
-                                int(pr["catalog_id"])
-                                if pr.get("catalog_id") is not None
-                                else None
+                        if formal_early_result is not None:
+                            result = formal_early_result
+                        else:
+                            r03_overlap = read_r03_overlap_day(
+                                self.preview_server.state.config,
+                                trade_date=target,
                             )
-                            snap_id = (
-                                int(pr["catalog_snapshot_id"])
-                                if pr.get("catalog_snapshot_id") is not None
-                                else (
-                                    industry_snapshot_id
-                                    if pr["board_kind"] == "INDUSTRY"
-                                    else concept_snapshot_id
+                            r03_rot_summary = read_r03_rotation_board_day_summary(
+                                self.preview_server.state.config,
+                                trade_date=target,
+                            )
+                            rot_by_key = dict(r03_rot_summary.get("items") or {})
+                            boards_out: list[dict[str, Any]] = []
+                            for pr in page_rows:
+                                dk = (str(pr["board_kind"]), str(pr["board_id"]))
+                                cat_id = (
+                                    int(pr["catalog_id"])
+                                    if pr.get("catalog_id") is not None
+                                    else None
                                 )
+                                snap_id = (
+                                    int(pr["catalog_snapshot_id"])
+                                    if pr.get("catalog_snapshot_id") is not None
+                                    else (
+                                        industry_snapshot_id
+                                        if pr["board_kind"] == "INDUSTRY"
+                                        else concept_snapshot_id
+                                    )
+                                )
+                                board_obj: dict[str, Any] = {
+                                    "board_kind": pr["board_kind"],
+                                    "board_native_id": pr["board_id"],
+                                    "board_name": pr.get("catalog_board_name")
+                                    or pr["board_id"],
+                                    "snapshot_id": snap_id,
+                                    "r03_formal": _build_r03_formal_payload(
+                                        pr, pr, rot_by_key.get(dk)
+                                    ),
+                                }
+                                if cat_id is not None and cat_id in pulse_by_cat:
+                                    board_obj["cross_period_pulse"] = pulse_by_cat[
+                                        cat_id
+                                    ]
+                                boards_out.append(board_obj)
+                            r03_native_status = (
+                                "AVAILABLE"
+                                if total_board_count > 0
+                                else "AVAILABLE_EMPTY"
                             )
-                            board_obj: dict[str, Any] = {
-                                "board_kind": pr["board_kind"],
-                                "board_native_id": pr["board_id"],
-                                "board_name": pr.get("catalog_board_name")
-                                or pr["board_id"],
-                                "snapshot_id": snap_id,
-                                "r03_formal": _build_r03_formal_payload(
-                                    pr, pr, rot_by_key.get(dk)
-                                ),
+                            result = {
+                                "status": "AVAILABLE",
+                                "reason_codes": [],
+                                "target_session": target.isoformat(),
+                                "source_capture_id": source["source_capture_id"],
+                                "source_pool_count": source["raw_row_count"],
+                                "snapshot_ids": {
+                                    "INDUSTRY": industry_snapshot_id,
+                                    "CONCEPT": concept_snapshot_id,
+                                },
+                                "total_board_count": total_board_count,
+                                "filtered_total": filtered_total,
+                                "total_count": filtered_total,
+                                "offset": offset,
+                                "limit": limit,
+                                "board_kind": board_kind,
+                                "search": search,
+                                "boards": boards_out,
+                                "sort_mode": "formal_priority",
                             }
-                            if cat_id is not None and cat_id in pulse_by_cat:
-                                board_obj["cross_period_pulse"] = pulse_by_cat[cat_id]
-                            boards_out.append(board_obj)
-                        r03_native_status = (
-                            "AVAILABLE" if total_board_count > 0 else "AVAILABLE_EMPTY"
-                        )
-                        result = {
-                            "status": "AVAILABLE",
-                            "reason_codes": [],
-                            "target_session": target.isoformat(),
-                            "source_capture_id": source["source_capture_id"],
-                            "source_pool_count": source["raw_row_count"],
-                            "snapshot_ids": {
-                                "INDUSTRY": industry_snapshot_id,
-                                "CONCEPT": concept_snapshot_id,
-                            },
-                            "total_board_count": total_board_count,
-                            "filtered_total": filtered_total,
-                            "total_count": filtered_total,
-                            "offset": offset,
-                            "limit": limit,
-                            "board_kind": board_kind,
-                            "search": search,
-                            "boards": boards_out,
-                            "sort_mode": "formal_priority",
-                        }
                     else:
                         result = read_source_sector_pulse_directory_page(
                             self.preview_server.state.config,
@@ -5740,6 +5775,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         self.preview_server.state.config,
                         target_session=target,
                         research_cutoff=self.preview_server.state.research_cutoff,
+                        price_coordinate="FORWARD_ADJUSTED",
                     )
                 )
                 keys = read_persisted_cohort_keys(
@@ -6091,6 +6127,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             self.preview_server.state.config,
                             target_session=self.preview_server.state.research_cutoff,
                             research_cutoff=self.preview_server.state.research_cutoff,
+                            price_coordinate="FORWARD_ADJUSTED",
                         )
                     )
                     result = read_cohort_date_comparison(
@@ -9428,11 +9465,18 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     "price_coordinate": "FORWARD_ADJUSTED",
                     "scope": "NON_PIT_EXPLORATORY",
                 }
+                from stock_a.application.source_formal_admission import (
+                    SCENARIOS as _FORMAL_SCENARIOS,
+                )
                 from stock_a.storage.postgres.formal_admission import (
                     read_source_formal_admission_day,
                 )
+                from stock_a.storage.postgres.research_day_facts import (
+                    _read_r04_formal_summary_readonly,
+                )
 
                 d0_contract = single_evidence.get("d0") or {}
+                formal_admission_by_scenario: dict[str, dict[str, Any]] = {}
                 if not all(
                     isinstance(d0_contract.get(key), str) and d0_contract[key]
                     for key in (
@@ -9447,6 +9491,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "by_symbol": {},
                         "counts": None,
                     }
+                    for sc in _FORMAL_SCENARIOS:
+                        formal_admission_by_scenario[sc] = formal_admission_day
                 else:
                     saved_rule_scope = saved_evidence.get("rule_scope")
                     admission_history_session_count = (
@@ -9454,28 +9500,45 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         if isinstance(saved_rule_scope, Mapping)
                         else session_count
                     )
-                    formal_admission_day = read_source_formal_admission_day(
-                        config,
-                        target_session=target,
-                        source_capture_id=source_context["source_capture_id"],
-                        expected_source_count=source_context[
-                            "research_expected_row_count"
-                        ],
-                        algorithm_contract=d0_contract["algorithm_contract"],
-                        session_contract=d0_contract["session_contract"],
-                        calendar_revision=d0_contract["calendar_revision"],
-                        seed_producer_version=(
-                            single_evidence.get("seed_scope") or {}
-                        ).get("producer_version"),
-                        source_symbols=[symbol],
-                        profile_history_session_count=admission_history_session_count,
-                    )
+                    for sc in _FORMAL_SCENARIOS:
+                        formal_admission_by_scenario[sc] = (
+                            read_source_formal_admission_day(
+                                config,
+                                target_session=target,
+                                source_capture_id=source_context["source_capture_id"],
+                                expected_source_count=source_context[
+                                    "research_expected_row_count"
+                                ],
+                                algorithm_contract=d0_contract["algorithm_contract"],
+                                session_contract=d0_contract["session_contract"],
+                                calendar_revision=d0_contract["calendar_revision"],
+                                seed_producer_version=(
+                                    single_evidence.get("seed_scope") or {}
+                                ).get("producer_version"),
+                                source_symbols=[symbol],
+                                profile_history_session_count=admission_history_session_count,
+                                scenario=sc,
+                            )
+                        )
+                    formal_admission_day = formal_admission_by_scenario[
+                        "LAUNCH_CONFIRM"
+                    ]
+                r04_symbol_formal_summary = _read_r04_formal_summary_readonly(
+                    config,
+                    target_session=target,
+                    selected_symbols=[symbol],
+                    priority_page=1,
+                    priority_page_size=10,
+                    symbol_filter=symbol,
+                )
                 formal_d0_admission = present_source_formal_admission(
                     stored_day=formal_admission_day,
                     source_symbol=symbol,
                     target_session=target,
                     source_capture_id=source_context["source_capture_id"],
                     d0_evidence=single_evidence.get("d0"),
+                    stored_days_by_scenario=formal_admission_by_scenario,
+                    r04_formal_summary=r04_symbol_formal_summary,
                 )
                 result["formal_d0_admission"] = formal_d0_admission
                 result["t0_observation"]["formal_d0_admission"] = formal_d0_admission

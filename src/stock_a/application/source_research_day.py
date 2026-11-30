@@ -2146,7 +2146,9 @@ def prepare_source_research_day(
     ):
         raise SourceResearchDayError(
             "RESEARCH_DAY_SOURCE_IDENTITY_MISMATCH",
-            "D0与D1没有绑定同一目标来源捕获、内容、日期及完整总体",
+            "D0与D1没有绑定同一目标来源捕获、内容、日期及完整总体"
+            f"(d1_cap={d1_source.get('source_capture_id')}, d0_cap={after_source.get('source_capture_id')}, "
+            f"d1_pool={d1.get('source_pool_count')}, d0_pool={after.get('source_pool', {}).get('source_count')})",
         )
 
     if include_d0:

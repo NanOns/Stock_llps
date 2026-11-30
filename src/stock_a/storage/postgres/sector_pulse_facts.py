@@ -405,20 +405,20 @@ def _validate_write_scope(
         or capture[1] != "BAOSTOCK"
         or capture[2] > target_session
         or capture[3] < target_session
-        or set(capture[4] or ()) != {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
+        or "FORWARD_ADJUSTED" not in set(capture[4] or ())
         or capture[5] != source_version["source_time_quality"]
         or capture[6] != source_version["source_clock_role"]
         or source_raw._db_scalar(capture[7])
         != source_version.get("source_available_at")
     ):
         raise SectorPulsePgError(
-            "SECTOR_PULSE_CAPTURE_REVISION_MISMATCH", "目标Raw捕获身份或时钟修订已变化"
+            "SECTOR_PULSE_CAPTURE_REVISION_MISMATCH", "目标QFQ捕获身份或时钟修订已变化"
         )
     cursor.execute(
         "SELECT count(*)::bigint,count(DISTINCT source_symbol)::bigint, "
-        "count(DISTINCT source_capture_id)::bigint "
-        "FROM source_raw_daily WHERE session_date=%s AND source_capture_id=%s "
-        "AND price_quality IS NOT NULL AND qfq_price_quality IS NOT NULL",
+        "count(DISTINCT qfq_source_capture_id)::bigint "
+        "FROM source_raw_daily WHERE session_date=%s AND qfq_source_capture_id=%s "
+        "AND qfq_price_quality IS NOT NULL",
         (target_session, source_capture_id),
     )
     raw_count, unique_symbols, capture_count = cursor.fetchone()
@@ -441,13 +441,13 @@ def _validate_write_scope(
         1,
     ):
         raise SectorPulsePgError(
-            "SECTOR_PULSE_RAW_PARTITION_OPEN", "目标Raw来源池分区已变化或未完整闭合"
+            "SECTOR_PULSE_RAW_PARTITION_OPEN", "目标QFQ来源池分区已变化或未完整闭合"
         )
     cursor.execute(
         "SELECT count(*)::bigint FROM source_raw_daily "
-        "WHERE session_date=%s AND source_capture_id=%s "
+        "WHERE session_date=%s AND qfq_source_capture_id=%s "
         "AND board IN ('MAIN_BOARD', 'GEM') "
-        "AND price_quality IS NOT NULL AND qfq_price_quality IS NOT NULL",
+        "AND qfq_price_quality IS NOT NULL",
         (target_session, source_capture_id),
     )
     research_expected_count = int(cursor.fetchone()[0])

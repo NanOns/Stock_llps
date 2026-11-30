@@ -9830,7 +9830,12 @@ def _execute_shared_production_chain_impl(
             day = date.fromisoformat(day_text)
             include_d0 = day_text in d0_days
             include_d1 = day_text in d1_days
-            day_source_capture_id = source_capture_id
+            ep_by_day_d0 = plan.get("endpoint_capture_ids_by_session")
+            day_source_capture_id = (
+                int(ep_by_day_d0[day_text])
+                if isinstance(ep_by_day_d0, Mapping) and day_text in ep_by_day_d0
+                else source_capture_id
+            )
             if day_source_capture_id is None and include_d0:
                 day_profile_window = d0_history_windows.get(
                     day_text,
@@ -10003,7 +10008,7 @@ def _execute_shared_production_chain_impl(
                         business_table=table,
                         target_session=day,
                         research_cutoff=cutoff,
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_source_capture_id,
                         profile_history_session_count=(
                             profile_history_count
                             if table_name == "source_pool_seed_day_facts"
@@ -10275,11 +10280,17 @@ def _execute_shared_production_chain_impl(
                 profile_catalog = source_symbol_price_profile_snapshots(
                     config, max_target_session=day
                 )
+                cap_by_day_ff = plan.get("endpoint_capture_ids_by_session")
+                day_ff_cap = (
+                    int(cap_by_day_ff[day_text])
+                    if isinstance(cap_by_day_ff, Mapping) and day_text in cap_by_day_ff
+                    else source_capture_id
+                )
                 profile_snapshots = [
                     item
                     for item in profile_catalog.get("snapshots", ())
                     if item.get("target_session") == day_text
-                    and item.get("source_capture_id") == source_capture_id
+                    and item.get("source_capture_id") == day_ff_cap
                     and item.get("history_session_count") == expected_profile_window
                     and item.get("complete") is True
                 ]
@@ -10294,9 +10305,12 @@ def _execute_shared_production_chain_impl(
                     start_session=day,
                     target_session=day,
                     research_cutoff=cutoff,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=day_ff_cap,
                     profile_revisions_by_session=None,
-                    scenarios=("LAUNCH_CONFIRM", "RECOVERY_TURN"),
+                    scenarios=(
+                        "LAUNCH_CONFIRM",
+                        "RECOVERY_TURN",
+                    ),
                 )
                 reports = report.get("reports", ())
                 if report.get("status") != "PERSISTED" or not reports:
@@ -10316,7 +10330,7 @@ def _execute_shared_production_chain_impl(
                     config,
                     business_table=unit["business_table"],
                     target_session=day,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=day_ff_cap,
                     producer_version=producer_version,
                     calendar_revision=calendar_revision,
                     research_cutoff=cutoff,
@@ -10582,6 +10596,22 @@ def _execute_shared_production_chain_impl(
     } & research_modules:
         snapshot_ids = paired_sector_snapshots()
 
+    def _day_qfq_capture(day_key: str) -> int:
+        cap_by_day = plan.get("endpoint_capture_ids_by_session")
+        if isinstance(cap_by_day, Mapping) and day_key in cap_by_day:
+            return int(cap_by_day[day_key])
+        return source_capture_id
+
+    def _day_sector_snapshots(day_key: str) -> dict[str, int]:
+        snap_by_day = plan.get("sector_snapshot_ids_by_session")
+        if isinstance(snap_by_day, Mapping) and day_key in snap_by_day:
+            return dict(snap_by_day[day_key])
+        return (
+            dict(snapshot_ids)
+            if snapshot_ids is not None
+            else paired_sector_snapshots()
+        )
+
     if "SECTOR_PULSE" in research_modules:
         from stock_a.application.source_sector_pulse import run_source_sector_pulse_day
         from stock_a.storage.postgres.sector_pulse_facts import (
@@ -10590,6 +10620,8 @@ def _execute_shared_production_chain_impl(
 
         for day_text in plan.get("sector_pulse_sessions", ()):
             day = date.fromisoformat(day_text)
+            day_cap = _day_qfq_capture(day_text)
+            day_snapshots = _day_sector_snapshots(day_text)
             day_units = [
                 unit
                 for unit in plan.get("stage_units", ())
@@ -10612,22 +10644,25 @@ def _execute_shared_production_chain_impl(
                         read_source_version_context,
                     )
 
-                    profile_revision = profile_revision_for_session(day)
+                    profile_revision = profile_revision_for_session(
+                        day, capture_id=day_cap
+                    )
+                    day_source_ctx = read_source_version_context(
+                        config,
+                        target_session=day,
+                        research_cutoff=cutoff,
+                        source_capture_id=day_cap,
+                        price_coordinate="FORWARD_ADJUSTED",
+                    )
                     pulse_readback = read_source_sector_pulse_day(
                         config,
                         target_session=day,
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_cap,
                         source_pool_count=int(
-                            read_source_version_context(
-                                config,
-                                target_session=day,
-                                research_cutoff=cutoff,
-                                source_capture_id=source_capture_id,
-                                price_coordinate="FORWARD_ADJUSTED",
-                            )["capture_expected_row_count"]
+                            day_source_ctx.get("coordinate_row_count")
+                            or day_source_ctx["capture_expected_row_count"]
                         ),
-                        snapshot_ids=snapshot_ids,
-                        profile_revision=profile_revision,
+                        snapshot_ids=day_snapshots,
                     )
                     expected_by_kind = {
                         kind: int(
@@ -10642,13 +10677,12 @@ def _execute_shared_production_chain_impl(
                         config,
                         business_table=day_units[0]["business_table"],
                         target_session=day,
-                        source_capture_id=source_capture_id,
-                        sector_snapshot_ids=snapshot_ids,
+                        source_capture_id=day_cap,
+                        sector_snapshot_ids=day_snapshots,
                         research_cutoff=cutoff,
                     )
                     if (
                         pulse_readback.get("status") == "AVAILABLE"
-                        and pulse_readback.get("profile_revision") == profile_revision
                         and all(value > 0 for value in expected_by_kind.values())
                         and actual_rows == expected_rows
                     ):
@@ -10658,7 +10692,7 @@ def _execute_shared_production_chain_impl(
                                 stage_code="SECTOR_PULSE",
                                 target_session=day,
                                 business_table=unit["business_table"],
-                                source_capture_id=source_capture_id,
+                                source_capture_id=day_cap,
                                 profile_history_session_count=None,
                                 d1_history_session_count=None,
                                 expected_rows=expected_rows,
@@ -10669,7 +10703,7 @@ def _execute_shared_production_chain_impl(
                                 no_change=True,
                                 profile_revision=profile_revision,
                                 producer_version="SOURCE_CROSS_PERIOD_PULSE_R1",
-                                sector_snapshot_ids=snapshot_ids,
+                                sector_snapshot_ids=day_snapshots,
                             )
                             resolved_unit_keys.add(unit_key(unit))
                         continue
@@ -10677,17 +10711,17 @@ def _execute_shared_production_chain_impl(
                     pass
             begin_callback(job_id=job_id, units=day_units)
             try:
-                profile_revision = profile_revision_for_session(day)
+                profile_revision = profile_revision_for_session(day, capture_id=day_cap)
                 report = run_source_sector_pulse_day(
                     config,
                     target_session=day,
                     research_cutoff=cutoff,
-                    source_capture_id=source_capture_id,
-                    industry_snapshot_id=snapshot_ids["INDUSTRY"],
-                    concept_snapshot_id=snapshot_ids["CONCEPT"],
+                    source_capture_id=day_cap,
+                    industry_snapshot_id=day_snapshots["INDUSTRY"],
+                    concept_snapshot_id=day_snapshots["CONCEPT"],
                 )
                 if (
-                    report.get("source_capture_id") != source_capture_id
+                    report.get("source_capture_id") != day_cap
                     or report.get("price_coordinate") != "FORWARD_ADJUSTED"
                     or report.get("time_role") != "NON_PIT_RETROSPECTIVE"
                     or report.get("status")
@@ -10698,15 +10732,15 @@ def _execute_shared_production_chain_impl(
                 ):
                     raise DataJobError(
                         "SECTOR_PULSE_CAPTURE_IDENTITY_MISMATCH",
-                        "PULSE结果没有绑定预期paired capture和QFQ坐标。",
+                        "PULSE结果没有绑定预期QFQ capture和坐标。",
                         status=409,
                     )
                 readback = read_source_sector_pulse_day(
                     config,
                     target_session=day,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=day_cap,
                     source_pool_count=int(report["source_pool_count"]),
-                    snapshot_ids=snapshot_ids,
+                    snapshot_ids=day_snapshots,
                 )
                 expected_by_kind = report.get("board_count_by_kind", {})
                 if (
@@ -10752,8 +10786,8 @@ def _execute_shared_production_chain_impl(
                     config,
                     business_table=day_units[0]["business_table"],
                     target_session=day,
-                    source_capture_id=source_capture_id,
-                    sector_snapshot_ids=snapshot_ids,
+                    source_capture_id=day_cap,
+                    sector_snapshot_ids=day_snapshots,
                     research_cutoff=cutoff,
                 )
                 if actual_rows != expected_rows:
@@ -10776,7 +10810,7 @@ def _execute_shared_production_chain_impl(
                         stage_code="SECTOR_PULSE",
                         target_session=day,
                         business_table=unit["business_table"],
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_cap,
                         profile_history_session_count=None,
                         d1_history_session_count=None,
                         expected_rows=expected_rows,
@@ -10786,7 +10820,7 @@ def _execute_shared_production_chain_impl(
                         == "IDEMPOTENT_ALREADY_PRESENT",
                         profile_revision=profile_revision,
                         producer_version="SOURCE_CROSS_PERIOD_PULSE_R1",
-                        sector_snapshot_ids=snapshot_ids,
+                        sector_snapshot_ids=day_snapshots,
                     )
                     resolved_unit_keys.add(unit_key(unit))
             except Exception as error:  # noqa: BLE001 - 该派生域保留精确失败原因。
@@ -10815,6 +10849,10 @@ def _execute_shared_production_chain_impl(
                 continue
             target_day = date.fromisoformat(target_text)
             previous_day = date.fromisoformat(previous_text)
+            prev_cap = _day_qfq_capture(previous_text)
+            target_cap = _day_qfq_capture(target_text)
+            prev_snapshots = _day_sector_snapshots(previous_text)
+            target_snapshots = _day_sector_snapshots(target_text)
             day_units = [
                 unit
                 for unit in plan.get("stage_units", ())
@@ -10835,39 +10873,45 @@ def _execute_shared_production_chain_impl(
                     read_source_sector_pulse_transitions,
                 )
 
-                previous_profile_revision = profile_revision_for_session(previous_day)
-                target_profile_revision = profile_revision_for_session(target_day)
+                previous_profile_revision = profile_revision_for_session(
+                    previous_day, capture_id=prev_cap
+                )
+                target_profile_revision = profile_revision_for_session(
+                    target_day, capture_id=target_cap
+                )
                 previous_source = read_source_version_context(
                     config,
                     target_session=previous_day,
                     research_cutoff=cutoff,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=prev_cap,
                     price_coordinate="FORWARD_ADJUSTED",
                 )
                 target_source = read_source_version_context(
                     config,
                     target_session=target_day,
                     research_cutoff=cutoff,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=target_cap,
                     price_coordinate="FORWARD_ADJUSTED",
                 )
                 previous_pulse = read_source_sector_pulse_day(
                     config,
                     target_session=previous_day,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=prev_cap,
                     source_pool_count=int(
-                        previous_source["capture_expected_row_count"]
+                        previous_source.get("coordinate_row_count")
+                        or previous_source["capture_expected_row_count"]
                     ),
-                    snapshot_ids=snapshot_ids,
-                    profile_revision=previous_profile_revision,
+                    snapshot_ids=prev_snapshots,
                 )
                 target_pulse = read_source_sector_pulse_day(
                     config,
                     target_session=target_day,
-                    source_capture_id=source_capture_id,
-                    source_pool_count=int(target_source["capture_expected_row_count"]),
-                    snapshot_ids=snapshot_ids,
-                    profile_revision=target_profile_revision,
+                    source_capture_id=target_cap,
+                    source_pool_count=int(
+                        target_source.get("coordinate_row_count")
+                        or target_source["capture_expected_row_count"]
+                    ),
+                    snapshot_ids=target_snapshots,
                 )
                 previous_result = {
                     **previous_pulse,
@@ -10906,9 +10950,9 @@ def _execute_shared_production_chain_impl(
                     config,
                     business_table=day_units[0]["business_table"],
                     target_session=target_day,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=target_cap,
                     calendar_revision=prior_calendar_revision,
-                    sector_snapshot_ids=snapshot_ids,
+                    sector_snapshot_ids=target_snapshots,
                     followup_target_sessions=(previous_day,),
                     research_cutoff=cutoff,
                 )
@@ -10923,7 +10967,7 @@ def _execute_shared_production_chain_impl(
                             stage_code="SECTOR_TRANSITION",
                             target_session=target_day,
                             business_table=unit["business_table"],
-                            source_capture_id=source_capture_id,
+                            source_capture_id=target_cap,
                             profile_history_session_count=None,
                             d1_history_session_count=None,
                             expected_rows=expected_rows,
@@ -10937,7 +10981,7 @@ def _execute_shared_production_chain_impl(
                                 "SOURCE_CROSS_PERIOD_PULSE_TRANSITION_R1"
                             ),
                             calendar_revision=prior_calendar_revision,
-                            sector_snapshot_ids=snapshot_ids,
+                            sector_snapshot_ids=target_snapshots,
                             followup_target_sessions=(previous_day,),
                         )
                         resolved_unit_keys.add(unit_key(unit))
@@ -10946,14 +10990,20 @@ def _execute_shared_production_chain_impl(
                 pass
             begin_callback(job_id=job_id, units=day_units)
             try:
+                target_profile_revision = profile_revision_for_session(
+                    target_day, capture_id=target_cap
+                )
                 report = run_source_sector_pulse_transition_day(
                     config,
                     previous_session=previous_day,
                     target_session=target_day,
                     research_cutoff=cutoff,
-                    source_capture_id=source_capture_id,
-                    industry_snapshot_id=snapshot_ids["INDUSTRY"],
-                    concept_snapshot_id=snapshot_ids["CONCEPT"],
+                    source_capture_id=target_cap,
+                    industry_snapshot_id=target_snapshots["INDUSTRY"],
+                    concept_snapshot_id=target_snapshots["CONCEPT"],
+                    previous_source_capture_id=prev_cap,
+                    previous_industry_snapshot_id=prev_snapshots["INDUSTRY"],
+                    previous_concept_snapshot_id=prev_snapshots["CONCEPT"],
                 )
                 expected_by_kind = report.get("transition_rows_expected", {})
                 expected_rows = sum(
@@ -10962,7 +11012,7 @@ def _execute_shared_production_chain_impl(
                 )
                 readback = report.get("readback", {})
                 if (
-                    report.get("source_capture_id") != source_capture_id
+                    report.get("source_capture_id") != target_cap
                     or report.get("price_coordinate") != "FORWARD_ADJUSTED"
                     or report.get("time_role") != "NON_PIT_RETROSPECTIVE"
                     or report.get("readback_status") != "AVAILABLE"
@@ -10971,7 +11021,7 @@ def _execute_shared_production_chain_impl(
                 ):
                     raise DataJobError(
                         "SECTOR_TRANSITION_CAPTURE_READBACK_INVALID",
-                        "相邻PULSE变化缺少同一paired capture的QFQ独立读回。",
+                        "相邻PULSE变化缺少QFQ独立读回。",
                         status=409,
                     )
                 calendar_revision = report.get("calendar_identity", {}).get(
@@ -10981,9 +11031,9 @@ def _execute_shared_production_chain_impl(
                     config,
                     business_table=day_units[0]["business_table"],
                     target_session=target_day,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=target_cap,
                     calendar_revision=calendar_revision,
-                    sector_snapshot_ids=snapshot_ids,
+                    sector_snapshot_ids=target_snapshots,
                     followup_target_sessions=(previous_day,),
                     research_cutoff=cutoff,
                 )
@@ -11000,7 +11050,7 @@ def _execute_shared_production_chain_impl(
                         stage_code="SECTOR_TRANSITION",
                         target_session=target_day,
                         business_table=unit["business_table"],
-                        source_capture_id=source_capture_id,
+                        source_capture_id=target_cap,
                         profile_history_session_count=None,
                         d1_history_session_count=None,
                         expected_rows=expected_rows,
@@ -11013,7 +11063,7 @@ def _execute_shared_production_chain_impl(
                         profile_revision=target_profile_revision,
                         producer_version="SOURCE_CROSS_PERIOD_PULSE_TRANSITION_R1",
                         calendar_revision=calendar_revision,
-                        sector_snapshot_ids=snapshot_ids,
+                        sector_snapshot_ids=target_snapshots,
                         followup_target_sessions=(previous_day,),
                     )
                     resolved_unit_keys.add(unit_key(unit))
@@ -11042,6 +11092,13 @@ def _execute_shared_production_chain_impl(
             if not due_targets:
                 continue
             day = date.fromisoformat(day_text)
+            t0_cap = _day_qfq_capture(day_text)
+            cap_by_day_fu = plan.get("endpoint_capture_ids_by_session")
+            due_target_capture_ids = {
+                int(horizon): int(cap_by_day_fu[endpoint])
+                for horizon, endpoint in due_targets.items()
+                if isinstance(cap_by_day_fu, Mapping) and endpoint in cap_by_day_fu
+            }
             day_units = [
                 unit
                 for unit in plan.get("stage_units", ())
@@ -11057,7 +11114,8 @@ def _execute_shared_production_chain_impl(
                     config,
                     target_session=day,
                     research_cutoff=cutoff,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=t0_cap,
+                    target_capture_ids=due_target_capture_ids or None,
                 )
                 persistence = report.get("persistence", {})
                 input_scope = report.get("input", {})
@@ -11086,8 +11144,7 @@ def _execute_shared_production_chain_impl(
                 )
                 followup_checks = {
                     "producer_persisted": report.get("status") == "PERSISTED",
-                    "source_capture": report.get("source_capture_id")
-                    == source_capture_id,
+                    "source_capture": report.get("source_capture_id") == t0_cap,
                     "qfq_coordinate": report.get("price_coordinate")
                     == "FORWARD_ADJUSTED",
                     "non_pit_time_role": report.get("time_role")
@@ -11113,7 +11170,7 @@ def _execute_shared_production_chain_impl(
                         "PULSE后继独立闭合核验失败："
                         + "、".join(failed_checks)
                         + f"；producer={report.get('status')!r}，"
-                        + f"capture={report.get('source_capture_id')!r}/{source_capture_id!r}，"
+                        + f"capture={report.get('source_capture_id')!r}/{t0_cap!r}，"
                         + f"readback={report.get('independent_transaction_readback')!r}/"
                         + f"{readback_status!r}，"
                         + f"incomplete_horizons={len(report.get('incomplete_horizons') or ())}。",
@@ -11132,7 +11189,7 @@ def _execute_shared_production_chain_impl(
                         config,
                         business_table=unit["business_table"],
                         target_session=day,
-                        source_capture_id=source_capture_id,
+                        source_capture_id=t0_cap,
                         calendar_revision=calendar_revision,
                         sector_snapshot_ids=input_scope["snapshot_ids"],
                         followup_target_sessions=due_sessions,
@@ -11154,7 +11211,7 @@ def _execute_shared_production_chain_impl(
                         stage_code="SECTOR_FOLLOWUP",
                         target_session=day,
                         business_table=unit["business_table"],
-                        source_capture_id=source_capture_id,
+                        source_capture_id=t0_cap,
                         profile_history_session_count=None,
                         d1_history_session_count=None,
                         expected_rows=expected_rows,
@@ -11517,6 +11574,7 @@ def _execute_shared_production_chain_impl(
         }
         for day_text in plan.get("module_output_sessions", {}).get("FOCUS_FORMAL", ()):
             day = date.fromisoformat(day_text)
+            day_cap = _day_qfq_capture(day_text)
             unit = next(
                 (
                     item
@@ -11532,11 +11590,11 @@ def _execute_shared_production_chain_impl(
                 continue
             begin_callback(job_id=job_id, units=[unit])
             try:
-                context_snapshot_ids = paired_sector_snapshots()
+                context_snapshot_ids = _day_sector_snapshots(day_text)
             except DataJobError:
                 context_snapshot_ids = None
             try:
-                profile_revision = profile_revision_for_session(day)
+                profile_revision = profile_revision_for_session(day, capture_id=day_cap)
                 history_count = int(
                     profile_windows.get(
                         day_text, plan.get("profile_history_session_count") or 1
@@ -11546,7 +11604,7 @@ def _execute_shared_production_chain_impl(
                     config,
                     target_session=day,
                     research_cutoff=cutoff,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=day_cap,
                     profile_revision=profile_revision,
                     history_session_count=history_count,
                     snapshot_ids=context_snapshot_ids,
@@ -11566,7 +11624,7 @@ def _execute_shared_production_chain_impl(
                     business_table=unit["business_table"],
                     target_session=day,
                     research_cutoff=cutoff,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=day_cap,
                     profile_history_session_count=history_count,
                     d1_history_session_count=d1_history_count,
                     producer_version=producer_version,
@@ -11588,7 +11646,7 @@ def _execute_shared_production_chain_impl(
                     stage_code="FOCUS_RESEARCH_CONTEXT",
                     target_session=day,
                     business_table=unit["business_table"],
-                    source_capture_id=source_capture_id,
+                    source_capture_id=day_cap,
                     profile_history_session_count=history_count,
                     d1_history_session_count=d1_history_count,
                     expected_rows=expected_rows,
@@ -11618,7 +11676,7 @@ def _execute_shared_production_chain_impl(
                         status="NOT_COMPUTED",
                         error_code=error.code,
                         error_message=str(error)[:500],
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_cap,
                     )
                     resolved_unit_keys.add(unit_key(unit))
                     continue
@@ -11657,6 +11715,7 @@ def _execute_shared_production_chain_impl(
 
         for day_text in plan.get("module_output_sessions", {}).get("FOCUS_FORMAL", ()):
             day = date.fromisoformat(day_text)
+            day_cap = _day_qfq_capture(day_text)
             unit = next(
                 (
                     item
@@ -11673,14 +11732,14 @@ def _execute_shared_production_chain_impl(
                 continue
             begin_callback(job_id=job_id, units=[unit])
             try:
-                snapshot_ids = paired_sector_snapshots()
-                profile_revision = profile_revision_for_session(day)
+                day_snapshots = _day_sector_snapshots(day_text)
+                profile_revision = profile_revision_for_session(day, capture_id=day_cap)
                 report = persist_source_t0_early_observations_from_saved(
                     config,
                     target_session=day,
                     research_cutoff=cutoff,
-                    source_capture_id=source_capture_id,
-                    snapshot_ids=snapshot_ids,
+                    source_capture_id=day_cap,
+                    snapshot_ids=day_snapshots,
                 )
                 seed_scope = report.get("seed_scope", {})
                 expected_rows = report.get("context_rows_expected")
@@ -11688,7 +11747,7 @@ def _execute_shared_production_chain_impl(
                 if (
                     report.get("status") not in {"PERSISTED", "IDEMPOTENT"}
                     or report.get("target_session") != day_text
-                    or report.get("source_capture_id") != source_capture_id
+                    or report.get("source_capture_id") != day_cap
                     or seed_scope.get("price_coordinate") != "FORWARD_ADJUSTED"
                     or seed_scope.get("research_mode") != "NON_PIT_RETROSPECTIVE"
                     or type(expected_rows) is not int
@@ -11704,12 +11763,12 @@ def _execute_shared_production_chain_impl(
                     config,
                     business_table=unit["business_table"],
                     target_session=day,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=day_cap,
                     profile_history_session_count=int(
                         seed_scope["history_session_count"]
                     ),
                     producer_version=HYPOTHESIS_VERSION,
-                    sector_snapshot_ids=snapshot_ids,
+                    sector_snapshot_ids=day_snapshots,
                     research_cutoff=cutoff,
                 )
                 if actual_rows != expected_rows:
@@ -11723,7 +11782,7 @@ def _execute_shared_production_chain_impl(
                     stage_code="FOCUS_RESEARCH_CONTEXT",
                     target_session=day,
                     business_table=unit["business_table"],
-                    source_capture_id=source_capture_id,
+                    source_capture_id=day_cap,
                     profile_history_session_count=int(
                         seed_scope["history_session_count"]
                     ),
@@ -11744,7 +11803,7 @@ def _execute_shared_production_chain_impl(
                     profile_revision=profile_revision,
                     producer_version=HYPOTHESIS_VERSION,
                     calendar_revision=seed_scope["calendar_revision"],
-                    sector_snapshot_ids=snapshot_ids,
+                    sector_snapshot_ids=day_snapshots,
                 )
                 resolved_unit_keys.add(unit_key(unit))
             except Exception as error:  # noqa: BLE001 - Focus中T0研究维度独立保留状态。

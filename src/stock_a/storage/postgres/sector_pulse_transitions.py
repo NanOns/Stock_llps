@@ -65,7 +65,9 @@ def _day_identity(day: Mapping[str, Any], label: str) -> dict[str, Any]:
             "PULSE_TRANSITION_SOURCE_VERSION_MISSING", f"{label}来源版本缺失"
         )
     capture_id = source.get("source_capture_id")
-    row_count = source.get("raw_row_count")
+    row_count = source.get("coordinate_row_count")
+    if row_count is None:
+        row_count = source.get("raw_row_count")
     if (
         type(capture_id) is not int
         or capture_id <= 0
@@ -89,16 +91,24 @@ def _verify_source_partition(cursor: Any, day: Mapping[str, Any], label: str) ->
     identity = _day_identity(day, label)
     cursor.execute(
         "SELECT count(*)::bigint, count(DISTINCT source_symbol)::bigint, "
-        "count(DISTINCT source_capture_id)::bigint "
-        "FROM source_raw_daily WHERE session_date=%s AND source_capture_id=%s",
+        "count(DISTINCT qfq_source_capture_id)::bigint "
+        "FROM source_raw_daily WHERE session_date=%s AND qfq_source_capture_id=%s "
+        "AND qfq_price_quality IS NOT NULL",
         (identity["target_session"], identity["source_capture_id"]),
     )
     raw = tuple(map(int, cursor.fetchone()))
     if raw != (identity["raw_row_count"], identity["raw_row_count"], 1):
         raise SectorPulseTransitionPgError(
             "PULSE_TRANSITION_RAW_PARTITION_MISMATCH",
-            f"{label}Raw总体未闭合到精确数据包和捕获ID",
+            f"{label}QFQ总体未闭合到精确数据包和捕获ID",
         )
+    cursor.execute(
+        "SELECT count(*)::bigint FROM source_raw_daily "
+        "WHERE session_date=%s AND qfq_source_capture_id=%s "
+        "AND board IN ('MAIN_BOARD', 'GEM') AND qfq_price_quality IS NOT NULL",
+        (identity["target_session"], identity["source_capture_id"]),
+    )
+    research_expected_count = int(cursor.fetchone()[0])
     cursor.execute(
         "SELECT count(*)::bigint, count(DISTINCT source_symbol)::bigint, "
         "min(producer_version), max(producer_version) "
@@ -111,8 +121,8 @@ def _verify_source_partition(cursor: Any, day: Mapping[str, Any], label: str) ->
     )
     seed = cursor.fetchone()
     if (
-        int(seed[0]) != identity["raw_row_count"]
-        or int(seed[1]) != identity["raw_row_count"]
+        int(seed[0]) != research_expected_count
+        or int(seed[1]) != research_expected_count
         or seed[2] != "SOURCE_POOL_SEED_CORE_PROFILE_R2"
         or seed[3] != seed[2]
     ):

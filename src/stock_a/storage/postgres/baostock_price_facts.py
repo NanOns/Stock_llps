@@ -3670,7 +3670,11 @@ def read_baostock_price_page(
         if offset + len(selected_rows) < total
         else None,
         "bar_status_counts": status_counts,
-        "partition_closed": target_session.isoformat() in catalog["closed_sessions"],
+        "partition_closed": (
+            bool(versions)
+            and len(capture_ids) == 1
+            and all(item["coverage_status"] == "COMPLETE" for item in versions)
+        ),
         "version_status": "CLOSED"
         if all(item["coverage_status"] == "COMPLETE" for item in versions)
         else "INCOMPLETE",

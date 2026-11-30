@@ -17,6 +17,7 @@ _ASSET_TYPES = {
     "market.js": "text/javascript; charset=utf-8",
     "sectors.js": "text/javascript; charset=utf-8",
     "stocks.js": "text/javascript; charset=utf-8",
+    "formal_views.js": "text/javascript; charset=utf-8",
 }
 _STATIC_ROUTES = MappingProxyType(
     {

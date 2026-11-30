@@ -222,6 +222,44 @@
                 </button>
               </div>
             </section>
+            <section
+              id="formalPriorityCard"
+              class="card"
+              aria-label="正式选股与Priority摘要"
+            >
+              <div class="card-head">
+                <div>
+                  <span class="section-kicker">FORMAL PRIORITY &amp; RISK</span>
+                  <h3>正式选股（Priority / 风险 / 雷达 / 近失）</h3>
+                  <p>
+                    仅读取 PG 已保存的正式 R04
+                    业务事实，按服务端稳定分页展示；未计算与合法零结果明确区分。
+                  </p>
+                </div>
+                <label class="inline-filter" for="formalPriorityStatusFilter">
+                  状态筛选
+                  <select id="formalPriorityStatusFilter">
+                    <option value="">全部状态</option>
+                    <option value="ELIGIBLE">ELIGIBLE（入选）</option>
+                    <option value="EXCLUDED">EXCLUDED（排除）</option>
+                    <option value="UNKNOWN">UNKNOWN（未知）</option>
+                  </select>
+                </label>
+              </div>
+              <p id="formalPriorityStatus" role="status">
+                等待当前交易日上下文。
+              </p>
+              <div id="formalPriorityList" class="list-empty"></div>
+              <div class="pagination">
+                <button id="formalPriorityPrev" class="button subtle" disabled>
+                  上一页
+                </button>
+                <span id="formalPriorityPage">—</span>
+                <button id="formalPriorityNext" class="button subtle" disabled>
+                  下一页
+                </button>
+              </div>
+            </section>
             <section id="profileChangeCard" class="card profile-change-card">
               <div class="card-head">
                 <div>
@@ -241,8 +279,9 @@
               </div>
             </section>
             <div class="footnote">
-              研究结果为来源代码级、RAW_UNADJUSTED、NON_PIT。正式 D2、Risk /
-              Priority、Focus 尚未计算，不等同于“无信号”。
+              上方“发生变化的板块 /
+              独立个股变化”为来源级变化（NON_PIT），“正式选股（Priority / 风险 /
+              雷达 / 近失）”直接读取已存 PG 正式结果；未计算不等同于“无信号”。
             </div>
           </section>
           <section id="sectors" class="page" aria-label="板块研究">
@@ -291,6 +330,13 @@
                   <option value="ALL">全部类型</option>
                   <option value="INDUSTRY">行业</option>
                   <option value="CONCEPT">概念</option>
+                </select>
+                <label class="sr-only" for="d0BoardSortMode">板块排序方式</label
+                ><select id="d0BoardSortMode">
+                  <option value="source_pulse">来源 PULSE 排序</option>
+                  <option value="formal_priority">
+                    正式 R03 Priority 排序
+                  </option>
                 </select>
               </div>
               <div class="table-scroll">
@@ -438,6 +484,108 @@
             </section>
           </section>
           <section id="focus" class="page" aria-label="关注跟踪">
+            <section
+              id="formalFocusCard"
+              class="card"
+              aria-label="正式关注跟踪"
+            >
+              <div class="card-head">
+                <div>
+                  <span class="section-kicker">FORMAL FOCUS</span>
+                  <h2>正式关注跟踪（Formal Focus Episodes）</h2>
+                  <p>
+                    按既定 Focus 默认顺序读取截至所选研究日的真实已存正式
+                    Episode（与来源级探索观察段严格分离，历史不倒填当前状态）。
+                  </p>
+                </div>
+              </div>
+              <div class="filters">
+                <label class="inline-filter">
+                  <input id="formalFocusIncludeExited" type="checkbox" />
+                  包含已退出
+                </label>
+                <label class="inline-filter">
+                  <input id="formalFocusIncludeArchived" type="checkbox" />
+                  包含已归档
+                </label>
+                <input
+                  id="formalFocusSymbol"
+                  placeholder="按代码筛选（六位数字或带市场前缀）"
+                />
+                <button id="formalFocusRefresh" class="button subtle">
+                  筛选 / 刷新
+                </button>
+              </div>
+              <p id="formalFocusStatus" role="status">等待当前交易日上下文。</p>
+              <div id="formalFocusRows" class="list-empty"></div>
+              <div class="pagination">
+                <button id="formalFocusPrev" class="button subtle" disabled>
+                  上一页
+                </button>
+                <span id="formalFocusPage">—</span>
+                <button id="formalFocusNext" class="button subtle" disabled>
+                  下一页
+                </button>
+              </div>
+            </section>
+            <section
+              id="formalValidationCard"
+              class="card"
+              aria-label="正式规则验证与基准对照"
+            >
+              <div class="card-head">
+                <div>
+                  <span class="section-kicker"
+                    >FORMAL COHORT &amp; VERIFICATION</span
+                  >
+                  <h2>
+                    正式 13 规则验证 / Forward / 四类基准 / M5 / 结构首事件
+                  </h2>
+                  <p>
+                    只读消费正式 Cohort、观察（Lane
+                    H/L、ENTRY/LANDMARK/REENTRY）、四类固定成员基准、M5
+                    ITT/CLEAN 及原结构首事件；NON_PIT 事后描述，非事前预测。
+                  </p>
+                </div>
+              </div>
+              <div class="filters">
+                <label class="inline-filter">
+                  实体类型
+                  <select id="formalCohortEntityType">
+                    <option value="">全部（股票 + 板块）</option>
+                    <option value="STOCK">STOCK（个股）</option>
+                    <option value="SECTOR">SECTOR（板块）</option>
+                  </select>
+                </label>
+              </div>
+              <p id="formalCohortStatus" role="status">
+                等待读取正式 13 规则汇总。
+              </p>
+              <div id="formalCohortSummary" class="list-empty"></div>
+              <div class="filters">
+                <label class="inline-filter">
+                  Lane
+                  <select id="formalObsLane">
+                    <option value="">全部 Lane</option>
+                    <option value="H">Lane H</option>
+                    <option value="L">Lane L</option>
+                  </select>
+                </label>
+                <input id="formalObsEntity" placeholder="按实体筛选（可选）" />
+                <button id="formalObsRefresh" class="button subtle">
+                  读取正式观察
+                </button>
+                <button id="formalObsResetRule" class="button subtle">
+                  重置规则/实体筛选
+                </button>
+              </div>
+              <p id="formalObsStatus" role="status">等待读取正式观察。</p>
+              <div id="formalObsRows" class="list-empty"></div>
+              <p id="formalObsDetailStatus" role="status">
+                选择一条正式观察以查看目标收益、四类基准、M5 对照与结构首事件。
+              </p>
+              <div id="formalObsDetail"></div>
+            </section>
             <section class="card">
               <div class="card-head">
                 <div>
@@ -619,8 +767,8 @@
                 <div>
                   <h2>来源级规则组与后继事实</h2>
                   <p>
-                    NON_PIT 探索；正式 Focus episode、自动进退与 Priority
-                    未计算。
+                    NON_PIT 来源级 5 规则探索统计（独立于上方正式 13
+                    规则验证体系）。
                   </p>
                 </div>
               </div>

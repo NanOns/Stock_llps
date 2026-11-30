@@ -807,7 +807,7 @@ def _verify_raw_source(
             return None
         cursor.execute(
             """SELECT count(*),count(DISTINCT source_symbol),
-                      count(DISTINCT source_capture_id),min(source_capture_id)
+                      count(DISTINCT qfq_source_capture_id),min(qfq_source_capture_id)
                FROM source_raw_daily
                WHERE session_date=%s AND board IN ('MAIN_BOARD','GEM')
                  AND source_symbol=ANY(%s::text[])""",
@@ -1876,6 +1876,15 @@ def read_source_research_day(
                 "d1_history_session_count": d1_history_session_count,
                 "results": [],
                 "reason": "该精确来源与D1窗口尚无已保存研究事实",
+                "r04_formal_summary": _read_r04_formal_summary_readonly(
+                    config,
+                    target_session=target_session,
+                    selected_symbols=(symbol,) if symbol else (),
+                    priority_page=priority_page,
+                    priority_page_size=priority_page_size,
+                    priority_status_filter=priority_status_filter,
+                    symbol_filter=symbol,
+                ),
             }
         if len(d1_scopes) != 1:
             raise ResearchDayPgError(

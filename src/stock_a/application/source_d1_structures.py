@@ -2317,9 +2317,15 @@ def discover_source_d1_structures(
             or page["version_expected_row_count"]
             != context.get("capture_expected_row_count")
             or any(
-                row.get("source_capture_id") != source_context.get("source_capture_id")
-                or str(row.get("source_capture_id"))
-                != str(source_context.get("source_capture_id"))
+                (
+                    (
+                        row.get("qfq_source_capture_id")
+                        if price_coordinate == "FORWARD_ADJUSTED"
+                        else row.get("raw_source_capture_id")
+                    )
+                    or row.get("source_capture_id")
+                )
+                != source_context.get("source_capture_id")
                 or row.get("qfq_price_coordinate") != "FORWARD_ADJUSTED"
                 for row in target_rows
             )
