@@ -714,6 +714,8 @@ def query_identity_reference(
     enforce_quota: bool = False,
     bypass_cache: bool = False,
     observation_context: str | None = None,
+    basic_rows_valid: Callable[[Any], bool] | None = None,
+    directory_rows_valid: Callable[[str, Any], bool] | None = None,
 ) -> dict[str, Any]:
     """一次登录内有限读取单证券基本资料及最多两个目标日名录；先查本地合法缓存，仅MISS走锁与配额护栏。"""
     from stock_a.sources import local_cache
@@ -739,10 +741,17 @@ def query_identity_reference(
             config,
             target_symbol=target_symbol,
             observation_context=observation_context,
+            rows_valid=basic_rows_valid,
         )
         for day_text in target_sessions:
             hit = local_cache.read_baostock_all_stock_cache(
-                config, session_date=day_text
+                config,
+                session_date=day_text,
+                rows_valid=(
+                    (lambda rows: directory_rows_valid(day_text, rows))
+                    if directory_rows_valid is not None
+                    else None
+                ),
             )
             if hit is not None:
                 cached_all_stock[day_text] = hit
@@ -895,6 +904,9 @@ def query_identity_reference(
                     isinstance(b_call, Mapping)
                     and b_call.get("complete") is True
                     and b_call.get("status") == "RESPONSE_RECEIVED"
+                    and (
+                        basic_rows_valid is None or basic_rows_valid(b_call.get("rows"))
+                    )
                 ):
                     local_cache.write_baostock_stock_basic_cache(
                         config,
@@ -919,6 +931,12 @@ def query_identity_reference(
                             isinstance(a_call, Mapping)
                             and a_call.get("complete") is True
                             and a_call.get("status") == "RESPONSE_RECEIVED"
+                            and (
+                                directory_rows_valid is None
+                                or directory_rows_valid(
+                                    str(day_text), a_call.get("rows")
+                                )
+                            )
                         ):
                             local_cache.write_baostock_all_stock_cache(
                                 config,
@@ -958,6 +976,7 @@ def query_identity_reference(
             max_rows=max_rows_per_query,
             bypass_cache=True,
             observation_context=observation_context,
+            rows_valid=basic_rows_valid,
         )
         total_calls += int(b_res.get("query_calls") or 0)
         any_login = any_login or (int(b_res.get("query_calls") or 0) > 0)
@@ -1009,6 +1028,7 @@ def query_identity_reference(
             timeout_seconds=timeout_seconds,
             max_rows_per_day=max_rows_per_query,
             bypass_cache=True,
+            rows_valid=directory_rows_valid,
         )
         total_calls += int(d_res.get("query_calls") or 0)
         any_login = any_login or (int(d_res.get("query_calls") or 0) > 0)
@@ -1704,6 +1724,7 @@ def query_daily_range_rows(
     enforce_quota: bool = False,
     bypass_cache: bool = False,
     observation_context: str | None = None,
+    cache_response_valid: Callable[[str, Mapping[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
     """按显式范围和坐标查询；缓存命中在登录与配额预扣前确定，仅MISS经全局串行锁与日配额护栏。"""
     from stock_a.sources import local_cache
@@ -1734,6 +1755,11 @@ def query_daily_range_rows(
                 adjustflag=norm_adjustflag,
                 required_fields=required_fields,
                 observation_context=observation_context,
+                response_valid=(
+                    (lambda response: cache_response_valid(sym, response))
+                    if cache_response_valid is not None
+                    else None
+                ),
             )
             if hit is not None:
                 issued: list[dict[str, str]] = []
@@ -1846,6 +1872,10 @@ def query_daily_range_rows(
                     isinstance(sym_resp, Mapping)
                     and sym_resp.get("complete") is True
                     and sym_resp.get("status") == "RESPONSE_RECEIVED"
+                    and (
+                        cache_response_valid is None
+                        or cache_response_valid(str(sym), sym_resp)
+                    )
                 ):
                     local_cache.write_baostock_daily_cache(
                         config,
@@ -2549,6 +2579,7 @@ def query_stock_basic_catalog(
     max_rows: int = 20000,
     bypass_cache: bool = False,
     observation_context: str | None = None,
+    rows_valid: Callable[[Any], bool] | None = None,
 ) -> dict[str, Any]:
     """采集 BaoStock 全市场证券基本资料（query_stock_basic），先查本地合法缓存，仅MISS联网。"""
     from stock_a.sources import local_cache
@@ -2558,6 +2589,7 @@ def query_stock_basic_catalog(
             config,
             target_symbol=None,
             observation_context=observation_context,
+            rows_valid=rows_valid,
         )
         if cached is not None:
             return cached
@@ -2606,7 +2638,11 @@ def query_stock_basic_catalog(
                 ),
             )
             completed_at = _timestamp()
-            if complete and config is not None:
+            if (
+                complete
+                and config is not None
+                and (rows_valid is None or rows_valid(rows))
+            ):
                 local_cache.write_baostock_stock_basic_cache(
                     config,
                     target_symbol=None,
@@ -2653,6 +2689,7 @@ def query_session_directory_rows(
     timeout_seconds: float = _DEFAULT_SOCKET_TIMEOUT_SECONDS,
     max_rows_per_day: int = 20000,
     bypass_cache: bool = False,
+    rows_valid: Callable[[str, Any], bool] | None = None,
 ) -> dict[str, Any]:
     """逐日采集 BaoStock 在市证券名录（query_all_stock），先逐日查本地合法缓存，仅MISS联网。"""
     from stock_a.sources import local_cache
@@ -2668,7 +2705,13 @@ def query_session_directory_rows(
     if not bypass_cache and config is not None:
         for day_text in session_dates:
             hit = local_cache.read_baostock_all_stock_cache(
-                config, session_date=day_text
+                config,
+                session_date=day_text,
+                rows_valid=(
+                    (lambda rows: rows_valid(day_text, rows))
+                    if rows_valid is not None
+                    else None
+                ),
             )
             if hit is not None:
                 cached_by_day[day_text] = hit
@@ -2750,7 +2793,9 @@ def query_session_directory_rows(
                         "reason": f"{day_text}:{err_reason}",
                     }
                 day_completed = _timestamp()
-                if config is not None:
+                if config is not None and (
+                    rows_valid is None or rows_valid(day_text, rows)
+                ):
                     local_cache.write_baostock_all_stock_cache(
                         config,
                         session_date=day_text,

@@ -384,6 +384,25 @@ def _validate_session_directory_response(
     return normalized
 
 
+def _basic_cache_rows_valid(rows: Any) -> bool:
+    """复用主资料实际消费者合同决定缓存准入。"""
+    try:
+        _validate_basic_catalog_response(rows)
+    except DataJobError:
+        return False
+    return True
+
+
+def _directory_cache_rows_valid(day: str, rows: Any) -> bool:
+    """复用逐日名录实际消费者合同决定缓存准入。"""
+    try:
+        session = date.fromisoformat(day)
+        _validate_session_directory_response({day: rows}, requested_sessions=(session,))
+    except (DataJobError, ValueError):
+        return False
+    return True
+
+
 def _index_decimal(value: Any, *, field: str, required: bool) -> Decimal | None:
     if value is None or isinstance(value, bool) or not str(value).strip():
         if required:
@@ -6640,6 +6659,8 @@ def _prepare_reset_source_inputs(
             timeout_seconds=float(budget["query_timeout_seconds"]),
             max_total_seconds=float(budget["max_identity_total_seconds"]),
             config=config,
+            basic_rows_valid=_basic_cache_rows_valid,
+            directory_rows_valid=_directory_cache_rows_valid,
         )
     except Exception as error:
         raise DataJobError(
@@ -8531,6 +8552,7 @@ def _execute_baostock_universe_stage(
             transport=transport,
             enforce_quota=True,
             bypass_cache=(plan.get("operation") == "RECOMPUTE"),
+            rows_valid=_basic_cache_rows_valid,
         )
         if (
             not basic_res.get("complete")
@@ -8678,6 +8700,7 @@ def _execute_baostock_universe_stage(
         transport=transport,
         enforce_quota=True,
         bypass_cache=(plan.get("operation") == "RECOMPUTE"),
+        rows_valid=_directory_cache_rows_valid,
     )
     if not dir_res.get("complete") or dir_res.get("status") != "RESPONSE_RECEIVED":
         raise DataJobError(
@@ -9260,6 +9283,8 @@ def _execute_baostock_source_stage(
             config=config,
             enforce_quota=True,
             bypass_cache=(plan.get("operation") == "RECOMPUTE"),
+            basic_rows_valid=_basic_cache_rows_valid,
+            directory_rows_valid=_directory_cache_rows_valid,
         )
         resolved = _baostock_universe_from_identity(identity, sessions)
         universe = resolved["source_symbols"]

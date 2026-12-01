@@ -10,14 +10,17 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, timezone
 import gzip
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import threading
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 import uuid
+import zipfile
+import zlib
 from zoneinfo import ZoneInfo
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -794,6 +797,7 @@ def read_baostock_daily_cache(
     adjustflag: str,
     required_fields: Sequence[str],
     observation_context: str | None = None,
+    response_valid: Callable[[Mapping[str, Any]], bool] | None = None,
 ) -> dict[str, Any] | None:
     """读取并重验 BaoStock 单证券日线本地缓存；支持 RAW 覆盖窗口安全切片与 QFQ 同观察上下文命中。"""
     root = resolve_active_cache_root(config, create_if_missing=False)
@@ -826,7 +830,9 @@ def read_baostock_daily_cache(
                 required_fields=required_fields,
                 observation_context=obs_ctx,
             )
-            if validated is not None:
+            if validated is not None and (
+                response_valid is None or response_valid(validated)
+            ):
                 _track_inc("cache_hits", 1)
                 return validated
         saw_corrupt = True
@@ -872,7 +878,9 @@ def read_baostock_daily_cache(
                 required_fields=required_fields,
                 observation_context=obs_ctx,
             )
-            if validated is not None:
+            if validated is not None and (
+                response_valid is None or response_valid(validated)
+            ):
                 _track_inc("cache_hits", 1)
                 return validated
             saw_corrupt = True
@@ -981,6 +989,7 @@ def read_baostock_stock_basic_cache(
         "status",
     ),
     observation_context: str | None = None,
+    rows_valid: Callable[[list[dict[str, str]]], bool] | None = None,
 ) -> dict[str, Any] | None:
     """读取并重验 BaoStock 证券主资料缓存（按真实观察上下文隔离）。"""
     root = resolve_active_cache_root(config, create_if_missing=False)
@@ -1035,6 +1044,10 @@ def read_baostock_stock_basic_cache(
             _track_inc("cache_misses", 1)
             return None
         rows.append(dict(zip(fields, item, strict=True)))
+    if rows_valid is not None and not rows_valid(rows):
+        _track_inc("cache_corrupt", 1)
+        _track_inc("cache_misses", 1)
+        return None
     _track_inc("cache_hits", 1)
     return {
         "status": "RESPONSE_RECEIVED",
@@ -1112,6 +1125,7 @@ def read_baostock_all_stock_cache(
     *,
     session_date: str,
     required_fields: Sequence[str] = ("code", "tradeStatus", "code_name"),
+    rows_valid: Callable[[list[dict[str, str]]], bool] | None = None,
 ) -> dict[str, Any] | None:
     """读取并重验 BaoStock 逐日名录（query_all_stock）缓存。"""
     root = resolve_active_cache_root(config, create_if_missing=False)
@@ -1162,6 +1176,10 @@ def read_baostock_all_stock_cache(
             _track_inc("cache_misses", 1)
             return None
         rows.append(dict(zip(fields, item, strict=True)))
+    if rows_valid is not None and not rows_valid(rows):
+        _track_inc("cache_corrupt", 1)
+        _track_inc("cache_misses", 1)
+        return None
     _track_inc("cache_hits", 1)
     return {
         "session_date": session_date,
@@ -1463,10 +1481,13 @@ def write_tdx_remote_sector_cache(
         raise SourceCacheError(
             "TDX_CACHE_CLOCK_INVALID", "TDX原始缓存观察时钟必须带时区"
         )
+    from stock_a.sources.tdx.remote_sector import validate_remote_sector_files
+
     # 仅缓存完整包含三原件的合法结果，避免半成品混搭
     required_names = ("tdxhy.cfg", "tdxzs.cfg", "infoharbor_block.dat")
     if any(name not in remote.files for name in required_names):
         return None
+    validate_remote_sector_files(remote)
     root = resolve_active_cache_root(config, create_if_missing=True)
     if root is None:
         return None
@@ -1477,7 +1498,6 @@ def write_tdx_remote_sector_cache(
     files_meta: dict[str, dict[str, Any]] = {}
     for name in required_names:
         evidence = remote.files[name]
-        _atomic_write_bytes(target_dir / name, bytes(evidence.raw))
         files_meta[name] = {
             "relative_path": evidence.relative_path,
             "absolute_path": evidence.absolute_path,
@@ -1488,9 +1508,6 @@ def write_tdx_remote_sector_cache(
             "source_archive_size_bytes": evidence.source_archive_size_bytes,
         }
     has_archive = remote.archive_raw is not None
-    if has_archive:
-        _atomic_write_bytes(target_dir / "zhb.zip", bytes(remote.archive_raw))
-
     manifest = {
         "cache_schema": _TDX_SECTOR_SCHEMA,
         "source": "TDX_REMOTE_SECTOR",
@@ -1512,13 +1529,24 @@ def write_tdx_remote_sector_cache(
         "discovery_sources": list(remote.discovery_sources),
         "complete": True,
     }
-    manifest_path = target_dir / "manifest.json"
-    _atomic_write_bytes(
-        manifest_path,
-        json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
-    )
+    # 元数据与所有原件构成一个原子替换单元；旧的分文件缓存不再读取。
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as container:
+        container.writestr(
+            "manifest.json", json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+        )
+        for name in required_names:
+            container.writestr(name, bytes(remote.files[name].raw))
+        if has_archive:
+            container.writestr("zhb.zip", bytes(remote.archive_raw))
+    data = buffer.getvalue()
+    with zipfile.ZipFile(io.BytesIO(data)) as container:
+        if container.testzip() is not None:
+            raise SourceCacheError("TDX_CACHE_INVALID", "TDX原始缓存容器校验失败")
+    container_path = target_dir / "observation.zip"
+    _atomic_write_bytes(container_path, data)
     _track_inc("cache_writes", 1)
-    return manifest_path
+    return container_path
 
 
 def read_tdx_remote_sector_cache(
@@ -1535,13 +1563,49 @@ def read_tdx_remote_sector_cache(
         return None
     _track_phase("CACHE_READ")
     target_dir = _tdx_sector_dir(root, observation_day=observation_day)
-    manifest_path = target_dir / "manifest.json"
-    if not manifest_path.is_file():
+    container_path = target_dir / "observation.zip"
+    if not container_path.is_file():
         _track_inc("cache_misses", 1)
         return None
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        with zipfile.ZipFile(container_path) as container:
+            names = container.namelist()
+            if len(names) != len(set(names)):
+                raise ValueError("duplicate container entry")
+            allowed = {
+                "manifest.json",
+                "tdxhy.cfg",
+                "tdxzs.cfg",
+                "infoharbor_block.dat",
+                "zhb.zip",
+            }
+            if not set(names).issubset(allowed):
+                raise ValueError("unexpected container entry")
+            for entry in container.infolist():
+                limit = (
+                    1024 * 1024
+                    if entry.filename == "manifest.json"
+                    else tdx_remote.MAX_REMOTE_ZHB_BYTES
+                    if entry.filename == "zhb.zip"
+                    else tdx_remote.MAX_REMOTE_BLOCK_FILE_BYTES
+                )
+                if entry.file_size > limit:
+                    raise ValueError("container entry exceeds source limit")
+            manifest = json.loads(container.read("manifest.json").decode("utf-8"))
+            raw_files = {
+                name: container.read(name) for name in names if name != "manifest.json"
+            }
+    except (
+        OSError,
+        UnicodeError,
+        json.JSONDecodeError,
+        zipfile.BadZipFile,
+        KeyError,
+        ValueError,
+        EOFError,
+        RuntimeError,
+        zlib.error,
+    ):
         _track_inc("cache_corrupt", 1)
         _track_inc("cache_misses", 1)
         return None
@@ -1566,10 +1630,9 @@ def read_tdx_remote_sector_cache(
     try:
         for name in required_names:
             meta = files_meta.get(name)
-            fpath = target_dir / name
-            if not isinstance(meta, Mapping) or not fpath.is_file():
+            if not isinstance(meta, Mapping) or name not in raw_files:
                 raise ValueError(f"missing {name}")
-            raw_bytes = fpath.read_bytes()
+            raw_bytes = raw_files[name]
             if len(raw_bytes) != int(meta.get("size_bytes", -1)):
                 raise ValueError(f"size mismatch {name}")
             files_obj[name] = SourceFileEvidence(
@@ -1584,10 +1647,9 @@ def read_tdx_remote_sector_cache(
             )
         archive_raw: bytes | None = None
         if manifest.get("has_archive"):
-            zpath = target_dir / "zhb.zip"
-            if not zpath.is_file():
+            if "zhb.zip" not in raw_files:
                 raise ValueError("missing zhb.zip")
-            archive_raw = zpath.read_bytes()
+            archive_raw = raw_files["zhb.zip"]
             if len(archive_raw) != int(manifest.get("archive_size_bytes", -1)):
                 raise ValueError("zhb.zip size mismatch")
         # 仅在重建后由本进程重新执行完整的 validate_remote_sector_files 原字节/CRC32/解析校验；

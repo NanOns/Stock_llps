@@ -383,6 +383,88 @@ def _response_time(value: object) -> datetime:
     return captured_at
 
 
+def _cacheable_daily_response(
+    symbol: str,
+    response: Mapping[str, Any],
+    *,
+    sessions: Sequence[date],
+    cutoff: date,
+    units: BaoUnitContract,
+    adjustflag: str,
+) -> bool:
+    """仅缓存可通过实际日历与规范化合同的完整来源响应。"""
+    fields = response.get("response_fields")
+    rows = response.get("rows")
+    coordinate = "RAW_UNADJUSTED" if adjustflag == "3" else "FORWARD_ADJUSTED"
+    required_fields = set(_FIELD_MAP.values()) | {"adjustflag"}
+    if (
+        not isinstance(fields, list)
+        or any(not isinstance(field, str) for field in fields)
+        or len(fields) != len(set(fields))
+        or not required_fields.issubset(fields)
+        or not isinstance(rows, list)
+        or response.get("adjustflag") != adjustflag
+        or response.get("coordinate") != coordinate
+    ):
+        return False
+    try:
+        _response_time(response.get("request_completed_at"))
+    except BaoStockDailyJobError:
+        return False
+    _, invalid_reason = _normalize_daily_response_rows(
+        symbol,
+        rows,
+        fields,
+        sessions=sessions,
+        cutoff=cutoff,
+        units=units,
+        adjustflag=adjustflag,
+    )
+    return invalid_reason is None
+
+
+def _normalize_daily_response_rows(
+    symbol: str,
+    rows: list[Any],
+    fields: list[str],
+    *,
+    sessions: Sequence[date],
+    cutoff: date,
+    units: BaoUnitContract,
+    adjustflag: str,
+) -> tuple[dict[date, BaoDailyObservation], str | None]:
+    """共享缓存准入和实际消费的逐行合同与错误分类。"""
+    observations: dict[date, BaoDailyObservation] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return observations, "ROW_NOT_MAPPING"
+        raw_date = row.get("date")
+        try:
+            session = date.fromisoformat(raw_date)
+        except (TypeError, ValueError):
+            return observations, "ROW_DATE_INVALID"
+        if (
+            session.isoformat() != raw_date
+            or session not in sessions
+            or session > cutoff
+            or normalize_baostock_symbol(row.get("code")) != symbol
+            or row.get("adjustflag") != adjustflag
+        ):
+            return observations, "ROW_OUTSIDE_OFFICIAL_WINDOW_OR_COORDINATE"
+        if session in observations:
+            return observations, "DUPLICATE_SYMBOL_SESSION"
+        try:
+            observation = normalize_daily_row(
+                row, fields, _FIELD_MAP, units, adjustflag=adjustflag
+            )
+        except ContractError as error:
+            return observations, getattr(error, "code", "ROW_CONTRACT_INVALID")
+        if observation.session_date != session:
+            return observations, "NORMALIZED_SESSION_MISMATCH"
+        observations[session] = observation
+    return observations, None
+
+
 def fetch_baostock_price_window(
     symbols: Sequence[str],
     official_sessions: Sequence[date],
@@ -680,6 +762,16 @@ def fetch_baostock_price_window(
                             enforce_quota=enforce_quota,
                             bypass_cache=bypass_cache,
                             observation_context=observation_context,
+                            cache_response_valid=lambda symbol, response: (
+                                _cacheable_daily_response(
+                                    symbol,
+                                    response,
+                                    sessions=target_sessions,
+                                    cutoff=cutoff,
+                                    units=units,
+                                    adjustflag=adjustflag,
+                                )
+                            ),
                         )
                     except Exception as error:
                         login_batch_count_unknown += 1
@@ -899,47 +991,15 @@ def fetch_baostock_price_window(
                         )
                         continue
 
-                    symbol_rows: dict[date, BaoDailyObservation] = {}
-                    invalid_reason: str | None = None
-                    for row in rows:
-                        if not isinstance(row, Mapping):
-                            invalid_reason = "ROW_NOT_MAPPING"
-                            break
-                        raw_date = row.get("date")
-                        try:
-                            session_date = date.fromisoformat(raw_date)
-                        except (TypeError, ValueError):
-                            invalid_reason = "ROW_DATE_INVALID"
-                            break
-                        if (
-                            session_date.isoformat() != raw_date
-                            or session_date not in target_sessions
-                            or session_date > cutoff
-                            or normalize_baostock_symbol(row.get("code")) != symbol
-                            or row.get("adjustflag") != adjustflag
-                        ):
-                            invalid_reason = "ROW_OUTSIDE_OFFICIAL_WINDOW_OR_COORDINATE"
-                            break
-                        if session_date in symbol_rows:
-                            invalid_reason = "DUPLICATE_SYMBOL_SESSION"
-                            break
-                        try:
-                            observation = normalize_daily_row(
-                                row,
-                                response_fields,
-                                _FIELD_MAP,
-                                units,
-                                adjustflag=adjustflag,
-                            )
-                        except ContractError as error:
-                            invalid_reason = getattr(
-                                error, "code", "ROW_CONTRACT_INVALID"
-                            )
-                            break
-                        if observation.session_date != session_date:
-                            invalid_reason = "NORMALIZED_SESSION_MISMATCH"
-                            break
-                        symbol_rows[session_date] = observation
+                    symbol_rows, invalid_reason = _normalize_daily_response_rows(
+                        symbol,
+                        rows,
+                        response_fields,
+                        sessions=target_sessions,
+                        cutoff=cutoff,
+                        units=units,
+                        adjustflag=adjustflag,
+                    )
 
                     if invalid_reason is not None:
                         request_attempt["status"] = "RESPONSE_REJECTED"
@@ -1248,6 +1308,14 @@ def run_manual_baostock_daily_capture(
         target_session_count=len(sessions),
         transport=transport,
         config=config,
+        cache_response_valid=lambda symbol, response: _cacheable_daily_response(
+            symbol,
+            response,
+            sessions=sessions,
+            cutoff=cutoff,
+            units=units,
+            adjustflag="3",
+        ),
     )
     response_status = response.get("status")
     if response_status == "REQUEST_BUDGET_EXCEEDED":

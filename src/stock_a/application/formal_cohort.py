@@ -855,8 +855,11 @@ def produce_formal_cohort_day(
                         and capture[1] <= target_session
                         and capture[2] is not None
                         and capture[2] >= target_session
+                        # D0进度绑定目标日真实价格捕获；RAW与QFQ允许各自捕获，
+                        # 不要求同一个捕获同时声明两种坐标。
+                        and bool(set(capture[3] or ()))
                         and set(capture[3] or ())
-                        == {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
+                        <= {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
                         and capture[4] == "NON_PIT_OBSERVED"
                         and capture[5] == "BAOSTOCK_QUERY_CAPTURED_NON_PIT"
                         and capture[6] is None
