@@ -9117,9 +9117,12 @@ def _execute_baostock_source_stage(
 
     from stock_a.application.baostock_daily_jobs import (
         BaoStockPriceWindowRecord,
+        _cacheable_daily_response,
         fetch_baostock_price_window,
     )
+    from stock_a.sources import local_cache
     from stock_a.sources.baostock.client import query_identity_reference
+    from stock_a.sources.baostock.daily import RETRYABLE_INVALID_RESPONSE_CODES
     from stock_a.sources.baostock.evidence import _UNITS as documented_units
     from stock_a.storage.postgres import baostock_price_facts
     from stock_a.storage.postgres.baostock_price_facts import (
@@ -9713,6 +9716,37 @@ def _execute_baostock_source_stage(
             }
         )
 
+    def legacy_invalid_cache_recoverable(symbol: str, coordinate: str) -> bool:
+        """旧的笼统合同错误只有存在可核验的缓存时才能安全恢复。"""
+        rejected = False
+        adjustflag = "3" if coordinate == RAW_COORDINATE else "2"
+
+        def validate(response: Mapping[str, Any]) -> bool:
+            nonlocal rejected
+            valid = _cacheable_daily_response(
+                symbol,
+                response,
+                sessions=sessions,
+                cutoff=cutoff,
+                units=documented_units,
+                adjustflag=adjustflag,
+            )
+            rejected = rejected or not valid
+            return valid
+
+        # 这只是旧错误归因核验，不计入实际请求的缓存命中/缺失统计。
+        with local_cache.bind_source_cache_tracker():
+            usable = local_cache.read_baostock_daily_cache(
+                config,
+                symbol=symbol,
+                start_date=sessions[0].isoformat(),
+                end_date=sessions[-1].isoformat(),
+                adjustflag=adjustflag,
+                required_fields=("date", "code", "adjustflag"),
+                response_valid=validate,
+            )
+        return rejected or usable is not None
+
     for coordinate in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
         pending_symbols = [
             symbol
@@ -9722,6 +9756,13 @@ def _execute_baostock_source_stage(
                 explicit_recompute
                 or persisted_attempts[coordinate].get(symbol, {}).get("status")
                 != "PERMANENT_FAILURE"
+                or persisted_attempts[coordinate].get(symbol, {}).get("local_error")
+                in RETRYABLE_INVALID_RESPONSE_CODES
+                or (
+                    persisted_attempts[coordinate].get(symbol, {}).get("local_error")
+                    == "ROW_CONTRACT_INVALID"
+                    and legacy_invalid_cache_recoverable(symbol, coordinate)
+                )
             )
         ]
         for offset in range(0, len(pending_symbols), max_api):
@@ -10114,10 +10155,9 @@ def _execute_shared_production_chain_impl(
                 target_session=unit_session,
                 business_table=business_table,
             )
-            if (
-                isinstance(previous, Mapping)
-                and previous.get("status") in complete_progress_statuses
-            ):
+            if isinstance(previous, Mapping) and previous.get(
+                "status"
+            ) in complete_progress_statuses | {"INCOMPLETE"}:
                 resolved_unit_keys.add(unit_key(unit))
                 continue
             data_job_pg.mark_progress_unavailable(

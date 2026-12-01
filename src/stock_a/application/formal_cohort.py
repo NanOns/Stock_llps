@@ -477,6 +477,7 @@ def produce_formal_cohort_day(
         research_cutoff
     )
     calendar_id = str(calendar_data.get("calendar_id") or "CN_A_SHARE_OFFICIAL")
+    target_calendar, _, _, _ = _load_calendar(target_session)
     d2_rule_identity = D2Rules(D2_CONTRACT, 2, 10, 3, 3).identity
     if target_session not in calendar_sessions:
         raise ValueError("目标日不在官方交易日历中")
@@ -814,7 +815,8 @@ def produce_formal_cohort_day(
                     cursor.execute(
                         """SELECT count(*)
                            FROM stock.source_d0_scenario_day_facts
-                           WHERE target_session=%s AND source_capture_id=%s""",
+                           WHERE target_session=%s AND source_capture_id=%s
+                             AND scenario IN ('LAUNCH_CONFIRM', 'RECOVERY_TURN')""",
                         (target_session, pb_scenario_capture_id),
                     )
                     total_scenario_rows = int(cursor.fetchone()[0] or 0)
@@ -878,7 +880,7 @@ def produce_formal_cohort_day(
                             and row[9] is None
                             and row[10] == "FORWARD_ADJUSTED"
                             and row[11] == calendar_id
-                            and row[12] == calendar_revision
+                            and row[12] == target_calendar["revision"]
                             and row[13] == "NON_PIT_EXPLORATORY"
                             for row in pb_scenario_rows
                         )

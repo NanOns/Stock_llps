@@ -1296,6 +1296,7 @@ def read_formal_cohort_observation_manifest(
         pb_cont_scenario_by_key: dict[tuple[str, str], tuple[str, str | None]] = {}
         pb_cont_admission_by_key: dict[tuple[str, str], tuple[Any, ...]] = {}
         if pb_cont_rules:
+            target_calendar, _, _, _ = _load_calendar(target_session)
             cursor.execute(
                 """SELECT p.source_capture_id,p.expected_rows,p.verified_rows,
                           p.completed_at
@@ -1338,7 +1339,8 @@ def read_formal_cohort_observation_manifest(
             ):
                 cursor.execute(
                     """SELECT count(*) FROM stock.source_d0_scenario_day_facts
-                       WHERE target_session=%s AND source_capture_id=%s""",
+                       WHERE target_session=%s AND source_capture_id=%s
+                         AND scenario IN ('LAUNCH_CONFIRM','RECOVERY_TURN')""",
                     (target_session, pb_scenario_capture_id),
                 )
                 pb_total_scenario_rows = int(cursor.fetchone()[0] or 0)
@@ -1379,8 +1381,9 @@ def read_formal_cohort_observation_manifest(
                     and pb_capture[1] <= target_session
                     and pb_capture[2] is not None
                     and pb_capture[2] >= target_session
+                    and bool(set(pb_capture[3] or ()))
                     and set(pb_capture[3] or ())
-                    == {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
+                    <= {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
                     and pb_capture[4] == "NON_PIT_OBSERVED"
                     and pb_capture[5] == "BAOSTOCK_QUERY_CAPTURED_NON_PIT"
                     and pb_capture[6] is None
@@ -1399,7 +1402,7 @@ def read_formal_cohort_observation_manifest(
                         and row[9] is None
                         and row[10] == "FORWARD_ADJUSTED"
                         and row[11] == calendar_id
-                        and row[12] == calendar_revision
+                        and row[12] == target_calendar["revision"]
                         and row[13] == "NON_PIT_EXPLORATORY"
                         for row in pb_scenario_rows
                     )

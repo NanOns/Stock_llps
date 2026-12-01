@@ -13,6 +13,7 @@ from uuid import UUID
 from stock_a.domain import ContractError, FieldValue
 from stock_a.sources.baostock.client import query_daily_range_rows
 from stock_a.sources.baostock.daily import (
+    BaoStockResponseContractError,
     BaoDailyObservation,
     BaoUnitContract,
     normalize_daily_row,
@@ -457,8 +458,8 @@ def _normalize_daily_response_rows(
             observation = normalize_daily_row(
                 row, fields, _FIELD_MAP, units, adjustflag=adjustflag
             )
-        except ContractError as error:
-            return observations, getattr(error, "code", "ROW_CONTRACT_INVALID")
+        except BaoStockResponseContractError:
+            return observations, "SOURCE_RESPONSE_CONTRACT_INVALID"
         if observation.session_date != session:
             return observations, "NORMALIZED_SESSION_MISMATCH"
         observations[session] = observation

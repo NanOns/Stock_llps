@@ -816,7 +816,7 @@ def _serialize_no_parent_pb_cont_for_pg(
                 "seed_producer_version": _SEED_PRODUCER_VERSION,
                 "identity_scope": sample_adm.get("identity_scope")
                 or "SOURCE_SYMBOL_ONLY",
-                "calendar_id": "CN_A_SHARE_OFFICIAL",
+                "calendar_id": seed_row["calendar_id"],
                 "calendar_revision": seed_row["calendar_revision"],
                 "research_mode": sample_adm.get("research_mode")
                 or "NON_PIT_EXPLORATORY",
@@ -976,7 +976,7 @@ def _serialize_pb_cont_for_pg(
                 "seed_producer_version": _SEED_PRODUCER_VERSION,
                 "identity_scope": sample_adm.get("identity_scope")
                 or "SOURCE_SYMBOL_ONLY",
-                "calendar_id": "CN_A_SHARE_OFFICIAL",
+                "calendar_id": seed_row["calendar_id"],
                 "calendar_revision": seed_row["calendar_revision"],
                 "research_mode": sample_adm.get("research_mode")
                 or "NON_PIT_EXPLORATORY",
@@ -1161,7 +1161,7 @@ def run_r04_d2_and_downstream_day(
                    rps20_numerator, rps20_denominator, rps20_quality,
                    target_actual_quote, target_close_numerator, target_close_denominator,
                    target_close_quality,
-                   calendar_revision,
+                   calendar_id, calendar_revision,
                    source_time_quality, source_clock_role, source_available_at,
                    research_mode, price_coordinate,
                    history_window_start, history_session_count

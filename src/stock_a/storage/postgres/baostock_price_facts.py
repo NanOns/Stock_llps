@@ -9,7 +9,10 @@ from typing import Any
 from uuid import UUID
 
 from stock_a.domain import FieldValue
-from stock_a.sources.baostock.daily import BaoUnitContract
+from stock_a.sources.baostock.daily import (
+    RETRYABLE_INVALID_RESPONSE_CODES,
+    BaoUnitContract,
+)
 from stock_a.sources.baostock.identity import (
     classify_baostock_board,
     normalize_baostock_symbol,
@@ -890,6 +893,7 @@ def _normalize_request_attempts(
                 "REQUEST_ATTEMPTS_INVALID", "请求响应行数无效"
             )
         status_text = str(status)
+        error_code = _get(attempt, "last_error_code", _get(attempt, "local_error"))
         missing_complete = object()
         complete = _get(attempt, "complete", missing_complete)
         if complete is not missing_complete and type(complete) is not bool:
@@ -922,11 +926,17 @@ def _normalize_request_attempts(
             or attempt_count == 0
         ):
             db_status = "PENDING"
+        elif status_text in {"RETRYABLE_FAILURE", "PERMANENT_FAILURE"}:
+            db_status = status_text
         elif status_text in {"RESPONSE_REJECTED", "INVALID_RESPONSE"}:
-            db_status = "PERMANENT_FAILURE"
+            db_status = (
+                "RETRYABLE_FAILURE"
+                if isinstance(error_code, str)
+                and error_code in RETRYABLE_INVALID_RESPONSE_CODES
+                else "PERMANENT_FAILURE"
+            )
         else:
             db_status = "RETRYABLE_FAILURE"
-        error_code = _get(attempt, "last_error_code", _get(attempt, "local_error"))
         if db_status in {"RETRYABLE_FAILURE", "PERMANENT_FAILURE"} and not error_code:
             error_code = status_text or db_status
         rows[key] = {

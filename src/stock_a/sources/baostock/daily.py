@@ -11,6 +11,24 @@ from fractions import Fraction
 from stock_a.domain import ContractError, FieldValue, exact_number, unknown
 from stock_a.sources.baostock.identity import normalize_baostock_symbol
 
+# 已收到但不能通过原始响应合同的请求，可在下一次正常补缺时重取。
+# 捕获时钟、配置和程序异常不在此集合中。
+RETRYABLE_INVALID_RESPONSE_CODES = frozenset(
+    {
+        "RESPONSE_FIELDS_OR_COORDINATE_INVALID",
+        "ROW_NOT_MAPPING",
+        "ROW_DATE_INVALID",
+        "ROW_OUTSIDE_OFFICIAL_WINDOW_OR_COORDINATE",
+        "DUPLICATE_SYMBOL_SESSION",
+        "SOURCE_RESPONSE_CONTRACT_INVALID",
+    }
+)
+
+
+class BaoStockResponseContractError(ContractError):
+    """原始响应本身不符合字段、键或坐标合同。"""
+
+
 _SEMANTIC_FIELDS = frozenset(
     {
         "session_date",
@@ -132,9 +150,9 @@ def _required_key(
     row: Mapping[str, object], fields: Collection[str], column: str, label: str
 ) -> object:
     if column not in fields:
-        raise ContractError(f"BaoStock必需字段未返回：{label}")
+        raise BaoStockResponseContractError(f"BaoStock必需字段未返回：{label}")
     if column not in row:
-        raise ContractError(f"BaoStock响应缺少已声明字段：{label}")
+        raise BaoStockResponseContractError(f"BaoStock响应缺少已声明字段：{label}")
     value = row[column]
     if (
         label == "交易日"
@@ -148,7 +166,7 @@ def _required_key(
         or not value.strip()
         or value != value.strip()
     ):
-        raise ContractError(f"BaoStock必需字段值非法：{label}")
+        raise BaoStockResponseContractError(f"BaoStock必需字段值非法：{label}")
     return value
 
 
@@ -221,7 +239,7 @@ def normalize_daily_row(
 ) -> BaoDailyObservation:
     """规范化单条日线；非法行情值局部隔离，非法日期/来源键拒绝整行。"""
     if not isinstance(row, Mapping):
-        raise ContractError("BaoStock日线行必须是字段映射")
+        raise BaoStockResponseContractError("BaoStock日线行必须是字段映射")
     if not isinstance(field_map, Mapping) or set(field_map) != _SEMANTIC_FIELDS:
         raise ContractError(
             "BaoStock字段映射必须完整包含规范日期、证券、OHLCV、金额、换手及状态字段"
@@ -236,13 +254,13 @@ def normalize_daily_row(
     if not isinstance(returned_fields, Collection) or isinstance(
         returned_fields, (str, bytes)
     ):
-        raise ContractError("BaoStock实际字段清单必须是字符串集合")
+        raise BaoStockResponseContractError("BaoStock实际字段清单必须是字符串集合")
     if any(not isinstance(name, str) or not name.strip() for name in returned_fields):
-        raise ContractError("BaoStock实际字段清单包含非法列名")
+        raise BaoStockResponseContractError("BaoStock实际字段清单包含非法列名")
     if len(set(returned_fields)) != len(returned_fields):
-        raise ContractError("BaoStock实际字段清单不能重复声明来源列")
+        raise BaoStockResponseContractError("BaoStock实际字段清单不能重复声明来源列")
     if any(name != name.strip() for name in returned_fields):
-        raise ContractError("BaoStock实际字段清单不能包含首尾空白")
+        raise BaoStockResponseContractError("BaoStock实际字段清单不能包含首尾空白")
     if not isinstance(units, BaoUnitContract):
         raise ContractError("缺少BaoStock单位合同")
     if isinstance(adjustflag, bool):
@@ -254,7 +272,7 @@ def normalize_daily_row(
 
     columns = frozenset(returned_fields)
     if "adjustflag" not in columns or row.get("adjustflag") != adjustflag:
-        raise ContractError("BaoStock响应价格坐标与请求不符")
+        raise BaoStockResponseContractError("BaoStock响应价格坐标与请求不符")
     raw_date = _required_key(row, columns, field_map["session_date"], "交易日")
     if isinstance(raw_date, date):
         session_date = raw_date
@@ -262,10 +280,14 @@ def normalize_daily_row(
         try:
             session_date = date.fromisoformat(raw_date)
         except (TypeError, ValueError) as error:
-            raise ContractError("BaoStock交易日必须是有效ISO日期") from error
+            raise BaoStockResponseContractError(
+                "BaoStock交易日必须是有效ISO日期"
+            ) from error
     source_code = _required_key(row, columns, field_map["source_code"], "来源证券代码")
     if normalize_baostock_symbol(source_code) is None:
-        raise ContractError("BaoStock来源证券代码必须是有效沪深市场代码")
+        raise BaoStockResponseContractError(
+            "BaoStock来源证券代码必须是有效沪深市场代码"
+        )
 
     try:
         close_scale = exact_number(units.close_to_cny)
