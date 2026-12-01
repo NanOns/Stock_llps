@@ -1381,7 +1381,7 @@ def read_formal_cohort_observation_manifest(
                     and pb_capture[1] <= target_session
                     and pb_capture[2] is not None
                     and pb_capture[2] >= target_session
-                    and bool(set(pb_capture[3] or ()))
+                    and "FORWARD_ADJUSTED" in (pb_capture[3] or ())
                     and set(pb_capture[3] or ())
                     <= {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
                     and pb_capture[4] == "NON_PIT_OBSERVED"
