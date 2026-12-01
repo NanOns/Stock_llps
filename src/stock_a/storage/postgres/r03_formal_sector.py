@@ -1896,18 +1896,18 @@ def write_r03_loo_day_batch(
     ):
         if allow_revision:
             incoming_loo_keys = {
-                (str(bk), str(lr["target_board_id"])) for bk, lr in targets_and_results
+                (str(bk), str(lr["target_entity_id"])) for bk, lr in targets_and_results
             }
             cur.execute(
-                """SELECT id, board_kind, target_board_id
+                """SELECT id, board_kind, target_entity_id
                    FROM stock.r03_sector_loo_support_facts
                    WHERE trade_date=%s""",
                 (trade_date,),
             )
             stale_loo_ids = [
                 int(fid)
-                for fid, bk, tbid in cur.fetchall()
-                if (str(bk), str(tbid)) not in incoming_loo_keys
+                for fid, bk, teid in cur.fetchall()
+                if (str(bk), str(teid)) not in incoming_loo_keys
             ]
             if stale_loo_ids:
                 cur.execute(

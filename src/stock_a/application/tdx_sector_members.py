@@ -61,24 +61,48 @@ def refresh_remote_tdx_sector_members(
     *,
     validate_only: bool,
     on_inserted_in_transaction: Callable[[Any], Any] | None = None,
+    observation_day: str | None = None,
+    bypass_cache: bool = False,
 ) -> dict[str, Any]:
-    """从TDX远端候选校验成员来源，并按typed事实集合识别已存版本。"""
-    remote_config = dict(config)
-    remote_policy = dict(remote_config.get("source_policy", {}))
-    remote_policy["configured_tdx_source_roots"] = []
-    remote_config["source_policy"] = remote_policy
-    try:
-        remote = fetch_remote_sector_files(remote_config)
-    except TdxRemoteSectorError:
-        raise
-    except (OSError, TimeoutError) as error:
-        raise TdxRemoteSectorError(
-            "BLOCKED_REMOTE_SOURCE", "TDX远端成员来源当前不可读取"
-        ) from error
-    validate_remote_sector_files(remote)
+    """从TDX远端候选或当日合法本地原始缓存校验成员来源，并按typed事实集合识别已存版本。"""
+    from stock_a.sources import local_cache
+
+    obs_day = observation_day or local_cache.current_observation_date_str(config)
+    cached_pair: tuple[Any, datetime] | None = None
+    if not bypass_cache:
+        cached_pair = local_cache.read_tdx_remote_sector_cache(
+            config, observation_day=obs_day
+        )
+
+    source_cache_hit = False
+    if cached_pair is not None:
+        remote, observed_at = cached_pair
+        source_cache_hit = True
+    else:
+        remote_config = dict(config)
+        remote_policy = dict(remote_config.get("source_policy", {}))
+        remote_policy["configured_tdx_source_roots"] = []
+        remote_config["source_policy"] = remote_policy
+        try:
+            remote = fetch_remote_sector_files(remote_config)
+        except TdxRemoteSectorError:
+            raise
+        except (OSError, TimeoutError) as error:
+            raise TdxRemoteSectorError(
+                "BLOCKED_REMOTE_SOURCE", "TDX远端成员来源当前不可读取"
+            ) from error
+        validate_remote_sector_files(remote)
+        observed_at = datetime.now(ZoneInfo("Asia/Shanghai"))
+        local_cache._track_inc("tdx_network_calls", 1)
+        local_cache._track_inc("network_calls_succeeded", 1)
+        local_cache.write_tdx_remote_sector_cache(
+            config,
+            observation_day=obs_day,
+            observed_at=observed_at,
+            remote=remote,
+        )
 
     inputs = remote_sector_source_inputs(host=remote.host, files=remote.files)
-    observed_at = datetime.now(ZoneInfo("Asia/Shanghai"))
     parse_outcome = parse_remote_sector_source_inputs_with_status(
         inputs, observed_at=observed_at
     )
@@ -361,7 +385,9 @@ def refresh_remote_tdx_sector_members(
         "database_write_attempted": bool(inserted),
         "ddl_executed": False,
         "migration_executed": False,
-        "source_downloaded": True,
+        "source_downloaded": not source_cache_hit,
+        "source_cache_hit": source_cache_hit,
+        "source_cache_observation_day": obs_day,
         "source_files_persisted_to_disk": False,
         "tdx_install_modified": False,
     }

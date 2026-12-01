@@ -4352,6 +4352,19 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     {"ok": True, **self.preview_server.state.data_jobs.capabilities()},
                 )
                 return
+            if parsed.path == "/api/product/data-jobs/source-cache":
+                if parsed.query:
+                    raise PreviewHttpError(
+                        400, "DATA_JOB_QUERY_INVALID", "来源缓存读取不接受查询参数。"
+                    )
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "source_cache": self.preview_server.state.data_jobs.read_source_cache_settings(),
+                    },
+                )
+                return
             if parsed.path == "/api/product/data-jobs/latest":
                 values = _query(self.path, {"mode", "include_progress"})
                 mode_filter = values.get("mode")
@@ -8133,6 +8146,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
             "/api/product/board-comparison",
             "/api/product/data-jobs/plan",
             "/api/product/data-jobs/start",
+            "/api/product/data-jobs/source-cache",
         }:
             self._error(
                 PreviewHttpError(
@@ -8183,6 +8197,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
             in {
                 "/api/product/data-jobs/plan",
                 "/api/product/data-jobs/start",
+                "/api/product/data-jobs/source-cache",
             }
             and self.path != post_path
         ):
@@ -8267,6 +8282,14 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 return
             if post_path == "/api/product/board-comparison":
                 self._send_json(200, self._board_comparison(body))
+                return
+            if post_path == "/api/product/data-jobs/source-cache":
+                saved = (
+                    self.preview_server.state.data_jobs.update_source_cache_settings(
+                        body
+                    )
+                )
+                self._send_json(200, {"ok": True, "source_cache": saved})
                 return
             if post_path == "/api/product/data-jobs/plan":
                 plan = self.preview_server.state.data_jobs.plan(body)

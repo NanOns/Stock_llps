@@ -1192,9 +1192,13 @@ def run_r03_formal_sector_day(
                 breadth_delta1=nr.get("breadth_delta1"),
             )
             rot_in = _extract_rotation_inputs(bt, bt1, prev_basket=prev_basket)
-            active_prev = prev_state_dict is not None and prev_state_dict.get(
-                "last_known_state", prev_state_dict.get("state")
-            ) not in {None, "NONE", "FAILED", "OUT", "REJECTED"}
+            active_prev = prev_state_dict is not None and (
+                prev_state_dict.get("last_known_state")
+                if prev_state_dict.get("state") in {"UNKNOWN", "REJECTED"}
+                else prev_state_dict.get(
+                    "last_known_state", prev_state_dict.get("state")
+                )
+            ) not in {None, "NONE", "FAILED", "OUT", "REJECTED", "UNKNOWN"}
             basket_metrics = None
             origin_comparable = (
                 bool(rec_prev.get("origin_coordinate_comparable", True))
@@ -1264,9 +1268,10 @@ def run_r03_formal_sector_day(
                 and st_res.get("preserve_prior")
                 and prev_state_dict is not None
             ):
-                prev_lk = prev_state_dict.get(
-                    "last_known_state"
-                ) or prev_state_dict.get("state")
+                raw_prev_st = prev_state_dict.get("state")
+                prev_lk = prev_state_dict.get("last_known_state")
+                if prev_lk is None and raw_prev_st not in {None, "UNKNOWN", "REJECTED"}:
+                    prev_lk = raw_prev_st
                 st_res = {
                     **st_res,
                     "last_known_state": prev_lk,
@@ -1380,8 +1385,11 @@ def run_r03_formal_sector_day(
             prev_sd = rec_prev.get("state_dict")
             if prev_sd is None:
                 continue
-            prev_lk = prev_sd.get("last_known_state", prev_sd.get("state"))
-            if prev_lk in {None, "NONE", "FAILED", "OUT"}:
+            raw_prev_st = prev_sd.get("state")
+            prev_lk = prev_sd.get("last_known_state")
+            if prev_lk is None and raw_prev_st not in {None, "UNKNOWN", "REJECTED"}:
+                prev_lk = raw_prev_st
+            if prev_lk in {None, "NONE", "FAILED", "OUT", "UNKNOWN", "REJECTED"}:
                 continue
             rec_prev_td = rec_prev.get("prev_trade_date")
             rot_session_gap = _compute_session_gap(

@@ -712,25 +712,377 @@ def query_identity_reference(
     transport: object | None = None,
     config: Mapping[str, Any] | None = None,
     enforce_quota: bool = False,
+    bypass_cache: bool = False,
+    observation_context: str | None = None,
 ) -> dict[str, Any]:
-    """一次登录内有限读取单证券基本资料及最多两个目标日名录；在线路径经全局串行锁与日配额护栏。"""
-    planned = (len(target_sessions) if isinstance(target_sessions, tuple) else 1) + 1
-    return _run_with_baostock_guard(
-        config=config,
-        planned_calls=max(1, planned),
-        api_name="query_all_stock",
-        injected_transport=transport is not None,
-        enforce_quota=enforce_quota,
-        action=lambda request_sdk_call: _query_identity_reference_impl(
-            target_sessions,
+    """一次登录内有限读取单证券基本资料及最多两个目标日名录；先查本地合法缓存，仅MISS走锁与配额护栏。"""
+    from stock_a.sources import local_cache
+
+    if (
+        not isinstance(target_sessions, tuple)
+        or not 1 <= len(target_sessions) <= 2
+        or any(not isinstance(value, str) for value in target_sessions)
+        or len(set(target_sessions)) != len(target_sessions)
+    ):
+        raise ContractError("BaoStock身份探针必须显式提供一至两个不同目标日")
+    try:
+        for value in target_sessions:
+            if date.fromisoformat(value).isoformat() != value:
+                raise ValueError("non-canonical date")
+    except ValueError as error:
+        raise ContractError("BaoStock身份探针日期必须是YYYY-MM-DD") from error
+
+    cached_basic: dict[str, Any] | None = None
+    cached_all_stock: dict[str, dict[str, Any]] = {}
+    if not bypass_cache and config is not None:
+        cached_basic = local_cache.read_baostock_stock_basic_cache(
+            config,
             target_symbol=target_symbol,
-            timeout_seconds=timeout_seconds,
-            max_total_seconds=max_total_seconds,
-            max_rows_per_query=max_rows_per_query,
+            observation_context=observation_context,
+        )
+        for day_text in target_sessions:
+            hit = local_cache.read_baostock_all_stock_cache(
+                config, session_date=day_text
+            )
+            if hit is not None:
+                cached_all_stock[day_text] = hit
+
+    miss_sessions = tuple(d for d in target_sessions if d not in cached_all_stock)
+    need_basic_net = cached_basic is None
+    basic_query_code = None
+    if target_symbol is not None and _SYMBOL_PATTERN.fullmatch(target_symbol):
+        m_sym, c_sym = _SYMBOL_PATTERN.fullmatch(target_symbol).groups()
+        basic_query_code = f"{m_sym.lower()}.{c_sym}"
+
+    def _basic_call_from_cache(hit: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "query": "query_stock_basic",
+            "requested_code": basic_query_code,
+            "status": "RESPONSE_RECEIVED",
+            "query_error_code": "0",
+            "query_error_message": "success",
+            "response_fields": list(hit["response_fields"]),
+            "rows_seen": len(hit["rows"]),
+            "rows": list(hit["rows"]),
+            "complete": True,
+            "local_error": None,
+            "request_started_at": hit["request_started_at"],
+            "request_completed_at": hit["request_completed_at"],
+            "api_call_elapsed_ms": 0.0,
+            "row_read_elapsed_ms": 0.0,
+            "elapsed_ms": 0.0,
+            "from_local_cache": True,
+        }
+
+    def _all_stock_call_from_cache(
+        day_text: str, hit: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        return {
+            "query": "query_all_stock",
+            "target_session": day_text,
+            "status": "RESPONSE_RECEIVED",
+            "query_error_code": "0",
+            "query_error_message": "success",
+            "response_fields": list(hit["response_fields"]),
+            "rows_seen": len(hit["rows"]),
+            "rows": list(hit["rows"]),
+            "complete": True,
+            "local_error": None,
+            "request_started_at": hit["request_started_at"],
+            "request_completed_at": hit["request_completed_at"],
+            "api_call_elapsed_ms": 0.0,
+            "row_read_elapsed_ms": 0.0,
+            "elapsed_ms": 0.0,
+            "from_local_cache": True,
+        }
+
+    if not need_basic_net and not miss_sessions:
+        assert cached_basic is not None
+        all_clocks = [
+            cached_basic["request_started_at"],
+            cached_basic["request_completed_at"],
+        ]
+        for hit in cached_all_stock.values():
+            all_clocks.extend([hit["request_started_at"], hit["request_completed_at"]])
+        return {
+            "contract": "STOCK-A-BAOSTOCK-IDENTITY-READ/R1",
+            "status": "RESPONSE_RECEIVED",
+            "source": "BAOSTOCK",
+            "target_sessions": list(target_sessions),
+            "request_started_at": min(all_clocks),
+            "request_completed_at": max(all_clocks),
+            "capture_clock_role": "CAPTURED_AT_THIS_QUERY_NOT_HISTORICAL_FIRST_AVAILABLE",
+            "available_at": None,
+            "published_at": None,
+            "sdk_version": cached_basic.get("sdk_version"),
+            "target_symbol": target_symbol,
+            "basic_query_code": basic_query_code,
+            "endpoint": {
+                "auth_mode": "LOCAL_SOURCE_CACHE",
+                "configured_host": None,
+                "configured_port": None,
+                "connected_peer_ip": None,
+                "connected_peer_port": None,
+            },
+            "socket_timeout_seconds": float(timeout_seconds),
+            "max_total_seconds": float(max_total_seconds),
+            "total_elapsed_ms": 0.0,
+            "stage_elapsed_ms": {
+                "login": None,
+                "stock_basic_api_call": 0.0,
+                "stock_basic_row_read": 0.0,
+                "stock_basic_total": 0.0,
+                "all_stock_api_call": 0.0,
+                "all_stock_row_read": 0.0,
+                "all_stock_total": 0.0,
+                "logout": None,
+            },
+            "login_attempted": False,
+            "login_error_code": None,
+            "login_error_message": None,
+            "logout_attempted": False,
+            "logout_error_code": None,
+            "logout_error_message": None,
+            "query_calls": 0,
+            "max_rows_per_query": max_rows_per_query,
+            "query_scope": (
+                "ONE_SYMBOL_PLUS_EXPLICIT_TARGET_DAY_LIST"
+                if target_symbol
+                else "FULL_BASIC_LIST_PLUS_TARGET_DAY_LIST"
+            ),
+            "retry_count": 0,
+            "calls": {
+                "stock_basic": _basic_call_from_cache(cached_basic),
+                "all_stock": {
+                    day_text: _all_stock_call_from_cache(
+                        day_text, cached_all_stock[day_text]
+                    )
+                    for day_text in target_sessions
+                },
+            },
+            "captured_sdk_output_chars": 0,
+            "error_type": None,
+            "reason": "BaoStock身份参考全部命中本地合法来源缓存；未发起登录或网络请求",
+            "from_local_cache": True,
+            "cache_hits": 1 + len(target_sessions),
+            "cache_misses": 0,
+        }
+
+    # 存在 MISS：仅对实际需要联网的部分发起调用（全 MISS 走原 _query_identity_reference_impl；部分 MISS 复用单接口）
+    if need_basic_net and len(miss_sessions) == len(target_sessions):
+        planned = len(target_sessions) + 1
+        result = _run_with_baostock_guard(
+            config=config,
+            planned_calls=max(1, planned),
+            api_name="query_all_stock",
+            injected_transport=transport is not None,
+            enforce_quota=enforce_quota,
+            action=lambda request_sdk_call: _query_identity_reference_impl(
+                target_sessions,
+                target_symbol=target_symbol,
+                timeout_seconds=timeout_seconds,
+                max_total_seconds=max_total_seconds,
+                max_rows_per_query=max_rows_per_query,
+                transport=transport,
+                request_sdk_call=request_sdk_call,
+            ),
+        )
+        if config is not None and isinstance(result, Mapping):
+            calls_map = result.get("calls")
+            if isinstance(calls_map, Mapping):
+                b_call = calls_map.get("stock_basic")
+                if (
+                    isinstance(b_call, Mapping)
+                    and b_call.get("complete") is True
+                    and b_call.get("status") == "RESPONSE_RECEIVED"
+                ):
+                    local_cache.write_baostock_stock_basic_cache(
+                        config,
+                        target_symbol=target_symbol,
+                        response_fields=b_call.get("response_fields") or (),
+                        rows=b_call.get("rows") or (),
+                        request_started_at=str(
+                            b_call.get("request_started_at")
+                            or result.get("request_started_at")
+                        ),
+                        request_completed_at=str(
+                            b_call.get("request_completed_at")
+                            or result.get("request_completed_at")
+                        ),
+                        sdk_version=result.get("sdk_version"),
+                        observation_context=observation_context,
+                    )
+                a_map = calls_map.get("all_stock")
+                if isinstance(a_map, Mapping):
+                    for day_text, a_call in a_map.items():
+                        if (
+                            isinstance(a_call, Mapping)
+                            and a_call.get("complete") is True
+                            and a_call.get("status") == "RESPONSE_RECEIVED"
+                        ):
+                            local_cache.write_baostock_all_stock_cache(
+                                config,
+                                session_date=str(day_text),
+                                response_fields=a_call.get("response_fields") or (),
+                                rows=a_call.get("rows") or (),
+                                request_started_at=str(
+                                    a_call.get("request_started_at")
+                                    or result.get("request_started_at")
+                                ),
+                                request_completed_at=str(
+                                    a_call.get("request_completed_at")
+                                    or result.get("request_completed_at")
+                                ),
+                                sdk_version=result.get("sdk_version"),
+                            )
+        return result
+
+    # 部分命中：只拉缺失的 basic 或 miss_sessions，零冗余外源调用
+    calls_merged: dict[str, Any] = {"all_stock": {}}
+    total_calls = 0
+    any_login = False
+    any_logout = False
+    sdk_ver: str | None = cached_basic.get("sdk_version") if cached_basic else None
+    clocks: list[str] = []
+    if cached_basic is not None:
+        calls_merged["stock_basic"] = _basic_call_from_cache(cached_basic)
+        clocks.extend(
+            [cached_basic["request_started_at"], cached_basic["request_completed_at"]]
+        )
+    else:
+        b_res = query_stock_basic_catalog(
+            config=config,
             transport=transport,
-            request_sdk_call=request_sdk_call,
+            enforce_quota=enforce_quota,
+            timeout_seconds=timeout_seconds,
+            max_rows=max_rows_per_query,
+            bypass_cache=True,
+            observation_context=observation_context,
+        )
+        total_calls += int(b_res.get("query_calls") or 0)
+        any_login = any_login or (int(b_res.get("query_calls") or 0) > 0)
+        any_logout = any_login
+        if not b_res.get("complete") or b_res.get("status") != "RESPONSE_RECEIVED":
+            return {
+                "contract": "STOCK-A-BAOSTOCK-IDENTITY-READ/R1",
+                "status": str(b_res.get("status") or "QUERY_FAILED"),
+                "source": "BAOSTOCK",
+                "target_sessions": list(target_sessions),
+                "request_started_at": b_res.get("request_started_at") or _timestamp(),
+                "request_completed_at": b_res.get("request_completed_at")
+                or _timestamp(),
+                "capture_clock_role": "CAPTURED_AT_THIS_QUERY_NOT_HISTORICAL_FIRST_AVAILABLE",
+                "login_attempted": any_login,
+                "query_calls": total_calls,
+                "calls": calls_merged,
+                "reason": b_res.get("reason") or "BaoStock证券基本资料查询失败",
+            }
+        calls_merged["stock_basic"] = {
+            "query": "query_stock_basic",
+            "requested_code": basic_query_code,
+            "status": "RESPONSE_RECEIVED",
+            "query_error_code": "0",
+            "query_error_message": "success",
+            "response_fields": list(b_res.get("response_fields") or ()),
+            "rows_seen": len(b_res.get("rows") or ()),
+            "rows": list(b_res.get("rows") or ()),
+            "complete": True,
+            "local_error": None,
+            "request_started_at": b_res["request_started_at"],
+            "request_completed_at": b_res["request_completed_at"],
+        }
+        clocks.extend([b_res["request_started_at"], b_res["request_completed_at"]])
+
+    for day_text in target_sessions:
+        if day_text in cached_all_stock:
+            hit = cached_all_stock[day_text]
+            calls_merged["all_stock"][day_text] = _all_stock_call_from_cache(
+                day_text, hit
+            )
+            clocks.extend([hit["request_started_at"], hit["request_completed_at"]])
+    if miss_sessions:
+        d_res = query_session_directory_rows(
+            session_dates=miss_sessions,
+            config=config,
+            transport=transport,
+            enforce_quota=enforce_quota,
+            timeout_seconds=timeout_seconds,
+            max_rows_per_day=max_rows_per_query,
+            bypass_cache=True,
+        )
+        total_calls += int(d_res.get("query_calls") or 0)
+        any_login = any_login or (int(d_res.get("query_calls") or 0) > 0)
+        any_logout = any_login
+        if not d_res.get("complete") or d_res.get("status") != "RESPONSE_RECEIVED":
+            return {
+                "contract": "STOCK-A-BAOSTOCK-IDENTITY-READ/R1",
+                "status": str(d_res.get("status") or "QUERY_FAILED"),
+                "source": "BAOSTOCK",
+                "target_sessions": list(target_sessions),
+                "request_started_at": d_res.get("request_started_at") or _timestamp(),
+                "request_completed_at": d_res.get("request_completed_at")
+                or _timestamp(),
+                "capture_clock_role": "CAPTURED_AT_THIS_QUERY_NOT_HISTORICAL_FIRST_AVAILABLE",
+                "login_attempted": any_login,
+                "query_calls": total_calls,
+                "calls": calls_merged,
+                "reason": d_res.get("reason") or "BaoStock逐日名录查询失败",
+            }
+        rows_map = d_res.get("rows_by_session") or {}
+        for day_text in miss_sessions:
+            day_rows = list(rows_map.get(day_text) or ())
+            calls_merged["all_stock"][day_text] = {
+                "query": "query_all_stock",
+                "target_session": day_text,
+                "status": "RESPONSE_RECEIVED",
+                "query_error_code": "0",
+                "query_error_message": "success",
+                "response_fields": list(day_rows[0].keys())
+                if day_rows
+                else ["code", "tradeStatus", "code_name"],
+                "rows_seen": len(day_rows),
+                "rows": day_rows,
+                "complete": True,
+                "local_error": None,
+                "request_started_at": d_res["request_started_at"],
+                "request_completed_at": d_res["request_completed_at"],
+            }
+        clocks.extend([d_res["request_started_at"], d_res["request_completed_at"]])
+
+    return {
+        "contract": "STOCK-A-BAOSTOCK-IDENTITY-READ/R1",
+        "status": "RESPONSE_RECEIVED",
+        "source": "BAOSTOCK",
+        "target_sessions": list(target_sessions),
+        "request_started_at": min(clocks) if clocks else _timestamp(),
+        "request_completed_at": max(clocks) if clocks else _timestamp(),
+        "capture_clock_role": "CAPTURED_AT_THIS_QUERY_NOT_HISTORICAL_FIRST_AVAILABLE",
+        "available_at": None,
+        "published_at": None,
+        "sdk_version": sdk_ver,
+        "target_symbol": target_symbol,
+        "basic_query_code": basic_query_code,
+        "login_attempted": any_login,
+        "login_error_code": "0" if any_login else None,
+        "login_error_message": None,
+        "logout_attempted": any_logout,
+        "logout_error_code": "0" if any_logout else None,
+        "logout_error_message": None,
+        "query_calls": total_calls,
+        "max_rows_per_query": max_rows_per_query,
+        "query_scope": (
+            "ONE_SYMBOL_PLUS_EXPLICIT_TARGET_DAY_LIST"
+            if target_symbol
+            else "FULL_BASIC_LIST_PLUS_TARGET_DAY_LIST"
         ),
-    )
+        "retry_count": 0,
+        "calls": calls_merged,
+        "captured_sdk_output_chars": 0,
+        "error_type": None,
+        "reason": "BaoStock身份参考混合缓存与增量查询完成",
+        "cache_hits": (0 if need_basic_net else 1) + len(cached_all_stock),
+        "cache_misses": (1 if need_basic_net else 0) + len(miss_sessions),
+    }
 
 
 def _query_identity_reference_impl(
@@ -1350,28 +1702,187 @@ def query_daily_range_rows(
     transport: object | None = None,
     config: Mapping[str, Any] | None = None,
     enforce_quota: bool = False,
+    bypass_cache: bool = False,
+    observation_context: str | None = None,
 ) -> dict[str, Any]:
-    """按显式范围和坐标查询；在线路径经全局串行锁与日配额护栏。"""
-    planned = len(symbols) if isinstance(symbols, tuple) else 1
-    return _run_with_baostock_guard(
+    """按显式范围和坐标查询；缓存命中在登录与配额预扣前确定，仅MISS经全局串行锁与日配额护栏。"""
+    from stock_a.sources import local_cache
+
+    norm_adjustflag = _validate_adjustflag(adjustflag)
+    if (
+        not isinstance(symbols, tuple)
+        or not symbols
+        or any(
+            not isinstance(symbol, str) or _SYMBOL_PATTERN.fullmatch(symbol) is None
+            for symbol in symbols
+        )
+        or len(set(symbols)) != len(symbols)
+    ):
+        raise ContractError("BaoStock日线范围查询必须显式提供不重复沪深/北交所代码")
+
+    cached_responses: dict[str, dict[str, Any]] = {}
+    cached_verified: dict[str, list[dict[str, str]]] = {}
+    miss_symbols: list[str] = []
+    required_fields = tuple(_QUERY_FIELDS.split(","))
+    if not bypass_cache and config is not None:
+        for sym in symbols:
+            hit = local_cache.read_baostock_daily_cache(
+                config,
+                symbol=sym,
+                start_date=start_date,
+                end_date=end_date,
+                adjustflag=norm_adjustflag,
+                required_fields=required_fields,
+                observation_context=observation_context,
+            )
+            if hit is not None:
+                issued: list[dict[str, str]] = []
+                valid_issue = True
+                for row in hit.get("rows", ()):
+                    cap = _issue_verified_daily_row_capture(
+                        symbol=sym,
+                        start_session=start_date,
+                        end_session=end_date,
+                        fields=tuple(hit["response_fields"]),
+                        row=row,
+                        captured_at=hit["request_completed_at"],
+                        adjustflag=norm_adjustflag,
+                        injected_transport=transport is not None,
+                    )
+                    if cap is None:
+                        valid_issue = False
+                        break
+                    issued.append(
+                        {
+                            "date": row["date"],
+                            "code": row["code"],
+                            "verified_source_capture_id": cap.capture_id,
+                        }
+                    )
+                if valid_issue:
+                    cached_responses[sym] = hit
+                    cached_verified[sym] = issued
+                    continue
+            miss_symbols.append(sym)
+    else:
+        miss_symbols = list(symbols)
+
+    if not miss_symbols:
+        clocks = [
+            t
+            for resp in cached_responses.values()
+            for t in (resp.get("request_started_at"), resp.get("request_completed_at"))
+            if isinstance(t, str)
+        ]
+        sample_sdk = next(
+            (
+                resp.get("sdk_version")
+                for resp in cached_responses.values()
+                if resp.get("sdk_version")
+            ),
+            None,
+        )
+        return {
+            "contract": "STOCK-A-BAOSTOCK-DAILY-RANGE-READ/R1",
+            "status": "RESPONSE_RECEIVED",
+            "source": "BAOSTOCK",
+            "symbols": list(symbols),
+            "cached_symbols": list(symbols),
+            "network_symbols": [],
+            "start_date": start_date,
+            "end_date": end_date,
+            "request_started_at": min(clocks) if clocks else _timestamp(),
+            "request_completed_at": max(clocks) if clocks else _timestamp(),
+            "capture_clock_role": "CAPTURED_AT_THIS_QUERY_NOT_HISTORICAL_FIRST_AVAILABLE",
+            "available_at": None,
+            "published_at": None,
+            "sdk_version": sample_sdk,
+            "max_api_calls": max_api_calls,
+            "fields": list(required_fields),
+            "adjustflag": norm_adjustflag,
+            "coordinate": _price_coordinate(norm_adjustflag),
+            "login_attempted": False,
+            "login_error_code": None,
+            "login_error_message": None,
+            "logout_attempted": False,
+            "logout_error_code": None,
+            "logout_error_message": None,
+            "query_calls": 0,
+            "retry_count": 0,
+            "responses": {sym: cached_responses[sym] for sym in symbols},
+            "verified_source_captures": {sym: cached_verified[sym] for sym in symbols},
+            "source_network_called": False,
+            "cache_hits": len(symbols),
+            "cache_misses": 0,
+            "error_type": None,
+            "reason": f"BaoStock{_price_coordinate(norm_adjustflag)}日线全部命中本地合法缓存；未登录或发送网络请求",
+        }
+
+    miss_tuple = tuple(miss_symbols)
+    net_res = _run_with_baostock_guard(
         config=config,
-        planned_calls=max(1, planned),
+        planned_calls=max(1, len(miss_tuple)),
         api_name="query_history_k_data_plus",
         injected_transport=transport is not None,
         enforce_quota=enforce_quota,
         action=lambda request_sdk_call: _query_daily_range_rows_impl(
-            symbols,
+            miss_tuple,
             start_date,
             end_date,
             timeout_seconds=timeout_seconds,
             max_rows_per_symbol=max_rows_per_symbol,
-            adjustflag=adjustflag,
+            adjustflag=norm_adjustflag,
             max_api_calls=max_api_calls,
             target_session_count=target_session_count,
             transport=transport,
             request_sdk_call=request_sdk_call,
         ),
     )
+    if config is not None and isinstance(net_res, Mapping):
+        net_responses = net_res.get("responses")
+        if isinstance(net_responses, Mapping):
+            for sym, sym_resp in net_responses.items():
+                if (
+                    isinstance(sym_resp, Mapping)
+                    and sym_resp.get("complete") is True
+                    and sym_resp.get("status") == "RESPONSE_RECEIVED"
+                ):
+                    local_cache.write_baostock_daily_cache(
+                        config,
+                        symbol=str(sym),
+                        start_date=start_date,
+                        end_date=end_date,
+                        adjustflag=norm_adjustflag,
+                        query_fields=_QUERY_FIELDS,
+                        symbol_response=sym_resp,
+                        sdk_version=net_res.get("sdk_version"),
+                        observation_context=observation_context,
+                    )
+    if not isinstance(net_res, dict):
+        return net_res
+    merged_responses: dict[str, Any] = {}
+    merged_verified: dict[str, Any] = {}
+    net_resp_map = net_res.get("responses") or {}
+    net_ver_map = net_res.get("verified_source_captures") or {}
+    for sym in symbols:
+        if sym in cached_responses:
+            merged_responses[sym] = cached_responses[sym]
+            if sym in cached_verified:
+                merged_verified[sym] = cached_verified[sym]
+        else:
+            if sym in net_resp_map:
+                merged_responses[sym] = net_resp_map[sym]
+            if sym in net_ver_map:
+                merged_verified[sym] = net_ver_map[sym]
+    q_calls = int(net_res.get("query_calls") or 0)
+    net_res["symbols"] = list(symbols)
+    net_res["cached_symbols"] = list(cached_responses.keys())
+    net_res["network_symbols"] = list(miss_tuple[:q_calls])
+    net_res["responses"] = merged_responses
+    net_res["verified_source_captures"] = merged_verified
+    net_res["cache_hits"] = len(cached_responses)
+    net_res["cache_misses"] = len(miss_tuple)
+    return net_res
 
 
 def _query_daily_range_rows_impl(
@@ -1968,6 +2479,13 @@ def _run_with_baostock_guard(
             failed_calls=failed_calls,
             quota_date=quota_date,
         )
+        from stock_a.sources.local_cache import _track_inc
+
+        succeeded_calls = max(0, actual_calls - failed_calls)
+        if succeeded_calls > 0:
+            _track_inc("network_calls_succeeded", succeeded_calls)
+        if failed_calls > 0:
+            _track_inc("network_calls_failed", failed_calls)
         if isinstance(result, dict):
             result["query_calls"] = actual_calls
             result["quota_settlement"] = {
@@ -2029,8 +2547,20 @@ def query_stock_basic_catalog(
     enforce_quota: bool = False,
     timeout_seconds: float = _DEFAULT_SOCKET_TIMEOUT_SECONDS,
     max_rows: int = 20000,
+    bypass_cache: bool = False,
+    observation_context: str | None = None,
 ) -> dict[str, Any]:
-    """采集 BaoStock 全市场证券基本资料（query_stock_basic），支持注入 Mock transport。"""
+    """采集 BaoStock 全市场证券基本资料（query_stock_basic），先查本地合法缓存，仅MISS联网。"""
+    from stock_a.sources import local_cache
+
+    if not bypass_cache and config is not None:
+        cached = local_cache.read_baostock_stock_basic_cache(
+            config,
+            target_symbol=None,
+            observation_context=observation_context,
+        )
+        if cached is not None:
+            return cached
 
     def _do(request_sdk_call: Callable[..., Any]) -> dict[str, Any]:
         started_at = _timestamp()
@@ -2075,14 +2605,27 @@ def query_stock_basic_catalog(
                     "status",
                 ),
             )
+            completed_at = _timestamp()
+            if complete and config is not None:
+                local_cache.write_baostock_stock_basic_cache(
+                    config,
+                    target_symbol=None,
+                    response_fields=fields,
+                    rows=rows,
+                    request_started_at=started_at,
+                    request_completed_at=completed_at,
+                    sdk_version=sdk_version,
+                    observation_context=observation_context,
+                )
             return {
                 "status": "RESPONSE_RECEIVED" if complete else "RESPONSE_INCOMPLETE",
                 "complete": complete,
                 "query_calls": 1,
                 "request_started_at": started_at,
-                "request_completed_at": _timestamp(),
+                "request_completed_at": completed_at,
                 "response_fields": fields,
                 "rows": rows,
+                "sdk_version": sdk_version,
                 "reason": err_reason,
             }
         finally:
@@ -2109,13 +2652,51 @@ def query_session_directory_rows(
     enforce_quota: bool = False,
     timeout_seconds: float = _DEFAULT_SOCKET_TIMEOUT_SECONDS,
     max_rows_per_day: int = 20000,
+    bypass_cache: bool = False,
 ) -> dict[str, Any]:
-    """逐日采集 BaoStock 在市证券名录（query_all_stock），支持注入 Mock transport。"""
+    """逐日采集 BaoStock 在市证券名录（query_all_stock），先逐日查本地合法缓存，仅MISS联网。"""
+    from stock_a.sources import local_cache
+
     if not isinstance(session_dates, tuple) or not session_dates:
         raise ContractError("SESSION_DATES_REQUIRED")
     for day_text in session_dates:
         if date.fromisoformat(day_text).isoformat() != day_text:
             raise ContractError(f"INVALID_SESSION_DATE:{day_text}")
+
+    cached_by_day: dict[str, dict[str, Any]] = {}
+    miss_dates: list[str] = []
+    if not bypass_cache and config is not None:
+        for day_text in session_dates:
+            hit = local_cache.read_baostock_all_stock_cache(
+                config, session_date=day_text
+            )
+            if hit is not None:
+                cached_by_day[day_text] = hit
+            else:
+                miss_dates.append(day_text)
+    else:
+        miss_dates = list(session_dates)
+
+    if not miss_dates:
+        clocks = [
+            t
+            for hit in cached_by_day.values()
+            for t in (hit["request_started_at"], hit["request_completed_at"])
+        ]
+        return {
+            "status": "RESPONSE_RECEIVED",
+            "complete": True,
+            "query_calls": 0,
+            "request_started_at": min(clocks) if clocks else _timestamp(),
+            "request_completed_at": max(clocks) if clocks else _timestamp(),
+            "rows_by_session": {
+                day_text: cached_by_day[day_text]["rows"] for day_text in session_dates
+            },
+            "reason": None,
+            "from_local_cache": True,
+            "cache_hits": len(session_dates),
+            "cache_misses": 0,
+        }
 
     def _do(request_sdk_call: Callable[..., Any]) -> dict[str, Any]:
         started_at = _timestamp()
@@ -2131,13 +2712,16 @@ def query_session_directory_rows(
                 "status": "LOGIN_FAILED",
                 "complete": False,
                 "query_calls": 0,
-                "rows_by_session": {},
+                "rows_by_session": {d: cached_by_day[d]["rows"] for d in cached_by_day},
                 "reason": _error_message(login_res),
             }
-        rows_by_session: dict[str, list[dict[str, str]]] = {}
+        rows_by_session: dict[str, list[dict[str, str]]] = {
+            d: cached_by_day[d]["rows"] for d in cached_by_day
+        }
         calls = 0
         try:
-            for day_text in session_dates:
+            for day_text in miss_dates:
+                day_started = _timestamp()
                 rs = _invoke_sdk_call(
                     request_sdk_call,
                     lambda: sdk.query_all_stock(day=day_text),
@@ -2152,7 +2736,7 @@ def query_session_directory_rows(
                         "rows_by_session": rows_by_session,
                         "reason": _error_message(rs),
                     }
-                _, rows, complete, err_reason = _collect_sdk_rows(
+                fields, rows, complete, err_reason = _collect_sdk_rows(
                     rs,
                     max_rows=max_rows_per_day,
                     required_fields=("code", "tradeStatus", "code_name"),
@@ -2165,15 +2749,29 @@ def query_session_directory_rows(
                         "rows_by_session": rows_by_session,
                         "reason": f"{day_text}:{err_reason}",
                     }
+                day_completed = _timestamp()
+                if config is not None:
+                    local_cache.write_baostock_all_stock_cache(
+                        config,
+                        session_date=day_text,
+                        response_fields=fields,
+                        rows=rows,
+                        request_started_at=day_started,
+                        request_completed_at=day_completed,
+                        sdk_version=sdk_version,
+                    )
                 rows_by_session[day_text] = rows
+            ordered_rows = {d: rows_by_session[d] for d in session_dates}
             return {
                 "status": "RESPONSE_RECEIVED",
                 "complete": True,
                 "query_calls": calls,
                 "request_started_at": started_at,
                 "request_completed_at": _timestamp(),
-                "rows_by_session": rows_by_session,
+                "rows_by_session": ordered_rows,
                 "reason": None,
+                "cache_hits": len(cached_by_day),
+                "cache_misses": len(miss_dates),
             }
         finally:
             try:
@@ -2183,7 +2781,7 @@ def query_session_directory_rows(
 
     return _run_with_baostock_guard(
         config=config,
-        planned_calls=len(session_dates),
+        planned_calls=len(miss_dates),
         api_name="query_all_stock",
         injected_transport=transport is not None,
         enforce_quota=enforce_quota,
@@ -2204,8 +2802,11 @@ def query_index_daily_range(
     enforce_quota: bool = False,
     timeout_seconds: float = _DEFAULT_SOCKET_TIMEOUT_SECONDS,
     max_rows_per_symbol: int = 250,
+    bypass_cache: bool = False,
 ) -> dict[str, Any]:
-    """按配置指数清单采集通用参考指数日线（固定 adjustflag=3 / INDEX_POINT），支持 Mock transport。"""
+    """按配置指数清单采集通用参考指数日线（固定 adjustflag=3），先查本地合法缓存，仅MISS联网。"""
+    from stock_a.sources import local_cache
+
     if not isinstance(symbols, tuple) or not symbols:
         raise ContractError("INDEX_SYMBOLS_REQUIRED")
     for sym in symbols:
@@ -2213,6 +2814,39 @@ def query_index_daily_range(
             raise ContractError(f"INVALID_INDEX_SYMBOL:{sym}")
     if date.fromisoformat(end_date) < date.fromisoformat(start_date):
         raise ContractError("INVALID_INDEX_DATE_RANGE")
+
+    cached_by_sym: dict[str, dict[str, Any]] = {}
+    miss_symbols: list[str] = []
+    if not bypass_cache and config is not None:
+        for sym in symbols:
+            hit = local_cache.read_baostock_index_daily_cache(
+                config, symbol=sym, start_date=start_date, end_date=end_date
+            )
+            if hit is not None:
+                cached_by_sym[sym] = hit
+            else:
+                miss_symbols.append(sym)
+    else:
+        miss_symbols = list(symbols)
+
+    if not miss_symbols:
+        clocks = [
+            t
+            for hit in cached_by_sym.values()
+            for t in (hit["request_started_at"], hit["request_completed_at"])
+        ]
+        return {
+            "status": "RESPONSE_RECEIVED",
+            "complete": True,
+            "query_calls": 0,
+            "request_started_at": min(clocks) if clocks else _timestamp(),
+            "request_completed_at": max(clocks) if clocks else _timestamp(),
+            "rows_by_symbol": {sym: cached_by_sym[sym]["rows"] for sym in symbols},
+            "reason": None,
+            "from_local_cache": True,
+            "cache_hits": len(symbols),
+            "cache_misses": 0,
+        }
 
     def _do(request_sdk_call: Callable[..., Any]) -> dict[str, Any]:
         started_at = _timestamp()
@@ -2228,13 +2862,18 @@ def query_index_daily_range(
                 "status": "LOGIN_FAILED",
                 "complete": False,
                 "query_calls": 0,
-                "rows_by_symbol": {},
+                "rows_by_symbol": {
+                    sym: cached_by_sym[sym]["rows"] for sym in cached_by_sym
+                },
                 "reason": _error_message(login_res),
             }
-        rows_by_symbol: dict[str, list[dict[str, str]]] = {}
+        rows_by_symbol: dict[str, list[dict[str, str]]] = {
+            sym: cached_by_sym[sym]["rows"] for sym in cached_by_sym
+        }
         calls = 0
         try:
-            for sym in symbols:
+            for sym in miss_symbols:
+                sym_started = _timestamp()
                 market, digits = _SYMBOL_PATTERN.fullmatch(sym).groups()
                 rs = _invoke_sdk_call(
                     request_sdk_call,
@@ -2257,7 +2896,7 @@ def query_index_daily_range(
                         "rows_by_symbol": rows_by_symbol,
                         "reason": _error_message(rs),
                     }
-                _, rows, complete, err_reason = _collect_sdk_rows(
+                fields, rows, complete, err_reason = _collect_sdk_rows(
                     rs,
                     max_rows=max_rows_per_symbol,
                     required_fields=(
@@ -2278,15 +2917,32 @@ def query_index_daily_range(
                         "rows_by_symbol": rows_by_symbol,
                         "reason": f"{sym}:{err_reason}",
                     }
+                sym_completed = _timestamp()
+                if config is not None:
+                    local_cache.write_baostock_index_daily_cache(
+                        config,
+                        symbol=sym,
+                        start_date=start_date,
+                        end_date=end_date,
+                        query_fields=_INDEX_DAILY_FIELDS,
+                        response_fields=fields,
+                        rows=rows,
+                        request_started_at=sym_started,
+                        request_completed_at=sym_completed,
+                        sdk_version=sdk_version,
+                    )
                 rows_by_symbol[sym] = rows
+            ordered_rows = {sym: rows_by_symbol[sym] for sym in symbols}
             return {
                 "status": "RESPONSE_RECEIVED",
                 "complete": True,
                 "query_calls": calls,
                 "request_started_at": started_at,
                 "request_completed_at": _timestamp(),
-                "rows_by_symbol": rows_by_symbol,
+                "rows_by_symbol": ordered_rows,
                 "reason": None,
+                "cache_hits": len(cached_by_sym),
+                "cache_misses": len(miss_symbols),
             }
         finally:
             try:
@@ -2296,7 +2952,7 @@ def query_index_daily_range(
 
     return _run_with_baostock_guard(
         config=config,
-        planned_calls=len(symbols),
+        planned_calls=len(miss_symbols),
         api_name="query_history_k_data_plus",
         injected_transport=transport is not None,
         enforce_quota=enforce_quota,

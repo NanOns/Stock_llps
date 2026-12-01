@@ -400,6 +400,9 @@ def fetch_baostock_price_window(
     request_attempt_offsets: Mapping[str, Mapping[str, int]] | None = None,
     config: Mapping[str, Any] | None = None,
     progress_callback: Any | None = None,
+    enforce_quota: bool = False,
+    bypass_cache: bool = False,
+    observation_context: str | None = None,
 ) -> dict[str, Any]:
     """按显式证券和官方会话读取并配对BaoStock未复权/前复权价格。"""
     if (
@@ -608,6 +611,8 @@ def fetch_baostock_price_window(
     login_batch_count_unknown = 0
     api_call_count_unknown_batches = 0
     api_calls = 0
+    cache_hits = 0
+    cache_misses = 0
     retry_api_calls = 0
     retry_passes_used = 0
     required_fields = {
@@ -672,6 +677,9 @@ def fetch_baostock_price_window(
                             target_session_count=len(target_sessions),
                             transport=transport,
                             config=config,
+                            enforce_quota=enforce_quota,
+                            bypass_cache=bypass_cache,
+                            observation_context=observation_context,
                         )
                     except Exception as error:
                         login_batch_count_unknown += 1
@@ -736,7 +744,19 @@ def fetch_baostock_price_window(
                     coordinate_stats[coordinate]["api_calls"] += query_count
                     if attempt > 0:
                         retry_api_calls += query_count
-                    remote_attempted = set(symbols_to_query[:query_count])
+                    cached_syms = set(network_response.get("cached_symbols") or ())
+                    net_syms = set(
+                        network_response.get("network_symbols")
+                        if network_response.get("network_symbols") is not None
+                        else symbols_to_query[:query_count]
+                    )
+                    cache_hits += int(
+                        network_response.get("cache_hits") or len(cached_syms)
+                    )
+                    cache_misses += int(
+                        network_response.get("cache_misses") or len(net_syms)
+                    )
+                    remote_attempted = cached_syms | net_syms
                     attempted_symbols[coordinate].update(remote_attempted)
                     remote_responses = network_response.get("responses")
                     if isinstance(remote_responses, Mapping):
@@ -1093,6 +1113,8 @@ def fetch_baostock_price_window(
         "login_batch_count_unknown": login_batch_count_unknown,
         "api_call_count_unknown_batches": api_call_count_unknown_batches,
         "api_calls": api_calls,
+        "cache_hits": cache_hits,
+        "cache_misses": cache_misses,
         "retry_count": retry_api_calls,
         "retry_passes_used": retry_passes_used,
         "records": tuple(records),

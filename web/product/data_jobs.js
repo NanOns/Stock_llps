@@ -7,6 +7,7 @@ const STATUS_LABELS = {
   BLOCKED_HISTORY_WINDOW: "受限：超出历史窗口上限",
   BLOCKED_REQUEST_BUDGET: "受限：超出来源请求预算",
   BLOCKED_INPUT_UNAVAILABLE: "受限：输入配置不可用",
+  BLOCKED_SOURCE_CACHE_UNAVAILABLE: "受限：本地来源缓存目录不可用",
   HISTORY_INSUFFICIENT: "历史会话不足",
   NOT_INITIALIZED: "尚未初始化",
   READY: "可执行",
@@ -37,10 +38,13 @@ const DAILY_KIND_LABELS = {
 
 const PHASE_LABELS = {
   STARTING: "正在初始化任务",
-  FETCHING: "下载行情中",
-  PERSISTING: "写入PG中",
+  CACHE_READ: "核验本地原始缓存",
+  FETCHING: "下载外部来源中",
+  CACHE_WRITE: "写入本地原始缓存",
+  PERSISTING: "导入并核验PG中",
   VERIFYING: "独立读回核验中",
   RUNNING: "执行中",
+  FINISHED: "已结束",
 };
 
 const FALLBACK_STAGE_LABELS = {
@@ -395,6 +399,11 @@ export function mountDataJobPages(api) {
     }
 
     populateTargets(capabilities);
+    renderSourceCacheStatus(
+      capabilities.source_cache,
+      capabilities.baostock_quota,
+      capabilities.running_job,
+    );
     renderRunningBanner("initialize", capabilities.running_job);
     renderRunningBanner("daily", capabilities.running_job);
     renderRecent(
@@ -516,6 +525,8 @@ export function mountDataJobPages(api) {
         HISTORY_SESSION_COUNT_EXCEEDS_BAOSTOCK_POLICY:
           "请求的基础数据日数超过当前配置上限。",
         BAOSTOCK_REQUEST_BUDGET_EXCEEDED: "预计来源请求超出当前预算上限。",
+        SOURCE_CACHE_UNAVAILABLE:
+          "本地原始来源缓存目录未配置或不可写，请先在“来源缓存设置”保存合法本机目录。",
       };
       root.append(
         element(
@@ -724,41 +735,70 @@ export function mountDataJobPages(api) {
     heading.append(barWrap);
     root.append(heading);
 
-    // 实时下载 / 当前阶段卡片
-    if (job.status === "RUNNING" && job.live_progress) {
+    // 实时下载 / 来源缓存 / 当前阶段卡片
+    if (job.live_progress) {
       const live = job.live_progress;
-      const liveBox = element("div", null, "job-live-box");
-      const phaseText = PHASE_LABELS[live.phase] || live.phase || "执行中";
-      const parts = [
-        `当前阶段：${live.stage_label || resolveStageLabel(live.stage_code, state.stageLabels)}（${phaseText}）`,
-      ];
-      if (live.coordinate) {
-        parts.push(
-          `坐标：${live.coordinate === "RAW_UNADJUSTED" ? "未复权 RAW" : "前复权 QFQ"}`,
-        );
+      const stats = live.source_cache_stats || null;
+      const quota = live.baostock_quota || null;
+      if (job.status === "RUNNING" || stats) {
+        const liveBox = element("div", null, "job-live-box");
+        if (job.status === "RUNNING") {
+          const phaseText = PHASE_LABELS[live.phase] || live.phase || "执行中";
+          const parts = [
+            `当前阶段：${live.stage_label || resolveStageLabel(live.stage_code, state.stageLabels)}（${phaseText}）`,
+          ];
+          if (live.coordinate) {
+            parts.push(
+              `坐标：${live.coordinate === "RAW_UNADJUSTED" ? "未复权 RAW" : "前复权 QFQ"}`,
+            );
+          }
+          if (live.total_symbols !== undefined && live.total_symbols !== null) {
+            parts.push(
+              `证券请求：${count(live.processed_symbols)}/${live.total_symbols > 0 ? count(live.total_symbols) : "总数待确定"}`,
+            );
+          }
+          if (live.batch_index && live.total_batches) {
+            parts.push(`批次：${live.batch_index}/${live.total_batches}`);
+          }
+          if (live.succeeded_symbols !== undefined) {
+            parts.push(`成功 ${count(live.succeeded_symbols)}`);
+          }
+          if (live.failed_symbols) {
+            parts.push(`失败 ${count(live.failed_symbols)}`);
+          }
+          if (live.retry_count) {
+            parts.push(`重试 ${count(live.retry_count)}`);
+          }
+          if (live.session_range) {
+            parts.push(`会话范围：${live.session_range}`);
+          }
+          liveBox.append(element("p", parts.join(" · ")));
+        }
+        if (stats) {
+          const cacheParts = [
+            `PG直接复用单元 ${count(stats.pg_reused_units)}`,
+            `缓存命中 ${count(stats.cache_hits)}`,
+            `缓存缺失 ${count(stats.cache_misses)}`,
+          ];
+          if (stats.cache_corrupt) {
+            cacheParts.push(`损坏拒绝 ${count(stats.cache_corrupt)}`);
+          }
+          cacheParts.push(
+            `新写缓存文件 ${count(stats.cache_writes)}`,
+            `外部请求成功 ${count(stats.network_calls_succeeded)}`,
+            `失败 ${count(stats.network_calls_failed)}`,
+          );
+          if (quota && quota.daily_limit !== undefined) {
+            cacheParts.push(
+              `可证剩余额度 ${count(quota.remaining_calls)}/${count(quota.daily_limit)}`,
+            );
+          }
+          liveBox.append(
+            element("p", `来源复用与网络：${cacheParts.join(" · ")}`),
+          );
+        }
+        root.append(liveBox);
       }
-      if (live.total_symbols !== undefined && live.total_symbols !== null) {
-        parts.push(
-          `证券请求：${count(live.processed_symbols)}/${live.total_symbols > 0 ? count(live.total_symbols) : "总数待确定"}`,
-        );
-      }
-      if (live.batch_index && live.total_batches) {
-        parts.push(`批次：${live.batch_index}/${live.total_batches}`);
-      }
-      if (live.succeeded_symbols !== undefined) {
-        parts.push(`成功 ${count(live.succeeded_symbols)}`);
-      }
-      if (live.failed_symbols) {
-        parts.push(`失败 ${count(live.failed_symbols)}`);
-      }
-      if (live.retry_count) {
-        parts.push(`重试 ${count(live.retry_count)}`);
-      }
-      if (live.session_range) {
-        parts.push(`会话范围：${live.session_range}`);
-      }
-      liveBox.append(element("p", parts.join(" · ")));
-      root.append(liveBox);
     }
 
     if (job.last_error_code || job.last_error_message) {
@@ -1119,6 +1159,103 @@ export function mountDataJobPages(api) {
       state.startPending = false;
     }
   }
+
+  function renderSourceCacheStatus(cacheInfo, quotaInfo, runningJob) {
+    const val = cacheInfo?.validation || {};
+    const valid = Boolean(val.valid);
+    const rootText = cacheInfo?.cache_root || "未配置";
+    const freeGb =
+      typeof val.free_bytes === "number"
+        ? ` · 剩余 ${(val.free_bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
+        : "";
+    const quotaText =
+      quotaInfo && quotaInfo.daily_limit !== undefined
+        ? ` · 今日可证剩余额度 ${count(quotaInfo.remaining_calls)}/${count(quotaInfo.daily_limit)}`
+        : "";
+    const running = runningJob?.status === "RUNNING";
+    const summary = valid
+      ? `共享原始来源缓存目录：${rootText}（可用${freeGb}${running ? " · 任务运行中禁止换根" : ""}）${quotaText}`
+      : `共享原始来源缓存目录：${rootText}（${val.message || "未配置或不可用"}）${quotaText}`;
+
+    const initInput = byId("dataInitSourceCacheRoot");
+    const dailyInput = byId("dataDailySourceCacheRoot");
+    if (
+      initInput &&
+      cacheInfo?.cache_root &&
+      document.activeElement !== initInput
+    ) {
+      initInput.value = cacheInfo.cache_root;
+    }
+    if (
+      dailyInput &&
+      cacheInfo?.cache_root &&
+      document.activeElement !== dailyInput
+    ) {
+      dailyInput.value = cacheInfo.cache_root;
+    }
+    const initBtn = byId("saveInitSourceCache");
+    const dailyBtn = byId("saveDailySourceCache");
+    if (initBtn) initBtn.disabled = running;
+    if (dailyBtn) dailyBtn.disabled = running;
+
+    for (const id of [
+      "dataInitSourceCacheStatus",
+      "dataDailySourceCacheStatus",
+    ]) {
+      const el = byId(id);
+      if (!el) continue;
+      el.textContent = summary;
+      el.classList.toggle("job-error", !valid);
+    }
+  }
+
+  async function saveSourceCache(page) {
+    const inputId =
+      page === "initialize"
+        ? "dataInitSourceCacheRoot"
+        : "dataDailySourceCacheRoot";
+    const statusId =
+      page === "initialize"
+        ? "dataInitSourceCacheStatus"
+        : "dataDailySourceCacheSaveStatus";
+    const input = byId(inputId);
+    const statusEl = byId(statusId);
+    const rawPath = String(input?.value ?? "").trim();
+    if (!rawPath) {
+      if (statusEl) {
+        statusEl.textContent = "请输入本机 Windows 绝对路径（独立专用目录）。";
+        statusEl.classList.add("job-error");
+      }
+      return;
+    }
+    try {
+      const res = await api("/api/product/data-jobs/source-cache", {
+        cache_root: rawPath,
+        enabled: true,
+      });
+      if (statusEl) {
+        statusEl.textContent = `已保存并验证共享缓存目录：${res.source_cache?.cache_root || rawPath}`;
+        statusEl.classList.remove("job-error");
+      }
+      const caps = await api("/api/product/data-jobs/capabilities");
+      renderCapabilities(caps);
+      await preview(page);
+    } catch (error) {
+      if (statusEl) {
+        statusEl.textContent = `保存失败：${error.message}`;
+        statusEl.classList.add("job-error");
+      }
+    }
+  }
+
+  byId("saveInitSourceCache")?.addEventListener(
+    "click",
+    () => void saveSourceCache("initialize"),
+  );
+  byId("saveDailySourceCache")?.addEventListener(
+    "click",
+    () => void saveSourceCache("daily"),
+  );
 
   byId("planDataInit").addEventListener(
     "click",

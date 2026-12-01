@@ -295,9 +295,9 @@ def _industry_snapshot(
         for native_id, name in sorted(used_boards.items(), key=lambda item: item[0])
     )
     observed_at = _require_observed_at(observed_at)
-    source_quality = "PARTIAL_NON_PIT;UNMAPPED_SOURCE_ROWS=" + str(
-        sum(unresolved.values())
-    )
+    unmapped_total = sum(unresolved.values())
+    quality_prefix = "PARTIAL_NON_PIT" if unmapped_total > 0 else "COMPLETE_NON_PIT"
+    source_quality = f"{quality_prefix};UNMAPPED_SOURCE_ROWS={unmapped_total}"
     if unresolved:
         source_quality += ";" + ";".join(
             f"{reason}={count}" for reason, count in sorted(unresolved.items())

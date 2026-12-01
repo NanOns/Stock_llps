@@ -1017,6 +1017,34 @@
                   成员快照；整库 RESET 已从普通菜单移除。
                 </p>
               </details>
+              <details
+                id="dataInitSourceCacheDetails"
+                class="job-maintenance-details"
+              >
+                <summary>
+                  来源缓存设置（与数据日更共享同一本机目录，优先复用已有合法原始来源）
+                </summary>
+                <div class="job-controls job-scope-controls">
+                  <label>
+                    本机来源缓存目录（Windows 绝对路径）
+                    <input
+                      id="dataInitSourceCacheRoot"
+                      type="text"
+                      placeholder="请输入本机 Windows 绝对路径（独立专用目录）"
+                    />
+                  </label>
+                  <button
+                    id="saveInitSourceCache"
+                    class="button subtle"
+                    type="button"
+                  >
+                    保存并验证
+                  </button>
+                </div>
+                <p id="dataInitSourceCacheStatus" class="muted" role="status">
+                  正在读取本地来源缓存设置…
+                </p>
+              </details>
               <div class="job-actions">
                 <button
                   id="refreshDataInit"
@@ -1072,6 +1100,37 @@
               <p id="dataDailyGate" class="job-gate-blocked" role="status">
                 正在读取运行许可…
               </p>
+              <p id="dataDailySourceCacheStatus" class="muted" role="status">
+                正在读取共享来源缓存目录…
+              </p>
+              <details
+                id="dataDailySourceCacheDetails"
+                class="job-maintenance-details"
+              >
+                <summary>来源缓存设置（与数据初始化共享同一本机目录）</summary>
+                <div class="job-controls job-scope-controls">
+                  <label>
+                    本机来源缓存目录（Windows 绝对路径）
+                    <input
+                      id="dataDailySourceCacheRoot"
+                      type="text"
+                      placeholder="请输入本机 Windows 绝对路径（独立专用目录）"
+                    />
+                  </label>
+                  <button
+                    id="saveDailySourceCache"
+                    class="button subtle"
+                    type="button"
+                  >
+                    保存并验证
+                  </button>
+                </div>
+                <p
+                  id="dataDailySourceCacheSaveStatus"
+                  class="muted"
+                  role="status"
+                ></p>
+              </details>
               <div
                 id="dataDailyRunningBanner"
                 class="job-running-banner"

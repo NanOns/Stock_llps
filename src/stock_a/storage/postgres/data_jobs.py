@@ -14875,7 +14875,7 @@ def read_sector_followup_due_complete(
     t0_session: date,
     due_target_sessions: Sequence[date],
 ) -> bool:
-    """核对T0板块脉冲在全部已到期跟踪目标日是否均已完整落库。"""
+    """核对T0板块脉冲在全部已到期跟踪目标日是否均已完整落库；严格区分缺上游Pulse与合法零脉冲。"""
     ordered_due = tuple(sorted(set(due_target_sessions)))
     if not ordered_due:
         return True
@@ -14885,6 +14885,20 @@ def read_sector_followup_due_complete(
         _,
     ):
         cursor.execute(
+            """SELECT p.expected_rows, p.verified_rows
+               FROM stock.data_job_progress p
+               JOIN stock.data_jobs j ON j.job_id=p.job_id
+               WHERE p.stage_code='SECTOR_PULSE'
+                 AND p.target_session=%s
+                 AND p.business_table='stock.source_sector_cross_period_pulse_facts'
+                 AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                 AND p.completed_at IS NOT NULL
+               ORDER BY COALESCE(p.updated_at, j.updated_at) DESC, p.job_id DESC
+               LIMIT 1""",
+            (t0_session,),
+        )
+        pulse_progress = cursor.fetchone()
+        cursor.execute(
             """SELECT count(*)
                FROM stock.source_sector_cross_period_pulse_facts
                WHERE target_session=%s""",
@@ -14892,7 +14906,19 @@ def read_sector_followup_due_complete(
         )
         pulse_cnt = int(cursor.fetchone()[0] or 0)
         if pulse_cnt <= 0:
-            return True
+            # 仅当上游 SECTOR_PULSE 确实已完成且预期/核验均为合法 0 行时才可判完成；
+            # 缺上游 Pulse 或预期 > 0 但事实被删时一律未完成，严禁假合法零。
+            if pulse_progress is None:
+                return False
+            exp_rows = pulse_progress[0]
+            ver_rows = pulse_progress[1]
+            return exp_rows == 0 and ver_rows == 0
+        if (
+            pulse_progress is not None
+            and pulse_progress[0] is not None
+            and int(pulse_progress[0]) > pulse_cnt
+        ):
+            return False
         cursor.execute(
             """SELECT f.target_session, count(DISTINCT f.pulse_fact_id)
                FROM stock.source_sector_pulse_followup_facts f

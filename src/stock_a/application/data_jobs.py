@@ -2981,8 +2981,79 @@ class DataJobCoordinator:
         self._lock = threading.Lock()
         self._live_progress_lock = threading.Lock()
         self._live_progress: dict[str, dict[str, Any]] = {}
+        self._job_trackers: dict[str, Any] = {}
+        self._finished_cache_stats: dict[str, dict[str, Any]] = {}
         self._thread: threading.Thread | None = None
         self.startup_recovery = data_job_pg.recover_interrupted_jobs(config)
+
+    def _safe_quota_status(self) -> dict[str, Any] | None:
+        try:
+            from stock_a.storage.postgres.baostock_quota import (
+                DEFAULT_DAILY_ENGINEERING_BUDGET,
+                read_baostock_daily_quota_usage,
+            )
+
+            usage = read_baostock_daily_quota_usage(self.config)
+            used = int(usage.get("total_calls") or 0)
+            limit = int(DEFAULT_DAILY_ENGINEERING_BUDGET)
+            return {
+                "quota_date": usage.get("quota_date"),
+                "daily_limit": limit,
+                "used_calls": used,
+                "remaining_calls": max(0, limit - used),
+                "total_failed": int(usage.get("total_failed") or 0),
+            }
+        except Exception:  # noqa: BLE001
+            return None
+
+    def read_source_cache_settings(self) -> dict[str, Any]:
+        """只读查询共享本地原始来源缓存配置与当前校验状态（不创建目录，不写文件）。"""
+        from stock_a.sources import local_cache
+
+        settings = local_cache.read_source_cache_settings(self.config)
+        running_job = data_job_pg.read_running_job(self.config)
+        thread_alive = self._thread is not None and self._thread.is_alive()
+        settings["can_modify"] = running_job is None and not thread_alive
+        return settings
+
+    def update_source_cache_settings(self, body: Any) -> dict[str, Any]:
+        """校验并持久化保存共享本地原始来源缓存目录；运行中拒绝换根，不搬移不删旧文件。"""
+        from stock_a.sources import local_cache
+
+        if not isinstance(body, Mapping):
+            raise DataJobError(
+                "SOURCE_CACHE_REQUEST_INVALID",
+                "来源缓存设置请求必须是JSON对象。",
+                status=400,
+            )
+        raw_root = body.get("cache_root")
+        enabled = body.get("enabled", True)
+        if type(enabled) is not bool:
+            raise DataJobError(
+                "SOURCE_CACHE_REQUEST_INVALID",
+                "enabled 必须是布尔值。",
+                status=400,
+            )
+        with self._lock:
+            running_job = data_job_pg.read_running_job(self.config)
+            if running_job is not None or (
+                self._thread is not None and self._thread.is_alive()
+            ):
+                raise DataJobError(
+                    "SOURCE_CACHE_CHANGE_WHILE_RUNNING",
+                    "数据任务运行中禁止更换来源缓存目录，请等待当前任务结束后再修改。",
+                    status=409,
+                )
+            try:
+                saved = local_cache.save_source_cache_settings(
+                    self.config,
+                    cache_root=str(raw_root or ""),
+                    enabled=enabled,
+                )
+            except local_cache.SourceCacheError as error:
+                raise DataJobError(error.code, str(error), status=400) from error
+        saved["can_modify"] = True
+        return saved
 
     def _set_live_progress(self, job_id: UUID, patch: Mapping[str, Any]) -> None:
         from datetime import datetime, timezone
@@ -2995,13 +3066,38 @@ class DataJobCoordinator:
             self._live_progress[key] = current
 
     def _clear_live_progress(self, job_id: UUID) -> None:
+        key = str(job_id)
         with self._live_progress_lock:
-            self._live_progress.pop(str(job_id), None)
+            tracker = self._job_trackers.pop(key, None)
+            if tracker is not None:
+                self._finished_cache_stats[key] = tracker.snapshot()
+                if len(self._finished_cache_stats) > 32:
+                    oldest = next(iter(self._finished_cache_stats))
+                    self._finished_cache_stats.pop(oldest, None)
+            self._live_progress.pop(key, None)
 
     def _get_live_progress(self, job_id: UUID) -> dict[str, Any] | None:
+        key = str(job_id)
         with self._live_progress_lock:
-            item = self._live_progress.get(str(job_id))
-            return dict(item) if isinstance(item, Mapping) else None
+            item = self._live_progress.get(key)
+            tracker = self._job_trackers.get(key)
+            finished_stats = self._finished_cache_stats.get(key)
+        if isinstance(item, Mapping):
+            merged = dict(item)
+            if tracker is not None:
+                merged["source_cache_stats"] = tracker.snapshot()
+            quota = self._safe_quota_status()
+            if isinstance(quota, Mapping):
+                merged["baostock_quota"] = {
+                    "quota_date": quota.get("quota_date"),
+                    "daily_limit": quota.get("daily_limit"),
+                    "used_calls": quota.get("used_calls"),
+                    "remaining_calls": quota.get("remaining_calls"),
+                }
+            return merged
+        if finished_stats is not None:
+            return {"phase": "FINISHED", "source_cache_stats": dict(finished_stats)}
+        return None
 
     def _coverage(self) -> dict[str, Any]:
         return data_job_pg.read_raw_coverage(self.config, cutoff=self.research_cutoff)
@@ -3224,9 +3320,10 @@ class DataJobCoordinator:
                     for idx, d in enumerate(eligible)
                     if biz_anchor <= d <= target and idx + 1 < len(eligible)
                 }
-            elif mod in {"FEP_BASELINE", "COHORT_STATS"}:
-                # FEP_BASELINE 与 COHORT_STATS 均按截止日 target 汇总已登记样本，仅需核对最新目标日
-                expected_for_mod = {target.isoformat()}
+            elif mod == "FEP_BASELINE":
+                # FEP_BASELINE 由下方 inspect_fep_baseline_scope_completeness 按完整 biz_expected_days 核验
+                missing_by_module[mod] = set()
+                continue
             else:
                 expected_for_mod = set(biz_expected_isos)
             mod_missing = expected_for_mod - done_set
@@ -3261,7 +3358,12 @@ class DataJobCoordinator:
         )
 
         tdx_pair = resolve_source_sector_snapshot_pair(self.config)
-        tdx_needed = tdx_pair.get("status") != "AVAILABLE"
+        tdx_needed = not _check_tdx_sector_members_complete(
+            self.config,
+            target_session=target,
+            cutoff=self.research_cutoff,
+            sector_pair=tdx_pair,
+        )
 
         biz_missing_from_base = {
             d for d in missing_base_days if d >= biz_anchor.isoformat()
@@ -3397,15 +3499,88 @@ class DataJobCoordinator:
                         d.isoformat()
                     )
 
-        # 当旧 T0 的 Forward 路径有新到期补算时，联动更新最新 target 日受影响的 Cohort/FEP 统计
+        # 当 TDX 需要为 target 刷新或修复时，确保 target 的板块下游模块可联动更新
+        if tdx_needed and target.isoformat() in biz_expected_isos:
+            target_iso_tdx = target.isoformat()
+            for sec_mod in (
+                "SECTOR_PULSE",
+                "SECTOR_TRANSITION",
+                "R03_SECTOR_NATIVE",
+                "R03_SECTOR_ROTATION",
+                "R03_SECTOR_OVERLAP",
+                "R03_SECTOR_LOO",
+            ):
+                module_sessions[sec_mod] = sorted(
+                    set(module_sessions.get(sec_mod, ())) | {target_iso_tdx}
+                )
+
+        # 当旧 T0 的 Forward 路径有新到期补算时，联动更新受影响的旧 T0 与最新 target 的 Cohort 统计
         if mature_forward_sessions:
             target_iso = target.isoformat()
             module_sessions["COHORT_STATS"] = sorted(
-                set(module_sessions.get("COHORT_STATS", ())) | {target_iso}
+                set(module_sessions.get("COHORT_STATS", ()))
+                | set(mature_forward_sessions)
+                | {target_iso}
             )
-            module_sessions["FEP_BASELINE"] = sorted(
-                set(module_sessions.get("FEP_BASELINE", ())) | {target_iso}
+
+        # 复用现役轻量只读核验 inspect_fep_baseline_scope_completeness 检查完整已初始化业务区间
+        # [biz_anchor, target] 的 T0 完整性、成熟更新与 EQUAL_DATE 区间闭合（不缩成单日 target）
+        fep_non_mature_missing_days: set[str] = set()
+        if biz_expected_days:
+            from stock_a.storage.postgres.fep_baseline import (
+                inspect_fep_baseline_scope_completeness,
             )
+
+            fep_rules = (
+                "LAUNCH_CONFIRM",
+                "RECOVERY_TURN",
+                "s1",
+                "s2",
+                "seed",
+            )
+            fep_horizons = (1, 3, 5)
+            try:
+                fep_scope_check = inspect_fep_baseline_scope_completeness(
+                    self.config,
+                    research_cutoff=self.research_cutoff,
+                    target_sessions=tuple(biz_expected_days),
+                    rule_ids=fep_rules,
+                    horizons=fep_horizons,
+                )
+            except Exception as error:  # noqa: BLE001
+                maturation_check_unavailable = True
+                maturation_check_error = (
+                    maturation_check_error or f"FEP基线完整性检查异常: {error}"
+                )
+                fep_scope_check = {"is_complete": False}
+            fep_needs_run = (
+                not bool(fep_scope_check.get("is_complete"))
+                or bool(mature_forward_sessions)
+                or bool(biz_missing_from_base)
+            )
+            if fep_needs_run:
+                module_sessions["FEP_BASELINE"] = list(biz_expected_isos)
+                for item in (
+                    *(fep_scope_check.get("missing_t0_scopes") or ()),
+                    *(fep_scope_check.get("invalid_t0_scopes") or ()),
+                    *(fep_scope_check.get("missing_upstream_contexts") or ()),
+                ):
+                    day_s = (
+                        item.get("target_session")
+                        if isinstance(item, Mapping)
+                        else None
+                    )
+                    if isinstance(day_s, str):
+                        fep_non_mature_missing_days.add(day_s)
+                if fep_non_mature_missing_days:
+                    missing_by_module["FEP_BASELINE"] = set(fep_non_mature_missing_days)
+                    fully_complete_biz_days -= fep_non_mature_missing_days
+                elif not bool(fep_scope_check.get("is_complete")):
+                    missing_by_module["FEP_BASELINE"] = {target.isoformat()}
+                    fully_complete_biz_days.discard(target.isoformat())
+            else:
+                module_sessions["FEP_BASELINE"] = []
+                missing_by_module["FEP_BASELINE"] = set()
 
         biz_cov = self._contiguous_coverage(
             eligible, fully_complete_biz_days, anchor_start=biz_anchor, target=target
@@ -3426,7 +3601,13 @@ class DataJobCoordinator:
                     "FEP_BASELINE",
                 }
                 or (
-                    d not in mature_followup_sessions
+                    mod == "FEP_BASELINE"
+                    and d in fep_non_mature_missing_days
+                    and d not in mature_followup_sessions
+                )
+                or (
+                    mod != "FEP_BASELINE"
+                    and d not in mature_followup_sessions
                     and not (mature_forward_sessions and d == target.isoformat())
                 )
             }
@@ -3623,6 +3804,8 @@ class DataJobCoordinator:
             "available_target_sessions": target_sessions,
             "sector_snapshot_pair": sector_pair,
             "running_job": running_job,
+            "source_cache": self.read_source_cache_settings(),
+            "baostock_quota": self._safe_quota_status(),
             "latest_job": recent_all[0] if recent_all else None,
             "latest_initialize_job": recent_init[0] if recent_init else None,
             "latest_daily_job": recent_daily[0] if recent_daily else None,
@@ -5043,6 +5226,36 @@ class DataJobCoordinator:
                         ]
                     )
                 )
+        cache_settings = self.read_source_cache_settings()
+        plan["source_cache"] = cache_settings
+        pending_external_source = any(
+            u.get("stage_code")
+            in {
+                "SOURCE_BAOSTOCK_PRICES",
+                "SOURCE_BAOSTOCK_UNIVERSE",
+                "SOURCE_BAOSTOCK_MARKET_INDICES",
+                "SOURCE_SECTOR_MEMBERS",
+            }
+            and u.get("status") == "NOT_STARTED"
+            for u in plan.get("stage_units", ())
+        )
+        if (
+            pending_external_source
+            and cache_settings.get("source") != "DISABLED_BY_OVERRIDE"
+            and not bool((cache_settings.get("validation") or {}).get("valid"))
+        ):
+            plan["executable"] = False
+            plan["blocked_reasons"] = list(
+                dict.fromkeys(
+                    [
+                        *plan.get("blocked_reasons", ()),
+                        "SOURCE_CACHE_UNAVAILABLE",
+                    ]
+                )
+            )
+            if plan.get("status") in {"READY", "READY_WITH_INCOMPLETE_UNITS"}:
+                plan["status"] = "BLOCKED_SOURCE_CACHE_UNAVAILABLE"
+
         # 最终写入门统一兜底：未获执行授权或存在任何阻断原因时，绝不允许被预览覆盖为可执行
         if not self.execution_authorized:
             plan["executable"] = False
@@ -5587,124 +5800,137 @@ class DataJobCoordinator:
         }
 
     def _execute_job(self, job_id: UUID, plan: Mapping[str, Any]) -> None:
+        from stock_a.sources import local_cache
+
         prepared_reset_inputs = None
+        tracker = local_cache.SourceCacheRunTracker()
+        pg_reused = sum(
+            1
+            for unit in plan.get("stage_units", ())
+            if isinstance(unit, Mapping)
+            and unit.get("status") in {"NO_CHANGE", "ALREADY_COMPLETE"}
+        )
+        tracker.inc("pg_reused_units", pg_reused)
+        with self._live_progress_lock:
+            self._job_trackers[str(job_id)] = tracker
         try:
-            execution_plan = dict(plan)
-            execution_plan["_live_progress_callback"] = lambda patch: (
-                self._set_live_progress(job_id, patch)
-            )
-            self._set_live_progress(
-                job_id,
-                {
-                    "stage_code": "INITIALIZING",
-                    "stage_label": "正在准备执行任务",
-                    "phase": "STARTING",
-                },
-            )
-            if (
-                plan.get("mode") == "INITIALIZE"
-                and plan.get("initialization_mode") == "RESET_ALL_BUSINESS_FACTS"
-            ):
-                progress_job = data_job_pg.read_job(self.config, job_id=job_id)
-                reset_progress = [
-                    item
-                    for item in (progress_job or {}).get("progress", ())
-                    if item.get("stage_code") == "BUSINESS_RESET"
-                ]
-                reset_already_completed = bool(reset_progress) and all(
-                    item.get("status") == "CLEARED" for item in reset_progress
+            with local_cache.bind_source_cache_tracker(tracker):
+                execution_plan = dict(plan)
+                execution_plan["_live_progress_callback"] = lambda patch: (
+                    self._set_live_progress(job_id, patch)
                 )
-                expected_input_fingerprint = (
-                    None
-                    if reset_already_completed
-                    else data_job_pg.read_reset_preflight_fingerprint(
-                        self.config, job_id=job_id
-                    )
+                self._set_live_progress(
+                    job_id,
+                    {
+                        "stage_code": "INITIALIZING",
+                        "stage_label": "正在准备执行任务",
+                        "phase": "STARTING",
+                    },
                 )
-                prepared = _prepare_reset_source_inputs(
-                    self.config,
-                    plan,
-                    job_id=job_id,
-                    expected_preflight_fingerprint=expected_input_fingerprint,
-                    reset_already_completed=reset_already_completed,
-                )
-                prepared_reset_inputs = prepared
-                if not reset_already_completed:
-                    data_job_pg.bind_reset_preflight_fingerprint(
-                        self.config,
-                        job_id=job_id,
-                        fingerprint=prepared["preflight_fingerprint"],
-                    )
-                execution_plan["_prepared_baostock_reset_inputs"] = (
-                    prepared_reset_inputs
-                )
-                execution_plan["_prepared_sector_snapshots"] = prepared[
-                    "sector_snapshots"
-                ]
-                if not reset_already_completed:
-                    reset_units = [
-                        unit
-                        for unit in plan.get("stage_units", ())
-                        if unit.get("stage_code") == "BUSINESS_RESET"
+                if (
+                    plan.get("mode") == "INITIALIZE"
+                    and plan.get("initialization_mode") == "RESET_ALL_BUSINESS_FACTS"
+                ):
+                    progress_job = data_job_pg.read_job(self.config, job_id=job_id)
+                    reset_progress = [
+                        item
+                        for item in (progress_job or {}).get("progress", ())
+                        if item.get("stage_code") == "BUSINESS_RESET"
                     ]
-                    begin_callback = self._begin_units
-                    begin_callback(job_id=job_id, units=reset_units)
-                    preview = plan.get("reset_preview")
-                    if not isinstance(preview, Mapping):
-                        raise DataJobError(
-                            "RESET_PREVIEW_REQUIRED",
-                            "清理前缺少完整业务事实影响预览。",
-                            status=409,
-                        )
-                    expected_counts = {
-                        str(item["table"]): int(item["row_count"])
-                        for item in preview.get("affected_tables", ())
-                    }
-                    reset_result = business_reset_pg.clear_business_facts(
-                        self.config,
-                        job_id=job_id,
-                        expected_preview_fingerprint=str(
-                            preview.get("reset_preview_fingerprint") or ""
-                        ),
-                        expected_table_counts=expected_counts,
-                        target_sessions=tuple(preview.get("target_sessions", ())),
-                        source_modules=tuple(preview.get("source_modules", ())),
-                        history_session_count=int(
-                            preview.get("history_session_count") or 0
-                        ),
-                        module_output_session_counts=preview.get(
-                            "module_output_session_counts", {}
-                        ),
+                    reset_already_completed = bool(reset_progress) and all(
+                        item.get("status") == "CLEARED" for item in reset_progress
                     )
-                    deleted_rows = reset_result.get("deleted_rows_by_table", {})
-                    for unit in reset_units:
-                        data_job_pg.mark_business_reset_progress(
+                    expected_input_fingerprint = (
+                        None
+                        if reset_already_completed
+                        else data_job_pg.read_reset_preflight_fingerprint(
+                            self.config, job_id=job_id
+                        )
+                    )
+                    prepared = _prepare_reset_source_inputs(
+                        self.config,
+                        plan,
+                        job_id=job_id,
+                        expected_preflight_fingerprint=expected_input_fingerprint,
+                        reset_already_completed=reset_already_completed,
+                    )
+                    prepared_reset_inputs = prepared
+                    if not reset_already_completed:
+                        data_job_pg.bind_reset_preflight_fingerprint(
                             self.config,
                             job_id=job_id,
-                            target_session=unit["target_session"],
-                            business_table=unit["business_table"],
-                            deleted_rows=int(
-                                deleted_rows.get(unit["business_table"], 0)
+                            fingerprint=prepared["preflight_fingerprint"],
+                        )
+                    execution_plan["_prepared_baostock_reset_inputs"] = (
+                        prepared_reset_inputs
+                    )
+                    execution_plan["_prepared_sector_snapshots"] = prepared[
+                        "sector_snapshots"
+                    ]
+                    if not reset_already_completed:
+                        reset_units = [
+                            unit
+                            for unit in plan.get("stage_units", ())
+                            if unit.get("stage_code") == "BUSINESS_RESET"
+                        ]
+                        begin_callback = self._begin_units
+                        begin_callback(job_id=job_id, units=reset_units)
+                        preview = plan.get("reset_preview")
+                        if not isinstance(preview, Mapping):
+                            raise DataJobError(
+                                "RESET_PREVIEW_REQUIRED",
+                                "清理前缺少完整业务事实影响预览。",
+                                status=409,
+                            )
+                        expected_counts = {
+                            str(item["table"]): int(item["row_count"])
+                            for item in preview.get("affected_tables", ())
+                        }
+                        reset_result = business_reset_pg.clear_business_facts(
+                            self.config,
+                            job_id=job_id,
+                            expected_preview_fingerprint=str(
+                                preview.get("reset_preview_fingerprint") or ""
+                            ),
+                            expected_table_counts=expected_counts,
+                            target_sessions=tuple(preview.get("target_sessions", ())),
+                            source_modules=tuple(preview.get("source_modules", ())),
+                            history_session_count=int(
+                                preview.get("history_session_count") or 0
+                            ),
+                            module_output_session_counts=preview.get(
+                                "module_output_session_counts", {}
                             ),
                         )
-            if plan.get("operation") in _CLEANUP_OPERATIONS:
-                _execute_derived_cleanup(
+                        deleted_rows = reset_result.get("deleted_rows_by_table", {})
+                        for unit in reset_units:
+                            data_job_pg.mark_business_reset_progress(
+                                self.config,
+                                job_id=job_id,
+                                target_session=unit["target_session"],
+                                business_table=unit["business_table"],
+                                deleted_rows=int(
+                                    deleted_rows.get(unit["business_table"], 0)
+                                ),
+                            )
+                if plan.get("operation") in _CLEANUP_OPERATIONS:
+                    _execute_derived_cleanup(
+                        config=self.config,
+                        job_id=job_id,
+                        plan=plan,
+                        begin_callback=self._begin_units,
+                    )
+                    if plan.get("operation") == "CLEAR_DERIVED":
+                        data_job_pg.finish_job(self.config, job_id=job_id)
+                        return
+                _execute_shared_production_chain(
                     config=self.config,
                     job_id=job_id,
-                    plan=plan,
+                    plan=execution_plan,
+                    progress_callback=self._record_verified_unit,
                     begin_callback=self._begin_units,
                 )
-                if plan.get("operation") == "CLEAR_DERIVED":
-                    data_job_pg.finish_job(self.config, job_id=job_id)
-                    return
-            _execute_shared_production_chain(
-                config=self.config,
-                job_id=job_id,
-                plan=execution_plan,
-                progress_callback=self._record_verified_unit,
-                begin_callback=self._begin_units,
-            )
-            data_job_pg.finish_job(self.config, job_id=job_id)
+                data_job_pg.finish_job(self.config, job_id=job_id)
         except Exception as error:  # noqa: BLE001 - 后台任务必须把任意阶段异常持久化为失败状态。
             error_code = getattr(error, "code", type(error).__name__)
             error_message = str(error)[:1000]
@@ -7016,6 +7242,8 @@ def _persist_sector_membership_stage(
             dict(config),
             validate_only=False,
             on_inserted_in_transaction=_invalidate_tdx_revision_in_tx,
+            observation_day=tdx_target_day.isoformat(),
+            bypass_cache=(plan.get("operation") == "RECOMPUTE"),
         )
     elif isinstance(prepared_snapshots, Mapping) and isinstance(
         prepared_snapshots.get("reuse_existing_snapshot_ids"), Mapping
@@ -7278,11 +7506,18 @@ def _baostock_universe_from_identity(
     basic = calls.get("stock_basic") if isinstance(calls, Mapping) else None
     all_stock = calls.get("all_stock") if isinstance(calls, Mapping) else None
     target_list = all_stock.get(target_text) if isinstance(all_stock, Mapping) else None
+    session_ok = (
+        identity.get("from_local_cache") is True
+        and identity.get("login_attempted") is False
+        and int(identity.get("query_calls") or 0) == 0
+    ) or (
+        identity.get("login_attempted") is True
+        and identity.get("logout_attempted") is True
+        and identity.get("logout_error_code") == "0"
+    )
     if (
         identity.get("status") != "RESPONSE_RECEIVED"
-        or identity.get("login_attempted") is not True
-        or identity.get("logout_attempted") is not True
-        or identity.get("logout_error_code") != "0"
+        or not session_ok
         or not isinstance(basic, Mapping)
         or basic.get("status") != "RESPONSE_RECEIVED"
         or basic.get("complete") is not True
@@ -8295,6 +8530,7 @@ def _execute_baostock_universe_stage(
             config=config,
             transport=transport,
             enforce_quota=True,
+            bypass_cache=(plan.get("operation") == "RECOMPUTE"),
         )
         if (
             not basic_res.get("complete")
@@ -8441,6 +8677,7 @@ def _execute_baostock_universe_stage(
         config=config,
         transport=transport,
         enforce_quota=True,
+        bypass_cache=(plan.get("operation") == "RECOMPUTE"),
     )
     if not dir_res.get("complete") or dir_res.get("status") != "RESPONSE_RECEIVED":
         raise DataJobError(
@@ -8649,6 +8886,7 @@ def _execute_baostock_market_indices_stage(
         config=config,
         transport=transport,
         enforce_quota=True,
+        bypass_cache=(plan.get("operation") == "RECOMPUTE"),
     )
     if not idx_res.get("complete") or idx_res.get("status") != "RESPONSE_RECEIVED":
         raise DataJobError(
@@ -9018,7 +9256,10 @@ def _execute_baostock_source_stage(
             (target_text,),
             timeout_seconds=query_timeout,
             max_total_seconds=float(budget["max_identity_total_seconds"]),
+            transport=plan.get("_baostock_transport"),
             config=config,
+            enforce_quota=True,
+            bypass_cache=(plan.get("operation") == "RECOMPUTE"),
         )
         resolved = _baostock_universe_from_identity(identity, sessions)
         universe = resolved["source_symbols"]
@@ -9573,9 +9814,12 @@ def _execute_baostock_source_stage(
                     max_retry_attempts=retry_attempts,
                     retry_backoff_seconds=backoff,
                     coordinates=(coordinate,),
+                    transport=plan.get("_baostock_transport"),
                     request_attempt_offsets=request_attempt_offsets,
                     config=config,
                     progress_callback=_on_fetch_progress,
+                    enforce_quota=True,
+                    bypass_cache=explicit_recompute,
                 )
             if callable(plan.get("_live_progress_callback")):
                 plan["_live_progress_callback"](
@@ -9937,6 +10181,7 @@ def _execute_shared_production_chain_impl(
         prepared_sector_snapshots is None
         and plan.get("mode") == "INITIALIZE"
         and plan.get("initialization_mode") == "REUSE_RAW"
+        and int(plan.get("history_session_count") or 0) == 0
     ):
         snapshot_pair = plan.get("sector_snapshot_pair")
         snapshot_ids = (
@@ -12200,13 +12445,14 @@ def _execute_shared_production_chain_impl(
 
     _qfq_cap_cache: dict[str, int] = {}
 
-    def _day_qfq_capture(day_key: str) -> int:
-        if day_key in _qfq_cap_cache:
-            return _qfq_cap_cache[day_key]
+    def _day_qfq_capture(day_key: str | date) -> int:
+        day_key_str = day_key.isoformat() if isinstance(day_key, date) else str(day_key)
+        if day_key_str in _qfq_cap_cache:
+            return _qfq_cap_cache[day_key_str]
         cap_by_day = plan.get("endpoint_capture_ids_by_session")
-        if isinstance(cap_by_day, Mapping) and day_key in cap_by_day:
-            val = int(cap_by_day[day_key])
-            _qfq_cap_cache[day_key] = val
+        if isinstance(cap_by_day, Mapping) and day_key_str in cap_by_day:
+            val = int(cap_by_day[day_key_str])
+            _qfq_cap_cache[day_key_str] = val
             return val
         from stock_a.storage.postgres import baostock_price_facts
 
@@ -12222,8 +12468,8 @@ def _execute_shared_production_chain_impl(
                 _qfq_cap_cache[str(item.get("session_date"))] = int(
                     item["source_capture_id"]
                 )
-        if day_key in _qfq_cap_cache:
-            return _qfq_cap_cache[day_key]
+        if day_key_str in _qfq_cap_cache:
+            return _qfq_cap_cache[day_key_str]
         return source_capture_id
 
     def _day_sector_snapshots(day_key: str) -> dict[str, int]:
@@ -13561,12 +13807,13 @@ def _execute_shared_production_chain_impl(
                 ]
                 total_inserted = 0
                 expected_fp_rows = 0
+                day_cap = _day_qfq_capture(day_text)
                 for h in due_horizons:
                     res = persist_source_t1_forward_from_saved(
                         config,
                         target_session=day,
                         research_cutoff=cutoff,
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_cap,
                         horizon=h,
                     )
                     total_inserted += int(res.get("inserted_paths", 0) or 0)
@@ -13576,7 +13823,7 @@ def _execute_shared_production_chain_impl(
                         config,
                         business_table=unit["business_table"],
                         target_session=day,
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_cap,
                         calendar_revision=cal_revision,
                         research_cutoff=cutoff,
                     )
@@ -13591,7 +13838,7 @@ def _execute_shared_production_chain_impl(
                         stage_code="FORWARD_PATH",
                         target_session=day,
                         business_table=unit["business_table"],
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_cap,
                         profile_history_session_count=None,
                         d1_history_session_count=None,
                         expected_rows=expected_fp_rows,
@@ -13636,11 +13883,12 @@ def _execute_shared_production_chain_impl(
             try:
                 from stock_a.application.source_cohort_stats import _COHORT_RULE_IDS
 
+                day_cap = _day_qfq_capture(day_text)
                 res = persist_cohort_stats(
                     config,
                     target=day,
                     research_cutoff=cutoff,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=day_cap,
                     expected_rules=_COHORT_RULE_IDS,
                 )
                 expected_cs_rows = len(_COHORT_RULE_IDS) * 5 * 6
@@ -13649,7 +13897,7 @@ def _execute_shared_production_chain_impl(
                         config,
                         business_table=unit["business_table"],
                         target_session=day,
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_cap,
                         calendar_revision=cal_revision,
                         research_cutoff=cutoff,
                     )
@@ -13667,7 +13915,7 @@ def _execute_shared_production_chain_impl(
                         stage_code="COHORT_STATS",
                         target_session=day,
                         business_table=unit["business_table"],
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_cap,
                         profile_history_session_count=None,
                         d1_history_session_count=None,
                         expected_rows=expected_cs_rows,
