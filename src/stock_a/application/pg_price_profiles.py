@@ -555,6 +555,23 @@ def run_source_symbol_price_profile(
             directory_capture_id=cross_section_universe_capture_id,
             research_eligible_only=False,
         )
+        effective_universe_capture_id = cross_section_universe_capture_id
+        if (
+            target_universe.get("status") != "AVAILABLE"
+            and cross_section_universe_capture_id is not None
+        ):
+            # 跨日增量日更补算历史日时，该日名录可能由更早合法捕获写入，按单日唯一有效名录回退解析
+            target_universe = resolve_date_effective_universe(
+                config,
+                session_date=target_session,
+                directory_capture_id=None,
+                research_eligible_only=False,
+            )
+            effective_universe_capture_id = (
+                target_universe.get("directory_capture_id")
+                if target_universe.get("status") == "AVAILABLE"
+                else None
+            )
         if target_universe.get("status") != "AVAILABLE":
             raise PgPriceProfileError(
                 "PROFILE_TARGET_UNIVERSE_UNAVAILABLE",
@@ -575,10 +592,10 @@ def run_source_symbol_price_profile(
             config,
             target_session=target_session,
             price_capture_id=None,
-            universe_capture_id=cross_section_universe_capture_id,
+            universe_capture_id=effective_universe_capture_id,
             calendar_revision=calendar_revision,
         )
-        explicit_cross_section_scope = cross_section_universe_capture_id is not None
+        explicit_cross_section_scope = effective_universe_capture_id is not None
         if cross_section_bundle.get("status") == "INCOMPLETE":
             raise PgPriceProfileError(
                 "PROFILE_CROSS_SECTION_SCOPE_AMBIGUOUS_OR_INCOMPLETE",

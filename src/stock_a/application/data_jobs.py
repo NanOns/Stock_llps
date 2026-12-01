@@ -657,17 +657,10 @@ def _request_fields(body: Any) -> dict[str, Any]:
                 "基础数据会话数与系统业务数据会话数不能同时为0。",
             )
         if operation in _CLEANUP_OPERATIONS:
-            if business_output_session_count <= 0:
-                raise DataJobError(
-                    "DATA_JOB_CLEANUP_SCOPE_INVALID",
-                    "清理系统业务数据时，系统业务数据会话数必须大于0。",
-                )
-            selections = {
-                "source": [],
-                "base": list(_ALL_BASE_MODULES),
-                "research": list(_ALL_RESEARCH_MODULES),
-            }
-            history_count = 0
+            raise DataJobError(
+                "DATA_JOB_CLEANUP_SCOPE_INVALID",
+                "普通初始化菜单不支持批量清除系统业务数据；请使用“重新计算系统业务数据”或内部单模块精确维护接口。",
+            )
         elif operation == "RECOMPUTE":
             if business_output_session_count <= 0:
                 raise DataJobError(
@@ -1380,6 +1373,19 @@ def build_data_job_plan(
                         no_change_plan["stage_units"] = []
                         no_change_plan["planned_unit_count"] = 0
                         return no_change_plan
+                    if scope_kind == "MATURATION_CHECK_UNAVAILABLE":
+                        blocked = _blocked_plan(
+                            mode,
+                            cutoff,
+                            raw_coverage,
+                            "BLOCKED_INPUT_UNAVAILABLE",
+                            ["MATURATION_SCOPE_CHECK_UNAVAILABLE"],
+                            target_session=target.isoformat(),
+                            calendar_id=calendar_id,
+                            calendar_revision=calendar_revision,
+                        )
+                        blocked["daily_scope_summary"] = dict(auto_daily_scope)
+                        return blocked
 
     use_auto_daily = (
         mode == "MANUAL_DAILY"
@@ -2180,26 +2186,25 @@ def build_data_job_plan(
                 price_coordinates=price_coordinates,
             )
     if "TDX_SECTOR_MEMBERS" in selected_source_modules:
-        for table in _STAGE_TABLES["SOURCE_SECTOR_MEMBERS"]:
-            _unit(
-                units,
-                stage="SOURCE_SECTOR_MEMBERS",
-                target_session=target,
-                business_table=table,
-            )
+        if not use_auto_daily or bool(
+            isinstance(auto_daily_scope, Mapping)
+            and auto_daily_scope.get("tdx_needed", True)
+        ):
+            for table in _STAGE_TABLES["SOURCE_SECTOR_MEMBERS"]:
+                _unit(
+                    units,
+                    stage="SOURCE_SECTOR_MEMBERS",
+                    target_session=target,
+                    business_table=table,
+                )
     if "BAOSTOCK_UNIVERSE" in selected_source_modules:
-        _unit(
-            units,
-            stage="SOURCE_BAOSTOCK_UNIVERSE",
-            target_session=target,
-            business_table="stock.source_baostock_stock_basic",
-        )
+        basic_unit_needed = True
         if use_auto_daily and isinstance(auto_daily_scope, Mapping):
-            auto_univ = tuple(
+            basic_unit_needed = bool(auto_daily_scope.get("basic_needed", False))
+            universe_output_sessions = tuple(
                 date.fromisoformat(d) if isinstance(d, str) else d
                 for d in auto_daily_scope.get("universe_sessions", ())
             )
-            universe_output_sessions = auto_univ or (target,)
         elif raw_window:
             universe_output_sessions = tuple(raw_window)
         elif mode == "INITIALIZE":
@@ -2212,6 +2217,13 @@ def build_data_job_plan(
             universe_output_sessions = tuple(
                 recent_official_sessions(eligible, through=target, count=univ_count)
             )
+        if basic_unit_needed:
+            _unit(
+                units,
+                stage="SOURCE_BAOSTOCK_UNIVERSE",
+                target_session=target,
+                business_table="stock.source_baostock_stock_basic",
+            )
         for day in universe_output_sessions:
             _unit(
                 units,
@@ -2222,13 +2234,27 @@ def build_data_job_plan(
     else:
         universe_output_sessions = ()
     if "BAOSTOCK_MARKET_INDICES" in selected_source_modules:
-        for table in _STAGE_TABLES["SOURCE_BAOSTOCK_MARKET_INDICES"]:
-            _unit(
-                units,
-                stage="SOURCE_BAOSTOCK_MARKET_INDICES",
-                target_session=target,
-                business_table=table,
+        if use_auto_daily and isinstance(auto_daily_scope, Mapping):
+            index_output_sessions = tuple(
+                date.fromisoformat(d) if isinstance(d, str) else d
+                for d in auto_daily_scope.get("index_sessions", ())
             )
+        elif raw_window:
+            index_output_sessions = tuple(raw_window)
+        elif mode == "INITIALIZE":
+            index_output_sessions = tuple(windows["raw"])
+        else:
+            index_output_sessions = (target,)
+        if not use_auto_daily or index_output_sessions:
+            for table in _STAGE_TABLES["SOURCE_BAOSTOCK_MARKET_INDICES"]:
+                _unit(
+                    units,
+                    stage="SOURCE_BAOSTOCK_MARKET_INDICES",
+                    target_session=target,
+                    business_table=table,
+                )
+    else:
+        index_output_sessions = ()
     for day in module_output_sessions.get("PRICE_LIMITS", ()):
         _unit(
             units,
@@ -2691,7 +2717,26 @@ def build_data_job_plan(
                 else {}
             ),
             **(
-                {"TDX_SECTOR_MEMBERS": [target.isoformat()]}
+                {
+                    "BAOSTOCK_MARKET_INDICES": [
+                        day.isoformat() for day in index_output_sessions
+                    ]
+                }
+                if "BAOSTOCK_MARKET_INDICES" in selected_source_modules
+                else {}
+            ),
+            **(
+                {
+                    "TDX_SECTOR_MEMBERS": (
+                        [target.isoformat()]
+                        if not use_auto_daily
+                        or bool(
+                            isinstance(auto_daily_scope, Mapping)
+                            and auto_daily_scope.get("tdx_needed", True)
+                        )
+                        else []
+                    )
+                }
                 if "TDX_SECTOR_MEMBERS" in selected_source_modules
                 else {}
             ),
@@ -2843,6 +2888,32 @@ def _job_request_key(plan: Mapping[str, Any]) -> str:
         if isinstance(raw_snapshots, Mapping)
         else None
     )
+    raw_mod_sessions = plan.get("module_output_sessions")
+    canonical_mod_sessions = (
+        {
+            str(mod): sorted(
+                d.isoformat() if isinstance(d, date) else str(d) for d in (days or ())
+            )
+            for mod, days in sorted(raw_mod_sessions.items())
+        }
+        if isinstance(raw_mod_sessions, Mapping)
+        else None
+    )
+    canonical_stage_unit_keys = sorted(
+        {
+            (
+                str(unit.get("stage_code") or ""),
+                (
+                    unit["target_session"].isoformat()
+                    if isinstance(unit.get("target_session"), date)
+                    else str(unit.get("target_session") or "")
+                ),
+                str(unit.get("business_table") or ""),
+            )
+            for unit in plan.get("stage_units", ())
+            if isinstance(unit, Mapping)
+        }
+    )
     identity = {
         "mode": plan["mode"],
         "target_session": plan["target_session"],
@@ -2856,6 +2927,12 @@ def _job_request_key(plan: Mapping[str, Any]) -> str:
         "research_cutoff": plan["research_cutoff"],
         "selected_modules": plan.get("selected_modules", []),
         "module_output_session_counts": plan.get("module_output_session_counts", {}),
+        "baostock_price_output_sessions": sorted(
+            d.isoformat() if isinstance(d, date) else str(d)
+            for d in (plan.get("baostock_price_output_sessions") or ())
+        ),
+        "module_output_sessions": canonical_mod_sessions,
+        "stage_unit_keys": canonical_stage_unit_keys,
         "observation_rule_ids": _canonical_observation_rule_ids(plan),
         "formal_cohort_rule_ids": _canonical_formal_cohort_rule_ids(plan),
         "replace_known_incomplete_observation_successors": bool(
@@ -2993,7 +3070,7 @@ class DataJobCoordinator:
         official_sessions: Sequence[date],
         target: date,
     ) -> dict[str, Any]:
-        """基于官方日历、真实坐标覆盖、模块完成水位与到期后继，自动求取日更范围。"""
+        """基于官方日历、合法初始化请求范围、各独立来源覆盖、模块完成水位与到期后继，自动求取日更范围。"""
         eligible = [d for d in official_sessions if d <= target]
         if not eligible:
             return {
@@ -3009,16 +3086,19 @@ class DataJobCoordinator:
             for sess, coords in capture_versions.items()
             if "RAW_UNADJUSTED" in coords and "FORWARD_ADJUSTED" in coords
         }
+        any_price_days = {
+            sess
+            for sess, coords in capture_versions.items()
+            if "RAW_UNADJUSTED" in coords or "FORWARD_ADJUSTED" in coords
+        }
         watermarks = data_job_pg.read_module_completion_watermarks(
             self.config, cutoff=self.research_cutoff
         )
         completed_by_mod = watermarks.get("completed_sessions_by_module", {})
-        cov_completed_by_mod = coverage.get("module_completed_sessions", {})
 
+        # 仅以实时 PG 实测完成水位为准，避免旧 coverage 快照掩盖真实缺口
         def _mod_done(mod_key: str) -> set[str]:
-            s = set(completed_by_mod.get(mod_key, ()))
-            s.update(cov_completed_by_mod.get(mod_key, ()))
-            return s
+            return set(completed_by_mod.get(mod_key, ()))
 
         core_done = _mod_done("CORE_PROFILE")
         d0_done = _mod_done("D0")
@@ -3026,7 +3106,62 @@ class DataJobCoordinator:
         for mod in (*_ALL_BASE_MODULES, *_ALL_RESEARCH_MODULES):
             all_biz_done_union.update(_mod_done(mod))
 
-        if not complete_price_days and not all_biz_done_union:
+        # 复用现役 stock.data_jobs 中的合法初始化请求范围，确保已知请求首日未完成但后日完成时不被排除
+        req_base_anchors: list[date] = []
+        req_biz_anchors: list[date] = []
+        recent_init_jobs = data_job_pg.read_recent_jobs(
+            self.config, limit=20, mode="INITIALIZE"
+        )
+        for init_job in recent_init_jobs:
+            if not isinstance(init_job, Mapping):
+                continue
+            if init_job.get("operation") in _CLEANUP_OPERATIONS:
+                continue
+            raw_t = init_job.get("target_session")
+            job_target = (
+                raw_t
+                if isinstance(raw_t, date)
+                else (date.fromisoformat(str(raw_t)) if raw_t else None)
+            )
+            if job_target is None or job_target > target:
+                continue
+            eligible_to_job = [d for d in eligible if d <= job_target]
+            if not eligible_to_job:
+                continue
+            sel_mods = list(init_job.get("selected_modules") or ())
+            mod_cnts = list(init_job.get("module_output_session_counts") or ())
+            if "BAOSTOCK_PRICES" in sel_mods:
+                hist_cnt = int(init_job.get("history_session_count") or 0)
+                if hist_cnt > 0:
+                    req_base_anchors.append(
+                        eligible_to_job[-min(len(eligible_to_job), hist_cnt)]
+                    )
+            biz_cnts = [
+                int(mod_cnts[idx])
+                for idx, mod in enumerate(sel_mods)
+                if mod not in _ALL_SOURCE_MODULES
+                and idx < len(mod_cnts)
+                and isinstance(mod_cnts[idx], int)
+                and mod_cnts[idx] > 0
+            ]
+            if biz_cnts:
+                biz_span = max(biz_cnts)
+                req_biz_anchors.append(
+                    eligible_to_job[-min(len(eligible_to_job), biz_span)]
+                )
+
+        base_anchor_candidates: list[date] = list(req_base_anchors)
+        for s in any_price_days:
+            d = date.fromisoformat(s)
+            if d <= target:
+                base_anchor_candidates.append(d)
+        biz_anchor_candidates_dates: list[date] = list(req_biz_anchors)
+        for s in core_done or d0_done or all_biz_done_union:
+            d = date.fromisoformat(s)
+            if d <= target:
+                biz_anchor_candidates_dates.append(d)
+
+        if not base_anchor_candidates and not biz_anchor_candidates_dates:
             return {
                 "kind": "NOT_INITIALIZED",
                 "target_session": target.isoformat(),
@@ -3039,29 +3174,10 @@ class DataJobCoordinator:
                 "reason": "尚未完成数据初始化；请先在“数据初始化”菜单完成基础与业务数据初始化。",
             }
 
-        # 基础数据锚点：取已存完整双坐标价格的最早日期（在截止内）
-        base_anchor = (
-            min(
-                date.fromisoformat(s)
-                for s in complete_price_days
-                if date.fromisoformat(s) <= target
-            )
-            if complete_price_days
-            else None
-        )
-        # 业务数据锚点：优先取最近一次非空已完成业务的锚点或最早已完成业务日（不扩展到200日基础窗口）
-        biz_anchor_candidates = core_done or d0_done or all_biz_done_union
+        base_anchor = min(base_anchor_candidates) if base_anchor_candidates else None
         biz_anchor = (
-            min(
-                date.fromisoformat(s)
-                for s in biz_anchor_candidates
-                if date.fromisoformat(s) <= target
-            )
-            if biz_anchor_candidates
-            else None
+            min(biz_anchor_candidates_dates) if biz_anchor_candidates_dates else None
         )
-
-        # 若仅有基础数据但从未计算任何业务数据，视为尚未完成系统业务初始化
         if biz_anchor is None:
             return {
                 "kind": "NOT_INITIALIZED",
@@ -3077,11 +3193,23 @@ class DataJobCoordinator:
                 ),
                 "reason": "当前仅存在基础行情数据，尚未初始化系统业务数据；请先在“数据初始化”菜单初始化系统业务数据。",
             }
+        if base_anchor is None:
+            base_anchor = biz_anchor
 
-        base_cov = self._contiguous_coverage(
-            eligible, complete_price_days, anchor_start=base_anchor, target=target
+        base_expected_days = [d for d in eligible if base_anchor <= d <= target]
+        px_window_check = _check_baostock_prices_window_complete(
+            self.config,
+            sessions=base_expected_days,
+            cutoff=self.research_cutoff,
         )
-        # 检查核心业务在 [biz_anchor, target] 内的逐模块缺口
+        verified_price_days = {
+            iso
+            for iso, ok in px_window_check.get("session_complete_by_day", {}).items()
+            if ok
+        }
+        base_cov = self._contiguous_coverage(
+            eligible, verified_price_days, anchor_start=base_anchor, target=target
+        )
         biz_expected_days = [d for d in eligible if biz_anchor <= d <= target]
         biz_expected_isos = [d.isoformat() for d in biz_expected_days]
 
@@ -3090,59 +3218,57 @@ class DataJobCoordinator:
         fully_complete_biz_days = set(biz_expected_isos)
         for mod in (*_ALL_BASE_MODULES, *_ALL_RESEARCH_MODULES):
             done_set = _mod_done(mod)
-            if mod == "FORWARD_PATH":
-                # 最新一天 T+1 未到期，不视作缺口
+            if mod in {"FORWARD_PATH", "SECTOR_FOLLOWUP", "FORMAL_STRUCTURE_EVENTS"}:
                 expected_for_mod = {
                     d.isoformat()
                     for idx, d in enumerate(eligible)
                     if biz_anchor <= d <= target and idx + 1 < len(eligible)
                 }
-            elif mod == "SECTOR_FOLLOWUP":
-                expected_for_mod = {
-                    d.isoformat()
-                    for idx, d in enumerate(eligible)
-                    if biz_anchor <= d <= target and idx + 1 < len(eligible)
-                }
-            elif mod == "FORMAL_STRUCTURE_EVENTS":
-                expected_for_mod = {
-                    d.isoformat()
-                    for idx, d in enumerate(eligible)
-                    if biz_anchor <= d <= target and idx + 1 < len(eligible)
-                }
+            elif mod in {"FEP_BASELINE", "COHORT_STATS"}:
+                # FEP_BASELINE 与 COHORT_STATS 均按截止日 target 汇总已登记样本，仅需核对最新目标日
+                expected_for_mod = {target.isoformat()}
             else:
                 expected_for_mod = set(biz_expected_isos)
             mod_missing = expected_for_mod - done_set
             missing_by_module[mod] = mod_missing
             fully_complete_biz_days -= mod_missing
 
-        # 若基础数据有缺失日（含中间洞或尾部新增日），这些日及其直接后继的业务模块也需要联动补齐
+        # 独立检查各必需来源（价格双坐标、基本资料/名称、逐日名录、启用指数、TDX 行业/GN 快照）
         missing_base_days = set(base_cov["missing_sessions"])
-        univ_done = _mod_done("BAOSTOCK_UNIVERSE")
-        idx_done = _mod_done("BAOSTOCK_MARKET_INDICES")
-        missing_univ_days = {
-            d.isoformat()
-            for d in eligible
-            if (base_anchor or biz_anchor) <= d <= target
-            and d.isoformat() not in univ_done
-        }
-        # 仅在尾部新增日或存在价格缺口时补名录；避免无故拉取历史名录
+        univ_check = _check_baostock_universe_complete(
+            self.config,
+            sessions=base_expected_days,
+            cutoff=self.research_cutoff,
+        )
         needed_univ_days = sorted(
-            missing_base_days | (missing_univ_days & set(biz_expected_isos))
+            d.isoformat()
+            for d in base_expected_days
+            if not univ_check.get("directory_complete_by_day", {}).get(
+                d.isoformat(), False
+            )
+        )
+        basic_needed = (not bool(univ_check.get("basic_complete"))) or (
+            not bool(univ_check.get("display_names_complete"))
+        )
+        missing_index_days = [
+            d.isoformat()
+            for d in _missing_baostock_market_index_sessions(
+                self.config, sessions=base_expected_days
+            )
+        ]
+        from stock_a.application.source_sector_pulse import (
+            resolve_source_sector_snapshot_pair,
         )
 
-        # 任何基础价格缺失日都必须进入业务待补集合（如果在 biz_anchor 之后）
+        tdx_pair = resolve_source_sector_snapshot_pair(self.config)
+        tdx_needed = tdx_pair.get("status") != "AVAILABLE"
+
         biz_missing_from_base = {
             d for d in missing_base_days if d >= biz_anchor.isoformat()
         }
-        # 如果某个中间日 d 缺失（基础或业务），其后相邻日涉及跨日对比（D0/SECTOR_TRANSITION/RPS/状态递推）的模块也纳入联动
-        union_biz_missing: set[str] = set(biz_missing_from_base)
-        for mod_missing in missing_by_module.values():
-            union_biz_missing.update(mod_missing)
-
         eligible_iso_list = [d.isoformat() for d in eligible]
         eligible_pos = {iso: i for i, iso in enumerate(eligible_iso_list)}
 
-        # 对于状态化/跨日模块，若缺失日为 d_k，纳入 d_k..target 中的受影响后继（仅针对真正缺失或相邻依赖）
         stateful_modules = {
             "LIMIT_UP_LADDER",
             "D2_LIFECYCLE",
@@ -3172,8 +3298,11 @@ class DataJobCoordinator:
                         mod_days.add(iso)
             module_sessions[mod] = sorted(mod_days)
 
-        # 检查已登记旧 T0 刚到期的后继（FORMAL_BENCHMARK_M5 / FORMAL_STRUCTURE_EVENTS / FORWARD_PATH / SECTOR_FOLLOWUP）
+        # 检查已登记旧 T0 刚到期的后继（严禁吞异常假报 NO_CHANGE）
         mature_followup_sessions: set[str] = set()
+        mature_forward_sessions: set[str] = set()
+        maturation_check_unavailable = False
+        maturation_check_error: str | None = None
         try:
             r05_scope = data_job_pg.read_formal_maturation_work_scope(
                 self.config,
@@ -3181,7 +3310,12 @@ class DataJobCoordinator:
                 official_sessions=tuple(eligible),
                 target_sessions=tuple(biz_expected_days),
             )
-            if r05_scope.get("status") == "AVAILABLE":
+            if r05_scope.get("status") != "AVAILABLE":
+                maturation_check_unavailable = True
+                maturation_check_error = (
+                    f"正式成熟范围检查不可用: {r05_scope.get('status')}"
+                )
+            else:
                 for mod_key, field_name in (
                     ("FORMAL_BENCHMARK_M5", "formal_benchmark_m5_work_sessions"),
                     (
@@ -3199,8 +3333,9 @@ class DataJobCoordinator:
                         module_sessions[mod_key] = sorted(
                             set(module_sessions.get(mod_key, ())) | work_days
                         )
-        except Exception:  # noqa: BLE001 - 上游成熟范围不可用时交由常规缺口处理
-            pass
+        except Exception as error:  # noqa: BLE001
+            maturation_check_unavailable = True
+            maturation_check_error = f"正式成熟范围检查异常: {error}"
 
         # 检查 FORWARD_PATH 已存在但有新到期 horizon 的旧日
         for d in biz_expected_days:
@@ -3208,19 +3343,74 @@ class DataJobCoordinator:
             due_h = tuple(
                 h for h in (1, 3, 5, 10, 20) if idx >= 0 and idx + h < len(eligible)
             )
-            if due_h and not data_job_pg.read_forward_path_due_complete(
-                self.config, target_session=d, due_horizons=due_h
-            ):
-                mature_followup_sessions.add(d.isoformat())
-                module_sessions["FORWARD_PATH"] = sorted(
-                    set(module_sessions.get("FORWARD_PATH", ())) | {d.isoformat()}
-                )
+            if due_h:
+                try:
+                    fp_complete = data_job_pg.read_forward_path_due_complete(
+                        self.config, target_session=d, due_horizons=due_h
+                    )
+                except Exception as error:  # noqa: BLE001
+                    maturation_check_unavailable = True
+                    maturation_check_error = (
+                        maturation_check_error or f"Forward到期检查异常: {error}"
+                    )
+                    fp_complete = False
+                if not fp_complete:
+                    mature_followup_sessions.add(d.isoformat())
+                    mature_forward_sessions.add(d.isoformat())
+                    module_sessions["FORWARD_PATH"] = sorted(
+                        set(module_sessions.get("FORWARD_PATH", ())) | {d.isoformat()}
+                    )
+                elif d.isoformat() not in biz_missing_from_base:
+                    module_sessions["FORWARD_PATH"] = [
+                        x
+                        for x in module_sessions.get("FORWARD_PATH", ())
+                        if x != d.isoformat()
+                    ]
+                    missing_by_module.get("FORWARD_PATH", set()).discard(d.isoformat())
+                # 同步检查 SECTOR_FOLLOWUP 真实到期目标日
+                due_target_dates = tuple(eligible[idx + h] for h in due_h)
+                try:
+                    sf_complete = data_job_pg.read_sector_followup_due_complete(
+                        self.config,
+                        t0_session=d,
+                        due_target_sessions=due_target_dates,
+                    )
+                except Exception as error:  # noqa: BLE001
+                    maturation_check_unavailable = True
+                    maturation_check_error = (
+                        maturation_check_error or f"板块跟踪到期检查异常: {error}"
+                    )
+                    sf_complete = False
+                if not sf_complete:
+                    mature_followup_sessions.add(d.isoformat())
+                    module_sessions["SECTOR_FOLLOWUP"] = sorted(
+                        set(module_sessions.get("SECTOR_FOLLOWUP", ()))
+                        | {d.isoformat()}
+                    )
+                elif d.isoformat() not in biz_missing_from_base:
+                    module_sessions["SECTOR_FOLLOWUP"] = [
+                        x
+                        for x in module_sessions.get("SECTOR_FOLLOWUP", ())
+                        if x != d.isoformat()
+                    ]
+                    missing_by_module.get("SECTOR_FOLLOWUP", set()).discard(
+                        d.isoformat()
+                    )
+
+        # 当旧 T0 的 Forward 路径有新到期补算时，联动更新最新 target 日受影响的 Cohort/FEP 统计
+        if mature_forward_sessions:
+            target_iso = target.isoformat()
+            module_sessions["COHORT_STATS"] = sorted(
+                set(module_sessions.get("COHORT_STATS", ())) | {target_iso}
+            )
+            module_sessions["FEP_BASELINE"] = sorted(
+                set(module_sessions.get("FEP_BASELINE", ())) | {target_iso}
+            )
 
         biz_cov = self._contiguous_coverage(
             eligible, fully_complete_biz_days, anchor_start=biz_anchor, target=target
         )
         all_pending_biz = sorted({d for days in module_sessions.values() for d in days})
-        # 常规业务缺口日（不含仅因旧 T0 刚到期而触发的后继更新日）
         non_mature_pending_biz = sorted(
             {
                 d
@@ -3232,20 +3422,26 @@ class DataJobCoordinator:
                     "SECTOR_FOLLOWUP",
                     "FORMAL_BENCHMARK_M5",
                     "FORMAL_STRUCTURE_EVENTS",
+                    "COHORT_STATS",
+                    "FEP_BASELINE",
                 }
-                or d not in mature_followup_sessions
+                or (
+                    d not in mature_followup_sessions
+                    and not (mature_forward_sessions and d == target.isoformat())
+                )
             }
         )
         all_pending_base = sorted(missing_base_days)
-        idx_needed = target.isoformat() not in idx_done and bool(
-            all_pending_base or all_pending_biz
-        )
 
-        if (
+        if maturation_check_unavailable:
+            kind = "MATURATION_CHECK_UNAVAILABLE"
+        elif (
             not all_pending_base
             and not all_pending_biz
             and not needed_univ_days
-            and not idx_needed
+            and not basic_needed
+            and not missing_index_days
+            and not tdx_needed
         ):
             kind = "NO_CHANGE"
         elif (
@@ -3253,6 +3449,8 @@ class DataJobCoordinator:
             or len(biz_cov["internal_gap_sessions"]) > 0
             or len(all_pending_base) > 1
             or len(non_mature_pending_biz) > 1
+            or any(d < target.isoformat() for d in needed_univ_days)
+            or any(d < target.isoformat() for d in missing_index_days)
         ):
             kind = "GAP_BACKFILL"
         else:
@@ -3265,6 +3463,11 @@ class DataJobCoordinator:
             "business_coverage": biz_cov,
             "baostock_price_sessions": all_pending_base,
             "universe_sessions": needed_univ_days,
+            "basic_needed": basic_needed,
+            "index_sessions": missing_index_days,
+            "tdx_needed": tdx_needed,
+            "maturation_check_unavailable": maturation_check_unavailable,
+            "maturation_check_error": maturation_check_error,
             "missing_business_sessions": all_pending_biz,
             "internal_gap_sessions": sorted(
                 set(base_cov["internal_gap_sessions"])
@@ -4425,8 +4628,10 @@ class DataJobCoordinator:
                 and u.get("status") == "NOT_STARTED"
             ]
             if idx_units:
-                idx_sessions = _resolve_authorized_source_window(plan)
-                if _check_baostock_market_indices_complete(
+                idx_sessions = _resolve_authorized_source_window(
+                    plan, module_code="BAOSTOCK_MARKET_INDICES"
+                )
+                if idx_sessions and _check_baostock_market_indices_complete(
                     self.config, sessions=idx_sessions
                 ):
                     for u in idx_units:
@@ -4445,9 +4650,12 @@ class DataJobCoordinator:
                 dir_sessions = _resolve_authorized_source_window(
                     plan, module_code="BAOSTOCK_UNIVERSE"
                 )
+                check_dir_sessions = dir_sessions or (
+                    date.fromisoformat(plan["target_session"]),
+                )
                 univ_status = _check_baostock_universe_complete(
                     self.config,
-                    sessions=dir_sessions,
+                    sessions=check_dir_sessions,
                     cutoff=date.fromisoformat(plan["research_cutoff"]),
                 )
                 dir_complete_by_day = univ_status.get("directory_complete_by_day", {})
@@ -4500,18 +4708,30 @@ class DataJobCoordinator:
                 and u.get("status") == "NOT_STARTED"
             ]
             if price_units:
-                raw_days_needed = tuple(
+                price_days_needed = tuple(
                     date.fromisoformat(d) if isinstance(d, str) else d
-                    for d in plan.get("raw_history_sessions", ())
+                    for d in (
+                        plan.get("baostock_price_output_sessions")
+                        if plan.get("baostock_price_output_sessions") is not None
+                        else plan.get("raw_history_sessions", ())
+                    )
                 )
-                px_check = _check_baostock_prices_window_complete(
-                    self.config,
-                    sessions=raw_days_needed,
-                    cutoff=date.fromisoformat(plan["research_cutoff"]),
-                )
-                if px_check["complete"]:
+                if price_days_needed:
+                    px_check = _check_baostock_prices_window_complete(
+                        self.config,
+                        sessions=price_days_needed,
+                        cutoff=date.fromisoformat(plan["research_cutoff"]),
+                    )
+                    by_day = px_check.get("session_complete_by_day", {})
                     for u in price_units:
-                        u["status"] = "NO_CHANGE"
+                        u_sess = u.get("target_session")
+                        u_iso = (
+                            u_sess.isoformat()
+                            if isinstance(u_sess, date)
+                            else str(u_sess or "")
+                        )
+                        if px_check["complete"] or by_day.get(u_iso) is True:
+                            u["status"] = "NO_CHANGE"
         if request["operation"] == "FILL_MISSING" and not bool(
             request.get("replace_known_incomplete_observation_successors")
         ):
@@ -4787,7 +5007,7 @@ class DataJobCoordinator:
             derived_mods = list(request["base_modules"]) + list(
                 request["research_modules"]
             )
-            if len(derived_mods) == 1:
+            if len(derived_mods) == 1 and not request["source_modules"]:
                 cleanup_module = derived_mods[0]
                 cleanup_days = plan.get("module_output_sessions", {}).get(
                     cleanup_module, []
@@ -4807,78 +5027,37 @@ class DataJobCoordinator:
                 )
                 plan["cleanup_preview"]["module_label"] = _MODULES[cleanup_module][1]
             else:
-                module_previews: list[dict[str, Any]] = []
-                all_tables: list[str] = []
-                all_sessions_set: set[str] = set()
-                total_rows = 0
-                all_complete = True
-                for mod in derived_mods:
-                    mod_days = plan.get("module_output_sessions", {}).get(mod, [])
-                    if not mod_days:
-                        continue
-                    all_sessions_set.update(mod_days)
-                    mp = data_job_pg.preview_derived_cleanup(
-                        self.config,
-                        module_code=mod,
-                        target_sessions=tuple(
-                            date.fromisoformat(day) for day in mod_days
-                        ),
-                        cutoff=self.research_cutoff,
-                        formal_cohort_rule_ids=(
-                            request.get("formal_cohort_rule_ids")
-                            if mod == "FORMAL_COHORT"
-                            else None
-                        ),
-                    )
-                    mp["module_code"] = mod
-                    mp["module_label"] = _MODULES[mod][1]
-                    module_previews.append(mp)
-                    if mp.get("complete") is not True:
-                        all_complete = False
-                    for t in mp.get("affected_tables", ()):
-                        if t not in all_tables:
-                            all_tables.append(t)
-                    total_rows += int(mp.get("affected_rows") or 0)
                 plan["cleanup_preview"] = {
-                    "multi_module": True,
-                    "module_code": "ALL_BUSINESS_DATA",
-                    "module_label": "系统业务数据（全量27个业务模块）",
-                    "target_sessions": sorted(all_sessions_set),
-                    "affected_tables": all_tables,
-                    "affected_rows": total_rows,
+                    "complete": False,
+                    "reason": "ONLY_SINGLE_DERIVED_MODULE_ALLOWED",
                     "raw_rows_untouched": True,
-                    "complete": all_complete and bool(module_previews),
-                    "preview_key": hashlib.sha256(
-                        json.dumps(
-                            [
-                                (mp.get("module_code"), mp.get("preview_key"))
-                                for mp in module_previews
-                            ],
-                            sort_keys=True,
-                        ).encode("utf-8")
-                    ).hexdigest(),
-                    "module_previews": module_previews,
                 }
             if plan["cleanup_preview"].get("complete") is not True:
                 plan["executable"] = False
                 plan["status"] = "CLEANUP_SCOPE_UNAVAILABLE"
-            elif not request["source_modules"]:
-                plan["executable"] = True
-                plan["status"] = (
-                    "READY_WITH_INCOMPLETE_UNITS"
-                    if any(
-                        unit.get("status") == "NOT_COMPUTED"
-                        for unit in plan["stage_units"]
+                plan["blocked_reasons"] = list(
+                    dict.fromkeys(
+                        [
+                            *plan.get("blocked_reasons", ()),
+                            "CLEANUP_SCOPE_UNAVAILABLE",
+                        ]
                     )
-                    else "READY"
                 )
-                plan["blocked_reasons"] = [
-                    reason
-                    for reason in plan.get("blocked_reasons", [])
-                    if reason != "DATA_EXECUTION_NOT_AUTHORIZED"
-                ]
-        if request["operation"] == "CLEAR_DERIVED" and not request["source_modules"]:
-            plan["executable"] = plan.get("cleanup_preview", {}).get("complete") is True
+        # 最终写入门统一兜底：未获执行授权或存在任何阻断原因时，绝不允许被预览覆盖为可执行
+        if not self.execution_authorized:
+            plan["executable"] = False
+            plan["blocked_reasons"] = list(
+                dict.fromkeys(
+                    [
+                        *plan.get("blocked_reasons", ()),
+                        "DATA_EXECUTION_NOT_AUTHORIZED",
+                    ]
+                )
+            )
+            if plan.get("status") in {"READY", "READY_WITH_INCOMPLETE_UNITS"}:
+                plan["status"] = "BLOCKED_NOT_AUTHORIZED"
+        elif plan.get("blocked_reasons"):
+            plan["executable"] = False
         # 两类汇总摘要，供前端首屏清晰展示
         base_sessions_planned = list(plan.get("baostock_price_output_sessions") or ())
         raw_warmup_all = list(plan.get("raw_history_sessions") or ())
@@ -4966,6 +5145,8 @@ class DataJobCoordinator:
             "succeeded": 0,
             "no_change": 0,
             "not_due": 0,
+            "skipped_by_user": 0,
+            "skipped_not_implemented": 0,
             "skipped": 0,
             "failed": 0,
             "incomplete": 0,
@@ -4982,7 +5163,11 @@ class DataJobCoordinator:
                 counts["no_change"] += 1
             elif st == "NOT_DUE":
                 counts["not_due"] += 1
-            elif st in {"SKIPPED_BY_USER", "SKIPPED_NOT_IMPLEMENTED"}:
+            elif st == "SKIPPED_BY_USER":
+                counts["skipped_by_user"] += 1
+                counts["skipped"] += 1
+            elif st == "SKIPPED_NOT_IMPLEMENTED":
+                counts["skipped_not_implemented"] += 1
                 counts["skipped"] += 1
             elif st == "FAILED":
                 counts["failed"] += 1
@@ -5020,6 +5205,8 @@ class DataJobCoordinator:
                     "succeeded": 0,
                     "no_change": 0,
                     "not_due": 0,
+                    "skipped_by_user": 0,
+                    "skipped_not_implemented": 0,
                     "failed": 0,
                     "incomplete": 0,
                     "running": 0,
@@ -5040,6 +5227,10 @@ class DataJobCoordinator:
                 group["no_change"] += 1
             elif st == "NOT_DUE":
                 group["not_due"] += 1
+            elif st == "SKIPPED_BY_USER":
+                group["skipped_by_user"] += 1
+            elif st == "SKIPPED_NOT_IMPLEMENTED":
+                group["skipped_not_implemented"] += 1
             elif st == "FAILED":
                 group["failed"] += 1
             elif st in {"INCOMPLETE", "BLOCKED", "NOT_COMPUTED", "INTERRUPTED"}:
@@ -5144,7 +5335,7 @@ class DataJobCoordinator:
                     "重置影响范围自预览后发生变化；未创建任务，也未清理数据。请重新读取预览。",
                     status=409,
                 )
-        if not plan.get("executable"):
+        if not self.execution_authorized or not plan.get("executable"):
             return {"accepted": False, "plan": plan}
         request_key = plan.get("resume_request_key") or _job_request_key(plan)
         with self._lock:
@@ -6704,73 +6895,16 @@ def _execute_derived_cleanup(
             "精确清理预检缺失或不完整；未执行清理。",
             status=409,
         )
-    if preview.get("multi_module") is True:
-        module_previews = list(preview.get("module_previews") or ())
-        # 按阶段逆序清理，先清下游再清上游，保留所有基础来源
-        module_previews.sort(
-            key=lambda mp: _STAGE_ORDER.get(str(mp.get("module_code") or ""), 50),
-            reverse=True,
+    derived_mods = list(plan.get("base_modules") or ()) + list(
+        plan.get("research_modules") or ()
+    )
+    if preview.get("multi_module") is True or len(derived_mods) != 1:
+        raise DataJobError(
+            "DATA_JOB_CLEANUP_SCOPE_INVALID",
+            "派生清理仅允许单模块内部精确维护，不支持多模块批量清除。",
+            status=409,
         )
-        total_deleted = 0
-        for mp in module_previews:
-            mod = str(mp.get("module_code") or "")
-            targets = tuple(
-                date.fromisoformat(item)
-                for item in plan.get("module_output_sessions", {}).get(mod, ())
-            )
-            if not targets:
-                continue
-            affected_tables = set(mp.get("affected_tables", ()))
-            progress_tables = set(mp.get("progress_tables") or affected_tables)
-            target_set = set(targets)
-            units = [
-                unit
-                for unit in plan["stage_units"]
-                if unit["target_session"] in target_set
-                and unit["business_table"] in progress_tables
-            ]
-            if units:
-                begin_callback(job_id=job_id, units=units)
-            result = data_job_pg.clear_derived_module(
-                config,
-                mod,
-                targets,
-                date.fromisoformat(plan["research_cutoff"]),
-                expected_preview_key=mp.get("preview_key"),
-                current_job_id=job_id,
-                formal_cohort_rule_ids=(
-                    plan.get("formal_cohort_rule_ids")
-                    if mod == "FORMAL_COHORT"
-                    else None
-                ),
-            )
-            deleted = result.get("deleted_rows_by_session", {})
-            deleted_by_rule = result.get("deleted_rows_by_rule_session", {})
-            for unit in units:
-                session = unit["target_session"].isoformat()
-                table = unit["business_table"]
-                rule_id = unit.get("formal_cohort_rule_id")
-                deleted_rows = int(
-                    deleted_by_rule.get(session, {}).get(str(rule_id), {}).get(table, 0)
-                    if rule_id
-                    else deleted.get(session, {}).get(table, 0)
-                )
-                total_deleted += deleted_rows
-                data_job_pg.mark_progress_cleared(
-                    config,
-                    job_id=job_id,
-                    stage_code=unit["stage_code"],
-                    target_session=unit["target_session"],
-                    business_table=table,
-                    deleted_rows=deleted_rows,
-                    rule_ids=(
-                        (str(unit["formal_cohort_rule_id"]),)
-                        if unit.get("formal_cohort_rule_id")
-                        else None
-                    ),
-                )
-        return {"multi_module": True, "total_deleted_rows": total_deleted}
-    module = next(iter(plan["base_modules"] + plan["research_modules"]))
+    module = derived_mods[0]
     targets = tuple(
         date.fromisoformat(item)
         for item in plan.get("module_output_sessions", {}).get(module, ())
@@ -7427,14 +7561,13 @@ def _selected_source_modules(plan: Mapping[str, Any]) -> set[str]:
 def _resolve_authorized_source_window(
     plan: Mapping[str, Any], *, module_code: str | None = None
 ) -> tuple[date, ...]:
-    """统一解析现役授权来源窗口：优先模块显式输出窗口，其次 raw_history_sessions，最后目标会话。"""
-    if module_code:
-        mod_sessions = tuple(
+    """统一解析现役授权来源窗口：若模块显式定义了精确输出窗口（含空集）则严格遵循，否则回退 raw_history_sessions/target。"""
+    mod_map = plan.get("module_output_sessions")
+    if module_code and isinstance(mod_map, Mapping) and module_code in mod_map:
+        return tuple(
             date.fromisoformat(d) if isinstance(d, str) else d
-            for d in (plan.get("module_output_sessions") or {}).get(module_code, ())
+            for d in (mod_map.get(module_code) or ())
         )
-        if mod_sessions:
-            return mod_sessions
     raw_sessions = tuple(
         date.fromisoformat(d) if isinstance(d, str) else d
         for d in plan.get("raw_history_sessions", ())
@@ -7449,23 +7582,23 @@ def _resolve_authorized_source_window(
     return ()
 
 
-def _check_baostock_market_indices_complete(
+def _missing_baostock_market_index_sessions(
     config: Mapping[str, Any],
     *,
     sessions: Sequence[date],
-) -> bool:
-    """按合同启用指数列表与授权官方会话键集合核验指数日线真实完整。"""
+) -> tuple[date, ...]:
+    """返回合同启用参考指数在给定官方会话中实际缺失的日期键集合。"""
     from pathlib import Path
 
     from stock_a.contracts.loader import load_market_reference_indices_contract
     from stock_a.storage.postgres import source_raw as _sr_idx
 
-    session_set = set(sessions)
-    if not session_set:
-        return False
+    ordered_sessions = tuple(sorted(set(sessions)))
+    if not ordered_sessions:
+        return ()
     cfg_root = config.get("paths", {}).get("configuration_root")
     if not cfg_root:
-        return False
+        return ordered_sessions
     index_contract = load_market_reference_indices_contract(Path(cfg_root))
     enabled_symbols = tuple(
         str(item["source_symbol"])
@@ -7473,8 +7606,7 @@ def _check_baostock_market_indices_complete(
         if item.get("enabled")
     )
     if not enabled_symbols:
-        return False
-    expected_keys = {(sym, day) for sym in enabled_symbols for day in session_set}
+        return ordered_sessions
     with _sr_idx._transaction(config, write=False, statement_timeout_ms=10000) as (
         _,
         cur,
@@ -7486,10 +7618,25 @@ def _check_baostock_market_indices_complete(
                WHERE session_date=ANY(%s::date[])
                  AND source_symbol=ANY(%s::text[])
                  AND price_quality IS NOT NULL""",
-            (sorted(session_set), list(enabled_symbols)),
+            (list(ordered_sessions), list(enabled_symbols)),
         )
         actual_keys = {(str(row[0]), row[1]) for row in cur.fetchall()}
-    return actual_keys == expected_keys
+    return tuple(
+        day
+        for day in ordered_sessions
+        if any((sym, day) not in actual_keys for sym in enabled_symbols)
+    )
+
+
+def _check_baostock_market_indices_complete(
+    config: Mapping[str, Any],
+    *,
+    sessions: Sequence[date],
+) -> bool:
+    """按合同启用指数列表与授权官方会话键集合核验指数日线真实完整。"""
+    if not sessions:
+        return False
+    return not _missing_baostock_market_index_sessions(config, sessions=sessions)
 
 
 def _check_baostock_universe_complete(
@@ -7734,14 +7881,16 @@ def _check_baostock_universe_complete(
                 dn_cur.execute(
                     """SELECT source_symbol, display_name, source_capture_id
                        FROM stock.source_symbol_display_names
-                       ORDER BY source_symbol"""
+                       WHERE source_symbol = ANY(%s::text[])
+                       ORDER BY source_symbol""",
+                    (list(expected_names.keys()),),
                 )
                 stored_dn = dn_cur.fetchall()
                 stored_names = {str(r[0]): str(r[1]) for r in stored_dn}
-                stored_caps = {int(r[2]) for r in stored_dn if r[2] is not None}
-                display_names_ok = stored_names == expected_names and stored_caps == {
-                    basic_capture_id
-                }
+                all_have_capture = all(
+                    r[2] is not None and int(r[2]) > 0 for r in stored_dn
+                )
+                display_names_ok = stored_names == expected_names and all_have_capture
 
     return {
         "basic_complete": basic_ok,
@@ -8037,31 +8186,6 @@ def _execute_baostock_universe_stage(
             "逐日名录目标日必须是截止内官方交易会话",
             status=409,
         )
-    mod_univ_window = [
-        date.fromisoformat(d) if isinstance(d, str) else d
-        for d in (plan.get("module_output_sessions") or {}).get("BAOSTOCK_UNIVERSE", ())
-    ]
-    raw_window = mod_univ_window or [
-        date.fromisoformat(d) if isinstance(d, str) else d
-        for d in plan.get("raw_history_sessions", ())
-    ]
-    if raw_window:
-        approved_end = min(target_day, cutoff)
-        if (
-            tuple(sorted(set(raw_window))) != tuple(raw_window)
-            or any(d not in official_sessions or d > approved_end for d in raw_window)
-            or target_day not in raw_window
-        ):
-            raise DataJobError(
-                "BAOSTOCK_DIRECTORY_WINDOW_OUTSIDE_AUTHORITY",
-                "逐日名录窗口必须是目标日及其之前、截止内的唯一官方会话范围",
-                status=409,
-            )
-        dir_sessions = tuple(raw_window)
-    else:
-        # 来源任务没有显式历史窗口时只取目标会话，不自行扩展预热范围。
-        dir_sessions = (target_day,)
-
     basic_unit = next(
         (
             u
@@ -8075,6 +8199,27 @@ def _execute_baostock_universe_stage(
         for u in stage_units
         if u["business_table"] == "stock.source_baostock_session_directory"
     ]
+    approved_end = min(target_day, cutoff)
+    if dir_units:
+        dir_sessions = tuple(
+            sorted(
+                {
+                    u["target_session"]
+                    if isinstance(u["target_session"], date)
+                    else date.fromisoformat(str(u["target_session"]))
+                    for u in dir_units
+                }
+            )
+        )
+        if any(d not in official_sessions or d > approved_end for d in dir_sessions):
+            raise DataJobError(
+                "BAOSTOCK_DIRECTORY_WINDOW_OUTSIDE_AUTHORITY",
+                "逐日名录窗口必须是目标日及其之前、截止内的唯一官方会话范围",
+                status=409,
+            )
+    else:
+        # 仅修复 basic/display_names 且无逐日名录待补单元时，不拉取任何名录
+        dir_sessions = (target_day,)
     existing_univ_status = _check_baostock_universe_complete(
         config, sessions=dir_sessions, cutoff=cutoff, exclude_job_id=job_id
     )
@@ -8428,31 +8573,37 @@ def _execute_baostock_market_indices_stage(
             "参考指数目标日必须是截止内官方交易会话",
             status=409,
         )
-    # 只请求明确获准的官方窗口；短窗不足时因子按原合同保留未知，不向外扩展预热。
-    raw_window = [
-        date.fromisoformat(d) if isinstance(d, str) else d
-        for d in plan.get("raw_history_sessions", ())
-    ]
+    # 只请求明确获准的官方窗口（精确缺口日或初始化窗口）；无需强制包含最新 target。
+    mod_idx_map = plan.get("module_output_sessions")
+    if isinstance(mod_idx_map, Mapping) and "BAOSTOCK_MARKET_INDICES" in mod_idx_map:
+        raw_window = [
+            date.fromisoformat(d) if isinstance(d, str) else d
+            for d in (mod_idx_map.get("BAOSTOCK_MARKET_INDICES") or ())
+        ]
+    else:
+        raw_window = [
+            date.fromisoformat(d) if isinstance(d, str) else d
+            for d in plan.get("raw_history_sessions", ())
+        ]
     if raw_window:
         approved_end = min(target_day, cutoff)
-        if (
-            tuple(sorted(set(raw_window))) != tuple(raw_window)
-            or any(d not in official_sessions or d > approved_end for d in raw_window)
-            or target_day not in raw_window
+        if tuple(sorted(set(raw_window))) != tuple(raw_window) or any(
+            d not in official_sessions or d > approved_end for d in raw_window
         ):
             raise DataJobError(
                 "BAOSTOCK_INDEX_WINDOW_OUTSIDE_AUTHORITY",
                 "参考指数窗口必须是目标日及其之前、截止内的唯一官方会话范围",
                 status=409,
             )
-        idx_window = tuple(
-            session
-            for session in eligible_sessions
-            if raw_window[0] <= session <= raw_window[-1]
-        )
+        idx_window = tuple(raw_window)
     else:
         # 来源任务没有显式历史窗口时只取目标会话；历史因子按现有合同保留未知。
         idx_window = (target_day,)
+    idx_query_span = {
+        session
+        for session in eligible_sessions
+        if idx_window[0] <= session <= idx_window[-1]
+    }
     index_contract = load_market_reference_indices_contract(
         Path(config["paths"]["configuration_root"])
     )
@@ -8557,7 +8708,7 @@ def _execute_baostock_market_indices_stage(
                 ) from error
             if (
                 sess_day.isoformat() != sess_text
-                or sess_day not in requested_sessions
+                or sess_day not in idx_query_span
                 or sess_day > cutoff
             ):
                 raise DataJobError(
@@ -8565,6 +8716,8 @@ def _execute_baostock_market_indices_stage(
                     f"{sym}指数响应日期不属于本次获准官方会话范围",
                     status=409,
                 )
+            if sess_day not in requested_sessions:
+                continue
             key = (sym, sess_day)
             if key in actual_index_keys:
                 raise DataJobError(
@@ -8732,8 +8885,24 @@ def _execute_baostock_source_stage(
                 config, sessions=raw_needed, cutoff=cutoff
             )
             if raw_needed
-            else {"complete": True, "target_capture_id": None}
+            else {
+                "complete": True,
+                "window_status": "NO_PRICE_SESSION_REQUIRED",
+                "endpoint_capture_ids_by_session_coordinate": {
+                    "RAW_UNADJUSTED": {},
+                    "FORWARD_ADJUSTED": {},
+                },
+                "endpoint_capture_ids_by_session": {},
+                "price_capture_inputs": [],
+                "target_capture_id": None,
+            }
         )
+        if not px_check.get("complete"):
+            raise DataJobError(
+                "BAOSTOCK_PRICE_WINDOW_INCOMPLETE",
+                f"BaoStock价格预热或必要会话窗口未完整（{px_check.get('incomplete_reasons', [])[:5]}）；不能判为已完成。",
+                status=409,
+            )
         target_cap = px_check.get("target_capture_id")
         if isinstance(plan, dict) and target_cap is not None:
             plan["_paired_source_capture_id"] = target_cap
@@ -10095,7 +10264,22 @@ def _execute_shared_production_chain_impl(
             )
         code, message = incomplete_stage_errors[0]
         raise DataJobError(code, message, status=409)
-    elif source_capture_id is None and (base_modules or research_modules):
+    elif (
+        source_capture_id is None
+        and (base_modules or research_modules)
+        and any(
+            unit.get("stage_code")
+            not in {
+                "SOURCE_BAOSTOCK_PRICES",
+                "SOURCE_BAOSTOCK_UNIVERSE",
+                "SOURCE_BAOSTOCK_MARKET_INDICES",
+                "SOURCE_SECTOR_MEMBERS",
+                "BUSINESS_RESET",
+            }
+            and unit.get("status") == "NOT_STARTED"
+            for unit in plan.get("stage_units", ())
+        )
+    ):
         capture_inputs = plan.get("price_capture_inputs", ())
         capture_ids = {
             item.get("source_capture_id")
@@ -10330,12 +10514,22 @@ def _execute_shared_production_chain_impl(
             begin_callback(job_id=job_id, units=day_units)
             try:
                 selected_universe_capture_id = plan.get("_universe_source_capture_id")
+                univ_written_days = set(
+                    (plan.get("module_output_sessions") or {}).get(
+                        "BAOSTOCK_UNIVERSE", ()
+                    )
+                )
+                day_dir_capture_id = (
+                    selected_universe_capture_id
+                    if day.isoformat() in univ_written_days
+                    else None
+                )
                 report = persist_source_cross_section_for_session(
                     config,
                     target_session=day,
                     research_cutoff=cutoff,
                     source_capture_id=source_capture_id,
-                    directory_capture_id=selected_universe_capture_id,
+                    directory_capture_id=day_dir_capture_id,
                     stock_basic_capture_id=selected_universe_capture_id,
                 )
                 expected_by_table = {
@@ -12004,10 +12198,32 @@ def _execute_shared_production_chain_impl(
     } & research_modules:
         snapshot_ids = paired_sector_snapshots()
 
+    _qfq_cap_cache: dict[str, int] = {}
+
     def _day_qfq_capture(day_key: str) -> int:
+        if day_key in _qfq_cap_cache:
+            return _qfq_cap_cache[day_key]
         cap_by_day = plan.get("endpoint_capture_ids_by_session")
         if isinstance(cap_by_day, Mapping) and day_key in cap_by_day:
-            return int(cap_by_day[day_key])
+            val = int(cap_by_day[day_key])
+            _qfq_cap_cache[day_key] = val
+            return val
+        from stock_a.storage.postgres import baostock_price_facts
+
+        cat = baostock_price_facts.read_baostock_price_catalog(
+            config, cutoff=cutoff, source_capture_id=None
+        )
+        for item in cat.get("price_coordinate_versions", ()):
+            if (
+                isinstance(item, Mapping)
+                and item.get("price_coordinate") == "FORWARD_ADJUSTED"
+                and type(item.get("source_capture_id")) is int
+            ):
+                _qfq_cap_cache[str(item.get("session_date"))] = int(
+                    item["source_capture_id"]
+                )
+        if day_key in _qfq_cap_cache:
+            return _qfq_cap_cache[day_key]
         return source_capture_id
 
     def _day_sector_snapshots(day_key: str) -> dict[str, int]:

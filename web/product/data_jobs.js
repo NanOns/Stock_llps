@@ -177,7 +177,9 @@ export function mountDataJobPages(api) {
         plan: null,
         planBody: null,
         selectedJobId: null,
-        requestSeq: 0,
+        loadSeq: 0,
+        planSeq: 0,
+        jobSeq: 0,
         pollFailCount: 0,
         initializedInputs: false,
       },
@@ -185,7 +187,9 @@ export function mountDataJobPages(api) {
         plan: null,
         planBody: null,
         selectedJobId: null,
-        requestSeq: 0,
+        loadSeq: 0,
+        planSeq: 0,
+        jobSeq: 0,
         pollFailCount: 0,
       },
     },
@@ -258,12 +262,9 @@ export function mountDataJobPages(api) {
     if (baseParsed.value === 0 && bizParsed.value === 0) {
       return { error: "基础数据与系统业务数据交易日数不能同时为 0。" };
     }
-    if (
-      (operation === "RECOMPUTE" || operation === "CLEAR_DERIVED") &&
-      bizParsed.value <= 0
-    ) {
+    if (operation === "RECOMPUTE" && bizParsed.value <= 0) {
       return {
-        error: "重算或清除系统业务数据时，系统业务数据交易日数必须大于 0。",
+        error: "重新计算系统业务数据时，系统业务数据交易日数必须大于 0。",
       };
     }
     const target = byId("dataInitTarget").value || undefined;
@@ -271,10 +272,7 @@ export function mountDataJobPages(api) {
       body: {
         mode: "INITIALIZE",
         target_session: target,
-        history_session_count:
-          operation === "RECOMPUTE" || operation === "CLEAR_DERIVED"
-            ? 0
-            : baseParsed.value,
+        history_session_count: operation === "RECOMPUTE" ? 0 : baseParsed.value,
         business_output_session_count: bizParsed.value,
         operation,
       },
@@ -576,11 +574,7 @@ export function mountDataJobPages(api) {
     if (page === "initialize") {
       const op = byId("dataInitOperation").value;
       startBtn.textContent =
-        op === "RECOMPUTE"
-          ? "重新计算系统业务数据"
-          : op === "CLEAR_DERIVED"
-            ? "确认清除所选系统业务数据"
-            : "开始初始化 / 补缺";
+        op === "RECOMPUTE" ? "重新计算系统业务数据" : "开始初始化 / 补缺";
     } else {
       const lastDaily = state.capabilities?.latest_daily_job;
       const canRetry =
@@ -685,17 +679,25 @@ export function mountDataJobPages(api) {
       succeeded: job.completed_units || 0,
       no_change: 0,
       not_due: 0,
+      skipped_by_user: 0,
+      skipped_not_implemented: 0,
       failed: 0,
       incomplete: 0,
       running: 0,
       not_started: 0,
     };
-    const closedTotal =
-      counts.succeeded + counts.not_due + (counts.skipped || 0);
+    const skippedByUser = Number(counts.skipped_by_user || 0);
+    const skippedNotImpl = Number(counts.skipped_not_implemented || 0);
+    // 严格对齐后端 finish_job：SKIPPED_NOT_IMPLEMENTED 绝不计入已完成/成功百分比
+    const closedTotal = counts.succeeded + counts.not_due + skippedByUser;
     const pct =
       counts.total > 0
         ? Math.min(100, Math.floor((closedTotal / counts.total) * 100))
         : 0;
+    const extraParts = [];
+    if (skippedByUser > 0) extraParts.push(`用户跳过 ${count(skippedByUser)}`);
+    if (skippedNotImpl > 0)
+      extraParts.push(`必需未实现 ${count(skippedNotImpl)}`);
 
     const heading = element("div", null, "job-progress-heading");
     heading.append(
@@ -706,7 +708,7 @@ export function mountDataJobPages(api) {
       ),
       element(
         "p",
-        `总进度 ${count(closedTotal)}/${count(counts.total)}（${pct}%） · 成功 ${count(counts.succeeded)}${counts.no_change ? `（含无变化 ${count(counts.no_change)}）` : ""} · 未到期 ${count(counts.not_due)} · 运行中 ${count(counts.running)} · 失败/未完成 ${count(counts.failed + counts.incomplete)}`,
+        `总进度 ${count(closedTotal)}/${count(counts.total)}（${pct}%） · 成功 ${count(counts.succeeded)}${counts.no_change ? `（含无变化 ${count(counts.no_change)}）` : ""} · 未到期 ${count(counts.not_due)} · 运行中 ${count(counts.running)} · 失败/未完成 ${count(counts.failed + counts.incomplete)}${extraParts.length ? ` · ${extraParts.join(" · ")}` : ""}`,
         "job-progress-summary",
       ),
       element(
@@ -930,20 +932,31 @@ export function mountDataJobPages(api) {
   ) {
     if (!["initialize", "daily"].includes(page)) return;
     const ps = state.pageState[page];
-    const reqSeq = ++ps.requestSeq;
+    const reqSeq = ++ps.jobSeq;
     const mode = modeForPage(page);
     const path = jobId
       ? `/api/product/data-jobs?id=${encodeURIComponent(jobId)}&include_progress=${includeProgress ? "1" : "0"}`
       : `/api/product/data-jobs/latest?mode=${encodeURIComponent(mode)}&include_progress=${includeProgress ? "1" : "0"}`;
     try {
       const result = await api(path);
-      if (state.activePage !== page || ps.requestSeq !== reqSeq) return;
+      if (state.activePage !== page || ps.jobSeq !== reqSeq) return;
       ps.pollFailCount = 0;
       const job = result.job || null;
       if (job?.job_id) {
         ps.selectedJobId = String(job.job_id);
       }
+      if (state.capabilities) {
+        state.capabilities.running_job = result.running_job || null;
+      }
       renderRunningBanner(page, result.running_job);
+      const startBtn = byId(
+        page === "initialize" ? "startDataInit" : "startDataDaily",
+      );
+      if (startBtn && ps.plan) {
+        const hasRunning = result.running_job?.status === "RUNNING";
+        startBtn.disabled =
+          !ps.plan.executable || hasRunning || state.startPending;
+      }
       renderProgress(
         byId(page === "initialize" ? "dataInitProgress" : "dataDailyProgress"),
         job,
@@ -962,7 +975,7 @@ export function mountDataJobPages(api) {
         await refreshAfterTerminal(page, String(job.job_id));
       }
     } catch (error) {
-      if (state.activePage !== page || ps.requestSeq !== reqSeq) return;
+      if (state.activePage !== page || ps.jobSeq !== reqSeq) return;
       ps.pollFailCount += 1;
       const root = byId(
         page === "initialize" ? "dataInitProgress" : "dataDailyProgress",
@@ -1007,13 +1020,13 @@ export function mountDataJobPages(api) {
       return;
     }
     const ps = state.pageState[page];
-    const reqSeq = ++ps.requestSeq;
+    const reqSeq = ++ps.planSeq;
     try {
       const result = await api("/api/product/data-jobs/plan", built.body);
-      if (state.activePage !== page || ps.requestSeq !== reqSeq) return;
+      if (state.activePage !== page || ps.planSeq !== reqSeq) return;
       renderPlan(result.plan, page, built.body);
     } catch (error) {
-      if (state.activePage !== page || ps.requestSeq !== reqSeq) return;
+      if (state.activePage !== page || ps.planSeq !== reqSeq) return;
       invalidateStart(page);
       planRoot.replaceChildren(
         element("p", `预检失败：${error.message}`, "job-error"),
@@ -1026,7 +1039,7 @@ export function mountDataJobPages(api) {
     clearPollTimer();
     state.activePage = page;
     const ps = state.pageState[page];
-    const reqSeq = ++ps.requestSeq;
+    const reqSeq = ++ps.loadSeq;
     const planRoot = byId(
       page === "initialize" ? "dataInitPlan" : "dataDailyPlan",
     );
@@ -1035,7 +1048,7 @@ export function mountDataJobPages(api) {
     );
     try {
       const capabilities = await api("/api/product/data-jobs/capabilities");
-      if (state.activePage !== page || ps.requestSeq !== reqSeq) return;
+      if (state.activePage !== page || ps.loadSeq !== reqSeq) return;
       renderCapabilities(capabilities);
       const latestForPage =
         page === "initialize"
@@ -1049,10 +1062,10 @@ export function mountDataJobPages(api) {
         includeProgress: false,
         isPoll: false,
       });
-      if (state.activePage !== page) return;
+      if (state.activePage !== page || ps.loadSeq !== reqSeq) return;
       await preview(page);
     } catch (error) {
-      if (state.activePage !== page || ps.requestSeq !== reqSeq) return;
+      if (state.activePage !== page || ps.loadSeq !== reqSeq) return;
       planRoot.replaceChildren(
         element("p", `加载失败：${error.message}`, "job-error"),
       );
@@ -1078,16 +1091,6 @@ export function mountDataJobPages(api) {
       }
       if (!ps.plan?.executable) {
         throw new Error("当前预检未通过或无需执行，未启动任务。");
-      }
-      if (page === "initialize" && built.body.operation === "CLEAR_DERIVED") {
-        const cp = ps.plan.cleanup_preview;
-        if (!cp || cp.complete !== true || cp.raw_rows_untouched !== true) {
-          throw new Error("清理预检不完整或未确认保留基础来源；未执行清理。");
-        }
-        const ok = window.confirm(
-          `确认清除以下系统业务数据（基础数据保持不变）？\n目标日期：${formatDateList(cp.target_sessions)}\n影响表：${count(cp.affected_tables?.length)} 张\n预计行数：${count(cp.affected_rows)} 行`,
-        );
-        if (!ok) return;
       }
       const result = await api("/api/product/data-jobs/start", built.body);
       if (result.accepted === false) {

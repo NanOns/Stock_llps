@@ -12531,14 +12531,41 @@ def create_or_resume_job(
                             (existing_id, stage_code, sess, biz_table),
                         )
             for unit in progress:
-                if unit.get("status", "NOT_STARTED") != "NOT_STARTED":
+                unit_status = unit.get("status", "NOT_STARTED")
+                unit_completed = int(
+                    unit_status in {"SKIPPED_BY_USER", "SKIPPED_NOT_IMPLEMENTED"}
+                ) * int(unit.get("planned_units", 1))
+                cursor.execute(
+                    """INSERT INTO stock.data_job_progress
+                       (job_id,stage_order,stage_code,target_session,business_table,
+                        planned_units,completed_units,status,error_code,error_message,
+                        updated_at,completed_at)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,clock_timestamp(),
+                               CASE WHEN %s IN ('SKIPPED_BY_USER','SKIPPED_NOT_IMPLEMENTED')
+                                    THEN clock_timestamp() ELSE NULL END)
+                       ON CONFLICT (job_id,stage_code,target_session,business_table) DO NOTHING""",
+                    (
+                        existing_id,
+                        unit["stage_order"],
+                        unit["stage_code"],
+                        unit["target_session"],
+                        unit["business_table"],
+                        unit.get("planned_units", 1),
+                        unit_completed,
+                        unit_status,
+                        unit.get("error_code"),
+                        unit.get("error_message"),
+                        unit_status,
+                    ),
+                )
+                if unit_status != "NOT_STARTED":
                     continue
                 cursor.execute(
                     """UPDATE stock.data_job_progress
                        SET status='NOT_STARTED',error_code=NULL,error_message=NULL,
                            updated_at=clock_timestamp(),completed_at=NULL
                        WHERE job_id=%s AND stage_code=%s AND target_session=%s
-                         AND business_table=%s AND status='NOT_COMPUTED'""",
+                         AND business_table=%s AND status IN ('NOT_COMPUTED','BLOCKED')""",
                     (
                         existing_id,
                         unit["stage_code"],
@@ -12548,7 +12575,12 @@ def create_or_resume_job(
                 )
             cursor.execute(
                 """UPDATE stock.data_jobs j
-                   SET completed_units=(
+                   SET planned_units=(
+                       SELECT count(*)
+                       FROM stock.data_job_progress p
+                       WHERE p.job_id=j.job_id
+                   ),
+                   completed_units=(
                        SELECT coalesce(sum(p.completed_units),0)
                        FROM stock.data_job_progress p
                        WHERE p.job_id=j.job_id
@@ -14287,6 +14319,63 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 "stock.source_d0_launch_day_facts", d0_focus_sessions, cursor.rowcount
             )
             cursor.execute(
+                """DELETE FROM stock.source_rps_pulse_t0_change_facts r
+                   WHERE EXISTS (
+                       SELECT 1 FROM stock.source_pool_seed_day_facts s
+                       WHERE s.id = r.previous_seed_fact_id
+                         AND s.target_session = ANY(%s::date[])
+                         AND (
+                             s.target_session = ANY(%s::date[])
+                             OR %s::text[] IS NULL
+                             OR s.source_symbol = ANY(%s::text[])
+                         )
+                   )""",
+                (d0_list, cs_list, symbol_list or None, symbol_list or None),
+            )
+            _mark(
+                "stock.source_rps_pulse_t0_change_facts",
+                d0_focus_sessions,
+                cursor.rowcount,
+            )
+            cursor.execute(
+                """DELETE FROM stock.source_t0_early_observation_facts t
+                   WHERE EXISTS (
+                       SELECT 1 FROM stock.source_pool_seed_day_facts s
+                       WHERE s.id = t.seed_fact_id
+                         AND s.target_session = ANY(%s::date[])
+                         AND (
+                             s.target_session = ANY(%s::date[])
+                             OR %s::text[] IS NULL
+                             OR s.source_symbol = ANY(%s::text[])
+                         )
+                   )""",
+                (d0_list, cs_list, symbol_list or None, symbol_list or None),
+            )
+            _mark(
+                "stock.source_t0_early_observation_facts",
+                d0_focus_sessions,
+                cursor.rowcount,
+            )
+            cursor.execute(
+                """DELETE FROM stock.source_d0_formal_admission_day_facts a
+                   WHERE EXISTS (
+                       SELECT 1 FROM stock.source_pool_seed_day_facts s
+                       WHERE s.id = a.seed_fact_id
+                         AND s.target_session = ANY(%s::date[])
+                         AND (
+                             s.target_session = ANY(%s::date[])
+                             OR %s::text[] IS NULL
+                             OR s.source_symbol = ANY(%s::text[])
+                         )
+                   )""",
+                (d0_list, cs_list, symbol_list or None, symbol_list or None),
+            )
+            _mark(
+                "stock.source_d0_formal_admission_day_facts",
+                d0_focus_sessions,
+                cursor.rowcount,
+            )
+            cursor.execute(
                 """DELETE FROM stock.source_pool_seed_day_facts s
                    WHERE s.target_session = ANY(%s::date[])
                      AND (
@@ -14778,3 +14867,41 @@ def read_cohort_stats_complete(
         actual_rows = int(row[0] or 0)
         actual_rules = int(row[1] or 0)
     return actual_rows == expected_rows and actual_rules == len(rules)
+
+
+def read_sector_followup_due_complete(
+    config: Mapping[str, Any],
+    *,
+    t0_session: date,
+    due_target_sessions: Sequence[date],
+) -> bool:
+    """核对T0板块脉冲在全部已到期跟踪目标日是否均已完整落库。"""
+    ordered_due = tuple(sorted(set(due_target_sessions)))
+    if not ordered_due:
+        return True
+    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
+        _,
+        cursor,
+        _,
+    ):
+        cursor.execute(
+            """SELECT count(*)
+               FROM stock.source_sector_cross_period_pulse_facts
+               WHERE target_session=%s""",
+            (t0_session,),
+        )
+        pulse_cnt = int(cursor.fetchone()[0] or 0)
+        if pulse_cnt <= 0:
+            return True
+        cursor.execute(
+            """SELECT f.target_session, count(DISTINCT f.pulse_fact_id)
+               FROM stock.source_sector_pulse_followup_facts f
+               JOIN stock.source_sector_cross_period_pulse_facts p
+                 ON p.id=f.pulse_fact_id
+               WHERE p.target_session=%s
+                 AND f.target_session=ANY(%s::date[])
+               GROUP BY f.target_session""",
+            (t0_session, list(ordered_due)),
+        )
+        counts = {row[0]: int(row[1]) for row in cursor.fetchall()}
+    return all(counts.get(day, 0) == pulse_cnt for day in ordered_due)
