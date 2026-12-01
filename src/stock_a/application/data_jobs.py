@@ -1764,10 +1764,18 @@ def build_data_job_plan(
     if "D2_LIFECYCLE" in selected_research_modules:
         required_raw_sessions.update(module_output_sessions.get("D2_LIFECYCLE", ()))
     if "SECTOR_TRANSITION" in selected_research_modules:
+        eligible_pos_trans = {session: idx for idx, session in enumerate(eligible)}
         for target_text, previous_text in sector_transition_pairs.items():
-            required_raw_sessions.add(date.fromisoformat(target_text))
+            target_day_t = date.fromisoformat(target_text)
+            required_raw_sessions.add(target_day_t)
             if previous_text is not None:
-                required_raw_sessions.add(date.fromisoformat(previous_text))
+                prev_day_t = date.fromisoformat(previous_text)
+                required_raw_sessions.add(prev_day_t)
+                prev_idx_t = eligible_pos_trans.get(prev_day_t)
+                if prev_idx_t is not None:
+                    required_raw_sessions.update(
+                        eligible[max(0, prev_idx_t - 23) : prev_idx_t + 1]
+                    )
     if "SECTOR_FOLLOWUP" in selected_research_modules:
         for t0_text, due_targets in sector_followup_due.items():
             required_raw_sessions.add(date.fromisoformat(t0_text))
@@ -2060,21 +2068,23 @@ def build_data_job_plan(
             if day.isoformat() not in profile_ready_sessions
         )
     profile_insufficient = sorted(set(profile_insufficient))
-    sector_transition_insufficient = {
-        target_text
-        for target_text, previous_text in sector_transition_pairs.items()
-        if previous_text is None
-        or (
-            not source_will_fill_prices
-            and any(
-                session.isoformat() in raw_input_unavailable
-                for session in (
-                    date.fromisoformat(target_text),
-                    date.fromisoformat(previous_text),
-                )
-            )
-        )
-    }
+    eligible_index = {session: idx for idx, session in enumerate(eligible)}
+    sector_transition_insufficient: set[str] = set()
+    for target_text, previous_text in sector_transition_pairs.items():
+        if previous_text is None:
+            sector_transition_insufficient.add(target_text)
+            continue
+        prev_idx_t = eligible_index.get(date.fromisoformat(previous_text), -1)
+        target_idx_t = eligible_index.get(date.fromisoformat(target_text), -1)
+        if prev_idx_t < 23 or target_idx_t <= prev_idx_t:
+            sector_transition_insufficient.add(target_text)
+            continue
+        trans_required_window = eligible[prev_idx_t - 23 : target_idx_t + 1]
+        if any(
+            day_req.isoformat() in raw_input_unavailable
+            for day_req in trans_required_window
+        ):
+            sector_transition_insufficient.add(target_text)
     planned_seed_sessions = {
         day
         for day in d0_sessions
@@ -2113,13 +2123,6 @@ def build_data_job_plan(
                 if not seed_available(day)
             ),
         }
-    )
-    sector_transition_insufficient.update(
-        target_text
-        for target_text, previous_text in sector_transition_pairs.items()
-        if previous_text is None
-        or not seed_available(date.fromisoformat(target_text))
-        or not seed_available(date.fromisoformat(previous_text))
     )
     focus_insufficient = {
         day.isoformat()
@@ -3328,27 +3331,6 @@ class DataJobCoordinator:
         biz_expected_days = [d for d in eligible if biz_anchor <= d <= target]
         biz_expected_isos = [d.isoformat() for d in biz_expected_days]
 
-        # 检查每个业务模块在 [biz_anchor, target] 的缺失日
-        missing_by_module: dict[str, set[str]] = {}
-        fully_complete_biz_days = set(biz_expected_isos)
-        for mod in (*_ALL_BASE_MODULES, *_ALL_RESEARCH_MODULES):
-            done_set = _mod_done(mod)
-            if mod in {"FORWARD_PATH", "SECTOR_FOLLOWUP", "FORMAL_STRUCTURE_EVENTS"}:
-                expected_for_mod = {
-                    d.isoformat()
-                    for idx, d in enumerate(eligible)
-                    if biz_anchor <= d <= target and idx + 1 < len(eligible)
-                }
-            elif mod == "FEP_BASELINE":
-                # FEP_BASELINE 由下方 inspect_fep_baseline_scope_completeness 按完整 biz_expected_days 核验
-                missing_by_module[mod] = set()
-                continue
-            else:
-                expected_for_mod = set(biz_expected_isos)
-            mod_missing = expected_for_mod - done_set
-            missing_by_module[mod] = mod_missing
-            fully_complete_biz_days -= mod_missing
-
         # 独立检查各必需来源（价格双坐标、基本资料/名称、逐日名录、启用指数、TDX 行业/GN 快照）
         missing_base_days = set(base_cov["missing_sessions"])
         univ_check = _check_baostock_universe_complete(
@@ -3375,6 +3357,9 @@ class DataJobCoordinator:
         from stock_a.application.source_sector_pulse import (
             resolve_source_sector_snapshot_pair,
         )
+        from stock_a.storage.postgres.sector_pulse_facts import (
+            read_stored_sector_pulse_snapshots_by_session,
+        )
 
         tdx_pair = resolve_source_sector_snapshot_pair(self.config)
         tdx_needed = not _check_tdx_sector_members_complete(
@@ -3383,6 +3368,76 @@ class DataJobCoordinator:
             cutoff=self.research_cutoff,
             sector_pair=tdx_pair,
         )
+        qfq_price_days = {
+            sess
+            for sess, coords in capture_versions.items()
+            if "FORWARD_ADJUSTED" in coords
+        } | verified_price_days
+        eligible_idx_by_day = {d: idx for idx, d in enumerate(eligible)}
+        pulse_check_days: set[date] = set(biz_expected_days)
+        for d in biz_expected_days:
+            d_idx = eligible_idx_by_day.get(d, -1)
+            if d_idx > 0:
+                pulse_check_days.add(eligible[d_idx - 1])
+        stored_pulse_snaps = read_stored_sector_pulse_snapshots_by_session(
+            self.config, sessions=sorted(pulse_check_days)
+        )
+
+        # 检查每个业务模块在 [biz_anchor, target] 的缺失日
+        missing_by_module: dict[str, set[str]] = {}
+        fully_complete_biz_days = set(biz_expected_isos)
+        sector_transition_boundary_sessions: dict[str, str] = {}
+        for mod in (*_ALL_BASE_MODULES, *_ALL_RESEARCH_MODULES):
+            done_set = _mod_done(mod)
+            if mod in {"FORWARD_PATH", "SECTOR_FOLLOWUP", "FORMAL_STRUCTURE_EVENTS"}:
+                expected_for_mod = {
+                    d.isoformat()
+                    for idx, d in enumerate(eligible)
+                    if biz_anchor <= d <= target and idx + 1 < len(eligible)
+                }
+            elif mod == "SECTOR_TRANSITION":
+                expected_for_mod = set()
+                for d in biz_expected_days:
+                    d_iso = d.isoformat()
+                    if d_iso in done_set:
+                        expected_for_mod.add(d_iso)
+                        continue
+                    d_idx = eligible_idx_by_day.get(d, -1)
+                    if d_idx < 24:
+                        sector_transition_boundary_sessions[d_iso] = (
+                            "CALENDAR_LOOKBACK_BOUNDARY"
+                        )
+                        continue
+                    prev_d = eligible[d_idx - 1]
+                    warmup_window = eligible[d_idx - 24 : d_idx]
+                    if any(
+                        w_day < base_anchor and w_day.isoformat() not in qfq_price_days
+                        for w_day in warmup_window
+                    ):
+                        sector_transition_boundary_sessions[d_iso] = (
+                            "PRIOR_SESSION_OUTSIDE_INITIALIZED_BASE_SCOPE"
+                        )
+                        continue
+                    if (
+                        (not tdx_needed or d < target)
+                        and prev_d in stored_pulse_snaps
+                        and d in stored_pulse_snaps
+                        and stored_pulse_snaps[prev_d] != stored_pulse_snaps[d]
+                    ):
+                        sector_transition_boundary_sessions[d_iso] = (
+                            "ADJACENT_SNAPSHOT_INCOMPARABLE"
+                        )
+                        continue
+                    expected_for_mod.add(d_iso)
+            elif mod == "FEP_BASELINE":
+                # FEP_BASELINE 由下方 inspect_fep_baseline_scope_completeness 按完整 biz_expected_days 核验
+                missing_by_module[mod] = set()
+                continue
+            else:
+                expected_for_mod = set(biz_expected_isos)
+            mod_missing = expected_for_mod - done_set
+            missing_by_module[mod] = mod_missing
+            fully_complete_biz_days -= mod_missing
 
         biz_missing_from_base = {
             d for d in missing_base_days if d >= biz_anchor.isoformat()
@@ -3674,6 +3729,9 @@ class DataJobCoordinator:
                 | set(biz_cov["internal_gap_sessions"])
             ),
             "mature_followup_sessions": sorted(mature_followup_sessions),
+            "sector_transition_boundary_sessions": dict(
+                sorted(sector_transition_boundary_sessions.items())
+            ),
             "module_sessions": module_sessions,
         }
 
@@ -7418,6 +7476,29 @@ def _persist_sector_membership_stage(
                     plan["sector_snapshot_ids_by_session"][u_day_key] = dict(
                         snapshot_ids
                     )
+            transition_pairs = plan.get("sector_transition_pairs")
+            if isinstance(transition_pairs, Mapping):
+                from stock_a.storage.postgres.sector_pulse_facts import (
+                    read_stored_sector_pulse_snapshots_by_session,
+                )
+
+                prev_days = [
+                    date.fromisoformat(prev_text)
+                    for prev_text in transition_pairs.values()
+                    if isinstance(prev_text, str) and prev_text
+                ]
+                stored_prev_snaps = (
+                    read_stored_sector_pulse_snapshots_by_session(
+                        config, sessions=prev_days
+                    )
+                    if prev_days
+                    else {}
+                )
+                for prev_day in prev_days:
+                    if prev_day not in stored_prev_snaps:
+                        plan["sector_snapshot_ids_by_session"][prev_day.isoformat()] = (
+                            dict(snapshot_ids)
+                        )
         plan["sector_snapshot_pair"] = {
             "status": "AVAILABLE",
             "snapshot_ids": snapshot_ids,
@@ -12776,7 +12857,11 @@ def _execute_shared_production_chain_impl(
         from stock_a.application.source_sector_pulse import (
             run_source_sector_pulse_transition_day,
         )
+        from stock_a.storage.postgres.sector_pulse_facts import (
+            read_stored_sector_pulse_snapshots_by_session,
+        )
 
+        explicit_snap_map = plan.get("sector_snapshot_ids_by_session")
         for target_text, previous_text in sorted(
             plan.get("sector_transition_pairs", {}).items()
         ):
@@ -12786,8 +12871,19 @@ def _execute_shared_production_chain_impl(
             previous_day = date.fromisoformat(previous_text)
             prev_cap = _day_qfq_capture(previous_text)
             target_cap = _day_qfq_capture(target_text)
-            prev_snapshots = _day_sector_snapshots(previous_text)
             target_snapshots = _day_sector_snapshots(target_text)
+            stored_prev = read_stored_sector_pulse_snapshots_by_session(
+                config, sessions=(previous_day,)
+            ).get(previous_day)
+            if stored_prev is not None:
+                prev_snapshots = dict(stored_prev)
+            elif (
+                isinstance(explicit_snap_map, Mapping)
+                and previous_text in explicit_snap_map
+            ):
+                prev_snapshots = dict(explicit_snap_map[previous_text])
+            else:
+                prev_snapshots = dict(target_snapshots)
             day_units = [
                 unit
                 for unit in plan.get("stage_units", ())
@@ -12796,6 +12892,24 @@ def _execute_shared_production_chain_impl(
                 and unit.get("status") == "NOT_STARTED"
             ]
             if not day_units:
+                continue
+            if prev_snapshots != target_snapshots:
+                for unit in day_units:
+                    data_job_pg.mark_progress_unavailable(
+                        config,
+                        job_id=job_id,
+                        stage_code="SECTOR_TRANSITION",
+                        target_session=target_day,
+                        business_table=str(unit["business_table"]),
+                        status="NOT_COMPUTED",
+                        error_code="SECTOR_TRANSITION_SNAPSHOT_INCOMPARABLE",
+                        error_message="相邻两日行业/GN成员快照不同，依合同不可比较；相邻变化保留未计算。",
+                        source_capture_id=target_cap,
+                        producer_version="SOURCE_CROSS_PERIOD_PULSE_TRANSITION_R1",
+                        industry_snapshot_id=target_snapshots.get("INDUSTRY"),
+                        concept_snapshot_id=target_snapshots.get("CONCEPT"),
+                    )
+                    resolved_unit_keys.add(unit_key(unit))
                 continue
             try:
                 from stock_a.application.pg_research import (
@@ -12808,12 +12922,6 @@ def _execute_shared_production_chain_impl(
                     read_source_sector_pulse_transitions,
                 )
 
-                previous_profile_revision = profile_revision_for_session(
-                    previous_day, capture_id=prev_cap
-                )
-                target_profile_revision = profile_revision_for_session(
-                    target_day, capture_id=target_cap
-                )
                 previous_source = read_source_version_context(
                     config,
                     target_session=previous_day,
@@ -12851,13 +12959,13 @@ def _execute_shared_production_chain_impl(
                 previous_result = {
                     **previous_pulse,
                     "target_session": previous_day.isoformat(),
-                    "profile_revision": previous_profile_revision,
+                    "profile_revision": None,
                     "source_version": previous_source,
                 }
                 target_result = {
                     **target_pulse,
                     "target_session": target_day.isoformat(),
-                    "profile_revision": target_profile_revision,
+                    "profile_revision": None,
                     "source_version": target_source,
                 }
                 _calendar_id, prior_calendar_revision, _ = _load_official_sessions(
@@ -12911,7 +13019,7 @@ def _execute_shared_production_chain_impl(
                                 "COMPLETE_QFQ_NON_PIT_CROSS_TRANSACTION_READBACK"
                             ),
                             no_change=True,
-                            profile_revision=target_profile_revision,
+                            profile_revision=None,
                             producer_version=(
                                 "SOURCE_CROSS_PERIOD_PULSE_TRANSITION_R1"
                             ),
@@ -12925,9 +13033,6 @@ def _execute_shared_production_chain_impl(
                 pass
             begin_callback(job_id=job_id, units=day_units)
             try:
-                target_profile_revision = profile_revision_for_session(
-                    target_day, capture_id=target_cap
-                )
                 report = run_source_sector_pulse_transition_day(
                     config,
                     previous_session=previous_day,
@@ -12995,7 +13100,7 @@ def _execute_shared_production_chain_impl(
                         quality_status="COMPLETE_QFQ_NON_PIT_CROSS_TRANSACTION_READBACK",
                         no_change=persistence.get("status")
                         == "IDEMPOTENT_ALREADY_PRESENT",
-                        profile_revision=target_profile_revision,
+                        profile_revision=None,
                         producer_version="SOURCE_CROSS_PERIOD_PULSE_TRANSITION_R1",
                         calendar_revision=calendar_revision,
                         sector_snapshot_ids=target_snapshots,

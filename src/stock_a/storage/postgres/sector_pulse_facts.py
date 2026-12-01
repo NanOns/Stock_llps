@@ -14,7 +14,6 @@ from stock_a.storage.postgres.research_day_facts import _row_matches
 _TABLE = "source_sector_cross_period_pulse_facts"
 _ALGORITHM = "SOURCE_CROSS_PERIOD_PULSE_R1"
 _KINDS = ("INDUSTRY", "CONCEPT")
-_SEED_PRODUCER_VERSION = "SOURCE_POOL_SEED_CORE_PROFILE_R2"
 _COLUMNS = (
     "target_session",
     "source_capture_id",
@@ -443,35 +442,6 @@ def _validate_write_scope(
         raise SectorPulsePgError(
             "SECTOR_PULSE_RAW_PARTITION_OPEN", "目标QFQ来源池分区已变化或未完整闭合"
         )
-    cursor.execute(
-        "SELECT count(*)::bigint FROM source_raw_daily "
-        "WHERE session_date=%s AND qfq_source_capture_id=%s "
-        "AND board IN ('MAIN_BOARD', 'GEM') "
-        "AND qfq_price_quality IS NOT NULL",
-        (target_session, source_capture_id),
-    )
-    research_expected_count = int(cursor.fetchone()[0])
-    cursor.execute(
-        "SELECT count(*)::bigint, count(DISTINCT source_symbol)::bigint "
-        "FROM source_pool_seed_day_facts "
-        "WHERE target_session=%s AND source_capture_id=%s "
-        "AND price_coordinate='FORWARD_ADJUSTED' "
-        "AND producer_version=%s",
-        (
-            target_session,
-            source_capture_id,
-            _SEED_PRODUCER_VERSION,
-        ),
-    )
-    seed_count, seed_symbols = cursor.fetchone()
-    if (int(seed_count), int(seed_symbols)) != (
-        research_expected_count,
-        research_expected_count,
-    ):
-        raise SectorPulsePgError(
-            "SECTOR_PULSE_PROFILE_PARTITION_OPEN",
-            "目标画像没有闭合到唯一完整Seed来源池",
-        )
     snapshots = target_result.get("snapshots_by_kind")
     all_results = target_result.get("peer_target_by_kind")
     names = target_result.get("board_names_by_kind")
@@ -799,40 +769,6 @@ def read_source_sector_pulse_day(
         _connection_identity,
     ):
         cursor.execute(
-            "SELECT count(*)::bigint FROM source_raw_daily "
-            "WHERE session_date=%s "
-            "AND board IN ('MAIN_BOARD', 'GEM')",
-            (target_session,),
-        )
-        research_expected_count = int(cursor.fetchone()[0])
-        cursor.execute(
-            "SELECT count(*)::bigint, count(DISTINCT source_symbol)::bigint "
-            "FROM source_pool_seed_day_facts WHERE "
-            "target_session=%s AND price_coordinate='FORWARD_ADJUSTED' "
-            "AND producer_version=%s",
-            (target_session, _SEED_PRODUCER_VERSION),
-        )
-        seed_count, seed_symbols = cursor.fetchone()
-        if (
-            int(seed_count) != research_expected_count
-            or int(seed_symbols) != research_expected_count
-        ):
-            for kind in _KINDS:
-                if normalized_snapshots[kind] is not None:
-                    result_by_kind[kind] = {
-                        "status": "NOT_COMPUTED",
-                        "reason_codes": ["SOURCE_PROFILE_FACTS_NOT_COMPLETE"],
-                        "snapshot_id": normalized_snapshots[kind],
-                        "facts": {},
-                    }
-            return {
-                "status": "NOT_COMPUTED",
-                "source_capture_id": source_capture_id,
-                "by_kind": result_by_kind,
-                "database_write_attempted": False,
-                "cross_period_recalculated": False,
-            }
-        cursor.execute(
             f"SELECT p.id, {', '.join('p.' + column for column in _COLUMNS)}, c.snapshot_id "
             f"FROM {_TABLE} p JOIN tdx_sector_catalog c ON c.id=p.catalog_id "
             "WHERE p.target_session=%s "
@@ -990,40 +926,6 @@ def read_source_sector_pulse_for_boards(
         _,
     ):
         cursor.execute(
-            "SELECT count(*)::bigint FROM source_raw_daily "
-            "WHERE session_date=%s "
-            "AND board IN ('MAIN_BOARD', 'GEM')",
-            (target_session,),
-        )
-        research_expected_count = int(cursor.fetchone()[0])
-        cursor.execute(
-            "SELECT count(*)::bigint,count(DISTINCT source_symbol)::bigint "
-            "FROM source_pool_seed_day_facts WHERE target_session=%s "
-            "AND price_coordinate='FORWARD_ADJUSTED' "
-            "AND producer_version=%s",
-            (target_session, _SEED_PRODUCER_VERSION),
-        )
-        seed_count, seed_symbols = cursor.fetchone()
-        if (
-            int(seed_count) != research_expected_count
-            or int(seed_symbols) != research_expected_count
-        ):
-            return {
-                "status": "NOT_COMPUTED",
-                "reason_codes": ["SOURCE_PROFILE_FACTS_NOT_COMPLETE"],
-                "source_capture_id": source_capture_id,
-                "by_board": {
-                    f"{kind}:{native_id}": {
-                        "status": "NOT_COMPUTED",
-                        "reason_codes": ["SOURCE_PROFILE_FACTS_NOT_COMPLETE"],
-                        "snapshot_id": snapshot_id,
-                    }
-                    for snapshot_id, kind, native_id in normalized
-                },
-                "board_count": len(normalized),
-                "database_write_attempted": False,
-            }
-        cursor.execute(
             f"""WITH requested(snapshot_id,board_kind,board_native_id) AS (
     SELECT * FROM unnest(%s::bigint[],%s::text[],%s::text[])
 )
@@ -1109,9 +1011,53 @@ ORDER BY requested.board_kind,requested.board_native_id COLLATE "C" OFFSET 0""",
     }
 
 
+def read_stored_sector_pulse_snapshots_by_session(
+    config: Mapping[str, Any],
+    *,
+    sessions: Sequence[date],
+) -> dict[date, dict[str, int]]:
+    """只读查询指定会话在PG中已落库的完整行业/GN PULSE快照ID对。"""
+    unique_sessions = sorted({day for day in sessions if type(day) is date})
+    if not unique_sessions:
+        return {}
+    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
+        _,
+        cursor,
+        _,
+    ):
+        cursor.execute(
+            f"""SELECT p.target_session, p.board_kind,
+                       array_agg(DISTINCT c.snapshot_id ORDER BY c.snapshot_id)
+                FROM {_TABLE} p
+                JOIN tdx_sector_catalog c ON c.id=p.catalog_id
+                WHERE p.target_session=ANY(%s::date[])
+                  AND p.algorithm_contract=%s
+                  AND p.calculation_status='COMPLETE'
+                  AND p.price_coordinate='FORWARD_ADJUSTED'
+                GROUP BY p.target_session, p.board_kind""",
+            (unique_sessions, _ALGORITHM),
+        )
+        by_day: dict[date, dict[str, int]] = {}
+        ambiguous_days: set[date] = set()
+        for target_session, board_kind, snap_ids in cursor.fetchall():
+            if target_session is None or board_kind not in _KINDS:
+                continue
+            valid_ids = [int(sid) for sid in (snap_ids or ()) if sid is not None]
+            if len(valid_ids) != 1:
+                ambiguous_days.add(target_session)
+                continue
+            by_day.setdefault(target_session, {})[str(board_kind)] = valid_ids[0]
+    return {
+        day: snaps
+        for day, snaps in by_day.items()
+        if day not in ambiguous_days and set(snaps) == set(_KINDS)
+    }
+
+
 __all__ = [
     "SectorPulsePgError",
     "persist_source_sector_pulse_day",
     "read_source_sector_pulse_day",
     "read_source_sector_pulse_for_boards",
+    "read_stored_sector_pulse_snapshots_by_session",
 ]
