@@ -1635,6 +1635,7 @@ def read_module_completion_watermarks(
                 scoped_fact_counts[scope_key] = int(cursor.fetchone()[0])
         pb_scen_counts_by_session: dict[date, int] = {}
         pb_adm_counts_by_session: dict[date, int] = {}
+        pb_cont_incomplete_sessions: set[date] = set()
         if "stock.source_d0_scenario_day_facts" in existing_tables:
             cursor.execute(
                 """SELECT target_session, count(*)::bigint
@@ -1658,6 +1659,33 @@ def read_module_completion_watermarks(
             )
             pb_adm_counts_by_session = {
                 r[0]: int(r[1]) for r in cursor.fetchall() if r[0] is not None
+            }
+        if {
+            "stock.source_pool_seed_day_facts",
+            "stock.source_d0_scenario_day_facts",
+            "stock.source_d0_formal_admission_day_facts",
+        }.issubset(existing_tables):
+            cursor.execute(
+                """SELECT DISTINCT seed.target_session
+                   FROM stock.source_pool_seed_day_facts seed
+                   CROSS JOIN (
+                       VALUES ('STRONG_PULLBACK'), ('TREND_CONTINUE')
+                   ) AS sc(scenario)
+                   LEFT JOIN stock.source_d0_scenario_day_facts s
+                     ON s.target_session = seed.target_session
+                    AND s.source_symbol = seed.source_symbol
+                    AND s.scenario = sc.scenario
+                   LEFT JOIN stock.source_d0_formal_admission_day_facts a
+                     ON a.raw_fact_id = s.id
+                    AND a.target_session = seed.target_session
+                    AND a.source_symbol = seed.source_symbol
+                    AND a.scenario = sc.scenario
+                   WHERE seed.target_session <= %s
+                     AND (s.id IS NULL OR a.id IS NULL)""",
+                (cutoff,),
+            )
+            pb_cont_incomplete_sessions = {
+                r[0] for r in cursor.fetchall() if r[0] is not None
             }
 
     latest_by_table_session: dict[tuple[str, date], dict[str, Any]] = {}
@@ -1957,8 +1985,13 @@ def read_module_completion_watermarks(
                 seed_cnt = fact_counts_by_table_session.get(
                     "stock.source_pool_seed_day_facts", {}
                 ).get(target_session, 0)
-                if pb_scen_cnt != pb_adm_cnt or (
-                    seed_cnt > 0 and (pb_scen_cnt == 0 or pb_scen_cnt < seed_cnt * 2)
+                if (
+                    target_session in pb_cont_incomplete_sessions
+                    or pb_scen_cnt != pb_adm_cnt
+                    or (
+                        seed_cnt > 0
+                        and (pb_scen_cnt == 0 or pb_scen_cnt < seed_cnt * 2)
+                    )
                 ):
                     fact_invalidated = True
             if fact_invalidated:
@@ -8321,7 +8354,21 @@ def check_d2_lifecycle_day_completion_in_cursor(
             (SELECT count(*)::bigint FROM stock.source_d0_scenario_day_facts
              WHERE target_session = %s AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')),
             (SELECT count(*)::bigint FROM stock.source_d0_formal_admission_day_facts
-             WHERE target_session = %s AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE'))
+             WHERE target_session = %s AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')),
+            (SELECT count(*)::bigint
+             FROM stock.source_pool_seed_day_facts seed
+             CROSS JOIN (VALUES ('STRONG_PULLBACK'), ('TREND_CONTINUE')) AS sc(scenario)
+             LEFT JOIN stock.source_d0_scenario_day_facts s
+               ON s.target_session = seed.target_session
+              AND s.source_symbol = seed.source_symbol
+              AND s.scenario = sc.scenario
+             LEFT JOIN stock.source_d0_formal_admission_day_facts a
+               ON a.raw_fact_id = s.id
+              AND a.target_session = seed.target_session
+              AND a.source_symbol = seed.source_symbol
+              AND a.scenario = sc.scenario
+             WHERE seed.target_session = %s
+               AND (s.id IS NULL OR a.id IS NULL))
         """,
         (
             calendar_id,
@@ -8329,6 +8376,7 @@ def check_d2_lifecycle_day_completion_in_cursor(
             target_session,
             calendar_id,
             rule_identity,
+            target_session,
             target_session,
             target_session,
             target_session,
@@ -8351,6 +8399,7 @@ def check_d2_lifecycle_day_completion_in_cursor(
         seed_cnt,
         pb_scen_cnt,
         pb_adm_cnt,
+        pb_missing_key_cnt,
     ) = (int(v) for v in cursor.fetchone())
     actual_by_table = {
         "stock.d2_episode_day_states": d2_cnt,
@@ -8367,8 +8416,10 @@ def check_d2_lifecycle_day_completion_in_cursor(
                 "is_complete": False,
                 "reason": "R04_FORMAL_LIFECYCLE_NOT_COMPUTED",
             }
-    if pb_scen_cnt != pb_adm_cnt or (
-        seed_cnt > 0 and (pb_scen_cnt == 0 or pb_scen_cnt < seed_cnt * 2)
+    if (
+        pb_missing_key_cnt > 0
+        or pb_scen_cnt != pb_adm_cnt
+        or (seed_cnt > 0 and (pb_scen_cnt == 0 or pb_scen_cnt < seed_cnt * 2))
     ):
         return {
             "is_complete": False,
@@ -9535,20 +9586,6 @@ def read_formal_maturation_work_scope(
                 if cohort_status != "AVAILABLE":
                     benchmark_incomplete.append(
                         cohort_reason or "FORMAL_COHORT_UPSTREAM_NOT_COMPLETE"
-                    )
-                if unknown_stock_scope_rows:
-                    benchmark_incomplete.append(
-                        "FORMAL_COHORT_EMPTY_SCOPE_HAS_UNMAPPED_STOCKS"
-                    )
-                    structure_incomplete.append(
-                        "FORMAL_COHORT_EMPTY_SCOPE_HAS_UNMAPPED_STOCKS"
-                    )
-                if unknown_cohort_evaluation_rows:
-                    benchmark_incomplete.append(
-                        "FORMAL_COHORT_EMPTY_SCOPE_HAS_UNKNOWN_EVALUATIONS"
-                    )
-                    structure_incomplete.append(
-                        "FORMAL_COHORT_EMPTY_SCOPE_HAS_UNKNOWN_EVALUATIONS"
                     )
                 if (
                     target_rows.get(t0)
@@ -10919,6 +10956,8 @@ def read_formal_maturation_work_scope(
                     set(structure_incomplete)
                 ),
                 "formal_structure_events_expected_rows": structure_expected,
+                "empty_scope_unmapped_stock_count": unknown_stock_scope_rows,
+                "empty_scope_unknown_evaluation_count": unknown_cohort_evaluation_rows,
             }
         return {
             "status": "AVAILABLE",

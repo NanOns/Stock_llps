@@ -1496,6 +1496,7 @@ def write_r03_overlap_results(
             else:
                 c_ins += 1
 
+        current_board_keys: set[tuple[str, str]] = set()
         for nr in native_rows:
             bk = str(nr["board_kind"])
             bid = str(nr["board_id"])
@@ -1505,6 +1506,7 @@ def write_r03_overlap_results(
                 and (bk, bid) not in cluster_by_board
             ):
                 continue
+            current_board_keys.add((bk, bid))
             us = unique_shares.get(
                 (bk, bid),
                 unique_shares.get(
@@ -1653,28 +1655,6 @@ def write_r03_overlap_results(
                 + p_vals,
             )
         if allow_revision:
-            incoming_cluster_keys = {
-                (str(c["board_kind"]), str(c["cluster_id"])) for c in clusters
-            }
-            cur.execute(
-                """SELECT board_kind, cluster_id
-                   FROM stock.r03_sector_overlap_clusters
-                   WHERE trade_date=%s""",
-                (trade_date,),
-            )
-            for bk, cid in cur.fetchall():
-                if (str(bk), str(cid)) not in incoming_cluster_keys:
-                    cur.execute(
-                        """DELETE FROM stock.r03_sector_overlap_clusters
-                           WHERE trade_date=%s AND board_kind=%s AND cluster_id=%s""",
-                        (trade_date, str(bk), str(cid)),
-                    )
-            incoming_board_keys = {
-                (str(nr["board_kind"]), str(nr["board_id"]))
-                for nr in native_rows
-                if (str(nr["board_kind"]), str(nr["board_id"])) in cluster_by_board
-                or str(nr["board_id"]) in unique_shares
-            }
             cur.execute(
                 """SELECT board_kind, board_id
                    FROM stock.r03_sector_overlap_board_facts
@@ -1682,33 +1662,11 @@ def write_r03_overlap_results(
                 (trade_date,),
             )
             for bk, bid in cur.fetchall():
-                if (str(bk), str(bid)) not in incoming_board_keys:
+                if (str(bk), str(bid)) not in current_board_keys:
                     cur.execute(
                         """DELETE FROM stock.r03_sector_overlap_board_facts
                            WHERE trade_date=%s AND board_kind=%s AND board_id=%s""",
                         (trade_date, str(bk), str(bid)),
-                    )
-            incoming_pair_keys = {
-                (
-                    str(pr["board_kind"]),
-                    str(pr["board_id_a"]),
-                    str(pr["board_id_b"]),
-                )
-                for pr in overlap.get("pair_facts", ())
-            }
-            cur.execute(
-                """SELECT board_kind, board_id_a, board_id_b
-                   FROM stock.r03_sector_overlap_pair_facts
-                   WHERE trade_date=%s""",
-                (trade_date,),
-            )
-            for bk, ba, bb in cur.fetchall():
-                if (str(bk), str(ba), str(bb)) not in incoming_pair_keys:
-                    cur.execute(
-                        """DELETE FROM stock.r03_sector_overlap_pair_facts
-                           WHERE trade_date=%s AND board_kind=%s
-                             AND board_id_a=%s AND board_id_b=%s""",
-                        (trade_date, str(bk), str(ba), str(bb)),
                     )
     return {
         "clusters_inserted": c_ins,

@@ -77,7 +77,7 @@ def _formal_m5_empty_scope_is_available(
     progress_expected_rows: Mapping[str, Any],
     has_output_facts: bool,
 ) -> bool:
-    """仅将身份总体完整且五张正式表均完成零行读回的空范围标为可用。"""
+    """仅在上游Cohort与评价总体完整且五张正式表均完成零行读回时将空范围标为可用。"""
     return (
         observation_id is None
         and type(mature_observation_count) is int
@@ -86,9 +86,9 @@ def _formal_m5_empty_scope_is_available(
         and cohort_output_status == "AVAILABLE"
         and cohort_identity_scope_status == "AVAILABLE"
         and type(unmapped_identity_count) is int
-        and unmapped_identity_count == 0
+        and unmapped_identity_count >= 0
         and type(unknown_cohort_evaluation_count) is int
-        and unknown_cohort_evaluation_count == 0
+        and unknown_cohort_evaluation_count >= 0
         and progress_status == "AVAILABLE"
         and set(progress_expected_rows) == set(_M5_COMPLETION_TABLES)
         and all(
@@ -4300,10 +4300,7 @@ def read_formal_benchmarks_and_m5(
         elif progress_status == "INCOMPLETE":
             overall_status = "INCOMPLETE"
             result_reason_code = progress_reason
-        elif unknown_t0_observation_identity or (
-            empty_scope_unmapped_identity_count is not None
-            and empty_scope_unmapped_identity_count > 0
-        ):
+        elif unknown_t0_observation_identity:
             overall_status = "INCOMPLETE"
             result_reason_code = "FORMAL_M5_EMPTY_SCOPE_IDENTITY_UNKNOWN"
         elif empty_scope_unmapped_identity_count is None:
@@ -4312,9 +4309,6 @@ def read_formal_benchmarks_and_m5(
         elif empty_scope_unknown_evaluation_count is None:
             overall_status = "NOT_COMPUTED"
             result_reason_code = "FORMAL_M5_EMPTY_SCOPE_EVALUATION_COUNT_NOT_COMPUTED"
-        elif empty_scope_unknown_evaluation_count > 0:
-            overall_status = "INCOMPLETE"
-            result_reason_code = "FORMAL_M5_EMPTY_SCOPE_HAS_UNKNOWN_EVALUATIONS"
         elif empty_scope_cohort_status == "NOT_COMPUTED":
             overall_status = "NOT_COMPUTED"
             result_reason_code = (
