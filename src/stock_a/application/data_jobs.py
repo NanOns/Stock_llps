@@ -676,6 +676,15 @@ def _request_fields(body: Any) -> dict[str, Any]:
                 "DATA_JOB_SCOPE_EMPTY",
                 "基础数据会话数与系统业务数据会话数不能同时为0。",
             )
+        if (
+            history_count > 0
+            and business_output_session_count > 0
+            and history_count <= business_output_session_count
+        ):
+            raise DataJobError(
+                "DATA_JOB_SCOPE_NM_INVALID",
+                "基础数据会话数N与系统业务数据会话数M同时大于0时，必须满足N>M。",
+            )
         if operation in _CLEANUP_OPERATIONS:
             raise DataJobError(
                 "DATA_JOB_CLEANUP_SCOPE_INVALID",
@@ -3286,9 +3295,14 @@ class DataJobCoordinator:
 
         core_done = _mod_done("CORE_PROFILE")
         d0_done = _mod_done("D0")
+        _warmup_only_mods = {"CORE_PROFILE", "CROSS_SECTION", "D0"}
+        formal_biz_done_union: set[str] = set()
         all_biz_done_union: set[str] = set()
         for mod in (*_ALL_BASE_MODULES, *_ALL_RESEARCH_MODULES):
-            all_biz_done_union.update(_mod_done(mod))
+            done_mod_days = _mod_done(mod)
+            all_biz_done_union.update(done_mod_days)
+            if mod not in _warmup_only_mods:
+                formal_biz_done_union.update(done_mod_days)
 
         # 复用现役 stock.data_jobs 中的合法初始化请求范围，确保已知请求首日未完成但后日完成时不被排除
         req_base_anchors: list[date] = []
@@ -3340,7 +3354,12 @@ class DataJobCoordinator:
             if d <= target:
                 base_anchor_candidates.append(d)
         biz_anchor_candidates_dates: list[date] = list(req_biz_anchors)
-        for s in core_done or d0_done or all_biz_done_union:
+        biz_fact_days_for_anchor = (
+            formal_biz_done_union
+            if (formal_biz_done_union or req_biz_anchors)
+            else (d0_done or core_done or all_biz_done_union)
+        )
+        for s in biz_fact_days_for_anchor:
             d = date.fromisoformat(s)
             if d <= target:
                 biz_anchor_candidates_dates.append(d)
@@ -3539,6 +3558,89 @@ class DataJobCoordinator:
                     if iso >= earliest_gap:
                         mod_days.add(iso)
             module_sessions[mod] = sorted(mod_days)
+
+        # A02-3：核查已完成的 R03_SECTOR_NATIVE 对应 t-1/t-3 合法预热端点是否缺失或刚补齐但旧 R03 仍为 dq5=NULL
+        r03_native_done = _mod_done("R03_SECTOR_NATIVE")
+        r03_existing_check_days = [
+            d for d in biz_expected_days if d.isoformat() in r03_native_done
+        ]
+        r03_dq5_known_by_day: dict[str, tuple[int, int]] = {}
+        if r03_existing_check_days:
+            from stock_a.storage.postgres import source_raw as _r03_raw_pg
+
+            with _r03_raw_pg._transaction(self.config, write=False) as (
+                _conn,
+                _r03_cur,
+                _scope,
+            ):
+                _r03_cur.execute(
+                    """
+                    SELECT trade_date,
+                           count(*) FILTER (WHERE dq5 IS NOT NULL)::bigint,
+                           count(*) FILTER (WHERE breadth_delta1 IS NOT NULL)::bigint
+                    FROM stock.r03_sector_native_day_facts
+                    WHERE trade_date = ANY(%s::date[])
+                    GROUP BY trade_date
+                    """,
+                    (r03_existing_check_days,),
+                )
+                for _td, _dq5_cnt, _bd1_cnt in _r03_cur.fetchall():
+                    r03_dq5_known_by_day[_td.isoformat()] = (
+                        int(_dq5_cnt or 0),
+                        int(_bd1_cnt or 0),
+                    )
+        r03_dep_recompute_days: set[str] = set()
+        r03_missing_core_endpoints: set[str] = set()
+        r03_missing_cs_d0_endpoints: set[str] = set()
+        for d in r03_existing_check_days:
+            d_iso = d.isoformat()
+            d_idx = eligible_idx_by_day.get(d, -1)
+            dq5_cnt, bd1_cnt = r03_dq5_known_by_day.get(d_iso, (0, 0))
+            t1_d = eligible[d_idx - 1] if d_idx >= 1 else None
+            t3_d = eligible[d_idx - 3] if d_idx >= 3 else None
+            if t1_d is not None and t1_d >= base_anchor:
+                t1_iso = t1_d.isoformat()
+                if t1_iso not in core_done:
+                    r03_missing_core_endpoints.add(t1_iso)
+                    r03_dep_recompute_days.add(d_iso)
+                elif bd1_cnt == 0:
+                    r03_dep_recompute_days.add(d_iso)
+                if t1_iso not in _mod_done("CROSS_SECTION"):
+                    r03_missing_cs_d0_endpoints.add(t1_iso)
+                    r03_dep_recompute_days.add(d_iso)
+                if t1_iso not in d0_done:
+                    r03_missing_cs_d0_endpoints.add(t1_iso)
+                    r03_dep_recompute_days.add(d_iso)
+            if t3_d is not None and t3_d >= base_anchor:
+                t3_iso = t3_d.isoformat()
+                if t3_iso not in core_done:
+                    r03_missing_core_endpoints.add(t3_iso)
+                    r03_dep_recompute_days.add(d_iso)
+                elif dq5_cnt == 0:
+                    r03_dep_recompute_days.add(d_iso)
+        if r03_missing_core_endpoints:
+            module_sessions["CORE_PROFILE"] = sorted(
+                set(module_sessions.get("CORE_PROFILE", ()))
+                | r03_missing_core_endpoints
+            )
+        if r03_missing_cs_d0_endpoints:
+            for _ep_mod in ("CROSS_SECTION", "D0"):
+                module_sessions[_ep_mod] = sorted(
+                    set(module_sessions.get(_ep_mod, ())) | r03_missing_cs_d0_endpoints
+                )
+        if r03_dep_recompute_days:
+            min_r03_dep = min(r03_dep_recompute_days)
+            stateful_after = {
+                iso for iso in biz_expected_isos if iso >= min_r03_dep
+            } | r03_dep_recompute_days
+            for _r03_m in ("R03_SECTOR_NATIVE", "R03_SECTOR_OVERLAP", "R03_SECTOR_LOO"):
+                module_sessions[_r03_m] = sorted(
+                    set(module_sessions.get(_r03_m, ())) | r03_dep_recompute_days
+                )
+            for _st_m in ("R03_SECTOR_ROTATION", "D2_LIFECYCLE"):
+                module_sessions[_st_m] = sorted(
+                    set(module_sessions.get(_st_m, ())) | stateful_after
+                )
 
         # A03：D2_LIFECYCLE 或 R03 存在缺口/需级联重算时，自动将受影响日期同步并入下游 R05 消费者，
         # 具体到规则级别的精准筛选由 _complete_plan 负责，无关规则保持 NO_CHANGE。
@@ -4567,6 +4669,79 @@ class DataJobCoordinator:
             and request["operation"] == "FILL_MISSING"
             else {}
         )
+        _wm_by_mod = _r03_watermarks.get("completed_sessions_by_module", {})
+        if request["operation"] == "FILL_MISSING":
+            _core_planned_run_days = set(
+                plan.get("module_output_sessions", {}).get("CORE_PROFILE", ())
+            ) - set(_wm_by_mod.get("CORE_PROFILE", ()))
+            _cs_seed_d0_planned_run_days = (
+                set(plan.get("module_output_sessions", {}).get("CROSS_SECTION", ()))
+                - set(_wm_by_mod.get("CROSS_SECTION", ()))
+            ) | (
+                set(plan.get("module_output_sessions", {}).get("D0", ()))
+                - set(_wm_by_mod.get("D0", ()))
+            )
+        else:
+            _core_planned_run_days = set(
+                plan.get("module_output_sessions", {}).get("CORE_PROFILE", ())
+            )
+            _cs_seed_d0_planned_run_days = set(
+                plan.get("module_output_sessions", {}).get("CROSS_SECTION", ())
+            ) | set(plan.get("module_output_sessions", {}).get("D0", ()))
+        _r03_official_sessions: list[date] = []
+        _r03_official_idx: dict[date, int] = {}
+        _r03_dq5_known: dict[str, tuple[int, int]] = {}
+        if any(m in request["selected_modules"] for m in _R03_TABLE_BY_MODULE):
+            try:
+                _c_id, _c_rev, _off_sess = _load_official_sessions(
+                    date.fromisoformat(plan["research_cutoff"])
+                )
+                _r03_official_sessions = [
+                    d
+                    for d in _off_sess
+                    if d <= date.fromisoformat(plan["research_cutoff"])
+                ]
+                _r03_official_idx = {d: i for i, d in enumerate(_r03_official_sessions)}
+            except Exception:
+                _r03_official_sessions = []
+                _r03_official_idx = {}
+            _r03_native_days_dates = [
+                date.fromisoformat(d)
+                for d in plan.get("module_output_sessions", {}).get(
+                    "R03_SECTOR_NATIVE", ()
+                )
+            ]
+            if _r03_native_days_dates and request["operation"] == "FILL_MISSING":
+                from stock_a.storage.postgres import source_raw as _r03_raw_pg
+
+                with _r03_raw_pg._transaction(self.config, write=False) as (
+                    _conn,
+                    _cur_r03_plan,
+                    _scope,
+                ):
+                    _cur_r03_plan.execute(
+                        """
+                        SELECT trade_date,
+                               count(*) FILTER (WHERE dq5 IS NOT NULL)::bigint,
+                               count(*) FILTER (WHERE breadth_delta1 IS NOT NULL)::bigint
+                        FROM stock.r03_sector_native_day_facts
+                        WHERE trade_date = ANY(%s::date[])
+                        GROUP BY trade_date
+                        """,
+                        (_r03_native_days_dates,),
+                    )
+                    for _td, _dq5_c, _bd1_c in _cur_r03_plan.fetchall():
+                        _r03_dq5_known[_td.isoformat()] = (
+                            int(_dq5_c or 0),
+                            int(_bd1_c or 0),
+                        )
+        _core_completed_watermarks = set(
+            _r03_watermarks.get("completed_sessions_by_module", {}).get(
+                "CORE_PROFILE", ()
+            )
+        )
+        _r03_native_triggered_days: set[str] = set()
+        _r03_rotation_triggered = False
         for r03_mod, r03_table in _R03_TABLE_BY_MODULE.items():
             if r03_mod in request["selected_modules"]:
                 sector_source_will_generate = (
@@ -4577,7 +4752,61 @@ class DataJobCoordinator:
                         r03_mod, ()
                     )
                 )
-                for day in plan.get("module_output_sessions", {}).get(r03_mod, ()):
+                for day in sorted(
+                    plan.get("module_output_sessions", {}).get(r03_mod, ())
+                ):
+                    day_d = date.fromisoformat(day)
+                    d_pos = _r03_official_idx.get(day_d, -1)
+                    t1_iso = (
+                        _r03_official_sessions[d_pos - 1].isoformat()
+                        if d_pos >= 1
+                        else None
+                    )
+                    t3_iso = (
+                        _r03_official_sessions[d_pos - 3].isoformat()
+                        if d_pos >= 3
+                        else None
+                    )
+                    dep_changed = False
+                    if r03_mod == "R03_SECTOR_NATIVE":
+                        dq5_c, bd1_c = _r03_dq5_known.get(day, (0, 0))
+                        if any(
+                            ep is not None and ep in _core_planned_run_days
+                            for ep in (day, t1_iso, t3_iso)
+                        ):
+                            dep_changed = True
+                        elif day in _cs_seed_d0_planned_run_days:
+                            dep_changed = True
+                        elif (
+                            t3_iso is not None
+                            and t3_iso in _core_completed_watermarks
+                            and dq5_c == 0
+                        ):
+                            dep_changed = True
+                        elif (
+                            t1_iso is not None
+                            and t1_iso in _core_completed_watermarks
+                            and bd1_c == 0
+                        ):
+                            dep_changed = True
+                    elif r03_mod in {"R03_SECTOR_OVERLAP", "R03_SECTOR_LOO"}:
+                        if (
+                            day in _r03_native_triggered_days
+                            or day in _core_planned_run_days
+                            or day in _cs_seed_d0_planned_run_days
+                        ):
+                            dep_changed = True
+                    elif r03_mod == "R03_SECTOR_ROTATION":
+                        if (
+                            _r03_rotation_triggered
+                            or day in _r03_native_triggered_days
+                            or (
+                                t1_iso is not None
+                                and t1_iso in _cs_seed_d0_planned_run_days
+                            )
+                            or day in _cs_seed_d0_planned_run_days
+                        ):
+                            dep_changed = True
                     if (
                         sector_pair.get("status") != "AVAILABLE"
                         and not sector_source_will_generate
@@ -4587,14 +4816,19 @@ class DataJobCoordinator:
                         request["operation"] == "FILL_MISSING"
                         and not sector_source_will_generate
                         and day in r03_completed_sessions
+                        and not dep_changed
                     ):
                         day_status = "NO_CHANGE"
                     else:
                         day_status = "NOT_STARTED"
+                        if r03_mod == "R03_SECTOR_NATIVE":
+                            _r03_native_triggered_days.add(day)
+                        elif r03_mod == "R03_SECTOR_ROTATION":
+                            _r03_rotation_triggered = True
                     _unit(
                         plan["stage_units"],
                         stage=r03_mod,
-                        target_session=date.fromisoformat(day),
+                        target_session=day_d,
                         business_table=r03_table,
                         status=day_status,
                         error_code=sector_pair.get("reason_code")
@@ -4723,8 +4957,20 @@ class DataJobCoordinator:
                 )
         d2_planned_run_sessions: set[str] = set()
         if "D2_LIFECYCLE" in request["selected_modules"]:
+            d2_wm = _r03_watermarks
+            if not d2_wm and request["operation"] == "FILL_MISSING":
+                d2_wm = data_job_pg.read_module_completion_watermarks(
+                    self.config, cutoff=date.fromisoformat(plan["research_cutoff"])
+                )
             d2_completed_sessions = set(
                 coverage.get("module_completed_sessions", {}).get("D2_LIFECYCLE", ())
+            ) | set(
+                d2_wm.get("completed_sessions_by_module", {}).get("D2_LIFECYCLE", ())
+            )
+            d2_upstream_planned_days = (
+                _core_planned_run_days
+                | _cs_seed_d0_planned_run_days
+                | _r03_native_triggered_days
             )
             prior_d2_needs_run = False
             for day_text in sorted(
@@ -4734,6 +4980,7 @@ class DataJobCoordinator:
                     request["operation"] == "FILL_MISSING"
                     and day_text in d2_completed_sessions
                     and not prior_d2_needs_run
+                    and day_text not in d2_upstream_planned_days
                 ):
                     day_status = "NO_CHANGE"
                 else:
@@ -5243,8 +5490,7 @@ class DataJobCoordinator:
                         )
                     elif stage in {"FOCUS_FORMAL", "FOCUS_RESEARCH_CONTEXT"}:
                         mod_key = stage
-                    elif stage in _R03_TABLE_BY_MODULE and not tdx_pending:
-                        mod_key = stage
+                    # R03 模块已在上方完成精确水位与 t/t-1/t-3 依赖变更判定，此处不得再次无条件覆盖回 NO_CHANGE。
                     if mod_key is not None and (
                         day_iso in set(completed_by_mod.get(mod_key, ()))
                         or day_iso in set(watermarks.get(mod_key, ()))
@@ -11363,7 +11609,7 @@ def _execute_shared_production_chain_impl(
                                    FROM stock.source_raw_daily
                                    WHERE session_date=%s
                                      AND source_symbol=ANY(%s::text[])
-                                     AND board IN ('MAIN_BOARD','GEM')
+                                     AND board IN ('MAIN_BOARD','GEM','STAR_BOARD')
                                      AND qfq_source_capture_id IS NOT NULL""",
                                 (day, list(target_symbols)),
                             )

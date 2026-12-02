@@ -665,7 +665,7 @@ def _validate_facts(
             _SYMBOL.fullmatch(item.source_symbol) is None
             or item.market not in {"SH", "SZ"}
             or item.source_symbol[:2] != item.market
-            or item.board not in {"MAIN_BOARD", "GEM"}
+            or item.board not in {"MAIN_BOARD", "GEM", "STAR_BOARD"}
             or item.structure_type not in expected_d1_type_set
             or item.generation_state not in {"GENERATED", "NOT_GENERATED", "UNKNOWN"}
             or item.history_row_count < 1
@@ -809,7 +809,7 @@ def _verify_raw_source(
             """SELECT count(*),count(DISTINCT source_symbol),
                       count(DISTINCT qfq_source_capture_id),min(qfq_source_capture_id)
                FROM source_raw_daily
-               WHERE session_date=%s AND board IN ('MAIN_BOARD','GEM')
+               WHERE session_date=%s AND board IN ('MAIN_BOARD','GEM','STAR_BOARD')
                  AND source_symbol=ANY(%s::text[])""",
             (session, sorted(symbols)),
         )
@@ -857,7 +857,7 @@ def _verify_raw_source(
     fact_union_symbols = {item.source_symbol for item in facts.d0_facts}
     cursor.execute(
         """SELECT source_symbol FROM source_raw_daily
-           WHERE session_date=%s AND board IN ('MAIN_BOARD','GEM')
+           WHERE session_date=%s AND board IN ('MAIN_BOARD','GEM','STAR_BOARD')
              AND source_symbol=ANY(%s::text[])
            ORDER BY source_symbol""",
         (facts.before_session, sorted(before_symbols)),
@@ -3027,9 +3027,16 @@ def persist_d1_active_anchors_and_observations_in_cursor(
     structure_facts_updated = 0
     if structure_day_updates:
         update_params: list[tuple[Any, ...]] = []
+        expected_keys: list[tuple[date, str, str]] = []
         for item in structure_day_updates:
             l_num, l_den = _ratio_pair(item.get("lower"))
             u_num, u_den = _ratio_pair(item.get("upper"))
+            key_triple = (
+                item["target_session"],
+                str(item["source_symbol"]),
+                str(item["structure_type"]),
+            )
+            expected_keys.append(key_triple)
             update_params.append(
                 (
                     item["generation_state"],
@@ -3044,13 +3051,39 @@ def persist_d1_active_anchors_and_observations_in_cursor(
                     u_num,
                     u_den,
                     item.get("source_ref"),
-                    item["target_session"],
-                    item["source_symbol"],
-                    item["structure_type"],
+                    key_triple[0],
+                    key_triple[1],
+                    key_triple[2],
                 )
             )
-        cursor.executemany(
+        expected_key_set = set(expected_keys)
+        cursor.execute(
             """
+            SELECT target_session, source_symbol, structure_type
+            FROM stock.source_d1_structure_day_facts
+            WHERE target_session = ANY(%s::date[])
+              AND source_symbol = ANY(%s::text[])
+              AND structure_type = ANY(%s::text[])
+            """,
+            (
+                sorted({k[0] for k in expected_key_set}),
+                sorted({k[1] for k in expected_key_set}),
+                sorted({k[2] for k in expected_key_set}),
+            ),
+        )
+        existing_keys = {
+            (row[0], str(row[1]), str(row[2])) for row in cursor.fetchall()
+        }
+        missing_keys = sorted(expected_key_set - existing_keys)
+        if missing_keys:
+            sample = ", ".join(
+                f"{d.isoformat()}/{s}/{t}" for d, s, t in missing_keys[:5]
+            )
+            raise ResearchDayPgError(
+                "D1_STRUCTURE_DAY_FACT_MISSING",
+                f"动态MA结构日事实缺少目标行({len(missing_keys)}条，样例: {sample})，拒绝提交半成品锚点与观察，请先补齐D1结构日事实。",
+            )
+        update_sql = """
             UPDATE stock.source_d1_structure_day_facts
             SET generation_state = %s,
                 generation_reason = %s,
@@ -3067,10 +3100,15 @@ def persist_d1_active_anchors_and_observations_in_cursor(
             WHERE target_session = %s
               AND source_symbol = %s
               AND structure_type = %s
-            """,
-            update_params,
-        )
-        structure_facts_updated = len(update_params)
+        """
+        for param in update_params:
+            cursor.execute(update_sql, param)
+            if cursor.rowcount != 1:
+                raise ResearchDayPgError(
+                    "D1_STRUCTURE_DAY_FACT_UPDATE_MISMATCH",
+                    f"动态MA结构日事实更新匹配行数异常({cursor.rowcount}!=1): {param[12]}/{param[13]}/{param[14]}",
+                )
+            structure_facts_updated += int(cursor.rowcount)
     return {
         "anchors_upserted": len(anchor_id_by_uid),
         "observations_upserted": obs_inserted,

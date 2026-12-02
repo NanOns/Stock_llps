@@ -111,7 +111,29 @@ export function mount(root, routeContext) {
     leftPanel.className = "panel";
     const leftHead = document.createElement("div");
     leftHead.className = "panel-header";
-    leftHead.innerHTML = `<h3 class="panel-title">正式 Focus 跟踪（共 ${formatInt(data.total)} 条）</h3><span class="tag tag-warn">自动研究跟踪 · 非持仓</span>`;
+    const filterTitle = state.filterSymbol
+      ? ` · 已按 ${state.filterSymbol} 筛选`
+      : "";
+    leftHead.innerHTML = `<h3 class="panel-title">正式 Focus 跟踪（共 ${formatInt(data.total)} 条${filterTitle}）</h3>`;
+    const headTools = document.createElement("div");
+    headTools.className = "panel-tools";
+    if (state.filterSymbol) {
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "btn btn-sm";
+      clearBtn.textContent = "清除个股筛选";
+      clearBtn.addEventListener("click", () => {
+        state.filterSymbol = "";
+        state.focusOffset = 0;
+        loadCurrentTab();
+      });
+      headTools.appendChild(clearBtn);
+    }
+    const badge = document.createElement("span");
+    badge.className = "tag tag-warn";
+    badge.textContent = "自动研究跟踪 · 非持仓";
+    headTools.appendChild(badge);
+    leftHead.appendChild(headTools);
     const leftBody = document.createElement("div");
     leftPanel.append(leftHead, leftBody);
 
@@ -647,6 +669,7 @@ export function mount(root, routeContext) {
       try {
         const res = await fetchFormalFocus({
           tradeDate: appState.tradeDate,
+          symbol: state.filterSymbol || "",
           offset: state.focusOffset,
           limit: 50,
           signal,

@@ -279,7 +279,7 @@ def _persist_market_breadth_once(
         cursor.execute(
             """SELECT source_symbol,qfq_source_capture_id FROM stock.source_raw_daily
                WHERE session_date=%s
-                 AND board IN ('MAIN_BOARD', 'GEM')
+                 AND board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
                  AND source_symbol=ANY(%s::text[])
                ORDER BY source_symbol""",
             (target_session, sorted(item.source_symbol for item in result.symbols)),

@@ -279,12 +279,14 @@ export function mount(root, routeContext) {
     const grid = document.createElement("div");
     grid.className = "overview-boards-grid";
 
-    // 左：今日变化板块
+    // 左：今日变化板块（仅真实变化，上限15，不以静态排名补满）
     const secPanel = document.createElement("div");
     secPanel.className = "panel";
     const secHeader = document.createElement("div");
     secHeader.className = "panel-header";
-    secHeader.innerHTML = '<h3 class="panel-title">今日重点板块（上限15）</h3>';
+    const secStatus = state.sectors?.native?.status || "";
+    const secTotal = Number(state.sectors?.native?.total ?? 0);
+    secHeader.innerHTML = `<h3 class="panel-title">今日真实变化板块（${secTotal > 0 ? `共${secTotal}个 · 上限15` : "上限15"}）</h3>`;
     const secMore = document.createElement("button");
     secMore.type = "button";
     secMore.className = "btn btn-sm";
@@ -295,18 +297,27 @@ export function mount(root, routeContext) {
     secPanel.append(secHeader, secBody);
 
     const secItems = (state.sectors?.native?.items || []).slice(0, 15);
+    const secNotComputed = secStatus === "NOT_COMPUTED";
     renderDataTable(secBody, {
       loading: !state.sectors && !state.errors.sectors,
       rows: secItems,
       maxHeight: "360px",
       emptyState: {
-        kind: state.errors.sectors ? "error" : "empty",
+        kind: state.errors.sectors
+          ? "error"
+          : secNotComputed
+            ? "not_computed"
+            : "empty",
         title: state.errors.sectors
-          ? "板块数据读取失败"
-          : "该日期暂无已存板块事实",
+          ? "板块变化读取失败"
+          : secNotComputed
+            ? "该日期尚未计算正式板块事实"
+            : "已完成 · 当日无真实变化板块",
         detail:
           state.errors.sectors?.message ||
-          "可切换至已完成正式业务日或查看全板块目录。",
+          (secNotComputed
+            ? "请切换至已完成正式业务日。"
+            : "仅展示真实状态跃迁、轮动/PULSE或资格变化板块，不拿静态高RS5排名补满；可点击「全部板块」查看全目录。"),
       },
       columns: [
         {
@@ -325,9 +336,16 @@ export function mount(root, routeContext) {
           },
         },
         {
-          key: "kind",
-          label: "类型",
-          render: (b) => boardKindLabel(b.board_kind),
+          key: "change",
+          label: "变化依据",
+          render: (b) => {
+            const reasons = Array.isArray(b.change_reasons)
+              ? b.change_reasons
+              : [];
+            return reasons.length > 0
+              ? reasons.slice(0, 2).join(" / ")
+              : boardKindLabel(b.board_kind);
+          },
         },
         {
           key: "rs5",
@@ -373,13 +391,15 @@ export function mount(root, routeContext) {
         navigateToSector(b.board_kind, b.board_id, { from: "overview" }),
     });
 
-    // 右：今日独立个股（去重，上限30）
+    // 右：今日真实变化个股（独立去重，上限30，不以静态Priority补满）
     const stkPanel = document.createElement("div");
     stkPanel.className = "panel";
     const stkHeader = document.createElement("div");
     stkHeader.className = "panel-header";
-    stkHeader.innerHTML =
-      '<h3 class="panel-title">今日研究个股（独立去重 · 上限30）</h3>';
+    const stkChangeBlock = state.stocks?.today_changes || null;
+    const stkStatus = stkChangeBlock?.status || state.stocks?.status || "";
+    const stkTotal = Number(stkChangeBlock?.total ?? 0);
+    stkHeader.innerHTML = `<h3 class="panel-title">今日真实变化个股（${stkTotal > 0 ? `共${stkTotal}只 · ` : ""}独立去重上限30）</h3>`;
     const stkMore = document.createElement("button");
     stkMore.type = "button";
     stkMore.className = "btn btn-sm";
@@ -392,10 +412,8 @@ export function mount(root, routeContext) {
     stkPanel.append(stkHeader, stkBody);
 
     const rawStocks =
+      stkChangeBlock?.items ||
       state.stocks?.r04_formal_summary?.stock_priority?.items ||
-      state.stocks?.results?.stock_priority_items ||
-      state.stocks?.results?.items ||
-      state.stocks?.results?.stocks ||
       [];
     // 严格按规范证券代码独立去重并限制上限 30
     const seen = new Set();
@@ -407,19 +425,28 @@ export function mount(root, routeContext) {
       uniqueStocks.push(s);
       if (uniqueStocks.length >= 30) break;
     }
+    const stkNotComputed = stkStatus === "NOT_COMPUTED";
 
     renderDataTable(stkBody, {
       loading: !state.stocks && !state.errors.stocks,
       rows: uniqueStocks,
       maxHeight: "360px",
       emptyState: {
-        kind: state.errors.stocks ? "error" : "empty",
+        kind: state.errors.stocks
+          ? "error"
+          : stkNotComputed
+            ? "not_computed"
+            : "empty",
         title: state.errors.stocks
-          ? "个股数据读取失败"
-          : "该日期暂无已存正式个股变化",
+          ? "个股变化读取失败"
+          : stkNotComputed
+            ? "该日期尚未计算正式个股研究事实"
+            : "已完成 · 当日无真实变化个股",
         detail:
           state.errors.stocks?.message ||
-          "未计算或合法零结果时，可前往个股研究查看基础数据。",
+          (stkNotComputed
+            ? "请切换至已完成正式业务日。"
+            : "仅展示当日正式 Radar 变化、D2 状态迁移、正式准入或材料级结构变化的独立个股，不拿静态高 Priority 补满；可点击「全市场排序」查看完整榜单。"),
       },
       columns: [
         {

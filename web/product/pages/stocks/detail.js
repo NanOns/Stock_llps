@@ -39,6 +39,7 @@ import {
 } from "../../core/labels.js";
 import { navigateTo, navigateToSector } from "../../core/router.js";
 import {
+  fetchStockFocusHistory,
   fetchStockIdentity,
   fetchStockLooSupport,
   fetchStockPeriods,
@@ -58,17 +59,20 @@ export function mountStockDetailView(
     period: "DAILY", // DAILY | WEEKLY | MONTHLY
     coordinate: "FORWARD_ADJUSTED", // FORWARD_ADJUSTED | RAW_UNADJUSTED
     visibleCount: 80,
+    requestedSessions: 80,
     volumeMode: "volume",
     showMA: { ma5: true, ma10: true, ma20: true, ma60: true },
     showOverlays: true,
     detailTab: "structure",
     identity: null,
     research: null,
+    rawQuote: null,
     rawTimeline: null,
     qfqTimeline: null,
     periodsByCoord: {},
     looIndustry: null,
     looConcept: null,
+    focusHistory: null,
   };
 
   container.innerHTML = "";
@@ -184,10 +188,18 @@ export function mountStockDetailView(
   rangeSelect.className = "select-sm";
   rangeSelect.setAttribute("aria-label", "显示区间");
   rangeSelect.innerHTML =
-    '<option value="80">近80日</option><option value="60">近60日</option><option value="20">近20日</option><option value="ALL">全部已存</option>';
+    '<option value="80">近80日</option><option value="60">近60日</option><option value="20">近20日</option><option value="200">近200日</option><option value="ALL">全部已存(≤250日)</option>';
   rangeSelect.addEventListener("change", () => {
-    viewState.visibleCount =
-      rangeSelect.value === "ALL" ? "ALL" : Number(rangeSelect.value);
+    const val = rangeSelect.value;
+    viewState.visibleCount = val === "ALL" ? "ALL" : Number(val);
+    const needSessions = val === "ALL" ? 250 : Math.max(80, Number(val));
+    if (needSessions > viewState.requestedSessions) {
+      viewState.requestedSessions = needSessions;
+      viewState.qfqTimeline = null;
+      viewState.rawTimeline = null;
+      refreshChartSeries();
+      return;
+    }
     chart?.setVisibleCount(viewState.visibleCount);
   });
 
@@ -301,15 +313,22 @@ export function mountStockDetailView(
 
   function renderHeaderAndQuote() {
     const idn = viewState.identity;
-    const rawPts = viewState.rawTimeline?.points || [];
-    const latestRaw = rawPts[rawPts.length - 1] || null;
-    const bar =
-      latestRaw?.raw_ohlc ||
-      latestRaw?.bar ||
-      latestRaw?.ohlc ||
-      latestRaw ||
-      {};
-    const act = latestRaw?.raw_activity || bar;
+    const rawPts =
+      viewState.rawTimeline?.points || viewState.rawQuote?.points || [];
+    // 严格按选定研究日精准匹配，绝不用 rawPts[-1] 冒充选定研究日
+    const targetRaw =
+      rawPts.find((p) => String(p?.session_date || "") === String(tradeDate)) ||
+      null;
+    const bar = targetRaw?.raw_ohlc || {};
+    const act = targetRaw?.raw_activity || bar;
+    const rawStatus = targetRaw?.raw_status || targetRaw?.bar_status || "";
+    const isMissingBar =
+      !targetRaw ||
+      rawStatus === "MISSING" ||
+      rawStatus === "TARGET_MISSING" ||
+      (bar.close == null && targetRaw?.raw_close == null);
+    const isSuspended =
+      String(bar.tradestatus ?? targetRaw?.raw_tradestatus_value ?? "") === "0";
 
     const name = displayStockName(idn || extractStockRow());
     const code = displayStockCode(idn, symbol);
@@ -333,7 +352,12 @@ export function mountStockDetailView(
           : "正式研究范围";
       metaBadges.appendChild(scopeTag);
 
-      if (idn.target_bar_present === false) {
+      if (isSuspended) {
+        const suspTag = document.createElement("span");
+        suspTag.className = "tag tag-warn";
+        suspTag.textContent = "已证停牌";
+        metaBadges.appendChild(suspTag);
+      } else if (idn.target_bar_present === false || isMissingBar) {
         const noBarTag = document.createElement("span");
         noBarTag.className = "tag tag-warn";
         noBarTag.textContent = "当日无Bar（非停牌推定）";
@@ -344,56 +368,80 @@ export function mountStockDetailView(
     quoteStrip.innerHTML = "";
     const row = document.createElement("div");
     row.className = "quote-grid";
-    const closeVal = bar.close ?? bar.close_price ?? latestRaw?.raw_close;
-    const prevPoint = rawPts.length >= 2 ? rawPts[rawPts.length - 2] : null;
-    const prevBar = prevPoint?.raw_ohlc || prevPoint?.bar || prevPoint || {};
-    const preCloseVal =
-      bar.preclose ??
-      bar.pre_close ??
-      bar.prev_close ??
-      prevBar.close ??
-      prevPoint?.raw_close;
+    const closeVal = isMissingBar
+      ? null
+      : (bar.close ?? bar.close_price ?? targetRaw?.raw_close);
+    // 严禁拿前一根 bar 冒充官方昨收；仅取同日官方 RAW preclose
+    const preCloseVal = isMissingBar
+      ? null
+      : (bar.preclose ?? bar.pre_close ?? bar.prev_close ?? null);
     const cNum = Number(closeVal?.decimal ?? closeVal?.value ?? closeVal);
     const pNum = Number(
       preCloseVal?.decimal ?? preCloseVal?.value ?? preCloseVal,
     );
-    const pctVal =
-      bar.pct_chg ??
-      bar.pct_change ??
-      latestRaw?.pct_chg ??
-      (Number.isFinite(cNum) && Number.isFinite(pNum) && pNum > 0
-        ? (cNum - pNum) / pNum
-        : null);
+    // 严格按比例小数计算涨跌幅，彻底移除按数值大小猜测单位的错误逻辑
+    const explicitPct =
+      bar.pct_chg ?? bar.pct_change ?? targetRaw?.pct_chg ?? null;
+    const pctVal = isMissingBar
+      ? null
+      : explicitPct !== null && explicitPct !== undefined
+        ? Number(explicitPct?.decimal ?? explicitPct?.value ?? explicitPct)
+        : Number.isFinite(cNum) && Number.isFinite(pNum) && pNum > 0
+          ? (cNum - pNum) / pNum
+          : null;
     const items = [
       ["未复权收盘", formatRawPrice(closeVal), changeToneClass(pctVal)],
       [
         "涨跌幅",
         formatPercent(pctVal, {
-          alreadyPercent: Math.abs(Number(pctVal || 0)) > 0.5,
+          signed: true,
+          alreadyPercent: false,
         }),
         changeToneClass(pctVal),
       ],
-      ["开盘", formatRawPrice(bar.open ?? bar.open_price), ""],
-      ["最高", formatRawPrice(bar.high ?? bar.high_price), ""],
-      ["最低", formatRawPrice(bar.low ?? bar.low_price), ""],
-      ["昨收", formatRawPrice(preCloseVal), ""],
+      [
+        "开盘",
+        formatRawPrice(isMissingBar ? null : (bar.open ?? bar.open_price)),
+        "",
+      ],
+      [
+        "最高",
+        formatRawPrice(isMissingBar ? null : (bar.high ?? bar.high_price)),
+        "",
+      ],
+      [
+        "最低",
+        formatRawPrice(isMissingBar ? null : (bar.low ?? bar.low_price)),
+        "",
+      ],
+      [
+        "官方昨收",
+        preCloseVal != null ? formatRawPrice(preCloseVal) : "不可证",
+        "",
+      ],
       [
         "成交额",
-        formatAmountCny(act.amount ?? act.raw_amount ?? bar.amount),
+        formatAmountCny(
+          isMissingBar ? null : (act.amount ?? act.raw_amount ?? bar.amount),
+        ),
         "",
       ],
       [
         "成交量",
-        formatVolumeShares(act.volume ?? act.raw_volume ?? bar.volume),
+        formatVolumeShares(
+          isMissingBar ? null : (act.volume ?? act.raw_volume ?? bar.volume),
+        ),
         "",
       ],
       [
         "换手率",
         formatPercent(
-          extractStockRow()?.turnover_rate ??
-            act.turn ??
-            act.turnover_rate ??
-            bar.turnover_rate,
+          isMissingBar
+            ? null
+            : (extractStockRow()?.turnover_rate ??
+                act.turn ??
+                act.turnover_rate ??
+                bar.turnover_rate),
           {
             signed: false,
             alreadyPercent: false,
@@ -667,23 +715,62 @@ export function mountStockDetailView(
         );
         return;
       }
+      const r04Sum = viewState.research?.r04_formal_summary || {};
+      const d0AdmList =
+        r04Sum.d0_formal_admissions || row.d0_formal_admissions || [];
+      const radarEvts = r04Sum.stock_radar_events || row.radar_events || [];
+      const nearMissList = r04Sum.stock_near_miss || row.near_miss_list || [];
+      const admStatus =
+        row.admission_status ||
+        (Array.isArray(d0AdmList) && d0AdmList.length > 0
+          ? d0AdmList
+              .map(
+                (a) =>
+                  `${scenarioLabel(a.scenario)}:${statusLabel(a.admission_status)}`,
+              )
+              .join("；")
+          : "NOT_COMPUTED");
+      const nearText =
+        row.near_miss_reason ||
+        (Array.isArray(nearMissList) && nearMissList.length > 0
+          ? nearMissList
+              .map(
+                (n) =>
+                  `${scenarioLabel(n.scenario)}:${reasonLabel(n.reason_code || n.near_miss_reason)}`,
+              )
+              .join("；")
+          : "—");
+      const radarText =
+        Array.isArray(radarEvts) && radarEvts.length > 0
+          ? radarEvts
+              .map(
+                (e) =>
+                  `${e.event_type || e.radar_type || "RADAR"}:${reasonLabel(e.reason_code || e.reason)}`,
+              )
+              .join("；")
+          : "—";
       detailBody.appendChild(
         createEvidenceBlock({
-          summary: "正式场景、准入、风险与近失解释",
+          summary:
+            "正式 D0 准入、Radar、Near-Miss 与风险解释（不以排序状态冒充准入）",
           open: true,
           rows: [
             [
-              "正式准入状态",
-              statusLabel(row.admission_status || row.priority_status),
+              "D0 正式准入状态",
+              typeof admStatus === "string" && admStatus.includes(":")
+                ? admStatus
+                : statusLabel(admStatus),
             ],
+            ["正式排序状态", statusLabel(row.priority_status || "UNKNOWN")],
             [
               "主场景",
               scenarioLabel(row.primary_scenario || row.scenario_type),
             ],
-            ["未入选/排除原因", row.exclusion_reason || "—"],
-            ["Near-Miss 原因", row.near_miss_reason || "—"],
+            ["Radar 变化事件", radarText],
+            ["未入选/排除原因", reasonLabel(row.exclusion_reason || "—")],
+            ["Near-Miss 原因", nearText],
             ["风险等级", riskLabel(row.risk_level || row.stock_risk_level)],
-            ["风险原因", row.risk_reason || "—"],
+            ["风险原因", reasonLabel(row.risk_reason || "—")],
           ],
         }),
       );
@@ -691,20 +778,81 @@ export function mountStockDetailView(
     }
 
     if (tab === "history") {
+      detailBody.appendChild(
+        createStatusView({
+          kind: "loading",
+          inline: true,
+          title: "正在加载该股正式 Focus 跟踪历史…",
+        }),
+      );
+      if (!viewState.focusHistory) {
+        try {
+          viewState.focusHistory = await fetchStockFocusHistory({
+            tradeDate,
+            symbol,
+            signal: activeCtrl.signal,
+          });
+        } catch (err) {
+          if (err?.name === "AbortError" || destroyed) return;
+          viewState.focusHistory = { status: "ERROR", error: err.message };
+        }
+      }
+      if (destroyed || viewState.detailTab !== "history") return;
+      detailBody.innerHTML = "";
+      const fh = viewState.focusHistory;
+      const items = Array.isArray(fh?.items) ? fh.items : [];
+      if (fh?.status === "ERROR") {
+        detailBody.appendChild(
+          createStatusView({
+            kind: "error",
+            inline: true,
+            title: "读取正式 Focus 历史失败",
+            detail: fh.error,
+          }),
+        );
+      } else if (items.length > 0) {
+        for (const it of items.slice(0, 5)) {
+          detailBody.appendChild(
+            createEvidenceBlock({
+              summary: `正式 Focus Episode #${it.episode_id || "—"}（T0: ${it.birth_session || it.t0_session || "—"} · ${statusLabel(it.episode_state || it.state)}）`,
+              open: true,
+              rows: [
+                ["首次发现 T0", it.birth_session || it.t0_session || "—"],
+                ["当前状态", statusLabel(it.episode_state || it.state)],
+                ["主场景", scenarioLabel(it.primary_scenario || it.scenario)],
+                ["风险等级", riskLabel(it.risk_level)],
+                [
+                  "状态说明",
+                  reasonLabel(it.status_reason || it.reason_code || "—"),
+                ],
+              ],
+            }),
+          );
+        }
+      } else {
+        detailBody.appendChild(
+          createStatusView({
+            kind: fh?.status === "NOT_COMPUTED" ? "not_computed" : "empty",
+            inline: true,
+            title:
+              fh?.status === "NOT_COMPUTED"
+                ? "该日期尚未计算正式 Focus"
+                : "该证券在当前研究日无正式 Focus 跟踪记录（合法零结果）",
+            detail: "不伪造跟踪记录或后继收益。",
+          }),
+        );
+      }
       const box = document.createElement("div");
       box.className = "panel-tools";
-      const note = document.createElement("span");
-      note.className = "text-sm text-secondary";
-      note.textContent =
-        "在「跟踪与验证」中查看该证券的正式 Focus Episode、T0 冻结证据与后继结果。";
+      box.style.marginTop = "8px";
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn btn-sm btn-primary";
-      btn.textContent = "前往跟踪与验证";
+      btn.textContent = "在「跟踪与验证」中筛选查看 →";
       btn.addEventListener("click", () =>
         navigateTo("focus", { tab: "tracking", symbol }),
       );
-      box.append(note, btn);
+      box.appendChild(btn);
       detailBody.appendChild(box);
       return;
     }
@@ -751,13 +899,17 @@ export function mountStockDetailView(
             tradeDate,
             symbol,
             coordinate: coord,
-            sessionCount: 75,
+            sessionCount: viewState.requestedSessions,
             compact: true,
             signal,
           });
           if (destroyed || seq !== chartSeq) return;
-          if (coord === "RAW_UNADJUSTED") viewState.rawTimeline = payload;
-          else viewState.qfqTimeline = payload;
+          if (coord === "RAW_UNADJUSTED") {
+            viewState.rawTimeline = payload;
+            renderHeaderAndQuote();
+          } else {
+            viewState.qfqTimeline = payload;
+          }
         } catch (err) {
           if (err?.name === "AbortError") return;
           return;
@@ -804,7 +956,7 @@ export function mountStockDetailView(
     chart.setOverlays({ zones: [], lines: [], events: [] });
   }
 
-  // 首屏并行加载：身份 + QFQ日线 + RAW日线（报价）+ 正式研究摘要（最多4个并发，无无关请求）
+  // 首屏并行加载：身份 + QFQ日线(默认80日) + 轻量RAW报价(仅1日，不与完整RAW日K混用) + 正式研究摘要
   async function loadInitial() {
     const { signal } = activeCtrl;
     const [idnRes, qfqRes, rawRes, rdRes] = await Promise.allSettled([
@@ -813,7 +965,7 @@ export function mountStockDetailView(
         tradeDate,
         symbol,
         coordinate: "FORWARD_ADJUSTED",
-        sessionCount: 75,
+        sessionCount: viewState.requestedSessions,
         compact: true,
         signal,
       }),
@@ -821,7 +973,7 @@ export function mountStockDetailView(
         tradeDate,
         symbol,
         coordinate: "RAW_UNADJUSTED",
-        sessionCount: 5,
+        sessionCount: 1,
         compact: true,
         signal,
       }),
@@ -831,7 +983,7 @@ export function mountStockDetailView(
     if (destroyed) return;
     if (idnRes.status === "fulfilled") viewState.identity = idnRes.value;
     if (qfqRes.status === "fulfilled") viewState.qfqTimeline = qfqRes.value;
-    if (rawRes.status === "fulfilled") viewState.rawTimeline = rawRes.value;
+    if (rawRes.status === "fulfilled") viewState.rawQuote = rawRes.value;
     if (rdRes.status === "fulfilled") viewState.research = rdRes.value;
 
     renderHeaderAndQuote();

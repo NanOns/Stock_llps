@@ -666,7 +666,7 @@ def _read_source_context(
                           array_agg(source_symbol ORDER BY source_symbol),
                           COALESCE(
                               array_agg(source_symbol ORDER BY source_symbol)
-                                  FILTER (WHERE board IN ('MAIN_BOARD','GEM')),
+                                  FILTER (WHERE board IN ('MAIN_BOARD','GEM','STAR_BOARD')),
                               ARRAY[]::text[]
                           )
                    FROM source_raw_daily

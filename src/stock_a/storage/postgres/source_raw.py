@@ -2438,7 +2438,12 @@ def read_raw_daily_history_page(
         )
     if len(selected_sessions) * limit > 750_000:
         raise RawSourcePgError("PG_HISTORY_BUDGET_EXCEEDED", "单页历史行数预算超限")
-    if market not in {"ALL", "SH", "SZ"} or board not in {"ALL", "MAIN_BOARD", "GEM"}:
+    if market not in {"ALL", "SH", "SZ"} or board not in {
+        "ALL",
+        "MAIN_BOARD",
+        "GEM",
+        "STAR_BOARD",
+    }:
         raise RawSourcePgError("PG_FILTER_INVALID", "PG历史分页市场或板别过滤无效")
     with _transaction(config, write=False, statement_timeout_ms=30000) as (
         _connection,
@@ -2573,7 +2578,12 @@ def read_raw_daily_page(
         raise RawSourcePgError(
             "PG_PAGE_INVALID", "PG分页offset须为非负整数，limit须在1至100内"
         )
-    if market not in {"ALL", "SH", "SZ"} or board not in {"ALL", "MAIN_BOARD", "GEM"}:
+    if market not in {"ALL", "SH", "SZ"} or board not in {
+        "ALL",
+        "MAIN_BOARD",
+        "GEM",
+        "STAR_BOARD",
+    }:
         raise RawSourcePgError("PG_FILTER_INVALID", "PG市场或板别过滤值无效")
     with _transaction(config, write=False) as (_connection, cursor, _scope):
         version_status, version_rows, expected_rows = _page_version_status(

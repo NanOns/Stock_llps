@@ -398,7 +398,7 @@ def read_source_sector_pulse_followup_inputs(
         cursor.execute(
             """SELECT count(*)::bigint FROM source_raw_daily
                WHERE session_date=%s AND qfq_source_capture_id=%s
-                 AND board IN ('MAIN_BOARD', 'GEM')
+                 AND board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
                  AND qfq_price_quality IS NOT NULL""",
             (t0_session, source_capture_id),
         )

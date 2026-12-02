@@ -122,6 +122,12 @@ export function mount(root) {
     if (n === 0 && m === 0) {
       return { ok: false, error: "基础数据 N 与业务数据 M 不可同时为 0。" };
     }
+    if (n > 0 && m > 0 && n <= m) {
+      return {
+        ok: false,
+        error: "基础数据 N 与业务数据 M 同时大于 0 时，必须满足 N > M。",
+      };
+    }
     return { ok: true, n, m };
   }
 

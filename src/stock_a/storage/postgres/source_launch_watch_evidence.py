@@ -1160,7 +1160,7 @@ def read_source_seed_t1_outcomes(
                 """WITH t1_qfq_caps AS (
                        SELECT d.qfq_source_capture_id AS capture_id,
                               count(*) FILTER (
-                                  WHERE d.board IN ('MAIN_BOARD', 'GEM')
+                                  WHERE d.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
                               )::bigint AS research_row_count
                        FROM source_raw_daily d
                        WHERE d.session_date=%s
@@ -2197,7 +2197,7 @@ def read_source_launch_watch_page(
     WHERE r.session_date=p.target_session
       AND r.qfq_source_capture_id=p.source_capture_id
       AND r.qfq_source_capture_id=p.target_capture_id
-      AND r.board IN ('MAIN_BOARD', 'GEM')
+      AND r.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
 ), d0_scope_candidates AS MATERIALIZED (
     SELECT d.producer_version, d.algorithm_contract, d.session_contract,
            d.calendar_revision, count(*)::bigint AS fact_count,

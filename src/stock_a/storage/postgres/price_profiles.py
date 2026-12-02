@@ -3899,7 +3899,7 @@ def read_profile_breadth(
                 "positions": groups[(market, board)],
                 "source_count": sum(groups[(market, board)].values()),
                 "research_board_label": market in {"SH", "SZ"}
-                and board in {"MAIN_BOARD", "GEM"},
+                and board in {"MAIN_BOARD", "GEM", "STAR_BOARD"},
             }
             for market, board in sorted(groups)
         ]

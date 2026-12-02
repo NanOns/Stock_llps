@@ -8,6 +8,7 @@ import { appState } from "../../core/state.js";
 
 export async function fetchFormalFocus({
   tradeDate,
+  symbol = "",
   offset = 0,
   limit = 50,
   signal = null,
@@ -15,6 +16,7 @@ export async function fetchFormalFocus({
   return requestRead("/api/product/formal-focus", {
     params: {
       target_session: tradeDate,
+      symbol: symbol || undefined,
       offset,
       limit,
     },

@@ -616,7 +616,7 @@ def write_forward_path_rows(
                    FROM source_raw_daily
                    WHERE session_date=%s
                      AND source_symbol=ANY(%s::text[])
-                     AND board IN ('MAIN_BOARD', 'GEM')
+                     AND board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
                    ORDER BY source_symbol""",
                 (session, list(symbols)),
             )
@@ -1019,7 +1019,7 @@ def write_computed_rule_rows(
         _require_multisession_key_migration(cursor)
         cursor.execute(
             "SELECT source_symbol,raw_source_capture_id FROM source_raw_daily "
-            "WHERE session_date=%s AND board IN ('MAIN_BOARD', 'GEM') "
+            "WHERE session_date=%s AND board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD') "
             "ORDER BY source_symbol",
             (target,),
         )

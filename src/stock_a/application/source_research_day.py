@@ -1124,7 +1124,7 @@ def _prepare_d1_facts(
             raise SourceResearchDayError(
                 "D1_SOURCE_KEY_INVALID", "D1来源代码与市场不匹配"
             )
-        if board not in {"MAIN_BOARD", "GEM"}:
+        if board not in {"MAIN_BOARD", "GEM", "STAR_BOARD"}:
             raise SourceResearchDayError("D1_BOARD_INVALID", "D1来源板别无效")
         history_rows = structure_row.get("history_row_count")
         if type(history_rows) is not int or history_rows < 1:

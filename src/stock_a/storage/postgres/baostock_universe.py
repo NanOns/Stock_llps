@@ -11,7 +11,7 @@ from stock_a.storage.postgres.source_raw import _transaction
 
 
 _SYMBOL_PATTERN = re.compile(r"^(SH|SZ|BJ)\.([0-9]{6})$")
-_RESEARCH_ELIGIBLE_BOARDS = frozenset({"MAIN_BOARD", "GEM"})
+_RESEARCH_ELIGIBLE_BOARDS = frozenset({"MAIN_BOARD", "GEM", "STAR_BOARD"})
 _A_SHARE_STOCK_BOARDS = frozenset({"MAIN_BOARD", "GEM", "STAR_BOARD", "BEIJING_BOARD"})
 _VALID_MARKETS = frozenset({"SH", "SZ", "BJ", "OTHER"})
 _VALID_BOARDS = frozenset(
@@ -538,7 +538,7 @@ def resolve_date_effective_universe(
     - 必须存在目标日 session_date 的 source_baostock_session_directory 事实，缺失返回 NOT_COMPUTED；
     - 结合 source_baostock_stock_basic（如有）执行半开区间 [ipo_date, out_date) 过滤：
       剔除 session_date < ipo_date 与 session_date >= out_date 的证券；
-    - research_eligible_only=True 时仅保留 MAIN_BOARD / GEM 普通股票（自动排除 B 股/指数/北交/科创）。
+    - research_eligible_only=True 时仅保留 MAIN_BOARD / GEM / STAR_BOARD 普通股票（自动排除 B 股/指数/北交）。
     """
     if type(session_date) is not date:
         raise ValueError("INVALID_SESSION_DATE")

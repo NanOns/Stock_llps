@@ -86,7 +86,7 @@ def persist_cohort_stats(
             cursor.execute(
                 """SELECT count(*),count(DISTINCT source_symbol) FROM source_raw_daily
                    WHERE session_date=%s AND source_capture_id=%s
-                     AND board IN ('MAIN_BOARD', 'GEM')""",
+                     AND board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')""",
                 (target, source_capture_id),
             )
             if cursor.fetchone() != (count, count):
@@ -96,7 +96,7 @@ def persist_cohort_stats(
                    LEFT JOIN source_raw_daily d ON d.session_date=r.target_session
                      AND d.source_capture_id=r.source_capture_id
                      AND d.source_symbol=r.source_symbol
-                     AND d.board IN ('MAIN_BOARD', 'GEM')
+                     AND d.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
                    WHERE r.target_session=%s AND r.source_capture_id=%s
                      AND r.rule_id=%s AND r.rule_version=%s AND r.profile_revision=%s
                      AND r.history_session_count=%s AND r.d1_history_session_count=%s

@@ -4893,44 +4893,38 @@ def _resolve_r03_upstream_cascade_plan(
                     sector_sessions.add(s)
 
     if sector_sessions:
-        min_sec_day = min(sector_sessions)
-        # 状态机后继：>= min_sec_day 且 <= cutoff 的全部已存 R03 板块日期与进度
+        direct_sec_days = sorted(sector_sessions)
+        # 仅当直接依赖窗口 {v_day, v_day+1, v_day+3} 实际命中已存 R03 事实或进度时，
+        # 才从最早命中日起向状态机后继扩展；避免首次补算预热日（如 t-3）误删不依赖该日的已存合法日（如 t-1）。
         cursor.execute(
-            """SELECT DISTINCT d FROM (
+            """SELECT min(d) FROM (
                    SELECT trade_date AS d FROM stock.r03_sector_native_day_facts
-                   WHERE trade_date >= %s AND trade_date <= %s
-                   UNION
+                   WHERE trade_date = ANY(%s::date[])
+                   UNION ALL
                    SELECT trade_date AS d FROM stock.r03_sector_loo_support_facts
-                   WHERE trade_date >= %s AND trade_date <= %s
-                   UNION
+                   WHERE trade_date = ANY(%s::date[])
+                   UNION ALL
                    SELECT trade_date AS d FROM stock.r03_sector_overlap_clusters
-                   WHERE trade_date >= %s AND trade_date <= %s
-                   UNION
+                   WHERE trade_date = ANY(%s::date[])
+                   UNION ALL
                    SELECT trade_date AS d FROM stock.r03_sector_rotation_board_day_facts
-                   WHERE trade_date >= %s AND trade_date <= %s
-                   UNION
+                   WHERE trade_date = ANY(%s::date[])
+                   UNION ALL
                    SELECT trade_date AS d FROM stock.r03_sector_rotation_day_states
-                   WHERE trade_date >= %s AND trade_date <= %s
-                   UNION
+                   WHERE trade_date = ANY(%s::date[])
+                   UNION ALL
                    SELECT target_session AS d FROM stock.data_job_progress
-                   WHERE target_session >= %s AND target_session <= %s
+                   WHERE target_session = ANY(%s::date[])
                      AND business_table = ANY(%s)
                      AND status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
-               ) sub
-               ORDER BY d""",
+               ) sub""",
             (
-                min_sec_day,
-                cutoff,
-                min_sec_day,
-                cutoff,
-                min_sec_day,
-                cutoff,
-                min_sec_day,
-                cutoff,
-                min_sec_day,
-                cutoff,
-                min_sec_day,
-                cutoff,
+                direct_sec_days,
+                direct_sec_days,
+                direct_sec_days,
+                direct_sec_days,
+                direct_sec_days,
+                direct_sec_days,
                 [
                     "stock.r03_sector_native_day_facts",
                     "stock.r03_sector_rotation_board_day_facts",
@@ -4939,8 +4933,55 @@ def _resolve_r03_upstream_cascade_plan(
                 ],
             ),
         )
-        for (d_row,) in cursor.fetchall():
-            sector_sessions.add(d_row)
+        hit_min_row = cursor.fetchone()
+        hit_min_day = hit_min_row[0] if hit_min_row is not None else None
+        if hit_min_day is not None:
+            cursor.execute(
+                """SELECT DISTINCT d FROM (
+                       SELECT trade_date AS d FROM stock.r03_sector_native_day_facts
+                       WHERE trade_date >= %s AND trade_date <= %s
+                       UNION
+                       SELECT trade_date AS d FROM stock.r03_sector_loo_support_facts
+                       WHERE trade_date >= %s AND trade_date <= %s
+                       UNION
+                       SELECT trade_date AS d FROM stock.r03_sector_overlap_clusters
+                       WHERE trade_date >= %s AND trade_date <= %s
+                       UNION
+                       SELECT trade_date AS d FROM stock.r03_sector_rotation_board_day_facts
+                       WHERE trade_date >= %s AND trade_date <= %s
+                       UNION
+                       SELECT trade_date AS d FROM stock.r03_sector_rotation_day_states
+                       WHERE trade_date >= %s AND trade_date <= %s
+                       UNION
+                       SELECT target_session AS d FROM stock.data_job_progress
+                       WHERE target_session >= %s AND target_session <= %s
+                         AND business_table = ANY(%s)
+                         AND status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+                   ) sub
+                   ORDER BY d""",
+                (
+                    hit_min_day,
+                    cutoff,
+                    hit_min_day,
+                    cutoff,
+                    hit_min_day,
+                    cutoff,
+                    hit_min_day,
+                    cutoff,
+                    hit_min_day,
+                    cutoff,
+                    hit_min_day,
+                    cutoff,
+                    [
+                        "stock.r03_sector_native_day_facts",
+                        "stock.r03_sector_rotation_board_day_facts",
+                        "stock.r03_sector_overlap_clusters",
+                        "stock.r03_sector_loo_support_facts",
+                    ],
+                ),
+            )
+            for (d_row,) in cursor.fetchall():
+                sector_sessions.add(d_row)
 
         cursor.execute(
             """SELECT DISTINCT episode_id, min(trade_date)

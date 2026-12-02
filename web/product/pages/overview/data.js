@@ -22,7 +22,8 @@ export async function fetchOverviewTopSectors({ tradeDate, signal = null }) {
       limit: 15,
       offset: 0,
       include_overlap: 0,
-      sort_by: "rs5",
+      changes_only: 1,
+      sort_by: "dq5",
       sort_dir: "desc",
     },
     priority: "high",
@@ -37,6 +38,7 @@ export async function fetchOverviewTopStocks({ tradeDate, signal = null }) {
     params: {
       target_session: tradeDate,
       d1_history_session_count: appState.d1HistorySessionCount || 75,
+      changes_only: 1,
       limit: 30,
       offset: 0,
       priority_page: 1,

@@ -105,7 +105,7 @@ def _read_rule_day_contexts(
                   c.source_time_quality,c.source_clock_role,
                   count(r.id)::bigint AS raw_count,
                   count(DISTINCT r.source_symbol)::bigint AS raw_symbols,
-                  count(r.id) FILTER (WHERE r.board IN ('MAIN_BOARD', 'GEM'))::bigint
+                  count(r.id) FILTER (WHERE r.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD'))::bigint
                       AS research_raw_count,
                   count(q.source_code)::bigint AS expected_count,
                   count(q.source_code) FILTER (WHERE q.complete)::bigint

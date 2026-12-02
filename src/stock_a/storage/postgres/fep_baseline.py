@@ -283,7 +283,7 @@ def read_fep_source_contexts(
             cursor.execute(
                 """SELECT source_symbol FROM source_raw_daily
                    WHERE session_date=%s AND qfq_source_capture_id=%s
-                     AND board IN ('MAIN_BOARD','GEM')
+                     AND board IN ('MAIN_BOARD','GEM','STAR_BOARD')
                    ORDER BY source_symbol""",
                 (target, capture),
             )
@@ -1372,7 +1372,7 @@ def _inspect_upstream_fep_keys_in_cursor(
            FROM stock.source_raw_daily
            WHERE session_date=ANY(%s::date[])
              AND qfq_source_capture_id IS NOT NULL
-             AND board IN ('MAIN_BOARD','GEM')""",
+             AND board IN ('MAIN_BOARD','GEM','STAR_BOARD')""",
         (sessions_list,),
     )
     qfq_symbols_by_day_cap: dict[tuple[date, int], set[str]] = {}

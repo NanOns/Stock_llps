@@ -23,18 +23,33 @@ export function adaptDailyTimeline(payload, requestedCoordinate) {
   const points = Array.isArray(payload?.points) ? payload.points : [];
   const actualCoordinate =
     payload?.price_coordinate || requestedCoordinate || "FORWARD_ADJUSTED";
+  if (
+    requestedCoordinate &&
+    payload?.price_coordinate &&
+    payload.price_coordinate !== requestedCoordinate
+  ) {
+    return {
+      coordinate: actualCoordinate,
+      period: "DAILY",
+      bars: [],
+      coordinateMismatch: true,
+    };
+  }
   const bars = [];
 
   for (const p of points) {
     const time = p?.session_date || p?.trade_date || p?.date;
     if (!time) continue;
+    if (p?.price_coordinate && p.price_coordinate !== actualCoordinate) {
+      continue;
+    }
 
     const isQfq = actualCoordinate === "FORWARD_ADJUSTED";
     const barObj = isQfq
-      ? p?.qfq_ohlc || p?.bar || p?.ohlc || p
-      : p?.raw_ohlc || p?.bar || p?.ohlc || p;
-    const rawObj = p?.raw_activity || p?.raw_ohlc || p?.raw_bar || p?.raw || p;
-    const profObj = p?.price_profile || p?.profile || p?.core || p;
+      ? p?.qfq_ohlc || p?.bar || p?.ohlc || {}
+      : p?.raw_ohlc || p?.bar || p?.ohlc || {};
+    const rawObj = p?.raw_activity || p?.raw_ohlc || p?.raw_bar || p?.raw || {};
+    const profObj = p?.price_profile || p?.profile || p?.core || {};
     const status =
       (isQfq ? p?.qfq_bar_status : p?.raw_status) ||
       p?.bar_status ||
@@ -46,11 +61,9 @@ export function adaptDailyTimeline(payload, requestedCoordinate) {
     const high = extractBarField(barObj, ["high", "high_price"]);
     const low = extractBarField(barObj, ["low", "low_price"]);
     const close = extractBarField(barObj, ["close", "close_price"]);
-    const preClose = extractBarField(barObj, [
-      "preclose",
-      "pre_close",
-      "prev_close",
-    ]);
+    const preClose = isQfq
+      ? null
+      : extractBarField(barObj, ["preclose", "pre_close", "prev_close"]);
 
     const hasValidOhlc =
       open !== null &&
@@ -61,7 +74,8 @@ export function adaptDailyTimeline(payload, requestedCoordinate) {
       high > 0 &&
       low > 0 &&
       close > 0 &&
-      status !== "MISSING";
+      status !== "MISSING" &&
+      status !== "TARGET_MISSING";
 
     const volume = extractBarField(rawObj, ["volume", "raw_volume", "vol"]);
     const amount = extractBarField(rawObj, [
@@ -74,11 +88,13 @@ export function adaptDailyTimeline(payload, requestedCoordinate) {
       "turnover_rate",
       "raw_turn",
     ]);
-    const pctChange =
-      extractBarField(rawObj, ["pct_chg", "pct_change", "return_1d"]) ??
-      (hasValidOhlc && preClose && preClose > 0
-        ? (close - preClose) / preClose
-        : null);
+    // 严格遵守双坐标隔离：真实涨跌幅仅从 RAW_UNADJUSTED 官方前收或显式 RAW pct_chg 推导，不拿 QFQ 推真实涨幅
+    const pctChange = isQfq
+      ? extractBarField(rawObj, ["pct_chg", "pct_change"])
+      : (extractBarField(barObj, ["pct_chg", "pct_change"]) ??
+        (hasValidOhlc && preClose !== null && preClose > 0
+          ? (close - preClose) / preClose
+          : null));
 
     // 仅在 QFQ 坐标下提取已存均线（严格同坐标）
     const ma5 = isQfq

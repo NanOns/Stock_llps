@@ -66,7 +66,7 @@ export async function fetchStockTimeline({
   tradeDate,
   symbol,
   coordinate = "FORWARD_ADJUSTED",
-  sessionCount = 75,
+  sessionCount = 80,
   compact = true,
   signal = null,
 }) {
@@ -75,12 +75,35 @@ export async function fetchStockTimeline({
     body: {
       symbol,
       target_session: tradeDate,
-      session_count: Math.min(75, Math.max(1, sessionCount)),
+      session_count: Math.min(250, Math.max(1, sessionCount)),
       price_coordinate: coordinate,
       compact,
     },
     priority: "high",
     domain: "stock-chart",
+    tradeDate,
+    signal,
+  });
+}
+
+/**
+ * 读取单股在当前研究日的正式 Focus 跟踪记录（用于个股详情「历史跟踪」标签）。
+ */
+export async function fetchStockFocusHistory({
+  tradeDate,
+  symbol,
+  signal = null,
+}) {
+  return requestRead("/api/product/formal-focus", {
+    params: {
+      target_session: tradeDate,
+      symbol,
+      include_exited: "true",
+      offset: 0,
+      limit: 20,
+    },
+    priority: "normal",
+    domain: "focus",
     tradeDate,
     signal,
   });

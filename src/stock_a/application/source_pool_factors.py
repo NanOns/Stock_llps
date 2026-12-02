@@ -73,7 +73,7 @@ def read_source_pool_rps(
                 or len(historical_symbols) != endpoint_universe.get("member_count")
             ):
                 raise ValueError(
-                    "RPS历史端点没有唯一完整的日期有效MAIN_BOARD/GEM证券总体"
+                    "RPS历史端点没有唯一完整的日期有效MAIN_BOARD/GEM/STAR_BOARD证券总体"
                 )
             endpoint_members[offset] = historical_symbols
             continue

@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
+from stock_a.sources.baostock.identity import eligible_research_board
 from stock_a.application.source_market_context import (
     SourceMarketContextError,
     read_source_market_context,
@@ -4442,6 +4443,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "priority_page",
                         "priority_page_size",
                         "priority_status",
+                        "changes_only",
                     },
                 )
                 required = {
@@ -4458,6 +4460,208 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 _require_research_cutoff(
                     target, self.preview_server.state.research_cutoff
                 )
+                if values.get("changes_only") == "1":
+                    # A04-4.1 & A05：首页真实变化个股轻量直读快路径（独立去重、不以静态 Priority 补满、跳过 1.7s 全池重投影）
+                    limit_ch = _positive_int(
+                        _nonnegative_int(values.get("limit", "30"), "limit", 50),
+                        "limit",
+                        50,
+                    )
+                    from stock_a.storage.postgres import source_raw
+
+                    with source_raw._transaction(
+                        self.preview_server.state.config,
+                        write=False,
+                        statement_timeout_ms=8000,
+                    ) as (_conn, cur, _scope):
+                        cur.execute(
+                            "SELECT count(*)::bigint FROM stock.stock_priority_day_facts WHERE target_session = %s",
+                            (target,),
+                        )
+                        prio_day_cnt = int(cur.fetchone()[0] or 0)
+                        if prio_day_cnt == 0:
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "status": "NOT_COMPUTED",
+                                    "target_session": target.isoformat(),
+                                    "today_changes": {
+                                        "status": "NOT_COMPUTED",
+                                        "total": 0,
+                                        "items": [],
+                                    },
+                                },
+                            )
+                            return
+                        cur.execute(
+                            """
+                            WITH raw_changes AS (
+                                SELECT
+                                    source_symbol,
+                                    1 AS prio,
+                                    COALESCE(event_type, 'RADAR') AS change_type,
+                                    COALESCE(why_now, event_type, 'RADAR事件') AS change_reason,
+                                    waiting_for,
+                                    invalid_if
+                                FROM stock.stock_radar_day_events
+                                WHERE target_session = %s
+                                UNION ALL
+                                SELECT
+                                    source_symbol,
+                                    2 AS prio,
+                                    scenario AS change_type,
+                                    'D0正式准入:' || scenario AS change_reason,
+                                    NULL AS waiting_for,
+                                    NULL AS invalid_if
+                                FROM stock.source_d0_formal_admission_day_facts
+                                WHERE target_session = %s
+                                  AND admission_status = 'READY'
+                                UNION ALL
+                                SELECT
+                                    e.entity_id AS source_symbol,
+                                    3 AS prio,
+                                    'D2_NEW_OR_CHANGE' AS change_type,
+                                    'D2状态:' || COALESCE(p.primary_status, 'ACTIVE') AS change_reason,
+                                    NULL AS waiting_for,
+                                    NULL AS invalid_if
+                                FROM stock.d2_primary_episode_day_facts p
+                                JOIN stock.d2_episodes e ON e.episode_id = p.primary_episode_id
+                                WHERE p.entity_type = 'STOCK'
+                                  AND p.session_date = %s
+                                  AND e.birth_session = %s
+                                UNION ALL
+                                SELECT
+                                    s.source_symbol,
+                                    4 AS prio,
+                                    'D1_MATERIAL_CHANGE' AS change_type,
+                                    COALESCE(m.material_change_classification, '结构材料变化') AS change_reason,
+                                    NULL AS waiting_for,
+                                    NULL AS invalid_if
+                                FROM stock.source_d1_material_anchor_day_facts m
+                                JOIN stock.source_d1_structure_day_facts s ON s.id = m.d1_structure_id
+                                WHERE s.target_session = %s
+                                  AND m.material_change_classification IS NOT NULL
+                                  AND m.material_change_classification NOT IN ('NO_CHANGE', 'UNCHANGED', 'NONE', 'UNKNOWN')
+                            ),
+                            dedup AS (
+                                SELECT DISTINCT ON (source_symbol)
+                                    source_symbol,
+                                    prio,
+                                    change_type,
+                                    change_reason,
+                                    waiting_for,
+                                    invalid_if
+                                FROM raw_changes
+                                ORDER BY source_symbol, prio ASC
+                            ),
+                            tot AS (SELECT count(*)::bigint AS total_cnt FROM dedup)
+                            SELECT
+                                d.source_symbol,
+                                n.display_name,
+                                d.change_type,
+                                d.change_reason,
+                                d.waiting_for,
+                                d.invalid_if,
+                                r.raw_close,
+                                r.raw_preclose,
+                                r.raw_amount,
+                                r.raw_turn_value,
+                                p.priority_rank,
+                                p.priority_status,
+                                p.bucket,
+                                rk.risk_level,
+                                cs.rps5,
+                                cs.rps20,
+                                d2.primary_status,
+                                (SELECT total_cnt FROM tot) AS total_cnt
+                            FROM dedup d
+                            LEFT JOIN stock.source_symbol_display_names n ON n.source_symbol = d.source_symbol
+                            LEFT JOIN stock.source_raw_daily r ON r.source_symbol = d.source_symbol AND r.session_date = %s
+                            LEFT JOIN stock.stock_priority_day_facts p ON p.source_symbol = d.source_symbol AND p.target_session = %s
+                            LEFT JOIN stock.stock_risk_day_facts rk ON rk.source_symbol = d.source_symbol AND rk.target_session = %s
+                            LEFT JOIN stock.source_cross_section_day_facts cs ON cs.source_symbol = d.source_symbol AND cs.target_session = %s
+                            LEFT JOIN stock.d2_primary_episode_day_facts d2
+                                ON d2.entity_type = 'STOCK' AND d2.entity_id = d.source_symbol AND d2.session_date = %s
+                            ORDER BY
+                                d.prio ASC,
+                                CASE WHEN p.priority_rank IS NULL THEN 1 ELSE 0 END,
+                                p.priority_rank ASC NULLS LAST,
+                                cs.rps20 DESC NULLS LAST,
+                                d.source_symbol ASC
+                            LIMIT %s
+                            """,
+                            (
+                                target,
+                                target,
+                                target,
+                                target,
+                                target,
+                                target,
+                                target,
+                                target,
+                                target,
+                                target,
+                                limit_ch,
+                            ),
+                        )
+                        ch_rows = cur.fetchall()
+                        ch_total = int(ch_rows[0][17]) if ch_rows else 0
+                        ch_items = []
+                        for row in ch_rows:
+                            raw_c = float(row[6]) if row[6] is not None else None
+                            raw_p = float(row[7]) if row[7] is not None else None
+                            pct = (
+                                (raw_c - raw_p) / raw_p
+                                if raw_c is not None and raw_p is not None and raw_p > 0
+                                else None
+                            )
+                            ch_items.append(
+                                {
+                                    "source_symbol": str(row[0]),
+                                    "display_name": row[1],
+                                    "change_type": row[2],
+                                    "why_now": row[3],
+                                    "material_change_reason": row[3],
+                                    "waiting_for": row[4],
+                                    "invalid_if": row[5],
+                                    "raw_close": raw_c,
+                                    "raw_pct_chg": pct,
+                                    "raw_amount": float(row[8])
+                                    if row[8] is not None
+                                    else None,
+                                    "turnover_rate": float(row[9])
+                                    if row[9] is not None
+                                    else None,
+                                    "priority_rank": row[10],
+                                    "priority_status": row[11] or "UNKNOWN",
+                                    "primary_scenario": row[12],
+                                    "risk_level": row[13] or "UNKNOWN",
+                                    "rps5": float(row[14])
+                                    if row[14] is not None
+                                    else None,
+                                    "rps20": float(row[15])
+                                    if row[15] is not None
+                                    else None,
+                                    "d2_state": row[16] or "NO_ACTIVE_EPISODE",
+                                }
+                            )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "status": "AVAILABLE",
+                            "target_session": target.isoformat(),
+                            "today_changes": {
+                                "status": "AVAILABLE"
+                                if ch_items
+                                else "AVAILABLE_ZERO_CHANGES",
+                                "total": ch_total,
+                                "items": ch_items,
+                            },
+                        },
+                    )
+                    return
                 resolved_rd_capture_id = (
                     _capture_id(values["source_capture_id"])
                     if "source_capture_id" in values
@@ -5076,6 +5280,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     "offset",
                     "include_overlap",
                     "include_members",
+                    "changes_only",
                     "board_id",
                     "search",
                     "sort_by",
@@ -5120,6 +5325,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     )
                 include_overlap = values.get("include_overlap", "1") != "0"
                 include_members = values.get("include_members", "0") == "1"
+                changes_only = values.get("changes_only", "0") == "1"
                 board_id_filter = (values.get("board_id") or "").strip() or None
                 search_text = (values.get("search") or "").strip().casefold()
                 sort_by = (values.get("sort_by") or "").strip()
@@ -5139,7 +5345,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     read_r03_overlap_day,
                 )
 
-                need_full_native = bool(search_text or sort_by)
+                need_full_native = bool(search_text or sort_by or changes_only)
                 members_payload: dict[str, Any] | None = None
                 with source_raw._transaction(
                     self.preview_server.state.config,
@@ -5159,28 +5365,126 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         for bk, bid, bname in shared_cur.fetchall()
                     }
                     if include_members and board_id_filter and b_kind:
+                        # A04-4.2：严格绑定当日正式 Native / PULSE 实际使用的成员快照，严禁回退最新快照冒充历史
+                        snap_col = (
+                            "industry_snapshot_id"
+                            if b_kind == "INDUSTRY"
+                            else "concept_snapshot_id"
+                        )
+                        shared_cur.execute(
+                            f"""
+                            SELECT {snap_col}
+                            FROM stock.data_job_progress
+                            WHERE stage_code = 'R03_SECTOR_NATIVE'
+                              AND target_session = %s
+                              AND status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+                              AND {snap_col} IS NOT NULL
+                            ORDER BY updated_at DESC NULLS LAST
+                            LIMIT 1
+                            """,
+                            (trade_d,),
+                        )
+                        snap_row = shared_cur.fetchone()
+                        bound_snap_id = (
+                            int(snap_row[0])
+                            if snap_row and snap_row[0] is not None
+                            else None
+                        )
+                        if bound_snap_id is None:
+                            shared_cur.execute(
+                                """
+                                SELECT membership_snapshot_id
+                                FROM stock.source_sector_cross_period_pulse_facts
+                                WHERE target_session = %s
+                                  AND board_kind = %s
+                                  AND board_native_id = %s
+                                  AND membership_snapshot_id IS NOT NULL
+                                LIMIT 1
+                                """,
+                                (trade_d, b_kind, board_id_filter),
+                            )
+                            ps_row = shared_cur.fetchone()
+                            bound_snap_id = (
+                                int(ps_row[0])
+                                if ps_row and ps_row[0] is not None
+                                else None
+                            )
+                        if bound_snap_id is None:
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "trade_date": trade_d.isoformat(),
+                                    "members": {
+                                        "status": "UNAVAILABLE",
+                                        "reason": "NO_PROVEN_MEMBER_SNAPSHOT",
+                                        "board_kind": b_kind,
+                                        "board_id": board_id_filter,
+                                        "snapshot_id": None,
+                                        "pit_status": "UNKNOWN",
+                                        "total": 0,
+                                        "filtered_bj_count": 0,
+                                        "items": [],
+                                    },
+                                },
+                            )
+                            return
                         shared_cur.execute(
                             """
-                            WITH latest_cat AS (
+                            SELECT research_mode, observed_at
+                            FROM stock.tdx_sector_source_snapshots
+                            WHERE snapshot_id = %s
+                            """,
+                            (bound_snap_id,),
+                        )
+                        snap_meta = shared_cur.fetchone()
+                        pit_label = (
+                            "NON_PIT"
+                            if snap_meta and "NON_PIT" in str(snap_meta[0] or "")
+                            else "UNKNOWN"
+                        )
+                        shared_cur.execute(
+                            """
+                            WITH bound_cat AS (
                                 SELECT id
                                 FROM stock.tdx_sector_catalog
-                                WHERE board_kind = %s AND board_native_id = %s
-                                ORDER BY snapshot_id DESC
+                                WHERE snapshot_id = %s
+                                  AND board_kind = %s
+                                  AND board_native_id = %s
                                 LIMIT 1
                             ),
                             all_mem AS (
                                 SELECT m.source_symbol
                                 FROM stock.tdx_sector_members m
-                                JOIN latest_cat c ON c.id = m.catalog_id
-                            ),
-                            bj_stat AS (
-                                SELECT COUNT(*) FILTER (WHERE source_symbol LIKE 'BJ.%%') AS filtered_bj_count
-                                FROM all_mem
+                                JOIN bound_cat c ON c.id = m.catalog_id
+                            )
+                            SELECT
+                                COUNT(*) FILTER (WHERE source_symbol NOT LIKE 'BJ.%%')::bigint AS total_non_bj,
+                                COUNT(*) FILTER (WHERE source_symbol LIKE 'BJ.%%')::bigint AS filtered_bj_count,
+                                COUNT(*)::bigint AS total_raw_members
+                            FROM all_mem
+                            """,
+                            (bound_snap_id, b_kind, board_id_filter),
+                        )
+                        cnt_row = shared_cur.fetchone()
+                        m_total = int(cnt_row[0] or 0) if cnt_row else 0
+                        filtered_bj_cnt = int(cnt_row[1] or 0) if cnt_row else 0
+                        total_raw_members = int(cnt_row[2] or 0) if cnt_row else 0
+                        shared_cur.execute(
+                            """
+                            WITH bound_cat AS (
+                                SELECT id
+                                FROM stock.tdx_sector_catalog
+                                WHERE snapshot_id = %s
+                                  AND board_kind = %s
+                                  AND board_native_id = %s
+                                LIMIT 1
                             ),
                             mem AS (
-                                SELECT source_symbol
-                                FROM all_mem
-                                WHERE source_symbol NOT LIKE 'BJ.%%'
+                                SELECT m.source_symbol
+                                FROM stock.tdx_sector_members m
+                                JOIN bound_cat c ON c.id = m.catalog_id
+                                WHERE m.source_symbol NOT LIKE 'BJ.%%'
                             )
                             SELECT
                                 mem.source_symbol,
@@ -5194,9 +5498,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 rk.risk_level,
                                 cs.rps5,
                                 cs.rps20,
-                                d2.primary_status,
-                                COUNT(*) OVER() AS total_count,
-                                (SELECT filtered_bj_count FROM bj_stat) AS filtered_bj_count
+                                d2.primary_status
                             FROM mem
                             LEFT JOIN stock.source_symbol_display_names n
                                 ON n.source_symbol = mem.source_symbol
@@ -5218,7 +5520,6 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                AND d2.session_date = %s
                             ORDER BY
                                 CASE
-                                    WHEN mem.source_symbol LIKE 'SH.688%%' THEN 2
                                     WHEN r.raw_close IS NULL THEN 1
                                     ELSE 0
                                 END,
@@ -5229,6 +5530,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             LIMIT %s OFFSET %s
                             """,
                             (
+                                bound_snap_id,
                                 b_kind,
                                 board_id_filter,
                                 trade_d,
@@ -5241,20 +5543,31 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             ),
                         )
                         m_rows = shared_cur.fetchall()
-                        m_total = int(m_rows[0][12]) if m_rows else 0
-                        filtered_bj_cnt = int(m_rows[0][13]) if m_rows else 0
                         m_items = []
                         for row in m_rows:
                             sym_s = str(row[0])
-                            is_star = sym_s.startswith("SH.688")
-                            eligible = not is_star
-                            out_scope_label = "范围外（科创板）" if is_star else None
+                            eligible = eligible_research_board(sym_s) is not None
+                            out_scope_label = (
+                                None if eligible else "范围外（非正式研究池）"
+                            )
                             raw_c = float(row[2]) if row[2] is not None else None
                             raw_p = float(row[3]) if row[3] is not None else None
                             pct = (
                                 (raw_c - raw_p) / raw_p
                                 if raw_c is not None and raw_p is not None and raw_p > 0
                                 else None
+                            )
+                            has_formal_prio = row[7] is not None
+                            d2_val = (
+                                row[11]
+                                if row[11] is not None
+                                else (
+                                    "NO_ACTIVE_EPISODE"
+                                    if (eligible and has_formal_prio)
+                                    else (
+                                        "NOT_COMPUTED" if eligible else "OUT_OF_SCOPE"
+                                    )
+                                )
                             )
                             m_items.append(
                                 {
@@ -5272,12 +5585,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     else None,
                                     "priority_rank": row[6],
                                     "priority_status": (
-                                        row[7] or "UNKNOWN"
+                                        row[7] or "NOT_COMPUTED"
                                         if eligible
                                         else "OUT_OF_SCOPE"
                                     ),
                                     "risk_level": (
-                                        row[8] or "UNKNOWN"
+                                        row[8] or "NOT_COMPUTED"
                                         if eligible
                                         else "OUT_OF_SCOPE"
                                     ),
@@ -5287,14 +5600,17 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     "rps20": float(row[10])
                                     if row[10] is not None
                                     else None,
-                                    "d2_state": row[11] or "NO_ACTIVE_EPISODE",
+                                    "d2_state": d2_val,
                                 }
                             )
                         members_payload = {
                             "status": "AVAILABLE",
                             "board_kind": b_kind,
                             "board_id": board_id_filter,
+                            "snapshot_id": bound_snap_id,
+                            "pit_status": pit_label,
                             "total": m_total,
+                            "total_raw_members": total_raw_members,
                             "filtered_bj_count": filtered_bj_cnt,
                             "items": m_items,
                         }
@@ -5361,10 +5677,90 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             "pairs": [],
                             "items": [],
                         }
+                    rot_by_board: dict[
+                        tuple[str, str], tuple[str | None, str | None]
+                    ] = {}
+                    if changes_only:
+                        shared_cur.execute(
+                            """
+                            SELECT board_kind, board_id, rotation_state, pulse_raw_state
+                            FROM stock.r03_sector_rotation_board_day_facts
+                            WHERE trade_date = %s
+                            """,
+                            (trade_d,),
+                        )
+                        for r_bk, r_bid, r_st, r_pulse in shared_cur.fetchall():
+                            rot_by_board[(str(r_bk), str(r_bid))] = (
+                                str(r_st) if r_st else None,
+                                str(r_pulse) if r_pulse else None,
+                            )
                 if need_full_native and isinstance(
                     native_res.get("items"), (list, tuple)
                 ):
                     all_items = list(native_res["items"])
+                    if changes_only:
+                        changed_items: list[dict[str, Any]] = []
+                        for it in all_items:
+                            if not isinstance(it, dict):
+                                continue
+                            reasons: list[str] = []
+                            bk_key = (
+                                str(it.get("board_kind") or ""),
+                                str(it.get("board_id") or ""),
+                            )
+                            rot_st, pulse_st = rot_by_board.get(bk_key, (None, None))
+                            if pulse_st == "TRUE":
+                                reasons.append("轮动脉冲PULSE")
+                            if rot_st and rot_st not in {
+                                "NONE",
+                                "INACTIVE",
+                                "EXITED",
+                                "UNKNOWN",
+                            }:
+                                reasons.append(f"轮动:{rot_st}")
+                            emg = str(it.get("emergence_level") or "")
+                            if emg and emg not in {"NONE", "UNKNOWN", "NOT_APPLICABLE"}:
+                                reasons.append(f"萌芽:{emg}")
+                            dq5_v = it.get("dq5")
+                            if dq5_v is not None:
+                                try:
+                                    if float(dq5_v) >= 10.0:
+                                        reasons.append(
+                                            f"DQ5跃迁(+{float(dq5_v):.1f}pp)"
+                                        )
+                                except (TypeError, ValueError):
+                                    pass
+                            bd1_v = it.get("breadth_delta1")
+                            if bd1_v is not None:
+                                try:
+                                    if float(bd1_v) >= 0.05:
+                                        reasons.append(
+                                            f"宽度日增(+{float(bd1_v) * 100:.1f}%)"
+                                        )
+                                except (TypeError, ValueError):
+                                    pass
+                            if str(it.get("confirmed_raw_state") or "") == "TRUE":
+                                reasons.append("确认资格")
+                            elif str(it.get("warm_raw_state") or "") == "TRUE":
+                                reasons.append("预热资格")
+                            elif str(it.get("prewatch_raw_state") or "") == "TRUE":
+                                reasons.append("初看资格")
+                            exh = str(it.get("exhaustion_level") or "")
+                            prev_exh = str(it.get("prev_exhaustion_level") or "")
+                            if (
+                                exh
+                                and prev_exh
+                                and exh != prev_exh
+                                and exh != "UNKNOWN"
+                            ):
+                                reasons.append(f"耗竭变化({prev_exh}→{exh})")
+                            if reasons:
+                                item_copy = dict(it)
+                                item_copy["change_reasons"] = reasons
+                                changed_items.append(item_copy)
+                        all_items = changed_items
+                        if not all_items and native_res.get("status") == "AVAILABLE":
+                            native_res["status"] = "AVAILABLE_ZERO_CHANGES"
                     if search_text:
                         all_items = [
                             it
@@ -6257,10 +6653,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         rows = cur.fetchall()
                     candidates = []
                     for sym, name, has_bar in rows:
-                        code_part = str(sym).split(".")[-1]
-                        eligible = not (
-                            str(sym).startswith("BJ.") or code_part.startswith("688")
-                        )
+                        eligible = eligible_research_board(str(sym)) is not None
                         candidates.append(
                             {
                                 "source_symbol": sym,
@@ -9185,7 +9578,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 if post_path == "/api/preview/stock-timeline"
                 else "FORWARD_ADJUSTED"
             )
-            session_count = _positive_int(body["session_count"], "session_count", 75)
+            session_count = _positive_int(body["session_count"], "session_count", 250)
             source_change_opt_in = source_change_required <= set(body)
             if source_change_opt_in and price_coordinate != "FORWARD_ADJUSTED":
                 raise PreviewHttpError(
@@ -9377,6 +9770,191 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     "个股价格历史坐标与请求不一致",
                 )
             if post_path == "/api/preview/stock-timeline":
+                if body.get("compact") is True and not source_change_opt_in:
+                    # A05 关键性能快路径：直接读取已存双坐标日线与已存 Price Profile，避免 1.4s 重算再裁剪
+                    from stock_a.storage.postgres import source_raw
+
+                    is_qfq = price_coordinate == "FORWARD_ADJUSTED"
+                    with source_raw._transaction(
+                        self.preview_server.state.config,
+                        write=False,
+                        statement_timeout_ms=8000,
+                    ) as (_conn, cur, _scope):
+                        cur.execute(
+                            """
+                            SELECT
+                                r.session_date,
+                                r.bar_status,
+                                r.raw_open, r.raw_high, r.raw_low, r.raw_close, r.raw_preclose,
+                                r.raw_volume, r.raw_amount, r.raw_turn_value,
+                                r.raw_tradestatus_value, r.raw_is_st_value,
+                                r.qfq_bar_status,
+                                r.qfq_open, r.qfq_high, r.qfq_low, r.qfq_close,
+                                r.raw_source_capture_id, r.qfq_source_capture_id, r.source_capture_id,
+                                p.ma5, p.ma10, p.ma20, p.ma60, p.atr20, p.prior_high20
+                            FROM stock.source_raw_daily r
+                            LEFT JOIN stock.source_symbol_price_profiles p
+                                ON p.source_symbol = r.source_symbol
+                               AND p.target_session = r.session_date
+                               AND p.price_coordinate = 'FORWARD_ADJUSTED'
+                            WHERE r.source_symbol = %s
+                              AND r.session_date = ANY(%s::date[])
+                            ORDER BY r.session_date ASC
+                            """,
+                            (symbol, list(sessions)),
+                        )
+                        fast_rows = {row[0]: row for row in cur.fetchall()}
+
+                    compact_points: list[dict[str, Any]] = []
+                    for sess_d in sessions:
+                        row = fast_rows.get(sess_d)
+                        if row is None:
+                            compact_points.append(
+                                {
+                                    "session_date": sess_d.isoformat(),
+                                    "price_coordinate": price_coordinate,
+                                    "source_capture_id": None,
+                                    "time_role": "NON_PIT_RETROSPECTIVE",
+                                    "raw_row_present": False,
+                                    "raw_status": "MISSING",
+                                    "qfq_bar_status": "MISSING",
+                                    "raw_ohlc": {},
+                                    "qfq_ohlc": {},
+                                    "raw_activity": {},
+                                    "price_profile": {},
+                                }
+                            )
+                            continue
+                        (
+                            _sd,
+                            r_stat,
+                            r_o,
+                            r_h,
+                            r_l,
+                            r_c,
+                            r_pc,
+                            r_vol,
+                            r_amt,
+                            r_turn,
+                            r_ts,
+                            r_st,
+                            q_stat,
+                            q_o,
+                            q_h,
+                            q_l,
+                            q_c,
+                            r_cap,
+                            q_cap,
+                            s_cap,
+                            ma5,
+                            ma10,
+                            ma20,
+                            ma60,
+                            atr20,
+                            ph20,
+                        ) = row
+                        r_c_f = float(r_c) if r_c is not None else None
+                        r_pc_f = float(r_pc) if r_pc is not None else None
+                        pct_f = (
+                            (r_c_f - r_pc_f) / r_pc_f
+                            if r_c_f is not None and r_pc_f is not None and r_pc_f > 0
+                            else None
+                        )
+                        pt_cap = (q_cap or s_cap) if is_qfq else (r_cap or s_cap)
+                        compact_points.append(
+                            {
+                                "session_date": sess_d.isoformat(),
+                                "price_coordinate": price_coordinate,
+                                "source_capture_id": int(pt_cap)
+                                if pt_cap is not None
+                                else None,
+                                "time_role": "NON_PIT_RETROSPECTIVE",
+                                "raw_row_present": True,
+                                "raw_status": r_stat or "TARGET_PRESENT",
+                                "qfq_bar_status": q_stat or "TARGET_PRESENT",
+                                "raw_tradestatus_value": r_ts,
+                                "raw_ohlc": {
+                                    "open": float(r_o) if r_o is not None else None,
+                                    "high": float(r_h) if r_h is not None else None,
+                                    "low": float(r_l) if r_l is not None else None,
+                                    "close": r_c_f,
+                                    "preclose": r_pc_f,
+                                    "pct_chg": pct_f,
+                                    "tradestatus": r_ts,
+                                    "is_st": r_st,
+                                },
+                                "qfq_ohlc": (
+                                    {
+                                        "open": float(q_o) if q_o is not None else None,
+                                        "high": float(q_h) if q_h is not None else None,
+                                        "low": float(q_l) if q_l is not None else None,
+                                        "close": float(q_c)
+                                        if q_c is not None
+                                        else None,
+                                    }
+                                    if is_qfq
+                                    else {}
+                                ),
+                                "raw_activity": {
+                                    "volume": float(r_vol)
+                                    if r_vol is not None
+                                    else None,
+                                    "amount": float(r_amt)
+                                    if r_amt is not None
+                                    else None,
+                                    "turn": float(r_turn)
+                                    if r_turn is not None
+                                    else None,
+                                    "pct_chg": pct_f,
+                                },
+                                "price_profile": (
+                                    {
+                                        "ma5": float(ma5) if ma5 is not None else None,
+                                        "ma10": float(ma10)
+                                        if ma10 is not None
+                                        else None,
+                                        "ma20": float(ma20)
+                                        if ma20 is not None
+                                        else None,
+                                        "ma60": float(ma60)
+                                        if ma60 is not None
+                                        else None,
+                                        "atr20": float(atr20)
+                                        if atr20 is not None
+                                        else None,
+                                        "prior_high20": float(ph20)
+                                        if ph20 is not None
+                                        else None,
+                                    }
+                                    if is_qfq
+                                    else {}
+                                ),
+                            }
+                        )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "status": "AVAILABLE",
+                            "symbol": symbol,
+                            "source_symbol": symbol,
+                            "target_session": target.isoformat(),
+                            "price_coordinate": price_coordinate,
+                            "source_capture_id": source_capture_id,
+                            "time_role": "NON_PIT_RETROSPECTIVE",
+                            "pit_status": "NON_PIT",
+                            "points": compact_points,
+                            "selection": {
+                                "source_symbol": symbol,
+                                "target_session": target.isoformat(),
+                                "source_capture_id": source_capture_id,
+                                "session_count": session_count,
+                                "calendar_revision": calendar_revision,
+                                "price_coordinate": price_coordinate,
+                            },
+                        },
+                    )
+                    return
                 result = research_entry.research_stock_pg_history_timeline(
                     symbol=symbol,
                     target_session=target.isoformat(),
@@ -9751,7 +10329,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             "status": "OUT_OF_FORMAL_RESEARCH_SCOPE",
                             "source_symbol": symbol,
                             "reason": "OUT_OF_FORMAL_RESEARCH_MARKET_OR_BOARD",
-                            "message": "该证券属于科创板或非正式研究板别，仅保留底层来源检索与基础价格画像。",
+                            "message": "该证券属于北交所或非正式研究板别，仅保留底层来源检索与基础价格画像。",
                         }
                         if out_of_scope
                         else {
@@ -9860,7 +10438,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     "status": "OUT_OF_FORMAL_RESEARCH_SCOPE",
                     "source_symbol": symbol,
                     "reason": "OUT_OF_FORMAL_RESEARCH_MARKET_OR_BOARD",
-                    "message": "该证券属于科创板或非正式研究板别，仅保留底层来源检索与基础价格画像。",
+                    "message": "该证券属于北交所或非正式研究板别，仅保留底层来源检索与基础价格画像。",
                 }
                 if post_path == "/api/preview/stock":
                     result["seed_t1_outcome"] = {

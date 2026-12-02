@@ -100,7 +100,7 @@ export const REASON_LABELS = {
   LOO_MEMBERSHIP_OR_SLOT_UNKNOWN:
     "剔除目标后同类成员或席位不足，无法判定 LOO 支持",
   OUT_OF_FORMAL_RESEARCH_MARKET_OR_BOARD:
-    "属科创板或北交所，仅保留基础行情与画像",
+    "属北交所或非正式研究板别，仅保留基础行情与画像",
   NOT_IN_FORMAL_RESEARCH_UNIVERSE: "不在正式研究选股池内",
   IDENTITY_STABILITY_UNPROVEN: "证券身份历史连续性未证明，暂停正式收益评价",
   MISSING_T0_BASKET: "缺少 T0 历史成分篮子，暂停正式基准对比",

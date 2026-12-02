@@ -1649,7 +1649,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
         for symbol, board in (
             verified_directory_sets[0].items() if directory_consistent else ()
         )
-        if board in {"MAIN_BOARD", "GEM"}
+        if board in {"MAIN_BOARD", "GEM", "STAR_BOARD"}
     }
     formal_universe_symbols = {
         symbol

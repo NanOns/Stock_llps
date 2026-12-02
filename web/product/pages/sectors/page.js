@@ -449,14 +449,33 @@ export function mount(root, routeContext) {
         mData.results?.stock_priority_total ??
         mData.results?.total ??
         list.length;
-      const filteredBj = Number(mData.members?.filtered_bj_count || 0);
-      if (filteredBj > 0) {
-        const noteBar = document.createElement("div");
-        noteBar.className = "text-xs text-muted";
-        noteBar.style.marginBottom = "6px";
-        noteBar.textContent = `已按前端展示规则过滤来源无数据的北交所成员 ${filteredBj} 只（底层 PG 成员快照与算法分母保持原样）；科创板保留基础行情并标注“范围外（科创板）”。`;
-        tabBody.appendChild(noteBar);
+      const mBlock = mData.members || {};
+      const mUnavailable = mBlock.status === "UNAVAILABLE";
+      const filteredBj = Number(mBlock.filtered_bj_count || 0);
+      const snapId = mBlock.snapshot_id;
+      const pitTag = mBlock.pit_status || "NON_PIT";
+      if (mUnavailable) {
+        tabBody.appendChild(
+          createStatusView({
+            kind: "not_computed",
+            title: "该研究日缺少可证明的成员快照绑定",
+            detail:
+              mBlock.reason ||
+              "严格遵守防前视原则，不以最新现行成员快照冒充该历史研究日成员。",
+          }),
+        );
+        return;
       }
+      const noteBar = document.createElement("div");
+      noteBar.className = "text-xs text-muted";
+      noteBar.style.marginBottom = "6px";
+      const snapText = snapId ? `绑定成员快照 #${snapId}（${pitTag}）` : "";
+      const bjText =
+        filteredBj > 0
+          ? `；已按展示规则过滤非正式研究池的北交所成员 ${filteredBj} 只（底层 PG 成员快照与算法分母保持原样）`
+          : "";
+      noteBar.textContent = `${snapText}，沪深主板、创业板与科创板同级参与正式研究${bjText}。`;
+      tabBody.appendChild(noteBar);
       const memTableHost = document.createElement("div");
       tabBody.appendChild(memTableHost);
 

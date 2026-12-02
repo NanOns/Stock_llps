@@ -120,7 +120,7 @@ def _read_source_version(
         )
     cursor.execute(
         """SELECT count(*)::bigint,count(DISTINCT source_symbol)::bigint,
-                  count(*) FILTER (WHERE board IN ('MAIN_BOARD', 'GEM'))::bigint,
+                  count(*) FILTER (WHERE board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD'))::bigint,
                   count(DISTINCT raw_source_capture_id)::bigint,
                   min(raw_source_capture_id),
                   count(*) FILTER (WHERE price_quality IS NOT NULL)::bigint
@@ -284,7 +284,7 @@ def _read_target_rows(
                   observed_completed_at,source_clock_role,source_available_at
            FROM stock.source_raw_daily
            WHERE session_date=%s AND qfq_source_capture_id=%s
-             AND board IN ('MAIN_BOARD', 'GEM')
+             AND board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
              AND price_quality IS NOT NULL AND qfq_price_quality IS NOT NULL
            ORDER BY source_symbol""",
         (target_session, source_capture_id),

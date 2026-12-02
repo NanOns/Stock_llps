@@ -608,9 +608,9 @@ def produce_formal_cohort_day(
                     and security_type != "STOCK"
                 ):
                     universe_status = "EXCLUDED"
-                elif board in ("STAR_BOARD", "BEIJING_BOARD"):
+                elif board == "BEIJING_BOARD":
                     universe_status = "EXCLUDED"
-                elif board not in ("MAIN_BOARD", "GEM"):
+                elif board not in ("MAIN_BOARD", "GEM", "STAR_BOARD"):
                     universe_status = "UNMAPPED_UNKNOWN"
                 elif str(market) not in {"SH", "SZ"}:
                     universe_status = "UNMAPPED_UNKNOWN"

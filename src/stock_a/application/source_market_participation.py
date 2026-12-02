@@ -111,7 +111,9 @@ def calculate_market_participation(
     unknown_reasons: Counter[str] = Counter()
 
     profile_rows = [
-        row for row in profile_rows if row.get("board") in {"MAIN_BOARD", "GEM"}
+        row
+        for row in profile_rows
+        if row.get("board") in {"MAIN_BOARD", "GEM", "STAR_BOARD"}
     ]
     for row in profile_rows:
         symbol = row.get("source_symbol")
@@ -134,12 +136,13 @@ def calculate_market_participation(
         board = row.get("board")
         if (
             row.get("market") != market_code
-            or board not in {"MAIN_BOARD", "GEM"}
+            or board not in {"MAIN_BOARD", "GEM", "STAR_BOARD"}
             or (board == "GEM" and market_code != "SZ")
+            or (board == "STAR_BOARD" and market_code != "SH")
         ):
             raise SourceMarketParticipationError(
                 "MARKET_PARTICIPATION_BOARD_SCOPE_INVALID",
-                "画像市场或板别不属于沪深主板、创业板来源范围。",
+                "画像市场或板别不属于沪深主板、创业板、科创板来源范围。",
             )
         if (
             row.get("source_capture_id") != cohort.source_capture_id
