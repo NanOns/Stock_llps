@@ -1729,7 +1729,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 symbol = source_symbol_by_entity.get(member_entity)
                 price = _fraction_value(row[6])
                 weight = _fraction_value(row[5])
-                info = price_info_by_symbol.get(symbol or {}, {})
+                info = price_info_by_symbol.get(symbol, {}) if symbol else {}
                 if (
                     not symbol
                     or price is None

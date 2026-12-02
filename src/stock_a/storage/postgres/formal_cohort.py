@@ -2419,7 +2419,6 @@ def read_formal_cohort_observation_manifest(
                     _reasons,
                 ) = eval_row
                 board_key = (entity_type, board_id)
-                prior = prior_by_key.get((rule_id, entity_type, board_id, "PRIMARY"))
                 previous_state = previous_state_by_key.get(
                     (rule_id, entity_type, board_id)
                 )
@@ -2488,6 +2487,7 @@ def read_formal_cohort_observation_manifest(
                         status="INCOMPLETE",
                     )
                     continue
+                prior = prior_by_key.get((rule_id, entity_type, board_id, subkey))
                 kind, parent_id, _transition_reasons = resolve_enrollment_transition(
                     state=typed_state,
                     previous_state=previous_state,

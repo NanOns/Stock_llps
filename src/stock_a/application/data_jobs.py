@@ -30,6 +30,129 @@ class DataJobError(Exception):
         super().__init__(message)
 
 
+def _r03_stale_missing_metric_days(
+    config: Mapping[str, Any],
+    *,
+    check_days: Sequence[date],
+    official_sessions: Sequence[date],
+    official_idx: Mapping[date, int],
+) -> tuple[set[str], set[str]]:
+    """仅识别上游 t-3/t-1 在旧 R03 之后补齐/修订且存在真实非空指标、导致旧 R03 缺 dq5/bd1 的日期。
+
+    短窗口下合法历史不足导致的 dq5/breadth_delta1 全未知不视为过时，避免重复补缺无意义重算。
+    """
+    if not check_days:
+        return set(), set()
+    from stock_a.storage.postgres import source_raw as _r03_raw_pg
+
+    t1_by_day: dict[date, date] = {}
+    t3_by_day: dict[date, date] = {}
+    for d in check_days:
+        pos = official_idx.get(d, -1)
+        if pos >= 1:
+            t1_by_day[d] = official_sessions[pos - 1]
+        if pos >= 3:
+            t3_by_day[d] = official_sessions[pos - 3]
+    all_t1 = sorted(set(t1_by_day.values()))
+    all_t3 = sorted(set(t3_by_day.values()))
+    all_prog_days = sorted(set(check_days) | set(all_t1) | set(all_t3))
+
+    with _r03_raw_pg._transaction(config, write=False) as (_conn, cur, _scope):
+        cur.execute(
+            """
+            SELECT trade_date,
+                   count(*) FILTER (WHERE dq5 IS NOT NULL)::bigint,
+                   count(*) FILTER (WHERE breadth_delta1 IS NOT NULL)::bigint
+            FROM stock.r03_sector_native_day_facts
+            WHERE trade_date = ANY(%s::date[])
+            GROUP BY trade_date
+            """,
+            (list(check_days),),
+        )
+        known_counts = {
+            td: (int(dq5_c or 0), int(bd1_c or 0))
+            for td, dq5_c, bd1_c in cur.fetchall()
+        }
+        zero_dq5_days = [d for d in check_days if known_counts.get(d, (0, 0))[0] == 0]
+        zero_bd1_days = [d for d in check_days if known_counts.get(d, (0, 0))[1] == 0]
+        if not zero_dq5_days and not zero_bd1_days:
+            return set(), set()
+
+        cur.execute(
+            """
+            SELECT stage_code, target_session, MAX(completed_at)
+            FROM stock.data_job_progress
+            WHERE target_session = ANY(%s::date[])
+              AND stage_code IN ('R03_SECTOR_NATIVE', 'CORE_PROFILE', 'CROSS_SECTION')
+              AND status IN ('COMPLETED', 'ALREADY_COMPLETE')
+              AND completed_at IS NOT NULL
+            GROUP BY stage_code, target_session
+            """,
+            (all_prog_days,),
+        )
+        completed_at_map = {
+            (str(st), td): ts for st, td, ts in cur.fetchall() if ts is not None
+        }
+        t3_has_rps5: set[date] = set()
+        if zero_dq5_days and all_t3:
+            cur.execute(
+                """
+                SELECT target_session
+                FROM stock.source_cross_section_day_facts
+                WHERE target_session = ANY(%s::date[])
+                  AND rps5 IS NOT NULL
+                GROUP BY target_session
+                """,
+                (all_t3,),
+            )
+            t3_has_rps5 = {r[0] for r in cur.fetchall()}
+        t1_has_ma20: set[date] = set()
+        if zero_bd1_days and all_t1:
+            cur.execute(
+                """
+                SELECT target_session
+                FROM stock.source_symbol_price_profiles
+                WHERE target_session = ANY(%s::date[])
+                  AND ma20 IS NOT NULL
+                GROUP BY target_session
+                """,
+                (all_t1,),
+            )
+            t1_has_ma20 = {r[0] for r in cur.fetchall()}
+
+    stale_dq5: set[str] = set()
+    for d in zero_dq5_days:
+        t3_d = t3_by_day.get(d)
+        if t3_d is None or t3_d not in t3_has_rps5:
+            continue
+        r03_ts = completed_at_map.get(("R03_SECTOR_NATIVE", d))
+        up_ts = max(
+            (
+                ts
+                for ts in (
+                    completed_at_map.get(("CORE_PROFILE", t3_d)),
+                    completed_at_map.get(("CROSS_SECTION", t3_d)),
+                )
+                if ts is not None
+            ),
+            default=None,
+        )
+        if up_ts is not None and (r03_ts is None or up_ts > r03_ts):
+            stale_dq5.add(d.isoformat())
+
+    stale_bd1: set[str] = set()
+    for d in zero_bd1_days:
+        t1_d = t1_by_day.get(d)
+        if t1_d is None or t1_d not in t1_has_ma20:
+            continue
+        r03_ts = completed_at_map.get(("R03_SECTOR_NATIVE", d))
+        up_ts = completed_at_map.get(("CORE_PROFILE", t1_d))
+        if up_ts is not None and (r03_ts is None or up_ts > r03_ts):
+            stale_bd1.add(d.isoformat())
+
+    return stale_dq5, stale_bd1
+
+
 def _formal_structure_events_fill_can_skip(
     maturity_day: Mapping[str, Any], completed_readback: Mapping[str, Any]
 ) -> bool:
@@ -55,11 +178,8 @@ def _formal_structure_events_fill_can_skip(
 def _formal_benchmark_m5_fill_can_skip(
     maturity_day: Mapping[str, Any], completed_readback: Mapping[str, Any]
 ) -> bool:
-    """仅在固定基准/M5成熟且正式Reader读回可用时复用结果。"""
-    if (
-        maturity_day.get("formal_benchmark_m5_complete") is not True
-        or completed_readback.get("status") != "AVAILABLE"
-    ):
+    """仅在固定基准/M5成熟且正式Reader读回可用（或已证诚实UNKNOWN/NOT_DUE终态）时复用结果。"""
+    if maturity_day.get("formal_benchmark_m5_complete") is not True:
         return False
     expected_by_table = maturity_day.get("formal_benchmark_m5_expected_rows")
     required_tables = {
@@ -72,12 +192,49 @@ def _formal_benchmark_m5_fill_can_skip(
     if (
         not isinstance(expected_by_table, Mapping)
         or set(expected_by_table) != required_tables
+        or not all(
+            type(expected_by_table[table]) is int and expected_by_table[table] >= 0
+            for table in required_tables
+        )
     ):
         return False
-    return all(
-        type(expected_by_table[table]) is int and expected_by_table[table] >= 0
-        for table in required_tables
-    )
+    rb_status = completed_readback.get("status")
+    if rb_status == "AVAILABLE":
+        return True
+    if rb_status == "NOT_DUE" and not maturity_day.get("due_horizons"):
+        return True
+    if rb_status == "INCOMPLETE":
+        _honest_unknown_benchmark_reasons = {
+            "SELF_BASKET_NO_T0_EFFECTIVE_MEMBERSHIP_SNAPSHOT",
+            "PRIMARY_INDUSTRY_NO_T0_EFFECTIVE_MEMBERSHIP_SNAPSHOT",
+            "SUPPORT_CONCEPT_NO_T0_EFFECTIVE_MEMBERSHIP_SNAPSHOT",
+            "T0_ROTATION_EPISODE_ID_MISSING_OR_AMBIGUOUS",
+        }
+        benchmarks = completed_readback.get("benchmarks") or ()
+        targets = completed_readback.get("target_outcomes") or ()
+        outcomes = completed_readback.get("m5_outcomes") or ()
+        if (
+            completed_readback.get("result_count")
+            == expected_by_table["stock.formal_forward_benchmarks"]
+            and not any(
+                r.get("read_status") in {"INCOMPLETE", "NOT_COMPUTED"}
+                for r in (*targets, *outcomes)
+            )
+            and all(
+                r.get("read_status") != "INCOMPLETE"
+                or (
+                    r.get("outcome_quality") == "UNKNOWN"
+                    and bool(
+                        set(r.get("reason_codes") or ())
+                        & _honest_unknown_benchmark_reasons
+                    )
+                )
+                for r in benchmarks
+            )
+            and not any(r.get("read_status") == "NOT_COMPUTED" for r in benchmarks)
+        ):
+            return True
+    return False
 
 
 def _market_breadth_symbol_readback_mismatches(
@@ -3559,43 +3716,24 @@ class DataJobCoordinator:
                         mod_days.add(iso)
             module_sessions[mod] = sorted(mod_days)
 
-        # A02-3：核查已完成的 R03_SECTOR_NATIVE 对应 t-1/t-3 合法预热端点是否缺失或刚补齐但旧 R03 仍为 dq5=NULL
+        # A02-3 / T18-A04：核查已完成的 R03_SECTOR_NATIVE 对应 t-1/t-3 合法预热端点是否缺失，
+        # 或上游确在旧 R03 之后补齐/修订且存在真实可用指标（绝不因短窗口合法历史不足 dq5/bd1=NULL 反复重算）
         r03_native_done = _mod_done("R03_SECTOR_NATIVE")
         r03_existing_check_days = [
             d for d in biz_expected_days if d.isoformat() in r03_native_done
         ]
-        r03_dq5_known_by_day: dict[str, tuple[int, int]] = {}
-        if r03_existing_check_days:
-            from stock_a.storage.postgres import source_raw as _r03_raw_pg
-
-            with _r03_raw_pg._transaction(self.config, write=False) as (
-                _conn,
-                _r03_cur,
-                _scope,
-            ):
-                _r03_cur.execute(
-                    """
-                    SELECT trade_date,
-                           count(*) FILTER (WHERE dq5 IS NOT NULL)::bigint,
-                           count(*) FILTER (WHERE breadth_delta1 IS NOT NULL)::bigint
-                    FROM stock.r03_sector_native_day_facts
-                    WHERE trade_date = ANY(%s::date[])
-                    GROUP BY trade_date
-                    """,
-                    (r03_existing_check_days,),
-                )
-                for _td, _dq5_cnt, _bd1_cnt in _r03_cur.fetchall():
-                    r03_dq5_known_by_day[_td.isoformat()] = (
-                        int(_dq5_cnt or 0),
-                        int(_bd1_cnt or 0),
-                    )
+        r03_stale_dq5_days, r03_stale_bd1_days = _r03_stale_missing_metric_days(
+            self.config,
+            check_days=r03_existing_check_days,
+            official_sessions=eligible,
+            official_idx=eligible_idx_by_day,
+        )
         r03_dep_recompute_days: set[str] = set()
         r03_missing_core_endpoints: set[str] = set()
         r03_missing_cs_d0_endpoints: set[str] = set()
         for d in r03_existing_check_days:
             d_iso = d.isoformat()
             d_idx = eligible_idx_by_day.get(d, -1)
-            dq5_cnt, bd1_cnt = r03_dq5_known_by_day.get(d_iso, (0, 0))
             t1_d = eligible[d_idx - 1] if d_idx >= 1 else None
             t3_d = eligible[d_idx - 3] if d_idx >= 3 else None
             if t1_d is not None and t1_d >= base_anchor:
@@ -3603,7 +3741,7 @@ class DataJobCoordinator:
                 if t1_iso not in core_done:
                     r03_missing_core_endpoints.add(t1_iso)
                     r03_dep_recompute_days.add(d_iso)
-                elif bd1_cnt == 0:
+                elif d_iso in r03_stale_bd1_days:
                     r03_dep_recompute_days.add(d_iso)
                 if t1_iso not in _mod_done("CROSS_SECTION"):
                     r03_missing_cs_d0_endpoints.add(t1_iso)
@@ -3616,7 +3754,7 @@ class DataJobCoordinator:
                 if t3_iso not in core_done:
                     r03_missing_core_endpoints.add(t3_iso)
                     r03_dep_recompute_days.add(d_iso)
-                elif dq5_cnt == 0:
+                elif d_iso in r03_stale_dq5_days:
                     r03_dep_recompute_days.add(d_iso)
         if r03_missing_core_endpoints:
             module_sessions["CORE_PROFILE"] = sorted(
@@ -4690,7 +4828,8 @@ class DataJobCoordinator:
             ) | set(plan.get("module_output_sessions", {}).get("D0", ()))
         _r03_official_sessions: list[date] = []
         _r03_official_idx: dict[date, int] = {}
-        _r03_dq5_known: dict[str, tuple[int, int]] = {}
+        _r03_stale_dq5_days: set[str] = set()
+        _r03_stale_bd1_days: set[str] = set()
         if any(m in request["selected_modules"] for m in _R03_TABLE_BY_MODULE):
             try:
                 _c_id, _c_rev, _off_sess = _load_official_sessions(
@@ -4712,29 +4851,14 @@ class DataJobCoordinator:
                 )
             ]
             if _r03_native_days_dates and request["operation"] == "FILL_MISSING":
-                from stock_a.storage.postgres import source_raw as _r03_raw_pg
-
-                with _r03_raw_pg._transaction(self.config, write=False) as (
-                    _conn,
-                    _cur_r03_plan,
-                    _scope,
-                ):
-                    _cur_r03_plan.execute(
-                        """
-                        SELECT trade_date,
-                               count(*) FILTER (WHERE dq5 IS NOT NULL)::bigint,
-                               count(*) FILTER (WHERE breadth_delta1 IS NOT NULL)::bigint
-                        FROM stock.r03_sector_native_day_facts
-                        WHERE trade_date = ANY(%s::date[])
-                        GROUP BY trade_date
-                        """,
-                        (_r03_native_days_dates,),
+                _r03_stale_dq5_days, _r03_stale_bd1_days = (
+                    _r03_stale_missing_metric_days(
+                        self.config,
+                        check_days=_r03_native_days_dates,
+                        official_sessions=_r03_official_sessions,
+                        official_idx=_r03_official_idx,
                     )
-                    for _td, _dq5_c, _bd1_c in _cur_r03_plan.fetchall():
-                        _r03_dq5_known[_td.isoformat()] = (
-                            int(_dq5_c or 0),
-                            int(_bd1_c or 0),
-                        )
+                )
         _core_completed_watermarks = set(
             _r03_watermarks.get("completed_sessions_by_module", {}).get(
                 "CORE_PROFILE", ()
@@ -4769,7 +4893,6 @@ class DataJobCoordinator:
                     )
                     dep_changed = False
                     if r03_mod == "R03_SECTOR_NATIVE":
-                        dq5_c, bd1_c = _r03_dq5_known.get(day, (0, 0))
                         if any(
                             ep is not None and ep in _core_planned_run_days
                             for ep in (day, t1_iso, t3_iso)
@@ -4780,13 +4903,13 @@ class DataJobCoordinator:
                         elif (
                             t3_iso is not None
                             and t3_iso in _core_completed_watermarks
-                            and dq5_c == 0
+                            and day in _r03_stale_dq5_days
                         ):
                             dep_changed = True
                         elif (
                             t1_iso is not None
                             and t1_iso in _core_completed_watermarks
-                            and bd1_c == 0
+                            and day in _r03_stale_bd1_days
                         ):
                             dep_changed = True
                     elif r03_mod in {"R03_SECTOR_OVERLAP", "R03_SECTOR_LOO"}:
@@ -5024,9 +5147,11 @@ class DataJobCoordinator:
             "FORMAL_STRUCTURE_EVENTS",
         } & set(request["selected_modules"]):
             try:
-                _calendar_id, r05_calendar_revision, official_sessions = (
-                    _load_official_sessions(date.fromisoformat(plan["research_cutoff"]))
+                cutoff_d = date.fromisoformat(plan["research_cutoff"])
+                _calendar_id, _single_year_rev, official_sessions = (
+                    _load_official_sessions(cutoff_d)
                 )
+                _, _, r05_calendar_revision, _ = _load_calendar(cutoff_d)
                 requested_t0 = tuple(
                     date.fromisoformat(value)
                     for module in (
@@ -5083,6 +5208,8 @@ class DataJobCoordinator:
                 }
         plan["formal_maturation_scope"] = r05_maturity_scope
 
+        from stock_a.storage.postgres.formal_cohort import FORMAL_SECTOR_RULES
+
         cohort_planned_run_sessions: set[str] = set()
         _d2_cohort_rules = {
             "STOCK_WARM",
@@ -5090,16 +5217,8 @@ class DataJobCoordinator:
             "STOCK_D0_STRONG_PULLBACK",
             "STOCK_D0_TREND_CONTINUE",
         }
-        _r03_native_cohort_rules = {
-            "SECTOR_PREWATCH_RAW",
-            "SECTOR_WARM_RAW",
-            "SECTOR_CONFIRMED_RAW",
-        }
-        _r03_rotation_cohort_rules = {
-            "ROTATION_ACCEPTED",
-            "ROTATION_EXPANDING",
-            "ROTATION_REACCELERATING",
-        }
+        _r03_native_cohort_rules = set(FORMAL_SECTOR_RULES[:3])
+        _r03_rotation_cohort_rules = set(FORMAL_SECTOR_RULES[3:])
         for r05_mod, r05_tables in (
             ("FORMAL_FOCUS", ("stock.formal_focus_episode_day_facts",)),
             (

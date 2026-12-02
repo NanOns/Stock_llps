@@ -1960,6 +1960,19 @@ def inspect_fep_baseline_scope_completeness(
             "existing_row_count": 0,
             "expected_min_row_count": 0,
         }
+    from .data_jobs import _WATERMARK_REQUEST_CACHE
+
+    req_cache = _WATERMARK_REQUEST_CACHE.get()
+    fep_cache_key = (
+        "fep_baseline_scope",
+        research_cutoff,
+        selected_sessions,
+        rule_ids,
+        horizons,
+        lanes,
+    )
+    if req_cache is not None and fep_cache_key in req_cache:
+        return dict(req_cache[fep_cache_key])
 
     _, _, _, cal_sessions = _load_calendar(research_cutoff)
     cal_idx_map = {s: idx for idx, s in enumerate(cal_sessions)}
@@ -2213,7 +2226,7 @@ def inspect_fep_baseline_scope_completeness(
         len(selected_sessions) * len(rule_ids) * len(horizons) * len(lanes) * 13
         + len(rule_ids) * len(horizons) * len(lanes) * 4
     )
-    return {
+    result_payload = {
         "is_complete": is_complete,
         "status": (
             "COMPLETE"
@@ -2241,3 +2254,6 @@ def inspect_fep_baseline_scope_completeness(
         "existing_row_count": len(t0_rows) + len(equal_rows),
         "expected_min_row_count": expected_min_row_count,
     }
+    if req_cache is not None:
+        req_cache[fep_cache_key] = dict(result_payload)
+    return result_payload

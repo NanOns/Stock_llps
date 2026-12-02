@@ -4499,17 +4499,35 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             WITH raw_changes AS (
                                 SELECT
                                     source_symbol,
-                                    1 AS prio,
+                                    CASE event_type
+                                        WHEN 'INVALIDATED' THEN 10
+                                        WHEN 'EXPIRED' THEN 20
+                                        WHEN 'EXITED' THEN 30
+                                        WHEN 'WEAKENED' THEN 40
+                                        WHEN 'UPGRADED' THEN 50
+                                        WHEN 'REENTERED' THEN 60
+                                        WHEN 'FIRST_ENROLLED' THEN 70
+                                        WHEN 'RISK_WORSENED' THEN 80
+                                        WHEN 'RISK_IMPROVED' THEN 90
+                                        ELSE 95
+                                    END AS prio,
                                     COALESCE(event_type, 'RADAR') AS change_type,
                                     COALESCE(why_now, event_type, 'RADAR事件') AS change_reason,
                                     waiting_for,
                                     invalid_if
                                 FROM stock.stock_radar_day_events
                                 WHERE target_session = %s
+                                  AND event_type IS NOT NULL
+                                  AND event_type NOT IN (
+                                      'RULE_CHANGED',
+                                      'FIRST_OBSERVED',
+                                      'BECAME_KNOWN',
+                                      'SELECTION_CHANGED'
+                                  )
                                 UNION ALL
                                 SELECT
                                     source_symbol,
-                                    2 AS prio,
+                                    100 AS prio,
                                     scenario AS change_type,
                                     'D0正式准入:' || scenario AS change_reason,
                                     NULL AS waiting_for,
@@ -4520,9 +4538,9 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 UNION ALL
                                 SELECT
                                     e.entity_id AS source_symbol,
-                                    3 AS prio,
+                                    110 AS prio,
                                     'D2_NEW_OR_CHANGE' AS change_type,
-                                    'D2状态:' || COALESCE(p.primary_status, 'ACTIVE') AS change_reason,
+                                    'D2新出生:' || COALESCE(p.primary_status, 'ACTIVE') AS change_reason,
                                     NULL AS waiting_for,
                                     NULL AS invalid_if
                                 FROM stock.d2_primary_episode_day_facts p
@@ -4533,16 +4551,15 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 UNION ALL
                                 SELECT
                                     s.source_symbol,
-                                    4 AS prio,
+                                    120 AS prio,
                                     'D1_MATERIAL_CHANGE' AS change_type,
-                                    COALESCE(m.material_change_classification, '结构材料变化') AS change_reason,
+                                    'D1已证结构变化:' || COALESCE(s.structure_type, 'MATERIAL_CHANGE') AS change_reason,
                                     NULL AS waiting_for,
                                     NULL AS invalid_if
                                 FROM stock.source_d1_material_anchor_day_facts m
                                 JOIN stock.source_d1_structure_day_facts s ON s.id = m.d1_structure_id
                                 WHERE s.target_session = %s
-                                  AND m.material_change_classification IS NOT NULL
-                                  AND m.material_change_classification NOT IN ('NO_CHANGE', 'UNCHANGED', 'NONE', 'UNKNOWN')
+                                  AND m.material_change_classification = 'MATERIAL_CHANGE'
                             ),
                             dedup AS (
                                 SELECT DISTINCT ON (source_symbol)
@@ -4553,7 +4570,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     waiting_for,
                                     invalid_if
                                 FROM raw_changes
-                                ORDER BY source_symbol, prio ASC
+                                ORDER BY source_symbol ASC, prio ASC, change_type ASC, change_reason ASC
                             ),
                             tot AS (SELECT count(*)::bigint AS total_cnt FROM dedup)
                             SELECT
@@ -4585,9 +4602,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 ON d2.entity_type = 'STOCK' AND d2.entity_id = d.source_symbol AND d2.session_date = %s
                             ORDER BY
                                 d.prio ASC,
-                                CASE WHEN p.priority_rank IS NULL THEN 1 ELSE 0 END,
+                                CASE p.priority_status
+                                    WHEN 'RANKABLE' THEN 0
+                                    WHEN 'EXCLUDED' THEN 1
+                                    ELSE 2
+                                END ASC,
                                 p.priority_rank ASC NULLS LAST,
-                                cs.rps20 DESC NULLS LAST,
                                 d.source_symbol ASC
                             LIMIT %s
                             """,
@@ -5390,7 +5410,46 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             if snap_row and snap_row[0] is not None
                             else None
                         )
+                        snapshot_source = (
+                            "R03_SECTOR_NATIVE_PROGRESS"
+                            if bound_snap_id is not None
+                            else None
+                        )
                         if bound_snap_id is None:
+                            shared_cur.execute(
+                                """
+                                SELECT 1
+                                FROM stock.r03_sector_native_day_facts
+                                WHERE trade_date = %s
+                                  AND board_kind = %s
+                                  AND board_id = %s
+                                LIMIT 1
+                                """,
+                                (trade_d, b_kind, board_id_filter),
+                            )
+                            has_native_fact = shared_cur.fetchone() is not None
+                            if has_native_fact:
+                                # Native 事实存在但进度无法证明其绑定快照：严禁拿独立 PULSE 快照冒充 Native 正式分母
+                                self._send_json(
+                                    200,
+                                    {
+                                        "ok": True,
+                                        "trade_date": trade_d.isoformat(),
+                                        "members": {
+                                            "status": "UNAVAILABLE",
+                                            "reason": "NATIVE_MEMBER_SNAPSHOT_UNPROVEN",
+                                            "snapshot_source": "UNPROVEN",
+                                            "board_kind": b_kind,
+                                            "board_id": board_id_filter,
+                                            "snapshot_id": None,
+                                            "pit_status": "UNKNOWN",
+                                            "total": 0,
+                                            "filtered_bj_count": 0,
+                                            "items": [],
+                                        },
+                                    },
+                                )
+                                return
                             shared_cur.execute(
                                 """
                                 SELECT membership_snapshot_id
@@ -5409,6 +5468,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 if ps_row and ps_row[0] is not None
                                 else None
                             )
+                            if bound_snap_id is not None:
+                                snapshot_source = "SOURCE_PULSE_ONLY"
                         if bound_snap_id is None:
                             self._send_json(
                                 200,
@@ -5608,6 +5669,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             "board_kind": b_kind,
                             "board_id": board_id_filter,
                             "snapshot_id": bound_snap_id,
+                            "snapshot_source": snapshot_source,
                             "pit_status": pit_label,
                             "total": m_total,
                             "total_raw_members": total_raw_members,
@@ -5680,7 +5742,26 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     rot_by_board: dict[
                         tuple[str, str], tuple[str | None, str | None]
                     ] = {}
+                    prev_rot_by_board: dict[tuple[str, str], str | None] = {}
+                    prev_native_by_board: dict[
+                        tuple[str, str],
+                        tuple[str | None, str | None, str | None, str | None],
+                    ] = {}
+                    prev_trade_d: date | None = None
                     if changes_only:
+                        try:
+                            from stock_a.application.data_jobs import (
+                                _load_official_sessions,
+                            )
+
+                            _, _, off_sess = _load_official_sessions(
+                                self.preview_server.state.research_cutoff
+                            )
+                            prior_sess = [s for s in off_sess if s < trade_d]
+                            if prior_sess:
+                                prev_trade_d = prior_sess[-1]
+                        except Exception:
+                            prev_trade_d = None
                         shared_cur.execute(
                             """
                             SELECT board_kind, board_id, rotation_state, pulse_raw_state
@@ -5694,6 +5775,43 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 str(r_st) if r_st else None,
                                 str(r_pulse) if r_pulse else None,
                             )
+                        if prev_trade_d is not None:
+                            shared_cur.execute(
+                                """
+                                SELECT board_kind, board_id, rotation_state
+                                FROM stock.r03_sector_rotation_board_day_facts
+                                WHERE trade_date = %s
+                                """,
+                                (prev_trade_d,),
+                            )
+                            for p_bk, p_bid, p_st in shared_cur.fetchall():
+                                prev_rot_by_board[(str(p_bk), str(p_bid))] = (
+                                    str(p_st) if p_st else None
+                                )
+                            shared_cur.execute(
+                                """
+                                SELECT board_kind, board_id,
+                                       confirmed_raw_state, warm_raw_state,
+                                       prewatch_raw_state, exhaustion_level
+                                FROM stock.r03_sector_native_day_facts
+                                WHERE trade_date = %s
+                                """,
+                                (prev_trade_d,),
+                            )
+                            for (
+                                n_bk,
+                                n_bid,
+                                n_conf,
+                                n_warm,
+                                n_pw,
+                                n_exh,
+                            ) in shared_cur.fetchall():
+                                prev_native_by_board[(str(n_bk), str(n_bid))] = (
+                                    str(n_conf) if n_conf else None,
+                                    str(n_warm) if n_warm else None,
+                                    str(n_pw) if n_pw else None,
+                                    str(n_exh) if n_exh else None,
+                                )
                 if need_full_native and isinstance(
                     native_res.get("items"), (list, tuple)
                 ):
@@ -5704,60 +5822,76 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             if not isinstance(it, dict):
                                 continue
                             reasons: list[str] = []
+                            change_prio = 99
                             bk_key = (
                                 str(it.get("board_kind") or ""),
                                 str(it.get("board_id") or ""),
                             )
                             rot_st, pulse_st = rot_by_board.get(bk_key, (None, None))
+                            prev_rot_st = prev_rot_by_board.get(bk_key)
                             if pulse_st == "TRUE":
                                 reasons.append("轮动脉冲PULSE")
-                            if rot_st and rot_st not in {
-                                "NONE",
-                                "INACTIVE",
-                                "EXITED",
-                                "UNKNOWN",
-                            }:
-                                reasons.append(f"轮动:{rot_st}")
-                            emg = str(it.get("emergence_level") or "")
-                            if emg and emg not in {"NONE", "UNKNOWN", "NOT_APPLICABLE"}:
-                                reasons.append(f"萌芽:{emg}")
-                            dq5_v = it.get("dq5")
-                            if dq5_v is not None:
-                                try:
-                                    if float(dq5_v) >= 10.0:
-                                        reasons.append(
-                                            f"DQ5跃迁(+{float(dq5_v):.1f}pp)"
-                                        )
-                                except (TypeError, ValueError):
-                                    pass
-                            bd1_v = it.get("breadth_delta1")
-                            if bd1_v is not None:
-                                try:
-                                    if float(bd1_v) >= 0.05:
-                                        reasons.append(
-                                            f"宽度日增(+{float(bd1_v) * 100:.1f}%)"
-                                        )
-                                except (TypeError, ValueError):
-                                    pass
-                            if str(it.get("confirmed_raw_state") or "") == "TRUE":
-                                reasons.append("确认资格")
-                            elif str(it.get("warm_raw_state") or "") == "TRUE":
-                                reasons.append("预热资格")
-                            elif str(it.get("prewatch_raw_state") or "") == "TRUE":
-                                reasons.append("初看资格")
-                            exh = str(it.get("exhaustion_level") or "")
-                            prev_exh = str(it.get("prev_exhaustion_level") or "")
+                                change_prio = min(change_prio, 10)
                             if (
-                                exh
-                                and prev_exh
-                                and exh != prev_exh
-                                and exh != "UNKNOWN"
+                                rot_st
+                                and rot_st not in {"NONE", "INACTIVE", "UNKNOWN"}
+                                and prev_rot_st is not None
+                                and prev_rot_st != "UNKNOWN"
+                                and prev_rot_st != rot_st
                             ):
-                                reasons.append(f"耗竭变化({prev_exh}→{exh})")
+                                reasons.append(f"轮动转移({prev_rot_st}→{rot_st})")
+                                change_prio = min(change_prio, 20)
+                            prev_nat = prev_native_by_board.get(bk_key)
+                            if prev_nat is not None:
+                                prev_conf, prev_warm, prev_pw, prev_exh_db = prev_nat
+                                cur_conf = str(it.get("confirmed_raw_state") or "")
+                                cur_warm = str(it.get("warm_raw_state") or "")
+                                cur_pw = str(it.get("prewatch_raw_state") or "")
+                                if prev_conf == "FALSE" and cur_conf == "TRUE":
+                                    reasons.append("确认资格新进")
+                                    change_prio = min(change_prio, 30)
+                                elif prev_conf == "TRUE" and cur_conf == "FALSE":
+                                    reasons.append("确认资格退出")
+                                    change_prio = min(change_prio, 50)
+                                if prev_warm == "FALSE" and cur_warm == "TRUE":
+                                    reasons.append("预热资格新进")
+                                    change_prio = min(change_prio, 35)
+                                elif prev_warm == "TRUE" and cur_warm == "FALSE":
+                                    reasons.append("预热资格退出")
+                                    change_prio = min(change_prio, 55)
+                                if prev_pw == "FALSE" and cur_pw == "TRUE":
+                                    reasons.append("初看资格新进")
+                                    change_prio = min(change_prio, 40)
+                                elif prev_pw == "TRUE" and cur_pw == "FALSE":
+                                    reasons.append("初看资格退出")
+                                    change_prio = min(change_prio, 60)
+                                exh = str(it.get("exhaustion_level") or "")
+                                prev_exh = str(
+                                    it.get("prev_exhaustion_level") or prev_exh_db or ""
+                                )
+                                if (
+                                    exh
+                                    and prev_exh
+                                    and exh != prev_exh
+                                    and exh != "UNKNOWN"
+                                    and prev_exh != "UNKNOWN"
+                                ):
+                                    reasons.append(f"耗竭变化({prev_exh}→{exh})")
+                                    change_prio = min(change_prio, 45)
                             if reasons:
                                 item_copy = dict(it)
                                 item_copy["change_reasons"] = reasons
+                                item_copy["_change_prio"] = change_prio
                                 changed_items.append(item_copy)
+                        changed_items.sort(
+                            key=lambda x: (
+                                int(x.get("_change_prio", 99)),
+                                str(x.get("board_kind") or ""),
+                                str(x.get("board_id") or ""),
+                            )
+                        )
+                        for item_copy in changed_items:
+                            item_copy.pop("_change_prio", None)
                         all_items = changed_items
                         if not all_items and native_res.get("status") == "AVAILABLE":
                             native_res["status"] = "AVAILABLE_ZERO_CHANGES"
@@ -9771,43 +9905,50 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 )
             if post_path == "/api/preview/stock-timeline":
                 if body.get("compact") is True and not source_change_opt_in:
-                    # A05 关键性能快路径：直接读取已存双坐标日线与已存 Price Profile，避免 1.4s 重算再裁剪
+                    # A03/A05 关键性能快路径：直接复用前置已读 history["history_rows"]（0 重复查 source_raw_daily），
+                    # 同坐标校验已存 Price Profile，缺行日期复用现役有界单股 actual-bars 均线计算，绝不伪造 TARGET_PRESENT
+                    from fractions import Fraction
+                    from stock_a.research.entry_history.history_timeline import (
+                        _timeline_valid_qfq_bar,
+                    )
+                    from stock_a.research.entry_history.support import (
+                        trade_status_state_from_pg_row,
+                    )
                     from stock_a.storage.postgres import source_raw
 
                     is_qfq = price_coordinate == "FORWARD_ADJUSTED"
-                    with source_raw._transaction(
-                        self.preview_server.state.config,
-                        write=False,
-                        statement_timeout_ms=8000,
-                    ) as (_conn, cur, _scope):
-                        cur.execute(
-                            """
-                            SELECT
-                                r.session_date,
-                                r.bar_status,
-                                r.raw_open, r.raw_high, r.raw_low, r.raw_close, r.raw_preclose,
-                                r.raw_volume, r.raw_amount, r.raw_turn_value,
-                                r.raw_tradestatus_value, r.raw_is_st_value,
-                                r.qfq_bar_status,
-                                r.qfq_open, r.qfq_high, r.qfq_low, r.qfq_close,
-                                r.raw_source_capture_id, r.qfq_source_capture_id, r.source_capture_id,
-                                p.ma5, p.ma10, p.ma20, p.ma60, p.atr20, p.prior_high20
-                            FROM stock.source_raw_daily r
-                            LEFT JOIN stock.source_symbol_price_profiles p
-                                ON p.source_symbol = r.source_symbol
-                               AND p.target_session = r.session_date
-                               AND p.price_coordinate = 'FORWARD_ADJUSTED'
-                            WHERE r.source_symbol = %s
-                              AND r.session_date = ANY(%s::date[])
-                            ORDER BY r.session_date ASC
-                            """,
-                            (symbol, list(sessions)),
-                        )
-                        fast_rows = {row[0]: row for row in cur.fetchall()}
+                    rows_by_session = {
+                        row["session_date"]: row
+                        for row in history.get("history_rows", ())
+                        if isinstance(row, Mapping)
+                        and row.get("session_date") is not None
+                    }
+                    stored_profiles_by_session: dict[date, tuple[Any, ...]] = {}
+                    if is_qfq and sessions:
+                        with source_raw._transaction(
+                            self.preview_server.state.config,
+                            write=False,
+                            statement_timeout_ms=8000,
+                        ) as (_conn, cur, _scope):
+                            cur.execute(
+                                """
+                                SELECT
+                                    target_session,
+                                    source_capture_id,
+                                    ma5, ma10, ma20, ma60, atr20, prior_high20
+                                FROM stock.source_symbol_price_profiles
+                                WHERE source_symbol = %s
+                                  AND target_session = ANY(%s::date[])
+                                  AND price_coordinate = 'FORWARD_ADJUSTED'
+                                """,
+                                (symbol, list(sessions)),
+                            )
+                            for p_row in cur.fetchall():
+                                stored_profiles_by_session[p_row[0]] = p_row
 
                     compact_points: list[dict[str, Any]] = []
-                    for sess_d in sessions:
-                        row = fast_rows.get(sess_d)
+                    for idx_s, sess_d in enumerate(sessions):
+                        row = rows_by_session.get(sess_d)
                         if row is None:
                             compact_points.append(
                                 {
@@ -9825,34 +9966,26 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 }
                             )
                             continue
-                        (
-                            _sd,
-                            r_stat,
-                            r_o,
-                            r_h,
-                            r_l,
-                            r_c,
-                            r_pc,
-                            r_vol,
-                            r_amt,
-                            r_turn,
-                            r_ts,
-                            r_st,
-                            q_stat,
-                            q_o,
-                            q_h,
-                            q_l,
-                            q_c,
-                            r_cap,
-                            q_cap,
-                            s_cap,
-                            ma5,
-                            ma10,
-                            ma20,
-                            ma60,
-                            atr20,
-                            ph20,
-                        ) = row
+                        r_stat = row.get("bar_status") or "UNKNOWN"
+                        q_stat = row.get("qfq_bar_status") or "UNKNOWN"
+                        r_o = row.get("raw_open")
+                        r_h = row.get("raw_high")
+                        r_l = row.get("raw_low")
+                        r_c = row.get("raw_close")
+                        r_pc = row.get("raw_preclose")
+                        r_vol = row.get("raw_volume")
+                        r_amt = row.get("raw_amount")
+                        r_turn = row.get("raw_turn_value")
+                        r_ts = row.get("raw_tradestatus_value")
+                        r_st = row.get("raw_is_st_value")
+                        q_o = row.get("qfq_open")
+                        q_h = row.get("qfq_high")
+                        q_l = row.get("qfq_low")
+                        q_c = row.get("qfq_close")
+                        r_cap = row.get("raw_source_capture_id")
+                        q_cap = row.get("qfq_source_capture_id")
+                        s_cap = row.get("source_capture_id")
+
                         r_c_f = float(r_c) if r_c is not None else None
                         r_pc_f = float(r_pc) if r_pc is not None else None
                         pct_f = (
@@ -9861,6 +9994,84 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             else None
                         )
                         pt_cap = (q_cap or s_cap) if is_qfq else (r_cap or s_cap)
+                        profile_out: dict[str, Any] = {}
+                        if is_qfq:
+                            prof_row = stored_profiles_by_session.get(sess_d)
+                            prof_matched = (
+                                prof_row is not None
+                                and pt_cap is not None
+                                and prof_row[1] is not None
+                                and int(prof_row[1]) == int(pt_cap)
+                            )
+                            if prof_matched:
+                                (
+                                    _pd,
+                                    _pcap,
+                                    ma5,
+                                    ma10,
+                                    ma20,
+                                    ma60,
+                                    atr20,
+                                    ph20,
+                                ) = prof_row
+                                profile_out = {
+                                    "ma5": float(ma5) if ma5 is not None else None,
+                                    "ma10": float(ma10) if ma10 is not None else None,
+                                    "ma20": float(ma20) if ma20 is not None else None,
+                                    "ma60": float(ma60) if ma60 is not None else None,
+                                    "atr20": float(atr20)
+                                    if atr20 is not None
+                                    else None,
+                                    "prior_high20": float(ph20)
+                                    if ph20 is not None
+                                    else None,
+                                }
+                            else:
+                                # 按现役有界单股 actual-bars 规则补算同捕获连续 QFQ 均线（仅跳过已证停牌，未知缺口阻断不凑齐）
+                                valid_closes: list[Fraction] = []
+                                for back_d in reversed(sessions[: idx_s + 1]):
+                                    b_row = rows_by_session.get(back_d)
+                                    if _timeline_valid_qfq_bar(b_row):
+                                        b_cap = (
+                                            b_row.get("qfq_source_capture_id")
+                                            or b_row.get("source_capture_id")
+                                            if b_row is not None
+                                            else None
+                                        )
+                                        if (
+                                            pt_cap is not None
+                                            and b_cap is not None
+                                            and int(b_cap) != int(pt_cap)
+                                        ):
+                                            break
+                                        valid_closes.append(
+                                            Fraction(str(b_row["qfq_close"]))
+                                        )
+                                        if len(valid_closes) == 60:
+                                            break
+                                        continue
+                                    t_state, _t_reason = trade_status_state_from_pg_row(
+                                        b_row, price_coordinate="FORWARD_ADJUSTED"
+                                    )
+                                    if t_state == "CONFIRMED_SUSPENSION":
+                                        continue
+                                    break
+                                profile_out = {
+                                    "ma5": float(sum(valid_closes[:5]) / 5)
+                                    if len(valid_closes) >= 5
+                                    else None,
+                                    "ma10": float(sum(valid_closes[:10]) / 10)
+                                    if len(valid_closes) >= 10
+                                    else None,
+                                    "ma20": float(sum(valid_closes[:20]) / 20)
+                                    if len(valid_closes) >= 20
+                                    else None,
+                                    "ma60": float(sum(valid_closes[:60]) / 60)
+                                    if len(valid_closes) >= 60
+                                    else None,
+                                    "atr20": None,
+                                    "prior_high20": None,
+                                }
                         compact_points.append(
                             {
                                 "session_date": sess_d.isoformat(),
@@ -9870,8 +10081,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 else None,
                                 "time_role": "NON_PIT_RETROSPECTIVE",
                                 "raw_row_present": True,
-                                "raw_status": r_stat or "TARGET_PRESENT",
-                                "qfq_bar_status": q_stat or "TARGET_PRESENT",
+                                "raw_status": str(r_stat),
+                                "qfq_bar_status": str(q_stat),
                                 "raw_tradestatus_value": r_ts,
                                 "raw_ohlc": {
                                     "open": float(r_o) if r_o is not None else None,
@@ -9907,28 +10118,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     else None,
                                     "pct_chg": pct_f,
                                 },
-                                "price_profile": (
-                                    {
-                                        "ma5": float(ma5) if ma5 is not None else None,
-                                        "ma10": float(ma10)
-                                        if ma10 is not None
-                                        else None,
-                                        "ma20": float(ma20)
-                                        if ma20 is not None
-                                        else None,
-                                        "ma60": float(ma60)
-                                        if ma60 is not None
-                                        else None,
-                                        "atr20": float(atr20)
-                                        if atr20 is not None
-                                        else None,
-                                        "prior_high20": float(ph20)
-                                        if ph20 is not None
-                                        else None,
-                                    }
-                                    if is_qfq
-                                    else {}
-                                ),
+                                "price_profile": profile_out,
                             }
                         )
                     self._send_json(

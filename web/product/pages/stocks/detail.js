@@ -814,7 +814,7 @@ export function mountStockDetailView(
         for (const it of items.slice(0, 5)) {
           detailBody.appendChild(
             createEvidenceBlock({
-              summary: `正式 Focus Episode #${it.episode_id || "—"}（T0: ${it.birth_session || it.t0_session || "—"} · ${statusLabel(it.episode_state || it.state)}）`,
+              summary: `正式跟踪 · ${scenarioLabel(it.primary_scenario || it.scenario)}（首次发现 ${it.birth_session || it.t0_session || "—"} · ${statusLabel(it.episode_state || it.state)}）`,
               open: true,
               rows: [
                 ["首次发现 T0", it.birth_session || it.t0_session || "—"],
@@ -825,6 +825,7 @@ export function mountStockDetailView(
                   "状态说明",
                   reasonLabel(it.status_reason || it.reason_code || "—"),
                 ],
+                ["跟踪周期标识（技术溯源）", it.episode_id || "—"],
               ],
             }),
           );
@@ -933,7 +934,14 @@ export function mountStockDetailView(
     let pData = viewState.periodsByCoord[coord];
     if (!pData) {
       chart.setSeries(
-        { coordinate: coord, period, bars: [] },
+        {
+          coordinate: coord,
+          period,
+          bars: [],
+          loading: true,
+          loadingText:
+            period === "WEEKLY" ? "正在加载周K数据…" : "正在加载月K数据…",
+        },
         { resetWindow: true },
       );
       try {

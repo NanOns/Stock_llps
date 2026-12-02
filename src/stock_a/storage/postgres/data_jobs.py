@@ -8749,6 +8749,7 @@ def _formal_t0_forward_member_inputs_in_cursor(
     target_session: date,
     cutoff: date,
     enforce_pit_clock: bool = False,
+    tdx_only_fast_path: bool = False,
 ) -> dict[str, Any]:
     """从已存T0总体、Seed、QFQ与有效成员事实独立重建可证明的固定成员键。"""
     from fractions import Fraction
@@ -8759,6 +8760,128 @@ def _formal_t0_forward_member_inputs_in_cursor(
     from stock_a.storage.postgres.formal_cohort import FORMAL_STOCK_RULES
 
     complete_progress_states = {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+
+    if tdx_only_fast_path:
+        # 当该 T0 仅有板块观察（无 STOCK/MARKET 需求）且已证全库无 T0 历史 TDX 快照时，
+        # 跳过 3.6 万行全市场股票评价与日线扫描，仅按同口径核实 TDX 非 PIT 状态。
+        if enforce_pit_clock:
+            cursor.execute(
+                """SELECT snapshot_id,source_kind,source_quality
+                   FROM stock.tdx_sector_source_snapshots
+                   WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
+                     AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                     AND observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                     AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
+                   ORDER BY source_kind,snapshot_id""",
+                (target_session, target_session, cutoff),
+            )
+        else:
+            cursor.execute(
+                """SELECT snapshot_id,source_kind,source_quality
+                   FROM stock.tdx_sector_source_snapshots
+                   WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
+                     AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                     AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
+                   ORDER BY source_kind,snapshot_id""",
+                (target_session, target_session),
+            )
+        fast_snap_ids = {"INDUSTRY": [], "CONCEPT": []}
+        for snap_id, s_kind, s_qual in cursor.fetchall():
+            parts = str(s_qual or "").split(";")
+            q_counts: dict[str, int] = {}
+            for item in parts[1:]:
+                if "=" in item:
+                    nm, val = item.split("=", 1)
+                    if val.isdecimal():
+                        q_counts[nm.upper()] = int(val)
+            if (
+                not parts[0].startswith("COMPLETE")
+                or q_counts.get("UNMAPPED_SOURCE_ROWS", 0) != 0
+            ):
+                continue
+            fast_snap_ids[
+                "INDUSTRY" if s_kind == "TDX_TDXHY_CFG" else "CONCEPT"
+            ].append(int(snap_id))
+        if not fast_snap_ids["INDUSTRY"] and not fast_snap_ids["CONCEPT"]:
+            np_prog: dict[str, tuple[Any, ...] | None] = {}
+            for b_tbl in (
+                "stock.tdx_sector_source_snapshots",
+                "stock.tdx_sector_catalog",
+                "stock.tdx_sector_members",
+            ):
+                cursor.execute(
+                    """SELECT p.industry_snapshot_id,p.concept_snapshot_id,p.status,
+                              p.expected_rows,p.verified_rows,p.quality_status,p.completed_at
+                       FROM stock.data_job_progress p
+                       JOIN stock.data_jobs j ON j.job_id=p.job_id
+                       WHERE p.target_session>=%s
+                         AND p.target_session<=%s
+                         AND p.stage_code='SOURCE_SECTOR_MEMBERS'
+                         AND p.business_table=%s
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE')
+                         AND p.completed_at IS NOT NULL
+                         AND p.industry_snapshot_id IS NOT NULL
+                         AND p.concept_snapshot_id IS NOT NULL
+                         AND p.expected_rows IS NOT NULL
+                         AND p.verified_rows IS NOT NULL
+                         AND p.expected_rows=p.verified_rows
+                         AND p.quality_status='COMPLETE_NON_PIT_CURRENT_MEMBERSHIP'
+                       ORDER BY p.target_session ASC,
+                                COALESCE(p.updated_at,j.updated_at) DESC,
+                                p.job_id DESC
+                       LIMIT 1""",
+                    (target_session, cutoff, b_tbl),
+                )
+                np_prog[b_tbl] = cursor.fetchone()
+            np_rows = list(np_prog.values())
+            if (
+                all(r is not None for r in np_rows)
+                and len({(int(r[0]), int(r[1])) for r in np_rows}) == 1
+            ):
+                np_ind_id, np_con_id = int(np_rows[0][0]), int(np_rows[0][1])
+                np_arr = [np_ind_id, np_con_id]
+                cursor.execute(
+                    """SELECT snapshot_id,source_kind,clock_quality
+                       FROM stock.tdx_sector_source_snapshots
+                       WHERE snapshot_id=ANY(%s::bigint[])""",
+                    (np_arr,),
+                )
+                np_meta = {int(r[0]): (str(r[1]), str(r[2])) for r in cursor.fetchall()}
+                if np_ind_id != np_con_id and np_meta == {
+                    np_ind_id: ("TDX_TDXHY_CFG", "UNKNOWN"),
+                    np_con_id: ("TDX_INFOHARBOR_BLOCK_DAT", "UNKNOWN"),
+                }:
+                    fast_counts_ok = True
+                    for b_tbl, b_q in (
+                        (
+                            "stock.tdx_sector_source_snapshots",
+                            "SELECT count(*) FROM stock.tdx_sector_source_snapshots WHERE snapshot_id=ANY(%s::bigint[])",
+                        ),
+                        (
+                            "stock.tdx_sector_catalog",
+                            "SELECT count(*) FROM stock.tdx_sector_catalog WHERE snapshot_id=ANY(%s::bigint[])",
+                        ),
+                        (
+                            "stock.tdx_sector_members",
+                            "SELECT count(*) FROM stock.tdx_sector_members m JOIN stock.tdx_sector_catalog c ON c.id=m.catalog_id WHERE c.snapshot_id=ANY(%s::bigint[])",
+                        ),
+                    ):
+                        cursor.execute(b_q, (np_arr,))
+                        act_c = int(cursor.fetchone()[0] or 0)
+                        pr = np_prog[b_tbl]
+                        if int(pr[3]) != act_c or int(pr[4]) != act_c:
+                            fast_counts_ok = False
+                            break
+                    if fast_counts_ok:
+                        return {
+                            "universe_complete": False,
+                            "entity_by_symbol": {},
+                            "price_by_symbol": {},
+                            "market_members": None,
+                            "tdx_members_by_board": {},
+                            "tdx_non_pit_only_confirmed": True,
+                            "m5_candidates_by_rule": {},
+                        }
 
     def _completed_progress_matches(
         *, stage_code: str, business_table: str, actual_count: int
@@ -10146,6 +10269,9 @@ def read_formal_maturation_work_scope(
                         )
 
                 member_oracle_by_pit: dict[bool, dict[str, Any]] = {}
+                t0_has_stock_obs = bool(
+                    target_outcome_observation_ids or m5_observation_ids
+                )
 
                 def _get_member_oracle(pit_flag: bool) -> dict[str, Any]:
                     if pit_flag not in member_oracle_by_pit:
@@ -10155,6 +10281,7 @@ def read_formal_maturation_work_scope(
                                 target_session=t0,
                                 cutoff=cutoff,
                                 enforce_pit_clock=pit_flag,
+                                tdx_only_fast_path=(not t0_has_stock_obs),
                             )
                         )
                     return member_oracle_by_pit[pit_flag]
@@ -10686,6 +10813,66 @@ def read_formal_maturation_work_scope(
                     non_pit_no_snapshot_cache[scope] = all_honest
                     return all_honest
 
+                rotation_unresolved_cache: dict[tuple[str, str], bool] = {}
+
+                def _is_confirmed_rotation_unresolved_scope(
+                    scope: tuple[str, str],
+                ) -> bool:
+                    if scope in rotation_unresolved_cache:
+                        return rotation_unresolved_cache[scope]
+                    if scope != ("SELF_BASKET", "ROTATION_UNRESOLVED"):
+                        rotation_unresolved_cache[scope] = False
+                        return False
+                    if (
+                        scope in frozen_valid_scopes
+                        or t0_members_map.get(scope)
+                        or benchmark_member_counts.get(t0, {}).get(scope, 0) != 0
+                    ):
+                        rotation_unresolved_cache[scope] = False
+                        return False
+                    scope_rows = [
+                        (h_val, row_val)
+                        for (
+                            _o_id,
+                            h_val,
+                            k_val,
+                            r_val,
+                        ), row_val in benchmark_by_key.items()
+                        if (k_val, r_val) == scope
+                    ]
+                    if not scope_rows:
+                        rotation_unresolved_cache[scope] = False
+                        return False
+                    all_honest = True
+                    for h_val, (
+                        ep_val,
+                        mc_val,
+                        q_val,
+                        _cn,
+                        _cd,
+                        rs_val,
+                    ) in scope_rows:
+                        exp_ep = endpoints[h_val]
+                        due_flag = exp_ep is not None and exp_ep <= cutoff
+                        reason_set = {str(x) for x in (rs_val or ())}
+                        if (
+                            mc_val != 0
+                            or "T0_ROTATION_EPISODE_ID_MISSING_OR_AMBIGUOUS"
+                            not in reason_set
+                        ):
+                            all_honest = False
+                            break
+                        if due_flag:
+                            if ep_val != exp_ep or q_val != "UNKNOWN":
+                                all_honest = False
+                                break
+                        else:
+                            if ep_val is not None or q_val != "NOT_DUE":
+                                all_honest = False
+                                break
+                    rotation_unresolved_cache[scope] = all_honest
+                    return all_honest
+
                 for (obs_id, horizon, kind, ref), (
                     endpoint,
                     _member_count,
@@ -10706,8 +10893,13 @@ def read_formal_maturation_work_scope(
                             )
                             and not (
                                 quality == "UNKNOWN"
-                                and _is_confirmed_non_pit_no_t0_snapshot_scope(
-                                    (kind, ref)
+                                and (
+                                    _is_confirmed_non_pit_no_t0_snapshot_scope(
+                                        (kind, ref)
+                                    )
+                                    or _is_confirmed_rotation_unresolved_scope(
+                                        (kind, ref)
+                                    )
                                 )
                             )
                         )
@@ -10848,7 +11040,9 @@ def read_formal_maturation_work_scope(
                     else:
                         expected_members = None
                     if expected_members is None:
-                        if _is_confirmed_non_pit_no_t0_snapshot_scope(scope):
+                        if _is_confirmed_non_pit_no_t0_snapshot_scope(
+                            scope
+                        ) or _is_confirmed_rotation_unresolved_scope(scope):
                             continue
                         member_oracle_complete = False
                         if scope[0] == "MARKET":

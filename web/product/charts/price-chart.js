@@ -247,7 +247,9 @@ export class StockPriceChart {
     const bars = this.series.bars;
     const active = bar || bars[bars.length - 1] || null;
     if (!active) {
-      this.hud.textContent = "暂无可绘制行情数据";
+      this.hud.textContent = this.series.loading
+        ? this.series.loadingText || "正在加载行情数据…"
+        : "暂无可绘制行情数据";
       return;
     }
     const fmtPrice =
