@@ -3182,6 +3182,14 @@ def read_baostock_price_history_batch(
         raise BaoStockPriceFactsError(
             "PRICE_PAGE_INVALID", "批量历史分页limit须为1至5000"
         )
+    if type(include_coverage) is not bool:
+        raise BaoStockPriceFactsError(
+            "PRICE_PAGE_INVALID", "批量历史include_coverage参数必须为布尔值"
+        )
+    if not include_coverage and offset == 0:
+        raise BaoStockPriceFactsError(
+            "PRICE_COVERAGE_REQUIRED", "批量历史首页(offset=0)必须执行覆盖完整性核验"
+        )
     if isinstance(source_symbols, (str, bytes)) or not isinstance(
         source_symbols, Sequence
     ):
@@ -3408,10 +3416,15 @@ def read_baostock_price_history_batch(
                        LEFT JOIN LATERAL (
                            SELECT req.capture_id
                            FROM stock.source_capture_requests req
+                           JOIN stock.source_captures cap
+                             ON cap.capture_id=req.capture_id
                            WHERE rd.{coordinate_capture_column} IS NULL
                              AND req.source_code=requested.source_code
                              AND req.adjustment_flag=%s
                              AND req.range_end_session<=%s
+                             AND cap.provider='BAOSTOCK'
+                             AND cap.range_end_session<=%s
+                             AND cap.price_coordinates @> ARRAY[%s]::text[]
                              AND d.session_date BETWEEN req.range_start_session
                                                     AND req.range_end_session
                            ORDER BY req.capture_id DESC
@@ -3487,6 +3500,8 @@ def read_baostock_price_history_batch(
                     cutoff,
                     coordinate_flag,
                     cutoff,
+                    cutoff,
+                    price_coordinate,
                     coordinate_flag,
                     cutoff,
                     list(symbols),
@@ -4511,7 +4526,41 @@ def read_baostock_price_catalog(
                ), req_raw AS (
                    SELECT capture_id,
                           upper_source_code,
-                          bool_and(req_ok) AS req_ok,
+                          range_agg(
+                              daterange(
+                                  eligible_start_session,
+                                  eligible_end_session,
+                                  '[]'
+                              )
+                          ) FILTER (
+                              WHERE eligible_start_session IS NOT NULL
+                                AND eligible_end_session IS NOT NULL
+                                AND eligible_start_session<=eligible_end_session
+                          ) AS all_span,
+                          range_agg(
+                              daterange(
+                                  eligible_start_session,
+                                  eligible_end_session,
+                                  '[]'
+                              )
+                          ) FILTER (
+                              WHERE eligible_start_session IS NOT NULL
+                                AND eligible_end_session IS NOT NULL
+                                AND eligible_start_session<=eligible_end_session
+                                AND req_ok
+                          ) AS ok_span,
+                          range_agg(
+                              daterange(
+                                  eligible_start_session,
+                                  eligible_end_session,
+                                  '[]'
+                              )
+                          ) FILTER (
+                              WHERE eligible_start_session IS NOT NULL
+                                AND eligible_end_session IS NOT NULL
+                                AND eligible_start_session<=eligible_end_session
+                                AND NOT coalesce(req_ok,FALSE)
+                          ) AS bad_span,
                           coalesce(sum(response_row_count),0)::bigint
                               AS response_row_count
                      FROM req_base
@@ -4520,7 +4569,41 @@ def read_baostock_price_catalog(
                ), req_qfq AS (
                    SELECT capture_id,
                           upper_source_code,
-                          bool_and(req_ok) AS req_ok,
+                          range_agg(
+                              daterange(
+                                  eligible_start_session,
+                                  eligible_end_session,
+                                  '[]'
+                              )
+                          ) FILTER (
+                              WHERE eligible_start_session IS NOT NULL
+                                AND eligible_end_session IS NOT NULL
+                                AND eligible_start_session<=eligible_end_session
+                          ) AS all_span,
+                          range_agg(
+                              daterange(
+                                  eligible_start_session,
+                                  eligible_end_session,
+                                  '[]'
+                              )
+                          ) FILTER (
+                              WHERE eligible_start_session IS NOT NULL
+                                AND eligible_end_session IS NOT NULL
+                                AND eligible_start_session<=eligible_end_session
+                                AND req_ok
+                          ) AS ok_span,
+                          range_agg(
+                              daterange(
+                                  eligible_start_session,
+                                  eligible_end_session,
+                                  '[]'
+                              )
+                          ) FILTER (
+                              WHERE eligible_start_session IS NOT NULL
+                                AND eligible_end_session IS NOT NULL
+                                AND eligible_start_session<=eligible_end_session
+                                AND NOT coalesce(req_ok,FALSE)
+                          ) AS bad_span,
                           coalesce(sum(response_row_count),0)::bigint
                               AS response_row_count
                      FROM req_base
@@ -4537,10 +4620,22 @@ def read_baostock_price_catalog(
                           count(*) FILTER (
                               WHERE {raw_cond} AND d.price_quality='OBSERVED'
                           )::bigint AS raw_obs,
-                          bool_and(rr.req_ok) FILTER (WHERE {raw_cond})
+                          bool_and(
+                              rr.ok_span IS NOT NULL
+                              AND rr.ok_span @> d.session_date
+                              AND (
+                                  rr.bad_span IS NULL
+                                  OR NOT (rr.bad_span @> d.session_date)
+                              )
+                          ) FILTER (WHERE {raw_cond})
                               AS raw_req_ok,
                           coalesce(
-                              sum(rr.response_row_count) FILTER (WHERE {raw_cond}),
+                              sum(
+                                  CASE WHEN rr.all_span IS NOT NULL
+                                        AND rr.all_span @> d.session_date
+                                       THEN rr.response_row_count
+                                       ELSE 0 END
+                              ) FILTER (WHERE {raw_cond}),
                               0
                           )::bigint AS raw_resp_rows,
                           count(*) FILTER (WHERE {qfq_cond})::bigint AS qfq_rows,
@@ -4550,10 +4645,22 @@ def read_baostock_price_catalog(
                           count(*) FILTER (
                               WHERE {qfq_cond} AND d.qfq_price_quality='OBSERVED'
                           )::bigint AS qfq_obs,
-                          bool_and(rq.req_ok) FILTER (WHERE {qfq_cond})
+                          bool_and(
+                              rq.ok_span IS NOT NULL
+                              AND rq.ok_span @> d.session_date
+                              AND (
+                                  rq.bad_span IS NULL
+                                  OR NOT (rq.bad_span @> d.session_date)
+                              )
+                          ) FILTER (WHERE {qfq_cond})
                               AS qfq_req_ok,
                           coalesce(
-                              sum(rq.response_row_count) FILTER (WHERE {qfq_cond}),
+                              sum(
+                                  CASE WHEN rq.all_span IS NOT NULL
+                                        AND rq.all_span @> d.session_date
+                                       THEN rq.response_row_count
+                                       ELSE 0 END
+                              ) FILTER (WHERE {qfq_cond}),
                               0
                           )::bigint AS qfq_resp_rows
                      FROM stock.source_raw_daily d
@@ -4607,40 +4714,28 @@ def read_baostock_price_catalog(
                      FROM coord_buckets b
                      LEFT JOIN stock.source_captures c ON c.capture_id=b.capture_id
                     GROUP BY b.session_date,b.coordinate
-               ), req_intervals_ordered AS (
-                   SELECT adjustment_flag,
-                          source_code,
-                          eligible_start_session,
-                          eligible_end_session,
-                          max(eligible_end_session) OVER (
-                              PARTITION BY adjustment_flag,source_code
-                              ORDER BY eligible_start_session,eligible_end_session
-                              ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                          ) AS prev_max_end
-                     FROM req_base
-                    WHERE eligible_start_session IS NOT NULL
-                      AND eligible_end_session IS NOT NULL
-               ), req_intervals_grouped AS (
-                   SELECT adjustment_flag,
-                          source_code,
-                          eligible_start_session,
-                          eligible_end_session,
-                          sum(
-                              CASE WHEN prev_max_end IS NULL
-                                     OR eligible_start_session>prev_max_end+1
-                                   THEN 1 ELSE 0 END
-                          ) OVER (
-                              PARTITION BY adjustment_flag,source_code
-                              ORDER BY eligible_start_session,eligible_end_session
-                              ROWS UNBOUNDED PRECEDING
-                          ) AS grp
-                     FROM req_intervals_ordered
                ), req_merged_intervals AS (
                    SELECT adjustment_flag,
-                          min(eligible_start_session) AS start_s,
-                          max(eligible_end_session) AS end_s
-                     FROM req_intervals_grouped
-                    GROUP BY adjustment_flag,source_code,grp
+                          lower(span_range) AS start_s,
+                          (upper(span_range) - 1) AS end_s
+                     FROM (
+                         SELECT adjustment_flag,
+                                upper_source_code,
+                                unnest(
+                                    range_agg(
+                                        daterange(
+                                            eligible_start_session,
+                                            eligible_end_session,
+                                            '[]'
+                                        )
+                                    )
+                                ) AS span_range
+                           FROM req_base
+                          WHERE eligible_start_session IS NOT NULL
+                            AND eligible_end_session IS NOT NULL
+                            AND eligible_start_session<=eligible_end_session
+                          GROUP BY adjustment_flag,upper_source_code
+                     ) merged
                ), req_interval_counts AS (
                    SELECT adjustment_flag,start_s,end_s,count(*)::bigint AS code_cnt
                      FROM req_merged_intervals

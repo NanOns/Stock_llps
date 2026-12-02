@@ -1455,6 +1455,7 @@ def write_r03_overlap_results(
             (str(r[1]), str(r[2])): (int(r[0]), r[3:]) for r in cur.fetchall()
         }
         clusters_to_upsert: list[tuple[Any, ...]] = []
+        seen_clusters: dict[tuple[str, str], tuple[Any, ...]] = {}
         current_cluster_keys: set[tuple[str, str]] = set()
         for c in clusters:
             ckey = (str(c["board_kind"]), str(c["cluster_id"]))
@@ -1469,6 +1470,15 @@ def write_r03_overlap_results(
                 c.get("representative_reason"),
                 int(c.get("unknown_edge_count", 0) or 0),
             )
+            prev_c = seen_clusters.get(ckey)
+            if prev_c is not None:
+                if prev_c != vals:
+                    raise R03FormalSectorPgError(
+                        "R03_OVERLAP_BATCH_DUPLICATE_CONFLICT",
+                        f"同批次Overlap簇({trade_date}, {ckey[0]}, {ckey[1]})存在重复键且内容冲突。",
+                    )
+                continue
+            seen_clusters[ckey] = vals
             ex = existing_clusters.get(ckey)
             if ex is not None:
                 if ex[1] == vals:
@@ -1537,6 +1547,7 @@ def write_r03_overlap_results(
             (str(r[1]), str(r[2])): (int(r[0]), r[3:]) for r in cur.fetchall()
         }
         boards_to_upsert: list[tuple[Any, ...]] = []
+        seen_boards: dict[tuple[str, str], tuple[Any, ...]] = {}
         current_board_keys: set[tuple[str, str]] = set()
         for nr in native_rows:
             bk = str(nr["board_kind"])
@@ -1561,6 +1572,21 @@ def write_r03_overlap_results(
                 bid in overview_selected.get(bk, []),
                 us.get("reason"),
             )
+            prev_b = seen_boards.get((bk, bid))
+            if prev_b is not None:
+                same_prev_b = all(
+                    _dec_eq(e, v)
+                    if isinstance(v, Decimal) or isinstance(e, Decimal)
+                    else e == v
+                    for e, v in zip(prev_b, vals_b, strict=True)
+                )
+                if not same_prev_b:
+                    raise R03FormalSectorPgError(
+                        "R03_OVERLAP_BATCH_DUPLICATE_CONFLICT",
+                        f"同批次Overlap板块({trade_date}, {bk}, {bid})存在重复键且内容冲突。",
+                    )
+                continue
+            seen_boards[(bk, bid)] = vals_b
             ex_b = existing_boards.get((bk, bid))
             if ex_b is not None:
                 same_b = all(
@@ -1629,6 +1655,7 @@ def write_r03_overlap_results(
             for r in cur.fetchall()
         }
         current_pair_keys: set[tuple[str, str, str]] = set()
+        seen_pairs: dict[tuple[str, str, str], tuple[Any, ...]] = {}
         pairs_to_upsert: list[tuple[Any, ...]] = []
         for pr in pair_rows:
             pkey = (str(pr["board_kind"]), str(pr["board_id_a"]), str(pr["board_id_b"]))
@@ -1638,6 +1665,21 @@ def write_r03_overlap_results(
                 _num(pr.get("jaccard_value")),
                 pr.get("reason"),
             )
+            prev_p = seen_pairs.get(pkey)
+            if prev_p is not None:
+                same_prev_p = all(
+                    _dec_eq(e, v)
+                    if isinstance(v, Decimal) or isinstance(e, Decimal)
+                    else e == v
+                    for e, v in zip(prev_p, p_vals, strict=True)
+                )
+                if not same_prev_p:
+                    raise R03FormalSectorPgError(
+                        "R03_OVERLAP_BATCH_DUPLICATE_CONFLICT",
+                        f"同批次Overlap边({trade_date}, {pkey[0]}, {pkey[1]}, {pkey[2]})存在重复键且内容冲突。",
+                    )
+                continue
+            seen_pairs[pkey] = p_vals
             ex_p = existing_pairs.get(pkey)
             if ex_p is not None:
                 same_p = all(
@@ -1938,6 +1980,9 @@ def write_r03_loo_day_batch(
                 )
 
         supports_to_upsert: list[tuple[Any, ...]] = []
+        seen_incoming_loo: dict[
+            tuple[str, str], tuple[tuple[Any, ...], list[tuple[Any, ...]]]
+        ] = {}
         cands_by_target_key: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
         updated_existing_ids: list[int] = []
 
@@ -2019,6 +2064,25 @@ def write_r03_loo_day_batch(
                 )
                 for c in loo_boards
             )
+            prev_in = seen_incoming_loo.get((bk_str, teid))
+            if prev_in is not None:
+                prev_vals, prev_cands = prev_in
+                in_cands_same = len(prev_cands) == len(new_cands_sorted) and all(
+                    all(
+                        _dec_eq(ec, nc)
+                        if isinstance(nc, Decimal) or isinstance(ec, Decimal)
+                        else ec == nc
+                        for ec, nc in zip(erow, nrow, strict=True)
+                    )
+                    for erow, nrow in zip(prev_cands, new_cands_sorted, strict=True)
+                )
+                if prev_vals != vals or not in_cands_same:
+                    raise R03FormalSectorPgError(
+                        "R03_LOO_BATCH_DUPLICATE_CONFLICT",
+                        f"同批次LOO支持事实({trade_date}, {teid}, {bk_str})存在重复键且内容冲突。",
+                    )
+                continue
+            seen_incoming_loo[(bk_str, teid)] = (vals, new_cands_sorted)
             ex = existing_supports.get((bk_str, teid))
             if ex is not None:
                 ex_id, ex_vals = ex

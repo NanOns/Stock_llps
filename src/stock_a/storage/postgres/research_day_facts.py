@@ -2736,7 +2736,7 @@ def persist_d1_active_anchors_and_observations_in_cursor(
     changed_birth_anchor_ids: list[int] = []
     anchors_to_upsert: list[tuple[Any, ...]] = []
     anchors_prev_meta_for_upsert: dict[str, tuple[int, date, Any, Any, Any, Any]] = {}
-    seen_upsert_uids: set[str] = set()
+    seen_upsert_rows: dict[str, tuple[Any, ...]] = {}
     for anc in active_anchors:
         uid_str = str(anc.anchor_uid)
         l_num, l_den = _ratio_pair(anc.lower)
@@ -2746,30 +2746,35 @@ def persist_d1_active_anchors_and_observations_in_cursor(
             # 历史已出生锚在后继日推进时仅保原冻结边界与birth_capture_id，不覆盖
             anchor_id_by_uid[anc.anchor_uid] = prev_meta[0]
             continue
-        if uid_str in seen_upsert_uids:
+        anchor_row = (
+            anc.anchor_uid,
+            anc.source_symbol,
+            anc.structure_type,
+            anc.relation,
+            anc.created_session,
+            anc.available_from_session,
+            anc.test_from_session,
+            anc.coordinate_id,
+            l_num,
+            l_den,
+            u_num,
+            u_den,
+            anc.source_event_id,
+            anc.source_ref,
+            anc.birth_capture_id,
+        )
+        prev_seen = seen_upsert_rows.get(uid_str)
+        if prev_seen is not None:
+            if prev_seen != anchor_row:
+                raise ResearchDayPgError(
+                    "D1_ANCHOR_BATCH_DUPLICATE_CONFLICT",
+                    f"同批次D1出生锚({uid_str})存在重复键且内容冲突，拒绝静默覆盖。",
+                )
             continue
-        seen_upsert_uids.add(uid_str)
+        seen_upsert_rows[uid_str] = anchor_row
         if prev_meta is not None:
             anchors_prev_meta_for_upsert[uid_str] = prev_meta
-        anchors_to_upsert.append(
-            (
-                anc.anchor_uid,
-                anc.source_symbol,
-                anc.structure_type,
-                anc.relation,
-                anc.created_session,
-                anc.available_from_session,
-                anc.test_from_session,
-                anc.coordinate_id,
-                l_num,
-                l_den,
-                u_num,
-                u_den,
-                anc.source_event_id,
-                anc.source_ref,
-                anc.birth_capture_id,
-            )
-        )
+        anchors_to_upsert.append(anchor_row)
 
     for offset in range(0, len(anchors_to_upsert), 500):
         batch = anchors_to_upsert[offset : offset + 500]
@@ -2854,7 +2859,7 @@ def persist_d1_active_anchors_and_observations_in_cursor(
         r3_num, r3_den = _retention_pair(
             obs.impulse_retention_3_numerator, obs.impulse_retention_3_denominator
         )
-        obs_rows_by_key[aid] = (
+        obs_row = (
             aid,
             obs.anchor_uid,
             target_session,
@@ -2883,6 +2888,15 @@ def persist_d1_active_anchors_and_observations_in_cursor(
             obs.impulse_retention_3_quality,
             obs.impulse_retention_3_reason,
         )
+        prev_obs = obs_rows_by_key.get(aid)
+        if prev_obs is not None:
+            if prev_obs != obs_row:
+                raise ResearchDayPgError(
+                    "D1_OBSERVATION_BATCH_DUPLICATE_CONFLICT",
+                    f"同批次D1逐日观察({obs.anchor_uid}, {target_session})存在重复键且内容冲突，拒绝静默覆盖。",
+                )
+            continue
+        obs_rows_by_key[aid] = obs_row
     obs_rows = list(obs_rows_by_key.values())
     obs_inserted = 0
     obs_row_tpl = (

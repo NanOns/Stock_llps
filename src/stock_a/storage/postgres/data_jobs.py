@@ -792,9 +792,41 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
                ), req_raw AS (
                    SELECT capture_id,
                           upper_source_code,
-                          min(eligible_start_session) AS eligible_start_session,
-                          max(eligible_end_session) AS eligible_end_session,
-                          bool_and(req_ok) AS req_ok,
+                          range_agg(
+                              daterange(
+                                  eligible_start_session,
+                                  eligible_end_session,
+                                  '[]'
+                              )
+                          ) FILTER (
+                              WHERE eligible_start_session IS NOT NULL
+                                AND eligible_end_session IS NOT NULL
+                                AND eligible_start_session<=eligible_end_session
+                          ) AS all_span,
+                          range_agg(
+                              daterange(
+                                  eligible_start_session,
+                                  eligible_end_session,
+                                  '[]'
+                              )
+                          ) FILTER (
+                              WHERE eligible_start_session IS NOT NULL
+                                AND eligible_end_session IS NOT NULL
+                                AND eligible_start_session<=eligible_end_session
+                                AND req_ok
+                          ) AS ok_span,
+                          range_agg(
+                              daterange(
+                                  eligible_start_session,
+                                  eligible_end_session,
+                                  '[]'
+                              )
+                          ) FILTER (
+                              WHERE eligible_start_session IS NOT NULL
+                                AND eligible_end_session IS NOT NULL
+                                AND eligible_start_session<=eligible_end_session
+                                AND NOT coalesce(req_ok,FALSE)
+                          ) AS bad_span,
                           coalesce(sum(response_row_count),0)::bigint
                               AS response_row_count
                      FROM req_base
@@ -803,9 +835,41 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
                ), req_qfq AS (
                    SELECT capture_id,
                           upper_source_code,
-                          min(eligible_start_session) AS eligible_start_session,
-                          max(eligible_end_session) AS eligible_end_session,
-                          bool_and(req_ok) AS req_ok,
+                          range_agg(
+                              daterange(
+                                  eligible_start_session,
+                                  eligible_end_session,
+                                  '[]'
+                              )
+                          ) FILTER (
+                              WHERE eligible_start_session IS NOT NULL
+                                AND eligible_end_session IS NOT NULL
+                                AND eligible_start_session<=eligible_end_session
+                          ) AS all_span,
+                          range_agg(
+                              daterange(
+                                  eligible_start_session,
+                                  eligible_end_session,
+                                  '[]'
+                              )
+                          ) FILTER (
+                              WHERE eligible_start_session IS NOT NULL
+                                AND eligible_end_session IS NOT NULL
+                                AND eligible_start_session<=eligible_end_session
+                                AND req_ok
+                          ) AS ok_span,
+                          range_agg(
+                              daterange(
+                                  eligible_start_session,
+                                  eligible_end_session,
+                                  '[]'
+                              )
+                          ) FILTER (
+                              WHERE eligible_start_session IS NOT NULL
+                                AND eligible_end_session IS NOT NULL
+                                AND eligible_start_session<=eligible_end_session
+                                AND NOT coalesce(req_ok,FALSE)
+                          ) AS bad_span,
                           coalesce(sum(response_row_count),0)::bigint
                               AS response_row_count
                      FROM req_base
@@ -828,17 +892,19 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
                                 AND d.price_quality='OBSERVED'
                           )::bigint AS raw_obs,
                           bool_and(
-                              CASE WHEN d.session_date BETWEEN rr.eligible_start_session
-                                                           AND rr.eligible_end_session
-                                   THEN coalesce(rr.req_ok,FALSE)
-                                   ELSE FALSE END
+                              rr.ok_span IS NOT NULL
+                              AND rr.ok_span @> d.session_date
+                              AND (
+                                  rr.bad_span IS NULL
+                                  OR NOT (rr.bad_span @> d.session_date)
+                              )
                           ) FILTER (
                               WHERE cr.capture_id IS NOT NULL
                           ) AS raw_req_ok,
                           coalesce(
                               sum(
-                                  CASE WHEN d.session_date BETWEEN rr.eligible_start_session
-                                                               AND rr.eligible_end_session
+                                  CASE WHEN rr.all_span IS NOT NULL
+                                        AND rr.all_span @> d.session_date
                                        THEN rr.response_row_count
                                        ELSE 0 END
                               ) FILTER (
@@ -857,17 +923,19 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
                                 AND d.qfq_price_quality='OBSERVED'
                           )::bigint AS qfq_obs,
                           bool_and(
-                              CASE WHEN d.session_date BETWEEN rq.eligible_start_session
-                                                           AND rq.eligible_end_session
-                                   THEN coalesce(rq.req_ok,FALSE)
-                                   ELSE FALSE END
+                              rq.ok_span IS NOT NULL
+                              AND rq.ok_span @> d.session_date
+                              AND (
+                                  rq.bad_span IS NULL
+                                  OR NOT (rq.bad_span @> d.session_date)
+                              )
                           ) FILTER (
                               WHERE cq.capture_id IS NOT NULL
                           ) AS qfq_req_ok,
                           coalesce(
                               sum(
-                                  CASE WHEN d.session_date BETWEEN rq.eligible_start_session
-                                                               AND rq.eligible_end_session
+                                  CASE WHEN rq.all_span IS NOT NULL
+                                        AND rq.all_span @> d.session_date
                                        THEN rq.response_row_count
                                        ELSE 0 END
                               ) FILTER (
@@ -933,14 +1001,30 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
                ), single_cap_intervals AS (
                    SELECT capture_id,
                           adjustment_flag,
-                          eligible_start_session AS start_s,
-                          eligible_end_session AS end_s,
-                          count(DISTINCT upper_source_code)::bigint AS code_cnt
-                     FROM req_base
-                    WHERE eligible_start_session IS NOT NULL
-                      AND eligible_end_session IS NOT NULL
+                          lower(span_range) AS start_s,
+                          (upper(span_range) - 1) AS end_s,
+                          count(*)::bigint AS code_cnt
+                     FROM (
+                         SELECT capture_id,
+                                adjustment_flag,
+                                upper_source_code,
+                                unnest(
+                                    range_agg(
+                                        daterange(
+                                            eligible_start_session,
+                                            eligible_end_session,
+                                            '[]'
+                                        )
+                                    )
+                                ) AS span_range
+                           FROM req_base
+                          WHERE eligible_start_session IS NOT NULL
+                            AND eligible_end_session IS NOT NULL
+                            AND eligible_start_session<=eligible_end_session
+                          GROUP BY capture_id,adjustment_flag,upper_source_code
+                     ) merged
                     GROUP BY capture_id,adjustment_flag,
-                             eligible_start_session,eligible_end_session
+                             lower(span_range),(upper(span_range) - 1)
                ), expected_single AS (
                    SELECT f.session_date,f.coordinate,
                           coalesce(sum(ic.code_cnt),0)::bigint
