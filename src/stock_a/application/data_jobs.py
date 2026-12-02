@@ -4630,15 +4630,19 @@ class DataJobCoordinator:
             d2_completed_sessions = set(
                 coverage.get("module_completed_sessions", {}).get("D2_LIFECYCLE", ())
             )
-            for day_text in plan.get("module_output_sessions", {}).get(
-                "D2_LIFECYCLE", ()
+            prior_d2_needs_run = False
+            for day_text in sorted(
+                plan.get("module_output_sessions", {}).get("D2_LIFECYCLE", ())
             ):
-                day_status = (
-                    "NO_CHANGE"
-                    if request["operation"] == "FILL_MISSING"
+                if (
+                    request["operation"] == "FILL_MISSING"
                     and day_text in d2_completed_sessions
-                    else "NOT_STARTED"
-                )
+                    and not prior_d2_needs_run
+                ):
+                    day_status = "NO_CHANGE"
+                else:
+                    day_status = "NOT_STARTED"
+                    prior_d2_needs_run = True
                 for d2_tbl in (
                     "stock.d2_episode_day_states",
                     "stock.d2_primary_episode_day_facts",
@@ -14035,6 +14039,7 @@ def _execute_shared_production_chain_impl(
             run_r04_d2_and_downstream_day,
         )
 
+        d2_prior_failed_day: str | None = None
         for day_text in sorted(
             plan.get("module_output_sessions", {}).get("D2_LIFECYCLE", ())
         ):
@@ -14047,6 +14052,23 @@ def _execute_shared_production_chain_impl(
                 and item.get("status") == "NOT_STARTED"
             ]
             if not day_units:
+                continue
+            if d2_prior_failed_day is not None:
+                prior_err = RuntimeError(
+                    f"前序交易日({d2_prior_failed_day})D2生命周期未完成，阻断后续交易日({day_text})"
+                )
+                mark_units_incomplete(
+                    day_units,
+                    stage_code="D2_LIFECYCLE",
+                    error=prior_err,
+                    message_prefix="D2生命周期与风险排序未闭合",
+                )
+                incomplete_stage_errors.append(
+                    (
+                        "D2_PRIOR_SESSION_FAILED",
+                        f"D2生命周期与风险排序({day_text})因前序交易日({d2_prior_failed_day})未闭合而阻断",
+                    )
+                )
                 continue
             begin_callback(job_id=job_id, units=day_units)
             try:
@@ -14087,6 +14109,7 @@ def _execute_shared_production_chain_impl(
                     )
                     resolved_unit_keys.add(unit_key(unit))
             except Exception as error:  # noqa: BLE001
+                d2_prior_failed_day = day_text
                 mark_units_incomplete(
                     day_units,
                     stage_code="D2_LIFECYCLE",

@@ -592,6 +592,72 @@ def produce_pb_continue_and_peaks_for_stock(
     )
 
 
+_ACTIVE_EMERGENCE_COMPRESSIONS = frozenset({"COMPRESSING", "COMPRESSING_STRONG"})
+_ACTIVE_EMERGENCE_MA_STRUCTURES = frozenset({"BULL_TRANSITION", "BULL_ALIGNED"})
+_ACTIVE_EMERGENCE_DELTA3_MIN = Fraction(10)
+
+
+def _evaluate_active_emergence(
+    *,
+    rps5_delta3_pp: FieldValue,
+    profile_compression: FieldValue | None,
+    profile_ma_structure: FieldValue | None,
+) -> tuple[bool | None, str | None]:
+    """按合同 S08 评估 ACTIVE_EMERGENCE = (Δ3 >= 10) ∧ (压缩 ∨ 均线转强/多头)（Kleene三态）。"""
+    d3_val = number(rps5_delta3_pp)
+    p_d3: bool | None = (
+        None if d3_val is None else (d3_val >= _ACTIVE_EMERGENCE_DELTA3_MIN)
+    )
+    if p_d3 is False:
+        return False, None
+
+    p_comp: bool | None
+    if (
+        profile_compression is not None
+        and profile_compression.quality == "OBSERVED"
+        and isinstance(profile_compression.value, str)
+    ):
+        p_comp = profile_compression.value in _ACTIVE_EMERGENCE_COMPRESSIONS
+    else:
+        p_comp = None
+
+    p_ma: bool | None
+    if (
+        profile_ma_structure is not None
+        and profile_ma_structure.quality == "OBSERVED"
+        and isinstance(profile_ma_structure.value, str)
+    ):
+        p_ma = profile_ma_structure.value in _ACTIVE_EMERGENCE_MA_STRUCTURES
+    else:
+        p_ma = None
+
+    # Kleene OR: TRUE 支配 UNKNOWN
+    if p_comp is True or p_ma is True:
+        p_support: bool | None = True
+    elif p_comp is False and p_ma is False:
+        p_support = False
+    else:
+        p_support = None
+
+    if p_support is False:
+        return False, None
+    if p_d3 is True and p_support is True:
+        return True, None
+    if p_d3 is None:
+        return None, rps5_delta3_pp.reason or "RPS5_DELTA3_UNKNOWN"
+    comp_reason = (
+        profile_compression.reason
+        if profile_compression is not None and profile_compression.reason
+        else "COMPRESSION_UNKNOWN"
+    )
+    ma_reason = (
+        profile_ma_structure.reason
+        if profile_ma_structure is not None and profile_ma_structure.reason
+        else "MA_STRUCTURE_UNKNOWN"
+    )
+    return None, comp_reason if p_comp is None else ma_reason
+
+
 def compute_stock_warm_qualification(
     *,
     prewatch: FieldValue,
@@ -599,11 +665,16 @@ def compute_stock_warm_qualification(
     close: FieldValue,
     ma20: FieldValue,
     ma_slope20_atr: FieldValue,
+    profile_compression: FieldValue | None = None,
+    profile_ma_structure: FieldValue | None = None,
 ) -> FieldValue:
     """计算股票 WARM = PREWATCH ∧ ACTIVE_EMERGENCE ∧ C > MA20 ∧ slope > 0（三态 AND）。"""
     p_pw = boolean(prewatch)
-    emerg_level, _ = classify_emergence(rps5_delta3_pp)
-    p_emerg: bool | None = None if emerg_level is None else (emerg_level != "NONE")
+    p_emerg, emerg_reason = _evaluate_active_emergence(
+        rps5_delta3_pp=rps5_delta3_pp,
+        profile_compression=profile_compression,
+        profile_ma_structure=profile_ma_structure,
+    )
     c_val = number(close, positive=True)
     m_val = number(ma20, positive=True)
     p_c_gt_ma20: bool | None = (
@@ -617,7 +688,7 @@ def compute_stock_warm_qualification(
     if p_pw is None:
         return unknown(prewatch.reason or "PREWATCH_UNKNOWN")
     if p_emerg is None:
-        return unknown(rps5_delta3_pp.reason or "EMERGENCE_UNKNOWN")
+        return unknown(emerg_reason or "ACTIVE_EMERGENCE_UNKNOWN")
     if p_c_gt_ma20 is None:
         return unknown(close.reason or ma20.reason or "CLOSE_OR_MA20_UNKNOWN")
     if p_slope is None:

@@ -1155,6 +1155,8 @@ def run_r04_d2_and_downstream_day(
                    formal_seed_state, formal_prewatch_state,
                    core_price_damage, core_price_damage_quality, core_price_damage_reason,
                    profile_extension_value, profile_extension_quality, profile_extension_reason,
+                   profile_compression_value, profile_compression_quality, profile_compression_reason,
+                   profile_ma_structure_value, profile_ma_structure_quality, profile_ma_structure_reason,
                    core_liquidity_mean20_numerator, core_liquidity_mean20_denominator,
                    core_liquidity_mean20_quality,
                    rps5_delta3_numerator, rps5_delta3_denominator, rps5_delta3_quality,
@@ -1747,12 +1749,28 @@ def run_r04_d2_and_downstream_day(
                 for ev in ev_list
             ]
 
+        comp_fv = (
+            FieldValue(sd["profile_compression_value"])
+            if sd.get("profile_compression_quality") == "OBSERVED"
+            and sd.get("profile_compression_value") is not None
+            else unknown(sd.get("profile_compression_reason") or "COMPRESSION_UNKNOWN")
+        )
+        ma_struct_fv = (
+            FieldValue(sd["profile_ma_structure_value"])
+            if sd.get("profile_ma_structure_quality") == "OBSERVED"
+            and sd.get("profile_ma_structure_value") is not None
+            else unknown(
+                sd.get("profile_ma_structure_reason") or "MA_STRUCTURE_UNKNOWN"
+            )
+        )
         warm_fv = compute_stock_warm_qualification(
             prewatch=pw_fv,
             rps5_delta3_pp=metric_fv,
             close=close_fv,
             ma20=ma20_fv,
             ma_slope20_atr=slope_fv,
+            profile_compression=comp_fv,
+            profile_ma_structure=ma_struct_fv,
         )
         has_confirmed = bool(ev_list)
         if has_confirmed:
@@ -2069,7 +2087,10 @@ def run_r04_d2_and_downstream_day(
                 linked_ids: frozenset[str] | None = frozenset(collected_ids)
                 sup_absent = False
                 support_scope_known = sym_d1_done
-            elif sel_state.event is not None and sym_d1_done:
+            elif sym_d1_done:
+                # 合同 §11.7 & §10.1：无论正式事件或无正式事件的 CORE_EARLY episode，
+                # 只要 D1 已完成且已证无直接关联支撑锚，结构集合即合法为空（rank=0、W=NA），
+                # 不应误判为 STRUCTURE_SCOPE_INCOMPLETE / RISK_COMPLETION_AMBIGUOUS。
                 linked_ids = frozenset()
                 sup_absent = True
                 support_scope_known = True
