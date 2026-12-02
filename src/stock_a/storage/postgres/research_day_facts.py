@@ -2707,6 +2707,7 @@ def persist_d1_active_anchors_and_observations_in_cursor(
     scoped_symbols: Sequence[str] | None = None,
     scoped_structure_types: Sequence[str] | None = None,
     scoped_created_session: date | None = None,
+    structure_day_updates: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, int]:
     """在既有写事务cursor内幂等持久化D1稳定出生锚与当日支撑观察，并清理不再成立的旧观察与幽灵锚。"""
     existing_anchor_meta: dict[str, tuple[int, date, Any, Any, Any, Any]] = {}
@@ -3023,9 +3024,57 @@ def persist_d1_active_anchors_and_observations_in_cursor(
             """,
             (anchor_created, sym_list, st_list),
         )
+    structure_facts_updated = 0
+    if structure_day_updates:
+        update_params: list[tuple[Any, ...]] = []
+        for item in structure_day_updates:
+            l_num, l_den = _ratio_pair(item.get("lower"))
+            u_num, u_den = _ratio_pair(item.get("upper"))
+            update_params.append(
+                (
+                    item["generation_state"],
+                    item.get("generation_reason"),
+                    item.get("anchor_created_session"),
+                    item.get("anchor_available_from_session"),
+                    item.get("anchor_test_from_session"),
+                    item.get("coordinate_id"),
+                    item.get("relation"),
+                    l_num,
+                    l_den,
+                    u_num,
+                    u_den,
+                    item.get("source_ref"),
+                    item["target_session"],
+                    item["source_symbol"],
+                    item["structure_type"],
+                )
+            )
+        cursor.executemany(
+            """
+            UPDATE stock.source_d1_structure_day_facts
+            SET generation_state = %s,
+                generation_reason = %s,
+                anchor_created_session = %s,
+                anchor_available_from_session = %s,
+                anchor_test_from_session = %s,
+                coordinate_id = %s,
+                relation = %s,
+                lower_numerator = %s,
+                lower_denominator = %s,
+                upper_numerator = %s,
+                upper_denominator = %s,
+                source_ref = %s
+            WHERE target_session = %s
+              AND source_symbol = %s
+              AND structure_type = %s
+            """,
+            update_params,
+        )
+        structure_facts_updated = len(update_params)
     return {
         "anchors_upserted": len(anchor_id_by_uid),
         "observations_upserted": obs_inserted,
+        "structure_facts_updated": structure_facts_updated,
     }
 
 
@@ -3039,8 +3088,9 @@ def persist_d1_active_anchors_and_observations(
     scoped_symbols: Sequence[str] | None = None,
     scoped_structure_types: Sequence[str] | None = None,
     scoped_created_session: date | None = None,
+    structure_day_updates: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, int]:
-    """在独立事务中持久化D1稳定出生锚与当日全量支撑观察（供动态MA局部补齐调用）。"""
+    """在独立事务中持久化D1稳定出生锚、当日全量支撑观察及同日结构事实同步（供动态MA局部补齐调用）。"""
     with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
         _conn,
         cursor,
@@ -3055,6 +3105,7 @@ def persist_d1_active_anchors_and_observations(
             scoped_symbols=scoped_symbols,
             scoped_structure_types=scoped_structure_types,
             scoped_created_session=scoped_created_session,
+            structure_day_updates=structure_day_updates,
         )
 
 

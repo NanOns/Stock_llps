@@ -1112,7 +1112,23 @@ def run_r04_d2_and_downstream_day(
     prior_primary_by_symbol = {
         pr["entity_id"]: pr.get("primary_episode_id") for pr in prior_primary_rows
     }
-    prev_session_completed = bool(prior_primary_rows) or bool(prior_rows)
+    prev_session_completed = False
+    if prev_session is not None:
+        from stock_a.storage.postgres.data_jobs import (
+            check_d2_lifecycle_day_completion_in_cursor,
+        )
+
+        with source_raw._transaction(
+            config, write=False, statement_timeout_ms=15000
+        ) as (_chk_conn, chk_cur, _chk_scope):
+            prev_chk = check_d2_lifecycle_day_completion_in_cursor(
+                chk_cur,
+                target_session=prev_session,
+                calendar_id=calendar_id,
+                rule_identity=rules.identity,
+                allow_fact_only_when_no_progress=True,
+            )
+            prev_session_completed = bool(prev_chk.get("is_complete"))
 
     prior_peaks_rows = read_d2_parent_peaks_before(config, before_ordinal=ordinal)
     prior_peaks_by_ep = select_prior_peaks_by_parent(
@@ -1195,27 +1211,79 @@ def run_r04_d2_and_downstream_day(
         prof_cols = [d[0] for d in cursor.description]
         prof_by_symbol = {r[0]: dict(zip(prof_cols, r)) for r in prof_rows}
 
-        cursor.execute(
-            """
-            SELECT DISTINCT source_symbol
-            FROM stock.source_d1_structure_day_facts
-            WHERE target_session = %s
-            """,
-            (target_session,),
+        from stock_a.storage.postgres.research_day_facts import (
+            _expected_d1_structure_types,
+            ResearchDayPgError,
         )
-        d1_completed_symbols = {str(r[0]) for r in cursor.fetchall()}
+
+        def _resolve_d1_completed_symbols(
+            target_day: date,
+            supports_by_sym: Mapping[str, Sequence[Mapping[str, Any]]],
+        ) -> set[str]:
+            cursor.execute(
+                """
+                SELECT source_symbol,
+                       producer_version,
+                       array_agg(DISTINCT structure_type) AS st_types,
+                       array_agg(DISTINCT structure_type) FILTER (
+                           WHERE generation_state = 'GENERATED'
+                             AND relation = 'SUPPORT'
+                             AND anchor_created_session = target_session
+                       ) AS gen_sup_types
+                FROM stock.source_d1_structure_day_facts
+                WHERE target_session = %s
+                  AND price_coordinate = 'FORWARD_ADJUSTED'
+                GROUP BY source_symbol, producer_version
+                """,
+                (target_day,),
+            )
+            completed: set[str] = set()
+            for sym_val, prod_ver, st_types, gen_sup_types in cursor.fetchall():
+                sym_str = str(sym_val)
+                try:
+                    expected_types = set(_expected_d1_structure_types(str(prod_ver)))
+                except ResearchDayPgError:
+                    continue
+                actual_types = {str(t) for t in (st_types or ())}
+                if not expected_types.issubset(actual_types):
+                    continue
+                if gen_sup_types:
+                    sym_obs_born = {
+                        str(r.get("structure_type"))
+                        for r in supports_by_sym.get(sym_str, ())
+                        if r.get("created_session") == target_day
+                    }
+                    if not {str(t) for t in gen_sup_types}.issubset(sym_obs_born):
+                        continue
+                completed.add(sym_str)
+            return completed
+
+        d1_completed_symbols = _resolve_d1_completed_symbols(
+            target_session, d1_supports_by_symbol
+        )
 
         prior_d1_completed_symbols: set[str] = set()
         if prev_session is not None:
-            cursor.execute(
-                """
-                SELECT DISTINCT source_symbol
-                FROM stock.source_d1_structure_day_facts
-                WHERE target_session = %s
-                """,
-                (prev_session,),
+            prior_d1_completed_symbols = _resolve_d1_completed_symbols(
+                prev_session, prior_d1_supports_by_symbol
             )
-            prior_d1_completed_symbols = {str(r[0]) for r in cursor.fetchall()}
+
+        cursor.execute(
+            """
+            SELECT source_event_id, array_agg(DISTINCT anchor_uid)
+            FROM stock.source_d1_anchors
+            WHERE relation = 'SUPPORT'
+              AND created_session <= %s
+              AND source_event_id IS NOT NULL
+            GROUP BY source_event_id
+            """,
+            (target_session,),
+        )
+        anchor_uids_by_event_id: dict[str, set[str]] = {
+            str(ev_id): {str(u) for u in (uids or ()) if u}
+            for ev_id, uids in cursor.fetchall()
+            if ev_id
+        }
 
         raw_qfq_rows = cursor.execute(
             """
@@ -1360,9 +1428,12 @@ def run_r04_d2_and_downstream_day(
                 SELECT EXISTS (
                     SELECT 1 FROM stock.d2_primary_episode_day_facts
                     WHERE entity_type = 'STOCK' AND calendar_id = %s AND session_date < %s
+                ) OR EXISTS (
+                    SELECT 1 FROM stock.d2_episode_day_states
+                    WHERE entity_type = 'STOCK' AND calendar_id = %s AND session_date < %s
                 )
                 """,
-                (calendar_id, target_session),
+                (calendar_id, target_session, calendar_id, target_session),
             )
             any_prior_d2_completed = bool(cursor.fetchone()[0])
             cursor.execute(
@@ -1597,7 +1668,9 @@ def run_r04_d2_and_downstream_day(
         # C01: 从 t-1 合法 FORMAL 父、冻结峰、旧支撑与当日 LOO 生成 PB/CONTINUE 与今日新峰
         pb_res = None
         ev_list = list(events_by_symbol.get(sym, ()))
-        if any(st.kind == "FORMAL" and st.entity_type == "STOCK" for st in p_states):
+        if p_mode == "PREVIOUS_ACCEPTED" and any(
+            st.kind == "FORMAL" and st.entity_type == "STOCK" for st in p_states
+        ):
             adm_map = adm_by_symbol_scenario.get(sym, {})
             sample_adm = next(iter(adm_map.values()), {})
             common_gate_fvs = tuple(
@@ -1828,7 +1901,7 @@ def run_r04_d2_and_downstream_day(
             calendar_id=calendar_id,
             coordinate_id=coord_id,
             input_ref=f"PG_R04_DAY:{target_session.isoformat()}:{sym}",
-            prior_states=p_states,
+            prior_states=() if p_mode == "MISSING_PRIOR" else p_states,
             prior_mode=p_mode,
             prior_gap_reason=p_gap_reason,
             qualifications=quals,
@@ -2003,17 +2076,14 @@ def run_r04_d2_and_downstream_day(
                                 "prior_episode_id": adm_r.get("prior_episode_id"),
                             }
                         )
-        ma_backfill = (
-            prepare_dynamic_ma_backfill_facts(
-                config,
-                target_session=target_session,
-                research_cutoff=effective_cutoff,
-                source_capture_id=source_capture_id,
-                d1_history_session_count=min(max(25, len(pb_sessions)), ordinal + 1),
-                events_by_symbol=merged_dyn_events,
-            )
-            if merged_dyn_events
-            else {"active_anchors": (), "active_observations": ()}
+        ma_backfill = prepare_dynamic_ma_backfill_facts(
+            config,
+            target_session=target_session,
+            research_cutoff=effective_cutoff,
+            source_capture_id=source_capture_id,
+            d1_history_session_count=min(max(25, len(pb_sessions)), ordinal + 1),
+            events_by_symbol=merged_dyn_events,
+            scoped_symbols=dyn_ma_scoped_symbols,
         )
         persist_d1_active_anchors_and_observations(
             config,
@@ -2024,10 +2094,30 @@ def run_r04_d2_and_downstream_day(
             scoped_symbols=dyn_ma_scoped_symbols,
             scoped_structure_types=("DYNAMIC_MA5", "DYNAMIC_MA20"),
             scoped_created_session=target_session,
+            structure_day_updates=ma_backfill.get("structure_day_updates", ()),
         )
         d1_supports_by_symbol = read_d1_active_support_observations(
             config, target_session=target_session, include_inactive=True
         )
+        with source_raw._transaction(
+            config, write=False, statement_timeout_ms=15000
+        ) as (_ref_conn, ref_cur, _ref_scope):
+            ref_cur.execute(
+                """
+                SELECT source_event_id, array_agg(DISTINCT anchor_uid)
+                FROM stock.source_d1_anchors
+                WHERE relation = 'SUPPORT'
+                  AND created_session <= %s
+                  AND source_event_id IS NOT NULL
+                GROUP BY source_event_id
+                """,
+                (target_session,),
+            )
+            anchor_uids_by_event_id = {
+                str(ev_id): {str(u) for u in (uids or ()) if u}
+                for ev_id, uids in ref_cur.fetchall()
+                if ev_id
+            }
 
     # 4. 组装下游 Risk / Priority / Radar / Near-Miss
     proj_inputs: list[StockProjectionInput] = []
@@ -2073,24 +2163,38 @@ def run_r04_d2_and_downstream_day(
             ordinal=max(0, ordinal - 1),
         )
         if sel_state is not None:
+            obs_uids = {
+                str(sup_row["anchor_uid"])
+                for sup_row in sym_sups
+                if sup_row.get("anchor_uid")
+            }
             collected_ids: set[str] = set()
+            expected_linked_ids: set[str] = set()
             if sel_state.event is not None and sel_state.event.linked_anchor_id:
-                collected_ids.add(str(sel_state.event.linked_anchor_id))
+                lid = str(sel_state.event.linked_anchor_id)
+                expected_linked_ids.add(lid)
+                if lid in obs_uids:
+                    collected_ids.add(lid)
             if sel_state.event_id:
+                for known_uid in anchor_uids_by_event_id.get(sel_state.event_id, ()):
+                    expected_linked_ids.add(known_uid)
                 for sup_row in sym_sups:
                     if sup_row.get(
                         "source_event_id"
                     ) == sel_state.event_id and sup_row.get("anchor_uid"):
-                        collected_ids.add(str(sup_row["anchor_uid"]))
-            sym_d1_done = sym in d1_completed_symbols or bool(sym_sups)
+                        uid_s = str(sup_row["anchor_uid"])
+                        collected_ids.add(uid_s)
+                        expected_linked_ids.add(uid_s)
+            linked_obs_complete = expected_linked_ids.issubset(obs_uids)
+            sym_d1_done = sym in d1_completed_symbols
             if collected_ids:
                 linked_ids: frozenset[str] | None = frozenset(collected_ids)
                 sup_absent = False
-                support_scope_known = sym_d1_done
-            elif sym_d1_done:
-                # 合同 §11.7 & §10.1：无论正式事件或无正式事件的 CORE_EARLY episode，
-                # 只要 D1 已完成且已证无直接关联支撑锚，结构集合即合法为空（rank=0、W=NA），
-                # 不应误判为 STRUCTURE_SCOPE_INCOMPLETE / RISK_COMPLETION_AMBIGUOUS。
+                support_scope_known = sym_d1_done and linked_obs_complete
+            elif not expected_linked_ids and sym_d1_done:
+                # 合同 §11.7 & §10.1：仅当当日D1应有十类结构键与当日生成观察均已证实完整、
+                # 且已证无直接关联支撑锚时，结构集合才合法为空（rank=0、W=NA）；
+                # 残缺D1或缺少直接关联观察时不得假证无锚或完整。
                 linked_ids = frozenset()
                 sup_absent = True
                 support_scope_known = True

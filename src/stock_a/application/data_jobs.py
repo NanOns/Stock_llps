@@ -1634,6 +1634,59 @@ def build_data_job_plan(
                 previous[-1].isoformat() if previous else None
             )
 
+    # A05：R03 板块输出日需要官方 t-1 / t-3 端点的 CORE_PROFILE（以及 Rotation 所需 t-1 的
+    # CROSS_SECTION / D0 Seed），仅在合法可用基础日范围内做最小前序依赖预热，保持用户业务输出日不变。
+    r03_warmup_mods = selected_research_modules & {
+        "R03_SECTOR_NATIVE",
+        "R03_SECTOR_ROTATION",
+        "R03_SECTOR_OVERLAP",
+        "R03_SECTOR_LOO",
+    }
+    r03_warmup_only_profile_days: set[date] = set()
+    available_raw_sessions_for_warmup: set[date] = set(raw_window) | {
+        date.fromisoformat(s)
+        for s, versions in capture_versions.items()
+        if {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}.issubset(versions)
+    }
+    if r03_warmup_mods and operation != "CLEAR_DERIVED":
+        r03_t1_warmup: set[date] = set()
+        r03_t3_warmup: set[date] = set()
+        for r03_mod in r03_warmup_mods:
+            for r03_day in module_output_sessions.get(r03_mod, ()):
+                if r03_day in eligible:
+                    r03_idx = eligible.index(r03_day)
+                    if (
+                        r03_idx >= 1
+                        and eligible[r03_idx - 1] in available_raw_sessions_for_warmup
+                    ):
+                        r03_t1_warmup.add(eligible[r03_idx - 1])
+                    if (
+                        r03_idx >= 3
+                        and eligible[r03_idx - 3] in available_raw_sessions_for_warmup
+                    ):
+                        r03_t3_warmup.add(eligible[r03_idx - 3])
+        if "CORE_PROFILE" in selected_base_modules:
+            orig_cp = set(module_output_sessions.get("CORE_PROFILE", ()))
+            extra_cp = (r03_t1_warmup | r03_t3_warmup) - orig_cp
+            if extra_cp:
+                r03_warmup_only_profile_days = extra_cp
+                module_output_sessions["CORE_PROFILE"] = tuple(
+                    sorted(orig_cp | extra_cp)
+                )
+        if "R03_SECTOR_ROTATION" in r03_warmup_mods and r03_t1_warmup:
+            if "CROSS_SECTION" in selected_base_modules:
+                orig_cs = set(module_output_sessions.get("CROSS_SECTION", ()))
+                if r03_t1_warmup - orig_cs:
+                    module_output_sessions["CROSS_SECTION"] = tuple(
+                        sorted(orig_cs | r03_t1_warmup)
+                    )
+            if "D0" in selected_research_modules:
+                orig_d0 = set(module_output_sessions.get("D0", ()))
+                if r03_t1_warmup - orig_d0:
+                    module_output_sessions["D0"] = tuple(
+                        sorted(orig_d0 | r03_t1_warmup)
+                    )
+
     d0_sessions = module_output_sessions.get("D0", ())
     d1_sessions = module_output_sessions.get("D1", ())
     if request["legacy_request"] and mode == "MANUAL_DAILY" and not retrying_daily:
@@ -1721,8 +1774,17 @@ def build_data_job_plan(
     d1_inputs: dict[date, tuple[date, ...]] = {}
     for day in profile_dates:
         try:
+            eff_prof_hist = profile_history
+            if day in r03_warmup_only_profile_days:
+                avail_upto = sum(
+                    1
+                    for s in eligible
+                    if s <= day and s in available_raw_sessions_for_warmup
+                )
+                if avail_upto > 0:
+                    eff_prof_hist = min(profile_history, avail_upto)
             profile_inputs[day] = recent_official_sessions(
-                eligible, through=day, count=profile_history
+                eligible, through=day, count=eff_prof_hist
             )
             required_raw_sessions.update(profile_inputs[day])
         except DataJobError:
@@ -3478,6 +3540,39 @@ class DataJobCoordinator:
                         mod_days.add(iso)
             module_sessions[mod] = sorted(mod_days)
 
+        # A03：D2_LIFECYCLE 或 R03 存在缺口/需级联重算时，自动将受影响日期同步并入下游 R05 消费者，
+        # 具体到规则级别的精准筛选由 _complete_plan 负责，无关规则保持 NO_CHANGE。
+        d2_auto_days = set(module_sessions.get("D2_LIFECYCLE", ()))
+        if d2_auto_days:
+            for r05_dep_mod in (
+                "FORMAL_FOCUS",
+                "FORMAL_COHORT",
+                "FORMAL_BENCHMARK_M5",
+                "FORMAL_STRUCTURE_EVENTS",
+            ):
+                module_sessions[r05_dep_mod] = sorted(
+                    set(module_sessions.get(r05_dep_mod, ())) | d2_auto_days
+                )
+            min_d2_day = min(d2_auto_days)
+            earlier_se_days = {iso for iso in biz_expected_isos if iso < min_d2_day}
+            if earlier_se_days:
+                module_sessions["FORMAL_STRUCTURE_EVENTS"] = sorted(
+                    set(module_sessions.get("FORMAL_STRUCTURE_EVENTS", ()))
+                    | earlier_se_days
+                )
+        r03_auto_days = set(module_sessions.get("R03_SECTOR_NATIVE", ())) | set(
+            module_sessions.get("R03_SECTOR_ROTATION", ())
+        )
+        if r03_auto_days:
+            min_r03_day = min(r03_auto_days)
+            r03_cascade_days = {
+                iso for iso in biz_expected_isos if iso >= min_r03_day
+            } | r03_auto_days
+            for r05_dep_mod in ("FORMAL_COHORT", "FORMAL_BENCHMARK_M5"):
+                module_sessions[r05_dep_mod] = sorted(
+                    set(module_sessions.get(r05_dep_mod, ())) | r03_cascade_days
+                )
+
         # 检查已登记旧 T0 刚到期的后继（严禁吞异常假报 NO_CHANGE）
         mature_followup_sessions: set[str] = set()
         mature_forward_sessions: set[str] = set()
@@ -4626,6 +4721,7 @@ class DataJobCoordinator:
                     business_table="stock.source_cohort_group_stats",
                     status=cs_status,
                 )
+        d2_planned_run_sessions: set[str] = set()
         if "D2_LIFECYCLE" in request["selected_modules"]:
             d2_completed_sessions = set(
                 coverage.get("module_completed_sessions", {}).get("D2_LIFECYCLE", ())
@@ -4643,6 +4739,7 @@ class DataJobCoordinator:
                 else:
                     day_status = "NOT_STARTED"
                     prior_d2_needs_run = True
+                    d2_planned_run_sessions.add(day_text)
                 for d2_tbl in (
                     "stock.d2_episode_day_states",
                     "stock.d2_primary_episode_day_facts",
@@ -4659,6 +4756,20 @@ class DataJobCoordinator:
                         business_table=d2_tbl,
                         status=day_status,
                     )
+        r03_native_planned_run_sessions: set[str] = {
+            u["target_session"].isoformat()
+            for u in plan["stage_units"]
+            if u.get("stage_code") == "R03_SECTOR_NATIVE"
+            and u.get("status") == "NOT_STARTED"
+            and isinstance(u.get("target_session"), date)
+        }
+        r03_rotation_planned_run_sessions: set[str] = {
+            u["target_session"].isoformat()
+            for u in plan["stage_units"]
+            if u.get("stage_code") == "R03_SECTOR_ROTATION"
+            and u.get("status") == "NOT_STARTED"
+            and isinstance(u.get("target_session"), date)
+        }
         r05_maturity_scope: dict[str, Any] = {}
         r05_calendar_revision: str | None = None
         if request["operation"] == "FILL_MISSING" and {
@@ -4725,6 +4836,23 @@ class DataJobCoordinator:
                 }
         plan["formal_maturation_scope"] = r05_maturity_scope
 
+        cohort_planned_run_sessions: set[str] = set()
+        _d2_cohort_rules = {
+            "STOCK_WARM",
+            "STOCK_CONFIRMED",
+            "STOCK_D0_STRONG_PULLBACK",
+            "STOCK_D0_TREND_CONTINUE",
+        }
+        _r03_native_cohort_rules = {
+            "SECTOR_PREWATCH_RAW",
+            "SECTOR_WARM_RAW",
+            "SECTOR_CONFIRMED_RAW",
+        }
+        _r03_rotation_cohort_rules = {
+            "ROTATION_ACCEPTED",
+            "ROTATION_EXPANDING",
+            "ROTATION_REACCELERATING",
+        }
         for r05_mod, r05_tables in (
             ("FORMAL_FOCUS", ("stock.formal_focus_episode_day_facts",)),
             (
@@ -4754,7 +4882,10 @@ class DataJobCoordinator:
                     read_formal_cohort_rule_completion_statuses,
                 )
 
-                for day_text in plan.get("module_output_sessions", {}).get(r05_mod, ()):
+                cohort_rule_needs_run: set[str] = set()
+                for day_text in sorted(
+                    plan.get("module_output_sessions", {}).get(r05_mod, ())
+                ):
                     day = date.fromisoformat(day_text)
                     rule_statuses = (
                         read_formal_cohort_rule_completion_statuses(
@@ -4767,13 +4898,32 @@ class DataJobCoordinator:
                         else {}
                     )
                     for rule_id in request["formal_cohort_rule_ids"]:
+                        upstream_changed = (
+                            rule_id in cohort_rule_needs_run
+                            or (
+                                day_text in d2_planned_run_sessions
+                                and rule_id in _d2_cohort_rules
+                            )
+                            or (
+                                day_text in r03_native_planned_run_sessions
+                                and rule_id in _r03_native_cohort_rules
+                            )
+                            or (
+                                day_text in r03_rotation_planned_run_sessions
+                                and rule_id in _r03_rotation_cohort_rules
+                            )
+                        )
                         rule_status = (
                             "NO_CHANGE"
                             if request["operation"] == "FILL_MISSING"
+                            and not upstream_changed
                             and rule_statuses.get(rule_id, (None, None))[0]
                             == "AVAILABLE"
                             else "NOT_STARTED"
                         )
+                        if rule_status == "NOT_STARTED":
+                            cohort_rule_needs_run.add(rule_id)
+                            cohort_planned_run_sessions.add(day_text)
                         for r05_tbl in r05_tables:
                             _unit(
                                 plan["stage_units"],
@@ -4800,11 +4950,15 @@ class DataJobCoordinator:
                     read_formal_benchmarks_and_m5,
                 )
 
+                bm_invalidated_days = (
+                    d2_planned_run_sessions | cohort_planned_run_sessions
+                )
                 for candidate_day, state in r05_maturity_scope.get(
                     "by_session", {}
                 ).items():
                     if (
                         candidate_day not in planned_mod_sessions
+                        or candidate_day in bm_invalidated_days
                         or state.get("formal_benchmark_m5_complete") is not True
                     ):
                         continue
@@ -4820,6 +4974,12 @@ class DataJobCoordinator:
                     read_formal_structure_complete_rows,
                 )
 
+                se_direct_invalidated = (
+                    d2_planned_run_sessions | cohort_planned_run_sessions
+                )
+                min_d2_run_day = (
+                    min(d2_planned_run_sessions) if d2_planned_run_sessions else None
+                )
                 if r05_calendar_revision is not None:
                     for candidate_day, state in r05_maturity_scope.get(
                         "by_session", {}
@@ -4827,6 +4987,11 @@ class DataJobCoordinator:
                         due_horizons = tuple(state.get("due_horizons") or ())
                         if (
                             candidate_day not in planned_mod_sessions
+                            or candidate_day in se_direct_invalidated
+                            or (
+                                min_d2_run_day is not None
+                                and candidate_day <= min_d2_run_day
+                            )
                             or state.get("formal_structure_events_complete") is not True
                             or not due_horizons
                         ):
@@ -4849,9 +5014,16 @@ class DataJobCoordinator:
                     date.fromisoformat(plan["research_cutoff"])
                 )
                 focus_rule_identity = D2Rules(D2_CONTRACT, 2, 10, 3, 3).identity
-                for candidate_day in plan.get("module_output_sessions", {}).get(
-                    r05_mod, ()
+                prior_focus_needs_run = False
+                for candidate_day in sorted(
+                    plan.get("module_output_sessions", {}).get(r05_mod, ())
                 ):
+                    if (
+                        prior_focus_needs_run
+                        or candidate_day in d2_planned_run_sessions
+                    ):
+                        prior_focus_needs_run = True
+                        continue
                     focus_scope = data_job_pg.read_formal_focus_expected_keys(
                         self.config,
                         target_session=date.fromisoformat(candidate_day),
@@ -4865,6 +5037,8 @@ class DataJobCoordinator:
                         and focus_scope.get("progress_complete") is True
                     ):
                         r05_completed.add(candidate_day)
+                    else:
+                        prior_focus_needs_run = True
             for day_text in plan.get("module_output_sessions", {}).get(r05_mod, ()):
                 maturity_day = r05_maturity_scope.get("by_session", {}).get(
                     day_text, {}
@@ -5711,44 +5885,15 @@ class DataJobCoordinator:
             }
             incomplete_unit_keys: set[tuple[str, date, str]] = set()
             if can_reuse_completed:
-                watermarks = data_job_pg.read_module_completion_watermarks(
-                    self.config,
-                    cutoff=self.research_cutoff,
-                    observation_rule_ids=plan.get("observation_rule_ids"),
-                )
-                session_states = watermarks.get("module_session_states", {})
-                source_module_by_stage = {
-                    stage: module for module, stage in source_stage_by_module.items()
-                }
                 for unit in plan.get("stage_units", ()):
                     if unit.get("status") != "NOT_STARTED":
                         continue
                     stage = str(unit["stage_code"])
                     sess = unit["target_session"]
                     tbl = str(unit["business_table"])
-                    if stage in source_module_by_stage:
-                        state_key = source_module_by_stage[stage]
-                    elif stage == "STATIC_RESEARCH":
-                        state_key = (
-                            "SEED"
-                            if tbl == "stock.source_pool_seed_day_facts"
-                            else "D0"
-                        )
-                    elif stage == "D0_D1":
-                        state_key = (
-                            "D1"
-                            if tbl
-                            in {
-                                "stock.source_d1_structure_day_facts",
-                                "stock.source_d1_material_anchor_day_facts",
-                            }
-                            else "D0"
-                        )
-                    else:
-                        state_key = stage
-                    state = session_states.get(state_key, {}).get(sess.isoformat())
-                    if state not in {"COMPLETED_WITH_ROWS", "COMPLETED_EMPTY"}:
-                        incomplete_unit_keys.add((stage, sess, tbl))
+                    # 凡 _complete_plan 明确判为 NOT_STARTED（含缺失与上游D2/R03级联受影响单元），
+                    # 均不可沿用旧任务已过期的 COMPLETED/verified_rows，须在续跑/补缺中重置为待执行。
+                    incomplete_unit_keys.add((stage, sess, tbl))
                 if incomplete_unit_keys:
                     can_reuse_completed = False
             if can_reuse_completed:
@@ -12540,21 +12685,17 @@ def _execute_shared_production_chain_impl(
                     existing_ma_syms = {str(r[0]) for r in ma_cur.fetchall()}
                 scoped_ma_syms = sorted(set(ma_events_by_sym.keys()) | existing_ma_syms)
                 if scoped_ma_syms:
-                    ma_backfill = (
-                        prepare_dynamic_ma_backfill_facts(
-                            config,
-                            target_session=day,
-                            research_cutoff=cutoff,
-                            source_capture_id=source_capture_id,
-                            d1_history_session_count=d1_win_for_ma,
-                            events_by_symbol={
-                                sym: ma_events_by_sym.get(sym, ())
-                                for sym in scoped_ma_syms
-                            },
-                            include_prior_observations=True,
-                        )
-                        if ma_events_by_sym
-                        else {"active_anchors": (), "active_observations": ()}
+                    ma_backfill = prepare_dynamic_ma_backfill_facts(
+                        config,
+                        target_session=day,
+                        research_cutoff=cutoff,
+                        source_capture_id=source_capture_id,
+                        d1_history_session_count=d1_win_for_ma,
+                        events_by_symbol={
+                            sym: ma_events_by_sym.get(sym, ()) for sym in scoped_ma_syms
+                        },
+                        include_prior_observations=True,
+                        scoped_symbols=scoped_ma_syms,
                     )
                     persist_d1_active_anchors_and_observations(
                         config,
@@ -12564,6 +12705,9 @@ def _execute_shared_production_chain_impl(
                         replace_scope="SCOPED",
                         scoped_symbols=scoped_ma_syms,
                         scoped_structure_types=("DYNAMIC_MA5", "DYNAMIC_MA20"),
+                        structure_day_updates=ma_backfill.get(
+                            "structure_day_updates", ()
+                        ),
                     )
                 progress_callback(
                     job_id=job_id,
@@ -13500,12 +13644,15 @@ def _execute_shared_production_chain_impl(
                         if snapshot_ids is not None
                         else paired_sector_snapshots()
                     )
-                ordered_days = [
-                    date.fromisoformat(s) for s in plan.get("ordered_sessions", ())
-                ] or [date.fromisoformat(d_txt) for d_txt in all_r03_days]
-                idx_day = ordered_days.index(day) if day in ordered_days else -1
-                t1_day = ordered_days[idx_day - 1] if idx_day >= 1 else None
-                t3_day = ordered_days[idx_day - 3] if idx_day >= 3 else None
+                _cal_id_r03, _cal_rev_r03, _off_r03_all = _load_official_sessions(
+                    cutoff
+                )
+                official_r03_days = [s for s in _off_r03_all if s <= cutoff]
+                idx_day = (
+                    official_r03_days.index(day) if day in official_r03_days else -1
+                )
+                t1_day = official_r03_days[idx_day - 1] if idx_day >= 1 else None
+                t3_day = official_r03_days[idx_day - 3] if idx_day >= 3 else None
                 cap_t1 = (
                     int(cap_by_day[t1_day.isoformat()])
                     if isinstance(cap_by_day, Mapping)
@@ -13544,13 +13691,16 @@ def _execute_shared_production_chain_impl(
                         return None
                     try:
                         return profile_revision_for_session(ep_day, capture_id=ep_cap)
-                    except DataJobError as err:
-                        if err.code in {
+                    except Exception as err:  # noqa: BLE001
+                        err_code = str(getattr(err, "code", ""))
+                        if err_code in {
                             "SECTOR_PROFILE_SOURCE_NOT_CLOSED",
                             "SECTOR_SEED_SCOPE_MISSING",
+                            "STATIC_SEED_NOT_COMPUTED",
+                            "STATIC_SEED_SCOPE_INCOMPLETE",
                         }:
                             return None
-                        if err.code == "SECTOR_PROFILE_REVISION_AMBIGUOUS":
+                        if err_code == "SECTOR_PROFILE_REVISION_AMBIGUOUS":
                             # 区分确实缺 Profile（0条）与多条完整 Profile 真歧义
                             from stock_a.application.pg_price_profiles import (
                                 source_symbol_price_profile_snapshots,

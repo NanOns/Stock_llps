@@ -703,17 +703,15 @@ def resolve_prior_context(
     prev_session_completed: bool,
     has_earlier_history: bool,
 ) -> tuple[str, str | None]:
-    """区分 PREVIOUS_ACCEPTED / FIRST_OBSERVATION / 缺前态（不把缺口或左截尾当首观测）。"""
-    if prior_states:
-        return "PREVIOUS_ACCEPTED", None
-    if not prev_session_exists:
-        if has_earlier_history:
-            return "MISSING_PRIOR", "PRIOR_STATE_LEFT_CENSORED"
+    """区分 PREVIOUS_ACCEPTED / FIRST_OBSERVATION / 缺前态（不把缺口、残缺前日或左截尾当首观测）。"""
+    if prev_session_completed:
+        if prior_states:
+            return "PREVIOUS_ACCEPTED", None
         return "FIRST_OBSERVATION", None
-    if not prev_session_completed:
+    if prior_states or prev_session_exists:
         return "MISSING_PRIOR", "PRIOR_SESSION_NOT_COMPUTED"
     if has_earlier_history:
-        return "MISSING_PRIOR", "PRIOR_STATE_GAP"
+        return "MISSING_PRIOR", "PRIOR_STATE_LEFT_CENSORED"
     return "FIRST_OBSERVATION", None
 
 

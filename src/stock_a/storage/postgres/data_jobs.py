@@ -8553,6 +8553,7 @@ def check_d2_lifecycle_day_completion_in_cursor(
     target_session: date,
     calendar_id: str,
     rule_identity: str,
+    allow_fact_only_when_no_progress: bool = False,
 ) -> dict[str, Any]:
     """有界单日只读核对D2生命周期及PB/CONT四场景真实完成状态（与FILL水位线同口径）。"""
     required_tables = tuple(sorted(_MODULE_PROGRESS_TABLES["D2_LIFECYCLE"]))
@@ -8574,24 +8575,28 @@ def check_d2_lifecycle_day_completion_in_cursor(
         (target_session, list(required_tables)),
     )
     progress_rows = cursor.fetchall()
-    if len(progress_rows) < len(required_tables):
+    has_progress_records = bool(progress_rows)
+    expected_by_table: dict[str, int] = {}
+    if not has_progress_records and allow_fact_only_when_no_progress:
+        pass
+    elif len(progress_rows) < len(required_tables):
         return {
             "is_complete": False,
             "reason": "R04_FORMAL_LIFECYCLE_NOT_COMPUTED",
         }
-    expected_by_table: dict[str, int] = {}
-    for tbl, status, expected_rows, verified_rows, completed_at in progress_rows:
-        if (
-            str(status) not in _COMPLETE_PROGRESS_STATUSES
-            or completed_at is None
-            or expected_rows is None
-            or int(verified_rows) != int(expected_rows)
-        ):
-            return {
-                "is_complete": False,
-                "reason": "R04_FORMAL_LIFECYCLE_NOT_COMPUTED",
-            }
-        expected_by_table[str(tbl)] = int(expected_rows)
+    else:
+        for tbl, status, expected_rows, verified_rows, completed_at in progress_rows:
+            if (
+                str(status) not in _COMPLETE_PROGRESS_STATUSES
+                or completed_at is None
+                or expected_rows is None
+                or int(verified_rows) != int(expected_rows)
+            ):
+                return {
+                    "is_complete": False,
+                    "reason": "R04_FORMAL_LIFECYCLE_NOT_COMPUTED",
+                }
+            expected_by_table[str(tbl)] = int(expected_rows)
     cursor.execute(
         """
         SELECT
@@ -8670,6 +8675,18 @@ def check_d2_lifecycle_day_completion_in_cursor(
                 "is_complete": False,
                 "reason": "R04_FORMAL_LIFECYCLE_NOT_COMPUTED",
             }
+    if not has_progress_records and seed_cnt == 0:
+        return {
+            "is_complete": False,
+            "reason": "R04_FORMAL_LIFECYCLE_NOT_COMPUTED",
+        }
+    if seed_cnt > 0 and (
+        pri_cnt != seed_cnt or risk_cnt != seed_cnt or prio_cnt != seed_cnt
+    ):
+        return {
+            "is_complete": False,
+            "reason": "R04_FORMAL_LIFECYCLE_NOT_COMPUTED",
+        }
     if (
         pb_missing_key_cnt > 0
         or pb_scen_cnt != pb_adm_cnt

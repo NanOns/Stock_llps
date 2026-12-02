@@ -338,7 +338,7 @@ def _normalize_dynamic_ma_source_ref(source_ref: str | None) -> str | None:
     return source_ref
 
 
-def _match_dynamic_ma_event(
+def _match_all_dynamic_ma_events(
     *,
     events_by_symbol: Mapping[str, Sequence[Any]] | None,
     symbol: str,
@@ -349,13 +349,15 @@ def _match_dynamic_ma_event(
     coordinate_id: str,
     source_capture_id: int | None = None,
     allowed_refs: set[str],
-) -> tuple[Event | None, str | None]:
-    """匹配真实获准的动态MA事件，对齐证券身份、官方会话与QFQ经济坐标。"""
+) -> list[tuple[Event, str]]:
+    """匹配当日全部真实获准的动态MA事件（保留同类型多事件，按event_id排序去重）。"""
     from stock_a.research.admission import FrozenLine
 
     if not isinstance(events_by_symbol, Mapping):
-        return None, None
+        return []
     accepted_entities = {symbol, entity_id}
+    matched: list[tuple[Event, str]] = []
+    seen_event_ids: set[str] = set()
     for raw_event in events_by_symbol.get(symbol, ()):
         if isinstance(raw_event, Event):
             if raw_event.entity_id not in accepted_entities:
@@ -375,10 +377,12 @@ def _match_dynamic_ma_event(
             if not _is_valid_coordinate_id(coordinate_id):
                 continue
             if event_coord == "FORWARD_ADJUSTED":
-                # 仅当外部未提供捕获级坐标且明确为当前捕获角色时不可凭空放行，需有capture证据
                 continue
             if event_coord != coordinate_id:
                 continue
+            if raw_event.event_id in seen_event_ids:
+                continue
+            seen_event_ids.add(raw_event.event_id)
             adapted = Event(
                 event_id=raw_event.event_id,
                 entity_id=entity_id,
@@ -395,7 +399,8 @@ def _match_dynamic_ma_event(
                 prior_episode_id=raw_event.prior_episode_id,
                 evidence_ref=raw_event.evidence_ref,
             )
-            return adapted, original_ref
+            matched.append((adapted, str(original_ref)))
+            continue
         if isinstance(raw_event, Mapping):
             if raw_event.get("admission_status") not in (None, "READY"):
                 continue
@@ -442,6 +447,8 @@ def _match_dynamic_ma_event(
             event_id = raw_event.get("event_id")
             if not isinstance(event_id, str) or not event_id:
                 continue
+            if event_id in seen_event_ids:
+                continue
             raw_val = raw_event.get("failure_line_value")
             if raw_val is None:
                 num = raw_event.get("failure_level_numerator")
@@ -451,6 +458,7 @@ def _match_dynamic_ma_event(
                 raw_val = exact_number(num) / exact_number(den)
             else:
                 raw_val = exact_number(raw_val)
+            seen_event_ids.add(event_id)
             adapted = Event(
                 event_id=event_id,
                 entity_id=entity_id,
@@ -467,8 +475,36 @@ def _match_dynamic_ma_event(
                 prior_episode_id=raw_event.get("prior_episode_id"),
                 evidence_ref=str(raw_event.get("failure_source_event_ref") or event_id),
             )
-            return adapted, str(original_ref)
-    return None, None
+            matched.append((adapted, str(original_ref)))
+    matched.sort(key=lambda item: item[0].event_id)
+    return matched
+
+
+def _match_dynamic_ma_event(
+    *,
+    events_by_symbol: Mapping[str, Sequence[Any]] | None,
+    symbol: str,
+    entity_id: str,
+    ordinal: int,
+    official_ordinal: int | None = None,
+    target_session: date | None = None,
+    coordinate_id: str,
+    source_capture_id: int | None = None,
+    allowed_refs: set[str],
+) -> tuple[Event | None, str | None]:
+    """匹配真实获准的动态MA事件（兼容单事件接口，返回按event_id排序的首项）。"""
+    matched = _match_all_dynamic_ma_events(
+        events_by_symbol=events_by_symbol,
+        symbol=symbol,
+        entity_id=entity_id,
+        ordinal=ordinal,
+        official_ordinal=official_ordinal,
+        target_session=target_session,
+        coordinate_id=coordinate_id,
+        source_capture_id=source_capture_id,
+        allowed_refs=allowed_refs,
+    )
+    return matched[0] if matched else (None, None)
 
 
 def _source_row_identity(row: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -1016,7 +1052,7 @@ def _generate_day(
             ma_val = today_fields.get(
                 ma_key, unknown(f"TODAY_{input_key.upper()}_UNAVAILABLE")
             )
-            matched_event, original_ref = _match_dynamic_ma_event(
+            matched_list = _match_all_dynamic_ma_events(
                 events_by_symbol=dynamic_ma_events_by_symbol,
                 symbol=symbol,
                 entity_id=entity_id,
@@ -1031,13 +1067,14 @@ def _generate_day(
             )
             if (
                 dynamic_ma_events_by_symbol is not None
-                and matched_event is None
+                and not matched_list
                 and today_is_actual
             ):
                 results[kind] = {
                     "state": "NOT_GENERATED",
                     "reason": "NO_REGISTERED_MA_SOURCE_EVENT",
                     "anchor": None,
+                    "anchors": [],
                     "generation_evidence": {
                         "target_session": day.isoformat(),
                         input_key: _render_field(ma_val),
@@ -1046,42 +1083,62 @@ def _generate_day(
                     },
                 }
                 continue
-            ma_value = generate(
-                kind,
-                entity_id=entity_id,
-                ordinal=target_index,
-                coordinate_id=coordinate_id,
-                source_ref=source_ref,
-                window_ref=window_ref,
-                actual=actual,
-                today=bars[target_index],
-                inputs={input_key: ma_val},
-                source_event=matched_event,
-                capability_state="READY",
+            eval_pairs: list[tuple[Event | None, str | None]] = (
+                list(matched_list) if matched_list else [(None, None)]
             )
-            ma_classified = _evaluate_generated(
-                ma_value,
-                kind=kind,
-                prior_range_state=None,
-                prior_range_anchor=None,
-            )
-            ma_anchor = ma_classified["anchor"]
-            if isinstance(ma_anchor, Anchor):
-                anchor_models[kind] = ma_anchor
+            generated_anchors: list[Anchor] = []
+            generated_payloads: list[dict[str, Any]] = []
+            first_classified: dict[str, Any] | None = None
+            first_event: Event | None = None
+            first_ref: str | None = None
+            for ev_item, ref_item in eval_pairs:
+                ma_value = generate(
+                    kind,
+                    entity_id=entity_id,
+                    ordinal=target_index,
+                    coordinate_id=coordinate_id,
+                    source_ref=source_ref,
+                    window_ref=window_ref,
+                    actual=actual,
+                    today=bars[target_index],
+                    inputs={input_key: ma_val},
+                    source_event=ev_item,
+                    capability_state="READY",
+                )
+                ma_classified = _evaluate_generated(
+                    ma_value,
+                    kind=kind,
+                    prior_range_state=None,
+                    prior_range_anchor=None,
+                )
+                if first_classified is None:
+                    first_classified = ma_classified
+                    first_event = ev_item
+                    first_ref = ref_item
+                ma_anchor = ma_classified["anchor"]
+                if isinstance(ma_anchor, Anchor):
+                    generated_anchors.append(ma_anchor)
+                    payload = _anchor_payload(ma_anchor, sessions)
+                    if payload is not None:
+                        generated_payloads.append(payload)
+            assert first_classified is not None
+            if generated_anchors:
+                anchor_models[kind] = generated_anchors[0]
+                if len(generated_anchors) > 1:
+                    anchor_models[f"{kind}__EXTRA"] = generated_anchors[1:]  # type: ignore[assignment]
             results[kind] = {
                 **{
                     key: item
-                    for key, item in ma_classified.items()
+                    for key, item in first_classified.items()
                     if key != "carry_anchor"
                 },
-                "anchor": _anchor_payload(ma_anchor, sessions) if ma_anchor else None,
+                "anchor": generated_payloads[0] if generated_payloads else None,
+                "anchors": generated_payloads,
                 "generation_evidence": {
                     "target_session": day.isoformat(),
                     input_key: _render_field(ma_val),
-                    "source_event_id": matched_event.event_id
-                    if matched_event
-                    else None,
-                    "source_ref": original_ref,
+                    "source_event_id": first_event.event_id if first_event else None,
+                    "source_ref": first_ref,
                 },
             }
     return (
@@ -1152,7 +1209,7 @@ def evaluate_dynamic_ma_for_symbol_day(
         ("DYNAMIC_MA20", "core.ma20", "ma20", {"T0_MA20", "T0_MA20_FALLBACK"}),
     ):
         ma_val = _field_from_rendered(fields.get(ma_key), ma_key)
-        matched_event, original_ref = _match_dynamic_ma_event(
+        matched_list = _match_all_dynamic_ma_events(
             events_by_symbol=events_by_symbol,
             symbol=normalized,
             entity_id=entity_id,
@@ -1165,11 +1222,12 @@ def evaluate_dynamic_ma_for_symbol_day(
             else source_capture_id,
             allowed_refs=allowed_refs,
         )
-        if matched_event is None and today_is_actual:
+        if not matched_list and today_is_actual:
             results[kind] = {
                 "state": "NOT_GENERATED",
                 "reason": "NO_REGISTERED_MA_SOURCE_EVENT",
                 "anchor": None,
+                "anchors": [],
                 "generation_evidence": {
                     "target_session": day.isoformat(),
                     input_key: _render_field(ma_val),
@@ -1178,36 +1236,60 @@ def evaluate_dynamic_ma_for_symbol_day(
                 },
             }
             continue
-        ma_value = generate(
-            kind,
-            entity_id=entity_id,
-            ordinal=target_index,
-            coordinate_id=coordinate_id,
-            source_ref=source_ref,
-            window_ref=window_ref,
-            actual=actual,
-            today=bars[target_index],
-            inputs={input_key: ma_val},
-            source_event=matched_event,
-            capability_state="READY",
+        eval_pairs: list[tuple[Event | None, str | None]] = (
+            list(matched_list) if matched_list else [(None, None)]
         )
-        classified = _evaluate_generated(
-            ma_value,
-            kind=kind,
-            prior_range_state=None,
-            prior_range_anchor=None,
-        )
-        ma_anchor = classified["anchor"]
-        if isinstance(ma_anchor, Anchor):
-            anchor_models[kind] = ma_anchor
+        generated_anchors: list[Anchor] = []
+        generated_payloads: list[dict[str, Any]] = []
+        first_classified: dict[str, Any] | None = None
+        first_event: Event | None = None
+        first_ref: str | None = None
+        for ev_item, ref_item in eval_pairs:
+            ma_value = generate(
+                kind,
+                entity_id=entity_id,
+                ordinal=target_index,
+                coordinate_id=coordinate_id,
+                source_ref=source_ref,
+                window_ref=window_ref,
+                actual=actual,
+                today=bars[target_index],
+                inputs={input_key: ma_val},
+                source_event=ev_item,
+                capability_state="READY",
+            )
+            classified = _evaluate_generated(
+                ma_value,
+                kind=kind,
+                prior_range_state=None,
+                prior_range_anchor=None,
+            )
+            if first_classified is None:
+                first_classified = classified
+                first_event = ev_item
+                first_ref = ref_item
+            ma_anchor = classified["anchor"]
+            if isinstance(ma_anchor, Anchor):
+                generated_anchors.append(ma_anchor)
+                payload = _anchor_payload(ma_anchor, sessions)
+                if payload is not None:
+                    generated_payloads.append(payload)
+        assert first_classified is not None
+        if generated_anchors:
+            anchor_models[kind] = generated_anchors[0]
         results[kind] = {
-            **{key: item for key, item in classified.items() if key != "carry_anchor"},
-            "anchor": _anchor_payload(ma_anchor, sessions) if ma_anchor else None,
+            **{
+                key: item
+                for key, item in first_classified.items()
+                if key != "carry_anchor"
+            },
+            "anchor": generated_payloads[0] if generated_payloads else None,
+            "anchors": generated_payloads,
             "generation_evidence": {
                 "target_session": day.isoformat(),
                 input_key: _render_field(ma_val),
-                "source_event_id": matched_event.event_id if matched_event else None,
-                "source_ref": original_ref,
+                "source_event_id": first_event.event_id if first_event else None,
+                "source_ref": first_ref,
             },
         }
     return {
@@ -3267,6 +3349,9 @@ def evaluate_source_d1_structure_timeline(
                     )
             elif outcome["state"] == "GENERATED":
                 new_anchors.append(anchor_models[kind])
+                extra_ancs = anchor_models.get(f"{kind}__EXTRA")
+                if isinstance(extra_ancs, list):
+                    new_anchors.extend(extra_ancs)
 
         today = bars[index]
         actual = _actual_field(observations[index])

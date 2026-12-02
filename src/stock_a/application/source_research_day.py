@@ -1758,6 +1758,109 @@ def load_ready_dynamic_ma_events(
     return events_by_symbol
 
 
+def _next_official_session_or_none(day: date) -> date | None:
+    """从已核验官方交易日历查找给定交易日的下一官方交易日；超出已核验范围返回None。"""
+    try:
+        from stock_a.research.entry_context.sessions import _load_calendar
+
+        _, _, _, cal_sessions = _load_calendar(date(day.year, 12, 31))
+        for candidate in cal_sessions:
+            if candidate > day:
+                return candidate
+        try:
+            _, _, _, next_year_sessions = _load_calendar(date(day.year + 1, 12, 31))
+            for candidate in next_year_sessions:
+                if candidate > day:
+                    return candidate
+        except Exception:  # noqa: BLE001
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _build_dynamic_ma_structure_day_updates(
+    *,
+    symbol: str,
+    target_session: date,
+    outcome: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """从单日动态MA求值结果构造source_d1_structure_day_facts的同步更新项。"""
+    updates: list[dict[str, Any]] = []
+    structures = outcome.get("structures")
+    if not isinstance(structures, Mapping):
+        return updates
+    for kind in ("DYNAMIC_MA5", "DYNAMIC_MA20"):
+        st = structures.get(kind)
+        if not isinstance(st, Mapping):
+            continue
+        gen_state = str(st.get("state") or "UNKNOWN")
+        gen_reason = st.get("reason")
+        anchor_payload = st.get("anchor")
+        if gen_state == "GENERATED" and isinstance(anchor_payload, Mapping):
+            created = _session(anchor_payload.get("created_session"), "MA锚出生日")
+            available = _session(
+                anchor_payload.get("available_from_session"), "MA锚可用日"
+            )
+            test_from = _session(
+                anchor_payload.get("test_from_session"), "MA锚测试日", optional=True
+            )
+            if test_from is None:
+                test_from = _next_official_session_or_none(created)
+            lower = _exact_rational(anchor_payload.get("lower"), "MA锚下界")
+            upper = _exact_rational(anchor_payload.get("upper"), "MA锚上界")
+            coord_id = _required_text(anchor_payload.get("coordinate_id"), "MA锚坐标")
+            source_event_id = _optional_text(anchor_payload.get("source_event_id"))
+            source_ref = _optional_text(anchor_payload.get("source_ref"))
+            if source_event_id and source_ref:
+                eff_ref = (
+                    source_ref
+                    if source_event_id in source_ref
+                    else f"{source_ref}|event_id={source_event_id}"
+                )
+            else:
+                eff_ref = source_ref or source_event_id
+            updates.append(
+                {
+                    "target_session": target_session,
+                    "source_symbol": symbol,
+                    "structure_type": kind,
+                    "generation_state": "GENERATED",
+                    "generation_reason": gen_reason,
+                    "anchor_created_session": created,
+                    "anchor_available_from_session": available,
+                    "anchor_test_from_session": test_from,
+                    "coordinate_id": coord_id,
+                    "relation": "SUPPORT",
+                    "lower": lower,
+                    "upper": upper,
+                    "source_ref": eff_ref,
+                }
+            )
+        else:
+            eff_state = (
+                gen_state if gen_state in ("NOT_GENERATED", "UNKNOWN") else "UNKNOWN"
+            )
+            updates.append(
+                {
+                    "target_session": target_session,
+                    "source_symbol": symbol,
+                    "structure_type": kind,
+                    "generation_state": eff_state,
+                    "generation_reason": gen_reason,
+                    "anchor_created_session": None,
+                    "anchor_available_from_session": None,
+                    "anchor_test_from_session": None,
+                    "coordinate_id": None,
+                    "relation": None,
+                    "lower": None,
+                    "upper": None,
+                    "source_ref": None,
+                }
+            )
+    return updates
+
+
 def prepare_dynamic_ma_backfill_facts(
     config: Mapping[str, Any] | None,
     *,
@@ -1770,15 +1873,20 @@ def prepare_dynamic_ma_backfill_facts(
     core_previews_by_symbol: Mapping[str, Mapping[date, Mapping[str, Any]]]
     | None = None,
     include_prior_observations: bool = False,
+    scoped_symbols: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """在FOCUS_FORMAL准入后同日局部补齐DYNAMIC_MA5/20，仅处理有真实事件的标的，不重跑全量D1。"""
-    target_symbols = sorted(sym for sym, evs in events_by_symbol.items() if evs)
+    """在FOCUS_FORMAL/D2准入后同日局部补齐DYNAMIC_MA5/20结构事实、出生锚与观察，仅处理受影响标的，不重跑全量D1。"""
+    target_symbols = sorted(
+        set(sym for sym, evs in events_by_symbol.items() if evs)
+        | (set(str(s) for s in scoped_symbols if s) if scoped_symbols else set())
+    )
     if not target_symbols:
         return {
             "target_session": target_session.isoformat(),
             "symbol_count": 0,
             "active_anchors": (),
             "active_observations": (),
+            "structure_day_updates": (),
             "results_by_symbol": {},
         }
     _target, sessions, _calendar_revision = resolve_pg_history_window(
@@ -1823,6 +1931,7 @@ def prepare_dynamic_ma_backfill_facts(
     )
     active_anchors: list[D1ActiveAnchorFact] = []
     active_observations: list[D1ActiveAnchorObservationFact] = []
+    structure_day_updates: list[dict[str, Any]] = []
     results_by_symbol: dict[str, Any] = {}
     if include_prior_observations:
         from stock_a.application.source_d1_structures import (
@@ -1844,6 +1953,7 @@ def prepare_dynamic_ma_backfill_facts(
                     preview_context=preview_context,
                 )
             )
+            sym_events = events_by_symbol.get(symbol, ())
             tl = evaluate_source_d1_structure_timeline(
                 symbol=symbol,
                 sessions=sessions,
@@ -1851,9 +1961,25 @@ def prepare_dynamic_ma_backfill_facts(
                 source_capture_id=source_capture_id,
                 core_previews_by_session=previews,
                 include_impulse=True,
-                dynamic_ma_events_by_symbol={symbol: events_by_symbol.get(symbol, ())},
+                dynamic_ma_events_by_symbol={symbol: sym_events},
             )
             results_by_symbol[symbol] = tl
+            day_outcome = evaluate_dynamic_ma_for_symbol_day(
+                symbol=symbol,
+                sessions=sessions,
+                target_index=target_index,
+                history_rows=rows,
+                source_capture_id=source_capture_id,
+                core_previews_by_session=previews,
+                events=sym_events,
+            )
+            structure_day_updates.extend(
+                _build_dynamic_ma_structure_day_updates(
+                    symbol=symbol,
+                    target_session=target_session,
+                    outcome=day_outcome,
+                )
+            )
             dyn_evs = [
                 ev
                 for ev in tl.get("events", ())
@@ -1877,6 +2003,7 @@ def prepare_dynamic_ma_backfill_facts(
             "symbol_count": len(target_symbols),
             "active_anchors": anc_tup,
             "active_observations": obs_tup,
+            "structure_day_updates": tuple(structure_day_updates),
             "results_by_symbol": results_by_symbol,
         }
     for symbol in target_symbols:
@@ -1902,83 +2029,99 @@ def prepare_dynamic_ma_backfill_facts(
             events=events_by_symbol.get(symbol, ()),
         )
         results_by_symbol[symbol] = outcome
+        structure_day_updates.extend(
+            _build_dynamic_ma_structure_day_updates(
+                symbol=symbol,
+                target_session=target_session,
+                outcome=outcome,
+            )
+        )
         for kind in ("DYNAMIC_MA5", "DYNAMIC_MA20"):
             st = outcome["structures"].get(kind, {})
-            anchor_payload = st.get("anchor")
-            if st.get("state") != "GENERATED" or not isinstance(
-                anchor_payload, Mapping
-            ):
+            if st.get("state") != "GENERATED":
                 continue
-            created = _session(anchor_payload.get("created_session"), "MA锚出生日")
-            available = _session(
-                anchor_payload.get("available_from_session"), "MA锚可用日"
-            )
-            test_from = _session(
-                anchor_payload.get("test_from_session"), "MA锚测试日", optional=True
-            )
-            lower = _exact_rational(anchor_payload.get("lower"), "MA锚下界")
-            upper = _exact_rational(anchor_payload.get("upper"), "MA锚上界")
-            coord_id = _required_text(anchor_payload.get("coordinate_id"), "MA锚坐标")
-            source_event_id = _required_text(
-                anchor_payload.get("source_event_id"), "MA锚来源事件ID"
-            )
-            anchor_uid = build_stable_d1_anchor_uid(
-                source_symbol=symbol,
-                structure_type=kind,
-                created_session=created,
-                source_event_id=source_event_id,
-            )
-            active_anchors.append(
-                D1ActiveAnchorFact(
-                    anchor_uid=anchor_uid,
+            anchor_payloads = st.get("anchors")
+            if not isinstance(anchor_payloads, list) or not anchor_payloads:
+                single = st.get("anchor")
+                anchor_payloads = [single] if isinstance(single, Mapping) else []
+            for anchor_payload in anchor_payloads:
+                if not isinstance(anchor_payload, Mapping):
+                    continue
+                created = _session(anchor_payload.get("created_session"), "MA锚出生日")
+                available = _session(
+                    anchor_payload.get("available_from_session"), "MA锚可用日"
+                )
+                test_from = _session(
+                    anchor_payload.get("test_from_session"), "MA锚测试日", optional=True
+                )
+                if test_from is None:
+                    test_from = _next_official_session_or_none(created)
+                lower = _exact_rational(anchor_payload.get("lower"), "MA锚下界")
+                upper = _exact_rational(anchor_payload.get("upper"), "MA锚上界")
+                coord_id = _required_text(
+                    anchor_payload.get("coordinate_id"), "MA锚坐标"
+                )
+                source_event_id = _required_text(
+                    anchor_payload.get("source_event_id"), "MA锚来源事件ID"
+                )
+                anchor_uid = build_stable_d1_anchor_uid(
                     source_symbol=symbol,
                     structure_type=kind,
-                    relation="SUPPORT",
                     created_session=created,
-                    available_from_session=available,
-                    test_from_session=test_from,
-                    coordinate_id=coord_id,
-                    lower=lower,
-                    upper=upper,
                     source_event_id=source_event_id,
-                    source_ref=_optional_text(anchor_payload.get("source_ref")),
-                    birth_capture_id=source_capture_id,
                 )
-            )
-            active_observations.append(
-                D1ActiveAnchorObservationFact(
-                    anchor_uid=anchor_uid,
-                    target_session=target_session,
-                    source_symbol=symbol,
-                    structure_type=kind,
-                    relation="SUPPORT",
-                    created_session=created,
-                    coordinate_id=coord_id,
-                    lower=lower,
-                    upper=upper,
-                    observation_status="BIRTH_IDLE",
-                    state="IDLE",
-                    quality="OBSERVED",
-                    acceptance="PENDING",
-                    freshness="FRESH",
-                    breach_streak=0,
-                    acceptance_streak=0,
-                    test_count=0,
-                    separated_sessions=0,
-                    retest_qualified=False,
-                    is_active=True,
-                    reason="BIRTH_DAY_IDLE",
-                    comparability_status="COMPARABLE",
-                    observation_capture_id=source_capture_id,
-                    **_extract_impulse_retention_fields(kind, None),
+                active_anchors.append(
+                    D1ActiveAnchorFact(
+                        anchor_uid=anchor_uid,
+                        source_symbol=symbol,
+                        structure_type=kind,
+                        relation="SUPPORT",
+                        created_session=created,
+                        available_from_session=available,
+                        test_from_session=test_from,
+                        coordinate_id=coord_id,
+                        lower=lower,
+                        upper=upper,
+                        source_event_id=source_event_id,
+                        source_ref=_optional_text(anchor_payload.get("source_ref")),
+                        birth_capture_id=source_capture_id,
+                    )
                 )
-            )
+                active_observations.append(
+                    D1ActiveAnchorObservationFact(
+                        anchor_uid=anchor_uid,
+                        target_session=target_session,
+                        source_symbol=symbol,
+                        structure_type=kind,
+                        relation="SUPPORT",
+                        created_session=created,
+                        coordinate_id=coord_id,
+                        lower=lower,
+                        upper=upper,
+                        observation_status="BIRTH_IDLE",
+                        state="IDLE",
+                        quality="OBSERVED",
+                        acceptance="PENDING",
+                        freshness="FRESH",
+                        breach_streak=0,
+                        acceptance_streak=0,
+                        test_count=0,
+                        separated_sessions=0,
+                        retest_qualified=False,
+                        is_active=True,
+                        reason="BIRTH_DAY_IDLE",
+                        comparability_status="COMPARABLE",
+                        observation_capture_id=source_capture_id,
+                        **_extract_impulse_retention_fields(kind, None),
+                    )
+                )
     return {
         "target_session": target_session.isoformat(),
         "research_cutoff": research_cutoff.isoformat(),
         "symbol_count": len(target_symbols),
         "active_anchors": tuple(active_anchors),
         "active_observations": tuple(active_observations),
+        "structure_day_updates": tuple(structure_day_updates),
         "results_by_symbol": results_by_symbol,
     }
 
