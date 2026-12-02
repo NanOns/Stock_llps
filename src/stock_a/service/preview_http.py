@@ -4714,6 +4714,94 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                         ),
                                     )
                                 )
+                r04_sum = result.get("r04_formal_summary")
+                sp_block = (
+                    r04_sum.get("stock_priority") if isinstance(r04_sum, dict) else None
+                )
+                sp_items = (
+                    sp_block.get("items")
+                    if isinstance(sp_block, dict)
+                    and isinstance(sp_block.get("items"), list)
+                    else None
+                )
+                if sp_items:
+                    syms = [
+                        str(it["source_symbol"])
+                        for it in sp_items
+                        if isinstance(it, dict) and it.get("source_symbol")
+                    ]
+                    if syms:
+                        from stock_a.storage.postgres import source_raw
+
+                        d2_map = (
+                            r04_sum.get("d2_primary_by_symbol")
+                            if isinstance(r04_sum.get("d2_primary_by_symbol"), dict)
+                            else {}
+                        )
+                        with source_raw._transaction(
+                            self.preview_server.state.config,
+                            write=False,
+                            statement_timeout_ms=5000,
+                        ) as (_conn, cur, _scope):
+                            cur.execute(
+                                """
+                                SELECT
+                                    r.source_symbol,
+                                    r.raw_close,
+                                    r.raw_preclose,
+                                    r.raw_amount,
+                                    r.raw_turn_value,
+                                    rk.risk_level,
+                                    d2.primary_status
+                                FROM stock.source_raw_daily r
+                                LEFT JOIN stock.stock_risk_day_facts rk
+                                    ON rk.source_symbol = r.source_symbol
+                                   AND rk.target_session = r.session_date
+                                LEFT JOIN stock.d2_primary_episode_day_facts d2
+                                    ON d2.entity_type = 'STOCK'
+                                   AND d2.entity_id = r.source_symbol
+                                   AND d2.session_date = r.session_date
+                                WHERE r.session_date = %s
+                                  AND r.source_symbol = ANY(%s)
+                                """,
+                                (target, syms),
+                            )
+                            enrich_map = {}
+                            for row in cur.fetchall():
+                                sym_k = str(row[0])
+                                rc = float(row[1]) if row[1] is not None else None
+                                rp = float(row[2]) if row[2] is not None else None
+                                pct = (
+                                    (rc - rp) / rp
+                                    if rc is not None and rp is not None and rp > 0
+                                    else None
+                                )
+                                d2_info = d2_map.get(sym_k) or {}
+                                enrich_map[sym_k] = {
+                                    "raw_close": rc,
+                                    "raw_pct_chg": pct,
+                                    "raw_amount": float(row[3])
+                                    if row[3] is not None
+                                    else None,
+                                    "turnover_rate": float(row[4])
+                                    if row[4] is not None
+                                    else None,
+                                    "risk_level": row[5] or "UNKNOWN",
+                                    "primary_scenario": d2_info.get("scenario")
+                                    or d2_info.get("primary_scenario")
+                                    or "NONE",
+                                    "d2_state": row[6]
+                                    or d2_info.get("primary_status")
+                                    or "NO_ACTIVE_EPISODE",
+                                }
+                        for it in sp_items:
+                            if not isinstance(it, dict):
+                                continue
+                            extra = enrich_map.get(str(it.get("source_symbol") or ""))
+                            if extra:
+                                for ek, ev in extra.items():
+                                    if it.get(ek) is None:
+                                        it[ek] = ev
                 self._send_json(200, {"ok": True, **result})
                 return
             if parsed.path == "/api/product/market":
@@ -4937,6 +5025,26 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     breadth_change=formal_breadth.get("breadth_change"),
                     environment_display=environment_display,
                 )
+                idx_name_by_symbol = {
+                    str(item.get("source_symbol")): str(item.get("name"))
+                    for item in (idx_contract.get("indices") or ())
+                    if item.get("source_symbol") and item.get("name")
+                }
+                idx_name_by_code = {
+                    str(item.get("official_code")): str(item.get("name"))
+                    for item in (idx_contract.get("indices") or ())
+                    if item.get("official_code") and item.get("name")
+                }
+                if isinstance(index_observations, dict) and isinstance(
+                    index_observations.get("indices"), list
+                ):
+                    for idx_row in index_observations["indices"]:
+                        if isinstance(idx_row, dict) and not idx_row.get("index_name"):
+                            idx_row["index_name"] = idx_name_by_symbol.get(
+                                str(idx_row.get("source_symbol") or "")
+                            ) or idx_name_by_code.get(
+                                str(idx_row.get("official_code") or "")
+                            )
                 self._send_json(
                     200,
                     {
@@ -4955,6 +5063,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     "board_kind",
                     "limit",
                     "offset",
+                    "include_overlap",
+                    "include_members",
+                    "board_id",
+                    "search",
+                    "sort_by",
+                    "sort_dir",
                 }
                 required = {
                     "trade_date",
@@ -4993,32 +5107,244 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "INVALID_PAGINATION",
                         "limit 须在 [1, 500] 且 offset >= 0。",
                     )
+                include_overlap = values.get("include_overlap", "1") != "0"
+                include_members = values.get("include_members", "0") == "1"
+                board_id_filter = (values.get("board_id") or "").strip() or None
+                search_text = (values.get("search") or "").strip().casefold()
+                sort_by = (values.get("sort_by") or "").strip()
+                sort_dir = (values.get("sort_dir") or "desc").strip().lower()
+                if sort_by not in {"", "rs5", "dq5", "breadth"}:
+                    raise PreviewHttpError(
+                        400, "INVALID_SORT", "sort_by 仅允许 rs5、dq5 或 breadth。"
+                    )
+                if sort_dir not in {"asc", "desc"}:
+                    raise PreviewHttpError(
+                        400, "INVALID_SORT", "sort_dir 仅允许 asc 或 desc。"
+                    )
+
                 from stock_a.storage.postgres import source_raw
                 from stock_a.storage.postgres.r03_formal_sector import (
                     read_r03_native_day_facts,
                     read_r03_overlap_day,
                 )
 
+                need_full_native = bool(search_text or sort_by)
+                members_payload: dict[str, Any] | None = None
                 with source_raw._transaction(
                     self.preview_server.state.config,
                     write=False,
                     statement_timeout_ms=15000,
                 ) as (_conn, shared_cur, _scope):
+                    shared_cur.execute(
+                        """
+                        SELECT DISTINCT ON (board_kind, board_native_id)
+                            board_kind, board_native_id, board_name
+                        FROM stock.tdx_sector_catalog
+                        ORDER BY board_kind, board_native_id, snapshot_id DESC
+                        """
+                    )
+                    board_name_map = {
+                        (str(bk), str(bid)): str(bname)
+                        for bk, bid, bname in shared_cur.fetchall()
+                    }
+                    if include_members and board_id_filter and b_kind:
+                        shared_cur.execute(
+                            """
+                            WITH latest_cat AS (
+                                SELECT id
+                                FROM stock.tdx_sector_catalog
+                                WHERE board_kind = %s AND board_native_id = %s
+                                ORDER BY snapshot_id DESC
+                                LIMIT 1
+                            ),
+                            mem AS (
+                                SELECT m.source_symbol
+                                FROM stock.tdx_sector_members m
+                                JOIN latest_cat c ON c.id = m.catalog_id
+                            )
+                            SELECT
+                                mem.source_symbol,
+                                n.display_name,
+                                r.raw_close,
+                                r.raw_preclose,
+                                r.raw_amount,
+                                r.raw_turn_value,
+                                p.priority_rank,
+                                p.priority_status,
+                                rk.risk_level,
+                                COUNT(*) OVER() AS total_count
+                            FROM mem
+                            LEFT JOIN stock.source_symbol_display_names n
+                                ON n.source_symbol = mem.source_symbol
+                            LEFT JOIN stock.source_raw_daily r
+                                ON r.source_symbol = mem.source_symbol
+                               AND r.session_date = %s
+                            LEFT JOIN stock.stock_priority_day_facts p
+                                ON p.source_symbol = mem.source_symbol
+                               AND p.target_session = %s
+                            LEFT JOIN stock.stock_risk_day_facts rk
+                                ON rk.source_symbol = mem.source_symbol
+                               AND rk.target_session = %s
+                            ORDER BY
+                                CASE WHEN p.priority_rank IS NULL THEN 1 ELSE 0 END,
+                                p.priority_rank ASC NULLS LAST,
+                                mem.source_symbol ASC
+                            LIMIT %s OFFSET %s
+                            """,
+                            (
+                                b_kind,
+                                board_id_filter,
+                                trade_d,
+                                trade_d,
+                                trade_d,
+                                limit_val,
+                                offset_val,
+                            ),
+                        )
+                        m_rows = shared_cur.fetchall()
+                        m_total = int(m_rows[0][9]) if m_rows else 0
+                        m_items = []
+                        for row in m_rows:
+                            raw_c = float(row[2]) if row[2] is not None else None
+                            raw_p = float(row[3]) if row[3] is not None else None
+                            pct = (
+                                (raw_c - raw_p) / raw_p
+                                if raw_c is not None and raw_p is not None and raw_p > 0
+                                else None
+                            )
+                            m_items.append(
+                                {
+                                    "source_symbol": row[0],
+                                    "display_name": row[1],
+                                    "raw_close": raw_c,
+                                    "raw_pct_chg": pct,
+                                    "raw_amount": float(row[4])
+                                    if row[4] is not None
+                                    else None,
+                                    "turnover_rate": float(row[5])
+                                    if row[5] is not None
+                                    else None,
+                                    "priority_rank": row[6],
+                                    "priority_status": row[7] or "UNKNOWN",
+                                    "risk_level": row[8] or "UNKNOWN",
+                                }
+                            )
+                        members_payload = {
+                            "status": "AVAILABLE",
+                            "board_kind": b_kind,
+                            "board_id": board_id_filter,
+                            "total": m_total,
+                            "items": m_items,
+                        }
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "trade_date": trade_d.isoformat(),
+                                "members": members_payload,
+                            },
+                        )
+                        return
+
                     native_res = read_r03_native_day_facts(
                         self.preview_server.state.config,
                         trade_date=trade_d,
                         board_kind=b_kind,
-                        limit=limit_val,
-                        offset=offset_val,
+                        limit=500 if need_full_native else limit_val,
+                        offset=0 if need_full_native else offset_val,
                         include_risk_summary=True,
                         cursor=shared_cur,
                     )
-                    overlap_res = read_r03_overlap_day(
-                        self.preview_server.state.config,
-                        trade_date=trade_d,
-                        board_kind=b_kind,
-                        cursor=shared_cur,
-                    )
+                    if isinstance(native_res.get("items"), (list, tuple)):
+                        for it in native_res["items"]:
+                            if isinstance(it, dict) and not it.get("board_name"):
+                                it["board_name"] = board_name_map.get(
+                                    (str(it.get("board_kind")), str(it.get("board_id")))
+                                )
+                    if include_overlap:
+                        overlap_res = read_r03_overlap_day(
+                            self.preview_server.state.config,
+                            trade_date=trade_d,
+                            board_kind=b_kind,
+                            cursor=shared_cur,
+                        )
+                        if board_id_filter and isinstance(overlap_res, dict):
+                            for pair_key in ("pairs", "items"):
+                                if isinstance(overlap_res.get(pair_key), list):
+                                    filtered_pairs = [
+                                        p
+                                        for p in overlap_res[pair_key]
+                                        if str(p.get("board_a_id")) == board_id_filter
+                                        or str(p.get("board_b_id")) == board_id_filter
+                                    ]
+                                    for p in filtered_pairs:
+                                        if not p.get("board_a_name"):
+                                            p["board_a_name"] = board_name_map.get(
+                                                (
+                                                    str(p.get("board_a_kind")),
+                                                    str(p.get("board_a_id")),
+                                                )
+                                            )
+                                        if not p.get("board_b_name"):
+                                            p["board_b_name"] = board_name_map.get(
+                                                (
+                                                    str(p.get("board_b_kind")),
+                                                    str(p.get("board_b_id")),
+                                                )
+                                            )
+                                    overlap_res[pair_key] = filtered_pairs
+                    else:
+                        overlap_res = {
+                            "status": "OMITTED_ON_LIST",
+                            "pairs": [],
+                            "items": [],
+                        }
+                if need_full_native and isinstance(
+                    native_res.get("items"), (list, tuple)
+                ):
+                    all_items = list(native_res["items"])
+                    if search_text:
+                        all_items = [
+                            it
+                            for it in all_items
+                            if search_text in str(it.get("board_name") or "").casefold()
+                            or search_text in str(it.get("board_id") or "").casefold()
+                        ]
+                    if sort_by:
+                        field_map = {
+                            "rs5": ("rs5_pct", "rs5_rank_pct", "rs5_percentile"),
+                            "dq5": ("dq5", "dq5_delta"),
+                            "breadth": (
+                                "ma20_width",
+                                "breadth",
+                                "ma20_breadth_ratio",
+                                "breadth_ratio",
+                            ),
+                        }
+                        keys = field_map[sort_by]
+
+                        def _sort_key(item: dict[str, Any]) -> tuple[int, float, str]:
+                            val = None
+                            for k in keys:
+                                if item.get(k) is not None:
+                                    val = item.get(k)
+                                    break
+                            if val is None:
+                                return (1, 0.0, str(item.get("board_id") or ""))
+                            try:
+                                num = float(val)
+                            except (TypeError, ValueError):
+                                return (1, 0.0, str(item.get("board_id") or ""))
+                            return (
+                                0,
+                                -num if sort_dir == "desc" else num,
+                                str(item.get("board_id") or ""),
+                            )
+
+                        all_items.sort(key=_sort_key)
+                    native_res["total_count"] = len(all_items)
+                    native_res["items"] = all_items[offset_val : offset_val + limit_val]
+
                 n_items = native_res.get("items") or ()
                 risk_summary = native_res.pop("risk_summary", None) or {
                     "total_boards": int(native_res.get("total_count", len(n_items))),
@@ -5756,6 +6082,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     "source_capture_id",
                     "stock_code",
                     "query",
+                    "suggest",
+                    "limit",
                 }
                 values = _query(self.path, allowed)
                 stock_query = values.get("query") or values.get("stock_code")
@@ -5769,6 +6097,82 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 _require_research_cutoff(
                     target, self.preview_server.state.research_cutoff
                 )
+                if values.get("suggest") == "1":
+                    limit_val = min(
+                        15,
+                        max(
+                            1, _nonnegative_int(values.get("limit", "12"), "limit", 15)
+                        ),
+                    )
+                    q_clean = stock_query.strip()
+                    like_pat = f"%{q_clean}%"
+                    from stock_a.storage.postgres import source_raw
+
+                    with source_raw._transaction(
+                        self.preview_server.state.config,
+                        write=False,
+                        statement_timeout_ms=5000,
+                    ) as (_conn, cur, _scope):
+                        cur.execute(
+                            """
+                            SELECT
+                                n.source_symbol,
+                                n.display_name,
+                                EXISTS (
+                                    SELECT 1
+                                    FROM stock.source_raw_daily r
+                                    WHERE r.source_symbol = n.source_symbol
+                                      AND r.session_date = %s
+                                      AND r.raw_close IS NOT NULL
+                                ) AS target_bar_present
+                            FROM stock.source_symbol_display_names n
+                            WHERE n.source_symbol ILIKE %s
+                               OR n.display_name ILIKE %s
+                            ORDER BY
+                                CASE
+                                    WHEN UPPER(n.source_symbol) = UPPER(%s) THEN 0
+                                    WHEN RIGHT(n.source_symbol, 6) = %s THEN 1
+                                    WHEN n.display_name = %s THEN 2
+                                    ELSE 3
+                                END,
+                                n.source_symbol
+                            LIMIT %s
+                            """,
+                            (
+                                target,
+                                like_pat,
+                                like_pat,
+                                q_clean,
+                                q_clean,
+                                q_clean,
+                                limit_val,
+                            ),
+                        )
+                        rows = cur.fetchall()
+                    candidates = []
+                    for sym, name, has_bar in rows:
+                        code_part = str(sym).split(".")[-1]
+                        eligible = not (
+                            str(sym).startswith("BJ.") or code_part.startswith("688")
+                        )
+                        candidates.append(
+                            {
+                                "source_symbol": sym,
+                                "display_name": name,
+                                "target_bar_present": bool(has_bar),
+                                "formal_research_eligible": eligible,
+                            }
+                        )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "status": "AVAILABLE",
+                            "query": q_clean,
+                            "candidates": candidates,
+                        },
+                    )
+                    return
                 try:
                     resolved = resolve_baostock_stock_code(
                         self.preview_server.state.config,
@@ -8609,12 +9013,17 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 }
                 valid_body = frozenset(body) in allowed_stock_bodies
             elif valid_body:
+                compact_field = {"compact"}
                 valid_body = set(body) in {
                     frozenset(timeline_fields),
                     frozenset(timeline_fields | capture_field),
+                    frozenset(timeline_fields | compact_field),
+                    frozenset(timeline_fields | capture_field | compact_field),
                 } or (
                     post_path == "/api/preview/stock-timeline"
-                    and source_change_body <= set(body) <= source_change_allowed
+                    and source_change_body
+                    <= set(body)
+                    <= (source_change_allowed | compact_field)
                 )
             if not valid_body:
                 raise PreviewHttpError(
@@ -8957,6 +9366,34 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 ],
                             }
                         )
+                if body.get("compact") is True and isinstance(result, dict):
+                    result.pop("price_relation_history", None)
+                    result.pop("ma20_direction_history", None)
+                    compact_points = []
+                    for pt in result.get("points") or ():
+                        if not isinstance(pt, dict):
+                            continue
+                        compact_points.append(
+                            {
+                                "session_date": pt.get("session_date"),
+                                "price_coordinate": pt.get("price_coordinate"),
+                                "raw_status": pt.get("raw_status"),
+                                "qfq_bar_status": pt.get("qfq_bar_status"),
+                                "raw_ohlc": pt.get("raw_ohlc"),
+                                "qfq_ohlc": pt.get("qfq_ohlc"),
+                                "raw_activity": pt.get("raw_activity"),
+                                "raw_close": pt.get("raw_close"),
+                                "qfq_close": pt.get("qfq_close"),
+                                "core_ma5": pt.get("core_ma5"),
+                                "core_ma10": pt.get("core_ma10"),
+                                "core_ma20": pt.get("core_ma20"),
+                                "core_ma60": pt.get("core_ma60"),
+                                "core_atr20": pt.get("core_atr20"),
+                                "core_prior_high20": pt.get("core_prior_high20"),
+                                "core_amount_ratio20": pt.get("core_amount_ratio20"),
+                            }
+                        )
+                    result["points"] = compact_points
                 self._send_json(200, result)
                 return
             if raw_only_degraded:
@@ -9648,6 +10085,43 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "source_network_called": False,
                         "database_write_attempted": False,
                     }
+            if (
+                post_path == "/api/preview/stock-timeline"
+                and body.get("compact") is True
+                and isinstance(result, dict)
+            ):
+                result.pop("price_relation_history", None)
+                result.pop("ma20_direction_history", None)
+                compact_points = []
+                for pt in result.get("points") or ():
+                    if not isinstance(pt, dict):
+                        continue
+                    prof = pt.get("price_profile") or pt.get("profile") or {}
+                    compact_points.append(
+                        {
+                            "session_date": pt.get("session_date"),
+                            "bar_status": pt.get("bar_status"),
+                            "bar": pt.get("bar") or pt.get("ohlc"),
+                            "raw_bar": pt.get("raw_bar") or pt.get("raw"),
+                            "price_profile": (
+                                {
+                                    k: prof.get(k)
+                                    for k in (
+                                        "ma5",
+                                        "ma10",
+                                        "ma20",
+                                        "ma60",
+                                        "atr20",
+                                        "prior_high20",
+                                    )
+                                    if k in prof
+                                }
+                                if isinstance(prof, dict)
+                                else None
+                            ),
+                        }
+                    )
+                result["points"] = compact_points
             self._send_json(200, result)
         except Exception as error:
             self._handle_error(error)

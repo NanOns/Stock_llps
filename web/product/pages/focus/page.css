@@ -1,0 +1,19 @@
+/* 跟踪与验证样式 */
+.focus-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.focus-split {
+  display: grid;
+  grid-template-columns: minmax(0, 58fr) minmax(320px, 42fr);
+  gap: 10px;
+  align-items: start;
+}
+
+@media (max-width: 1280px) {
+  .focus-split {
+    grid-template-columns: 1fr;
+  }
+}

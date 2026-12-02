@@ -1,0 +1,133 @@
+/* 个股研究工作台样式 */
+.stock-detail-root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.stock-detail-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.stock-detail-title-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.quote-strip {
+  padding: 8px 12px;
+}
+
+.quote-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px 12px;
+}
+
+.quote-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.quote-val {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.stock-main-split {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(300px, 3fr);
+  gap: 10px;
+  align-items: stretch;
+}
+
+.stock-chart-panel {
+  min-height: 460px;
+}
+
+.stock-chart-canvas-host {
+  position: relative;
+  height: 420px;
+  width: 100%;
+  overflow: hidden;
+}
+
+.chart-hud {
+  position: absolute;
+  top: 4px;
+  left: 10px;
+  right: 64px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.series-chart-tip {
+  position: absolute;
+  top: 4px;
+  left: 10px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 2px 6px;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.stock-summary-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.summary-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.summary-note-box {
+  padding: 7px 9px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.loo-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.loo-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  background: var(--surface-subtle);
+}
+
+@media (max-width: 1280px) {
+  .stock-main-split {
+    grid-template-columns: 1fr;
+  }
+  .loo-grid {
+    grid-template-columns: 1fr;
+  }
+}

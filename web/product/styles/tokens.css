@@ -1,0 +1,92 @@
+/* Stock A 正式前端设计令牌：统一浅色（默认）与深色主题 */
+:root,
+[data-theme="light"] {
+  --bg: #f2f4f7;
+  --surface: #ffffff;
+  --surface-subtle: #f7f9fc;
+  --surface-hover: #eef3f9;
+  --border: #dfe5ec;
+  --border-strong: #c8d2df;
+  --text: #172333;
+  --text-secondary: #475569;
+  --muted: #64748b;
+  --accent: #275a91;
+  --accent-hover: #1e4876;
+  --selected: #e7eef9;
+  --up: #b83c3c;
+  --up-bg: #fdf1f1;
+  --down: #1d7750;
+  --down-bg: #eef8f3;
+  --flat: #64748b;
+  --warning: #9a5a0a;
+  --warning-bg: #fef7e8;
+  --error: #b42318;
+  --error-bg: #fef2f2;
+  --focus-ring: #306cad;
+
+  --chart-grid: #e7edf4;
+  --chart-axis: #526377;
+  --chart-crosshair: #64748b;
+  --chart-ma5: #d97706;
+  --chart-ma10: #2563eb;
+  --chart-ma20: #9333ea;
+  --chart-ma60: #0891b2;
+  --chart-support: rgba(29, 119, 80, 0.14);
+  --chart-support-line: #1d7750;
+  --chart-resistance: rgba(184, 60, 60, 0.14);
+  --chart-resistance-line: #b83c3c;
+  --chart-freeze-line: #7c3aed;
+
+  --font-sans: "Segoe UI", "Microsoft YaHei", "PingFang SC", Arial, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, "Courier New", monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+
+  --sidebar-width: 168px;
+  --sidebar-collapsed: 52px;
+  --topbar-height: 48px;
+  --statusbar-height: 26px;
+}
+
+[data-theme="dark"] {
+  --bg: #101720;
+  --surface: #17212e;
+  --surface-subtle: #1d2938;
+  --surface-hover: #223246;
+  --border: #344354;
+  --border-strong: #465a70;
+  --text: #e4ebf3;
+  --text-secondary: #b3c1d0;
+  --muted: #98a9bc;
+  --accent: #82ace0;
+  --accent-hover: #9bc0ec;
+  --selected: #263d55;
+  --up: #f17878;
+  --up-bg: rgba(241, 120, 120, 0.14);
+  --down: #58c49a;
+  --down-bg: rgba(88, 196, 154, 0.14);
+  --flat: #9daaba;
+  --warning: #e8b35b;
+  --warning-bg: rgba(232, 179, 91, 0.14);
+  --error: #ff9389;
+  --error-bg: rgba(255, 147, 137, 0.14);
+  --focus-ring: #92c0f7;
+
+  --chart-grid: #243344;
+  --chart-axis: #98a9bc;
+  --chart-crosshair: #8fa3b8;
+  --chart-ma5: #f59e0b;
+  --chart-ma10: #60a5fa;
+  --chart-ma20: #c084fc;
+  --chart-ma60: #22d3ee;
+  --chart-support: rgba(88, 196, 154, 0.16);
+  --chart-support-line: #58c49a;
+  --chart-resistance: rgba(241, 120, 120, 0.16);
+  --chart-resistance-line: #f17878;
+  --chart-freeze-line: #a78bfa;
+}

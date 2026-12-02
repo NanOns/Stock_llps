@@ -1,0 +1,46 @@
+/* 板块研究左右分栏样式 */
+.sectors-split {
+  display: grid;
+  grid-template-columns: 460px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+
+.sectors-left-panel {
+  min-height: 480px;
+}
+
+.sectors-left-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-subtle);
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+}
+
+.sectors-search-input {
+  flex: 1;
+  min-width: 120px;
+}
+
+.sectors-right-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sector-chart-host {
+  position: relative;
+  height: 210px;
+  width: 100%;
+  padding: 6px;
+}
+
+@media (max-width: 1366px) {
+  .sectors-split {
+    grid-template-columns: 380px minmax(0, 1fr);
+  }
+}

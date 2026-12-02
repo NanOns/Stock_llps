@@ -1,1294 +1,188 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Stock A · 研究工作台</title>
-    <link rel="stylesheet" href="/app.css" />
-    <script type="module" src="/app.js"></script>
+    <title>Stock A｜盘后研究工作台</title>
+    <link rel="stylesheet" href="/styles/tokens.css" />
+    <link rel="stylesheet" href="/styles/base.css" />
+    <link rel="stylesheet" href="/styles/shell.css" />
+    <link rel="stylesheet" href="/styles/components.css" />
+    <link rel="stylesheet" href="/pages/overview/page.css" />
+    <link rel="stylesheet" href="/pages/sectors/page.css" />
+    <link rel="stylesheet" href="/pages/stocks/page.css" />
+    <link rel="stylesheet" href="/pages/focus/page.css" />
+    <link rel="stylesheet" href="/pages/operations/page.css" />
   </head>
   <body>
-    <div class="shell">
-      <aside class="sidebar" aria-label="主导航">
-        <div class="brand">
-          <div class="brand-mark">S<span>•</span></div>
-          <div><strong>Stock A</strong><small>市场结构研究</small></div>
+    <div id="app-shell" class="app-shell">
+      <aside class="app-sidebar" aria-label="主导航">
+        <div class="sidebar-brand">
+          <span class="brand-title">Stock A</span>
+          <button
+            id="sidebar-toggle-btn"
+            type="button"
+            class="sidebar-toggle"
+            title="折叠/展开导航栏"
+            aria-label="折叠或展开导航栏"
+          >
+            ☰
+          </button>
         </div>
-        <p class="nav-caption">研究工作台</p>
-        <nav class="navigation">
-          <button class="nav-item active" data-page="overview">
-            <span class="nav-icon">◫</span><span>今日总览</span
-            ><span class="nav-arrow">›</span>
+        <nav class="sidebar-nav">
+          <a class="nav-item" href="#/overview" data-route="overview">
+            <span class="nav-icon" aria-hidden="true">◎</span>
+            <span class="nav-label">市场总览</span>
+          </a>
+          <a class="nav-item" href="#/sectors" data-route="sectors">
+            <span class="nav-icon" aria-hidden="true">▤</span>
+            <span class="nav-label">板块研究</span>
+          </a>
+          <a class="nav-item" href="#/stocks" data-route="stocks">
+            <span class="nav-icon" aria-hidden="true">◫</span>
+            <span class="nav-label">个股研究</span>
+          </a>
+          <a class="nav-item" href="#/focus" data-route="focus">
+            <span class="nav-icon" aria-hidden="true">◈</span>
+            <span class="nav-label">跟踪与验证</span>
+          </a>
+
+          <div class="nav-divider" role="separator"></div>
+
+          <button
+            id="ops-group-toggle"
+            type="button"
+            class="nav-group-header"
+            aria-expanded="true"
+          >
+            <span class="nav-group-title">数据管理</span>
+            <span id="ops-group-arrow" class="nav-group-title">▾</span>
           </button>
-          <button class="nav-item" data-page="sectors">
-            <span class="nav-icon">▦</span><span>板块研究</span
-            ><span class="nav-arrow">›</span>
-          </button>
-          <button class="nav-item" data-page="stocks">
-            <span class="nav-icon">⌁</span><span>个股研究</span
-            ><span class="nav-arrow">›</span>
-          </button>
-          <button class="nav-item" data-page="focus">
-            <span class="nav-icon">◎</span><span>关注跟踪</span
-            ><span class="nav-arrow">›</span>
-          </button>
-          <button class="nav-item" data-page="market">
-            <span class="nav-icon">◷</span><span>市场研究</span
-            ><span class="nav-arrow">›</span>
-          </button>
-          <button class="nav-item" data-page="diagnostics">
-            <span class="nav-icon">◇</span><span>数据与诊断</span
-            ><span class="nav-arrow">›</span>
-          </button>
-        </nav>
-        <p class="nav-caption">数据运营</p>
-        <nav class="navigation" aria-label="数据运营">
-          <button class="nav-item" data-page="initialize">
-            <span class="nav-icon">▤</span><span>数据初始化</span
-            ><span class="nav-arrow">›</span>
-          </button>
-          <button class="nav-item" data-page="daily">
-            <span class="nav-icon">↻</span><span>数据日更</span
-            ><span class="nav-arrow">›</span>
-          </button>
-        </nav>
-        <div class="sidebar-note">
-          <span class="status-dot"></span>
-          <div>
-            <b>只读研究环境</b>
-            <p>来源数据按实际质量展示，不构成交易建议。</p>
-            <p id="displayNameObservation">
-              中文名为非PIT显示标签，不代表稳定证券身份。
-            </p>
+          <div id="ops-sublist" class="nav-sublist">
+            <a class="nav-item sub-item" href="#/daily" data-route="daily">
+              <span class="nav-icon" aria-hidden="true">↻</span>
+              <span class="nav-label">数据日更</span>
+            </a>
+            <a
+              class="nav-item sub-item"
+              href="#/initialize"
+              data-route="initialize"
+            >
+              <span class="nav-icon" aria-hidden="true">⊞</span>
+              <span class="nav-label">数据初始化</span>
+            </a>
+            <a
+              class="nav-item sub-item"
+              href="#/diagnostics"
+              data-route="diagnostics"
+            >
+              <span class="nav-icon" aria-hidden="true">ⓘ</span>
+              <span class="nav-label">数据质量</span>
+            </a>
           </div>
+        </nav>
+        <div class="sidebar-footer">
+          <span class="sidebar-footer-text">本地只读研究</span>
+          <span class="mono">DEV</span>
         </div>
-        <div class="sidebar-foot">STOCK A <span> / </span> RESEARCH</div>
       </aside>
-      <main class="workspace">
-        <header class="topbar">
-          <div class="breadcrumbs">
-            研究工作台 <span>/</span> <strong id="breadcrumb">今日总览</strong>
-          </div>
-          <div class="top-actions">
-            <span class="environment"><i></i> 开发环境</span
-            ><label class="context-button" for="researchDate">
-              <span>研究日期</span
-              ><select id="researchDate" disabled>
-                <option value="">正在读取…</option>
-              </select>
-            </label>
-          </div>
-        </header>
-        <div class="content">
-          <div class="page-heading">
-            <div>
-              <div class="eyebrow">
-                <span id="pageCategory">MARKET RESEARCH</span>
-                <span> / </span>
-                <span id="headingIndex">01</span>
-              </div>
-              <h1 id="pageTitle">今日总览</h1>
-              <p id="pageSubtitle">从真实变化出发，了解市场中正在发生什么。</p>
-            </div>
-            <button id="refreshResearch" class="button primary">
-              按需深入 D1 结构研究 <span>↗</span>
+
+      <header class="app-topbar">
+        <div class="topbar-left">
+          <div class="date-switcher" aria-label="全站研究日期切换">
+            <button
+              id="date-prev-btn"
+              type="button"
+              class="btn btn-icon btn-ghost"
+              title="前一交易日"
+            >
+              ‹
+            </button>
+            <select
+              id="global-date-select"
+              class="date-select"
+              aria-label="研究交易日"
+            >
+              <option value="">加载中…</option>
+            </select>
+            <button
+              id="date-next-btn"
+              type="button"
+              class="btn btn-icon btn-ghost"
+              title="后一交易日"
+            >
+              ›
             </button>
           </div>
-          <div id="contextNotice" class="context-notice">
-            <span class="notice-icon">i</span
-            ><span id="contextText">正在读取已保存的交易日期。</span>
-          </div>
-          <div id="d1MaterialFilters" class="d1-material-filters" hidden>
-            <label
-              >结构类型<select id="d1StructureType">
-                <option value="ALL">全部结构</option>
-                <option value="PIVOT_LOW">枢轴低点</option>
-                <option value="PIVOT_HIGH">枢轴高点</option>
-                <option value="RANGE_FLOOR">区间底部</option>
-                <option value="RANGE_CEILING">区间顶部</option>
-                <option value="GAP_ZONE">缺口区域</option>
-              </select></label
-            >
-            <label
-              >材料变化原因<select id="d1MaterialReason">
-                <option value="ALL">全部原因</option>
-                <option value="SUPPORT_STATE_TRANSITION">支撑状态变化</option>
-                <option value="SUPPORT_ACCEPTANCE_TRANSITION">
-                  支撑接受状态变化
-                </option>
-                <option value="SUPPORT_FRESHNESS_TRANSITION">
-                  支撑新鲜度变化
-                </option>
-                <option value="RETEST_QUALIFICATION_TRANSITION">
-                  回测资格变化
-                </option>
-                <option value="FIRST_VALID_TEST_OBSERVED">首次有效测试</option>
-                <option value="FIRST_SEPARATED_SESSION_OBSERVED">
-                  首次间隔会话观察
-                </option>
-                <option value="GAP_FILL_STAGE_TRANSITION">
-                  缺口回补阶段变化
-                </option>
-              </select></label
-            >
-            <span id="d1MaterialStatus" role="status"
-              >选择 D1 材料变化并明确触发读取。</span
-            >
-          </div>
-          <p id="d1MaterialQuality" class="d1-material-quality" hidden></p>
-          <section id="overview" class="page active" aria-label="今日总览">
-            <div class="section-heading">
-              <div>
-                <span class="section-kicker">MARKET PULSE</span>
-                <h2>市场变化</h2>
-              </div>
-              <span class="muted" id="observationLabel">正在读取交易日期</span>
-            </div>
-            <div class="metrics" id="metrics">
-              <article>
-                <span>来源代码池</span><strong>—</strong
-                ><small>等待研究结果</small>
-              </article>
-              <article>
-                <span>变化代码</span><strong>—</strong
-                ><small>按来源代码去重</small>
-              </article>
-              <article>
-                <span>变化事件</span><strong>—</strong><small>当前交易日</small>
-              </article>
-              <article>
-                <span>行业 / 概念板块</span><strong>—</strong
-                ><small>当前快照，非历史成员</small>
-              </article>
-            </div>
-            <div class="grid-two">
-              <section class="card">
-                <div class="card-head">
-                  <div>
-                    <span class="section-kicker">SECTOR MOVES</span>
-                    <h3>发生变化的板块</h3>
-                    <p>
-                      D0 来源级新增成员关系数降序，首页最多 15
-                      个；完整板块仍可搜索、分页。成员回看 NON_PIT，PULSE
-                      只作上下文。
-                    </p>
-                  </div>
-                  <button class="text-button" data-goto="sectors">
-                    查看板块 <span>→</span>
-                  </button>
-                </div>
-                <div id="overviewBoards" class="list-empty">
-                  正在准备当前日期的变化研究。
-                </div>
-              </section>
-              <section class="card">
-                <div class="card-head">
-                  <div>
-                    <span class="section-kicker">STOCK MOVES</span>
-                    <h3>独立个股变化</h3>
-                    <p>
-                      D0 相邻官方会话
-                      FALSE→TRUE；按同日同向支持、支持与反证并存、已证反证、UNKNOWN
-                      和无已存 T0 登记的顺序阅读。只作研究呈现，首页最多 30
-                      只，不代表正式候选或收益预测。
-                    </p>
-                  </div>
-                  <button class="text-button" data-goto="stocks">
-                    搜索个股 <span>→</span>
-                  </button>
-                </div>
-                <div id="overviewStocks" class="list-empty">
-                  变化对象将在这里显示。
-                </div>
-              </section>
-            </div>
-            <section class="card">
-              <div class="card-head">
-                <div>
-                  <h3>D0 新增启动</h3>
-                  <p>相邻官方会话的来源级变化，非正式选股。</p>
-                </div>
-              </div>
-              <p id="d0Status" role="status">等待日期上下文。</p>
-              <button id="d0Retry" class="button subtle">重新读取 D0</button>
-              <div id="d0Stocks" class="list-empty"></div>
-              <div class="pagination">
-                <button id="d0Prev" class="button subtle" disabled>
-                  上一页
-                </button>
-                <span id="d0Page">—</span>
-                <button id="d0Next" class="button subtle" disabled>
-                  下一页
-                </button>
-              </div>
-            </section>
-            <section
-              id="formalPriorityCard"
-              class="card"
-              aria-label="正式选股与Priority静态排序"
-            >
-              <div class="card-head">
-                <div>
-                  <span class="section-kicker">FORMAL PRIORITY &amp; RISK</span>
-                  <h3>全市场正式 Priority 静态排序（独立于上方今日变化）</h3>
-                  <p>
-                    仅读取 PG 已保存的全市场正式 R04（Priority / 风险 / 雷达 /
-                    近失）业务事实，按服务端稳定分页展示；属静态研究排序入口，不冒充今日新增变化；未计算与合法零结果明确区分。
-                  </p>
-                </div>
-                <label class="inline-filter" for="formalPriorityStatusFilter">
-                  状态筛选
-                  <select id="formalPriorityStatusFilter">
-                    <option value="">全部状态</option>
-                    <option value="RANKABLE">RANKABLE（可排序）</option>
-                    <option value="EXCLUDED">EXCLUDED（排除）</option>
-                    <option value="UNKNOWN">UNKNOWN（未知）</option>
-                  </select>
-                </label>
-              </div>
-              <p id="formalPriorityStatus" role="status">
-                等待当前交易日上下文。
-              </p>
-              <div id="formalPriorityList" class="list-empty"></div>
-              <div class="pagination">
-                <button id="formalPriorityPrev" class="button subtle" disabled>
-                  上一页
-                </button>
-                <span id="formalPriorityPage">—</span>
-                <button id="formalPriorityNext" class="button subtle" disabled>
-                  下一页
-                </button>
-              </div>
-            </section>
-            <section id="profileChangeCard" class="card profile-change-card">
-              <div class="card-head">
-                <div>
-                  <span class="section-kicker">PROFILE CHANGES</span>
-                  <h3>相邻会话画像变化</h3>
-                  <p>
-                    仅展示精确画像修订间的价格画像变化，独立于上方 D1 统计；
-                    NON_PIT，不代表正式选股。
-                  </p>
-                </div>
-                <span id="profileChangeSummary" class="muted"
-                  >正在核验画像</span
-                >
-              </div>
-              <div id="profileChangeList" class="list-empty">
-                正在核验相邻官方会话画像的可比性。
-              </div>
-            </section>
-            <div class="footnote">
-              上方“发生变化的板块 /
-              独立个股变化”为来源级变化（NON_PIT），“正式选股（Priority / 风险 /
-              雷达 / 近失）”直接读取已存 PG 正式结果；未计算不等同于“无信号”。
-            </div>
-          </section>
-          <section id="sectors" class="page" aria-label="板块研究">
-            <div class="section-heading">
-              <div>
-                <span class="section-kicker">SECTOR EXPLORER</span>
-                <h2>行业与概念</h2>
-                <p id="d0BoardDescription">
-                  先浏览同日已证 D0 新增变化；成员快照回看始终标为 NON_PIT。
-                </p>
-              </div>
-            </div>
-            <section class="card table-card">
-              <div class="table-caption">
-                <span id="d0BoardSummary">等待当前日期的 D0 结果</span
-                ><span id="d0BoardMode">FALSE→TRUE · 当前成员快照 NON_PIT</span>
-              </div>
-              <div
-                id="pulseCohortSummary"
-                class="pulse-cohort-summary"
-                hidden
-              ></div>
-              <div class="filters d0-board-filters">
-                <button
-                  id="viewD0Boards"
-                  class="button primary"
-                  aria-pressed="true"
-                >
-                  D0 变化
-                </button>
-                <button
-                  id="viewPulseBoards"
-                  class="button subtle"
-                  aria-pressed="false"
-                >
-                  全部已存 PULSE
-                </button>
-                <label class="sr-only" for="d0BoardSearch">搜索板块</label>
-                <input id="d0BoardSearch" placeholder="搜索板块中文名" />
-                <button id="searchD0Boards" class="button subtle">搜索</button>
-                <button id="clearD0BoardFilters" class="button subtle">
-                  清除筛选
-                </button>
-                <label class="sr-only" for="d0BoardKind">D0 板块类型</label
-                ><select id="d0BoardKind">
-                  <option value="ALL">全部类型</option>
-                  <option value="INDUSTRY">行业</option>
-                  <option value="CONCEPT">概念</option>
-                </select>
-                <label class="sr-only" for="d0BoardSortMode">板块排序方式</label
-                ><select id="d0BoardSortMode">
-                  <option value="source_pulse">来源 PULSE 排序</option>
-                  <option value="formal_priority">
-                    正式 R03 Priority 排序
-                  </option>
-                </select>
-              </div>
-              <div class="table-scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th id="d0BoardNameHeading">变化板块</th>
-                      <th>类型</th>
-                      <th id="d0BoardCountHeading">D0 新增成员</th>
-                      <th id="d0BoardPulseHeading">跨日 PULSE</th>
-                      <th>快照观测</th>
-                      <th>身份时态</th>
-                      <th></th>
-                    </tr>
-                  </thead>
-                  <tbody id="d0BoardRows">
-                    <tr>
-                      <td colspan="7" class="empty">
-                        正在读取当前日期的 D0 变化板块。
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <div class="pagination">
-                <button id="d0BoardPrev" class="button subtle" disabled>
-                  上一页
-                </button>
-                <span id="d0BoardPage">—</span>
-                <button id="d0BoardNext" class="button subtle" disabled>
-                  下一页
-                </button>
-              </div>
-            </section>
-            <section id="d1SectorPanel" class="d1-sector-panel" hidden>
-              <div class="section-heading">
-                <div>
-                  <span class="section-kicker">DEEPER D1 RESEARCH</span>
-                  <h2>深入 D1 结构变化</h2>
-                  <p>
-                    仅在明确点击顶部“按需深入 D1 结构研究”后读取完整来源池。
-                  </p>
-                </div>
-                <div class="filters">
-                  <label class="sr-only" for="boardSearch">搜索 D1 板块</label>
-                  <input id="boardSearch" placeholder="搜索板块中文名" />
-                  <button id="searchBoards" class="button subtle">搜索</button>
-                  <label class="sr-only" for="boardKind">D1 板块类型</label
-                  ><select id="boardKind">
-                    <option value="ALL">全部类型</option>
-                    <option value="INDUSTRY">行业</option>
-                    <option value="CONCEPT">概念</option>
-                  </select>
-                </div>
-              </div>
-              <section class="card table-card">
-                <div class="table-caption">
-                  <span id="boardSummary">等待 D1 深入研究</span
-                  ><span>材料变化交集 · 当前成员快照 NON_PIT</span>
-                </div>
-                <p id="boardCompareStatus" role="status">
-                  选择两个板块后比较成员交集、独有集合、去重分母、D0新增、Seed与目标价质量。
-                </p>
-                <div class="table-scroll">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>板块名称</th>
-                        <th>类型</th>
-                        <th>成员总数</th>
-                        <th>映射 / 未映射</th>
-                        <th>变化成员</th>
-                        <th></th>
-                      </tr>
-                    </thead>
-                    <tbody id="boardRows">
-                      <tr>
-                        <td colspan="6" class="empty">
-                          等待用户主动触发 D1 深入研究。
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-                <div class="pagination">
-                  <button id="boardPrev" class="button subtle" disabled>
-                    上一页
-                  </button>
-                  <span id="boardPage">—</span>
-                  <button id="boardNext" class="button subtle" disabled>
-                    下一页
-                  </button>
-                </div>
-              </section>
-            </section>
-          </section>
-          <section id="stocks" class="page" aria-label="个股研究">
-            <div class="section-heading">
-              <div>
-                <span class="section-kicker">STOCK RESEARCH</span>
-                <h2>搜索股票</h2>
-                <p>输入六位股票代码，查看同日价格、画像和来源规则解释。</p>
-              </div>
-            </div>
-            <div class="card search-card">
-              <form id="stockSearch">
-                <label for="stockSymbol">股票代码</label>
-                <div class="search-line">
-                  <input
-                    id="stockSymbol"
-                    autocomplete="off"
-                    inputmode="numeric"
-                    maxlength="6"
-                    pattern="[0-9]{6}"
-                    title="请输入六位数字股票代码"
-                    placeholder="输入六位数字代码"
-                  /><button class="button primary" type="submit">
-                    查看个股 <span>↗</span>
-                  </button>
-                </div>
-              </form>
-              <p id="stockSearchStatus" class="muted" role="status"></p>
-              <p class="muted">
-                中文名为未验证的本机观察标签（NON_PIT），仅供展示；缺少标签时显示“名称未知”。股票代码用于辅助定位，不代表稳定证券身份。数据缺失时保留
-                UNKNOWN 原因。
-              </p>
-            </div>
-            <div class="section-heading lower">
-              <div>
-                <span class="section-kicker">OBSERVED CHANGES</span>
-                <h2>当日变化股票</h2>
-              </div>
-              <span class="muted">按来源代码去重</span>
-            </div>
-            <section class="card">
-              <div id="stockList" class="list-empty">读取变化研究后显示。</div>
-              <div class="pagination">
-                <button id="stockPrev" class="button subtle" disabled>
-                  上一页</button
-                ><span id="stockPage">—</span
-                ><button id="stockNext" class="button subtle" disabled>
-                  下一页
-                </button>
-              </div>
-            </section>
-          </section>
-          <section id="focus" class="page" aria-label="关注跟踪">
-            <section
-              id="formalFocusCard"
-              class="card"
-              aria-label="正式关注跟踪"
-            >
-              <div class="card-head">
-                <div>
-                  <span class="section-kicker">FORMAL FOCUS</span>
-                  <h2>正式关注跟踪（Formal Focus Episodes）</h2>
-                  <p>
-                    按既定 Focus 默认顺序读取截至所选研究日的真实已存正式
-                    Episode（与来源级探索观察段严格分离，历史不倒填当前状态）。
-                  </p>
-                </div>
-              </div>
-              <div class="filters">
-                <label class="inline-filter">
-                  <input id="formalFocusIncludeExited" type="checkbox" />
-                  包含已退出
-                </label>
-                <label class="inline-filter">
-                  <input id="formalFocusIncludeArchived" type="checkbox" />
-                  包含已归档
-                </label>
-                <input
-                  id="formalFocusSymbol"
-                  placeholder="按代码筛选（六位数字或带市场前缀）"
-                />
-                <button id="formalFocusRefresh" class="button subtle">
-                  筛选 / 刷新
-                </button>
-              </div>
-              <p id="formalFocusStatus" role="status">等待当前交易日上下文。</p>
-              <div id="formalFocusRows" class="list-empty"></div>
-              <div class="pagination">
-                <button id="formalFocusPrev" class="button subtle" disabled>
-                  上一页
-                </button>
-                <span id="formalFocusPage">—</span>
-                <button id="formalFocusNext" class="button subtle" disabled>
-                  下一页
-                </button>
-              </div>
-            </section>
-            <section
-              id="formalValidationCard"
-              class="card"
-              aria-label="正式规则验证与基准对照"
-            >
-              <div class="card-head">
-                <div>
-                  <span class="section-kicker"
-                    >FORMAL COHORT &amp; VERIFICATION</span
-                  >
-                  <h2>
-                    正式 13 规则验证 / Forward / 四类基准 / M5 / 结构首事件
-                  </h2>
-                  <p>
-                    只读消费正式 Cohort、观察（Lane
-                    H/L、ENTRY/LANDMARK/REENTRY）、四类固定成员基准、M5
-                    ITT/CLEAN 及原结构首事件；NON_PIT 事后描述，非事前预测。
-                  </p>
-                </div>
-              </div>
-              <div class="filters">
-                <label class="inline-filter">
-                  实体类型
-                  <select id="formalCohortEntityType">
-                    <option value="">全部（股票 + 板块）</option>
-                    <option value="STOCK">STOCK（个股）</option>
-                    <option value="SECTOR">SECTOR（板块）</option>
-                  </select>
-                </label>
-              </div>
-              <p id="formalCohortStatus" role="status">
-                等待读取正式 13 规则汇总。
-              </p>
-              <div id="formalCohortSummary" class="list-empty"></div>
-              <div class="filters">
-                <label class="inline-filter">
-                  规则成员状态
-                  <select id="formalCohortMemberState">
-                    <option value="">全部（MATCH / NO_MATCH / UNKNOWN）</option>
-                    <option value="TRUE">MATCH (TRUE)</option>
-                    <option value="FALSE">NO_MATCH (FALSE)</option>
-                    <option value="UNKNOWN">UNKNOWN</option>
-                  </select>
-                </label>
-              </div>
-              <p id="formalCohortMembersStatus" role="status">
-                选择一条已完成规则的“规则成员”以查看全部 MATCH / NO_MATCH /
-                UNKNOWN 评价及子事件。
-              </p>
-              <div id="formalCohortMembersRows" class="list-empty"></div>
-              <div class="pagination">
-                <button
-                  id="formalCohortMembersPrev"
-                  class="button subtle"
-                  disabled
-                >
-                  上一页
-                </button>
-                <span id="formalCohortMembersPage">—</span>
-                <button
-                  id="formalCohortMembersNext"
-                  class="button subtle"
-                  disabled
-                >
-                  下一页
-                </button>
-              </div>
-              <div class="filters">
-                <label class="inline-filter">
-                  Lane
-                  <select id="formalObsLane">
-                    <option value="">全部 Lane</option>
-                    <option value="H">Lane H</option>
-                    <option value="L">Lane L</option>
-                    <option value="LATE">Lane LATE</option>
-                  </select>
-                </label>
-                <input id="formalObsEntity" placeholder="按实体筛选（可选）" />
-                <button id="formalObsRefresh" class="button subtle">
-                  读取正式观察
-                </button>
-                <button id="formalObsResetRule" class="button subtle">
-                  重置规则/实体/Episode筛选
-                </button>
-              </div>
-              <p id="formalObsStatus" role="status">等待读取正式观察。</p>
-              <div id="formalObsRows" class="list-empty"></div>
-              <div class="pagination">
-                <button id="formalObsPrev" class="button subtle" disabled>
-                  上一页
-                </button>
-                <span id="formalObsPage">—</span>
-                <button id="formalObsNext" class="button subtle" disabled>
-                  下一页
-                </button>
-              </div>
-              <p id="formalObsDetailStatus" role="status">
-                选择一条正式观察以查看目标收益、四类基准、M5 对照与结构首事件。
-              </p>
-              <div id="formalObsDetail"></div>
-            </section>
-            <section class="card">
-              <div class="card-head">
-                <div>
-                  <h2>来源级自动观察（探索）</h2>
-                  <p>
-                    只读取同日已保存 D0、Seed、D1
-                    与九规则事实；按分组查看，不重算算法。
-                  </p>
-                </div>
-              </div>
-              <label class="inline-filter"
-                >观察分组
-                <select id="focusAutoGroup">
-                  <option value="D0_NEW">D0 新增</option>
-                  <option value="SEED_RULE">
-                    Seed / S1 / S2 / 冻结规则为 TRUE
-                  </option>
-                  <option value="D1_MATERIAL">D1 材料变化</option>
-                  <option value="UNKNOWN">未知或缺少事实</option>
-                  <option value="KNOWN_NO_SIGNAL">已计算无观察线索</option>
-                </select>
-              </label>
-              <div id="focusAutoBoardFilter" class="focus-filter-state">
-                当前未按板块筛选。
-              </div>
-              <p id="focusMarketContext" role="status">市场环境尚未读取。</p>
-              <p id="focusAutoStatus" role="status">等待当前日期的来源观察。</p>
-              <section
-                id="focusS2T1Cohort"
-                class="focus-s2-t1-cohort"
-                aria-label="S2固定分组T加一描述统计"
-              >
-                <h3>S2来源形态：固定T0组的T+1价格描述</h3>
-                <p id="focusS2T1CohortStatus" role="status">
-                  正在读取已保存的S2分组统计。
-                </p>
-                <div id="focusS2T1CohortTables"></div>
-                <p id="focusS2T1CohortNote" class="muted">
-                  T0分组事前固定；T+1
-                  S2状态只作事后分层。收益为NON_PIT、FORWARD_ADJUSTED描述，均值和中位数仅使用有价样本。原因按证券频数统计，可共现且不可求和为证券总数；S2次日不持续不等于次日亏损。
-                </p>
-              </section>
-              <div id="focusAutoRows"></div>
-              <div class="pagination">
-                <button id="focusAutoPrev" class="button subtle" disabled>
-                  上一页
-                </button>
-                <span id="focusAutoPage">—</span>
-                <button id="focusAutoNext" class="button subtle" disabled>
-                  下一页
-                </button>
-              </div>
-            </section>
-            <section class="card" aria-label="来源级跨日观察段">
-              <div class="card-head">
-                <div>
-                  <h2>来源级跨日观察段</h2>
-                  <p>
-                    按所选研究日期读取离线保存的来源登记状态、退出与合法重入；只读PG已完成事实，不在切日或翻页时重算。
-                  </p>
-                </div>
-              </div>
-              <div class="focus-segment-filters">
-                <label class="inline-filter"
-                  >规则
-                  <select id="focusSegmentRule" disabled>
-                    <option value="">读取可用规则…</option>
-                  </select>
-                </label>
-                <label class="inline-filter"
-                  >状态
-                  <select id="focusSegmentStatusFilter">
-                    <option value="ALL">全部状态</option>
-                    <option value="ACTIVE">持续观察</option>
-                    <option value="PAUSED">未知暂停</option>
-                    <option value="EXITED">已证退出</option>
-                    <option value="EXITED_UNKNOWN">退出后未知</option>
-                    <option value="UNKNOWN">状态未知</option>
-                    <option value="INCOMPLETE">事实不完整</option>
-                    <option value="NOT_COMPUTED">未计算</option>
-                  </select>
-                </label>
-                <button id="focusSegmentRefresh" class="button subtle">
-                  读取已存观察段
-                </button>
-              </div>
-              <div class="focus-segment-outcome-controls">
-                <label class="inline-filter"
-                  >原始T0后继观察期限
-                  <select id="focusSegmentOutcomeHorizon">
-                    <option value="1">T+1</option>
-                    <option value="3">T+3</option>
-                    <option value="5">T+5</option>
-                  </select>
-                </label>
-                <p>
-                  以所选研究日作为原T0，仅读取PG已存的ENTRY/REENTRY逐官方会话事实和原T0
-                  Forward；截至研究截止的未来状态是后验描述，不属于T0当时可见信息。
-                </p>
-              </div>
-              <p id="focusSegmentOutcomeStatus" role="status">
-                等待读取原T0观察期限结局。
-              </p>
-              <div
-                id="focusSegmentOutcomeSummary"
-                class="focus-segment-outcome-summary"
-              ></div>
-              <p id="focusSegmentStatus" role="status">
-                等待读取已保存的跨日观察事实。
-              </p>
-              <div id="focusSegmentRows" class="focus-segment-rows"></div>
-              <div class="pagination">
-                <button id="focusSegmentPrev" class="button subtle" disabled>
-                  上一页
-                </button>
-                <span id="focusSegmentPage">—</span>
-                <button id="focusSegmentNext" class="button subtle" disabled>
-                  下一页
-                </button>
-              </div>
-              <div class="focus-segment-day-events">
-                <h3>所选日期实际状态变化</h3>
-                <p>
-                  事件按已存观察日事实统计；段数、来源代码数、应观察分母和当前风险集分别展示。缺少计算不表示零变化。
-                  上方事件分布包含全部当前状态，下面列表同时受状态与事件筛选。
-                </p>
-                <label class="inline-filter"
-                  >当日事件
-                  <select id="focusSegmentEventFilter">
-                    <option value="ALL">全部事实与缺口</option>
-                    <option value="ENTRY">新登记</option>
-                    <option value="FIRST_OBSERVED_LEFT_CENSORED">
-                      左截断首观
-                    </option>
-                    <option value="CONTINUES">持续观察</option>
-                    <option value="PAUSED_UNKNOWN">未知暂停</option>
-                    <option value="EXIT_PROVED">已证退出</option>
-                    <option value="REENTRY">合法重入</option>
-                    <option value="LEFT_CENSORED">未知后恢复</option>
-                    <option value="UNKNOWN">仍未知</option>
-                    <option value="NO_MATCH">终止后未重入</option>
-                    <option value="REENTRY_NOT_LINKED">重入未证</option>
-                    <option value="INCOMPLETE">事实不完整</option>
-                    <option value="NOT_COMPUTED">未计算</option>
-                  </select>
-                </label>
-                <p id="focusSegmentEventStatus" role="status">
-                  等待读取所选日期的事件事实。
-                </p>
-                <div
-                  id="focusSegmentEventCounts"
-                  class="focus-segment-event-counts"
-                ></div>
-                <div
-                  id="focusSegmentEventRows"
-                  class="focus-segment-rows"
-                ></div>
-                <div class="pagination">
-                  <button
-                    id="focusSegmentEventPrev"
-                    class="button subtle"
-                    disabled
-                  >
-                    上一页
-                  </button>
-                  <span id="focusSegmentEventPage">—</span>
-                  <button
-                    id="focusSegmentEventNext"
-                    class="button subtle"
-                    disabled
-                  >
-                    下一页
-                  </button>
-                </div>
-              </div>
-            </section>
-            <section class="card">
-              <div class="card-head">
-                <div>
-                  <h2>来源级规则组与后继事实</h2>
-                  <p>
-                    NON_PIT 来源级 5 规则探索统计（独立于上方正式 13
-                    规则验证体系）。
-                  </p>
-                </div>
-              </div>
-              <p id="focusStatus">正在读取当前日期。</p>
-              <label
-                >冻结规则与窗口
-                <select id="cohortKey"></select
-              ></label>
-              <label
-                >后继会话数
-                <select id="cohortHorizon">
-                  <option value="1">1</option>
-                  <option value="3">3</option>
-                  <option value="5" selected>5</option>
-                  <option value="10">10</option>
-                  <option value="20">20</option>
-                </select></label
-              >
-              <label
-                >股票代码（六位数字，可选）
-                <input
-                  id="cohortSymbol"
-                  inputmode="numeric"
-                  maxlength="6"
-                  pattern="[0-9]{6}"
-                  title="请输入六位数字股票代码，无需市场前缀"
-                  placeholder="输入六位数字代码"
-              /></label>
-              <button id="readCohort" class="button primary">
-                读取冻结研究
-              </button>
-              <button id="focusReadStock" class="button subtle">
-                读取该代码来源价格
-              </button>
-              <button id="focusBackStock" class="button subtle">
-                在个股研究打开该代码
-              </button>
-              <div id="focusStockStatus" role="status">
-                输入六位股票代码后可独立读取 BaoStock 行情观察；正式 Focus
-                未计算。
-              </div>
-              <div id="focusStockResult"></div>
-              <div id="cohortSummary"></div>
-              <section
-                id="cohortEnrollmentPanel"
-                class="cohort-rps-pulse-panel"
-                aria-label="同一T0来源登记类别与后继结果"
-              >
-                <h3>同一 T0：来源登记类别与后继结果</h3>
-                <p class="muted">
-                  按当前日期和冻结规则，对照 ENTRY、已证退出后的
-                  REENTRY、左截断观察与每日观察点。完整保留登记风险集；只读取已存后继，不跨日期合并。
-                </p>
-                <button id="readCohortEnrollment" class="button subtle">
-                  读取来源登记类别对照
-                </button>
-                <p id="cohortEnrollmentStatus" role="status">
-                  普通Cohort读取不会加载该分组；需要时按需读取。
-                </p>
-                <div id="cohortEnrollmentSummary"></div>
-              </section>
-              <section
-                id="cohortRpsPulsePanel"
-                class="cohort-rps-pulse-panel"
-                aria-label="RPS位次变化与板块PULSE后继分组统计"
-              >
-                <h3>同一 T0：RPS 位次变化 × 板块 PULSE 后继结果</h3>
-                <p class="muted">
-                  按当前冻结规则直接读取PG关系事实与已存Forward。关系数、去重股票×板×T0、独立证券和可评价后继分别列示；板块及跨日证券可以重叠。
-                </p>
-                <button id="readCohortRpsPulse" class="button subtle">
-                  读取 RPS × PULSE 分组
-                </button>
-                <div class="filters cohort-rps-pulse-filters">
-                  <label for="cohortRpsBoardKind">
-                    板块类型
-                    <select id="cohortRpsBoardKind">
-                      <option value="ALL">全部</option>
-                      <option value="INDUSTRY">行业</option>
-                      <option value="CONCEPT">概念</option>
-                    </select>
-                  </label>
-                  <label for="cohortRpsRuleState">
-                    原规则状态
-                    <select id="cohortRpsRuleState">
-                      <option value="ALL">全部状态</option>
-                      <option value="TRUE">MATCH</option>
-                      <option value="FALSE">NO_MATCH</option>
-                      <option value="UNKNOWN">UNKNOWN</option>
-                    </select>
-                  </label>
-                  <label for="cohortRpsGroup">
-                    RPS × PULSE 分组
-                    <select id="cohortRpsGroup">
-                      <option value="ALL">全部非空组合</option>
-                    </select>
-                  </label>
-                </div>
-                <p id="cohortRpsPulseStatus" role="status">
-                  普通Cohort读取不会加载RPS×PULSE分组；需要时按需读取。
-                </p>
-                <div id="cohortRpsPulseSummary"></div>
-                <p class="muted">
-                  历史成员为 CURRENT_MEMBERSHIP_RETROSPECTIVE_NON_PIT，收益为
-                  FORWARD_ADJUSTED 描述。T+5独立日期按同一已存分组内不同官方T0
-                  计算；不代表策略胜率或预测有效性。
-                </p>
-              </section>
-              <div id="cohortDateComparison"></div>
-              <div id="cohortSymbolForward"></div>
-              <div id="cohortRows"></div>
-              <div class="pagination">
-                <button id="cohortPrev" class="button subtle">上一页</button
-                ><span id="cohortPage">—</span
-                ><button id="cohortNext" class="button subtle">下一页</button>
-              </div>
-            </section>
-          </section>
-          <section id="initialize" class="page" aria-label="数据初始化">
-            <section class="card">
-              <div class="job-page-heading">
-                <div>
-                  <h2>数据初始化</h2>
-                  <p>
-                    仅需设置基础数据与系统业务数据两类范围；全部31个现役模块、算法预热与内部依赖由后端自动展开与管理。
-                  </p>
-                </div>
-                <span id="dataInitStatus" class="job-status-pill"
-                  >只读预检</span
-                >
-              </div>
-              <p id="dataInitCoverage" class="muted">正在读取PG覆盖…</p>
-              <p id="dataInitGate" class="job-gate-blocked" role="status">
-                正在读取运行许可…
-              </p>
-              <div
-                id="dataInitRunningBanner"
-                class="job-running-banner"
-                hidden
-              ></div>
-              <div class="job-controls job-two-layer-controls">
-                <label>
-                  基础数据（最近 N 个官方交易日）
-                  <input
-                    id="dataInitBaseSessions"
-                    type="number"
-                    min="0"
-                    max="250"
-                    step="1"
-                    value="200"
-                    aria-describedby="dataInitBaseHelp"
-                  />
-                  <small id="dataInitBaseHelp" class="muted">
-                    涵盖 BaoStock RAW/QFQ
-                    行情、证券基本资料、逐日名录、参考指数与 TDX 行业/GN
-                    成员快照；填 0 表示仅复用已存基础数据。
-                  </small>
-                </label>
-                <label>
-                  系统业务数据（最近 M 个官方交易日）
-                  <input
-                    id="dataInitBusinessSessions"
-                    type="number"
-                    min="0"
-                    max="32767"
-                    step="1"
-                    value="5"
-                    aria-describedby="dataInitBusinessHelp"
-                  />
-                  <small id="dataInitBusinessHelp" class="muted">
-                    涵盖全部 7 个基础画像/市场模块与 20
-                    个研究算法模块及内部子阶段；填 0 表示仅补基础数据。
-                  </small>
-                </label>
-                <label>
-                  目标官方交易日（截止内）
-                  <select
-                    id="dataInitTarget"
-                    aria-label="目标官方交易日"
-                  ></select>
-                </label>
-              </div>
-              <details id="dataInitMaintenance" class="job-maintenance-details">
-                <summary>
-                  高级维护操作（重算业务数据 / 清空全部业务事实并重新初始化）
-                </summary>
-                <div class="job-controls job-scope-controls">
-                  <label>
-                    执行方式
-                    <select id="dataInitOperation">
-                      <option value="FILL_MISSING">
-                        初始化 / 仅补缺（默认，复用已有合法数据）
-                      </option>
-                      <option value="RECOMPUTE">
-                        重新计算系统业务数据（仅所选 M
-                        日及真实后继，不清理基础数据）
-                      </option>
-                      <option value="RESET_ALL_BUSINESS_FACTS">
-                        清空全部业务事实并重新初始化（不可逆，清理前先核验来源）
-                      </option>
-                    </select>
-                  </label>
-                </div>
-                <p class="muted">
-                  “重新计算系统业务数据”不删除基础来源；选择“清空全部业务事实并重新初始化”时，须先点击“检查范围”核对清理表与行数并勾选二次确认，后台将在清理前先验证
-                  BaoStock 与 TDX 来源可用。
-                </p>
-              </details>
-              <details
-                id="dataInitSourceCacheDetails"
-                class="job-maintenance-details"
-              >
-                <summary>
-                  来源缓存设置（与数据日更共享同一本机目录，优先复用已有合法原始来源）
-                </summary>
-                <div class="job-controls job-scope-controls">
-                  <label>
-                    本机来源缓存目录（Windows 绝对路径）
-                    <input
-                      id="dataInitSourceCacheRoot"
-                      type="text"
-                      placeholder="请输入本机 Windows 绝对路径（独立专用目录）"
-                    />
-                  </label>
-                  <button
-                    id="saveInitSourceCache"
-                    class="button subtle"
-                    type="button"
-                  >
-                    保存并验证
-                  </button>
-                </div>
-                <p id="dataInitSourceCacheStatus" class="muted" role="status">
-                  正在读取本地来源缓存设置…
-                </p>
-              </details>
-              <div class="job-actions">
-                <button
-                  id="refreshDataInit"
-                  class="button subtle"
-                  type="button"
-                >
-                  刷新状态
-                </button>
-                <button id="planDataInit" class="button subtle" type="button">
-                  检查范围
-                </button>
-                <button
-                  id="startDataInit"
-                  class="button primary"
-                  type="button"
-                  disabled
-                >
-                  开始初始化 / 补缺
-                </button>
-              </div>
-              <div id="dataInitPlan" class="job-plan" role="status">
-                设置两类范围后点击“检查范围”核验官方日历、预热依赖与 PG 覆盖。
-              </div>
-            </section>
-            <section class="card">
-              <h2>运行进度</h2>
-              <p class="muted">
-                实时读取本机后台任务进展与 PostgreSQL
-                核验读回；刷新或切页不会中断后台任务。
-              </p>
-              <div id="dataInitProgress" class="job-progress">
-                正在读取最近初始化任务…
-              </div>
-            </section>
-            <section class="card">
-              <h2>初始化任务历史</h2>
-              <div id="dataInitRecent" class="job-recent">正在读取…</div>
-            </section>
-          </section>
-          <section id="daily" class="page" aria-label="数据日更">
-            <section class="card">
-              <div class="job-page-heading">
-                <div>
-                  <h2>数据日更</h2>
-                  <p>
-                    自动识别连续日更、断档补齐、内部缺口、部分完成及到期后继，完整
-                    31 个现役模块全链一次运行。
-                  </p>
-                </div>
-                <span id="dataDailyStatus" class="job-status-pill">未启动</span>
-              </div>
-              <p id="dataDailyCoverage" class="muted">正在读取PG覆盖…</p>
-              <p id="dataDailyGate" class="job-gate-blocked" role="status">
-                正在读取运行许可…
-              </p>
-              <p id="dataDailySourceCacheStatus" class="muted" role="status">
-                正在读取共享来源缓存目录…
-              </p>
-              <details
-                id="dataDailySourceCacheDetails"
-                class="job-maintenance-details"
-              >
-                <summary>来源缓存设置（与数据初始化共享同一本机目录）</summary>
-                <div class="job-controls job-scope-controls">
-                  <label>
-                    本机来源缓存目录（Windows 绝对路径）
-                    <input
-                      id="dataDailySourceCacheRoot"
-                      type="text"
-                      placeholder="请输入本机 Windows 绝对路径（独立专用目录）"
-                    />
-                  </label>
-                  <button
-                    id="saveDailySourceCache"
-                    class="button subtle"
-                    type="button"
-                  >
-                    保存并验证
-                  </button>
-                </div>
-                <p
-                  id="dataDailySourceCacheSaveStatus"
-                  class="muted"
-                  role="status"
-                ></p>
-              </details>
-              <div
-                id="dataDailyRunningBanner"
-                class="job-running-banner"
-                hidden
-              ></div>
-              <div class="job-actions">
-                <button
-                  id="refreshDataDaily"
-                  class="button subtle"
-                  type="button"
-                >
-                  刷新状态
-                </button>
-                <button id="planDataDaily" class="button subtle" type="button">
-                  检查本次日更
-                </button>
-                <button
-                  id="startDataDaily"
-                  class="button primary"
-                  type="button"
-                  disabled
-                >
-                  开始日更
-                </button>
-              </div>
-              <div id="dataDailyPlan" class="job-plan" role="status">
-                正在自动检查连续覆盖、断档缺口与到期后继…
-              </div>
-            </section>
-            <section class="card">
-              <h2>运行进度</h2>
-              <p class="muted">
-                任务在服务后台继续运行；切页或刷新不会取消或重启任务。
-              </p>
-              <div id="dataDailyProgress" class="job-progress">
-                正在读取最近日更任务…
-              </div>
-            </section>
-            <section class="card">
-              <h2>日更任务历史</h2>
-              <div id="dataDailyRecent" class="job-recent">正在读取…</div>
-            </section>
-          </section>
-          <section id="market" class="page" aria-label="市场研究">
-            <section class="card">
-              <h2>市场宽度与成交参与</h2>
-              <p>
-                NON_PIT_RETROSPECTIVE · SOURCE_SYMBOL_ONLY ·
-                RAW_UNADJUSTED；不代表官方上市总体。
-              </p>
-              <div id="marketResult">正在读取当前日期。</div>
-              <p>
-                宽度与成交参与按同一 BaoStock 价格捕获读取；行业与 GN
-                成员按各自真实板块快照读取。趋势、压力及综合标签只在合法输入齐备时显示，缺少证据时保留未知状态。
-              </p>
-            </section>
-            <section class="card market-d0-card">
-              <h2>同日已证 D0 新增变化</h2>
-              <p>
-                来源级相邻会话
-                FALSE→TRUE；新增股票数按来源代码去重，板块成员关系可重复归属。
-              </p>
-              <div id="marketD0Result" role="status">
-                等待当前日期的 D0 结果。
-              </div>
-              <button class="button primary" data-goto="sectors">
-                查看已证变化板块
-              </button>
-            </section>
-          </section>
-          <section id="diagnostics" class="page" aria-label="数据与诊断">
-            <section class="card">
-              <h2>当前读取范围与来源质量</h2>
-              <p>只读 PG 目录；成员快照回看为 NON_PIT。</p>
-              <div id="diagnosticResult">正在读取当前日期。</div>
-              <button class="button subtle" data-goto="overview">
-                返回今日总览</button
-              ><button class="button subtle" data-goto="sectors">
-                板块研究</button
-              ><button class="button subtle" data-goto="stocks">
-                个股研究
-              </button>
-            </section>
-          </section>
+          <button id="date-latest-btn" type="button" class="btn btn-sm">
+            最新
+          </button>
+          <span id="date-status-badge" class="date-badge">初始化中</span>
         </div>
-      </main>
+
+        <div class="topbar-search">
+          <div class="search-box">
+            <select
+              id="global-search-mode"
+              class="search-mode-select"
+              aria-label="搜索对象类型"
+            >
+              <option value="stock">股票</option>
+              <option value="sector">板块</option>
+            </select>
+            <input
+              id="global-search-input"
+              type="search"
+              class="search-input"
+              placeholder="搜索股票代码或中文名称…"
+              autocomplete="off"
+              aria-label="全局股票或板块搜索"
+            />
+          </div>
+          <div
+            id="global-search-dropdown"
+            class="search-dropdown"
+            role="listbox"
+          ></div>
+        </div>
+
+        <div class="topbar-right">
+          <button
+            id="refresh-page-btn"
+            type="button"
+            class="btn btn-sm"
+            title="清除当前缓存并重新读取"
+          >
+            刷新
+          </button>
+          <button
+            id="theme-toggle-btn"
+            type="button"
+            class="btn btn-sm"
+            title="切换浅色/深色主题"
+          >
+            深色
+          </button>
+        </div>
+      </header>
+
+      <main id="app-main" class="app-main" tabindex="-1"></main>
+
+      <footer class="app-statusbar">
+        <div class="statusbar-left">
+          <span id="status-date-text">研究日：—</span>
+          <span id="status-cutoff-text">截止：—</span>
+          <span id="status-job-text"></span>
+        </div>
+        <div class="statusbar-right">
+          <span
+            >RAW真实报价 / QFQ跨日结构严格隔离 · 仅研究用途，非买卖建议</span
+          >
+        </div>
+      </footer>
     </div>
-    <dialog id="boardDialog" class="drawer">
-      <div class="dialog-head">
-        <div>
-          <span class="section-kicker">SECTOR DETAIL</span>
-          <h2 id="boardTitle">板块成员</h2>
-          <p id="boardMeta">当前快照 · NON_PIT</p>
-        </div>
-        <button class="icon-button" data-close="boardDialog" aria-label="关闭">
-          ×
-        </button>
-      </div>
-      <div class="drawer-body">
-        <div id="boardCoverage" class="coverage">—</div>
-        <section
-          id="pulseHistory"
-          class="card pulse-history"
-          aria-label="板块PULSE多会话演变"
-        >
-          <h3>板块 PULSE 多会话演变</h3>
-          <p class="muted">
-            后继收益使用 BaoStock 前复权
-            QFQ（adjustflag=2）；历史价格和当前成员快照均为 NON_PIT 后验描述。
-          </p>
-          <p>正在读取当前板块的既存会话事实。</p>
-        </section>
-        <div class="drawer-tools" id="memberTools">
-          <label class="sr-only" for="memberSearch">搜索成员代码</label
-          ><input
-            id="memberSearch"
-            placeholder="搜索成员中文名或六位股票代码"
-          /><button id="searchMembers" class="button subtle">搜索</button
-          ><select id="memberState">
-            <option value="ALL">全部状态</option>
-            <option value="CHANGED">有变化</option>
-            <option value="UNCHANGED">未变化</option>
-            <option value="UNKNOWN">未知</option>
-            <option value="NOT_COMPARABLE">不可比较</option>
-            <option value="NOT_EVALUABLE">不可评价</option>
-          </select>
-        </div>
-        <div id="memberList" class="list-empty">正在读取成员…</div>
-        <div class="pagination">
-          <button id="memberPrev" class="button subtle">上一页</button
-          ><span id="memberPage">—</span
-          ><button id="memberNext" class="button subtle">下一页</button>
-        </div>
-      </div>
-    </dialog>
-    <dialog id="stockDialog" class="modal stock-modal">
-      <div class="dialog-head">
-        <div>
-          <span class="section-kicker">STOCK DETAIL</span>
-          <h2 id="stockTitle">个股研究</h2>
-          <p id="stockMeta">来源代码 · RAW_UNADJUSTED · NON_PIT</p>
-        </div>
-        <button class="icon-button" data-close="stockDialog" aria-label="关闭">
-          ×
-        </button>
-      </div>
-      <div class="dialog-body stock-body">
-        <div id="stockStatus" class="inline-status" role="status">
-          正在读取…
-        </div>
-        <button id="stockToFocus" class="button subtle">
-          查看该代码的关注观察
-        </button>
-        <div id="stockContent"></div>
-      </div>
-    </dialog>
+
+    <div id="app-modal-root"></div>
+    <script type="module" src="/app.js"></script>
   </body>
 </html>

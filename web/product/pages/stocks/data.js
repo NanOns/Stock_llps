@@ -1,0 +1,147 @@
+/**
+ * 个股研究数据访问层（只读 PG Reader 封装，不混合不同价格坐标）。
+ */
+
+import { requestRead } from "../../core/api.js";
+import { appState } from "../../core/state.js";
+
+/**
+ * 读取全市场正式 Priority 排序与当日研究列表（服务端分页）。
+ */
+export async function fetchStockRanking({
+  tradeDate,
+  page = 1,
+  pageSize = 50,
+  priorityStatus = "",
+  structureType = "",
+  materialChangeReason = "",
+  signal = null,
+}) {
+  return requestRead("/api/product/research-day", {
+    params: {
+      target_session: tradeDate,
+      d1_history_session_count: appState.d1HistorySessionCount || 75,
+      offset: (page - 1) * pageSize,
+      limit: Math.min(pageSize, 50),
+      priority_page: page,
+      priority_page_size: pageSize,
+      priority_status: priorityStatus || undefined,
+      structure_type: structureType || undefined,
+      material_change_reason: materialChangeReason || undefined,
+    },
+    priority: "high",
+    domain: "stocks",
+    tradeDate,
+    signal,
+  });
+}
+
+/**
+ * 读取单股当日正式研究事实（场景、D1结构、D2、Priority、Risk、Radar、Near-Miss）。
+ */
+export async function fetchStockResearchDay({
+  tradeDate,
+  symbol,
+  signal = null,
+}) {
+  return requestRead("/api/product/research-day", {
+    params: {
+      target_session: tradeDate,
+      d1_history_session_count: appState.d1HistorySessionCount || 75,
+      symbol,
+      limit: 10,
+      offset: 0,
+    },
+    priority: "high",
+    domain: "stock-detail",
+    tradeDate,
+    signal,
+  });
+}
+
+/**
+ * 读取单股日线轨迹（支持 compact 模式裁剪冗余大对象，保持 RAW/QFQ 严格分离）。
+ */
+export async function fetchStockTimeline({
+  tradeDate,
+  symbol,
+  coordinate = "FORWARD_ADJUSTED",
+  sessionCount = 75,
+  compact = true,
+  signal = null,
+}) {
+  return requestRead("/api/preview/stock-timeline", {
+    method: "POST",
+    body: {
+      symbol,
+      target_session: tradeDate,
+      session_count: Math.min(75, Math.max(1, sessionCount)),
+      price_coordinate: coordinate,
+      compact,
+    },
+    priority: "high",
+    domain: "stock-chart",
+    tradeDate,
+    signal,
+  });
+}
+
+/**
+ * 读取单股周K/月K 闭合与未闭合周期序列（点击周/月标签时才按需加载）。
+ */
+export async function fetchStockPeriods({
+  tradeDate,
+  symbol,
+  coordinate = "FORWARD_ADJUSTED",
+  signal = null,
+}) {
+  return requestRead("/api/source-symbol/raw-periods", {
+    params: {
+      symbol,
+      target_session: tradeDate,
+      price_coordinate: coordinate,
+    },
+    priority: "normal",
+    domain: "stock-chart",
+    tradeDate,
+    signal,
+  });
+}
+
+/**
+ * 读取单股真实 LOO 板块支持（行业与概念独立查询，不将普通成员关系冒充算法支持）。
+ */
+export async function fetchStockLooSupport({
+  tradeDate,
+  symbol,
+  boardKind,
+  signal = null,
+}) {
+  return requestRead("/api/product/r03-sector-loo", {
+    params: {
+      trade_date: tradeDate,
+      target_entity_id: symbol,
+      board_kind: boardKind,
+    },
+    priority: "normal",
+    domain: "stock-loo",
+    tradeDate,
+    signal,
+  });
+}
+
+/**
+ * 读取单股精确身份解析（检查正式研究范围、ST、当日是否有 Bar）。
+ */
+export async function fetchStockIdentity({ tradeDate, symbol, signal = null }) {
+  return requestRead("/api/product/resolve-stock-code", {
+    params: {
+      target_session: tradeDate,
+      query: symbol,
+    },
+    priority: "high",
+    domain: "stock-detail",
+    tradeDate,
+    signal,
+  });
+}

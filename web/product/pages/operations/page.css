@@ -1,0 +1,29 @@
+/* 数据管理（日更/初始化/诊断）样式 */
+.ops-form-body,
+.ops-diag-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ops-input-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ops-job-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.ops-maint-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}

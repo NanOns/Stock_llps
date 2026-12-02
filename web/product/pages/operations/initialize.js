@@ -1,0 +1,288 @@
+/**
+ * 数据初始化页面：
+ * - 仅提供两个独立动态范围参数：基础数据最近 N 日、业务数据最近 M 日（不可同时为 0）
+ * - 默认补缺（FILL），维护区提供有界重算与受控二次确认 RESET_ALL_BUSINESS_FACTS
+ */
+
+import { createEvidenceBlock } from "../../components/evidence.js";
+import { openConfirmModal } from "../../components/modal.js";
+import { createStatusView } from "../../components/status-view.js";
+import { statusLabel } from "../../core/labels.js";
+import {
+  fetchDataJobCapabilities,
+  previewDataJobPlan,
+  startDataJob,
+} from "./data.js";
+import { mountJobProgressPanel } from "./progress.js";
+
+export function mount(root) {
+  let destroyed = false;
+  let ctrl = new AbortController();
+  let caps = null;
+  let lastPlan = null;
+
+  root.innerHTML = "";
+  const header = document.createElement("div");
+  header.className = "page-header";
+  header.innerHTML =
+    '<div class="page-header-left"><h1 class="page-title">数据初始化</h1><span class="page-subtitle">双独立范围参数（N/M，不可同时为0），默认复用已存合法事实补缺</span></div>';
+
+  const formPanel = document.createElement("div");
+  formPanel.className = "panel";
+  formPanel.innerHTML =
+    '<div class="panel-header"><h3 class="panel-title">初始化范围与只读计划预览</h3></div>';
+  const formBody = document.createElement("div");
+  formBody.className = "panel-body ops-form-body";
+
+  const row = document.createElement("div");
+  row.className = "ops-input-row";
+
+  const nLabel = document.createElement("label");
+  nLabel.className = "filter-field";
+  nLabel.textContent = "基础数据（最近 N 个官方交易日）";
+  const nInput = document.createElement("input");
+  nInput.type = "number";
+  nInput.min = "0";
+  nInput.max = "500";
+  nInput.value = "200";
+  nInput.className = "input-sm";
+  nLabel.appendChild(nInput);
+
+  const mLabel = document.createElement("label");
+  mLabel.className = "filter-field";
+  mLabel.textContent = "业务数据（最近 M 个输出交易日）";
+  const mInput = document.createElement("input");
+  mInput.type = "number";
+  mInput.min = "0";
+  mInput.max = "250";
+  mInput.value = "5";
+  mInput.className = "input-sm";
+  mLabel.appendChild(mInput);
+
+  const previewBtn = document.createElement("button");
+  previewBtn.type = "button";
+  previewBtn.className = "btn btn-sm";
+  previewBtn.textContent = "预览初始化计划";
+
+  const startBtn = document.createElement("button");
+  startBtn.type = "button";
+  startBtn.className = "btn btn-sm btn-primary";
+  startBtn.textContent = "启动初始化（FILL）";
+  startBtn.disabled = true;
+
+  row.append(nLabel, mLabel, previewBtn, startBtn);
+
+  const planResultHost = document.createElement("div");
+  planResultHost.appendChild(
+    createStatusView({
+      kind: "empty",
+      inline: true,
+      title: "设置 N 与 M 后点击「预览初始化计划」（只读预检，不写入 PG）。",
+    }),
+  );
+
+  // 折叠高级维护区（有界重算与受控 RESET 预览）
+  const maintDetails = document.createElement("details");
+  maintDetails.className = "evidence-block";
+  const maintSum = document.createElement("summary");
+  maintSum.className = "evidence-summary";
+  maintSum.textContent = "高级维护区（受控只读预览 / 二次确认保护）";
+  const maintBody = document.createElement("div");
+  maintBody.className = "evidence-content ops-maint-box";
+
+  const maintNote = document.createElement("div");
+  maintNote.className = "text-sm text-secondary";
+  maintNote.textContent =
+    "高风险操作仅允许在后端明确授权且完成实时预览核验与二次确认后执行；当前只读模式下自动拒绝写入。";
+
+  const resetPreviewBtn = document.createElement("button");
+  resetPreviewBtn.type = "button";
+  resetPreviewBtn.className = "btn btn-sm";
+  resetPreviewBtn.textContent = "预览全业务事实重置范围（只读）";
+
+  const resetHost = document.createElement("div");
+  maintBody.append(maintNote, resetPreviewBtn, resetHost);
+  maintDetails.append(maintSum, maintBody);
+
+  formBody.append(row, planResultHost, maintDetails);
+  formPanel.appendChild(formBody);
+
+  const progressHost = document.createElement("div");
+  root.append(header, formPanel, progressHost);
+  const progressHandle = mountJobProgressPanel(progressHost, {
+    mode: "INITIALIZE",
+  });
+
+  function getValidatedNM() {
+    const n = Number(nInput.value);
+    const m = Number(mInput.value);
+    if (!Number.isInteger(n) || !Number.isInteger(m) || n < 0 || m < 0) {
+      return { ok: false, error: "N 与 M 必须为非负整数。" };
+    }
+    if (n === 0 && m === 0) {
+      return { ok: false, error: "基础数据 N 与业务数据 M 不可同时为 0。" };
+    }
+    return { ok: true, n, m };
+  }
+
+  previewBtn.addEventListener("click", async () => {
+    const check = getValidatedNM();
+    planResultHost.innerHTML = "";
+    startBtn.disabled = true;
+    if (!check.ok) {
+      planResultHost.appendChild(
+        createStatusView({ kind: "error", inline: true, title: check.error }),
+      );
+      return;
+    }
+    planResultHost.appendChild(
+      createStatusView({
+        kind: "loading",
+        inline: true,
+        title: "正在生成初始化计划预览…",
+      }),
+    );
+    try {
+      const resp = await previewDataJobPlan(
+        {
+          mode: "INITIALIZE",
+          operation: "FILL_MISSING",
+          history_session_count: check.n,
+          business_output_session_count: check.m,
+        },
+        { signal: ctrl.signal },
+      );
+      if (destroyed) return;
+      const plan = resp?.plan || resp || {};
+      lastPlan = plan;
+      const canRun =
+        Boolean(plan.executable) && Boolean(caps?.execution_authorized);
+      startBtn.disabled = !canRun;
+      planResultHost.innerHTML = "";
+      planResultHost.appendChild(
+        createEvidenceBlock({
+          summary: `初始化计划：${statusLabel(plan.status || "AVAILABLE")}（N=${check.n}, M=${check.m}）`,
+          open: true,
+          rows: [
+            ["模式", "INITIALIZE / FILL_MISSING（仅补缺复用合法事实）"],
+            ["目标日期", plan.target_session || caps?.research_cutoff || "—"],
+            [
+              "服务写授权",
+              caps?.execution_authorized
+                ? "已授权"
+                : `只读保护（${caps?.execution_reason || "未授权"}）`,
+            ],
+            ["说明", plan.reason || plan.summary || plan.message || "—"],
+          ],
+        }),
+      );
+    } catch (err) {
+      if (err?.name === "AbortError" || destroyed) return;
+      planResultHost.innerHTML = "";
+      planResultHost.appendChild(
+        createStatusView({
+          kind: "error",
+          inline: true,
+          title: "初始化计划预览失败",
+          detail: err.message,
+        }),
+      );
+    }
+  });
+
+  startBtn.addEventListener("click", () => {
+    const check = getValidatedNM();
+    if (!check.ok || !lastPlan || !caps?.execution_authorized) return;
+    openConfirmModal({
+      title: "确认启动数据初始化",
+      bodyText: `将以默认补缺模式启动初始化（基础 ${check.n} 日 / 业务 ${check.m} 日）。`,
+      confirmLabel: "确认启动",
+      onConfirm: async () => {
+        await startDataJob({
+          mode: "INITIALIZE",
+          operation: "FILL_MISSING",
+          history_session_count: check.n,
+          business_output_session_count: check.m,
+        });
+        progressHandle.refresh();
+      },
+    });
+  });
+
+  resetPreviewBtn.addEventListener("click", async () => {
+    const check = getValidatedNM();
+    resetHost.innerHTML = "";
+    resetHost.appendChild(
+      createStatusView({
+        kind: "loading",
+        inline: true,
+        title: "正在只读盘点重置范围…",
+      }),
+    );
+    try {
+      const resp = await previewDataJobPlan(
+        {
+          mode: "INITIALIZE",
+          initialization_mode: "RESET_ALL_BUSINESS_FACTS",
+          operation: "FILL_MISSING",
+          history_session_count: check.ok && check.n > 0 ? check.n : 80,
+          business_output_session_count: check.ok ? check.m : 5,
+        },
+        { signal: ctrl.signal },
+      );
+      if (destroyed) return;
+      const plan = resp?.plan || resp || {};
+      const resetInfo = plan.reset_preview || plan.reset_scope || plan;
+      resetHost.innerHTML = "";
+      resetHost.appendChild(
+        createEvidenceBlock({
+          summary: `受控重置只读预览（表数：${resetInfo.table_count ?? resetInfo.business_table_count ?? "实时统计"} · 当前不自动执行）`,
+          open: true,
+          rows: [
+            ["状态", statusLabel(plan.status || "AVAILABLE")],
+            ["保留项", "来源根只读保护、迁移账本与配置保留"],
+            [
+              "说明",
+              plan.reason ||
+                plan.summary ||
+                plan.message ||
+                "未获得独立授权时禁止执行重置。",
+            ],
+          ],
+        }),
+      );
+    } catch (err) {
+      if (err?.name === "AbortError" || destroyed) return;
+      resetHost.innerHTML = "";
+      resetHost.appendChild(
+        createStatusView({
+          kind: "error",
+          inline: true,
+          title: "重置预览被拒绝或失败",
+          detail: err.message,
+        }),
+      );
+    }
+  });
+
+  fetchDataJobCapabilities({ signal: ctrl.signal })
+    .then((res) => {
+      if (destroyed) return;
+      caps = res;
+      if (res?.default_initialize_counts) {
+        const defN = res.default_initialize_counts.base_session_count;
+        const defM = res.default_initialize_counts.research_session_count;
+        if (Number.isInteger(defN)) nInput.value = String(defN);
+        if (Number.isInteger(defM)) mInput.value = String(defM);
+      }
+    })
+    .catch(() => {});
+
+  return {
+    unmount() {
+      destroyed = true;
+      ctrl.abort();
+      progressHandle.destroy();
+    },
+  };
+}
