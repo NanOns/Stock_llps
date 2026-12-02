@@ -389,10 +389,16 @@ export function mountStockDetailView(
       ],
       [
         "换手率",
-        formatPercent(act.turn ?? act.turnover_rate ?? bar.turnover_rate, {
-          signed: false,
-          alreadyPercent: true,
-        }),
+        formatPercent(
+          extractStockRow()?.turnover_rate ??
+            act.turn ??
+            act.turnover_rate ??
+            bar.turnover_rate,
+          {
+            signed: false,
+            alreadyPercent: false,
+          },
+        ),
         "",
       ],
     ];
@@ -569,10 +575,13 @@ export function mountStockDetailView(
             ],
             [
               "换手率",
-              formatPercent(act.turn ?? act.turnover_rate, {
-                signed: false,
-                alreadyPercent: true,
-              }),
+              formatPercent(
+                row?.turnover_rate ?? act.turn ?? act.turnover_rate,
+                {
+                  signed: false,
+                  alreadyPercent: false,
+                },
+              ),
             ],
             [
               "20日额比",
@@ -724,11 +733,14 @@ export function mountStockDetailView(
     );
   }
 
+  let chartSeq = 0;
   async function refreshChartSeries() {
+    const seq = ++chartSeq;
     const coord = viewState.coordinate;
+    const period = viewState.period;
     const { signal } = activeCtrl;
 
-    if (viewState.period === "DAILY") {
+    if (period === "DAILY") {
       let payload =
         coord === "RAW_UNADJUSTED"
           ? viewState.rawTimeline
@@ -743,7 +755,7 @@ export function mountStockDetailView(
             compact: true,
             signal,
           });
-          if (destroyed) return;
+          if (destroyed || seq !== chartSeq) return;
           if (coord === "RAW_UNADJUSTED") viewState.rawTimeline = payload;
           else viewState.qfqTimeline = payload;
         } catch (err) {
@@ -751,6 +763,7 @@ export function mountStockDetailView(
           return;
         }
       }
+      if (seq !== chartSeq) return;
       const adapted = adaptDailyTimeline(payload, coord);
       chart.setSeries(adapted, { resetWindow: false });
       chart.setVisibleCount(viewState.visibleCount);
@@ -767,6 +780,10 @@ export function mountStockDetailView(
     // 周K / 月K 按需加载一次，同坐标复用
     let pData = viewState.periodsByCoord[coord];
     if (!pData) {
+      chart.setSeries(
+        { coordinate: coord, period, bars: [] },
+        { resetWindow: true },
+      );
       try {
         pData = await fetchStockPeriods({
           tradeDate,
@@ -774,14 +791,15 @@ export function mountStockDetailView(
           coordinate: coord,
           signal,
         });
-        if (destroyed) return;
+        if (destroyed || seq !== chartSeq) return;
         viewState.periodsByCoord[coord] = pData;
       } catch (err) {
         if (err?.name === "AbortError") return;
         return;
       }
     }
-    const adapted = adaptPeriodBars(pData, viewState.period, coord);
+    if (seq !== chartSeq) return;
+    const adapted = adaptPeriodBars(pData, period, coord);
     chart.setSeries(adapted, { resetWindow: true });
     chart.setOverlays({ zones: [], lines: [], events: [] });
   }

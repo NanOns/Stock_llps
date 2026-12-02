@@ -4752,7 +4752,9 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     r.raw_amount,
                                     r.raw_turn_value,
                                     rk.risk_level,
-                                    d2.primary_status
+                                    d2.primary_status,
+                                    cs.rps5,
+                                    cs.rps20
                                 FROM stock.source_raw_daily r
                                 LEFT JOIN stock.stock_risk_day_facts rk
                                     ON rk.source_symbol = r.source_symbol
@@ -4761,6 +4763,9 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     ON d2.entity_type = 'STOCK'
                                    AND d2.entity_id = r.source_symbol
                                    AND d2.session_date = r.session_date
+                                LEFT JOIN stock.source_cross_section_day_facts cs
+                                    ON cs.source_symbol = r.source_symbol
+                                   AND cs.target_session = r.session_date
                                 WHERE r.session_date = %s
                                   AND r.source_symbol = ANY(%s)
                                 """,
@@ -4793,6 +4798,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     "d2_state": row[6]
                                     or d2_info.get("primary_status")
                                     or "NO_ACTIVE_EPISODE",
+                                    "rps5": float(row[7])
+                                    if row[7] is not None
+                                    else None,
+                                    "rps20": float(row[8])
+                                    if row[8] is not None
+                                    else None,
                                 }
                         for it in sp_items:
                             if not isinstance(it, dict):
@@ -5172,6 +5183,9 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 p.priority_rank,
                                 p.priority_status,
                                 rk.risk_level,
+                                cs.rps5,
+                                cs.rps20,
+                                d2.primary_status,
                                 COUNT(*) OVER() AS total_count
                             FROM mem
                             LEFT JOIN stock.source_symbol_display_names n
@@ -5185,9 +5199,23 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             LEFT JOIN stock.stock_risk_day_facts rk
                                 ON rk.source_symbol = mem.source_symbol
                                AND rk.target_session = %s
+                            LEFT JOIN stock.source_cross_section_day_facts cs
+                                ON cs.source_symbol = mem.source_symbol
+                               AND cs.target_session = %s
+                            LEFT JOIN stock.d2_primary_episode_day_facts d2
+                                ON d2.entity_type = 'STOCK'
+                               AND d2.entity_id = mem.source_symbol
+                               AND d2.session_date = %s
                             ORDER BY
+                                CASE
+                                    WHEN mem.source_symbol LIKE 'BJ.%%'
+                                      OR mem.source_symbol LIKE 'SH.688%%' THEN 2
+                                    WHEN r.raw_close IS NULL THEN 1
+                                    ELSE 0
+                                END,
                                 CASE WHEN p.priority_rank IS NULL THEN 1 ELSE 0 END,
                                 p.priority_rank ASC NULLS LAST,
+                                cs.rps20 DESC NULLS LAST,
                                 mem.source_symbol ASC
                             LIMIT %s OFFSET %s
                             """,
@@ -5197,14 +5225,27 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 trade_d,
                                 trade_d,
                                 trade_d,
+                                trade_d,
+                                trade_d,
                                 limit_val,
                                 offset_val,
                             ),
                         )
                         m_rows = shared_cur.fetchall()
-                        m_total = int(m_rows[0][9]) if m_rows else 0
+                        m_total = int(m_rows[0][12]) if m_rows else 0
                         m_items = []
                         for row in m_rows:
+                            sym_s = str(row[0])
+                            is_bj = sym_s.startswith("BJ.")
+                            is_star = sym_s.startswith("SH.688")
+                            eligible = not (is_bj or is_star)
+                            out_scope_label = (
+                                "范围外（北交所）"
+                                if is_bj
+                                else "范围外（科创板）"
+                                if is_star
+                                else None
+                            )
                             raw_c = float(row[2]) if row[2] is not None else None
                             raw_p = float(row[3]) if row[3] is not None else None
                             pct = (
@@ -5214,8 +5255,10 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             )
                             m_items.append(
                                 {
-                                    "source_symbol": row[0],
+                                    "source_symbol": sym_s,
                                     "display_name": row[1],
+                                    "formal_research_eligible": eligible,
+                                    "out_of_scope_label": out_scope_label,
                                     "raw_close": raw_c,
                                     "raw_pct_chg": pct,
                                     "raw_amount": float(row[4])
@@ -5225,8 +5268,23 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     if row[5] is not None
                                     else None,
                                     "priority_rank": row[6],
-                                    "priority_status": row[7] or "UNKNOWN",
-                                    "risk_level": row[8] or "UNKNOWN",
+                                    "priority_status": (
+                                        row[7] or "UNKNOWN"
+                                        if eligible
+                                        else "OUT_OF_SCOPE"
+                                    ),
+                                    "risk_level": (
+                                        row[8] or "UNKNOWN"
+                                        if eligible
+                                        else "OUT_OF_SCOPE"
+                                    ),
+                                    "rps5": float(row[9])
+                                    if row[9] is not None
+                                    else None,
+                                    "rps20": float(row[10])
+                                    if row[10] is not None
+                                    else None,
+                                    "d2_state": row[11] or "NO_ACTIVE_EPISODE",
                                 }
                             )
                         members_payload = {

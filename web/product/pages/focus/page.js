@@ -174,14 +174,19 @@ export function mount(root, routeContext) {
         {
           key: "t0",
           label: "首次发现 T0",
-          render: (r) => r.t0_session || r.first_observed_date || "—",
+          render: (r) =>
+            r.birth_session || r.t0_session || r.first_observed_date || "—",
         },
         {
           key: "state",
           label: "当前状态",
           render: (r) => {
             const st =
-              r.focus_state || r.episode_state || r.status || "UNKNOWN";
+              r.tracking_status ||
+              r.focus_state ||
+              r.episode_state ||
+              r.status ||
+              "UNKNOWN";
             const tag = document.createElement("span");
             tag.className = statusTagClass(st);
             tag.textContent = statusLabel(st);
@@ -192,12 +197,20 @@ export function mount(root, routeContext) {
           key: "scenario",
           label: "场景 / 规则",
           render: (r) =>
-            scenarioLabel(r.primary_scenario || r.rule_code || "NONE"),
+            scenarioLabel(
+              r.scenario || r.primary_scenario || r.rule_code || "NONE",
+            ),
         },
         {
           key: "risk",
           label: "风险",
-          render: (r) => riskLabel(r.risk_level || "UNKNOWN"),
+          render: (r) => {
+            const lv = r.risk_tier || r.risk_level || "UNKNOWN";
+            const tag = document.createElement("span");
+            tag.className = statusTagClass(lv);
+            tag.textContent = riskLabel(lv);
+            return tag;
+          },
         },
       ],
       onRowClick: (r) => {
@@ -235,23 +248,47 @@ export function mount(root, routeContext) {
     } else {
       rBody.appendChild(
         createEvidenceBlock({
-          summary: "Episode 状态、等待与失效条件",
+          summary: "跟踪状态、等待与失效条件",
           open: true,
           rows: [
-            ["Episode ID", sel.episode_id ?? "—"],
+            [
+              "研究对象",
+              sel.source_symbol
+                ? `${displayStockName(sel)}（${displayStockCode(sel)}）`
+                : sel.board_name || sel.entity_id || "—",
+            ],
             [
               "首次发现日 (T0)",
-              sel.t0_session || sel.first_observed_date || "—",
+              sel.birth_session ||
+                sel.t0_session ||
+                sel.first_observed_date ||
+                "—",
             ],
             [
               "当前状态",
-              statusLabel(sel.focus_state || sel.episode_state || sel.status),
+              statusLabel(
+                sel.tracking_status ||
+                  sel.focus_state ||
+                  sel.episode_state ||
+                  sel.status,
+              ),
             ],
             [
-              "今日变化",
-              statusLabel(sel.day_transition || sel.event_type || "NO_CHANGE"),
+              "成熟度阶段",
+              statusLabel(
+                sel.display_maturity || sel.maturity_stage || "UNKNOWN",
+              ),
             ],
-            ["主场景", scenarioLabel(sel.primary_scenario || sel.rule_code)],
+            [
+              "主场景",
+              scenarioLabel(
+                sel.scenario || sel.primary_scenario || sel.rule_code,
+              ),
+            ],
+            [
+              "风险等级",
+              riskLabel(sel.risk_tier || sel.risk_level || "UNKNOWN"),
+            ],
             ["为什么关注", sel.why_now || "—"],
             ["等待条件", sel.waiting_for || "尚无已保存等待条件"],
             [
@@ -486,12 +523,25 @@ export function mount(root, routeContext) {
       const d = state.exploreData;
       const list = d.segments || d.keys || d.baselines || d.items || [];
       if (Array.isArray(list) && list.length > 0) {
+        const colNames = {
+          rule: "规则名称",
+          history: "历史窗口",
+          d1_history: "D1结构窗口",
+          window: "统计窗口",
+          profile_revision: "画像口径",
+          count: "样本数",
+          capture_count: "来源捕获数",
+        };
         renderDataTable(pb, {
           rows: list.slice(0, 50),
           maxHeight: "420px",
           columns: Object.keys(list[0])
             .slice(0, 7)
-            .map((k) => ({ key: k, label: k })),
+            .map((k) => ({
+              key: k,
+              label: colNames[k] || k,
+              render: k === "rule" ? (row) => ruleLabel(row[k]) : undefined,
+            })),
         });
       } else {
         pb.appendChild(

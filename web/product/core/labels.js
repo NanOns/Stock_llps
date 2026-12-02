@@ -48,6 +48,11 @@ export const STATUS_LABELS = {
   ACTUAL: "正常交易",
   SUSPENDED: "停牌",
   EMPTY: "无记录",
+  SELECTED: "已入选",
+  CONFIRMED: "已确认",
+  PREWATCH: "预观察",
+  WARM: "升温观察",
+  NOT_APPLICABLE: "无正式场景",
 };
 
 export const ENTITY_TYPE_LABELS = {
@@ -60,7 +65,18 @@ export const ENTITY_TYPE_LABELS = {
 
 export const RULE_LABELS = {
   ROTATION_ACCEPTED: "板块轮动确认",
+  ROTATION_EXPANDING: "板块轮动扩散",
+  ROTATION_REACCELERATING: "板块轮动再加速",
   SECTOR_CONFIRMED_RAW: "板块强势确认（来源）",
+  SECTOR_PREWATCH: "板块预观察",
+  SECTOR_WARM: "板块升温观察",
+  STOCK_CONFIRMED: "个股正式确认",
+  STOCK_D0_LAUNCH_CONFIRM: "个股启动确认（D0）",
+  STOCK_D0_RECOVERY_TURN: "个股修复转强（D0）",
+  STOCK_D0_STRONG_PULLBACK: "个股强势回踩（D0）",
+  STOCK_D0_TREND_CONTINUE: "个股趋势延续（D0）",
+  STOCK_SEED: "个股来源种子",
+  STOCK_WARM: "个股升温观察",
   D0_LAUNCH: "个股启动确认（D0）",
   D0_LAUNCH_CONFIRM: "个股启动确认（D0）",
   D0_REPAIR_STRENGTHEN: "个股修复转强（D0）",
@@ -72,6 +88,10 @@ export const RULE_LABELS = {
   FOCUS_ENTRY: "正式关注新增",
   FOCUS_REENTRY: "正式关注重入",
   SEED_LAUNCH: "来源种子启动",
+  RECOVERY_TURN: "修复转强",
+  S1: "来源规则 S1",
+  S2: "来源规则 S2",
+  SEED: "来源种子",
 };
 
 export const REASON_LABELS = {
@@ -108,6 +128,8 @@ export const SCENARIO_LABELS = {
   TREND_CONTINUATION: "趋势延续",
   CORE_EARLY: "早期结构",
   SELECTED: "已入选",
+  NO_ACTIVE_EPISODE: "无活跃周期",
+  NOT_APPLICABLE: "无正式场景",
   NONE: "无入选场景",
 };
 
@@ -116,6 +138,7 @@ export const RISK_LEVEL_LABELS = {
   MEDIUM: "中风险",
   LOW: "低风险",
   NONE: "无已证风险",
+  OUT_OF_SCOPE: "不适用（范围外）",
   UNKNOWN: "风险未知",
   NOT_COMPUTED: "未计算",
 };

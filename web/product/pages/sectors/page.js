@@ -505,14 +505,29 @@ export function mount(root, routeContext) {
           },
           {
             key: "scenario",
-            label: "正式场景",
-            render: (s) =>
-              scenarioLabel(s.primary_scenario || s.scenario_type || "NONE"),
+            label: "正式场景 / 范围",
+            render: (s) => {
+              if (s.formal_research_eligible === false) {
+                const tag = document.createElement("span");
+                tag.className = "tag tag-warn";
+                tag.textContent = s.out_of_scope_label || "范围外（基础可读）";
+                return tag;
+              }
+              return scenarioLabel(
+                s.primary_scenario || s.scenario_type || s.d2_state || "NONE",
+              );
+            },
           },
           {
             key: "risk",
             label: "风险",
             render: (s) => {
+              if (s.formal_research_eligible === false) {
+                const tag = document.createElement("span");
+                tag.className = "tag";
+                tag.textContent = "不适用（范围外）";
+                return tag;
+              }
               const lv = s.risk_level || s.stock_risk_level || "UNKNOWN";
               const tag = document.createElement("span");
               tag.className = statusTagClass(lv);
