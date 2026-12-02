@@ -113,7 +113,10 @@ export function mountJobProgressPanel(container, { mode }) {
         summary: "任务详细元数据与首错信息（展开查看）",
         open: job.status === "FAILED",
         rows: [
-          ["任务 ID / 模式", `#${jobId} / ${job.mode}`],
+          [
+            "任务 ID / 模式",
+            `#${jobId} / ${JOB_MODE_LABELS[job.mode] || job.mode}`,
+          ],
           ["状态", statusLabel(job.status)],
           ["创建时间", job.created_at || "—"],
           ["完成时间", job.finished_at || "—"],

@@ -5168,10 +5168,19 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 ORDER BY snapshot_id DESC
                                 LIMIT 1
                             ),
-                            mem AS (
+                            all_mem AS (
                                 SELECT m.source_symbol
                                 FROM stock.tdx_sector_members m
                                 JOIN latest_cat c ON c.id = m.catalog_id
+                            ),
+                            bj_stat AS (
+                                SELECT COUNT(*) FILTER (WHERE source_symbol LIKE 'BJ.%%') AS filtered_bj_count
+                                FROM all_mem
+                            ),
+                            mem AS (
+                                SELECT source_symbol
+                                FROM all_mem
+                                WHERE source_symbol NOT LIKE 'BJ.%%'
                             )
                             SELECT
                                 mem.source_symbol,
@@ -5186,7 +5195,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 cs.rps5,
                                 cs.rps20,
                                 d2.primary_status,
-                                COUNT(*) OVER() AS total_count
+                                COUNT(*) OVER() AS total_count,
+                                (SELECT filtered_bj_count FROM bj_stat) AS filtered_bj_count
                             FROM mem
                             LEFT JOIN stock.source_symbol_display_names n
                                 ON n.source_symbol = mem.source_symbol
@@ -5208,8 +5218,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                AND d2.session_date = %s
                             ORDER BY
                                 CASE
-                                    WHEN mem.source_symbol LIKE 'BJ.%%'
-                                      OR mem.source_symbol LIKE 'SH.688%%' THEN 2
+                                    WHEN mem.source_symbol LIKE 'SH.688%%' THEN 2
                                     WHEN r.raw_close IS NULL THEN 1
                                     ELSE 0
                                 END,
@@ -5233,19 +5242,13 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         )
                         m_rows = shared_cur.fetchall()
                         m_total = int(m_rows[0][12]) if m_rows else 0
+                        filtered_bj_cnt = int(m_rows[0][13]) if m_rows else 0
                         m_items = []
                         for row in m_rows:
                             sym_s = str(row[0])
-                            is_bj = sym_s.startswith("BJ.")
                             is_star = sym_s.startswith("SH.688")
-                            eligible = not (is_bj or is_star)
-                            out_scope_label = (
-                                "范围外（北交所）"
-                                if is_bj
-                                else "范围外（科创板）"
-                                if is_star
-                                else None
-                            )
+                            eligible = not is_star
+                            out_scope_label = "范围外（科创板）" if is_star else None
                             raw_c = float(row[2]) if row[2] is not None else None
                             raw_p = float(row[3]) if row[3] is not None else None
                             pct = (
@@ -5292,6 +5295,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             "board_kind": b_kind,
                             "board_id": board_id_filter,
                             "total": m_total,
+                            "filtered_bj_count": filtered_bj_cnt,
                             "items": m_items,
                         }
                         self._send_json(
@@ -5463,8 +5467,52 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     board_id=values["board_id"],
                     as_of_date=as_of,
                 )
+                from stock_a.storage.postgres import source_raw
+
+                native_history = []
+                with source_raw._transaction(
+                    self.preview_server.state.config,
+                    write=False,
+                    statement_timeout_ms=5000,
+                ) as (_conn, cur, _scope):
+                    cur.execute(
+                        """
+                        SELECT trade_date, rs5_pct, rs20_pct, dq5, ma20_width, breadth
+                        FROM stock.r03_sector_native_day_facts
+                        WHERE board_kind = %s
+                          AND board_id = %s
+                          AND trade_date <= %s
+                        ORDER BY trade_date ASC
+                        """,
+                        (values["board_kind"], values["board_id"], as_of),
+                    )
+                    for row in cur.fetchall():
+                        native_history.append(
+                            {
+                                "trade_date": row[0].isoformat(),
+                                "rs5_pct": float(row[1])
+                                if row[1] is not None
+                                else None,
+                                "rs20_pct": float(row[2])
+                                if row[2] is not None
+                                else None,
+                                "dq5": float(row[3]) if row[3] is not None else None,
+                                "ma20_width": float(row[4])
+                                if row[4] is not None
+                                else None,
+                                "breadth": float(row[5])
+                                if row[5] is not None
+                                else None,
+                            }
+                        )
                 self._send_json(
-                    200, {"ok": True, "as_of_date": as_of.isoformat(), **rot_res}
+                    200,
+                    {
+                        "ok": True,
+                        "as_of_date": as_of.isoformat(),
+                        "native_history": native_history,
+                        **rot_res,
+                    },
                 )
                 return
             if parsed.path == "/api/product/r03-sector-loo":
@@ -6184,8 +6232,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                       AND r.raw_close IS NOT NULL
                                 ) AS target_bar_present
                             FROM stock.source_symbol_display_names n
-                            WHERE n.source_symbol ILIKE %s
-                               OR n.display_name ILIKE %s
+                            WHERE n.source_symbol NOT LIKE 'BJ.%%'
+                              AND (n.source_symbol ILIKE %s OR n.display_name ILIKE %s)
                             ORDER BY
                                 CASE
                                     WHEN UPPER(n.source_symbol) = UPPER(%s) THEN 0
@@ -6944,6 +6992,40 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         100,
                     ),
                 )
+                obs_items = result.get("items") if isinstance(result, dict) else None
+                if isinstance(obs_items, list) and any(
+                    isinstance(it, dict)
+                    and it.get("entity_type") in {"INDUSTRY", "CONCEPT"}
+                    and not it.get("board_name")
+                    for it in obs_items
+                ):
+                    from stock_a.storage.postgres import source_raw
+
+                    with source_raw._transaction(
+                        self.preview_server.state.config,
+                        write=False,
+                        statement_timeout_ms=5000,
+                    ) as (_conn, cur, _scope):
+                        cur.execute(
+                            """
+                            SELECT DISTINCT ON (board_kind, board_native_id)
+                                board_kind, board_native_id, board_name
+                            FROM stock.tdx_sector_catalog
+                            ORDER BY board_kind, board_native_id, snapshot_id DESC
+                            """
+                        )
+                        b_map = {
+                            (str(bk), str(bid)): str(bn)
+                            for bk, bid, bn in cur.fetchall()
+                        }
+                    for it in obs_items:
+                        if isinstance(it, dict) and it.get("entity_type") in {
+                            "INDUSTRY",
+                            "CONCEPT",
+                        }:
+                            it["board_name"] = b_map.get(
+                                (str(it.get("entity_type")), str(it.get("entity_id")))
+                            )
                 self._send_json(200, {"ok": True, **result})
                 return
             if parsed.path == "/api/product/formal-benchmarks-m5":

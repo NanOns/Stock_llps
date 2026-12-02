@@ -151,7 +151,7 @@ export class SeriesChart {
       maxV += 1;
     }
 
-    const padL = 8;
+    const padL = 24;
     const padR = 46;
     const padT = 10;
     const padB = 20;

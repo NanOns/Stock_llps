@@ -317,10 +317,18 @@ export function mount(root, routeContext) {
       return;
     }
 
+    const completedCnt = Array.isArray(cData.completed_rules)
+      ? cData.completed_rules.length
+      : Number(cData.completed_rules ?? 0);
+    const incompleteCnt = Array.isArray(cData.incomplete_rules)
+      ? cData.incomplete_rules.length
+      : cData.incomplete_rules && typeof cData.incomplete_rules === "object"
+        ? Object.keys(cData.incomplete_rules).length
+        : Number(cData.incomplete_rules ?? 0);
     const banner = createStatusView({
       kind: "unknown",
       inline: true,
-      title: `正式验证全量冻结样本（共 ${formatInt(cData.total_rule_count)} 条规则 · 完成 ${formatInt(cData.completed_rules)} / 未完整 ${formatInt(cData.incomplete_rules)}）`,
+      title: `正式验证全量冻结样本（共 ${formatInt(cData.total_rule_count)} 条规则 · 已完成 ${formatInt(completedCnt)} / 未完整 ${formatInt(incompleteCnt)}）`,
       detail:
         "缺身份稳定性证明或缺 T0 成员篮子时，正式收益/基准/M5 如实标明原因与未到期状态，绝不填充 0% 或后验伪造。",
     });

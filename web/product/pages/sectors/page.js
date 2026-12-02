@@ -384,7 +384,10 @@ export function mount(root, routeContext) {
   }
 
   function renderChartFromRotation() {
-    const days = state.rotationData?.board_day_facts || [];
+    const days =
+      state.rotationData?.native_history ||
+      state.rotationData?.board_day_facts ||
+      [];
     if (!Array.isArray(days) || days.length === 0) {
       chart.setData({ labels: [], series: [] });
       return;
@@ -400,15 +403,23 @@ export function mount(root, routeContext) {
           name: "RS5位次",
           color: "#275a91",
           values: sorted.map((d) =>
-            toFiniteNumber(d.rs5_rank_pct ?? d.rs5_percentile),
+            toFiniteNumber(d.rs5_pct ?? d.rs5_rank_pct ?? d.rs5_percentile),
           ),
         },
         {
           name: "RS20位次",
           color: "#9333ea",
           values: sorted.map((d) =>
-            toFiniteNumber(d.rs20_rank_pct ?? d.rs20_percentile),
+            toFiniteNumber(d.rs20_pct ?? d.rs20_rank_pct ?? d.rs20_percentile),
           ),
+        },
+        {
+          name: "MA20宽度(%)",
+          color: "#1d7750",
+          values: sorted.map((d) => {
+            const w = toFiniteNumber(d.ma20_width ?? d.breadth);
+            return w !== null ? w * 100 : null;
+          }),
         },
       ],
     });
@@ -438,8 +449,18 @@ export function mount(root, routeContext) {
         mData.results?.stock_priority_total ??
         mData.results?.total ??
         list.length;
+      const filteredBj = Number(mData.members?.filtered_bj_count || 0);
+      if (filteredBj > 0) {
+        const noteBar = document.createElement("div");
+        noteBar.className = "text-xs text-muted";
+        noteBar.style.marginBottom = "6px";
+        noteBar.textContent = `已按前端展示规则过滤来源无数据的北交所成员 ${filteredBj} 只（底层 PG 成员快照与算法分母保持原样）；科创板保留基础行情并标注“范围外（科创板）”。`;
+        tabBody.appendChild(noteBar);
+      }
+      const memTableHost = document.createElement("div");
+      tabBody.appendChild(memTableHost);
 
-      renderDataTable(tabBody, {
+      renderDataTable(memTableHost, {
         rows: list,
         total,
         offset: state.memberOffset,

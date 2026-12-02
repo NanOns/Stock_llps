@@ -67,7 +67,7 @@ export function mount(root) {
   const startBtn = document.createElement("button");
   startBtn.type = "button";
   startBtn.className = "btn btn-sm btn-primary";
-  startBtn.textContent = "启动初始化（FILL）";
+  startBtn.textContent = "启动初始化（仅补缺）";
   startBtn.disabled = true;
 
   row.append(nLabel, mLabel, previewBtn, startBtn);
@@ -164,13 +164,15 @@ export function mount(root) {
           summary: `初始化计划：${statusLabel(plan.status || "AVAILABLE")}（N=${check.n}, M=${check.m}）`,
           open: true,
           rows: [
-            ["模式", "INITIALIZE / FILL_MISSING（仅补缺复用合法事实）"],
+            ["模式", "数据初始化 / 仅补缺复用（保留已存合法事实）"],
             ["目标日期", plan.target_session || caps?.research_cutoff || "—"],
             [
               "服务写授权",
               caps?.execution_authorized
                 ? "已授权"
-                : `只读保护（${caps?.execution_reason || "未授权"}）`,
+                : statusLabel(
+                    caps?.execution_reason || "BLOCKED_NOT_AUTHORIZED",
+                  ),
             ],
             ["说明", plan.reason || plan.summary || plan.message || "—"],
           ],

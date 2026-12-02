@@ -74,7 +74,7 @@ export function mount(root) {
               "写授权状态",
               c.execution_authorized
                 ? "已授权"
-                : `只读保护（${c.execution_reason || "默认只读"}）`,
+                : statusLabel(c.execution_reason || "BLOCKED_NOT_AUTHORIZED"),
             ],
             [
               "RAW 覆盖会话数",
