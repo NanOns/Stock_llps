@@ -405,7 +405,7 @@ def _completed_day_fact_table(
 
 
 def _read_tdx_board_catalog_in_cursor(
-    cursor: Any, *, target_session: date
+    cursor: Any, *, target_session: date, research_cutoff: date | None = None
 ) -> list[tuple[str, str]]:
     """只用完整TDX任务进度绑定的精确snapshot枚举板块，不取MAX(snapshot_id)。"""
     cursor.execute(
@@ -422,6 +422,34 @@ def _read_tdx_board_catalog_in_cursor(
         (target_session,),
     )
     progress = cursor.fetchone()
+    if progress is None:
+        # 初始化回看历史输出日时，TDX成员快照按研究截止日采集一次并由该日与历史日共用；
+        # 仅回退到同截止日内已完整核验的最近一笔 COMPLETED TDX 进度（仍做成员总数读回核验）。
+        cutoff_bound = (
+            research_cutoff if research_cutoff is not None else target_session
+        )
+        cursor.execute(
+            """SELECT p.industry_snapshot_id,p.concept_snapshot_id,
+                      p.expected_rows,p.verified_rows,p.status,p.completed_at
+               FROM stock.data_job_progress p
+               JOIN stock.data_jobs j ON j.job_id=p.job_id
+               WHERE p.target_session>=%s
+                 AND p.target_session<=%s
+                 AND p.business_table='stock.tdx_sector_members'
+                 AND p.status IN ('COMPLETED','ALREADY_COMPLETE')
+                 AND p.completed_at IS NOT NULL
+                 AND p.industry_snapshot_id IS NOT NULL
+                 AND p.concept_snapshot_id IS NOT NULL
+                 AND p.expected_rows IS NOT NULL
+                 AND p.verified_rows IS NOT NULL
+                 AND p.expected_rows=p.verified_rows
+               ORDER BY p.target_session ASC,
+                        COALESCE(p.updated_at,j.updated_at) DESC,
+                        p.job_id DESC
+               LIMIT 1""",
+            (target_session, cutoff_bound),
+        )
+        progress = cursor.fetchone()
     if (
         progress is None
         or progress[0] is None
@@ -1043,7 +1071,9 @@ def produce_formal_cohort_day(
             )
             rotation_day_complete = rotation_complete
             catalog_keys = _read_tdx_board_catalog_in_cursor(
-                cursor, target_session=target_session
+                cursor,
+                target_session=target_session,
+                research_cutoff=research_cutoff,
             )
             cursor.execute(
                 """SELECT board_kind, board_id, safety_state, prewatch_raw_state,
@@ -2205,8 +2235,8 @@ def produce_formal_cohort_day(
                     )
                     if kind is None:
                         continue
-                    reasons = list(transition_reasons)
-                    emit({**spec, "subkey": subkey}, kind, parent_id, reasons)
+                    emit_reasons = list(transition_reasons)
+                    emit({**spec, "subkey": subkey}, kind, parent_id, emit_reasons)
 
                 for prior_key, prior in active_history:
                     prior_subkey = str(prior_key[3])
@@ -2224,14 +2254,14 @@ def produce_formal_cohort_day(
                         or detail_states.get(prior_subkey) == "FALSE"
                     )
                     if identity_quality != "OBSERVED" or eval_state == "UNKNOWN":
-                        kind, reasons = (
+                        kind, exit_reasons = (
                             "UNKNOWN_PAUSED",
                             ["EVENT_IDENTITY_OR_STATE_UNKNOWN"],
                         )
                     elif eval_state == "FALSE" or explicit_exit:
-                        kind, reasons = "EXIT_PROVED", ["TRUE_TO_FALSE_EVENT_EXIT"]
+                        kind, exit_reasons = "EXIT_PROVED", ["TRUE_TO_FALSE_EVENT_EXIT"]
                     else:
-                        kind, reasons = (
+                        kind, exit_reasons = (
                             "UNKNOWN_PAUSED",
                             ["EVENT_SPECIFIC_STATE_NOT_PROVEN"],
                         )
@@ -2239,7 +2269,7 @@ def produce_formal_cohort_day(
                         {"subkey": prior_subkey, **prior_fact},
                         kind,
                         int(prior[1]),
-                        reasons,
+                        exit_reasons,
                     )
 
     # 2. 评估板块 6 类规则（行业与概念严格独立）

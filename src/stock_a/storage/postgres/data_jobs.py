@@ -2,14 +2,30 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date
 import hashlib
 import json
 from typing import Any
 from uuid import UUID
 
-from . import source_raw
+from . import business_reset, source_raw
+
+_WATERMARK_REQUEST_CACHE: ContextVar[dict[tuple[Any, ...], dict[str, Any]] | None] = (
+    ContextVar("_WATERMARK_REQUEST_CACHE", default=None)
+)
+
+
+@contextmanager
+def readonly_watermark_cache() -> Iterator[None]:
+    """仅在单次 capabilities/plan 只读请求内复用同参水位查询，请求结束立即失效。"""
+    token = _WATERMARK_REQUEST_CACHE.set({})
+    try:
+        yield
+    finally:
+        _WATERMARK_REQUEST_CACHE.reset(token)
 
 
 class DataJobPgError(Exception):
@@ -746,72 +762,216 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
         )
     with source_raw._transaction(config, write=False) as (_connection, cursor, _scope):
         cursor.execute(
-            f"""WITH coordinate_rows AS (
-                   SELECT d.session_date,d.raw_source_capture_id AS capture_id,
-                          'RAW_UNADJUSTED'::text AS coordinate,d.source_symbol,
-                          d.source_code,d.price_quality AS field_quality
+            """WITH valid_captures AS (
+                   SELECT c.capture_id,
+                          (c.price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[])
+                              AS has_raw,
+                          (c.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[])
+                              AS has_qfq
+                     FROM stock.source_captures c
+                    WHERE c.provider='BAOSTOCK' AND c.range_end_session<=%s
+               ), req_base AS (
+                   SELECT r.capture_id,
+                          r.adjustment_flag,
+                          upper(r.source_code) AS upper_source_code,
+                          r.eligible_start_session,
+                          r.eligible_end_session,
+                          (
+                              r.request_status IN ('COMPLETED','NO_DATA')
+                              AND (r.request_status='NO_DATA'
+                                   OR r.completed_through_session>=r.range_end_session)
+                          ) AS req_ok,
+                          r.response_row_count
+                     FROM stock.source_capture_requests r
+                     JOIN valid_captures vc ON vc.capture_id=r.capture_id
+                    WHERE r.range_end_session<=%s
+                      AND (
+                          (r.adjustment_flag='3' AND vc.has_raw)
+                          OR (r.adjustment_flag='2' AND vc.has_qfq)
+                      )
+               ), req_raw AS (
+                   SELECT capture_id,
+                          upper_source_code,
+                          min(eligible_start_session) AS eligible_start_session,
+                          max(eligible_end_session) AS eligible_end_session,
+                          bool_and(req_ok) AS req_ok,
+                          coalesce(sum(response_row_count),0)::bigint
+                              AS response_row_count
+                     FROM req_base
+                    WHERE adjustment_flag='3'
+                    GROUP BY capture_id,upper_source_code
+               ), req_qfq AS (
+                   SELECT capture_id,
+                          upper_source_code,
+                          min(eligible_start_session) AS eligible_start_session,
+                          max(eligible_end_session) AS eligible_end_session,
+                          bool_and(req_ok) AS req_ok,
+                          coalesce(sum(response_row_count),0)::bigint
+                              AS response_row_count
+                     FROM req_base
+                    WHERE adjustment_flag='2'
+                    GROUP BY capture_id,upper_source_code
+               ), daily_agg AS (
+                   SELECT d.session_date,
+                          CASE WHEN cr.capture_id IS NOT NULL
+                               THEN d.raw_source_capture_id END AS raw_capture_id,
+                          CASE WHEN cq.capture_id IS NOT NULL
+                               THEN d.qfq_source_capture_id END AS qfq_capture_id,
+                          count(*) FILTER (WHERE cr.capture_id IS NOT NULL)::bigint
+                              AS raw_rows,
+                          count(*) FILTER (
+                              WHERE cr.capture_id IS NOT NULL
+                                AND d.price_quality IS NOT NULL
+                          )::bigint AS raw_qual,
+                          count(*) FILTER (
+                              WHERE cr.capture_id IS NOT NULL
+                                AND d.price_quality='OBSERVED'
+                          )::bigint AS raw_obs,
+                          bool_and(
+                              CASE WHEN d.session_date BETWEEN rr.eligible_start_session
+                                                           AND rr.eligible_end_session
+                                   THEN coalesce(rr.req_ok,FALSE)
+                                   ELSE FALSE END
+                          ) FILTER (
+                              WHERE cr.capture_id IS NOT NULL
+                          ) AS raw_req_ok,
+                          coalesce(
+                              sum(
+                                  CASE WHEN d.session_date BETWEEN rr.eligible_start_session
+                                                               AND rr.eligible_end_session
+                                       THEN rr.response_row_count
+                                       ELSE 0 END
+                              ) FILTER (
+                                  WHERE cr.capture_id IS NOT NULL
+                              ),
+                              0
+                          )::bigint AS raw_resp_rows,
+                          count(*) FILTER (WHERE cq.capture_id IS NOT NULL)::bigint
+                              AS qfq_rows,
+                          count(*) FILTER (
+                              WHERE cq.capture_id IS NOT NULL
+                                AND d.qfq_price_quality IS NOT NULL
+                          )::bigint AS qfq_qual,
+                          count(*) FILTER (
+                              WHERE cq.capture_id IS NOT NULL
+                                AND d.qfq_price_quality='OBSERVED'
+                          )::bigint AS qfq_obs,
+                          bool_and(
+                              CASE WHEN d.session_date BETWEEN rq.eligible_start_session
+                                                           AND rq.eligible_end_session
+                                   THEN coalesce(rq.req_ok,FALSE)
+                                   ELSE FALSE END
+                          ) FILTER (
+                              WHERE cq.capture_id IS NOT NULL
+                          ) AS qfq_req_ok,
+                          coalesce(
+                              sum(
+                                  CASE WHEN d.session_date BETWEEN rq.eligible_start_session
+                                                               AND rq.eligible_end_session
+                                       THEN rq.response_row_count
+                                       ELSE 0 END
+                              ) FILTER (
+                                  WHERE cq.capture_id IS NOT NULL
+                              ),
+                              0
+                          )::bigint AS qfq_resp_rows
                      FROM stock.source_raw_daily d
-                     JOIN stock.source_captures c
-                       ON c.capture_id=d.raw_source_capture_id
-                    WHERE d.session_date<=%s AND d.raw_source_capture_id IS NOT NULL
-                      AND c.provider='BAOSTOCK' AND c.range_end_session<=%s
-                      AND c.price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[]
+                     LEFT JOIN valid_captures cr
+                       ON cr.capture_id=d.raw_source_capture_id AND cr.has_raw
+                     LEFT JOIN valid_captures cq
+                       ON cq.capture_id=d.qfq_source_capture_id AND cq.has_qfq
+                     LEFT JOIN req_raw rr
+                       ON rr.capture_id=d.raw_source_capture_id
+                      AND rr.upper_source_code=upper(d.source_code)
+                     LEFT JOIN req_qfq rq
+                       ON rq.capture_id=d.qfq_source_capture_id
+                      AND rq.upper_source_code=upper(d.source_code)
+                    WHERE d.session_date<=%s
+                      AND (cr.capture_id IS NOT NULL OR cq.capture_id IS NOT NULL)
+                    GROUP BY d.session_date,
+                             CASE WHEN cr.capture_id IS NOT NULL
+                                  THEN d.raw_source_capture_id END,
+                             CASE WHEN cq.capture_id IS NOT NULL
+                                  THEN d.qfq_source_capture_id END
+               ), coord_buckets AS (
+                   SELECT session_date,
+                          'RAW_UNADJUSTED'::text AS coordinate,
+                          raw_capture_id AS capture_id,
+                          raw_rows AS row_count,
+                          raw_qual AS quality_row_count,
+                          raw_obs AS observed_value_row_count,
+                          raw_req_ok AS req_ok,
+                          raw_resp_rows AS capture_request_response_row_count
+                     FROM daily_agg
+                    WHERE raw_rows>0
                    UNION ALL
-                   SELECT d.session_date,d.qfq_source_capture_id AS capture_id,
-                          'FORWARD_ADJUSTED'::text AS coordinate,d.source_symbol,
-                          d.source_code,d.qfq_price_quality AS field_quality
-                     FROM stock.source_raw_daily d
-                     JOIN stock.source_captures c
-                       ON c.capture_id=d.qfq_source_capture_id
-                    WHERE d.session_date<=%s AND d.qfq_source_capture_id IS NOT NULL
-                      AND c.provider='BAOSTOCK' AND c.range_end_session<=%s
-                      AND c.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]
-               ), coordinate_scopes AS (
-                   SELECT DISTINCT session_date,coordinate,capture_id
-                     FROM coordinate_rows
-               ), expected AS (
-                   SELECT s.session_date,s.coordinate,
-                          count(DISTINCT upper(r.source_code))::bigint
-                              AS expected_symbol_count
-                     FROM coordinate_scopes s
-                     JOIN stock.source_capture_requests r
-                       ON r.capture_id=s.capture_id
-                      AND r.adjustment_flag=CASE s.coordinate
-                          WHEN 'RAW_UNADJUSTED' THEN '3' ELSE '2' END
-                      AND r.range_end_session<=%s
-                      AND s.session_date BETWEEN r.eligible_start_session
-                                              AND r.eligible_end_session
-                    GROUP BY s.session_date,s.coordinate
+                   SELECT session_date,
+                          'FORWARD_ADJUSTED'::text AS coordinate,
+                          qfq_capture_id AS capture_id,
+                          qfq_rows AS row_count,
+                          qfq_qual AS quality_row_count,
+                          qfq_obs AS observed_value_row_count,
+                          qfq_req_ok AS req_ok,
+                          qfq_resp_rows AS capture_request_response_row_count
+                     FROM daily_agg
+                    WHERE qfq_rows>0
                ), fact_counts AS (
-                   SELECT f.session_date,f.coordinate,
-                          array_agg(DISTINCT f.capture_id ORDER BY f.capture_id)
+                   SELECT b.session_date,b.coordinate,
+                          array_agg(DISTINCT b.capture_id ORDER BY b.capture_id)
                               AS source_capture_ids,
-                          count(DISTINCT f.capture_id)::bigint AS capture_count,
-                          count(*)::bigint AS row_count,
-                          count(DISTINCT f.source_symbol)::bigint AS symbol_count,
-                          count(*) FILTER (WHERE f.field_quality IS NOT NULL)::bigint
-                              AS quality_row_count,
-                          count(*) FILTER (WHERE f.field_quality='OBSERVED')::bigint
+                          count(DISTINCT b.capture_id)::bigint AS capture_count,
+                          sum(b.row_count)::bigint AS row_count,
+                          sum(b.row_count)::bigint AS symbol_count,
+                          sum(b.quality_row_count)::bigint AS quality_row_count,
+                          sum(b.observed_value_row_count)::bigint
                               AS observed_value_row_count,
-                          coalesce(bool_and(coalesce(
-                              active_request.request_status IN ('COMPLETED','NO_DATA')
-                              AND (active_request.request_status='NO_DATA'
-                                   OR active_request.completed_through_session
-                                      >=active_request.range_end_session),
-                              FALSE
-                          )),FALSE) AS requests_complete,
-                          coalesce(sum(active_request.response_row_count),0)::bigint
+                          coalesce(bool_and(b.req_ok),FALSE) AS requests_complete,
+                          coalesce(sum(b.capture_request_response_row_count),0)::bigint
                               AS capture_request_response_row_count
-                     FROM coordinate_rows f
-                     LEFT JOIN stock.source_capture_requests active_request
-                       ON active_request.capture_id=f.capture_id
-                      AND upper(active_request.source_code)=upper(f.source_code)
-                      AND active_request.adjustment_flag=CASE f.coordinate
+                     FROM coord_buckets b
+                    GROUP BY b.session_date,b.coordinate
+               ), single_cap_intervals AS (
+                   SELECT capture_id,
+                          adjustment_flag,
+                          eligible_start_session AS start_s,
+                          eligible_end_session AS end_s,
+                          count(DISTINCT upper_source_code)::bigint AS code_cnt
+                     FROM req_base
+                    WHERE eligible_start_session IS NOT NULL
+                      AND eligible_end_session IS NOT NULL
+                    GROUP BY capture_id,adjustment_flag,
+                             eligible_start_session,eligible_end_session
+               ), expected_single AS (
+                   SELECT f.session_date,f.coordinate,
+                          coalesce(sum(ic.code_cnt),0)::bigint
+                              AS expected_symbol_count
+                     FROM fact_counts f
+                     JOIN single_cap_intervals ic
+                       ON f.capture_count=1
+                      AND ic.capture_id=f.source_capture_ids[1]
+                      AND ic.adjustment_flag=CASE f.coordinate
                           WHEN 'RAW_UNADJUSTED' THEN '3' ELSE '2' END
-                      AND active_request.range_end_session<=%s
-                      AND f.session_date BETWEEN active_request.eligible_start_session
-                                             AND active_request.eligible_end_session
+                      AND f.session_date BETWEEN ic.start_s AND ic.end_s
                     GROUP BY f.session_date,f.coordinate
+               ), expected_multi AS (
+                   SELECT f.session_date,f.coordinate,
+                          count(DISTINCT r.upper_source_code)::bigint
+                              AS expected_symbol_count
+                     FROM fact_counts f
+                     JOIN req_base r
+                       ON f.capture_count>1
+                      AND r.capture_id=ANY(f.source_capture_ids)
+                      AND r.adjustment_flag=CASE f.coordinate
+                          WHEN 'RAW_UNADJUSTED' THEN '3' ELSE '2' END
+                      AND f.session_date BETWEEN r.eligible_start_session
+                                             AND r.eligible_end_session
+                    GROUP BY f.session_date,f.coordinate
+               ), expected AS (
+                   SELECT session_date,coordinate,expected_symbol_count
+                     FROM expected_single
+                   UNION ALL
+                   SELECT session_date,coordinate,expected_symbol_count
+                     FROM expected_multi
                )
                 SELECT f.session_date,f.coordinate,f.source_capture_ids,
                        f.capture_count,f.requests_complete,
@@ -821,7 +981,7 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
                   FROM fact_counts f
                   LEFT JOIN expected e USING (session_date,coordinate)
                  ORDER BY f.session_date,f.coordinate""",
-            (cutoff, cutoff, cutoff, cutoff, cutoff, cutoff),
+            (cutoff, cutoff, cutoff),
         )
         coverage_rows = cursor.fetchall()
         cursor.execute(
@@ -1422,6 +1582,13 @@ def read_module_completion_watermarks(
         raise DataJobPgError(
             "DATA_JOB_CUTOFF_REQUIRED", "模块完成水位核验必须绑定研究截止日"
         )
+    req_cache = _WATERMARK_REQUEST_CACHE.get()
+    cache_key = (
+        cutoff,
+        tuple(observation_rule_ids) if observation_rule_ids is not None else None,
+    )
+    if req_cache is not None and cache_key in req_cache:
+        return req_cache[cache_key]
     with source_raw._transaction(config, write=False) as (_connection, cursor, _scope):
         cursor.execute(
             """SELECT DISTINCT ON (
@@ -2106,7 +2273,7 @@ def read_module_completion_watermarks(
                 item["concept_snapshot_id"] or 0,
             )
         )
-    return {
+    result = {
         "completed_sessions_by_module": completed_sessions,
         "latest_completed_by_module": watermarks,
         "completed_units_by_module": completed_units_by_module,
@@ -2115,6 +2282,9 @@ def read_module_completion_watermarks(
         "module_completion_source_captures": latest_captures,
         "module_session_states": module_session_states,
     }
+    if req_cache is not None:
+        req_cache[cache_key] = result
+    return result
 
 
 def _cleanup_scope(
@@ -8908,6 +9078,105 @@ def _formal_t0_forward_member_inputs_in_cursor(
                 progress = progress_rows_by_table[business_table]
                 if int(progress[3]) != actual_count or int(progress[4]) != actual_count:
                     tdx_progress_complete = False
+    tdx_non_pit_only_confirmed = False
+    if not snapshot_ids_by_kind["INDUSTRY"] and not snapshot_ids_by_kind["CONCEPT"]:
+        non_pit_progress_by_table: dict[str, tuple[Any, ...] | None] = {}
+        for business_table in (
+            "stock.tdx_sector_source_snapshots",
+            "stock.tdx_sector_catalog",
+            "stock.tdx_sector_members",
+        ):
+            row = progress_rows_by_table.get(business_table)
+            if (
+                row is None
+                or row[0] is None
+                or row[1] is None
+                or row[2] not in complete_progress_states
+                or row[3] is None
+                or row[4] is None
+                or row[5] != "COMPLETE_NON_PIT_CURRENT_MEMBERSHIP"
+                or row[6] is None
+            ):
+                cursor.execute(
+                    """SELECT p.industry_snapshot_id,p.concept_snapshot_id,p.status,
+                              p.expected_rows,p.verified_rows,p.quality_status,p.completed_at
+                       FROM stock.data_job_progress p
+                       JOIN stock.data_jobs j ON j.job_id=p.job_id
+                       WHERE p.target_session>=%s
+                         AND p.target_session<=%s
+                         AND p.stage_code='SOURCE_SECTOR_MEMBERS'
+                         AND p.business_table=%s
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE')
+                         AND p.completed_at IS NOT NULL
+                         AND p.industry_snapshot_id IS NOT NULL
+                         AND p.concept_snapshot_id IS NOT NULL
+                         AND p.expected_rows IS NOT NULL
+                         AND p.verified_rows IS NOT NULL
+                         AND p.expected_rows=p.verified_rows
+                         AND p.quality_status='COMPLETE_NON_PIT_CURRENT_MEMBERSHIP'
+                       ORDER BY p.target_session ASC,
+                                COALESCE(p.updated_at,j.updated_at) DESC,
+                                p.job_id DESC
+                       LIMIT 1""",
+                    (target_session, cutoff, business_table),
+                )
+                row = cursor.fetchone()
+            non_pit_progress_by_table[business_table] = row
+        non_pit_rows = list(non_pit_progress_by_table.values())
+        if (
+            all(
+                row is not None
+                and row[0] is not None
+                and row[1] is not None
+                and row[2] in complete_progress_states
+                and row[3] is not None
+                and row[4] is not None
+                and row[5] == "COMPLETE_NON_PIT_CURRENT_MEMBERSHIP"
+                and row[6] is not None
+                for row in non_pit_rows
+            )
+            and len({(int(row[0]), int(row[1])) for row in non_pit_rows}) == 1
+        ):
+            np_ind_id, np_con_id = (
+                int(non_pit_rows[0][0]),
+                int(non_pit_rows[0][1]),
+            )
+            np_array = [np_ind_id, np_con_id]
+            cursor.execute(
+                """SELECT snapshot_id,source_kind,clock_quality
+                   FROM stock.tdx_sector_source_snapshots
+                   WHERE snapshot_id=ANY(%s::bigint[])""",
+                (np_array,),
+            )
+            np_meta = {int(r[0]): (str(r[1]), str(r[2])) for r in cursor.fetchall()}
+            if np_ind_id != np_con_id and np_meta == {
+                np_ind_id: ("TDX_TDXHY_CFG", "UNKNOWN"),
+                np_con_id: ("TDX_INFOHARBOR_BLOCK_DAT", "UNKNOWN"),
+            }:
+                np_count_queries = {
+                    "stock.tdx_sector_source_snapshots": (
+                        "SELECT count(*) FROM stock.tdx_sector_source_snapshots "
+                        "WHERE snapshot_id=ANY(%s::bigint[])"
+                    ),
+                    "stock.tdx_sector_catalog": (
+                        "SELECT count(*) FROM stock.tdx_sector_catalog "
+                        "WHERE snapshot_id=ANY(%s::bigint[])"
+                    ),
+                    "stock.tdx_sector_members": (
+                        "SELECT count(*) FROM stock.tdx_sector_members m "
+                        "JOIN stock.tdx_sector_catalog c ON c.id=m.catalog_id "
+                        "WHERE c.snapshot_id=ANY(%s::bigint[])"
+                    ),
+                }
+                counts_match = True
+                for b_tbl, b_query in np_count_queries.items():
+                    cursor.execute(b_query, (np_array,))
+                    actual_cnt = int(cursor.fetchone()[0] or 0)
+                    prog = non_pit_progress_by_table[b_tbl]
+                    if int(prog[3]) != actual_cnt or int(prog[4]) != actual_cnt:
+                        counts_match = False
+                        break
+                tdx_non_pit_only_confirmed = counts_match
     tdx_members_by_board: dict[tuple[str, str], dict[str, dict[str, Any]] | None] = {}
     tdx_member_symbols: dict[tuple[int, str, str], set[str]] = {}
     tdx_bad_membership_keys: set[tuple[int, str, str]] = set()
@@ -9155,6 +9424,7 @@ def _formal_t0_forward_member_inputs_in_cursor(
         "tdx_t0_price_info": t0_price_info,
         "market_members": market_members,
         "tdx_members_by_board": tdx_members_by_board,
+        "tdx_non_pit_only_confirmed": tdx_non_pit_only_confirmed,
         "verified_industry_by_entity": verified_industry_by_entity,
         "m5_evaluation_candidates": m5_eval_by_rule_entity,
         "m5_inputs_complete": m5_eval_inputs_complete,
@@ -10181,6 +10451,99 @@ def read_formal_maturation_work_scope(
                 )
                 if set(benchmark_by_key) != expected_benchmark_keys:
                     benchmark_incomplete.append("BENCHMARK_KEYSET_INCOMPLETE")
+
+                non_pit_no_snapshot_cache: dict[tuple[str, str], bool] = {}
+
+                def _is_confirmed_non_pit_no_t0_snapshot_scope(
+                    scope: tuple[str, str],
+                ) -> bool:
+                    if scope in non_pit_no_snapshot_cache:
+                        return non_pit_no_snapshot_cache[scope]
+                    kind_s, ref_s = scope
+                    if kind_s not in {
+                        "SELF_BASKET",
+                        "PRIMARY_INDUSTRY",
+                        "SUPPORT_CONCEPT",
+                    }:
+                        non_pit_no_snapshot_cache[scope] = False
+                        return False
+                    if kind_s == "SELF_BASKET" and ref_s.startswith(
+                        "ROTATION_EPISODE:"
+                    ):
+                        non_pit_no_snapshot_cache[scope] = False
+                        return False
+                    if kind_s == "SUPPORT_CONCEPT" and ref_s == "UNRESOLVED":
+                        non_pit_no_snapshot_cache[scope] = False
+                        return False
+                    if (
+                        scope in frozen_valid_scopes
+                        or t0_members_map.get(scope)
+                        or benchmark_member_counts.get(t0, {}).get(scope, 0) != 0
+                    ):
+                        non_pit_no_snapshot_cache[scope] = False
+                        return False
+                    pit_flag = True in (unfrozen_scope_pits.get(scope) or {False})
+                    oracle = _get_member_oracle(pit_flag)
+                    if oracle.get("tdx_non_pit_only_confirmed") is not True:
+                        non_pit_no_snapshot_cache[scope] = False
+                        return False
+                    if kind_s == "PRIMARY_INDUSTRY":
+                        exp_m = oracle["tdx_members_by_board"].get(("INDUSTRY", ref_s))
+                    elif kind_s == "SUPPORT_CONCEPT":
+                        exp_m = oracle["tdx_members_by_board"].get(("CONCEPT", ref_s))
+                    else:
+                        exp_m = rotation_member_expected_by_scope_pit.get(
+                            (pit_flag, kind_s, ref_s)
+                        )
+                        if exp_m is None:
+                            b_kind, sep, b_id = ref_s.partition(":")
+                            if sep and b_kind in {"INDUSTRY", "CONCEPT"}:
+                                exp_m = oracle["tdx_members_by_board"].get(
+                                    (b_kind, b_id)
+                                )
+                    if exp_m is not None:
+                        non_pit_no_snapshot_cache[scope] = False
+                        return False
+                    expected_reason = f"{kind_s}_NO_T0_EFFECTIVE_MEMBERSHIP_SNAPSHOT"
+                    scope_rows = [
+                        (h_val, row_val)
+                        for (
+                            _o_id,
+                            h_val,
+                            k_val,
+                            r_val,
+                        ), row_val in benchmark_by_key.items()
+                        if k_val == kind_s and r_val == ref_s
+                    ]
+                    if not scope_rows:
+                        non_pit_no_snapshot_cache[scope] = False
+                        return False
+                    all_honest = True
+                    for h_val, (
+                        ep_val,
+                        mc_val,
+                        q_val,
+                        _cn,
+                        _cd,
+                        rs_val,
+                    ) in scope_rows:
+                        exp_ep = endpoints[h_val]
+                        due_flag = exp_ep is not None and exp_ep <= cutoff
+                        reason_set = {str(x) for x in (rs_val or ())}
+                        if mc_val != 0 or expected_reason not in reason_set:
+                            all_honest = False
+                            break
+                        if due_flag:
+                            if ep_val != exp_ep or q_val != "UNKNOWN":
+                                all_honest = False
+                                break
+                        else:
+                            if ep_val is not None or q_val != "NOT_DUE":
+                                all_honest = False
+                                break
+                    non_pit_no_snapshot_cache[scope] = all_honest
+                    return all_honest
+
                 for (obs_id, horizon, kind, ref), (
                     endpoint,
                     _member_count,
@@ -10195,8 +10558,16 @@ def read_formal_maturation_work_scope(
                     )
                     if is_due and (
                         endpoint != expected_endpoint
-                        or not _forward_output_is_complete(
-                            quality, reasons, benchmark_kind=kind
+                        or (
+                            not _forward_output_is_complete(
+                                quality, reasons, benchmark_kind=kind
+                            )
+                            and not (
+                                quality == "UNKNOWN"
+                                and _is_confirmed_non_pit_no_t0_snapshot_scope(
+                                    (kind, ref)
+                                )
+                            )
                         )
                     ):
                         benchmark_incomplete.append("BENCHMARK_DUE_KEY_NOT_MATURE")
@@ -10335,6 +10706,8 @@ def read_formal_maturation_work_scope(
                     else:
                         expected_members = None
                     if expected_members is None:
+                        if _is_confirmed_non_pit_no_t0_snapshot_scope(scope):
+                            continue
                         member_oracle_complete = False
                         if scope[0] == "MARKET":
                             benchmark_incomplete.append(
@@ -11276,6 +11649,30 @@ def read_formal_cohort_evaluation_keys(
                 (target_session,),
             )
             sector_progress = cursor.fetchone()
+            if sector_progress is None:
+                # 初始化回看历史输出日时，TDX成员快照按研究截止日采集一次并由该日与历史日共用；
+                # 仅回退到同截止日内已完整核验的最近一笔 COMPLETED TDX 进度（仍做成员总数读回核验）。
+                cursor.execute(
+                    """SELECT p.industry_snapshot_id,p.concept_snapshot_id,
+                              p.expected_rows,p.verified_rows,p.completed_at
+                       FROM stock.data_job_progress p
+                       JOIN stock.data_jobs j ON j.job_id=p.job_id
+                       WHERE p.target_session>=%s
+                         AND p.target_session<=%s
+                         AND p.business_table='stock.tdx_sector_members'
+                         AND p.industry_snapshot_id IS NOT NULL
+                         AND p.concept_snapshot_id IS NOT NULL
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE')
+                         AND p.completed_at IS NOT NULL
+                         AND p.expected_rows IS NOT NULL
+                         AND p.verified_rows=p.expected_rows
+                       ORDER BY p.target_session ASC,
+                                COALESCE(p.updated_at,j.updated_at) DESC,
+                                p.job_id DESC
+                       LIMIT 1""",
+                    (target_session, research_cutoff),
+                )
+                sector_progress = cursor.fetchone()
             if sector_progress is not None:
                 industry_id, concept_id, expected_rows, verified_rows, _completed = (
                     sector_progress
@@ -13424,6 +13821,9 @@ def mark_business_reset_progress(
     deleted_rows: int,
 ) -> dict[str, Any]:
     """核验全业务重置后的空表，并记录保留的当前任务状态。"""
+    allowed_tables = {
+        f"stock.{table}" for table in business_reset._business_fact_tables(config)
+    }
     if (
         not isinstance(job_id, UUID)
         or type(target_session) is not date
@@ -13435,11 +13835,7 @@ def mark_business_reset_progress(
         )
         or type(deleted_rows) is not int
         or deleted_rows < 0
-        or not (
-            business_table.startswith("stock.source_")
-            or business_table.startswith("stock.tdx_")
-            or business_table in {"stock.data_jobs", "stock.data_job_progress"}
-        )
+        or business_table not in allowed_tables
     ):
         raise DataJobPgError(
             "DATA_JOB_RESET_PROGRESS_INVALID", "整库重置进度表名、任务键或行数无效"
@@ -14970,3 +15366,151 @@ def read_sector_followup_due_complete(
         )
         counts = {row[0]: int(row[1]) for row in cursor.fetchall()}
     return all(counts.get(day, 0) == pulse_cnt for day in ordered_due)
+
+
+def read_forward_path_due_complete_batch(
+    config: Mapping[str, Any],
+    *,
+    due_horizons_by_session: Mapping[date, Sequence[int]],
+) -> dict[date, bool]:
+    """批量核对多个T0全部已到期期限在source_forward_path_facts中是否均已完整落库。"""
+    result: dict[date, bool] = {}
+    need_check: dict[date, tuple[int, ...]] = {}
+    all_horizons: set[int] = set()
+    for sess, horizons in due_horizons_by_session.items():
+        ordered_h = tuple(int(h) for h in horizons)
+        if not ordered_h:
+            result[sess] = True
+        else:
+            need_check[sess] = ordered_h
+            all_horizons.update(ordered_h)
+    if not need_check:
+        return result
+    sessions_list = sorted(need_check)
+    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
+        _,
+        cursor,
+        _,
+    ):
+        cursor.execute(
+            """SELECT target_session, count(DISTINCT source_symbol)
+               FROM stock.source_pool_seed_day_facts
+               WHERE target_session=ANY(%s::date[])
+                 AND producer_version='SOURCE_POOL_SEED_CORE_PROFILE_R2'
+               GROUP BY target_session""",
+            (sessions_list,),
+        )
+        seed_counts = {row[0]: int(row[1] or 0) for row in cursor.fetchall()}
+        positive_sessions = [
+            sess for sess in sessions_list if seed_counts.get(sess, 0) > 0
+        ]
+        fp_counts: dict[tuple[date, int], int] = {}
+        if positive_sessions:
+            cursor.execute(
+                """SELECT target_session, horizon, count(DISTINCT source_symbol)
+                   FROM stock.source_forward_path_facts
+                   WHERE target_session=ANY(%s::date[])
+                     AND horizon=ANY(%s)
+                   GROUP BY target_session, horizon""",
+                (positive_sessions, sorted(all_horizons)),
+            )
+            fp_counts = {
+                (row[0], int(row[1])): int(row[2] or 0) for row in cursor.fetchall()
+            }
+    for sess, ordered_h in need_check.items():
+        seed_cnt = seed_counts.get(sess, 0)
+        if seed_cnt <= 0:
+            result[sess] = False
+        else:
+            result[sess] = all(
+                fp_counts.get((sess, h), 0) == seed_cnt for h in ordered_h
+            )
+    return result
+
+
+def read_sector_followup_due_complete_batch(
+    config: Mapping[str, Any],
+    *,
+    due_targets_by_t0: Mapping[date, Sequence[date]],
+) -> dict[date, bool]:
+    """批量核对多个T0板块脉冲在全部已到期跟踪目标日是否均已完整落库。"""
+    result: dict[date, bool] = {}
+    need_check: dict[date, tuple[date, ...]] = {}
+    all_due_targets: set[date] = set()
+    for t0_sess, due_targets in due_targets_by_t0.items():
+        ordered_due = tuple(sorted(set(due_targets)))
+        if not ordered_due:
+            result[t0_sess] = True
+        else:
+            need_check[t0_sess] = ordered_due
+            all_due_targets.update(ordered_due)
+    if not need_check:
+        return result
+    t0_list = sorted(need_check)
+    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
+        _,
+        cursor,
+        _,
+    ):
+        cursor.execute(
+            """SELECT DISTINCT ON (p.target_session)
+                      p.target_session, p.expected_rows, p.verified_rows
+               FROM stock.data_job_progress p
+               JOIN stock.data_jobs j ON j.job_id=p.job_id
+               WHERE p.stage_code='SECTOR_PULSE'
+                 AND p.target_session=ANY(%s::date[])
+                 AND p.business_table='stock.source_sector_cross_period_pulse_facts'
+                 AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                 AND p.completed_at IS NOT NULL
+               ORDER BY p.target_session,
+                        COALESCE(p.updated_at, j.updated_at) DESC,
+                        p.job_id DESC""",
+            (t0_list,),
+        )
+        pulse_progress_by_t0 = {row[0]: (row[1], row[2]) for row in cursor.fetchall()}
+        cursor.execute(
+            """SELECT target_session, count(*)
+               FROM stock.source_sector_cross_period_pulse_facts
+               WHERE target_session=ANY(%s::date[])
+               GROUP BY target_session""",
+            (t0_list,),
+        )
+        pulse_cnt_by_t0 = {row[0]: int(row[1] or 0) for row in cursor.fetchall()}
+        active_t0_list = [t0 for t0 in t0_list if pulse_cnt_by_t0.get(t0, 0) > 0]
+        followup_counts: dict[tuple[date, date], int] = {}
+        if active_t0_list and all_due_targets:
+            cursor.execute(
+                """SELECT p.target_session, f.target_session,
+                          count(DISTINCT f.pulse_fact_id)
+                   FROM stock.source_sector_pulse_followup_facts f
+                   JOIN stock.source_sector_cross_period_pulse_facts p
+                     ON p.id=f.pulse_fact_id
+                   WHERE p.target_session=ANY(%s::date[])
+                     AND f.target_session=ANY(%s::date[])
+                   GROUP BY p.target_session, f.target_session""",
+                (active_t0_list, sorted(all_due_targets)),
+            )
+            followup_counts = {
+                (row[0], row[1]): int(row[2] or 0) for row in cursor.fetchall()
+            }
+    for t0_sess, ordered_due in need_check.items():
+        pulse_progress = pulse_progress_by_t0.get(t0_sess)
+        pulse_cnt = pulse_cnt_by_t0.get(t0_sess, 0)
+        if pulse_cnt <= 0:
+            if pulse_progress is None:
+                result[t0_sess] = False
+            else:
+                exp_rows, ver_rows = pulse_progress
+                result[t0_sess] = exp_rows == 0 and ver_rows == 0
+            continue
+        if (
+            pulse_progress is not None
+            and pulse_progress[0] is not None
+            and int(pulse_progress[0]) > pulse_cnt
+        ):
+            result[t0_sess] = False
+            continue
+        result[t0_sess] = all(
+            followup_counts.get((t0_sess, day), 0) == pulse_cnt for day in ordered_due
+        )
+    return result

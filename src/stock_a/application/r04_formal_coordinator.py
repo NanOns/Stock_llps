@@ -1991,7 +1991,7 @@ def run_r04_d2_and_downstream_day(
                 target_session=target_session,
                 research_cutoff=effective_cutoff,
                 source_capture_id=source_capture_id,
-                d1_history_session_count=max(25, len(sessions)),
+                d1_history_session_count=min(max(25, len(pb_sessions)), ordinal + 1),
                 events_by_symbol=merged_dyn_events,
             )
             if merged_dyn_events

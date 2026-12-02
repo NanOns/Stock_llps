@@ -50,7 +50,7 @@ def validate_baostock_primary_policy(value: Any) -> dict[str, Any]:
         or type(budget.get("max_history_session_count")) is not int
         or not 1 <= budget["max_history_session_count"] <= 250
         or type(budget.get("max_retry_attempts")) is not int
-        or not 0 <= budget["max_retry_attempts"] <= 1
+        or not 0 <= budget["max_retry_attempts"] <= 3
         or type(budget.get("retry_backoff_seconds")) is not int
         or not 0 <= budget["retry_backoff_seconds"] <= 10
     ):

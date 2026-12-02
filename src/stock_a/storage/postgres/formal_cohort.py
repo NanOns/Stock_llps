@@ -1540,6 +1540,30 @@ def read_formal_cohort_observation_manifest(
                 (target_session,),
             )
             tdx_progress = cursor.fetchone()
+            if tdx_progress is None:
+                # 初始化回看历史输出日时，TDX成员快照按研究截止日采集一次并由该日与历史日共用；
+                # 仅回退到同截止日内已完整核验的最近一笔 COMPLETED TDX 进度（仍做快照配对与成员总数读回核验）。
+                cursor.execute(
+                    """SELECT p.industry_snapshot_id,p.concept_snapshot_id,
+                              p.expected_rows,p.verified_rows
+                       FROM stock.data_job_progress p
+                       JOIN stock.data_jobs j ON j.job_id=p.job_id
+                       WHERE p.target_session>=%s
+                         AND p.target_session<=%s
+                         AND p.business_table='stock.tdx_sector_members'
+                         AND p.industry_snapshot_id IS NOT NULL
+                         AND p.concept_snapshot_id IS NOT NULL
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE')
+                         AND p.completed_at IS NOT NULL
+                         AND p.expected_rows IS NOT NULL
+                         AND p.verified_rows=p.expected_rows
+                       ORDER BY p.target_session ASC,
+                                COALESCE(p.updated_at,j.updated_at) DESC,
+                                p.job_id DESC
+                       LIMIT 1""",
+                    (target_session, research_cutoff),
+                )
+                tdx_progress = cursor.fetchone()
             if tdx_progress is not None:
                 snapshot_ids = [int(tdx_progress[0]), int(tdx_progress[1])]
                 cursor.execute(

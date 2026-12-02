@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import hashlib
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from datetime import date
@@ -2432,7 +2433,10 @@ def build_data_job_plan(
         t0_status = (
             "NOT_COMPUTED"
             if day.isoformat() in focus_insufficient
-            or sector_pair.get("status") != "AVAILABLE"
+            or (
+                sector_pair.get("status") != "AVAILABLE"
+                and "TDX_SECTOR_MEMBERS" not in selected_source_modules
+            )
             else "NOT_STARTED"
         )
         _unit(
@@ -3513,65 +3517,76 @@ class DataJobCoordinator:
             maturation_check_unavailable = True
             maturation_check_error = f"正式成熟范围检查异常: {error}"
 
-        # 检查 FORWARD_PATH 已存在但有新到期 horizon 的旧日
+        # 批量检查 FORWARD_PATH 与 SECTOR_FOLLOWUP 已存在但有新到期 horizon 的旧日
+        due_horizons_by_day: dict[date, tuple[int, ...]] = {}
+        due_targets_by_day: dict[date, tuple[date, ...]] = {}
         for d in biz_expected_days:
             idx = eligible_pos.get(d.isoformat(), -1)
             due_h = tuple(
                 h for h in (1, 3, 5, 10, 20) if idx >= 0 and idx + h < len(eligible)
             )
             if due_h:
-                try:
-                    fp_complete = data_job_pg.read_forward_path_due_complete(
-                        self.config, target_session=d, due_horizons=due_h
+                due_horizons_by_day[d] = due_h
+                due_targets_by_day[d] = tuple(eligible[idx + h] for h in due_h)
+
+        fp_complete_by_day: dict[date, bool] = {}
+        if due_horizons_by_day:
+            try:
+                fp_complete_by_day = data_job_pg.read_forward_path_due_complete_batch(
+                    self.config, due_horizons_by_session=due_horizons_by_day
+                )
+            except Exception as error:  # noqa: BLE001
+                maturation_check_unavailable = True
+                maturation_check_error = (
+                    maturation_check_error or f"Forward到期检查异常: {error}"
+                )
+                fp_complete_by_day = {d: False for d in due_horizons_by_day}
+
+        sf_complete_by_day: dict[date, bool] = {}
+        if due_targets_by_day:
+            try:
+                sf_complete_by_day = (
+                    data_job_pg.read_sector_followup_due_complete_batch(
+                        self.config, due_targets_by_t0=due_targets_by_day
                     )
-                except Exception as error:  # noqa: BLE001
-                    maturation_check_unavailable = True
-                    maturation_check_error = (
-                        maturation_check_error or f"Forward到期检查异常: {error}"
-                    )
-                    fp_complete = False
-                if not fp_complete:
-                    mature_followup_sessions.add(d.isoformat())
-                    mature_forward_sessions.add(d.isoformat())
-                    module_sessions["FORWARD_PATH"] = sorted(
-                        set(module_sessions.get("FORWARD_PATH", ())) | {d.isoformat()}
-                    )
-                elif d.isoformat() not in biz_missing_from_base:
-                    module_sessions["FORWARD_PATH"] = [
-                        x
-                        for x in module_sessions.get("FORWARD_PATH", ())
-                        if x != d.isoformat()
-                    ]
-                    missing_by_module.get("FORWARD_PATH", set()).discard(d.isoformat())
-                # 同步检查 SECTOR_FOLLOWUP 真实到期目标日
-                due_target_dates = tuple(eligible[idx + h] for h in due_h)
-                try:
-                    sf_complete = data_job_pg.read_sector_followup_due_complete(
-                        self.config,
-                        t0_session=d,
-                        due_target_sessions=due_target_dates,
-                    )
-                except Exception as error:  # noqa: BLE001
-                    maturation_check_unavailable = True
-                    maturation_check_error = (
-                        maturation_check_error or f"板块跟踪到期检查异常: {error}"
-                    )
-                    sf_complete = False
-                if not sf_complete:
-                    mature_followup_sessions.add(d.isoformat())
-                    module_sessions["SECTOR_FOLLOWUP"] = sorted(
-                        set(module_sessions.get("SECTOR_FOLLOWUP", ()))
-                        | {d.isoformat()}
-                    )
-                elif d.isoformat() not in biz_missing_from_base:
-                    module_sessions["SECTOR_FOLLOWUP"] = [
-                        x
-                        for x in module_sessions.get("SECTOR_FOLLOWUP", ())
-                        if x != d.isoformat()
-                    ]
-                    missing_by_module.get("SECTOR_FOLLOWUP", set()).discard(
-                        d.isoformat()
-                    )
+                )
+            except Exception as error:  # noqa: BLE001
+                maturation_check_unavailable = True
+                maturation_check_error = (
+                    maturation_check_error or f"板块跟踪到期检查异常: {error}"
+                )
+                sf_complete_by_day = {d: False for d in due_targets_by_day}
+
+        for d in biz_expected_days:
+            if d not in due_horizons_by_day:
+                continue
+            fp_complete = bool(fp_complete_by_day.get(d, False))
+            if not fp_complete:
+                mature_followup_sessions.add(d.isoformat())
+                mature_forward_sessions.add(d.isoformat())
+                module_sessions["FORWARD_PATH"] = sorted(
+                    set(module_sessions.get("FORWARD_PATH", ())) | {d.isoformat()}
+                )
+            elif d.isoformat() not in biz_missing_from_base:
+                module_sessions["FORWARD_PATH"] = [
+                    x
+                    for x in module_sessions.get("FORWARD_PATH", ())
+                    if x != d.isoformat()
+                ]
+                missing_by_module.get("FORWARD_PATH", set()).discard(d.isoformat())
+            sf_complete = bool(sf_complete_by_day.get(d, False))
+            if not sf_complete:
+                mature_followup_sessions.add(d.isoformat())
+                module_sessions["SECTOR_FOLLOWUP"] = sorted(
+                    set(module_sessions.get("SECTOR_FOLLOWUP", ())) | {d.isoformat()}
+                )
+            elif d.isoformat() not in biz_missing_from_base:
+                module_sessions["SECTOR_FOLLOWUP"] = [
+                    x
+                    for x in module_sessions.get("SECTOR_FOLLOWUP", ())
+                    if x != d.isoformat()
+                ]
+                missing_by_module.get("SECTOR_FOLLOWUP", set()).discard(d.isoformat())
 
         # 当 TDX 需要为 target 刷新或修复时，确保 target 的板块下游模块可联动更新
         if tdx_needed and target.isoformat() in biz_expected_isos:
@@ -3736,6 +3751,10 @@ class DataJobCoordinator:
         }
 
     def capabilities(self) -> dict[str, Any]:
+        with data_job_pg.readonly_watermark_cache():
+            return self._capabilities_impl()
+
+    def _capabilities_impl(self) -> dict[str, Any]:
         coverage = self._coverage()
         source_policy = self.config.get("source_policy", {})
         primary_policy = (
@@ -3894,6 +3913,10 @@ class DataJobCoordinator:
         }
 
     def plan(self, body: Any) -> dict[str, Any]:
+        with data_job_pg.readonly_watermark_cache():
+            return self._plan_impl(body)
+
+    def _plan_impl(self, body: Any) -> dict[str, Any]:
         coverage = self._coverage()
         request = _request_fields(body)
         reset_preflight_required = (
@@ -5930,6 +5953,9 @@ class DataJobCoordinator:
                         job_id=job_id,
                         expected_preflight_fingerprint=expected_input_fingerprint,
                         reset_already_completed=reset_already_completed,
+                        live_progress_callback=execution_plan[
+                            "_live_progress_callback"
+                        ],
                     )
                     prepared_reset_inputs = prepared
                     if not reset_already_completed:
@@ -5959,6 +5985,14 @@ class DataJobCoordinator:
                                 "清理前缺少完整业务事实影响预览。",
                                 status=409,
                             )
+                        self._set_live_progress(
+                            job_id,
+                            {
+                                "stage_code": "BUSINESS_RESET",
+                                "stage_label": f"正在事务清理业务事实表（共 {len(preview.get('affected_tables', ()))} 张）",
+                                "phase": "PERSISTING",
+                            },
+                        )
                         expected_counts = {
                             str(item["table"]): int(item["row_count"])
                             for item in preview.get("affected_tables", ())
@@ -6589,6 +6623,93 @@ def _prepare_reset_resume_inputs_from_persisted_capture(
     }
 
 
+def _identity_reference_complete(identity: Any, target_text: str) -> bool:
+    if not isinstance(identity, Mapping):
+        return False
+    if (
+        identity.get("status") != "RESPONSE_RECEIVED"
+        or identity.get("login_attempted") is not True
+        or identity.get("logout_attempted") is not True
+        or identity.get("logout_error_code") != "0"
+    ):
+        return False
+    calls = identity.get("calls")
+    if not isinstance(calls, Mapping):
+        return False
+    basic = calls.get("stock_basic")
+    daily_lists = calls.get("all_stock")
+    target_list = (
+        daily_lists.get(target_text) if isinstance(daily_lists, Mapping) else None
+    )
+    return (
+        isinstance(basic, Mapping)
+        and basic.get("status") == "RESPONSE_RECEIVED"
+        and basic.get("complete") is True
+        and isinstance(target_list, Mapping)
+        and target_list.get("status") == "RESPONSE_RECEIVED"
+        and target_list.get("complete") is True
+    )
+
+
+def _query_identity_reference_with_retry(
+    query_fn: Any,
+    target_text: str,
+    *,
+    max_retry_attempts: int = 0,
+    retry_backoff_seconds: float = 0.0,
+    live_progress_callback: Any = None,
+    stage_code: str = "SOURCE_BAOSTOCK_UNIVERSE",
+    stage_label: str = "核验 BaoStock 身份与全市场名录",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """按预算对 BaoStock 身份与名录查询执行断连重连重试，并推送实时进度。"""
+    import time
+
+    total_attempts = max(1, int(max_retry_attempts) + 1)
+    backoff = max(0.0, float(retry_backoff_seconds))
+    last_result: dict[str, Any] | None = None
+    last_error: Exception | None = None
+    for attempt in range(total_attempts):
+        if callable(live_progress_callback):
+            attempt_suffix = (
+                f"（第 {attempt + 1}/{total_attempts} 次）"
+                if total_attempts > 1
+                else ""
+            )
+            live_progress_callback(
+                {
+                    "stage_code": stage_code,
+                    "stage_label": f"{stage_label}{attempt_suffix}",
+                    "phase": "FETCHING",
+                    "retry_count": attempt,
+                }
+            )
+        try:
+            result = query_fn((target_text,), **kwargs)
+            last_result = result
+            last_error = None
+        except Exception as error:  # noqa: BLE001 - 外部网络异常在预算内自动重连重试
+            last_error = error
+            result = None
+        if result is not None and _identity_reference_complete(result, target_text):
+            return result
+        if attempt + 1 < total_attempts:
+            if callable(live_progress_callback):
+                live_progress_callback(
+                    {
+                        "stage_code": stage_code,
+                        "stage_label": f"{stage_label}失败，{backoff:g}秒后自动重连重试（第 {attempt + 2}/{total_attempts} 次）",
+                        "phase": "FETCHING",
+                        "retry_count": attempt + 1,
+                    }
+                )
+            if backoff > 0:
+                time.sleep(backoff)
+    if last_error is not None:
+        raise last_error
+    return last_result if isinstance(last_result, dict) else {}
+
+
 def _prepare_reset_source_inputs(
     config: Mapping[str, Any],
     plan: Mapping[str, Any],
@@ -6596,6 +6717,7 @@ def _prepare_reset_source_inputs(
     job_id: UUID,
     expected_preflight_fingerprint: str | None = None,
     reset_already_completed: bool = False,
+    live_progress_callback: Any = None,
 ) -> dict[str, Any]:
     """清理前完成BaoStock双坐标小样本与TDX成员来源预检。"""
     from datetime import datetime
@@ -6712,8 +6834,14 @@ def _prepare_reset_source_inputs(
 
     target_text = sessions[-1].isoformat()
     try:
-        identity = query_identity_reference(
-            (target_text,),
+        identity = _query_identity_reference_with_retry(
+            query_identity_reference,
+            target_text,
+            max_retry_attempts=int(budget["max_retry_attempts"]),
+            retry_backoff_seconds=float(budget["retry_backoff_seconds"]),
+            live_progress_callback=live_progress_callback,
+            stage_code="BUSINESS_RESET",
+            stage_label="清理前核验：BaoStock 身份与全市场名录",
             timeout_seconds=float(budget["query_timeout_seconds"]),
             max_total_seconds=float(budget["max_identity_total_seconds"]),
             config=config,
@@ -7016,6 +7144,14 @@ def _prepare_reset_source_inputs(
             "身份目录后完整RAW/QFQ捕获超出runtime请求预算，尚未清理原业务事实。",
             status=409,
         )
+    if callable(live_progress_callback):
+        live_progress_callback(
+            {
+                "stage_code": "BUSINESS_RESET",
+                "stage_label": "清理前核验：BaoStock 双坐标行情探针",
+                "phase": "FETCHING",
+            }
+        )
     try:
         probe = fetch_baostock_price_window(
             probe_symbols,
@@ -7023,11 +7159,12 @@ def _prepare_reset_source_inputs(
             cutoff=cutoff,
             units=documented_units,
             max_api_calls_per_batch=max_api_calls,
-            max_login_batches=probe_login_batches,
+            max_login_batches=probe_login_batches
+            * (int(budget["max_retry_attempts"]) + 1),
             query_timeout_seconds=float(budget["query_timeout_seconds"]),
             max_history_session_count=int(budget["max_history_session_count"]),
-            max_retry_attempts=0,
-            retry_backoff_seconds=0,
+            max_retry_attempts=int(budget["max_retry_attempts"]),
+            retry_backoff_seconds=float(budget["retry_backoff_seconds"]),
             config=config,
         )
     except BaoStockDailyJobError as error:
@@ -7081,6 +7218,14 @@ def _prepare_reset_source_inputs(
         "full_capture_deferred_until_after_clear": True,
         "source_requests_repeated_after_clear": True,
     }
+    if callable(live_progress_callback):
+        live_progress_callback(
+            {
+                "stage_code": "BUSINESS_RESET",
+                "stage_label": "清理前核验：TDX 行业 / GN 概念成员来源",
+                "phase": "FETCHING",
+            }
+        )
     try:
         remote_config = dict(config)
         remote_policy = dict(source_policy)
@@ -9359,8 +9504,14 @@ def _execute_baostock_source_stage(
             )
     else:
         target_text = sessions[-1].isoformat()
-        identity = query_identity_reference(
-            (target_text,),
+        identity = _query_identity_reference_with_retry(
+            query_identity_reference,
+            target_text,
+            max_retry_attempts=int(budget["max_retry_attempts"]),
+            retry_backoff_seconds=float(budget["retry_backoff_seconds"]),
+            live_progress_callback=plan.get("_live_progress_callback"),
+            stage_code="SOURCE_BAOSTOCK_UNIVERSE",
+            stage_label="BaoStock 证券主资料与逐日名录",
             timeout_seconds=query_timeout,
             max_total_seconds=float(budget["max_identity_total_seconds"]),
             transport=plan.get("_baostock_transport"),
@@ -11917,6 +12068,7 @@ def _execute_shared_production_chain_impl(
                     include_d0=include_d0,
                     include_d1=include_d1,
                     include_static=include_d0,
+                    worker_count=min(8, max(1, os.cpu_count() or 1)),
                     cross_section_universe_capture_id=plan.get(
                         "_universe_source_capture_id"
                     ),

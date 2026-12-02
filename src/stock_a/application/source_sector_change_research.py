@@ -47,6 +47,7 @@ from stock_a.research.entry import ResearchEntryError
 from stock_a.research.core import (
     MarketSessionCalendar,
     calculate_core,
+    calculate_core_ma,
     calculate_core_return,
 )
 from stock_a.research.entry_history.support import _core_observation_from_pg_price_row
@@ -841,9 +842,9 @@ def read_retrospective_rotation(
                 )
                 if long_return.quality == "OBSERVED":
                     ret20 = long_return.value
-                ma20 = calculate_core(
-                    history_window, official_calendar=history_calendar
-                )["core.ma20"]
+                ma20 = calculate_core_ma(
+                    history_window, periods=20, official_calendar=history_calendar
+                )
                 if ma20.quality == "OBSERVED":
                     above_ma20 = current > Fraction(ma20.value)
             bar = history[i] if history is not None and 0 <= i < len(history) else None

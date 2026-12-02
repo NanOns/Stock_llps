@@ -279,7 +279,7 @@ def persist_source_t1_forward_from_saved(
                 price_coordinate="FORWARD_ADJUSTED",
                 cutoff=research_cutoff,
                 offset=offset,
-                limit=1000,
+                limit=5000,
             )
             if page.get("price_coordinate") != "FORWARD_ADJUSTED":
                 raise SourceResearchDayError(
@@ -1808,7 +1808,7 @@ def prepare_dynamic_ma_backfill_facts(
                     price_coordinate="FORWARD_ADJUSTED",
                     cutoff=research_cutoff,
                     offset=offset,
-                    limit=1000,
+                    limit=5000,
                 )
                 for row in page.get("rows", ()):
                     history_rows_by_symbol[row["source_symbol"]].append(row)

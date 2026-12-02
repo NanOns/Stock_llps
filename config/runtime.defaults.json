@@ -45,7 +45,7 @@
         "query_timeout_seconds": 30,
         "max_identity_total_seconds": 120,
         "max_history_session_count": 250,
-        "max_retry_attempts": 0,
+        "max_retry_attempts": 2,
         "retry_backoff_seconds": 2
       }
     }

@@ -996,7 +996,7 @@
               </div>
               <details id="dataInitMaintenance" class="job-maintenance-details">
                 <summary>
-                  高级维护操作（仅针对系统业务数据，保留全部基础数据）
+                  高级维护操作（重算业务数据 / 清空全部业务事实并重新初始化）
                 </summary>
                 <div class="job-controls job-scope-controls">
                   <label>
@@ -1009,12 +1009,15 @@
                         重新计算系统业务数据（仅所选 M
                         日及真实后继，不清理基础数据）
                       </option>
+                      <option value="RESET_ALL_BUSINESS_FACTS">
+                        清空全部业务事实并重新初始化（不可逆，清理前先核验来源）
+                      </option>
                     </select>
                   </label>
                 </div>
                 <p class="muted">
-                  维护操作不会删除 BaoStock 行情、证券资料、参考指数或 TDX
-                  成员快照；整库 RESET 已从普通菜单移除。
+                  “重新计算系统业务数据”不删除基础来源；选择“清空全部业务事实并重新初始化”时，须先点击“检查范围”核对清理表与行数并勾选二次确认，后台将在清理前先验证
+                  BaoStock 与 TDX 来源可用。
                 </p>
               </details>
               <details

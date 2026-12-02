@@ -587,6 +587,32 @@ def calculate_core_return(
     return _return(history, periods)
 
 
+def calculate_core_ma(
+    history: Sequence[CoreObservation],
+    *,
+    periods: int,
+    official_calendar: MarketSessionCalendar,
+) -> FieldValue:
+    """只计算现役Core的指定均线字段，避免全量43字段重复计算。"""
+    if periods not in _MA_PERIODS:
+        raise ContractError("Core均线窗口只接受现役均线周期合同")
+    if not isinstance(official_calendar, MarketSessionCalendar):
+        raise ContractError("Core均线计算必须传入版本化官方市场会话日历")
+    _validate_history(history, official_calendar)
+    latest = history[-1]
+    if latest.state != "ACTUAL":
+        reason = {
+            "UNKNOWN": "CURRENT_SESSION_UNKNOWN",
+            "CONFIRMED_SUSPENSION": "CURRENT_SESSION_SUSPENDED",
+            "PRE_LISTING": "CURRENT_SESSION_PRE_LISTING",
+            "ADJUSTMENT_UNKNOWN": "PRICE_IDENTITY_UNKNOWN",
+            "IDENTITY_UNKNOWN": "SECURITY_IDENTITY_UNKNOWN",
+        }[latest.state]
+        return unknown(reason)
+    rows, reason = _actual_window(history, periods)
+    return _moving_average(rows, reason)
+
+
 def calculate_seed_missing_core(
     history: Sequence[CoreObservation],
     *,

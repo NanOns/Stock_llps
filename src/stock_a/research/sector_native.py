@@ -1283,17 +1283,14 @@ def compute_sector_native_day(
     return results
 
 
-def compute_sector_loo_and_support(
+def prepare_sector_loo_baseline(
     *,
-    target_entity_id: str,
     boards_t: Sequence[Mapping[str, Any]],
     boards_t1: Mapping[Any, Mapping[str, Any]],
     boards_t3: Mapping[Any, Mapping[str, Any]],
-    primary_industry_id: str | None = None,
     board_kind: str | None = None,
-    membership_known: bool = True,
 ) -> dict[str, Any]:
-    """ALG-25 LOO：从所有同类型 peer 剔除目标证券后完整重算并确定算法支持板块。"""
+    """预计算同类型板块的未剔除基线与成员倒排索引，供 LOO 批量等价加速复用。"""
     scoped_t = [
         b for b in boards_t if board_kind is None or str(b["board_kind"]) == board_kind
     ]
@@ -1307,63 +1304,393 @@ def compute_sector_loo_and_support(
         for k, b in boards_t3.items()
         if board_kind is None or str(b["board_kind"]) == board_kind
     }
-    if not scoped_t:
-        return {
-            "target_entity_id": target_entity_id,
-            "primary_industry_id": primary_industry_id,
-            "algorithm_support_board_id": None,
-            "support_status": "UNKNOWN",
-            "reason": (
-                "LOO_MEMBERSHIP_OR_SLOT_UNKNOWN"
-                if not membership_known
-                else "BOARD_KIND_SOURCE_MISSING"
-            ),
-            "candidate_count": 0,
-            "qualified_candidate_count": 0,
-            "loo_boards": [],
-        }
+    t_by_key = {_board_key(b): b for b in scoped_t}
+    t1_by_key = {_board_key(b): b for b in scoped_t1.values()}
+    t3_by_key = {_board_key(b): b for b in scoped_t3.values()}
 
-    reduced_t = []
-    member_keys: set[tuple[str, str]] = set()
-    for b in scoped_t:
-        slots = [s for s in b["members"] if s.entity_id != target_entity_id]
-        if len(slots) != len(b["members"]):
-            member_keys.add(_board_key(b))
-        reduced_t.append({**b, "members": slots})
+    base_prim_t = {
+        k: compute_endpoint_board_primitives(**b) for k, b in t_by_key.items()
+    }
+    base_prim_t3 = {
+        k: compute_endpoint_board_primitives(**b) for k, b in t3_by_key.items()
+    }
 
-    if member_keys:
-        reduced_t1 = {
-            k: {
-                **b,
-                "members": [s for s in b["members"] if s.entity_id != target_entity_id],
-            }
-            for k, b in scoped_t1.items()
-        }
-        reduced_t3 = {
-            k: {
-                **b,
-                "members": [s for s in b["members"] if s.entity_id != target_entity_id],
-            }
-            for k, b in scoped_t3.items()
-        }
-        recomputed = compute_sector_native_day(
-            boards_t=reduced_t,
-            boards_t1=reduced_t1,
-            boards_t3=reduced_t3,
+    entity_to_t_keys: dict[str, set[tuple[str, str]]] = {}
+    for k, b in t_by_key.items():
+        for s in b["members"]:
+            if s.entity_id is not None:
+                entity_to_t_keys.setdefault(str(s.entity_id), set()).add(k)
+
+    entity_to_t1_keys: dict[str, set[tuple[str, str]]] = {}
+    for k, b in t1_by_key.items():
+        for s in b["members"]:
+            if s.entity_id is not None:
+                entity_to_t1_keys.setdefault(str(s.entity_id), set()).add(k)
+
+    entity_to_t3_keys: dict[str, set[tuple[str, str]]] = {}
+    for k, b in t3_by_key.items():
+        for s in b["members"]:
+            if s.entity_id is not None:
+                entity_to_t3_keys.setdefault(str(s.entity_id), set()).add(k)
+
+    all_scoped_endpoints = [*scoped_t, *scoped_t1.values(), *scoped_t3.values()]
+    has_unmapped_slot = any(
+        any(s.entity_id is None for s in b["members"]) for b in all_scoped_endpoints
+    )
+    has_incomplete_membership = any(
+        not b.get("membership_complete", True) for b in all_scoped_endpoints
+    )
+    t1_norm_members = {
+        k: normalize_member_slots(b["members"]) for k, b in t1_by_key.items()
+    }
+
+    return {
+        "board_kind": board_kind,
+        "scoped_t_empty": not scoped_t,
+        "t_by_key": t_by_key,
+        "t1_by_key": t1_by_key,
+        "t3_by_key": t3_by_key,
+        "t1_norm_members": t1_norm_members,
+        "base_prim_t": base_prim_t,
+        "base_prim_t3": base_prim_t3,
+        "entity_to_t_keys": entity_to_t_keys,
+        "entity_to_t1_keys": entity_to_t1_keys,
+        "entity_to_t3_keys": entity_to_t3_keys,
+        "has_unmapped_slot": has_unmapped_slot,
+        "has_incomplete_membership": has_incomplete_membership,
+    }
+
+
+def _compute_native_subset_from_ranked(
+    *,
+    member_keys: set[tuple[str, str]],
+    ranked_t: Mapping[tuple[str, str], Mapping[str, Any]],
+    ranked_t3: Mapping[tuple[str, str], Mapping[str, Any]],
+    t1_by_key: Mapping[tuple[str, str], Mapping[str, Any]],
+    t1_norm_members: Mapping[tuple[str, str], tuple[MemberSlot, ...]],
+    target_entity_id: str,
+    t1_affected_keys: set[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """仅对受影响候选板块计算 Native 衍生字段，与全量 compute_sector_native_day 严格等价。"""
+    results: list[dict[str, Any]] = []
+    for bkey, nt in ranked_t.items():
+        if bkey not in member_keys:
+            continue
+        nt3 = ranked_t3.get(bkey)
+        nt1 = t1_by_key.get(bkey)
+        dq5 = (
+            nt["rs5_pct"] - nt3["rs5_pct"]
+            if nt["rs5_pct"] is not None
+            and nt3 is not None
+            and nt3["rs5_pct"] is not None
+            else None
         )
-        candidates = [
-            {
-                **r,
-                "is_selected_support": False,
-                "breadth_delta3": r.get("breadth_delta3"),
-                "ma20_delta3": r.get("ma20_delta3"),
-                "top1_concentration": r["concentration"].get("top1_concentration"),
+        bd3_info = (
+            _common_member_delta(
+                nt["members"],
+                nt["observations"],
+                nt3["members"],
+                nt3["observations"],
+                "ret1",
+                membership_complete_t=bool(nt.get("membership_complete", True)),
+                membership_complete_u=bool(nt3.get("membership_complete", True)),
+            )
+            if nt3 is not None
+            else {
+                "delta": None,
+                "common_known_count": None,
+                "membership_delta_status": "UNKNOWN",
+                "joined_entity_ids": (),
+                "exited_entity_ids": (),
+                "reason": "PRIOR_T3_MISSING",
             }
-            for r in recomputed
-            if _board_key(r) in member_keys
-        ]
+        )
+        md3_info = (
+            _common_member_delta(
+                nt["members"],
+                nt["observations"],
+                nt3["members"],
+                nt3["observations"],
+                "above_ma20",
+                membership_complete_t=bool(nt.get("membership_complete", True)),
+                membership_complete_u=bool(nt3.get("membership_complete", True)),
+            )
+            if nt3 is not None
+            else {
+                "delta": None,
+                "common_known_count": None,
+                "membership_delta_status": "UNKNOWN",
+                "joined_entity_ids": (),
+                "exited_entity_ids": (),
+                "reason": "PRIOR_T3_MISSING",
+            }
+        )
+        if nt1 is not None:
+            if bkey in t1_affected_keys:
+                t1_members = normalize_member_slots(
+                    [s for s in nt1["members"] if s.entity_id != target_entity_id]
+                )
+            else:
+                t1_members = t1_norm_members[bkey]
+            bd1_info = _common_member_delta(
+                nt["members"],
+                nt["observations"],
+                t1_members,
+                nt1["observations"],
+                "ret1",
+                membership_complete_t=bool(nt.get("membership_complete", True)),
+                membership_complete_u=bool(nt1.get("membership_complete", True)),
+            )
+        else:
+            bd1_info = {
+                "delta": None,
+                "common_known_count": None,
+                "membership_delta_status": "UNKNOWN",
+                "joined_entity_ids": (),
+                "exited_entity_ids": (),
+                "reason": "PRIOR_T1_MISSING",
+            }
+        raw_qual = evaluate_sector_raw_qualification(
+            nt,
+            dq5=dq5,
+            breadth_delta3=bd3_info["delta"],
+            ma20_delta3=md3_info["delta"],
+        )
+        lifecycle = advance_sector_maturity_and_health(
+            raw_qual,
+            dq5=dq5,
+            previous_state=None,
+            previous_session_missing=False,
+            prev_trade_date=None,
+            session_gap=None,
+        )
+        exhaustion = compute_sector_exhaustion_risk(
+            rs20_pct=nt["rs20_pct"],
+            dq5=dq5,
+            breadth_delta3=bd3_info["delta"],
+        )
+        sw_point = _to_fraction(nt["seed_wilson"].get("point_value"))
+        emergence = compute_sector_emergence(
+            dq5=dq5,
+            breadth_delta3=bd3_info["delta"],
+            seed_wilson_point=sw_point,
+        )
+        m_delta_status = (
+            str(bd3_info.get("membership_delta_status", "UNKNOWN"))
+            if nt3 is not None
+            else "UNKNOWN"
+        )
+        joined_count = (
+            len(bd3_info.get("joined_entity_ids", ()))
+            if m_delta_status == "OBSERVED"
+            else None
+        )
+        exited_count = (
+            len(bd3_info.get("exited_entity_ids", ()))
+            if m_delta_status == "OBSERVED"
+            else None
+        )
+        results.append(
+            {
+                **nt,
+                "rs5_pct_t3": nt3["rs5_pct"] if nt3 is not None else None,
+                "dq5": dq5,
+                "breadth_delta1": bd1_info["delta"],
+                "breadth_delta3": bd3_info["delta"],
+                "ma20_delta3": md3_info["delta"],
+                "breadth_delta1_common_count": bd1_info.get("common_known_count"),
+                "breadth_delta3_common_count": bd3_info.get("common_known_count"),
+                "ma20_delta3_common_count": md3_info.get("common_known_count"),
+                "joined_count": joined_count,
+                "exited_count": exited_count,
+                "membership_delta_status": m_delta_status,
+                "prewatch_raw_reason": _join_reasons(raw_qual["prewatch_raw"]),
+                "warm_raw_reason": _join_reasons(raw_qual["warm_raw"]),
+                "confirmed_raw_reason": _join_reasons(raw_qual["confirmed_raw"]),
+                "raw_qualification": raw_qual,
+                "lifecycle": lifecycle,
+                "exhaustion": exhaustion,
+                "exhaustion_reason": exhaustion.get("reason"),
+                "emergence": emergence,
+                "emergence_reason": emergence.get("reason"),
+                "prev_trade_date": None,
+                "session_gap": None,
+                "prev_exhaustion_level": None,
+            }
+        )
+    priority_map = {
+        (p["board_kind"], p["board_id"]): p for p in compute_sector_priority(results)
+    }
+    for row in results:
+        row["priority"] = priority_map[(row["board_kind"], row["board_id"])]
+    return results
+
+
+def compute_sector_loo_and_support(
+    *,
+    target_entity_id: str,
+    boards_t: Sequence[Mapping[str, Any]],
+    boards_t1: Mapping[Any, Mapping[str, Any]],
+    boards_t3: Mapping[Any, Mapping[str, Any]],
+    primary_industry_id: str | None = None,
+    board_kind: str | None = None,
+    membership_known: bool = True,
+    precomputed_baseline: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """ALG-25 LOO：从所有同类型 peer 剔除目标证券后完整重算并确定算法支持板块。"""
+    if precomputed_baseline is not None:
+        if precomputed_baseline["scoped_t_empty"]:
+            return {
+                "target_entity_id": target_entity_id,
+                "primary_industry_id": primary_industry_id,
+                "algorithm_support_board_id": None,
+                "support_status": "UNKNOWN",
+                "reason": (
+                    "LOO_MEMBERSHIP_OR_SLOT_UNKNOWN"
+                    if not membership_known
+                    else "BOARD_KIND_SOURCE_MISSING"
+                ),
+                "candidate_count": 0,
+                "qualified_candidate_count": 0,
+                "loo_boards": [],
+            }
+        member_keys = set(
+            precomputed_baseline["entity_to_t_keys"].get(target_entity_id, ())
+        )
+        if member_keys:
+            prim_t = dict(precomputed_baseline["base_prim_t"])
+            t_by_key = precomputed_baseline["t_by_key"]
+            for k in member_keys:
+                b = t_by_key[k]
+                slots = [s for s in b["members"] if s.entity_id != target_entity_id]
+                prim_t[k] = compute_endpoint_board_primitives(**{**b, "members": slots})
+
+            prim_t3 = dict(precomputed_baseline["base_prim_t3"])
+            t3_by_key = precomputed_baseline["t3_by_key"]
+            t3_affected = precomputed_baseline["entity_to_t3_keys"].get(
+                target_entity_id, ()
+            )
+            for k in t3_affected:
+                b = t3_by_key[k]
+                slots = [s for s in b["members"] if s.entity_id != target_entity_id]
+                prim_t3[k] = compute_endpoint_board_primitives(
+                    **{**b, "members": slots}
+                )
+
+            ranked_t = rank_endpoint_boards(prim_t)
+            ranked_t3 = rank_endpoint_boards(prim_t3)
+            recomputed = _compute_native_subset_from_ranked(
+                member_keys=member_keys,
+                ranked_t=ranked_t,
+                ranked_t3=ranked_t3,
+                t1_by_key=precomputed_baseline["t1_by_key"],
+                t1_norm_members=precomputed_baseline["t1_norm_members"],
+                target_entity_id=target_entity_id,
+                t1_affected_keys=set(
+                    precomputed_baseline["entity_to_t1_keys"].get(target_entity_id, ())
+                ),
+            )
+            candidates = [
+                {
+                    **r,
+                    "is_selected_support": False,
+                    "breadth_delta3": r.get("breadth_delta3"),
+                    "ma20_delta3": r.get("ma20_delta3"),
+                    "top1_concentration": r["concentration"].get("top1_concentration"),
+                }
+                for r in recomputed
+            ]
+        else:
+            candidates = []
+        has_unmapped_slot = bool(precomputed_baseline["has_unmapped_slot"])
+        has_incomplete_membership = bool(
+            precomputed_baseline["has_incomplete_membership"]
+        )
     else:
-        candidates = []
+        scoped_t = [
+            b
+            for b in boards_t
+            if board_kind is None or str(b["board_kind"]) == board_kind
+        ]
+        scoped_t1 = {
+            k: b
+            for k, b in boards_t1.items()
+            if board_kind is None or str(b["board_kind"]) == board_kind
+        }
+        scoped_t3 = {
+            k: b
+            for k, b in boards_t3.items()
+            if board_kind is None or str(b["board_kind"]) == board_kind
+        }
+        if not scoped_t:
+            return {
+                "target_entity_id": target_entity_id,
+                "primary_industry_id": primary_industry_id,
+                "algorithm_support_board_id": None,
+                "support_status": "UNKNOWN",
+                "reason": (
+                    "LOO_MEMBERSHIP_OR_SLOT_UNKNOWN"
+                    if not membership_known
+                    else "BOARD_KIND_SOURCE_MISSING"
+                ),
+                "candidate_count": 0,
+                "qualified_candidate_count": 0,
+                "loo_boards": [],
+            }
+
+        reduced_t = []
+        member_keys = set()
+        for b in scoped_t:
+            slots = [s for s in b["members"] if s.entity_id != target_entity_id]
+            if len(slots) != len(b["members"]):
+                member_keys.add(_board_key(b))
+            reduced_t.append({**b, "members": slots})
+
+        if member_keys:
+            reduced_t1 = {
+                k: {
+                    **b,
+                    "members": [
+                        s for s in b["members"] if s.entity_id != target_entity_id
+                    ],
+                }
+                for k, b in scoped_t1.items()
+            }
+            reduced_t3 = {
+                k: {
+                    **b,
+                    "members": [
+                        s for s in b["members"] if s.entity_id != target_entity_id
+                    ],
+                }
+                for k, b in scoped_t3.items()
+            }
+            recomputed = compute_sector_native_day(
+                boards_t=reduced_t,
+                boards_t1=reduced_t1,
+                boards_t3=reduced_t3,
+            )
+            candidates = [
+                {
+                    **r,
+                    "is_selected_support": False,
+                    "breadth_delta3": r.get("breadth_delta3"),
+                    "ma20_delta3": r.get("ma20_delta3"),
+                    "top1_concentration": r["concentration"].get("top1_concentration"),
+                }
+                for r in recomputed
+                if _board_key(r) in member_keys
+            ]
+        else:
+            candidates = []
+
+        all_scoped_endpoints = [*scoped_t, *scoped_t1.values(), *scoped_t3.values()]
+        has_unmapped_slot = any(
+            any(s.entity_id is None for s in b["members"]) for b in all_scoped_endpoints
+        )
+        has_incomplete_membership = any(
+            not b.get("membership_complete", True) for b in all_scoped_endpoints
+        )
 
     def _qual_bounds(row: Mapping[str, Any]) -> tuple[int, int]:
         rq = row["raw_qualification"]
@@ -1393,13 +1720,6 @@ def compute_sector_loo_and_support(
         if lo == up and lo > 0:
             qualified_candidates.append((lo, c))
 
-    all_scoped_endpoints = [*scoped_t, *scoped_t1.values(), *scoped_t3.values()]
-    has_unmapped_slot = any(
-        any(s.entity_id is None for s in b["members"]) for b in all_scoped_endpoints
-    )
-    has_incomplete_membership = any(
-        not b.get("membership_complete", True) for b in all_scoped_endpoints
-    )
     if not membership_known or has_unmapped_slot or has_incomplete_membership:
         return {
             "target_entity_id": target_entity_id,

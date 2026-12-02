@@ -8,6 +8,9 @@ const STATUS_LABELS = {
   BLOCKED_REQUEST_BUDGET: "受限：超出来源请求预算",
   BLOCKED_INPUT_UNAVAILABLE: "受限：输入配置不可用",
   BLOCKED_SOURCE_CACHE_UNAVAILABLE: "受限：本地来源缓存目录不可用",
+  RESET_PREVIEW_INCOMPLETE: "受限：重置预览不完整",
+  RESET_RESUME_READY: "可恢复重置任务",
+  WAITING_FOR_SOURCE_READER: "受限：来源读取未就绪",
   HISTORY_INSUFFICIENT: "历史会话不足",
   NOT_INITIALIZED: "尚未初始化",
   READY: "可执行",
@@ -143,11 +146,13 @@ function jobScopeSummaryText(job) {
   if (!job) return "—";
   if (job.mode === "INITIALIZE") {
     const opLabel =
-      job.operation === "RECOMPUTE"
-        ? "重算业务"
-        : job.operation === "CLEAR_DERIVED"
-          ? "清除业务"
-          : "初始化/补缺";
+      job.initialization_mode === "RESET_ALL_BUSINESS_FACTS"
+        ? "清空重置并初始化"
+        : job.operation === "RECOMPUTE"
+          ? "重算业务"
+          : job.operation === "CLEAR_DERIVED"
+            ? "清除业务"
+            : "初始化/补缺";
     const mods = Array.isArray(job.selected_modules)
       ? job.selected_modules
       : [];
@@ -219,6 +224,10 @@ export function mountDataJobPages(api) {
       page === "initialize" ? "startDataInit" : "startDataDaily",
     );
     if (btn) btn.disabled = true;
+    if (page === "initialize") {
+      const confirmBox = byId("dataInitResetConfirm");
+      if (confirmBox) confirmBox.checked = false;
+    }
     state.pageState[page].planBody = null;
     state.pageState[page].plan = null;
   }
@@ -263,6 +272,24 @@ export function mountDataJobPages(api) {
     );
     if (!bizParsed.ok) return { error: bizParsed.message };
     const operation = byId("dataInitOperation").value || "FILL_MISSING";
+    if (operation === "RESET_ALL_BUSINESS_FACTS") {
+      if (baseParsed.value <= 0) {
+        return {
+          error: "清空全部业务事实并重新初始化时，基础数据交易日数必须大于 0。",
+        };
+      }
+      const target = byId("dataInitTarget").value || undefined;
+      return {
+        body: {
+          mode: "INITIALIZE",
+          initialization_mode: "RESET_ALL_BUSINESS_FACTS",
+          target_session: target,
+          history_session_count: baseParsed.value,
+          business_output_session_count: bizParsed.value,
+          operation: "FILL_MISSING",
+        },
+      };
+    }
     if (baseParsed.value === 0 && bizParsed.value === 0) {
       return { error: "基础数据与系统业务数据交易日数不能同时为 0。" };
     }
@@ -281,6 +308,32 @@ export function mountDataJobPages(api) {
         operation,
       },
     };
+  }
+
+  function updateStartButtonState(page) {
+    const startBtn = byId(
+      page === "initialize" ? "startDataInit" : "startDataDaily",
+    );
+    if (!startBtn) return;
+    const plan = state.pageState[page].plan;
+    const hasRunning = state.capabilities?.running_job?.status === "RUNNING";
+    if (!plan || !plan.executable || hasRunning || state.startPending) {
+      startBtn.disabled = true;
+      return;
+    }
+    if (
+      page === "initialize" &&
+      plan.initialization_mode === "RESET_ALL_BUSINESS_FACTS"
+    ) {
+      const confirmBox = byId("dataInitResetConfirm");
+      const previewReady =
+        plan.reset_preview?.complete === true &&
+        typeof plan.reset_preview_fingerprint === "string" &&
+        plan.reset_preview_fingerprint.length > 0;
+      startBtn.disabled = !(previewReady && Boolean(confirmBox?.checked));
+      return;
+    }
+    startBtn.disabled = false;
   }
 
   function renderRunningBanner(page, runningJob) {
@@ -501,6 +554,85 @@ export function mountDataJobPages(api) {
       root.append(grid);
     }
 
+    if (plan.reset_preview) {
+      const rp = plan.reset_preview;
+      const box = element("div", null, "job-cleanup-box");
+      const fingerprintShort = rp.reset_preview_fingerprint
+        ? `${String(rp.reset_preview_fingerprint).slice(0, 12)}…`
+        : "缺失";
+      box.append(
+        element(
+          "p",
+          `全库业务事实重置预览：${rp.database_name || "stock_a"}.${rp.schema || "stock"} · 影响表 ${count(rp.affected_tables?.length)} 张 · 预计清理 ${count(rp.affected_rows)} 行 · 校验指纹 ${fingerprintShort}`,
+        ),
+      );
+      if (rp.source_preflight_message) {
+        box.append(element("p", rp.source_preflight_message, "muted"));
+      }
+      if (rp.irreversible_warning) {
+        box.append(element("p", rp.irreversible_warning, "job-error"));
+      }
+      const tables = Array.isArray(rp.affected_tables)
+        ? rp.affected_tables
+        : [];
+      const nonEmptyTables = tables.filter((t) => Number(t.row_count || 0) > 0);
+      if (tables.length) {
+        const tableDetails = document.createElement("details");
+        tableDetails.className = "job-stage";
+        tableDetails.append(
+          element(
+            "summary",
+            `展开待清理表清单（共 ${count(tables.length)} 张表，其中 ${count(nonEmptyTables.length)} 张非空）`,
+          ),
+        );
+        const list = element("ul", null, "job-reasons");
+        for (const item of nonEmptyTables.length ? nonEmptyTables : tables) {
+          list.append(
+            element("li", `${item.table}：${count(item.row_count)} 行`),
+          );
+        }
+        if (nonEmptyTables.length && nonEmptyTables.length < tables.length) {
+          list.append(
+            element(
+              "li",
+              `其余 ${count(tables.length - nonEmptyTables.length)} 张表当前为 0 行`,
+            ),
+          );
+        }
+        tableDetails.append(list);
+        box.append(tableDetails);
+      }
+      if (Array.isArray(rp.retained_objects) && rp.retained_objects.length) {
+        box.append(
+          element("p", `保留不变：${rp.retained_objects.join("；")}`, "muted"),
+        );
+      }
+      if (
+        plan.executable &&
+        rp.complete === true &&
+        plan.reset_preview_fingerprint
+      ) {
+        const confirmLabel = element("label", null, "job-reset-confirm");
+        const checkbox = document.createElement("input");
+        checkbox.id = "dataInitResetConfirm";
+        checkbox.type = "checkbox";
+        checkbox.addEventListener("change", () =>
+          updateStartButtonState("initialize"),
+        );
+        confirmLabel.append(
+          checkbox,
+          element(
+            "span",
+            rp.resume_existing_reset
+              ? "我已确认恢复上次未完成的重置初始化任务（不会再次清空已清理的数据）"
+              : "我已核对上方清理表与行数，确认清空本项目全部业务事实并按所选范围重新初始化",
+          ),
+        );
+        box.append(confirmLabel);
+      }
+      root.append(box);
+    }
+
     if (plan.cleanup_preview) {
       const cp = plan.cleanup_preview;
       const box = element("div", null, "job-cleanup-box");
@@ -527,6 +659,8 @@ export function mountDataJobPages(api) {
         BAOSTOCK_REQUEST_BUDGET_EXCEEDED: "预计来源请求超出当前预算上限。",
         SOURCE_CACHE_UNAVAILABLE:
           "本地原始来源缓存目录未配置或不可写，请先在“来源缓存设置”保存合法本机目录。",
+        RESET_PREVIEW_OR_DATABASE_IDENTITY_INCOMPLETE:
+          "数据库身份或全库重置预览未通过，禁止执行清理。",
       };
       root.append(
         element(
@@ -585,7 +719,11 @@ export function mountDataJobPages(api) {
     if (page === "initialize") {
       const op = byId("dataInitOperation").value;
       startBtn.textContent =
-        op === "RECOMPUTE" ? "重新计算系统业务数据" : "开始初始化 / 补缺";
+        op === "RESET_ALL_BUSINESS_FACTS"
+          ? "确认清空并重新初始化"
+          : op === "RECOMPUTE"
+            ? "重新计算系统业务数据"
+            : "开始初始化 / 补缺";
     } else {
       const lastDaily = state.capabilities?.latest_daily_job;
       const canRetry =
@@ -593,30 +731,47 @@ export function mountDataJobPages(api) {
         ["FAILED", "INTERRUPTED", "INCOMPLETE"].includes(lastDaily.status);
       startBtn.textContent = canRetry ? "继续补缺 / 重试" : "开始日更";
     }
-    const hasRunning = state.capabilities?.running_job?.status === "RUNNING";
-    startBtn.disabled = !plan.executable || hasRunning || state.startPending;
+    updateStartButtonState(page);
   }
 
-  async function loadStageRows(jobId, stageCode, container) {
+  async function loadStageRows(
+    jobId,
+    stageCode,
+    container,
+    { forceRefresh = false } = {},
+  ) {
     const cacheKey = `${jobId}:${stageCode}`;
-    if (state.loadedStageDetails.has(cacheKey)) {
+    if (!forceRefresh && state.loadedStageDetails.has(cacheKey)) {
       renderStageRowsTable(container, state.loadedStageDetails.get(cacheKey));
       return;
     }
-    container.replaceChildren(
-      element("p", "正在从 PostgreSQL 读取该阶段明细…", "muted"),
-    );
+    const prevScroll = container.querySelector(".job-table-scroll")?.scrollTop;
+    if (!forceRefresh || !container.querySelector(".job-progress-table")) {
+      container.replaceChildren(
+        element("p", "正在从 PostgreSQL 读取该阶段明细…", "muted"),
+      );
+    }
     try {
       const res = await api(
         `/api/product/data-jobs?id=${encodeURIComponent(jobId)}&include_progress=1&stage=${encodeURIComponent(stageCode)}`,
       );
       const rows = res.job?.progress || [];
-      state.loadedStageDetails.set(cacheKey, rows);
+      if (rows.length > 0) {
+        state.loadedStageDetails.set(cacheKey, rows);
+      } else {
+        state.loadedStageDetails.delete(cacheKey);
+      }
       renderStageRowsTable(container, rows);
+      if (typeof prevScroll === "number") {
+        const nextScroll = container.querySelector(".job-table-scroll");
+        if (nextScroll) nextScroll.scrollTop = prevScroll;
+      }
     } catch (error) {
-      container.replaceChildren(
-        element("p", `读取阶段明细失败：${error.message}`, "job-error"),
-      );
+      if (!forceRefresh) {
+        container.replaceChildren(
+          element("p", `读取阶段明细失败：${error.message}`, "job-error"),
+        );
+      }
     }
   }
 
@@ -645,16 +800,22 @@ export function mountDataJobPages(api) {
     thead.append(header);
     table.append(thead);
     const tbody = document.createElement("tbody");
+    const rowCountCell = (value) =>
+      value === null || value === undefined ? "—" : count(value);
     for (const row of rows) {
       const tr = document.createElement("tr");
       tr.append(
         element("td", String(row.business_table || "")),
         element("td", row.target_session || "—"),
-        element("td", count(row.expected_rows)),
-        element("td", count(row.verified_rows)),
+        element("td", rowCountCell(row.expected_rows)),
+        element("td", rowCountCell(row.verified_rows)),
         element(
           "td",
-          `${count(row.inserted_rows)} / ${count(row.updated_rows)} / ${count(row.deleted_rows)}`,
+          row.inserted_rows === null &&
+            row.updated_rows === null &&
+            row.deleted_rows === null
+            ? "—"
+            : `${rowCountCell(row.inserted_rows)} / ${rowCountCell(row.updated_rows)} / ${rowCountCell(row.deleted_rows)}`,
         ),
         element("td", row.quality_status || "—"),
         element(
@@ -672,19 +833,37 @@ export function mountDataJobPages(api) {
   }
 
   function renderProgress(root, job, page) {
-    root.replaceChildren();
     if (!job) {
-      root.append(
+      delete root.dataset.renderedJobId;
+      root.replaceChildren(
         element(
           "p",
           page === "initialize"
-            ? "PostgreSQL 中暂无数据初始化任务记录。"
-            : "PostgreSQL 中暂无数据日更任务记录。",
+            ? "当前没有运行中的数据初始化任务。可在下方“最近任务记录”中点击历史条目查看详情。"
+            : "当前没有运行中的数据日更任务。可在下方“最近任务记录”中点击历史条目查看详情。",
           "muted",
         ),
       );
       return;
     }
+    const jobIdStr = String(job.job_id || "");
+    const sameJob =
+      Boolean(jobIdStr) && root.dataset.renderedJobId === jobIdStr;
+    let headerSlot = sameJob
+      ? root.querySelector(":scope > .job-progress-header-slot")
+      : null;
+    let stagesSlot = sameJob
+      ? root.querySelector(":scope > .job-stages-slot")
+      : null;
+    if (!headerSlot || !stagesSlot) {
+      root.replaceChildren();
+      root.dataset.renderedJobId = jobIdStr;
+      headerSlot = element("div", null, "job-progress-header-slot");
+      stagesSlot = element("div", null, "job-stages-slot");
+      root.append(headerSlot, stagesSlot);
+    }
+    headerSlot.replaceChildren();
+
     const counts = job.unit_counts || {
       total: job.planned_units || 0,
       succeeded: job.completed_units || 0,
@@ -733,7 +912,7 @@ export function mountDataJobPages(api) {
     barFill.style.width = `${pct}%`;
     barWrap.append(barFill);
     heading.append(barWrap);
-    root.append(heading);
+    headerSlot.append(heading);
 
     // 实时下载 / 来源缓存 / 当前阶段卡片
     if (job.live_progress) {
@@ -797,12 +976,12 @@ export function mountDataJobPages(api) {
             element("p", `来源复用与网络：${cacheParts.join(" · ")}`),
           );
         }
-        root.append(liveBox);
+        headerSlot.append(liveBox);
       }
     }
 
     if (job.last_error_code || job.last_error_message) {
-      root.append(
+      headerSlot.append(
         element(
           "p",
           `${job.last_error_code || "任务异常"}：${job.last_error_message || "原因未知"}`,
@@ -848,9 +1027,9 @@ export function mountDataJobPages(api) {
           ),
         );
       }
-      if (layerGrid.childNodes.length) root.append(layerGrid);
+      if (layerGrid.childNodes.length) headerSlot.append(layerGrid);
 
-      // 按阶段折叠明细（长明细按需懒加载）
+      // 按阶段折叠明细：同一任务轮询时原地复用 <details>，不折叠用户已打开的阶段
       const inlineRowsByStage = new Map();
       for (const row of job.progress || []) {
         const key = row.stage_code || "UNKNOWN";
@@ -858,9 +1037,19 @@ export function mountDataJobPages(api) {
         inlineRowsByStage.get(key).push(row);
       }
 
+      const existingByStage = new Map();
+      for (const node of stagesSlot.querySelectorAll(
+        ":scope > details.job-stage",
+      )) {
+        if (node.dataset.stageCode) {
+          existingByStage.set(node.dataset.stageCode, node);
+        }
+      }
+      const activeStageCodes = new Set();
+
       for (const stage of stages) {
-        const details = document.createElement("details");
-        details.className = "job-stage";
+        const stageCode = String(stage.stage_code || "");
+        activeStageCodes.add(stageCode);
         const hasIssueOrRunning =
           stage.running > 0 || stage.failed > 0 || stage.incomplete > 0;
         const doneCount = stage.succeeded + stage.not_due;
@@ -870,36 +1059,86 @@ export function mountDataJobPages(api) {
               ? stage.first_session
               : `${stage.first_session} 至 ${stage.last_session}`
             : "";
-        const summaryNode = document.createElement("summary");
-        summaryNode.textContent =
-          `${stage.stage_label || resolveStageLabel(stage.stage_code, state.stageLabels)} · ${doneCount}/${stage.total}` +
+        const summaryText =
+          `${stage.stage_label || resolveStageLabel(stageCode, state.stageLabels)} · ${doneCount}/${stage.total}` +
           (rangeText ? ` · ${rangeText}` : "") +
           (stage.verified_rows
             ? ` · PG读回 ${count(stage.verified_rows)} 行`
             : "") +
           (stage.failed ? ` · 失败 ${stage.failed}` : "") +
           (stage.incomplete ? ` · 未完成 ${stage.incomplete}` : "");
+        const stageSig = `${doneCount}/${stage.total}:${stage.running}:${stage.failed}:${stage.incomplete}:${stage.verified_rows || 0}`;
+        const inlineRows = inlineRowsByStage.get(stageCode);
+
+        const existing = existingByStage.get(stageCode);
+        if (existing) {
+          const summaryNode = existing.querySelector(":scope > summary");
+          if (summaryNode && summaryNode.textContent !== summaryText) {
+            summaryNode.textContent = summaryText;
+          }
+          const sigChanged = existing.dataset.stageSig !== stageSig;
+          existing.dataset.stageSig = stageSig;
+          const bodyWrap = existing.querySelector(":scope > .job-stage-body");
+          if (bodyWrap) {
+            if (inlineRows && inlineRows.length && !job.progress_omitted) {
+              if (sigChanged) {
+                const prevScroll =
+                  bodyWrap.querySelector(".job-table-scroll")?.scrollTop;
+                renderStageRowsTable(bodyWrap, inlineRows);
+                if (typeof prevScroll === "number") {
+                  const nextScroll =
+                    bodyWrap.querySelector(".job-table-scroll");
+                  if (nextScroll) nextScroll.scrollTop = prevScroll;
+                }
+              }
+            } else if (existing.open && sigChanged) {
+              void loadStageRows(job.job_id, stageCode, bodyWrap, {
+                forceRefresh: true,
+              });
+            }
+          }
+          continue;
+        }
+
+        const details = document.createElement("details");
+        details.className = "job-stage";
+        details.dataset.stageCode = stageCode;
+        details.dataset.stageSig = stageSig;
+        const summaryNode = document.createElement("summary");
+        summaryNode.textContent = summaryText;
         details.append(summaryNode);
 
         const bodyWrap = element("div", null, "job-stage-body");
         details.append(bodyWrap);
 
-        const inlineRows = inlineRowsByStage.get(stage.stage_code);
         if (inlineRows && inlineRows.length && !job.progress_omitted) {
           renderStageRowsTable(bodyWrap, inlineRows);
         } else {
           bodyWrap.append(element("p", "展开后按需读取该阶段明细。", "muted"));
-          details.addEventListener("toggle", () => {
-            if (details.open) {
-              void loadStageRows(job.job_id, stage.stage_code, bodyWrap);
-            }
-          });
         }
+        details.addEventListener("toggle", () => {
+          if (details.open) {
+            const hasTable = Boolean(
+              bodyWrap.querySelector(".job-progress-table"),
+            );
+            void loadStageRows(job.job_id, stageCode, bodyWrap, {
+              forceRefresh: !hasTable,
+            });
+          }
+        });
         if (hasIssueOrRunning && inlineRows && inlineRows.length) {
           details.open = true;
         }
-        root.append(details);
+        stagesSlot.append(details);
       }
+
+      for (const [code, node] of existingByStage.entries()) {
+        if (!activeStageCodes.has(code)) {
+          node.remove();
+        }
+      }
+    } else {
+      stagesSlot.replaceChildren();
     }
   }
 
@@ -989,14 +1228,7 @@ export function mountDataJobPages(api) {
         state.capabilities.running_job = result.running_job || null;
       }
       renderRunningBanner(page, result.running_job);
-      const startBtn = byId(
-        page === "initialize" ? "startDataInit" : "startDataDaily",
-      );
-      if (startBtn && ps.plan) {
-        const hasRunning = result.running_job?.status === "RUNNING";
-        startBtn.disabled =
-          !ps.plan.executable || hasRunning || state.startPending;
-      }
+      updateStartButtonState(page);
       renderProgress(
         byId(page === "initialize" ? "dataInitProgress" : "dataDailyProgress"),
         job,
@@ -1008,7 +1240,7 @@ export function mountDataJobPages(api) {
         ).textContent = statusLabel(job.status);
       }
       if (job && job.status === "RUNNING") {
-        schedulePoll(page, String(job.job_id), 1500);
+        schedulePoll(page, String(job.job_id), 2500);
       } else if (isPoll && job && job.status !== "RUNNING") {
         // 终态立即刷新覆盖、预检与历史列表
         state.loadedStageDetails.clear();
@@ -1054,6 +1286,9 @@ export function mountDataJobPages(api) {
     const planRoot = byId(
       page === "initialize" ? "dataInitPlan" : "dataDailyPlan",
     );
+    const planBtn = byId(
+      page === "initialize" ? "planDataInit" : "planDataDaily",
+    );
     if (built.error) {
       invalidateStart(page);
       planRoot.replaceChildren(element("p", built.error, "job-error"));
@@ -1061,6 +1296,14 @@ export function mountDataJobPages(api) {
     }
     const ps = state.pageState[page];
     const reqSeq = ++ps.planSeq;
+    const prevBtnText = planBtn ? planBtn.textContent : "";
+    if (planBtn) {
+      planBtn.disabled = true;
+      planBtn.textContent = "检查中…";
+    }
+    planRoot.replaceChildren(
+      element("p", "正在检查执行范围与 PG 数据覆盖，请稍候…", "muted"),
+    );
     try {
       const result = await api("/api/product/data-jobs/plan", built.body);
       if (state.activePage !== page || ps.planSeq !== reqSeq) return;
@@ -1071,6 +1314,11 @@ export function mountDataJobPages(api) {
       planRoot.replaceChildren(
         element("p", `预检失败：${error.message}`, "job-error"),
       );
+    } finally {
+      if (planBtn && ps.planSeq === reqSeq) {
+        planBtn.disabled = false;
+        planBtn.textContent = prevBtnText || "检查范围";
+      }
     }
   }
 
@@ -1083,33 +1331,63 @@ export function mountDataJobPages(api) {
     const planRoot = byId(
       page === "initialize" ? "dataInitPlan" : "dataDailyPlan",
     );
+    const refreshBtn = byId(
+      page === "initialize" ? "refreshDataInit" : "refreshDataDaily",
+    );
+    const statusBadge = byId(
+      page === "initialize" ? "dataInitStatus" : "dataDailyStatus",
+    );
+    const prevRefreshText = refreshBtn ? refreshBtn.textContent : "";
+    if (refreshBtn) {
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = "刷新中…";
+    }
+    if (statusBadge) statusBadge.textContent = "读取中…";
     planRoot.replaceChildren(
-      element("p", "正在读取 PG 覆盖、任务状态与执行范围…", "muted"),
+      element("p", "正在读取 PG 覆盖、运行授权与执行范围，请稍候…", "muted"),
     );
     try {
       const capabilities = await api("/api/product/data-jobs/capabilities");
       if (state.activePage !== page || ps.loadSeq !== reqSeq) return;
       renderCapabilities(capabilities);
-      const latestForPage =
-        page === "initialize"
-          ? capabilities.latest_initialize_job
-          : capabilities.latest_daily_job;
-      const targetJobId = latestForPage?.job_id
-        ? String(latestForPage.job_id)
-        : null;
-      ps.selectedJobId = targetJobId;
-      await loadJob(targetJobId, page, {
-        includeProgress: false,
-        isPoll: false,
-      });
+      const runningJob = capabilities.running_job;
+      const activeRunningId =
+        runningJob &&
+        runningJob.status === "RUNNING" &&
+        runningJob.mode === modeForPage(page) &&
+        runningJob.job_id
+          ? String(runningJob.job_id)
+          : null;
+      ps.selectedJobId = activeRunningId;
+      if (activeRunningId) {
+        await loadJob(activeRunningId, page, {
+          includeProgress: false,
+          isPoll: false,
+        });
+      } else {
+        renderProgress(
+          byId(
+            page === "initialize" ? "dataInitProgress" : "dataDailyProgress",
+          ),
+          null,
+          page,
+        );
+        if (statusBadge) statusBadge.textContent = statusLabel("NOT_STARTED");
+      }
       if (state.activePage !== page || ps.loadSeq !== reqSeq) return;
       await preview(page);
     } catch (error) {
       if (state.activePage !== page || ps.loadSeq !== reqSeq) return;
+      if (statusBadge) statusBadge.textContent = "读取失败";
       planRoot.replaceChildren(
         element("p", `加载失败：${error.message}`, "job-error"),
       );
       invalidateStart(page);
+    } finally {
+      if (refreshBtn && ps.loadSeq === reqSeq) {
+        refreshBtn.disabled = false;
+        refreshBtn.textContent = prevRefreshText || "刷新";
+      }
     }
   }
 
@@ -1132,8 +1410,40 @@ export function mountDataJobPages(api) {
       if (!ps.plan?.executable) {
         throw new Error("当前预检未通过或无需执行，未启动任务。");
       }
-      const result = await api("/api/product/data-jobs/start", built.body);
+      const startPayload = { ...built.body };
+      if (
+        page === "initialize" &&
+        startPayload.initialization_mode === "RESET_ALL_BUSINESS_FACTS"
+      ) {
+        const confirmBox = byId("dataInitResetConfirm");
+        if (!confirmBox?.checked) {
+          throw new Error("请先勾选全库重置二次确认后再启动任务。");
+        }
+        if (!ps.plan.reset_preview_fingerprint) {
+          throw new Error("缺少有效的重置预览指纹，请先重新点击“检查范围”。");
+        }
+        startPayload.reset_confirmed = true;
+        startPayload.reset_preview_fingerprint =
+          ps.plan.reset_preview_fingerprint;
+      }
+      byId(
+        page === "initialize" ? "dataInitProgress" : "dataDailyProgress",
+      ).replaceChildren(element("p", "正在启动任务并初始化实时进度…", "muted"));
+      byId(
+        page === "initialize" ? "dataInitStatus" : "dataDailyStatus",
+      ).textContent = statusLabel("RUNNING");
+      const result = await api("/api/product/data-jobs/start", startPayload);
       if (result.accepted === false) {
+        renderProgress(
+          byId(
+            page === "initialize" ? "dataInitProgress" : "dataDailyProgress",
+          ),
+          null,
+          page,
+        );
+        byId(
+          page === "initialize" ? "dataInitStatus" : "dataDailyStatus",
+        ).textContent = statusLabel("NOT_STARTED");
         if (result.plan) renderPlan(result.plan, page, built.body);
         return;
       }
@@ -1150,6 +1460,14 @@ export function mountDataJobPages(api) {
       const caps = await api("/api/product/data-jobs/capabilities");
       if (state.activePage === page) renderCapabilities(caps);
     } catch (error) {
+      renderProgress(
+        byId(page === "initialize" ? "dataInitProgress" : "dataDailyProgress"),
+        null,
+        page,
+      );
+      byId(
+        page === "initialize" ? "dataInitStatus" : "dataDailyStatus",
+      ).textContent = statusLabel("NOT_STARTED");
       byId(
         page === "initialize" ? "dataInitPlan" : "dataDailyPlan",
       ).replaceChildren(
@@ -1157,6 +1475,7 @@ export function mountDataJobPages(api) {
       );
     } finally {
       state.startPending = false;
+      updateStartButtonState(page);
     }
   }
 

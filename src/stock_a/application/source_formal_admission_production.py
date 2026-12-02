@@ -372,7 +372,7 @@ def _raw_history_for_candidates(
                 price_coordinate="FORWARD_ADJUSTED",
                 cutoff=research_cutoff,
                 offset=offset,
-                limit=1000,
+                limit=5000,
             )
             if (
                 batch.get("source_capture_id") != source_capture_id

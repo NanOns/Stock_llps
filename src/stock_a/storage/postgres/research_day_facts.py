@@ -948,7 +948,7 @@ def _insert_rows(
     )
     inserted = 0
     # 参数数量有界；每一批仍属于同一个单日事务，完整读回后才提交。
-    batch_size = min(100, 60000 // len(columns))
+    batch_size = min(500, max(1, 60000 // len(columns)))
     for offset in range(0, len(rows), batch_size):
         batch = rows[offset : offset + batch_size]
         values = ", ".join(f"({placeholders})" for _ in batch)
@@ -2734,39 +2734,24 @@ def persist_d1_active_anchors_and_observations_in_cursor(
 
     anchor_id_by_uid: dict[str, int] = {}
     changed_birth_anchor_ids: list[int] = []
+    anchors_to_upsert: list[tuple[Any, ...]] = []
+    anchors_prev_meta_for_upsert: dict[str, tuple[int, date, Any, Any, Any, Any]] = {}
+    seen_upsert_uids: set[str] = set()
     for anc in active_anchors:
+        uid_str = str(anc.anchor_uid)
         l_num, l_den = _ratio_pair(anc.lower)
         u_num, u_den = _ratio_pair(anc.upper)
-        prev_meta = existing_anchor_meta.get(str(anc.anchor_uid))
+        prev_meta = existing_anchor_meta.get(uid_str)
         if prev_meta is not None and prev_meta[1] < target_session:
             # 历史已出生锚在后继日推进时仅保原冻结边界与birth_capture_id，不覆盖
             anchor_id_by_uid[anc.anchor_uid] = prev_meta[0]
             continue
-        cursor.execute(
-            """
-            INSERT INTO stock.source_d1_anchors (
-                anchor_uid, source_symbol, structure_type, relation,
-                created_session, available_from_session, test_from_session,
-                coordinate_id, lower_numerator, lower_denominator,
-                upper_numerator, upper_denominator,
-                source_event_id, source_ref, birth_capture_id
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (anchor_uid) DO UPDATE SET
-                available_from_session = EXCLUDED.available_from_session,
-                test_from_session = EXCLUDED.test_from_session,
-                coordinate_id = EXCLUDED.coordinate_id,
-                lower_numerator = EXCLUDED.lower_numerator,
-                lower_denominator = EXCLUDED.lower_denominator,
-                upper_numerator = EXCLUDED.upper_numerator,
-                upper_denominator = EXCLUDED.upper_denominator,
-                source_event_id = EXCLUDED.source_event_id,
-                source_ref = EXCLUDED.source_ref,
-                birth_capture_id = COALESCE(
-                    stock.source_d1_anchors.birth_capture_id,
-                    EXCLUDED.birth_capture_id
-                )
-            RETURNING id
-            """,
+        if uid_str in seen_upsert_uids:
+            continue
+        seen_upsert_uids.add(uid_str)
+        if prev_meta is not None:
+            anchors_prev_meta_for_upsert[uid_str] = prev_meta
+        anchors_to_upsert.append(
             (
                 anc.anchor_uid,
                 anc.source_symbol,
@@ -2783,17 +2768,55 @@ def persist_d1_active_anchors_and_observations_in_cursor(
                 anc.source_event_id,
                 anc.source_ref,
                 anc.birth_capture_id,
-            ),
+            )
         )
-        aid = int(cursor.fetchone()[0])
-        anchor_id_by_uid[anc.anchor_uid] = aid
-        if prev_meta is not None and (
-            prev_meta[2] != l_num
-            or prev_meta[3] != l_den
-            or prev_meta[4] != u_num
-            or prev_meta[5] != u_den
-        ):
-            changed_birth_anchor_ids.append(aid)
+
+    for offset in range(0, len(anchors_to_upsert), 500):
+        batch = anchors_to_upsert[offset : offset + 500]
+        placeholders = ", ".join(
+            "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            for _ in batch
+        )
+        cursor.execute(
+            f"""
+            INSERT INTO stock.source_d1_anchors (
+                anchor_uid, source_symbol, structure_type, relation,
+                created_session, available_from_session, test_from_session,
+                coordinate_id, lower_numerator, lower_denominator,
+                upper_numerator, upper_denominator,
+                source_event_id, source_ref, birth_capture_id
+            ) VALUES {placeholders}
+            ON CONFLICT (anchor_uid) DO UPDATE SET
+                available_from_session = EXCLUDED.available_from_session,
+                test_from_session = EXCLUDED.test_from_session,
+                coordinate_id = EXCLUDED.coordinate_id,
+                lower_numerator = EXCLUDED.lower_numerator,
+                lower_denominator = EXCLUDED.lower_denominator,
+                upper_numerator = EXCLUDED.upper_numerator,
+                upper_denominator = EXCLUDED.upper_denominator,
+                source_event_id = EXCLUDED.source_event_id,
+                source_ref = EXCLUDED.source_ref,
+                birth_capture_id = COALESCE(
+                    stock.source_d1_anchors.birth_capture_id,
+                    EXCLUDED.birth_capture_id
+                )
+            RETURNING anchor_uid, id, lower_numerator, lower_denominator,
+                      upper_numerator, upper_denominator
+            """,
+            tuple(v for row in batch for v in row),
+        )
+        for r_uid, r_id, r_l_num, r_l_den, r_u_num, r_u_den in cursor.fetchall():
+            uid_key = str(r_uid)
+            aid = int(r_id)
+            anchor_id_by_uid[uid_key] = aid
+            prev_meta = anchors_prev_meta_for_upsert.get(uid_key)
+            if prev_meta is not None and (
+                prev_meta[2] != r_l_num
+                or prev_meta[3] != r_l_den
+                or prev_meta[4] != r_u_num
+                or prev_meta[5] != r_u_den
+            ):
+                changed_birth_anchor_ids.append(aid)
 
     if changed_birth_anchor_ids:
         cursor.execute(
@@ -2820,7 +2843,7 @@ def persist_d1_active_anchors_and_observations_in_cursor(
         for uid, aid in cursor.fetchall():
             anchor_id_by_uid[uid] = int(aid)
 
-    obs_inserted = 0
+    obs_rows_by_key: dict[int, tuple[Any, ...]] = {}
     for obs in active_observations:
         aid = anchor_id_by_uid.get(obs.anchor_uid)
         if aid is None:
@@ -2831,8 +2854,46 @@ def persist_d1_active_anchors_and_observations_in_cursor(
         r3_num, r3_den = _retention_pair(
             obs.impulse_retention_3_numerator, obs.impulse_retention_3_denominator
         )
+        obs_rows_by_key[aid] = (
+            aid,
+            obs.anchor_uid,
+            target_session,
+            obs.source_symbol,
+            obs.structure_type,
+            obs.observation_status,
+            obs.state,
+            obs.quality,
+            obs.acceptance,
+            obs.freshness,
+            int(obs.breach_streak),
+            int(obs.acceptance_streak),
+            int(obs.test_count),
+            int(obs.separated_sessions),
+            bool(obs.retest_qualified),
+            bool(obs.is_active),
+            obs.reason,
+            obs.comparability_status,
+            obs.observation_capture_id,
+            r1_num,
+            r1_den,
+            obs.impulse_retention_1_quality,
+            obs.impulse_retention_1_reason,
+            r3_num,
+            r3_den,
+            obs.impulse_retention_3_quality,
+            obs.impulse_retention_3_reason,
+        )
+    obs_rows = list(obs_rows_by_key.values())
+    obs_inserted = 0
+    obs_row_tpl = (
+        "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+        "%s, %s, %s, %s, %s, %s, %s, %s)"
+    )
+    for offset in range(0, len(obs_rows), 500):
+        batch = obs_rows[offset : offset + 500]
+        placeholders = ", ".join(obs_row_tpl for _ in batch)
         cursor.execute(
-            """
+            f"""
             INSERT INTO stock.source_d1_anchor_day_observations (
                 anchor_id, anchor_uid, target_session, source_symbol, structure_type,
                 observation_status, state, quality, acceptance, freshness,
@@ -2843,10 +2904,7 @@ def persist_d1_active_anchors_and_observations_in_cursor(
                 impulse_retention_1_quality, impulse_retention_1_reason,
                 impulse_retention_3_numerator, impulse_retention_3_denominator,
                 impulse_retention_3_quality, impulse_retention_3_reason
-            ) VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s, %s, %s
-            )
+            ) VALUES {placeholders}
             ON CONFLICT (anchor_id, target_session) DO UPDATE SET
                 observation_status = EXCLUDED.observation_status,
                 state = EXCLUDED.state,
@@ -2871,35 +2929,7 @@ def persist_d1_active_anchors_and_observations_in_cursor(
                 impulse_retention_3_quality = EXCLUDED.impulse_retention_3_quality,
                 impulse_retention_3_reason = EXCLUDED.impulse_retention_3_reason
             """,
-            (
-                aid,
-                obs.anchor_uid,
-                target_session,
-                obs.source_symbol,
-                obs.structure_type,
-                obs.observation_status,
-                obs.state,
-                obs.quality,
-                obs.acceptance,
-                obs.freshness,
-                int(obs.breach_streak),
-                int(obs.acceptance_streak),
-                int(obs.test_count),
-                int(obs.separated_sessions),
-                bool(obs.retest_qualified),
-                bool(obs.is_active),
-                obs.reason,
-                obs.comparability_status,
-                obs.observation_capture_id,
-                r1_num,
-                r1_den,
-                obs.impulse_retention_1_quality,
-                obs.impulse_retention_1_reason,
-                r3_num,
-                r3_den,
-                obs.impulse_retention_3_quality,
-                obs.impulse_retention_3_reason,
-            ),
+            tuple(v for row in batch for v in row),
         )
         obs_inserted += cursor.rowcount
     kept_uids = sorted({str(obs.anchor_uid) for obs in active_observations})

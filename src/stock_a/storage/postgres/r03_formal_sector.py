@@ -1423,7 +1423,7 @@ def write_r03_overlap_results(
     native_rows: Sequence[Mapping[str, Any]],
     allow_revision: bool = False,
 ) -> dict[str, int]:
-    """幂等写入单日 Overlap 主题簇、代表及每个合格板块的 unique_share 与摘要标记（单一有效业务键替换）。"""
+    """幂等写入单日 Overlap 主题簇、代表及每个合格板块的 unique_share 与摘要标记（单一有效业务键批量替换）。"""
     clusters = overlap["clusters"]
     unique_shares = overlap["unique_shares"]
     overview_selected = overlap["overview_selected"]
@@ -1435,12 +1435,30 @@ def write_r03_overlap_results(
 
     c_ins = c_upd = c_skip = 0
     b_ins = b_upd = b_skip = 0
-    with source_raw._transaction(config, write=True, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
         _conn,
         cur,
         _,
     ):
+        # 1. 批量读取并比对 r03_sector_overlap_clusters
+        cur.execute(
+            """
+            SELECT id, board_kind, cluster_id, cluster_status, member_board_ids,
+                   parent_cluster_ids, representative_board_id, representative_status,
+                   cluster_reason, representative_reason, unknown_edge_count
+            FROM stock.r03_sector_overlap_clusters
+            WHERE trade_date=%s
+            """,
+            (trade_date,),
+        )
+        existing_clusters: dict[tuple[str, str], tuple[int, tuple[Any, ...]]] = {
+            (str(r[1]), str(r[2])): (int(r[0]), r[3:]) for r in cur.fetchall()
+        }
+        clusters_to_upsert: list[tuple[Any, ...]] = []
+        current_cluster_keys: set[tuple[str, str]] = set()
         for c in clusters:
+            ckey = (str(c["board_kind"]), str(c["cluster_id"]))
+            current_cluster_keys.add(ckey)
             vals = (
                 c["cluster_status"],
                 list(c["member_board_ids"]),
@@ -1451,19 +1469,9 @@ def write_r03_overlap_results(
                 c.get("representative_reason"),
                 int(c.get("unknown_edge_count", 0) or 0),
             )
-            cur.execute(
-                """
-                SELECT cluster_status, member_board_ids, parent_cluster_ids,
-                       representative_board_id, representative_status,
-                       cluster_reason, representative_reason, unknown_edge_count
-                FROM stock.r03_sector_overlap_clusters
-                WHERE trade_date=%s AND board_kind=%s AND cluster_id=%s
-                """,
-                (trade_date, c["board_kind"], c["cluster_id"]),
-            )
-            existing = cur.fetchone()
-            if existing is not None:
-                if existing == vals:
+            ex = existing_clusters.get(ckey)
+            if ex is not None:
+                if ex[1] == vals:
                     c_skip += 1
                     continue
                 if not allow_revision:
@@ -1471,13 +1479,25 @@ def write_r03_overlap_results(
                         "R03_OVERLAP_KEY_CONTENT_CONFLICT",
                         f"Overlap簇({trade_date}, {c['cluster_id']})已存在不同内容。",
                     )
+                c_upd += 1
+            else:
+                c_ins += 1
+            clusters_to_upsert.append(
+                (trade_date, c["board_kind"], c["cluster_id"]) + vals
+            )
+
+        for offset in range(0, len(clusters_to_upsert), 500):
+            batch = clusters_to_upsert[offset : offset + 500]
+            placeholders = ", ".join(
+                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)" for _ in batch
+            )
             cur.execute(
-                """
+                f"""
                 INSERT INTO stock.r03_sector_overlap_clusters (
                     trade_date, board_kind, cluster_id, cluster_status, member_board_ids,
                     parent_cluster_ids, representative_board_id, representative_status,
                     cluster_reason, representative_reason, unknown_edge_count
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES {placeholders}
                 ON CONFLICT (trade_date, board_kind, cluster_id) DO UPDATE SET
                     cluster_status=EXCLUDED.cluster_status,
                     member_board_ids=EXCLUDED.member_board_ids,
@@ -1489,13 +1509,34 @@ def write_r03_overlap_results(
                     unknown_edge_count=EXCLUDED.unknown_edge_count,
                     recorded_at=now()
                 """,
-                (trade_date, c["board_kind"], c["cluster_id"]) + vals,
+                tuple(v for row in batch for v in row),
             )
-            if existing is not None:
-                c_upd += 1
-            else:
-                c_ins += 1
+        if allow_revision:
+            stale_cluster_ids = [
+                row_id
+                for ckey, (row_id, _) in existing_clusters.items()
+                if ckey not in current_cluster_keys
+            ]
+            if stale_cluster_ids:
+                cur.execute(
+                    "DELETE FROM stock.r03_sector_overlap_clusters WHERE id = ANY(%s::bigint[])",
+                    (stale_cluster_ids,),
+                )
 
+        # 2. 批量读取并比对 r03_sector_overlap_board_facts
+        cur.execute(
+            """
+            SELECT id, board_kind, board_id, unique_share_status, unique_share,
+                   cluster_id, in_overview_summary, reason_code
+            FROM stock.r03_sector_overlap_board_facts
+            WHERE trade_date=%s
+            """,
+            (trade_date,),
+        )
+        existing_boards: dict[tuple[str, str], tuple[int, tuple[Any, ...]]] = {
+            (str(r[1]), str(r[2])): (int(r[0]), r[3:]) for r in cur.fetchall()
+        }
+        boards_to_upsert: list[tuple[Any, ...]] = []
         current_board_keys: set[tuple[str, str]] = set()
         for nr in native_rows:
             bk = str(nr["board_kind"])
@@ -1520,22 +1561,13 @@ def write_r03_overlap_results(
                 bid in overview_selected.get(bk, []),
                 us.get("reason"),
             )
-            cur.execute(
-                """
-                SELECT unique_share_status, unique_share, cluster_id,
-                       in_overview_summary, reason_code
-                FROM stock.r03_sector_overlap_board_facts
-                WHERE trade_date=%s AND board_kind=%s AND board_id=%s
-                """,
-                (trade_date, bk, bid),
-            )
-            existing_b = cur.fetchone()
-            if existing_b is not None:
+            ex_b = existing_boards.get((bk, bid))
+            if ex_b is not None:
                 same_b = all(
                     _dec_eq(e, v)
                     if isinstance(v, Decimal) or isinstance(e, Decimal)
                     else e == v
-                    for e, v in zip(existing_b, vals_b, strict=True)
+                    for e, v in zip(ex_b[1], vals_b, strict=True)
                 )
                 if same_b:
                     b_skip += 1
@@ -1545,12 +1577,20 @@ def write_r03_overlap_results(
                         "R03_OVERLAP_BOARD_CONFLICT",
                         f"Overlap板块({trade_date}, {bk}, {bid})已存在不同内容。",
                     )
+                b_upd += 1
+            else:
+                b_ins += 1
+            boards_to_upsert.append((trade_date, bk, bid) + vals_b)
+
+        for offset in range(0, len(boards_to_upsert), 500):
+            batch = boards_to_upsert[offset : offset + 500]
+            placeholders = ", ".join("(%s, %s, %s, %s, %s, %s, %s, %s)" for _ in batch)
             cur.execute(
-                """
+                f"""
                 INSERT INTO stock.r03_sector_overlap_board_facts (
                     trade_date, board_kind, board_id, unique_share_status, unique_share,
                     cluster_id, in_overview_summary, reason_code
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES {placeholders}
                 ON CONFLICT (trade_date, board_kind, board_id) DO UPDATE SET
                     unique_share_status=EXCLUDED.unique_share_status,
                     unique_share=EXCLUDED.unique_share,
@@ -1559,78 +1599,52 @@ def write_r03_overlap_results(
                     reason_code=EXCLUDED.reason_code,
                     recorded_at=now()
                 """,
-                (trade_date, bk, bid) + vals_b,
+                tuple(v for row in batch for v in row),
             )
-            if existing_b is not None:
-                b_upd += 1
-            else:
-                b_ins += 1
         if allow_revision:
-            current_cluster_keys = {
-                (str(c["board_kind"]), str(c["cluster_id"])) for c in clusters
-            }
-            cur.execute(
-                """
-                SELECT board_kind, cluster_id
-                FROM stock.r03_sector_overlap_clusters
-                WHERE trade_date=%s
-                """,
-                (trade_date,),
-            )
-            for old_bk, old_cid in cur.fetchall():
-                if (str(old_bk), str(old_cid)) not in current_cluster_keys:
-                    cur.execute(
-                        """
-                        DELETE FROM stock.r03_sector_overlap_clusters
-                        WHERE trade_date=%s AND board_kind=%s AND cluster_id=%s
-                        """,
-                        (trade_date, old_bk, old_cid),
-                    )
-        # 幂等写入 Overlap 板块对 Jaccard 边事实（修订时清理过期旧边）
+            stale_board_ids = [
+                row_id
+                for bkey, (row_id, _) in existing_boards.items()
+                if bkey not in current_board_keys
+            ]
+            if stale_board_ids:
+                cur.execute(
+                    "DELETE FROM stock.r03_sector_overlap_board_facts WHERE id = ANY(%s::bigint[])",
+                    (stale_board_ids,),
+                )
+
+        # 3. 批量读取并比对 r03_sector_overlap_pair_facts（4万+行，消除逐行SELECT/INSERT）
         pair_rows = overlap.get("pairs", ())
-        current_pair_keys = {
-            (str(p["board_kind"]), str(p["board_id_a"]), str(p["board_id_b"]))
-            for p in pair_rows
+        cur.execute(
+            """
+            SELECT id, board_kind, board_id_a, board_id_b,
+                   jaccard_status, jaccard_value, reason_code
+            FROM stock.r03_sector_overlap_pair_facts
+            WHERE trade_date=%s
+            """,
+            (trade_date,),
+        )
+        existing_pairs: dict[tuple[str, str, str], tuple[int, tuple[Any, ...]]] = {
+            (str(r[1]), str(r[2]), str(r[3])): (int(r[0]), r[4:])
+            for r in cur.fetchall()
         }
-        if allow_revision:
-            cur.execute(
-                """
-                SELECT board_kind, board_id_a, board_id_b
-                FROM stock.r03_sector_overlap_pair_facts
-                WHERE trade_date=%s
-                """,
-                (trade_date,),
-            )
-            for old_bk, old_a, old_b in cur.fetchall():
-                if (str(old_bk), str(old_a), str(old_b)) not in current_pair_keys:
-                    cur.execute(
-                        """
-                        DELETE FROM stock.r03_sector_overlap_pair_facts
-                        WHERE trade_date=%s AND board_kind=%s AND board_id_a=%s AND board_id_b=%s
-                        """,
-                        (trade_date, old_bk, old_a, old_b),
-                    )
+        current_pair_keys: set[tuple[str, str, str]] = set()
+        pairs_to_upsert: list[tuple[Any, ...]] = []
         for pr in pair_rows:
+            pkey = (str(pr["board_kind"]), str(pr["board_id_a"]), str(pr["board_id_b"]))
+            current_pair_keys.add(pkey)
             p_vals = (
                 str(pr["jaccard_status"]),
                 _num(pr.get("jaccard_value")),
                 pr.get("reason"),
             )
-            cur.execute(
-                """
-                SELECT jaccard_status, jaccard_value, reason_code
-                FROM stock.r03_sector_overlap_pair_facts
-                WHERE trade_date=%s AND board_kind=%s AND board_id_a=%s AND board_id_b=%s
-                """,
-                (trade_date, pr["board_kind"], pr["board_id_a"], pr["board_id_b"]),
-            )
-            ex_p = cur.fetchone()
+            ex_p = existing_pairs.get(pkey)
             if ex_p is not None:
                 same_p = all(
                     _dec_eq(e, v)
                     if isinstance(v, Decimal) or isinstance(e, Decimal)
                     else e == v
-                    for e, v in zip(ex_p, p_vals, strict=True)
+                    for e, v in zip(ex_p[1], p_vals, strict=True)
                 )
                 if same_p:
                     continue
@@ -1639,35 +1653,36 @@ def write_r03_overlap_results(
                         "R03_OVERLAP_PAIR_CONFLICT",
                         f"Overlap边({trade_date}, {pr['board_kind']}, {pr['board_id_a']}, {pr['board_id_b']})已存在不同内容。",
                     )
+            pairs_to_upsert.append((trade_date, pkey[0], pkey[1], pkey[2]) + p_vals)
+
+        if allow_revision:
+            stale_pair_ids = [
+                row_id
+                for pkey, (row_id, _) in existing_pairs.items()
+                if pkey not in current_pair_keys
+            ]
+            if stale_pair_ids:
+                cur.execute(
+                    "DELETE FROM stock.r03_sector_overlap_pair_facts WHERE id = ANY(%s::bigint[])",
+                    (stale_pair_ids,),
+                )
+        for offset in range(0, len(pairs_to_upsert), 1000):
+            batch = pairs_to_upsert[offset : offset + 1000]
+            placeholders = ", ".join("(%s, %s, %s, %s, %s, %s, %s)" for _ in batch)
             cur.execute(
-                """
+                f"""
                 INSERT INTO stock.r03_sector_overlap_pair_facts (
                     trade_date, board_kind, board_id_a, board_id_b,
                     jaccard_status, jaccard_value, reason_code
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ) VALUES {placeholders}
                 ON CONFLICT (trade_date, board_kind, board_id_a, board_id_b) DO UPDATE SET
                     jaccard_status=EXCLUDED.jaccard_status,
                     jaccard_value=EXCLUDED.jaccard_value,
                     reason_code=EXCLUDED.reason_code,
                     recorded_at=now()
                 """,
-                (trade_date, pr["board_kind"], pr["board_id_a"], pr["board_id_b"])
-                + p_vals,
+                tuple(v for row in batch for v in row),
             )
-        if allow_revision:
-            cur.execute(
-                """SELECT board_kind, board_id
-                   FROM stock.r03_sector_overlap_board_facts
-                   WHERE trade_date=%s""",
-                (trade_date,),
-            )
-            for bk, bid in cur.fetchall():
-                if (str(bk), str(bid)) not in current_board_keys:
-                    cur.execute(
-                        """DELETE FROM stock.r03_sector_overlap_board_facts
-                           WHERE trade_date=%s AND board_kind=%s AND board_id=%s""",
-                        (trade_date, str(bk), str(bid)),
-                    )
     return {
         "clusters_inserted": c_ins,
         "clusters_updated": c_upd,
@@ -1845,27 +1860,70 @@ def write_r03_loo_day_batch(
     targets_and_results: Sequence[tuple[str, Mapping[str, Any]]],
     allow_revision: bool = False,
 ) -> dict[str, int]:
-    """在单事务中原子写入当日全部 LOO 目标支持事实及候选明细，任一目标失败整日回滚不暴露部分分区。"""
+    """在单事务中批量原子写入当日全部 LOO 目标支持事实及候选明细，消除 N+1 逐行 SQL。"""
     inserted = updated = skipped = 0
     with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
         _conn,
         cur,
         _,
     ):
-        if allow_revision:
+        # 1. 一次性读取当日全部既有 LOO support 与 candidate
+        cur.execute(
+            """
+            SELECT id, board_kind, target_entity_id, primary_industry_id,
+                   algorithm_support_board_id, support_status, reason_code,
+                   candidate_count, qualified_candidate_count, matches_primary_industry
+            FROM stock.r03_sector_loo_support_facts
+            WHERE trade_date=%s
+            """,
+            (trade_date,),
+        )
+        existing_supports: dict[tuple[str, str], tuple[int, tuple[Any, ...]]] = {
+            (str(r[1]), str(r[2])): (int(r[0]), r[3:]) for r in cur.fetchall()
+        }
+        existing_cands_by_id: dict[int, list[tuple[Any, ...]]] = {}
+        if existing_supports:
+            all_existing_ids = [row_id for row_id, _ in existing_supports.values()]
+            cur.execute(
+                """
+                SELECT loo_fact_id, board_id, safety_state, prewatch_raw_state,
+                       warm_raw_state, confirmed_raw_state, emergence_level,
+                       seed_wilson_point, rs5_pct, dq5, reason_code,
+                       is_selected_support, breadth_delta3, ma20_delta3, top1_concentration
+                FROM stock.r03_sector_loo_candidate_facts
+                WHERE loo_fact_id = ANY(%s::bigint[])
+                ORDER BY loo_fact_id, board_id
+                """,
+                (all_existing_ids,),
+            )
+            for r in cur.fetchall():
+                existing_cands_by_id.setdefault(int(r[0]), []).append(
+                    (
+                        str(r[1]),
+                        str(r[2]),
+                        str(r[3]),
+                        str(r[4]),
+                        str(r[5]),
+                        str(r[6]) if r[6] is not None else None,
+                        _num(r[7]),
+                        _num(r[8]),
+                        _num(r[9]),
+                        str(r[10]) if r[10] is not None else None,
+                        bool(r[11]),
+                        _num(r[12]),
+                        _num(r[13]),
+                        _num(r[14]),
+                    )
+                )
+
+        if allow_revision and existing_supports:
             incoming_loo_keys = {
                 (str(bk), str(lr["target_entity_id"])) for bk, lr in targets_and_results
             }
-            cur.execute(
-                """SELECT id, board_kind, target_entity_id
-                   FROM stock.r03_sector_loo_support_facts
-                   WHERE trade_date=%s""",
-                (trade_date,),
-            )
             stale_loo_ids = [
-                int(fid)
-                for fid, bk, teid in cur.fetchall()
-                if (str(bk), str(teid)) not in incoming_loo_keys
+                row_id
+                for key, (row_id, _) in existing_supports.items()
+                if key not in incoming_loo_keys
             ]
             if stale_loo_ids:
                 cur.execute(
@@ -1878,17 +1936,177 @@ def write_r03_loo_day_batch(
                        WHERE id=ANY(%s::bigint[])""",
                     (stale_loo_ids,),
                 )
+
+        supports_to_upsert: list[tuple[Any, ...]] = []
+        cands_by_target_key: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
+        updated_existing_ids: list[int] = []
+
         for bk, loo_result in targets_and_results:
-            res = _write_r03_loo_support_in_cursor(
-                cur,
-                trade_date=trade_date,
-                board_kind=bk,
-                loo_result=loo_result,
-                allow_revision=allow_revision,
+            bk_str = str(bk)
+            teid = str(loo_result["target_entity_id"])
+            loo_boards = loo_result.get("loo_boards", ())
+            cand_count = int(loo_result.get("candidate_count", len(loo_boards)) or 0)
+            if loo_result.get("qualified_candidate_count") is not None:
+                qual_cand_count = int(loo_result["qualified_candidate_count"])
+            else:
+                qual_cand_count = sum(
+                    1
+                    for c in loo_boards
+                    if c.get("raw_qualification", {}).get("safety", {}).get("state")
+                    == "TRUE"
+                    and any(
+                        c.get("raw_qualification", {}).get(k, {}).get("state") == "TRUE"
+                        for k in ("confirmed_raw", "warm_raw", "prewatch_raw")
+                    )
+                )
+            if "matches_primary_industry" in loo_result:
+                matches_primary = loo_result.get("matches_primary_industry")
+            elif (
+                bk_str == "INDUSTRY"
+                and loo_result.get("support_status") == "SELECTED"
+                and loo_result.get("primary_industry_id") is not None
+                and loo_result.get("algorithm_support_board_id") is not None
+            ):
+                matches_primary = str(loo_result["algorithm_support_board_id"]) == str(
+                    loo_result["primary_industry_id"]
+                )
+            else:
+                matches_primary = None
+            selected_bid = (
+                str(loo_result["algorithm_support_board_id"])
+                if loo_result.get("support_status") == "SELECTED"
+                and loo_result.get("algorithm_support_board_id") is not None
+                else None
             )
-            inserted += res["inserted"]
-            updated += res["updated"]
-            skipped += res["skipped"]
+            vals = (
+                loo_result.get("primary_industry_id"),
+                loo_result.get("algorithm_support_board_id"),
+                loo_result["support_status"],
+                loo_result.get("reason"),
+                cand_count,
+                qual_cand_count,
+                matches_primary,
+            )
+            new_cands_sorted = sorted(
+                (
+                    str(c["board_id"]),
+                    str(c["raw_qualification"]["safety"]["state"]),
+                    str(c["raw_qualification"]["prewatch_raw"]["state"]),
+                    str(c["raw_qualification"]["warm_raw"]["state"]),
+                    str(c["raw_qualification"]["confirmed_raw"]["state"]),
+                    str(c["emergence"]["level"])
+                    if c.get("emergence", {}).get("level") is not None
+                    else None,
+                    _num(c.get("seed_wilson", {}).get("point_value")),
+                    _num(c.get("rs5_pct")),
+                    _num(c.get("dq5")),
+                    str(c["priority"]["reason"])
+                    if c.get("priority", {}).get("reason") is not None
+                    else None,
+                    bool(c.get("is_selected_support"))
+                    if "is_selected_support" in c
+                    else (
+                        selected_bid is not None and str(c["board_id"]) == selected_bid
+                    ),
+                    _num(c.get("breadth_delta3")),
+                    _num(c.get("ma20_delta3")),
+                    _num(
+                        c.get(
+                            "top1_concentration",
+                            (c.get("concentration") or {}).get("top1_concentration"),
+                        )
+                    ),
+                )
+                for c in loo_boards
+            )
+            ex = existing_supports.get((bk_str, teid))
+            if ex is not None:
+                ex_id, ex_vals = ex
+                ex_cands = existing_cands_by_id.get(ex_id, [])
+                cands_same = len(ex_cands) == len(new_cands_sorted) and all(
+                    all(
+                        _dec_eq(ec, nc)
+                        if isinstance(nc, Decimal) or isinstance(ec, Decimal)
+                        else ec == nc
+                        for ec, nc in zip(erow, nrow, strict=True)
+                    )
+                    for erow, nrow in zip(ex_cands, new_cands_sorted, strict=True)
+                )
+                if ex_vals == vals and cands_same:
+                    skipped += 1
+                    continue
+                if not allow_revision:
+                    raise R03FormalSectorPgError(
+                        "R03_LOO_KEY_CONTENT_CONFLICT",
+                        f"LOO支持事实({trade_date}, {teid}, {bk_str})已存在不同内容。",
+                    )
+                updated += 1
+                updated_existing_ids.append(ex_id)
+            else:
+                inserted += 1
+
+            supports_to_upsert.append((trade_date, teid, bk_str) + vals)
+            cands_by_target_key[(bk_str, teid)] = new_cands_sorted
+
+        if updated_existing_ids:
+            cur.execute(
+                "DELETE FROM stock.r03_sector_loo_candidate_facts WHERE loo_fact_id = ANY(%s::bigint[])",
+                (updated_existing_ids,),
+            )
+
+        loo_id_by_key: dict[tuple[str, str], int] = {}
+        for offset in range(0, len(supports_to_upsert), 500):
+            batch = supports_to_upsert[offset : offset + 500]
+            placeholders = ", ".join(
+                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)" for _ in batch
+            )
+            cur.execute(
+                f"""
+                INSERT INTO stock.r03_sector_loo_support_facts (
+                    trade_date, target_entity_id, board_kind,
+                    primary_industry_id, algorithm_support_board_id,
+                    support_status, reason_code, candidate_count, qualified_candidate_count,
+                    matches_primary_industry
+                ) VALUES {placeholders}
+                ON CONFLICT (trade_date, target_entity_id, board_kind) DO UPDATE SET
+                    primary_industry_id=EXCLUDED.primary_industry_id,
+                    algorithm_support_board_id=EXCLUDED.algorithm_support_board_id,
+                    support_status=EXCLUDED.support_status,
+                    reason_code=EXCLUDED.reason_code,
+                    candidate_count=EXCLUDED.candidate_count,
+                    qualified_candidate_count=EXCLUDED.qualified_candidate_count,
+                    matches_primary_industry=EXCLUDED.matches_primary_industry,
+                    recorded_at=now()
+                RETURNING board_kind, target_entity_id, id
+                """,
+                tuple(v for row in batch for v in row),
+            )
+            for r_bk, r_teid, r_id in cur.fetchall():
+                loo_id_by_key[(str(r_bk), str(r_teid))] = int(r_id)
+
+        cand_insert_rows: list[tuple[Any, ...]] = []
+        for tkey, cand_list in cands_by_target_key.items():
+            lid = loo_id_by_key[tkey]
+            for crow in cand_list:
+                cand_insert_rows.append((lid,) + crow)
+
+        for offset in range(0, len(cand_insert_rows), 1000):
+            batch = cand_insert_rows[offset : offset + 1000]
+            placeholders = ", ".join(
+                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                for _ in batch
+            )
+            cur.execute(
+                f"""
+                INSERT INTO stock.r03_sector_loo_candidate_facts (
+                    loo_fact_id, board_id, safety_state, prewatch_raw_state,
+                    warm_raw_state, confirmed_raw_state, emergence_level,
+                    seed_wilson_point, rs5_pct, dq5, reason_code,
+                    is_selected_support, breadth_delta3, ma20_delta3, top1_concentration
+                ) VALUES {placeholders}
+                """,
+                tuple(v for row in batch for v in row),
+            )
     return {"inserted": inserted, "updated": updated, "skipped": skipped}
 
 

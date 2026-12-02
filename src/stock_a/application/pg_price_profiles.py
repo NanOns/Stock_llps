@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import date, datetime
 from decimal import Decimal
 from fractions import Fraction
+import os
 import re
 from typing import Any, Mapping, Sequence
 
@@ -358,6 +360,95 @@ def _records_for_page(
     return records
 
 
+_PROFILE_PAGE_WORKER_CTX: dict[str, Any] = {}
+
+
+def _profile_page_worker_init(
+    target_session: date,
+    session_dates: tuple[date, ...],
+    profile_contract: Mapping[str, Any],
+    cross_section_bundle: Mapping[str, Any] | None,
+    source_capture_id: int | None,
+    source_context: Mapping[str, Any],
+) -> None:
+    """子进程初始化：仅接收只读合同与横截面上下文，不连 PG。"""
+    _PROFILE_PAGE_WORKER_CTX["target_session"] = target_session
+    _PROFILE_PAGE_WORKER_CTX["session_dates"] = session_dates
+    _PROFILE_PAGE_WORKER_CTX["profile_contract"] = profile_contract
+    _PROFILE_PAGE_WORKER_CTX["cross_section_bundle"] = cross_section_bundle
+    _PROFILE_PAGE_WORKER_CTX["source_capture_id"] = source_capture_id
+    _PROFILE_PAGE_WORKER_CTX["source_context"] = source_context
+
+
+def _compute_profile_page_records(
+    page: Mapping[str, Any],
+    *,
+    target_session: date,
+    session_dates: Sequence[date],
+    profile_contract: Mapping[str, Any],
+    cross_section_bundle: Mapping[str, Any] | None,
+    source_capture_id: int | None,
+    source_context: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], int]:
+    """纯 CPU 计算单页证券的 Core43/Profile11 记录，与单进程逐页完全等价。"""
+    candidates_by_capture: dict[int | None, list[dict[str, Any]]] = {}
+    for candidate in page.get("candidates", ()):
+        target = next(
+            (
+                row
+                for row in candidate.get("history_rows", ())
+                if row.get("session_date") == target_session
+            ),
+            None,
+        )
+        capture_id = (
+            target.get("source_capture_id")
+            if isinstance(target, Mapping)
+            and type(target.get("source_capture_id")) is int
+            else None
+        )
+        candidates_by_capture.setdefault(capture_id, []).append(candidate)
+    preview_results = []
+    for capture_id, capture_candidates in candidates_by_capture.items():
+        capture_page = {**page, "candidates": capture_candidates}
+        capture_preview = research_universe_pg_history_preview(
+            target_session=target_session.isoformat(),
+            source_capture_id=capture_id,
+            session_dates=session_dates,
+            page=capture_page,
+            profile_contract=profile_contract,
+            cross_section_bundle=cross_section_bundle,
+        )
+        preview_results.extend(capture_preview.get("results", ()))
+    preview = {"results": preview_results}
+    page_records = _records_for_page(
+        page=page,
+        preview=preview,
+        target_session=target_session,
+        source_capture_id=source_capture_id,
+        source_context=source_context,
+    )
+    page_failures = sum(
+        item.get("consumer_status") == "CONSUMER_FAILED"
+        for item in preview.get("results", ())
+    )
+    return page_records, page_failures
+
+
+def _profile_page_worker_compute(
+    page: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], int]:
+    return _compute_profile_page_records(
+        page,
+        target_session=_PROFILE_PAGE_WORKER_CTX["target_session"],
+        session_dates=_PROFILE_PAGE_WORKER_CTX["session_dates"],
+        profile_contract=_PROFILE_PAGE_WORKER_CTX["profile_contract"],
+        cross_section_bundle=_PROFILE_PAGE_WORKER_CTX["cross_section_bundle"],
+        source_capture_id=_PROFILE_PAGE_WORKER_CTX["source_capture_id"],
+        source_context=_PROFILE_PAGE_WORKER_CTX["source_context"],
+    )
+
+
 def _read_baostock_profile_page(
     config: Mapping[str, Any],
     *,
@@ -383,6 +474,7 @@ def _read_baostock_profile_page(
             cutoff=cutoff,
             offset=offset,
             limit=5000,
+            include_coverage=(offset == 0),
         )
         page_info = batch.get("page", {})
         total = page_info.get("total")
@@ -615,62 +707,83 @@ def run_source_symbol_price_profile(
         records: list[dict[str, Any]] = []
         consumer_failures = 0
         source_status_counts: Counter[str] = Counter()
-        for start in range(0, len(source_symbols), page_size):
-            symbols_page = source_symbols[start : start + page_size]
-            page = _read_baostock_profile_page(
-                config,
-                source_symbols=symbols_page,
-                source_capture_id=None,
-                sessions=tuple(session_dates),
-                cutoff=research_cutoff,
-            )
-            if page["total_count"] != len(symbols_page):
-                raise PgPriceProfileError(
-                    "PROFILE_SOURCE_PARTITION_CHANGED", "BaoStock QFQ来源分母发生变化"
+        symbol_pages = [
+            source_symbols[start : start + page_size]
+            for start in range(0, len(source_symbols), page_size)
+        ]
+        sessions_tuple = tuple(session_dates)
+        cpu_count = os.cpu_count() or 1
+        compute_workers = min(8, max(1, cpu_count - 2))
+        read_workers = min(4, max(1, len(symbol_pages)))
+
+        if len(symbol_pages) <= 2 or compute_workers <= 1:
+            for symbols_page in symbol_pages:
+                page = _read_baostock_profile_page(
+                    config,
+                    source_symbols=symbols_page,
+                    source_capture_id=None,
+                    sessions=sessions_tuple,
+                    cutoff=research_cutoff,
                 )
-            source_status_counts.update(page["bar_status_counts"])
-            candidates_by_capture: dict[int | None, list[dict[str, Any]]] = {}
-            for candidate in page.get("candidates", ()):
-                target = next(
-                    (
-                        row
-                        for row in candidate.get("history_rows", ())
-                        if row.get("session_date") == target_session
-                    ),
-                    None,
-                )
-                capture_id = (
-                    target.get("source_capture_id")
-                    if isinstance(target, Mapping)
-                    and type(target.get("source_capture_id")) is int
-                    else None
-                )
-                candidates_by_capture.setdefault(capture_id, []).append(candidate)
-            preview_results = []
-            for capture_id, capture_candidates in candidates_by_capture.items():
-                capture_page = {**page, "candidates": capture_candidates}
-                capture_preview = research_universe_pg_history_preview(
-                    target_session=target_session.isoformat(),
-                    source_capture_id=capture_id,
-                    session_dates=session_dates,
-                    page=capture_page,
+                if page["total_count"] != len(symbols_page):
+                    raise PgPriceProfileError(
+                        "PROFILE_SOURCE_PARTITION_CHANGED",
+                        "BaoStock QFQ来源分母发生变化",
+                    )
+                source_status_counts.update(page["bar_status_counts"])
+                page_records, page_failures = _compute_profile_page_records(
+                    page,
+                    target_session=target_session,
+                    session_dates=sessions_tuple,
                     profile_contract=profile_contract,
                     cross_section_bundle=cross_section_bundle,
+                    source_capture_id=source_capture_id,
+                    source_context=source_context,
                 )
-                preview_results.extend(capture_preview.get("results", ()))
-            preview = {"results": preview_results}
-            page_records = _records_for_page(
-                page=page,
-                preview=preview,
-                target_session=target_session,
-                source_capture_id=source_capture_id,
-                source_context=source_context,
-            )
-            consumer_failures += sum(
-                item.get("consumer_status") == "CONSUMER_FAILED"
-                for item in preview.get("results", ())
-            )
-            records.extend(page_records)
+                consumer_failures += page_failures
+                records.extend(page_records)
+        else:
+
+            def _fetch_one(symbols_page: tuple[str, ...]) -> dict[str, Any]:
+                page = _read_baostock_profile_page(
+                    config,
+                    source_symbols=symbols_page,
+                    source_capture_id=None,
+                    sessions=sessions_tuple,
+                    cutoff=research_cutoff,
+                )
+                if page["total_count"] != len(symbols_page):
+                    raise PgPriceProfileError(
+                        "PROFILE_SOURCE_PARTITION_CHANGED",
+                        "BaoStock QFQ来源分母发生变化",
+                    )
+                return page
+
+            with (
+                ThreadPoolExecutor(max_workers=read_workers) as read_pool,
+                ProcessPoolExecutor(
+                    max_workers=compute_workers,
+                    initializer=_profile_page_worker_init,
+                    initargs=(
+                        target_session,
+                        sessions_tuple,
+                        profile_contract,
+                        cross_section_bundle,
+                        source_capture_id,
+                        source_context,
+                    ),
+                ) as compute_pool,
+            ):
+                compute_futures = []
+                for page in read_pool.map(_fetch_one, symbol_pages):
+                    source_status_counts.update(page["bar_status_counts"])
+                    compute_futures.append(
+                        compute_pool.submit(_profile_page_worker_compute, page)
+                    )
+                for fut in compute_futures:
+                    page_records, page_failures = fut.result()
+                    consumer_failures += page_failures
+                    records.extend(page_records)
         if (
             len(records) != raw_total
             or len({item["source_symbol"] for item in records}) != raw_total

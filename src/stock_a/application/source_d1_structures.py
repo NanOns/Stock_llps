@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from datetime import date
 from fractions import Fraction
+import os
 import re
 import time
 from typing import Any, Mapping, Sequence
@@ -1979,7 +1981,8 @@ def _read_baostock_d1_candidate_page(
             price_coordinate="FORWARD_ADJUSTED",
             cutoff=research_cutoff,
             offset=offset_history,
-            limit=1000,
+            limit=5000,
+            include_coverage=(offset_history == 0),
         )
         page_info = history_page.get("page", {})
         if history_page.get(
@@ -2045,6 +2048,195 @@ def _read_baostock_d1_candidate_page(
         "candidates": candidates,
         "rows": target_rows,
     }
+
+
+_D1_WORKER_CTX: dict[str, Any] = {}
+
+
+def _d1_page_worker_init(
+    days: tuple[date, ...],
+    target_session: date,
+    previous_session: date | None,
+    target_index: int,
+    source_capture_id: int,
+    calendar_id: str,
+    target_calendar_revision: str,
+    structure_changes: bool,
+    include_impulse: bool,
+    include_source_symbol_d1_details: bool,
+    structure_symbol: str | None,
+    dynamic_ma_events_by_symbol: Mapping[str, Sequence[Event]] | None,
+    rel_market_1_by_session_symbol: Mapping[date, Mapping[str, FieldValue]],
+) -> None:
+    _D1_WORKER_CTX.clear()
+    _D1_WORKER_CTX.update(
+        {
+            "days": days,
+            "target_session": target_session,
+            "previous_session": previous_session,
+            "target_index": target_index,
+            "source_capture_id": source_capture_id,
+            "calendar_id": calendar_id,
+            "target_calendar_revision": target_calendar_revision,
+            "structure_changes": structure_changes,
+            "include_impulse": include_impulse,
+            "include_source_symbol_d1_details": include_source_symbol_d1_details,
+            "structure_symbol": structure_symbol,
+            "dynamic_ma_events_by_symbol": dynamic_ma_events_by_symbol,
+            "rel_market_1_by_session_symbol": rel_market_1_by_session_symbol,
+            "structure_preview_context": (
+                prepare_source_d1_preview_context(days) if structure_changes else None
+            ),
+        }
+    )
+
+
+def _compute_d1_candidates_batch(
+    candidates: Sequence[Mapping[str, Any]],
+    ctx: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    days = ctx["days"]
+    target_session = ctx["target_session"]
+    previous_session = ctx["previous_session"]
+    target_index = ctx["target_index"]
+    source_capture_id = ctx["source_capture_id"]
+    calendar_id = ctx["calendar_id"]
+    target_calendar_revision = ctx["target_calendar_revision"]
+    structure_changes = ctx["structure_changes"]
+    include_impulse = ctx["include_impulse"]
+    include_source_symbol_d1_details = ctx["include_source_symbol_d1_details"]
+    structure_symbol = ctx["structure_symbol"]
+    dynamic_ma_events_by_symbol = ctx["dynamic_ma_events_by_symbol"]
+    rel_market_1_by_session_symbol = ctx["rel_market_1_by_session_symbol"]
+    structure_preview_context = ctx["structure_preview_context"]
+
+    batch_out: list[dict[str, Any]] = []
+    for candidate in candidates:
+        sym = candidate["source_symbol"]
+        history_inputs = None
+        core_previews = None
+        decode_passes_inc = 0
+        rows_decoded_inc = 0
+        preview_count_inc = 0
+        if structure_changes:
+            decode_passes_inc += 2
+            history_inputs = _history_observations(
+                symbol=sym,
+                sessions=days,
+                history_rows=candidate["history_rows"],
+                source_capture_id=source_capture_id,
+            )
+            rows_decoded_inc += len(history_inputs[2])
+            core_previews = _structure_history_core_previews(
+                symbol=sym,
+                sessions=days,
+                history_rows=candidate["history_rows"],
+                source_capture_id=source_capture_id,
+                preview_context=structure_preview_context,
+            )
+            rows_decoded_inc += len(history_inputs[2])
+            preview_count_inc += len(core_previews)
+        else:
+            decode_passes_inc += 1
+        target_rel_m1 = (
+            rel_market_1_by_session_symbol.get(target_session, {}).get(
+                sym,
+                unknown("CROSS_REL_MARKET_1_UNAVAILABLE"),
+            )
+            if include_impulse
+            else None
+        )
+        result, decoded_count, core_count, range_check_count = _pool_candidate_result(
+            candidate=candidate,
+            sessions=days,
+            target_index=target_index,
+            source_capture_id=source_capture_id,
+            calendar_id=calendar_id,
+            calendar_revision=target_calendar_revision,
+            history_inputs=history_inputs,
+            core_previews_by_session=core_previews,
+            rel_market_1=target_rel_m1,
+            include_impulse=include_impulse,
+            dynamic_ma_events_by_symbol=dynamic_ma_events_by_symbol,
+        )
+        row = next(
+            item
+            for item in candidate["history_rows"]
+            if item["session_date"] == target_session
+        )
+        target_source = _source_row_identity(row)
+        candidate_changes = None
+        active_events = None
+        timeline_summary = None
+        if structure_changes:
+            sym_rel_by_day = (
+                {
+                    q_day: rel_market_1_by_session_symbol.get(q_day, {}).get(
+                        sym,
+                        unknown("CROSS_REL_MARKET_1_UNAVAILABLE"),
+                    )
+                    for q_day in days
+                }
+                if include_impulse
+                else None
+            )
+            timeline = evaluate_source_d1_structure_timeline(
+                symbol=sym,
+                sessions=days,
+                history_rows=candidate["history_rows"],
+                source_capture_id=source_capture_id,
+                core_previews_by_session=core_previews,
+                history_inputs=history_inputs,
+                rel_market_1_by_session=sym_rel_by_day,
+                include_impulse=include_impulse,
+                dynamic_ma_events_by_symbol=dynamic_ma_events_by_symbol,
+            )
+            candidate_changes = _structure_timeline_changes(
+                timeline=timeline,
+                previous_session=previous_session,
+                target_session=target_session,
+            )
+            candidate_changes.sort(
+                key=lambda item: (
+                    item["source_symbol"],
+                    item["type"],
+                    item["created_session"],
+                    str(item["anchor_pairing_identity"]["lower"]),
+                    str(item["anchor_pairing_identity"]["upper"]),
+                )
+            )
+            if include_source_symbol_d1_details:
+                active_events = list(timeline.get("events", ()))
+            if sym == structure_symbol:
+                timeline_summary = {
+                    key: value for key, value in timeline.items() if key != "points"
+                }
+        batch_out.append(
+            {
+                "source_symbol": sym,
+                "market": candidate.get("market"),
+                "board": candidate.get("board"),
+                "history_row_count": len(candidate["history_rows"]),
+                "target_source": target_source,
+                "result": result,
+                "decoded_count": decoded_count,
+                "core_count": core_count,
+                "range_check_count": range_check_count,
+                "decode_passes_inc": decode_passes_inc,
+                "rows_decoded_inc": rows_decoded_inc,
+                "preview_count_inc": preview_count_inc,
+                "candidate_changes": candidate_changes,
+                "active_events": active_events,
+                "timeline_summary": timeline_summary,
+            }
+        )
+    return batch_out
+
+
+def _d1_page_worker_compute(
+    candidates: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    return _compute_d1_candidates_batch(candidates, _D1_WORKER_CTX)
 
 
 def discover_source_d1_structures(
@@ -2160,9 +2352,26 @@ def discover_source_d1_structures(
     target_cross_section_scope: dict[str, Any] | None = None
     if include_impulse:
         from stock_a.storage.postgres.cross_section import read_cross_section_day_bundle
+        from stock_a.storage.postgres import source_raw as _source_raw_pg
 
         query_days = days if structure_changes else (target_session,)
+        existing_cs_days: set[date] = {target_session}
+        if len(query_days) > 1:
+            with _source_raw_pg._transaction(
+                config, write=False, statement_timeout_ms=15000
+            ) as (_cs_conn, _cs_cur, _):
+                _cs_cur.execute(
+                    """
+                    SELECT DISTINCT target_session
+                    FROM stock.source_cross_section_day_facts
+                    WHERE target_session = ANY(%s::date[])
+                    """,
+                    (list(query_days),),
+                )
+                existing_cs_days.update(r[0] for r in _cs_cur.fetchall())
         for q_day in query_days:
+            if q_day not in existing_cs_days:
+                continue
             is_target_scope = q_day == target_session
             _, _, q_calendar_revision = resolve_pg_history_window(q_day.isoformat(), 1)
             bundle = read_cross_section_day_bundle(
@@ -2254,170 +2463,213 @@ def discover_source_d1_structures(
     structure_core_preview_count = 0
     structure_timeline_candidate_count = 0
 
-    while True:
-        page = _read_baostock_d1_candidate_page(
-            config,
-            target_session=target_session,
-            research_cutoff=research_cutoff,
-            sessions=days,
-            source_capture_id=source_capture_id,
-            offset=source_offset,
-            limit=100,
+    if structure_changes and (
+        structure_preview_context is None or previous_session is None
+    ):
+        raise PgResearchBindingError(
+            "D1_STRUCTURE_CHANGE_CONTEXT_UNAVAILABLE",
+            "全池结构变化缺少相邻会话Core上下文",
         )
-        candidates = page["candidates"]
-        target_rows = page["rows"]
-        for candidate in candidates:
-            symbol = candidate["source_symbol"]
-            rows = candidate["history_rows"]
-            dates = [row["session_date"] for row in rows]
-            target_matches = [
-                row for row in rows if row["session_date"] == target_session
-            ]
+
+    cpu_count = os.cpu_count() or 1
+    d1_compute_workers = min(8, max(1, cpu_count - 2))
+    local_worker_ctx = {
+        "days": days,
+        "target_session": target_session,
+        "previous_session": previous_session,
+        "target_index": target_index,
+        "source_capture_id": source_capture_id,
+        "calendar_id": calendar_id,
+        "target_calendar_revision": target_calendar_revision,
+        "structure_changes": structure_changes,
+        "include_impulse": include_impulse,
+        "include_source_symbol_d1_details": include_source_symbol_d1_details,
+        "structure_symbol": structure_symbol,
+        "dynamic_ma_events_by_symbol": dynamic_ma_events_by_symbol,
+        "rel_market_1_by_session_symbol": rel_market_1_by_session_symbol,
+        "structure_preview_context": structure_preview_context,
+    }
+
+    computed_pages: list[list[dict[str, Any]]] = []
+    compute_pool: ProcessPoolExecutor | None = None
+    compute_futures: list[Any] = []
+    try:
+        while True:
+            page = _read_baostock_d1_candidate_page(
+                config,
+                target_session=target_session,
+                research_cutoff=research_cutoff,
+                sessions=days,
+                source_capture_id=source_capture_id,
+                offset=source_offset,
+                limit=100,
+            )
+            candidates = page["candidates"]
+            target_rows = page["rows"]
+            for candidate in candidates:
+                symbol = candidate["source_symbol"]
+                rows = candidate["history_rows"]
+                dates = [row["session_date"] for row in rows]
+                target_matches = [
+                    row for row in rows if row["session_date"] == target_session
+                ]
+                if (
+                    symbol in seen_symbols
+                    or (last_symbol is not None and symbol <= last_symbol)
+                    or dates != sorted(set(dates))
+                    or any(day not in days or day > target_session for day in dates)
+                    or len(target_matches) != 1
+                    or any(
+                        row.get("source_symbol") != symbol
+                        or row.get("qfq_price_coordinate") != "FORWARD_ADJUSTED"
+                        for row in rows
+                    )
+                ):
+                    raise PgResearchBindingError(
+                        "D1_STRUCTURE_RAW_HISTORY_INVALID",
+                        "来源历史重复、缺唯一目标行或跨代码、来源包、截止日",
+                    )
+                seen_symbols.add(symbol)
+                last_symbol = symbol
+
+            if source_context is None:
+                source_context = read_source_version_context(
+                    config,
+                    target_session=target_session,
+                    source_capture_id=source_capture_id,
+                    research_cutoff=research_cutoff,
+                    price_coordinate=price_coordinate,
+                    target_raw_rows=target_rows,
+                    expected_raw_row_count=page["version_row_count"],
+                )
+                source_context_read_count += 1
+                source_pool_total = source_context.get("research_expected_row_count")
+            context = source_context
             if (
-                symbol in seen_symbols
-                or (last_symbol is not None and symbol <= last_symbol)
-                or dates != sorted(set(dates))
-                or any(day not in days or day > target_session for day in dates)
-                or len(target_matches) != 1
+                page["version_status"] != "CLOSED"
+                or not page["partition_closed"]
+                or page["total_count"] != page["version_row_count"]
+                or page["target_session"] != target_session.isoformat()
+                or page["source_capture_id"] != source_capture_id
+                or page["price_coordinate"] != price_coordinate
+                or source_context.get("status") != "AVAILABLE"
+                or context.get("coordinate_row_count") != page["version_row_count"]
+                or page["version_expected_row_count"]
+                != context.get("capture_expected_row_count")
                 or any(
-                    row.get("source_symbol") != symbol
+                    (
+                        (
+                            row.get("qfq_source_capture_id")
+                            if price_coordinate == "FORWARD_ADJUSTED"
+                            else row.get("raw_source_capture_id")
+                        )
+                        or row.get("source_capture_id")
+                    )
+                    != source_context.get("source_capture_id")
                     or row.get("qfq_price_coordinate") != "FORWARD_ADJUSTED"
-                    for row in rows
+                    for row in target_rows
                 )
             ):
                 raise PgResearchBindingError(
-                    "D1_STRUCTURE_RAW_HISTORY_INVALID",
-                    "来源历史重复、缺唯一目标行或跨代码、来源包、截止日",
+                    "D1_STRUCTURE_SOURCE_POOL_NOT_CLOSED",
+                    "Raw分页、目标日捕获或来源版本未闭合："
+                    f"target={target_session.isoformat()} capture={source_capture_id} "
+                    f"page_capture={page.get('source_capture_id')!r} "
+                    f"page_status={page.get('version_status')!r} "
+                    f"partition_closed={page.get('partition_closed')!r} "
+                    f"page_rows={page.get('version_row_count')!r}/"
+                    f"{page.get('version_expected_row_count')!r} "
+                    f"coordinate_context={context.get('coordinate_row_count')!r}/"
+                    f"{context.get('capture_expected_row_count')!r} "
+                    f"source_status={context.get('status')!r}",
                 )
-            seen_symbols.add(symbol)
-            last_symbol = symbol
 
-        if source_context is None:
-            source_context = read_source_version_context(
-                config,
-                target_session=target_session,
-                source_capture_id=source_capture_id,
-                research_cutoff=research_cutoff,
-                price_coordinate=price_coordinate,
-                target_raw_rows=target_rows,
-                expected_raw_row_count=page["version_row_count"],
+            use_pool = (
+                d1_compute_workers > 1
+                and page["total_count"] > 200
+                and len(candidates) > 0
             )
-            source_context_read_count += 1
-            source_pool_total = source_context.get("research_expected_row_count")
-        context = source_context
-        if (
-            page["version_status"] != "CLOSED"
-            or not page["partition_closed"]
-            or page["total_count"] != page["version_row_count"]
-            or page["target_session"] != target_session.isoformat()
-            or page["source_capture_id"] != source_capture_id
-            or page["price_coordinate"] != price_coordinate
-            or source_context.get("status") != "AVAILABLE"
-            or context.get("coordinate_row_count") != page["version_row_count"]
-            or page["version_expected_row_count"]
-            != context.get("capture_expected_row_count")
-            or any(
-                (
-                    (
-                        row.get("qfq_source_capture_id")
-                        if price_coordinate == "FORWARD_ADJUSTED"
-                        else row.get("raw_source_capture_id")
+            if use_pool:
+                if compute_pool is None:
+                    compute_pool = ProcessPoolExecutor(
+                        max_workers=d1_compute_workers,
+                        initializer=_d1_page_worker_init,
+                        initargs=(
+                            days,
+                            target_session,
+                            previous_session,
+                            target_index,
+                            source_capture_id,
+                            calendar_id,
+                            target_calendar_revision,
+                            structure_changes,
+                            include_impulse,
+                            include_source_symbol_d1_details,
+                            structure_symbol,
+                            dynamic_ma_events_by_symbol,
+                            rel_market_1_by_session_symbol,
+                        ),
                     )
-                    or row.get("source_capture_id")
+                compute_futures.append(
+                    compute_pool.submit(_d1_page_worker_compute, candidates)
                 )
-                != source_context.get("source_capture_id")
-                or row.get("qfq_price_coordinate") != "FORWARD_ADJUSTED"
-                for row in target_rows
-            )
-        ):
-            raise PgResearchBindingError(
-                "D1_STRUCTURE_SOURCE_POOL_NOT_CLOSED",
-                "Raw分页、目标日捕获或来源版本未闭合："
-                f"target={target_session.isoformat()} capture={source_capture_id} "
-                f"page_capture={page.get('source_capture_id')!r} "
-                f"page_status={page.get('version_status')!r} "
-                f"partition_closed={page.get('partition_closed')!r} "
-                f"page_rows={page.get('version_row_count')!r}/"
-                f"{page.get('version_expected_row_count')!r} "
-                f"coordinate_context={context.get('coordinate_row_count')!r}/"
-                f"{context.get('capture_expected_row_count')!r} "
-                f"source_status={context.get('status')!r}",
-            )
+            elif candidates:
+                computed_pages.append(
+                    _compute_d1_candidates_batch(candidates, local_worker_ctx)
+                )
 
-        for candidate in candidates:
-            history_inputs = None
-            core_previews = None
-            if structure_changes:
-                history_decode_passes += 2
-                history_inputs = _history_observations(
-                    symbol=candidate["source_symbol"],
-                    sessions=days,
-                    history_rows=candidate["history_rows"],
-                    source_capture_id=source_capture_id,
+            source_page_count += 1
+            raw_page_count = int(page.get("page_count", len(candidates)))
+            expected_next = source_offset + raw_page_count
+            if page["next_offset"] is None:
+                if expected_next != page["total_count"]:
+                    raise PgResearchBindingError(
+                        "D1_STRUCTURE_PAGE_INCOMPLETE", "完整来源池扫描分页提前结束"
+                    )
+                break
+            if (
+                raw_page_count <= 0
+                or page["next_offset"] != expected_next
+                or page["next_offset"] >= page["total_count"]
+            ):
+                raise PgResearchBindingError(
+                    "D1_STRUCTURE_PAGE_INVALID", "来源池扫描分页游标不连续"
                 )
-                history_rows_decoded += len(history_inputs[2])
-                core_previews = _structure_history_core_previews(
-                    symbol=candidate["source_symbol"],
-                    sessions=days,
-                    history_rows=candidate["history_rows"],
-                    source_capture_id=source_capture_id,
-                    preview_context=structure_preview_context,
-                )
-                # The preview adapter decodes the same persisted rows independently;
-                # count both actual passes instead of implying the ignored legacy
-                # `_decoded_by_session` keyword reused the observations above.
-                history_rows_decoded += len(history_inputs[2])
-                structure_core_preview_count += len(core_previews)
-            else:
-                history_decode_passes += 1
-            target_rel_m1 = (
-                rel_market_1_by_session_symbol.get(target_session, {}).get(
-                    candidate["source_symbol"],
-                    unknown("CROSS_REL_MARKET_1_UNAVAILABLE"),
-                )
-                if include_impulse
-                else None
-            )
-            result, decoded_count, core_count, range_check_count = (
-                _pool_candidate_result(
-                    candidate=candidate,
-                    sessions=days,
-                    target_index=target_index,
-                    source_capture_id=source_capture_id,
-                    calendar_id=calendar_id,
-                    calendar_revision=target_calendar_revision,
-                    history_inputs=history_inputs,
-                    core_previews_by_session=core_previews,
-                    rel_market_1=target_rel_m1,
-                    include_impulse=include_impulse,
-                    dynamic_ma_events_by_symbol=dynamic_ma_events_by_symbol,
-                )
-            )
-            history_rows_decoded += decoded_count
-            core_calculations += core_count
-            generation_calls += 5 + 2 * range_check_count
+            source_offset = page["next_offset"]
+
+        if compute_futures:
+            for fut in compute_futures:
+                computed_pages.append(fut.result())
+    finally:
+        if compute_pool is not None:
+            compute_pool.shutdown(wait=True)
+
+    for page_items in computed_pages:
+        for item in page_items:
+            sym = item["source_symbol"]
+            result = item["result"]
+            history_decode_passes += item["decode_passes_inc"]
+            history_rows_decoded += item["rows_decoded_inc"] + item["decoded_count"]
+            structure_core_preview_count += item["preview_count_inc"]
+            core_calculations += item["core_count"]
+            generation_calls += 5 + 2 * item["range_check_count"]
             for kind in _RANGE_TYPES:
                 evidence = result[kind].get("prior_anchor_evidence", {})
                 range_history_status_counts[kind][
                     evidence.get("status", "UNKNOWN_DATA")
                 ] += 1
-            row = next(
-                item
-                for item in candidate["history_rows"]
-                if item["session_date"] == target_session
-            )
             detail = {
-                "source_symbol": candidate["source_symbol"],
-                "market": candidate.get("market"),
-                "board": candidate.get("board"),
-                "target_source": _source_row_identity(row),
+                "source_symbol": sym,
+                "market": item["market"],
+                "board": item["board"],
+                "target_source": item["target_source"],
                 "structures": result,
             }
             if include_source_symbol_structure_results:
-                source_symbol_structure_results[candidate["source_symbol"]] = {
-                    "history_row_count": len(candidate["history_rows"]),
-                    "market": candidate.get("market"),
-                    "board": candidate.get("board"),
+                source_symbol_structure_results[sym] = {
+                    "history_row_count": item["history_row_count"],
+                    "market": item["market"],
+                    "board": item["board"],
                     "target_source": detail["target_source"],
                     "structures": {
                         kind: {
@@ -2430,47 +2682,7 @@ def discover_source_d1_structures(
                 }
 
             if structure_changes:
-                if structure_preview_context is None or previous_session is None:
-                    raise PgResearchBindingError(
-                        "D1_STRUCTURE_CHANGE_CONTEXT_UNAVAILABLE",
-                        "全池结构变化缺少相邻会话Core上下文",
-                    )
-                sym_rel_by_day = (
-                    {
-                        q_day: rel_market_1_by_session_symbol.get(q_day, {}).get(
-                            candidate["source_symbol"],
-                            unknown("CROSS_REL_MARKET_1_UNAVAILABLE"),
-                        )
-                        for q_day in days
-                    }
-                    if include_impulse
-                    else None
-                )
-                timeline = evaluate_source_d1_structure_timeline(
-                    symbol=candidate["source_symbol"],
-                    sessions=days,
-                    history_rows=candidate["history_rows"],
-                    source_capture_id=source_capture_id,
-                    core_previews_by_session=core_previews,
-                    history_inputs=history_inputs,
-                    rel_market_1_by_session=sym_rel_by_day,
-                    include_impulse=include_impulse,
-                    dynamic_ma_events_by_symbol=dynamic_ma_events_by_symbol,
-                )
-                candidate_changes = _structure_timeline_changes(
-                    timeline=timeline,
-                    previous_session=previous_session,
-                    target_session=target_session,
-                )
-                candidate_changes.sort(
-                    key=lambda item: (
-                        item["source_symbol"],
-                        item["type"],
-                        item["created_session"],
-                        str(item["anchor_pairing_identity"]["lower"]),
-                        str(item["anchor_pairing_identity"]["upper"]),
-                    )
-                )
+                candidate_changes = item["candidate_changes"] or []
                 symbol_change_summary = {
                     "anchor_count": len(candidate_changes),
                     "material_change_anchor_count": 0,
@@ -2513,12 +2725,10 @@ def discover_source_d1_structures(
                             material_change_reason_anchor_counts_by_type[
                                 change["type"]
                             ][reason] += 1
-                            material_change_reason_source_symbols[reason].add(
-                                candidate["source_symbol"]
-                            )
+                            material_change_reason_source_symbols[reason].add(sym)
                             material_change_reason_source_symbols_by_type[
                                 change["type"]
-                            ][reason].add(candidate["source_symbol"])
+                            ][reason].add(sym)
                     material_change_status_counts[material_status] += 1
                     material_change_status_counts_by_type[change["type"]][
                         material_status
@@ -2528,9 +2738,9 @@ def discover_source_d1_structures(
                     ] += 1
                     historical_anchor_count_by_type[change["type"]] += 1
                     if change["change_classification"] == "CHANGED":
-                        changed_source_symbols.add(candidate["source_symbol"])
+                        changed_source_symbols.add(sym)
                     if change["material_change"]:
-                        material_change_source_symbols.add(candidate["source_symbol"])
+                        material_change_source_symbols.add(sym)
                     if (
                         (structure_type is None or change["type"] == structure_type)
                         and (
@@ -2551,24 +2761,16 @@ def discover_source_d1_structures(
                         if offset <= filtered_anchor_count < offset + limit:
                             historical_change_page.append(change)
                         filtered_anchor_count += 1
-                source_symbol_change_summaries[candidate["source_symbol"]] = (
-                    symbol_change_summary
-                )
+                source_symbol_change_summaries[sym] = symbol_change_summary
                 if include_source_symbol_d1_details:
-                    source_symbol_d1_details[candidate["source_symbol"]] = (
-                        candidate_changes
-                    )
-                    source_symbol_active_anchors[candidate["source_symbol"]] = list(
-                        timeline.get("events", ())
-                    )
+                    source_symbol_d1_details[sym] = candidate_changes
+                    source_symbol_active_anchors[sym] = item["active_events"] or []
                 structure_timeline_candidate_count += 1
                 generation_calls += len(active_structure_types) * len(days)
-                if candidate["source_symbol"] == structure_symbol:
+                if sym == structure_symbol:
                     selected_symbol_anchor_changes = candidate_changes
                     detail["historical_anchor_changes"] = candidate_changes
-                    detail["structure_timeline"] = {
-                        key: value for key, value in timeline.items() if key != "points"
-                    }
+                    detail["structure_timeline"] = item["timeline_summary"]
             for kind, outcome in result.items():
                 counts[kind][outcome["state"]] += 1
                 if outcome["state"] == "UNKNOWN":
@@ -2580,36 +2782,17 @@ def discover_source_d1_structures(
                 elif outcome["state"] == "GENERATED":
                     events.append(
                         {
-                            "source_symbol": candidate["source_symbol"],
-                            "market": candidate.get("market"),
-                            "board": candidate.get("board"),
+                            "source_symbol": sym,
+                            "market": item["market"],
+                            "board": item["board"],
                             "structure": kind,
                             "relation": outcome["anchor"]["relation"],
                             "anchor": outcome["anchor"],
                             "generation_evidence": outcome["generation_evidence"],
                         }
                     )
-            if candidate["source_symbol"] == structure_symbol:
+            if sym == structure_symbol:
                 selected_detail = detail
-
-        source_page_count += 1
-        raw_page_count = int(page.get("page_count", len(candidates)))
-        expected_next = source_offset + raw_page_count
-        if page["next_offset"] is None:
-            if expected_next != page["total_count"]:
-                raise PgResearchBindingError(
-                    "D1_STRUCTURE_PAGE_INCOMPLETE", "完整来源池扫描分页提前结束"
-                )
-            break
-        if (
-            raw_page_count <= 0
-            or page["next_offset"] != expected_next
-            or page["next_offset"] >= page["total_count"]
-        ):
-            raise PgResearchBindingError(
-                "D1_STRUCTURE_PAGE_INVALID", "来源池扫描分页游标不连续"
-            )
-        source_offset = page["next_offset"]
 
     if (
         source_context is None

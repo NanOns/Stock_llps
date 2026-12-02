@@ -12,6 +12,7 @@ from stock_a.storage.postgres.source_raw import _transaction
 
 _SYMBOL_PATTERN = re.compile(r"^(SH|SZ|BJ)\.([0-9]{6})$")
 _RESEARCH_ELIGIBLE_BOARDS = frozenset({"MAIN_BOARD", "GEM"})
+_A_SHARE_STOCK_BOARDS = frozenset({"MAIN_BOARD", "GEM", "STAR_BOARD", "BEIJING_BOARD"})
 _VALID_MARKETS = frozenset({"SH", "SZ", "BJ", "OTHER"})
 _VALID_BOARDS = frozenset(
     {
@@ -613,12 +614,17 @@ def resolve_date_effective_universe(
     excluded_by_date_bounds = 0
     for sym, _market, board, _name, trade_status, _dir_cap in dir_rows:
         symbol = str(sym)
-        if research_eligible_only and board not in _RESEARCH_ELIGIBLE_BOARDS:
+        allowed_boards = (
+            _RESEARCH_ELIGIBLE_BOARDS
+            if research_eligible_only
+            else _A_SHARE_STOCK_BOARDS
+        )
+        if board not in allowed_boards:
             continue
         basic_info = basic_by_symbol.get(symbol)
         if basic_info is not None:
             sec_type, ipo_d, out_d, fq = basic_info
-            if research_eligible_only and sec_type != "STOCK":
+            if sec_type != "STOCK":
                 continue
             if fq == "CONFLICT_QUARANTINED":
                 # R04/B02：目录已确证在市且研究板别/STOCK资格合法时，不因日期字段冲突静默缩小正式排名总体；

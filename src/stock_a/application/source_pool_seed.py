@@ -1093,7 +1093,7 @@ def compute_source_pool_seed(
                     price_coordinate="FORWARD_ADJUSTED",
                     cutoff=research_cutoff,
                     offset=history_offset,
-                    limit=1000,
+                    limit=5000,
                 )
                 page_info = history_page["page"]
                 if history_total is None:

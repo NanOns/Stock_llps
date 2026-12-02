@@ -91,10 +91,15 @@ def _read_rule_day_contexts(
                GROUP BY capture_id,source_code
            ), selected_sessions AS (
                SELECT unnest(%s::date[]) AS target_session
-           ), day_captures AS (
-               SELECT DISTINCT r.session_date AS target_session,r.source_capture_id AS capture_id
+           ), raw_scoped AS (
+               SELECT r.id,r.session_date,r.source_capture_id,
+                      r.source_symbol,r.source_code,r.board
                FROM source_raw_daily r
-               JOIN selected_sessions s ON s.target_session=r.session_date
+               WHERE r.session_date=ANY(%s::date[])
+           ), day_captures AS (
+               SELECT DISTINCT r.session_date AS target_session,
+                               r.source_capture_id AS capture_id
+               FROM raw_scoped r
            )
            SELECT s.target_session,c.capture_id,c.parser_contract,
                   c.source_time_quality,c.source_clock_role,
@@ -115,14 +120,14 @@ def _read_rule_day_contexts(
            LEFT JOIN request_codes q
              ON q.capture_id=c.capture_id
             AND s.target_session BETWEEN q.eligible_start AND q.eligible_end
-           LEFT JOIN source_raw_daily r
+           LEFT JOIN raw_scoped r
              ON r.session_date=s.target_session
             AND r.source_capture_id=c.capture_id
-            AND lower(r.source_symbol)=q.source_code
+            AND r.source_code=q.source_code
            GROUP BY s.target_session,c.capture_id,c.parser_contract,
                     c.source_time_quality,c.source_clock_role
            ORDER BY s.target_session,c.capture_id""",
-        (*req_params, list(selected), *cap_params),
+        (*req_params, list(selected), list(selected), *cap_params),
     )
     capture_rows = cursor.fetchall()
     p_cap_filter = "AND p.source_capture_id=%s" if source_capture_id is not None else ""

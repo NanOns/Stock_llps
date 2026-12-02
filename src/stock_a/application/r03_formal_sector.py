@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from datetime import date, datetime, timezone
 from fractions import Fraction
 import inspect
+import os
 from typing import Any
 
 from stock_a.application.source_market_context import (
@@ -15,6 +17,7 @@ from stock_a.research.sector_native import (
     MemberSlot,
     compute_sector_loo_and_support,
     compute_sector_native_day,
+    prepare_sector_loo_baseline,
 )
 from stock_a.research.sector_overlap import compute_sector_overlap
 from stock_a.research.sector_rotation import (
@@ -39,6 +42,85 @@ from stock_a.storage.postgres.r03_formal_sector import (
 )
 
 R03_CONTRACT_VERSION = "R03_FORMAL_SECTOR_V1"
+
+
+_R03_LOO_WORKER_CTX: dict[str, Any] = {}
+
+
+def _r03_loo_worker_init(
+    loo_baselines: Mapping[str, Mapping[str, Any]],
+    kind_membership_known_map: Mapping[str, bool],
+) -> None:
+    """子进程初始化：仅接收只读预计算基线，不连 PG。"""
+    _R03_LOO_WORKER_CTX["baselines"] = loo_baselines
+    _R03_LOO_WORKER_CTX["known_map"] = kind_membership_known_map
+
+
+def _r03_loo_worker_chunk(
+    chunk: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, dict[str, Any]]]:
+    """子进程纯计算一批 LOO 目标，返回 (board_kind, loo_res) 列表。"""
+    baselines = _R03_LOO_WORKER_CTX["baselines"]
+    known_map = _R03_LOO_WORKER_CTX["known_map"]
+    out: list[tuple[str, dict[str, Any]]] = []
+    for target in chunk:
+        bk = str(target.get("board_kind", "CONCEPT"))
+        loo_res = compute_sector_loo_and_support(
+            target_entity_id=str(target["entity_id"]),
+            boards_t=(),
+            boards_t1={},
+            boards_t3={},
+            primary_industry_id=target.get("primary_industry_id"),
+            board_kind=bk,
+            membership_known=known_map.get(bk, False),
+            precomputed_baseline=baselines.get(bk),
+        )
+        out.append((bk, loo_res))
+    return out
+
+
+def _compute_r03_loo_batch_parallel(
+    *,
+    loo_target_list: Sequence[Mapping[str, Any]],
+    loo_baselines: Mapping[str, Mapping[str, Any]],
+    kind_membership_known_map: Mapping[str, bool],
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """多核并行计算单日全部 LOO 目标，保持输入顺序与单核 100% 等价。"""
+    n_targets = len(loo_target_list)
+    cpu_count = os.cpu_count() or 1
+    workers = min(12, max(1, cpu_count - 2))
+    if workers <= 1 or n_targets < 200:
+        out: list[tuple[str, Mapping[str, Any]]] = []
+        for target in loo_target_list:
+            bk = str(target.get("board_kind", "CONCEPT"))
+            loo_res = compute_sector_loo_and_support(
+                target_entity_id=str(target["entity_id"]),
+                boards_t=(),
+                boards_t1={},
+                boards_t3={},
+                primary_industry_id=target.get("primary_industry_id"),
+                board_kind=bk,
+                membership_known=kind_membership_known_map.get(bk, False),
+                precomputed_baseline=loo_baselines.get(bk),
+            )
+            out.append((bk, loo_res))
+        return out
+
+    # 按 4*workers 切细块，避免 CONCEPT(重) 与 INDUSTRY(轻) 负载不均
+    chunk_size = max(32, (n_targets + workers * 4 - 1) // (workers * 4))
+    chunks = [
+        list(loo_target_list[i : i + chunk_size])
+        for i in range(0, n_targets, chunk_size)
+    ]
+    results: list[tuple[str, Mapping[str, Any]]] = []
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        initializer=_r03_loo_worker_init,
+        initargs=(loo_baselines, kind_membership_known_map),
+    ) as executor:
+        for part in executor.map(_r03_loo_worker_chunk, chunks):
+            results.extend(part)
+    return results
 
 
 def _strict_int(value: Any) -> int | None:
@@ -1501,20 +1583,20 @@ def run_r03_formal_sector_day(
                 ok_t3 = False
             kind_membership_known_map[bk] = ok_t1 and ok_t3
 
-        loo_batch: list[tuple[str, Mapping[str, Any]]] = []
-        for target in loo_target_list:
-            bk = str(target.get("board_kind", "CONCEPT"))
-            kind_membership_known = kind_membership_known_map.get(bk, False)
-            loo_res = compute_sector_loo_and_support(
-                target_entity_id=str(target["entity_id"]),
+        loo_baselines: dict[str, dict[str, Any]] = {}
+        for bk in {str(t.get("board_kind", "CONCEPT")) for t in loo_target_list}:
+            loo_baselines[bk] = prepare_sector_loo_baseline(
                 boards_t=boards_t,
                 boards_t1=boards_t1,
                 boards_t3=boards_t3,
-                primary_industry_id=target.get("primary_industry_id"),
                 board_kind=bk,
-                membership_known=kind_membership_known,
             )
-            loo_batch.append((bk, loo_res))
+
+        loo_batch = _compute_r03_loo_batch_parallel(
+            loo_target_list=loo_target_list,
+            loo_baselines=loo_baselines,
+            kind_membership_known_map=kind_membership_known_map,
+        )
         if loo_batch:
             res = write_r03_loo_day_batch(
                 config,
