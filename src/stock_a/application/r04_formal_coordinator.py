@@ -195,7 +195,18 @@ def _state_from_pg_row(
     )
 
 
-def _state_to_pg_dict(st: State, *, session_date: date) -> dict[str, Any]:
+def _state_to_pg_dict(
+    st: State, *, session_date: date, today_coordinate_id: str | None = None
+) -> dict[str, Any]:
+    resolved_coord = (
+        today_coordinate_id
+        if isinstance(today_coordinate_id, str) and today_coordinate_id
+        else (
+            st.event.failure_line.coordinate_id
+            if st.event is not None
+            else "FORWARD_ADJUSTED"
+        )
+    )
     return {
         "entity_type": st.entity_type,
         "entity_id": st.entity_id,
@@ -204,9 +215,7 @@ def _state_to_pg_dict(st: State, *, session_date: date) -> dict[str, Any]:
         "ordinal": st.ordinal,
         "rule_identity": st.rule_identity,
         "episode_id": st.episode_id,
-        "coordinate_id": st.event.failure_line.coordinate_id
-        if st.event is not None
-        else "FORWARD_ADJUSTED",
+        "coordinate_id": resolved_coord,
         "input_ref": st.input_ref,
         "prior_mode": "PREVIOUS_ACCEPTED"
         if st.ordinal > st.birth_ordinal
@@ -1288,16 +1297,31 @@ def run_r04_d2_and_downstream_day(
         raw_qfq_rows = cursor.execute(
             """
             SELECT source_symbol,
+                   session_date,
                    qfq_close, qfq_close_quality, qfq_price_reason AS qfq_close_reason,
                    qfq_high, qfq_high_quality, qfq_high_reason,
+                   qfq_preclose, qfq_preclose_quality,
+                   raw_close, raw_close_quality, price_quality,
+                   raw_preclose, raw_preclose_quality,
+                   qfq_bar_status, qfq_tradestatus_value, qfq_tradestatus_quality,
+                   qfq_adjustflag,
                    qfq_source_capture_id
             FROM stock.source_raw_daily
-            WHERE session_date = %s AND source_capture_id = %s
+            WHERE session_date = %s
+              AND qfq_source_capture_id IS NOT NULL
+              AND qfq_price_quality IS NOT NULL
             """,
-            (target_session, source_capture_id),
+            (target_session,),
         ).fetchall()
         raw_qfq_cols = [d[0] for d in cursor.description]
         raw_qfq_by_symbol = {r[0]: dict(zip(raw_qfq_cols, r)) for r in raw_qfq_rows}
+        missing_raw_seed_symbols = sorted(set(seed_by_symbol) - set(raw_qfq_by_symbol))
+        if seed_by_symbol and (not raw_qfq_by_symbol or missing_raw_seed_symbols):
+            raise RuntimeError(
+                f"R04_TARGET_RAW_QFQ_ROWS_MISSING: 目标交易日 {target_session.isoformat()} "
+                f"缺少 {len(missing_raw_seed_symbols)}/{len(seed_by_symbol)} 只研究股的 source_raw_daily QFQ 价格事实"
+                f"（样例={missing_raw_seed_symbols[:5]}），拒绝静默写入空高价与未知坐标。"
+            )
 
         adm_rows = cursor.execute(
             """
@@ -1464,19 +1488,39 @@ def run_r04_d2_and_downstream_day(
                 if ep_id and max_ord is not None:
                     last_improvement_by_ep[ep_id] = int(max_ord)
 
-        # 若存在 t-1 合法 FORMAL 父，只为这些证券批量读近 29 个官方会话 Raw 行以生产 PB/CONTINUE
+        # 若存在 t-1 合法 FORMAL 父，批量读覆盖 pb_sessions 与全部旧父 birth_session 的 Raw 行
+        # 以同时支撑 PB/CONTINUE 生产与旧冻结线/旧峰/旧支撑的跨捕获经济坐标连续性证明
         parent_symbols = sorted(
             sym
             for sym, sts in prior_states_by_symbol.items()
             if any(st.kind == "FORMAL" and st.entity_type == "STOCK" for st in sts)
         )
         pb_raw_by_sym_session: dict[str, dict[Any, Any]] = {}
+        coord_proof_sessions: tuple[date, ...] = pb_sessions
         if parent_symbols and pb_sessions:
+            min_needed_session = pb_sessions[0]
+            for sym in parent_symbols:
+                for st in prior_states_by_symbol.get(sym, ()):
+                    if st.episode_id and st.episode_id in prior_episode_birth_session:
+                        b_day = prior_episode_birth_session[st.episode_id]
+                        if type(b_day) is date and b_day < min_needed_session:
+                            min_needed_session = b_day
+                for sup in d1_supports_by_symbol.get(sym, ()):
+                    c_day = sup.get("created_session")
+                    if type(c_day) is date and c_day < min_needed_session:
+                        min_needed_session = c_day
+            coord_proof_sessions = (
+                tuple(d for d in sessions if min_needed_session <= d <= target_session)
+                or pb_sessions
+            )
             pb_raw_rows = cursor.execute(
                 """
                 SELECT source_symbol, session_date, source_capture_id,
                        raw_source_capture_id, qfq_source_capture_id,
                        bar_status, bar_reason, raw_adjustflag,
+                       raw_close, raw_close_quality, price_quality,
+                       raw_preclose, raw_preclose_quality,
+                       qfq_preclose, qfq_preclose_quality,
                        CASE WHEN qfq_adjustflag::text = '2' THEN 'FORWARD_ADJUSTED' ELSE NULL END AS qfq_price_coordinate,
                        qfq_adjustflag,
                        qfq_response_session_date, qfq_response_source_code,
@@ -1492,7 +1536,7 @@ def run_r04_d2_and_downstream_day(
                   AND session_date = ANY(%s::date[])
                 ORDER BY source_symbol, session_date
                 """,
-                (parent_symbols, list(pb_sessions)),
+                (parent_symbols, list(coord_proof_sessions)),
             ).fetchall()
             pb_cols = [d[0] for d in cursor.description]
             for r in pb_raw_rows:
@@ -1501,6 +1545,86 @@ def run_r04_d2_and_downstream_day(
                     rd["source_symbol"], {"_target_session": target_session}
                 )
                 sym_rows[rd["session_date"]] = rd
+
+        # P1-1：为全部 t-1 旧 episode 批量查询原 T0 已登记观察任务的最长到期与计算完成态
+        prior_ep_ids = sorted(
+            {
+                st.episode_id
+                for sts in prior_states_by_symbol.values()
+                for st in sts
+                if st.episode_id
+            }
+        )
+        obs_by_episode: dict[str, list[tuple[int, date]]] = {}
+        obs_done_horizons: dict[int, set[int]] = {}
+        fwd_path_done_by_sym_t0: set[tuple[str, date]] = set()
+        if prior_ep_ids:
+            cursor.execute(
+                """
+                SELECT o.episode_id, o.id, o.t0_session
+                FROM stock.formal_research_observations o
+                WHERE o.episode_id = ANY(%s::text[])
+                """,
+                (prior_ep_ids,),
+            )
+            obs_ids: list[int] = []
+            for ep_id, obs_id, t0_day in cursor.fetchall():
+                if ep_id and obs_id is not None and isinstance(t0_day, date):
+                    obs_by_episode.setdefault(str(ep_id), []).append(
+                        (int(obs_id), t0_day)
+                    )
+                    obs_ids.append(int(obs_id))
+            if obs_ids:
+                cursor.execute(
+                    """
+                    SELECT observation_id, horizon
+                    FROM stock.formal_forward_target_outcomes
+                    WHERE observation_id = ANY(%s::bigint[])
+                      AND outcome_quality IS DISTINCT FROM 'NOT_DUE'
+                    """,
+                    (obs_ids,),
+                )
+                for obs_id, h_val in cursor.fetchall():
+                    if obs_id is not None and h_val is not None:
+                        obs_done_horizons.setdefault(int(obs_id), set()).add(int(h_val))
+            prior_birth_pairs = sorted(
+                {
+                    (
+                        st.entity_id,
+                        prior_episode_birth_session.get(
+                            st.episode_id,
+                            sessions[st.birth_ordinal]
+                            if st.birth_ordinal is not None
+                            and 0 <= st.birth_ordinal < len(sessions)
+                            else None,
+                        ),
+                    )
+                    for sts in prior_states_by_symbol.values()
+                    for st in sts
+                    if st.episode_id and st.entity_type == "STOCK"
+                }
+                - {(s, None) for s in prior_states_by_symbol}
+            )
+            valid_birth_pairs = [
+                (s, bd) for s, bd in prior_birth_pairs if isinstance(bd, date)
+            ]
+            if valid_birth_pairs:
+                birth_syms = sorted({s for s, _ in valid_birth_pairs})
+                birth_dates = sorted({bd for _, bd in valid_birth_pairs})
+                cursor.execute(
+                    """
+                    SELECT source_symbol, target_session
+                    FROM stock.source_forward_path_facts
+                    WHERE source_symbol = ANY(%s::text[])
+                      AND target_session = ANY(%s::date[])
+                      AND horizon = 20
+                      AND maturity NOT IN ('NOT_DUE_AT_CUTOFF', 'NOT_COMPUTED')
+                    """,
+                    (birth_syms, birth_dates),
+                )
+                for s_val, t0_val in cursor.fetchall():
+                    if s_val and isinstance(t0_val, date):
+                        fwd_path_done_by_sym_t0.add((str(s_val), t0_val))
 
     # 3. 逐股生产 PB/CONTINUE 与推进 D2 生命周期
     episodes_to_upsert: list[dict[str, Any]] = []
@@ -1631,7 +1755,48 @@ def run_r04_d2_and_downstream_day(
             else unknown("QFQ_BASIS_NOT_COMPARABLE")
         )
 
-        # 关联支撑硬破状态（使用稳定 anchor_uid）
+        # 跨捕获经济坐标连续性证明辅助（基于已批量读取的真实逐日 Raw 行）
+        from dataclasses import replace as _dc_replace
+        from stock_a.research.d0_price_facts import qfq_series_economically_comparable
+
+        sym_raw_history = pb_raw_by_sym_session.get(sym, {})
+
+        def _session_comparable_to_today(origin_day: date | None) -> bool:
+            if type(origin_day) is not date or origin_day > target_session:
+                return False
+            if origin_day == target_session:
+                return qfq_cap is not None and rq.get("qfq_close_quality") == "OBSERVED"
+            if not sym_raw_history:
+                return False
+            return qfq_series_economically_comparable(
+                sym_raw_history,
+                origin_day,
+                target_session,
+                official_sessions=coord_proof_sessions,
+            )
+
+        comparable_failure_lines: dict[str, FieldValue] = {}
+        for prior_st in p_states:
+            if (
+                prior_st.kind == "FORMAL"
+                and prior_st.episode_id
+                and prior_st.event is not None
+            ):
+                prior_coord = prior_st.event.failure_line.coordinate_id
+                if prior_coord == coord_id:
+                    comparable_failure_lines[prior_st.episode_id] = FieldValue(
+                        prior_st.event.failure_line.value
+                    )
+                else:
+                    b_sess = prior_episode_birth_session.get(prior_st.episode_id)
+                    if b_sess is None and 0 <= prior_st.birth_ordinal < len(sessions):
+                        b_sess = sessions[prior_st.birth_ordinal]
+                    if _session_comparable_to_today(b_sess):
+                        comparable_failure_lines[prior_st.episode_id] = FieldValue(
+                            prior_st.event.failure_line.value
+                        )
+
+        # 关联支撑硬破状态（使用稳定 anchor_uid，支持已证跨捕获经济坐标对齐）
         sym_sups = d1_supports_by_symbol.get(sym, ())
         linked_breaches: dict[str, Fact] = {}
         sups_by_uid: dict[str, Mapping[str, Any]] = {}
@@ -1657,11 +1822,16 @@ def run_r04_d2_and_downstream_day(
                 breach_fv = FieldValue(st_val == "BROKEN")
             else:
                 breach_fv = unknown(sup.get("reason") or "SUPPORT_STATE_UNKNOWN")
+            sup_coord = sup.get("coordinate_id") or coord_id
+            if sup_coord != coord_id and _session_comparable_to_today(
+                sup.get("created_session")
+            ):
+                sup_coord = coord_id
             linked_breaches[uid] = _mk_fact(
                 breach_fv,
                 entity_id=sym,
                 session_date=target_session,
-                coordinate_id=sup.get("coordinate_id") or coord_id,
+                coordinate_id=sup_coord,
                 source_ref=f"D1_SUPPORT:{uid}",
             )
 
@@ -1690,11 +1860,20 @@ def run_r04_d2_and_downstream_day(
                 )
             )
             prior_sups_for_sym = prior_d1_supports_by_symbol.get(sym, ())
-            prior_sups_by_uid = {
-                str(r["anchor_uid"]): r
-                for r in prior_sups_for_sym
-                if r.get("anchor_uid")
-            }
+            prior_sups_by_uid: dict[str, Mapping[str, Any]] = {}
+            for r in prior_sups_for_sym:
+                if not r.get("anchor_uid"):
+                    continue
+                uid_str = str(r["anchor_uid"])
+                r_coord = r.get("coordinate_id")
+                if (
+                    r_coord
+                    and r_coord != coord_id
+                    and _session_comparable_to_today(r.get("created_session"))
+                ):
+                    prior_sups_by_uid[uid_str] = {**r, "coordinate_id": coord_id}
+                else:
+                    prior_sups_by_uid[uid_str] = r
             applicable_prior_anchor_ids = frozenset(
                 str(r["anchor_uid"])
                 for r in prior_sups_for_sym
@@ -1719,6 +1898,22 @@ def run_r04_d2_and_downstream_day(
                     prev_session is not None and sym in prior_d1_completed_symbols
                 ),
             )
+            sym_prior_peaks: dict[str, PeakEvent] = {}
+            for prior_st in p_states:
+                ep_id = prior_st.episode_id
+                if ep_id and ep_id in prior_peaks_by_ep:
+                    pk = prior_peaks_by_ep[ep_id]
+                    if pk.coordinate_id != coord_id and _session_comparable_to_today(
+                        getattr(pk, "session", None)
+                        or (
+                            sessions[pk.ordinal]
+                            if 0 <= pk.ordinal < len(sessions)
+                            else None
+                        )
+                    ):
+                        sym_prior_peaks[ep_id] = _dc_replace(pk, coordinate_id=coord_id)
+                    else:
+                        sym_prior_peaks[ep_id] = pk
             pb_res = produce_pb_continue_and_peaks_for_stock(
                 entity_id=sym,
                 target_session=target_session,
@@ -1730,7 +1925,7 @@ def run_r04_d2_and_downstream_day(
                 source_capture_id=source_capture_id,
                 coordinate_id=coord_id,
                 prior_states=p_states,
-                prior_peaks_by_parent=prior_peaks_by_ep,
+                prior_peaks_by_parent=sym_prior_peaks,
                 prior_supports_by_parent=prior_bindings,
                 prior_lineage_unknown=(p_gap_reason is not None),
                 gates=common_gate_fvs,
@@ -1893,6 +2088,46 @@ def run_r04_d2_and_downstream_day(
             ("WARM", warm_fv),
             ("CONFIRMED", confirmed_fv),
         )
+        followup_complete_by_episode: dict[str, FieldValue] = {}
+        for prior_st in p_states:
+            ep_id = prior_st.episode_id
+            if not ep_id:
+                continue
+            ep_obs = obs_by_episode.get(ep_id, ())
+            if ep_obs:
+                max_due_ord = max(
+                    session_to_ordinal.get(t0_d, prior_st.birth_ordinal or 0) + 20
+                    for _oid, t0_d in ep_obs
+                )
+                if ordinal < max_due_ord:
+                    followup_complete_by_episode[ep_id] = FieldValue(False)
+                elif all(20 in obs_done_horizons.get(oid, set()) for oid, _ in ep_obs):
+                    followup_complete_by_episode[ep_id] = FieldValue(True)
+                else:
+                    followup_complete_by_episode[ep_id] = unknown(
+                        "FOLLOWUP_OBSERVATION_NOT_COMPUTED"
+                    )
+            else:
+                b_ord = prior_st.birth_ordinal
+                b_sess = prior_episode_birth_session.get(
+                    ep_id,
+                    sessions[b_ord]
+                    if b_ord is not None and 0 <= b_ord < len(sessions)
+                    else None,
+                )
+                if b_ord is None or b_sess is None:
+                    followup_complete_by_episode[ep_id] = unknown(
+                        "FOLLOWUP_BIRTH_SESSION_UNKNOWN"
+                    )
+                elif ordinal < b_ord + 20:
+                    followup_complete_by_episode[ep_id] = FieldValue(False)
+                elif (sym, b_sess) in fwd_path_done_by_sym_t0:
+                    followup_complete_by_episode[ep_id] = FieldValue(True)
+                else:
+                    followup_complete_by_episode[ep_id] = unknown(
+                        "FOLLOWUP_OBSERVATION_NOT_COMPUTED"
+                    )
+
         d2_inp = D2DayInputs(
             entity_id=sym,
             entity_type="STOCK",
@@ -1909,10 +2144,12 @@ def run_r04_d2_and_downstream_day(
             damage=dmg_fv,
             extension=ext_fv,
             metric=metric_fv,
-            followup_complete=unknown("FOLLOWUP_NOT_COMPUTED"),
+            followup_complete=FieldValue(False),
+            followup_complete_by_episode=followup_complete_by_episode,
             close_in_today_coordinate=close_fv,
             high_in_today_coordinate=high_fv,
             coordinate_comparable=coord_comparable,
+            comparable_failure_lines=comparable_failure_lines,
             linked_hard_breaches=linked_breaches,
             formal_events=tuple(ev_list),
             prior_primary_episode_id=prior_primary_by_symbol.get(sym),
@@ -1971,7 +2208,9 @@ def run_r04_d2_and_downstream_day(
                 }
             )
             day_states_to_persist.append(
-                _state_to_pg_dict(st, session_date=target_session)
+                _state_to_pg_dict(
+                    st, session_date=target_session, today_coordinate_id=coord_id
+                )
             )
 
         primaries_to_persist.append(

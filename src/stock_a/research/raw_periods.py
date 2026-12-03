@@ -66,6 +66,7 @@ class RawDailyBar:
     amount_unit_status: str | None
     trade_status_state: str = "UNKNOWN"
     trade_status_reason: str | None = None
+    raw_row: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -277,6 +278,7 @@ def _daily_bar(
         amount_unit_status=row.get("amount_unit_status"),
         trade_status_state=trade_status_state,
         trade_status_reason=trade_status_reason,
+        raw_row=row,
     )
 
 
@@ -403,9 +405,35 @@ def _aggregate_period(
         and row.source_capture_id is None
         for row in daily_rows
     )
-    qfq_capture_continuity_unproven = price_coordinate == "FORWARD_ADJUSTED" and (
-        len(period_capture_ids) > 1 or unbound_actual_capture
-    )
+    if price_coordinate != "FORWARD_ADJUSTED":
+        qfq_capture_continuity_unproven = False
+    elif unbound_actual_capture:
+        qfq_capture_continuity_unproven = True
+    elif len(period_capture_ids) <= 1:
+        qfq_capture_continuity_unproven = False
+    else:
+        from stock_a.research.d0_price_facts import qfq_pair_economically_comparable
+
+        actual_rows_in_period = [
+            row
+            for row in daily_rows
+            if row.bar_status == "TARGET_PRESENT" and row.trade_status_state == "ACTUAL"
+        ]
+        # 若跨捕获每日条目的原始字典可用且相邻全部通过经济坐标连续证明，则判定可比
+        qfq_capture_continuity_unproven = not (
+            bool(actual_rows_in_period)
+            and all(
+                isinstance(getattr(r, "raw_row", None), Mapping)
+                for r in actual_rows_in_period
+            )
+            and all(
+                qfq_pair_economically_comparable(
+                    actual_rows_in_period[idx].raw_row,
+                    actual_rows_in_period[idx + 1].raw_row,
+                )
+                for idx in range(len(actual_rows_in_period) - 1)
+            )
+        )
     period_source_capture_id = (
         next(iter(period_capture_ids)) if len(period_capture_ids) == 1 else None
     )

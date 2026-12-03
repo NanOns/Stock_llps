@@ -4748,8 +4748,10 @@ def read_baostock_price_catalog(
                     WHERE qfq_rows>0
                ), fact_counts AS (
                    SELECT b.session_date,b.coordinate,
-                          CASE WHEN count(DISTINCT b.capture_id)=1
-                               THEN min(b.capture_id) END AS source_capture_id,
+                          (array_agg(b.capture_id ORDER BY b.row_count DESC, b.capture_id ASC))[1]
+                              AS primary_capture_id,
+                          array_agg(DISTINCT b.capture_id ORDER BY b.capture_id)
+                              AS source_capture_ids,
                           count(DISTINCT b.capture_id)::bigint AS capture_count,
                           max(c.requested_symbol_count)::bigint
                               AS capture_requested_symbol_count,
@@ -4800,7 +4802,8 @@ def read_baostock_price_catalog(
                       AND f.session_date BETWEEN ic.start_s AND ic.end_s
                     GROUP BY f.session_date,f.coordinate
                )
-                SELECT f.session_date,f.coordinate,f.source_capture_id,
+                SELECT f.session_date,f.coordinate,f.primary_capture_id,
+                       f.source_capture_ids,
                        f.capture_count,f.requests_complete,
                        f.capture_requested_symbol_count,
                        coalesce(e.expected_symbol_count,0),
@@ -4819,7 +4822,8 @@ def read_baostock_price_catalog(
         (
             session,
             coordinate,
-            capture_id,
+            primary_capture_id,
+            source_capture_ids_raw,
             capture_count,
             requests_complete,
             capture_requested,
@@ -4832,7 +4836,9 @@ def read_baostock_price_catalog(
             observed_count,
         ) = row
         session_text = session.isoformat()
-        capture_id = int(capture_id) if capture_id is not None else None
+        source_capture_ids = sorted(
+            {int(v) for v in (source_capture_ids_raw or ()) if v is not None}
+        )
         capture_count = int(capture_count)
         expected_symbols = int(expected_symbols)
         row_count = int(row_count)
@@ -4846,16 +4852,20 @@ def read_baostock_price_catalog(
             and row_count == expected_symbols
             and int(symbol_count) == row_count
         )
+        coverage_complete = rows_closed and int(quality_count) == row_count
+        capture_id = (
+            int(primary_capture_id)
+            if primary_capture_id is not None
+            and (capture_count == 1 or coverage_complete)
+            else None
+        )
         version = {
             "session_date": session_text,
             "source_capture_id": capture_id,
+            "source_capture_ids": source_capture_ids,
             "capture_count": capture_count,
             "price_coordinate": coordinate,
-            "coverage_status": (
-                "COMPLETE"
-                if rows_closed and int(quality_count) == row_count
-                else "INCOMPLETE"
-            ),
+            "coverage_status": "COMPLETE" if coverage_complete else "INCOMPLETE",
             "requests_complete": bool(requests_complete),
             "capture_requested_symbol_count": capture_requested,
             "registered_symbol_count": registered_symbols,

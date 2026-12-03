@@ -3699,8 +3699,10 @@ class DataJobCoordinator:
 
         stateful_modules = {
             "LIMIT_UP_LADDER",
-            "D2_LIFECYCLE",
+            "MARKET_INDICES_ENV",
+            "R03_SECTOR_NATIVE",
             "R03_SECTOR_ROTATION",
+            "D2_LIFECYCLE",
             "FORMAL_FOCUS",
             "OBSERVATION_SEGMENTS",
         }
@@ -3726,8 +3728,54 @@ class DataJobCoordinator:
                         mod_days.add(iso)
             module_sessions[mod] = sorted(mod_days)
 
+        # A02：市场宽度(r03_formal_market_breadth_facts)补齐/更新 → 自动联动 MARKET_INDICES_ENV 当日及滞回后继
+        mkt_breadth_scheduled = {
+            iso
+            for iso in module_sessions.get("MARKET_BREADTH", ())
+            if iso in biz_expected_isos
+        }
+        stale_env_breadth_days: set[str] = set(mkt_breadth_scheduled)
+        if biz_expected_days:
+            try:
+                from stock_a.storage.postgres.source_raw import (
+                    _transaction as _env_chk_tx,
+                )
+
+                with _env_chk_tx(
+                    self.config, write=False, statement_timeout_ms=10000
+                ) as (_conn, _chk_cur, _):
+                    _chk_cur.execute(
+                        """
+                        SELECT b.trade_date
+                        FROM stock.r03_formal_market_breadth_facts b
+                        LEFT JOIN stock.source_market_environment_day_facts e
+                          ON e.target_session = b.trade_date
+                        WHERE b.trade_date = ANY(%s::date[])
+                          AND b.status = 'OBSERVED'
+                          AND (
+                              e.target_session IS NULL
+                              OR e.breadth_source_kind IS DISTINCT FROM 'FORMAL_UNIVERSE'
+                              OR e.breadth_axis = 'UNKNOWN'
+                          )
+                        """,
+                        (list(biz_expected_days),),
+                    )
+                    for (td_val,) in _chk_cur.fetchall():
+                        if isinstance(td_val, date):
+                            stale_env_breadth_days.add(td_val.isoformat())
+            except Exception:  # noqa: BLE001
+                pass
+        if stale_env_breadth_days:
+            earliest_env_day = min(stale_env_breadth_days)
+            env_cascade = {
+                iso for iso in biz_expected_isos if iso >= earliest_env_day
+            } | stale_env_breadth_days
+            module_sessions["MARKET_INDICES_ENV"] = sorted(
+                set(module_sessions.get("MARKET_INDICES_ENV", ())) | env_cascade
+            )
+
         # A02-3 / T18-A04：核查已完成的 R03_SECTOR_NATIVE 对应 t-1/t-3 合法预热端点是否缺失，
-        # 或上游确在旧 R03 之后补齐/修订且存在真实可用指标（绝不因短窗口合法历史不足 dq5/bd1=NULL 反复重算）
+        # 或历史仍残留已正式排除的非题材GN板块/行数与进度失配
         r03_native_done = _mod_done("R03_SECTOR_NATIVE")
         r03_existing_check_days = [
             d for d in biz_expected_days if d.isoformat() in r03_native_done
@@ -3739,6 +3787,36 @@ class DataJobCoordinator:
             official_idx=eligible_idx_by_day,
         )
         r03_dep_recompute_days: set[str] = set()
+        if r03_existing_check_days:
+            try:
+                from stock_a.sources.tdx.sector_members import (
+                    EXCLUDED_NON_CONCEPT_GN_BOARD_IDS,
+                )
+                from stock_a.storage.postgres.source_raw import (
+                    _transaction as _r03_chk_tx,
+                )
+
+                with _r03_chk_tx(
+                    self.config, write=False, statement_timeout_ms=10000
+                ) as (_conn, _r03_cur, _):
+                    _r03_cur.execute(
+                        """
+                        SELECT DISTINCT trade_date
+                        FROM stock.r03_sector_native_day_facts
+                        WHERE trade_date = ANY(%s::date[])
+                          AND board_kind = 'CONCEPT'
+                          AND board_id = ANY(%s::text[])
+                        """,
+                        (
+                            list(r03_existing_check_days),
+                            sorted(EXCLUDED_NON_CONCEPT_GN_BOARD_IDS),
+                        ),
+                    )
+                    for (td_val,) in _r03_cur.fetchall():
+                        if isinstance(td_val, date):
+                            r03_dep_recompute_days.add(td_val.isoformat())
+            except Exception:  # noqa: BLE001
+                pass
         r03_missing_core_endpoints: set[str] = set()
         r03_missing_cs_d0_endpoints: set[str] = set()
         for d in r03_existing_check_days:
@@ -3781,11 +3859,11 @@ class DataJobCoordinator:
             stateful_after = {
                 iso for iso in biz_expected_isos if iso >= min_r03_dep
             } | r03_dep_recompute_days
-            for _r03_m in ("R03_SECTOR_NATIVE", "R03_SECTOR_OVERLAP", "R03_SECTOR_LOO"):
+            for _r03_m in ("R03_SECTOR_OVERLAP", "R03_SECTOR_LOO"):
                 module_sessions[_r03_m] = sorted(
                     set(module_sessions.get(_r03_m, ())) | r03_dep_recompute_days
                 )
-            for _st_m in ("R03_SECTOR_ROTATION", "D2_LIFECYCLE"):
+            for _st_m in ("R03_SECTOR_NATIVE", "R03_SECTOR_ROTATION", "D2_LIFECYCLE"):
                 module_sessions[_st_m] = sorted(
                     set(module_sessions.get(_st_m, ())) | stateful_after
                 )
@@ -9089,21 +9167,27 @@ def _check_baostock_prices_window_complete(
         for coord in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
             ver = by_session_coord.get((day_text, coord))
             cap_id = ver.get("source_capture_id") if isinstance(ver, Mapping) else None
-            if (
-                not isinstance(ver, Mapping)
-                or ver.get("coverage_status") != "COMPLETE"
-                or ver.get("capture_count") != 1
-                or type(cap_id) is not int
-                or cap_id <= 0
-            ):
+            cap_count = (
+                int(ver.get("capture_count") or 0) if isinstance(ver, Mapping) else 0
+            )
+            # 单日多捕获（如单股除权换基产生的新 QFQ capture）只要业务键覆盖完整闭合即合法放行；
+            # 仅在未完整闭合或缺少代表捕获ID时判为不完整/冲突。
+            coord_closed = (
+                isinstance(ver, Mapping)
+                and ver.get("coverage_status") == "COMPLETE"
+                and cap_count >= 1
+                and type(cap_id) is int
+                and cap_id > 0
+            )
+            if not coord_closed:
                 complete = False
                 day_ok = False
                 coordinate_complete[coord] = False
                 if not isinstance(ver, Mapping):
                     incomplete_reasons.append(f"{day_text}:{coord}:MISSING")
-                elif ver.get("capture_count") != 1:
+                elif cap_count != 1 and ver.get("coverage_status") != "COMPLETE":
                     incomplete_reasons.append(
-                        f"{day_text}:{coord}:CAPTURE_CONFLICT(caps={ver.get('capture_count')})"
+                        f"{day_text}:{coord}:CAPTURE_CONFLICT(caps={cap_count})"
                     )
                 else:
                     incomplete_reasons.append(
@@ -9113,7 +9197,7 @@ def _check_baostock_prices_window_complete(
                 coord_row_counts.append(int(ver.get("row_count", 0)))
             if (
                 isinstance(ver, Mapping)
-                and ver.get("capture_count") == 1
+                and (cap_count == 1 or ver.get("coverage_status") == "COMPLETE")
                 and type(cap_id) is int
                 and cap_id > 0
             ):
@@ -10833,20 +10917,29 @@ def _execute_baostock_source_stage(
             t_idx = official_sessions.index(target_day)
             if t_idx > 0:
                 prev_day = official_sessions[t_idx - 1]
-        if prev_day is not None:
-            ex_div_backfill = backfill_ex_dividend_qfq_history(
-                config,
-                target_session=target_day,
-                prev_session=prev_day,
-                cutoff=cutoff,
-                transport=plan.get("_baostock_transport"),
-                enforce_quota=True,
+        ex_div_backfill = backfill_ex_dividend_qfq_history(
+            config,
+            target_session=target_day,
+            prev_session=prev_day,
+            cutoff=cutoff,
+            transport=plan.get("_baostock_transport"),
+            enforce_quota=True,
+        )
+        if ex_div_backfill.get("symbols"):
+            # 定向除权换基产生了独立新 qfq_source_capture_id，重新校验窗口覆盖状态
+            final_px_check = _check_baostock_prices_window_complete(
+                config, sessions=sessions, cutoff=cutoff
+            )
+            resolved_target_capture = (
+                final_px_check.get("target_capture_id") or resolved_target_capture
             )
     if isinstance(plan, dict):
         plan["_paired_source_capture_id"] = resolved_target_capture
         plan["_paired_capture_uuid"] = str(capture_uuid)
         plan["_source_symbols"] = tuple(universe)
         plan["_eligible_sessions_by_symbol"] = eligible_sessions_by_symbol
+        if ex_div_backfill is not None:
+            plan["_ex_dividend_qfq_backfill"] = ex_div_backfill
 
     return {
         "status": "COMPLETED",
@@ -11809,20 +11902,28 @@ def _execute_shared_production_chain_impl(
                         ) as (_conn, capture_cursor, _):
                             capture_cursor.execute(
                                 """SELECT count(DISTINCT qfq_source_capture_id),
-                                          min(qfq_source_capture_id),
+                                          (SELECT qfq_source_capture_id
+                                           FROM stock.source_raw_daily
+                                           WHERE session_date=%s
+                                             AND source_symbol=ANY(%s::text[])
+                                             AND board IN ('MAIN_BOARD','GEM','STAR_BOARD')
+                                             AND qfq_source_capture_id IS NOT NULL
+                                           GROUP BY qfq_source_capture_id
+                                           ORDER BY count(*) DESC, qfq_source_capture_id ASC
+                                           LIMIT 1),
                                           count(DISTINCT source_symbol)
                                    FROM stock.source_raw_daily
                                    WHERE session_date=%s
                                      AND source_symbol=ANY(%s::text[])
                                      AND board IN ('MAIN_BOARD','GEM','STAR_BOARD')
                                      AND qfq_source_capture_id IS NOT NULL""",
-                                (day, list(target_symbols)),
+                                (day, list(target_symbols), day, list(target_symbols)),
                             )
                             qfq_capture_count, candidate_capture, covered_symbols = (
                                 capture_cursor.fetchone()
                             )
                         if (
-                            qfq_capture_count == 1
+                            qfq_capture_count >= 1
                             and type(candidate_capture) is int
                             and covered_symbols == len(target_symbols)
                         ):
@@ -11843,8 +11944,6 @@ def _execute_shared_production_chain_impl(
                                 == "COMPLETE"
                                 and candidate_context.get("source_capture_id")
                                 == candidate_capture
-                                and candidate_context.get("capture_expected_row_count")
-                                == len(target_symbols)
                                 and candidate_context.get("research_expected_row_count")
                                 == len(target_symbols)
                             ):
@@ -12903,11 +13002,20 @@ def _execute_shared_production_chain_impl(
                     date.fromisoformat(s) if isinstance(s, str) else s
                     for s in plan.get("ordered_sessions", ())
                 )
+                cap_by_day_env = plan.get("endpoint_capture_ids_by_session")
+                day_iso_env = day.isoformat()
+                day_stock_cap = (
+                    int(cap_by_day_env[day_iso_env])
+                    if isinstance(cap_by_day_env, Mapping)
+                    and day_iso_env in cap_by_day_env
+                    and cap_by_day_env[day_iso_env] is not None
+                    else source_capture_id
+                )
                 report = persist_market_indices_and_environment_for_session(
                     config,
                     target_session=day,
                     research_cutoff=cutoff,
-                    stock_capture_id=source_capture_id,
+                    stock_capture_id=day_stock_cap,
                     index_capture_id=idx_capture_id,
                 )
                 expected_by_table = {
@@ -12918,7 +13026,7 @@ def _execute_shared_production_chain_impl(
                     ),
                     "stock.source_market_environment_day_facts": (
                         report["environment_rows"],
-                        source_capture_id,
+                        day_stock_cap,
                         "MARKET_PRESENTATION_R1",
                     ),
                 }
@@ -13140,7 +13248,7 @@ def _execute_shared_production_chain_impl(
                         config,
                         target_session=day,
                         research_cutoff=cutoff,
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_ff_cap,
                         d1_history_session_count=d1_win_for_ma,
                         events_by_symbol={
                             sym: ma_events_by_sym.get(sym, ()) for sym in scoped_ma_syms
@@ -14669,11 +14777,19 @@ def _execute_shared_production_chain_impl(
                 )
                 continue
             begin_callback(job_id=job_id, units=day_units)
+            cap_by_day_d2 = plan.get("endpoint_capture_ids_by_session")
+            day_source_capture_id = (
+                int(cap_by_day_d2[day_text])
+                if isinstance(cap_by_day_d2, Mapping)
+                and day_text in cap_by_day_d2
+                and cap_by_day_d2[day_text] is not None
+                else source_capture_id
+            )
             try:
                 d2_report = run_r04_d2_and_downstream_day(
                     config,
                     target_session=day,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=day_source_capture_id,
                     research_cutoff=cutoff,
                 )
                 expected_map = d2_report.get("expected_counts_by_table") or {}
@@ -14692,7 +14808,7 @@ def _execute_shared_production_chain_impl(
                         stage_code="D2_LIFECYCLE",
                         target_session=day,
                         business_table=unit["business_table"],
-                        source_capture_id=source_capture_id,
+                        source_capture_id=day_source_capture_id,
                         profile_history_session_count=None,
                         d1_history_session_count=None,
                         expected_rows=expected_rows,

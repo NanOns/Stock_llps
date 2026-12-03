@@ -259,6 +259,8 @@ _REASONS = {
 }
 
 _D0_LIQ20_THRESHOLD_CNY = Fraction(20_000_000)
+# 实测 BaoStock adjustflag=2 前复权因子存在 1e-6 ~ 4e-5 级尾差，用于已证同股连续换基校验的舍入容差。
+BAOSTOCK_QFQ_ROUNDING_TOLERANCE = Fraction(1, 10000)
 
 
 def _to_fraction(value: Any) -> Fraction | None:
@@ -297,26 +299,87 @@ def _observed_positive_fraction(
     return val
 
 
+def _row_symbol_key(row: Mapping[str, Any]) -> str | None:
+    for key in ("source_symbol", "source_code"):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().upper()
+    return None
+
+
+def _row_has_valid_qfq_identity(row: Mapping[str, Any]) -> bool:
+    """核验单行 QFQ 响应身份、交易日一致性与基础正价格观测质量。"""
+    if not isinstance(row, Mapping):
+        return False
+    if "qfq_adjustflag" in row and row.get("qfq_adjustflag") not in (None, "2", 2):
+        return False
+    if "qfq_bar_status" in row and row.get("qfq_bar_status") not in (
+        None,
+        "TARGET_PRESENT",
+    ):
+        return False
+    row_date = row.get("session_date")
+    resp_date = row.get("qfq_response_session_date")
+    if type(row_date) is date and type(resp_date) is date and resp_date != row_date:
+        return False
+    sym = _row_symbol_key(row)
+    resp_code = row.get("qfq_response_source_code")
+    if (
+        sym is not None
+        and isinstance(resp_code, str)
+        and resp_code.strip()
+        and resp_code.strip().upper() != sym
+    ):
+        return False
+    qfq_close = _observed_positive_fraction(
+        row, "qfq_close", "qfq_close_quality", "qfq_price_quality"
+    )
+    if qfq_close is None:
+        return False
+    return True
+
+
 def qfq_pair_economically_comparable(
     prev_row: Mapping[str, Any], cur_row: Mapping[str, Any]
 ) -> bool:
     """核验相邻实际交易日跨捕获QFQ行是否同复权基准。
 
-    除同显式坐标或同qfq_source_capture_id外，跨捕获放行须同时满足精确数学不变式：
-    1) prev_raw_close == cur_raw_preclose（两日间无除权除息事件）；
-    2) prev_qfq_close == cur_qfq_preclose（前复权昨收严格连续）；
-    3) prev_qfq_close * cur_raw_close == cur_qfq_close * prev_raw_close（前后日复权因子完全相等）。
-    一旦发生除权除息或任一价格/质量缺失，立即返回False以阻断跨基准混算。
+    前置必须同时满足同证券、时间非倒序、双边合法QFQ观测质量与响应身份；
+    除同有效显式坐标或同qfq_source_capture_id外，跨捕获放行须满足：
+    1) 常规无除权日：prev_raw_close == cur_raw_preclose，且 prev_qfq_close 与
+       cur_qfq_preclose 一致（允许 BaoStock 供应方舍入容差 <= 1e-4），且前后日
+       复权因子一致；
+    2) 已完成定向换基除权日：prev_raw_close != cur_raw_preclose，且前日已按最新
+       基准复权（prev_qfq_close != prev_raw_close）并与 cur_qfq_preclose 衔接
+       在舍入容差 <= 1e-4 内。
+    不以单个价差替代完整前提校验；任一价格/质量/身份缺失或未换基除权跳口均返回False。
     """
+    if not _row_has_valid_qfq_identity(prev_row) or not _row_has_valid_qfq_identity(
+        cur_row
+    ):
+        return False
+    prev_sym = _row_symbol_key(prev_row)
+    cur_sym = _row_symbol_key(cur_row)
+    if prev_sym is not None and cur_sym is not None and prev_sym != cur_sym:
+        return False
+    prev_date = prev_row.get("session_date")
+    cur_date = cur_row.get("session_date")
+    if type(prev_date) is date and type(cur_date) is date and prev_date > cur_date:
+        return False
     prev_explicit = prev_row.get("qfq_coordinate_id")
     cur_explicit = cur_row.get("qfq_coordinate_id")
     if (
         isinstance(prev_explicit, str)
         and prev_explicit
+        and prev_explicit != "FORWARD_ADJUSTED"
+        and "COORDINATE_UNKNOWN" not in prev_explicit
         and isinstance(cur_explicit, str)
         and cur_explicit
+        and cur_explicit != "FORWARD_ADJUSTED"
+        and "COORDINATE_UNKNOWN" not in cur_explicit
     ):
-        return prev_explicit == cur_explicit
+        if prev_explicit == cur_explicit:
+            return True
     prev_cap = prev_row.get("qfq_source_capture_id")
     cur_cap = cur_row.get("qfq_source_capture_id")
     if type(prev_cap) is int and prev_cap > 0 and prev_cap == cur_cap:
@@ -324,6 +387,8 @@ def qfq_pair_economically_comparable(
     if not (
         type(prev_cap) is int and prev_cap > 0 and type(cur_cap) is int and cur_cap > 0
     ):
+        return False
+    if type(prev_date) is date and type(cur_date) is date and prev_date == cur_date:
         return False
     prev_raw_close = _observed_positive_fraction(
         prev_row, "raw_close", "raw_close_quality", "price_quality"
@@ -352,23 +417,93 @@ def qfq_pair_economically_comparable(
         or cur_qfq_preclose is None
     ):
         return False
-    # 情况1：无除权除息常规日，前日未复权收盘==当日未复权昨收，且前后日复权因子完全一致
+    # 情况1：无除权除息常规日，前日未复权收盘严格等于当日未复权昨收，
+    # 且前后日 QFQ 昨收连续、前后日复权因子相等（允许供应方 1e-4 舍入尾差）
     if (
         prev_raw_close == cur_raw_preclose
-        and prev_qfq_close == cur_qfq_preclose
-        and prev_qfq_close * cur_raw_close == cur_qfq_close * prev_raw_close
+        and abs(prev_qfq_close - cur_qfq_preclose) <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+        and (
+            prev_qfq_close * cur_raw_close == cur_qfq_close * prev_raw_close
+            or abs(prev_qfq_close / prev_raw_close - cur_qfq_close / cur_raw_close)
+            <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+        )
     ):
         return True
-    # 情况2：除权除息日已定向用 BaoStock adjustflag=2 补拉并覆盖前日前复权价，
+    # 情况2：除权除息日已定向用 BaoStock adjustflag=2 刷新新基准历史，
     # 表现为 prev_raw_close != cur_raw_preclose（发生除权），且前日 qfq_close 已对齐至当日 qfq_preclose
     # （容忍 BaoStock 前复权因子小数舍入误差 <= 1e-4），同时前日 qfq_close != prev_raw_close（已复权而非旧原值）。
     if (
         prev_raw_close != cur_raw_preclose
         and prev_qfq_close != prev_raw_close
-        and abs(prev_qfq_close - cur_qfq_preclose) <= Fraction(1, 10000)
+        and abs(prev_qfq_close - cur_qfq_preclose) <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE
     ):
         return True
     return False
+
+
+def qfq_series_economically_comparable(
+    rows_by_session: Mapping[Any, Any],
+    start_session: date,
+    end_session: date,
+    *,
+    official_sessions: Sequence[date] | None = None,
+) -> bool:
+    """核验 [start_session, end_session] 闭区间内所有实际交易日 QFQ 经济坐标连续可比。
+
+    - 若提供 official_sessions，则严格遍历区间内每个官方交易日（杜绝稀疏 dict 跳过缺口）；
+    - 允许跳过已确认停牌日（CONFIRMED_SUSPENSION），但任意非停牌缺失或质量未知立即返回 False；
+    - 区间内所有相邻实际交易日必须逐对通过 qfq_pair_economically_comparable。
+    """
+    if (
+        not isinstance(rows_by_session, Mapping)
+        or type(start_session) is not date
+        or type(end_session) is not date
+    ):
+        return False
+    lo, hi = (
+        (start_session, end_session)
+        if start_session <= end_session
+        else (end_session, start_session)
+    )
+    if official_sessions is not None:
+        dated_sessions = [
+            d for d in official_sessions if type(d) is date and lo <= d <= hi
+        ]
+        if (
+            not dated_sessions
+            or dated_sessions[0] != lo
+            or dated_sessions[-1] != hi
+            or dated_sessions != sorted(set(dated_sessions))
+        ):
+            return False
+    else:
+        dated_sessions = sorted(
+            d for d in rows_by_session.keys() if type(d) is date and lo <= d <= hi
+        )
+        if not dated_sessions or dated_sessions[0] != lo or dated_sessions[-1] != hi:
+            return False
+    prev_actual: Mapping[str, Any] | None = None
+    for d in dated_sessions:
+        item = rows_by_session.get(d)
+        if not isinstance(item, Mapping):
+            return False
+        trade_state, _ = trade_status_state_from_pg_row(
+            item, price_coordinate="FORWARD_ADJUSTED"
+        )
+        if trade_state == "CONFIRMED_SUSPENSION":
+            continue
+        if (
+            trade_state != "ACTUAL"
+            or item.get("qfq_bar_status") != "TARGET_PRESENT"
+            or not _row_has_valid_qfq_identity(item)
+        ):
+            return False
+        if prev_actual is not None and not qfq_pair_economically_comparable(
+            prev_actual, item
+        ):
+            return False
+        prev_actual = item
+    return prev_actual is not None
 
 
 def _has_qfq_comparable_evidence(
@@ -376,6 +511,7 @@ def _has_qfq_comparable_evidence(
     target_row: Mapping[str, Any] | None,
     *,
     rows_by_session: Mapping[Any, Any] | None = None,
+    official_sessions: Sequence[date] | None = None,
 ) -> bool:
     """判断跨捕获QFQ行是否携带真实合法同basis可比证据；无证跨捕获返回False。"""
     if not isinstance(row, Mapping) or not isinstance(target_row, Mapping):
@@ -386,37 +522,23 @@ def _has_qfq_comparable_evidence(
         return False
     if row_date == target_date:
         return qfq_pair_economically_comparable(row, target_row)
-    lo, hi = (
-        (row_date, target_date) if row_date < target_date else (target_date, row_date)
-    )
     if isinstance(rows_by_session, Mapping):
-        dated_sessions = sorted(
-            d for d in rows_by_session.keys() if type(d) is date and lo <= d <= hi
+        return qfq_series_economically_comparable(
+            rows_by_session,
+            row_date,
+            target_date,
+            official_sessions=official_sessions,
         )
-        if not dated_sessions or dated_sessions[0] != lo or dated_sessions[-1] != hi:
+    # 若提供了官方会话表且两日之间存在未提供的中间会话，禁止直接跳过中间日比对
+    if official_sessions is not None:
+        lo, hi = (
+            (row_date, target_date)
+            if row_date < target_date
+            else (target_date, row_date)
+        )
+        between = [d for d in official_sessions if type(d) is date and lo < d < hi]
+        if between:
             return False
-        prev_actual: Mapping[str, Any] | None = None
-        for d in dated_sessions:
-            item = rows_by_session.get(d)
-            if not isinstance(item, Mapping):
-                return False
-            trade_state, _ = trade_status_state_from_pg_row(
-                item, price_coordinate="FORWARD_ADJUSTED"
-            )
-            if trade_state == "CONFIRMED_SUSPENSION":
-                continue
-            if (
-                trade_state != "ACTUAL"
-                or item.get("qfq_bar_status") != "TARGET_PRESENT"
-            ):
-                return False
-            if prev_actual is not None and not qfq_pair_economically_comparable(
-                prev_actual, item
-            ):
-                return False
-            prev_actual = item
-        return prev_actual is not None
-    # 无完整区间行映射时，仅当两行直接满足相邻无除权连续不变式才放行
     first_row, second_row = (
         (row, target_row) if row_date < target_date else (target_row, row)
     )
@@ -1103,6 +1225,7 @@ def calculate_d0_severe_drop(
 
 
 __all__ = [
+    "BAOSTOCK_QFQ_ROUNDING_TOLERANCE",
     "D0FirstDayDamage",
     "D0Liq20Result",
     "D0Ols20Result",
@@ -1113,4 +1236,6 @@ __all__ = [
     "calculate_d0_ols20",
     "calculate_d0_prior5_below",
     "calculate_d0_severe_drop",
+    "qfq_pair_economically_comparable",
+    "qfq_series_economically_comparable",
 ]

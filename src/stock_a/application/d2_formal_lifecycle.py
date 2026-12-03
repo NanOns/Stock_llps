@@ -121,6 +121,7 @@ class D2DayInputs:
     prior_gap_reason: str | None = None
     coordinate_comparable: FieldValue | None = None
     comparable_failure_lines: Mapping[str, FieldValue] | None = None
+    followup_complete_by_episode: Mapping[str, FieldValue] | None = None
     rules: Rules = Rules(
         version=D2_STATE_CONTRACT,
         downgrade_sessions=2,
@@ -860,15 +861,17 @@ def advance_d2_day(
         frozen_fact, linked_fact = _build_invalidation_facts(prior=prior, inputs=inputs)
         quals = inputs.qualifications
         if inputs.entity_type == "STOCK":
-            confirmed_qual = dict(quals).get("CONFIRMED")
-            if prior.event is None:
-                # 旧 CORE 不能借今日其它事件升/维持 CONFIRMED
+            if prior.event is None or prior.event_id not in admitted_event_ids:
+                # 四维独立：旧 CORE 与未绑定今日新事件的旧 FORMAL 均不能借今日其它事件升/维持 CONFIRMED，
+                # 亦绝不被无关新场景/子候选（PB/CONTINUE）的 CONFIRMED UNKNOWN 污染自身存活有效性。
                 quals = _with_confirmed_qual(quals, FieldValue(False))
-            elif (
-                confirmed_qual is None or confirmed_qual.quality != "UNKNOWN_DATA"
-            ) and prior.event_id not in admitted_event_ids:
-                # 其他旧 FORMAL episode 不能借今日其它事件升/维持 CONFIRMED；未知则保留 UNKNOWN
-                quals = _with_confirmed_qual(quals, FieldValue(False))
+        ep_followup = (
+            inputs.followup_complete_by_episode.get(
+                prior.episode_id, inputs.followup_complete
+            )
+            if prior.episode_id and inputs.followup_complete_by_episode
+            else inputs.followup_complete
+        )
         day = Day(
             entity_id=inputs.entity_id,
             entity_type=inputs.entity_type,
@@ -884,7 +887,7 @@ def advance_d2_day(
             metric=inputs.metric,
             frozen_failure=frozen_fact,
             linked_hard_breach=linked_fact,
-            followup_complete=inputs.followup_complete,
+            followup_complete=ep_followup,
             prior_mode=inputs.prior_mode,
             new_event=None,
             exit_in_lineage_today=False,

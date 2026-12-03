@@ -177,12 +177,17 @@ def _history_observations(
     row_map: dict[date, Mapping[str, Any]] = {}
     for row in history_rows:
         day = row.get("session_date")
+        row_qfq_cap = row.get("qfq_source_capture_id")
         if (
             type(day) is not date
             or day not in days
             or day in row_map
             or row.get("source_symbol") != normalized
-            or (day == days[-1] and row.get("source_capture_id") != source_capture_id)
+            or (
+                day == days[-1]
+                and row.get("source_capture_id") != source_capture_id
+                and not (type(row_qfq_cap) is int and row_qfq_cap > 0)
+            )
         ):
             raise PgResearchBindingError(
                 "D1_STRUCTURE_RAW_BINDING_INVALID",
@@ -195,10 +200,15 @@ def _history_observations(
     bars: list[Bar] = []
     for ordinal, day in enumerate(days):
         row = row_map.get(day)
+        day_expected_cap = (
+            (row.get("qfq_source_capture_id") or source_capture_id)
+            if day == days[-1] and isinstance(row, Mapping)
+            else None
+        )
         observation = _core_observation_from_pg_price_row(
             row,
             session=day,
-            source_capture_id=source_capture_id if day == days[-1] else None,
+            source_capture_id=day_expected_cap,
             price_coordinate="FORWARD_ADJUSTED",
             coordinate_id=coords_by_session[day],
         )
@@ -1127,6 +1137,7 @@ def _generate_day(
                     today=bars[target_index],
                     inputs={input_key: ma_val},
                     source_event=ev_item,
+                    event_admission_checked=(dynamic_ma_events_by_symbol is not None),
                     capability_state="READY",
                 )
                 ma_classified = _evaluate_generated(

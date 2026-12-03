@@ -90,14 +90,26 @@ def _day_identity(day: Mapping[str, Any], label: str) -> dict[str, Any]:
 def _verify_source_partition(cursor: Any, day: Mapping[str, Any], label: str) -> None:
     identity = _day_identity(day, label)
     cursor.execute(
-        "SELECT count(*)::bigint, count(DISTINCT source_symbol)::bigint, "
-        "count(DISTINCT qfq_source_capture_id)::bigint "
-        "FROM source_raw_daily WHERE session_date=%s AND qfq_source_capture_id=%s "
-        "AND qfq_price_quality IS NOT NULL",
-        (identity["target_session"], identity["source_capture_id"]),
+        "SELECT count(*)::bigint, count(DISTINCT r.source_symbol)::bigint, "
+        "count(*) FILTER (WHERE r.qfq_source_capture_id IS NOT NULL AND c.capture_id IS NOT NULL)::bigint, "
+        "array_agg(DISTINCT r.qfq_source_capture_id ORDER BY r.qfq_source_capture_id) "
+        "FROM source_raw_daily r "
+        "LEFT JOIN stock.source_captures c ON c.capture_id = r.qfq_source_capture_id "
+        "WHERE r.session_date=%s AND r.qfq_source_capture_id IS NOT NULL "
+        "AND r.qfq_price_quality IS NOT NULL",
+        (identity["target_session"],),
     )
-    raw = tuple(map(int, cursor.fetchone()))
-    if raw != (identity["raw_row_count"], identity["raw_row_count"], 1):
+    raw_count, unique_symbols, valid_capture_rows, qfq_cap_ids = cursor.fetchone()
+    valid_qfq_caps = {int(v) for v in (qfq_cap_ids or ()) if v is not None}
+    if (
+        int(raw_count),
+        int(unique_symbols),
+        int(valid_capture_rows),
+    ) != (
+        identity["raw_row_count"],
+        identity["raw_row_count"],
+        identity["raw_row_count"],
+    ) or identity["source_capture_id"] not in valid_qfq_caps:
         raise SectorPulseTransitionPgError(
             "PULSE_TRANSITION_RAW_PARTITION_MISMATCH",
             f"{label}QFQ总体未闭合到精确数据包和捕获ID",

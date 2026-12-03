@@ -705,12 +705,14 @@ export function mountStockDetailView(
           ? ["已失效", "tag tag-err"]
           : ["仍有效", "tag tag-down"]
         : invQ === "NOT_APPLICABLE"
-          ? ["无活跃结构", "tag"]
-          : ["待补齐/未知", "tag tag-warn"];
+          ? ["无活跃结构（不适用）", "tag"]
+          : invQ === "NOT_COMPUTED"
+            ? ["尚未计算", "tag"]
+            : ["无法判断（输入不足）", "tag tag-warn"];
     riskFactors.appendChild(
       buildFactorItem(
         "3. 原看涨结构是否失效",
-        "检查收盘是否跌破当初入选时冻结的失效位（触发即极高风险）",
+        "检查收盘是否触及或跌破入选时冻结的失效位（C ≤ 冻结失效线，触发即失效/极高风险）",
         invBadge[0],
         invBadge[1],
       ),
@@ -722,14 +724,16 @@ export function mountStockDetailView(
       sbQ === "OBSERVED"
         ? rk.shallow_breach_value
           ? ["已轻破支撑", "tag tag-warn"]
-          : ["支撑稳固", "tag tag-down"]
+          : ["未触发轻破", "tag tag-down"]
         : sbQ === "NOT_APPLICABLE"
-          ? ["无绑定支撑", "tag"]
-          : ["待补齐/未知", "tag tag-warn"];
+          ? ["无关联支撑锚（不适用）", "tag"]
+          : sbQ === "NOT_COMPUTED"
+            ? ["尚未计算", "tag"]
+            : ["无法判断（输入不足）", "tag tag-warn"];
     riskFactors.appendChild(
       buildFactorItem(
         "4. 关键支撑是否轻破",
-        "检查是否轻微跌破下方关联支撑位（单项=中风险，叠加偏离/跌坏升级）",
+        "检查是否轻微跌破下方关联支撑位（单项=中风险，叠加偏离/跌坏升级；未触发不等于支撑已验证稳固）",
         sbBadge[0],
         sbBadge[1],
       ),

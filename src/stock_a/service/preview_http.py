@@ -1000,35 +1000,44 @@ def _baostock_source_context(
             "BAOSTOCK_CAPTURE_COVERAGE_INCOMPLETE",
             f"目标日缺少 {price_coordinate} 坐标的BaoStock价格目录事实",
         )
-    if (
-        selected_version.get("capture_count") != 1
-        or selected_version.get("source_capture_id") is None
-    ):
+
+    def _ver_ok(v: Mapping[str, Any] | None) -> bool:
+        if not isinstance(v, Mapping) or v.get("source_capture_id") is None:
+            return False
+        cc = int(v.get("capture_count") or 0)
+        return cc == 1 or (cc > 1 and v.get("coverage_status") == "COMPLETE")
+
+    def _ver_caps(v: Mapping[str, Any] | None) -> set[int]:
+        if not isinstance(v, Mapping):
+            return set()
+        s = {
+            int(x)
+            for x in (v.get("source_capture_ids") or ())
+            if type(x) is int and x > 0
+        }
+        if type(v.get("source_capture_id")) is int and v["source_capture_id"] > 0:
+            s.add(int(v["source_capture_id"]))
+        return s
+
+    if not _ver_ok(selected_version):
         raise PreviewHttpError(
             409,
             "BAOSTOCK_CAPTURE_AMBIGUOUS",
-            f"目标日 {price_coordinate} 坐标存在多个BaoStock捕获冲突",
+            f"目标日 {price_coordinate} 坐标存在未闭合的多个BaoStock捕获冲突",
         )
     resolved_capture_id = int(selected_version["source_capture_id"])
-    if source_capture_id is not None and source_capture_id != resolved_capture_id:
+    selected_valid_caps = _ver_caps(selected_version)
+    if source_capture_id is not None and source_capture_id not in selected_valid_caps:
         raise PreviewHttpError(
             409,
             "BAOSTOCK_TARGET_ROW_CAPTURE_MISMATCH",
-            f"指定捕获 {source_capture_id} 与目标日 {price_coordinate} 唯一有效捕获 {resolved_capture_id} 不一致",
+            f"指定捕获 {source_capture_id} 与目标日 {price_coordinate} 有效捕获集合不一致",
         )
     raw_capture_id = (
-        int(raw_version["source_capture_id"])
-        if raw_version
-        and raw_version.get("capture_count") == 1
-        and raw_version.get("source_capture_id") is not None
-        else None
+        int(raw_version["source_capture_id"]) if _ver_ok(raw_version) else None
     )
     qfq_capture_id = (
-        int(qfq_version["source_capture_id"])
-        if qfq_version
-        and qfq_version.get("capture_count") == 1
-        and qfq_version.get("source_capture_id") is not None
-        else None
+        int(qfq_version["source_capture_id"]) if _ver_ok(qfq_version) else None
     )
     supplied_rows = list(target_price_rows)
     if any(not isinstance(row, Mapping) for row in supplied_rows):
@@ -1042,7 +1051,7 @@ def _baostock_source_context(
         for row in supplied_rows
         if row.get("session_date") in (target_session, target_session.isoformat())
     ]
-    if any(row.get("source_capture_id") != resolved_capture_id for row in rows):
+    if any(row.get("source_capture_id") not in selected_valid_caps for row in rows):
         raise PreviewHttpError(
             409,
             "BAOSTOCK_TARGET_ROW_CAPTURE_MISMATCH",
@@ -1108,12 +1117,12 @@ def _baostock_source_context(
         "qfq_price_row_count": qfq_version.get("row_count") if qfq_version else 0,
         "raw_coverage_status": (
             "CONFLICT"
-            if raw_version and raw_version.get("capture_count", 0) != 1
+            if raw_version and not _ver_ok(raw_version)
             else (raw_version.get("coverage_status") if raw_version else "MISSING")
         ),
         "qfq_coverage_status": (
             "CONFLICT"
-            if qfq_version and qfq_version.get("capture_count", 0) != 1
+            if qfq_version and not _ver_ok(qfq_version)
             else (qfq_version.get("coverage_status") if qfq_version else "MISSING")
         ),
         "source_time_quality": first.get("source_time_quality"),
@@ -4604,7 +4613,21 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 FROM stock.stock_radar_day_events e
                                 WHERE e.source_symbol = p.source_symbol
                                   AND e.target_session = %s
-                                ORDER BY e.id DESC
+                                ORDER BY e.is_primary_event DESC,
+                                    CASE e.event_type
+                                        WHEN 'INVALIDATED' THEN 10
+                                        WHEN 'EXPIRED' THEN 20
+                                        WHEN 'EXITED' THEN 30
+                                        WHEN 'WEAKENED' THEN 40
+                                        WHEN 'UPGRADED' THEN 50
+                                        WHEN 'REENTERED' THEN 60
+                                        WHEN 'FIRST_ENROLLED' THEN 70
+                                        WHEN 'RISK_WORSENED' THEN 80
+                                        WHEN 'RISK_IMPROVED' THEN 90
+                                        ELSE 95
+                                    END ASC,
+                                    e.display_order ASC,
+                                    e.id ASC
                                 LIMIT 1
                             ) rd ON TRUE
                             ORDER BY p.rn ASC NULLS LAST
@@ -5318,7 +5341,21 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     FROM stock.stock_radar_day_events e
                                     WHERE e.source_symbol = r.source_symbol
                                       AND e.target_session = r.session_date
-                                    ORDER BY e.id DESC
+                                    ORDER BY e.is_primary_event DESC,
+                                        CASE e.event_type
+                                            WHEN 'INVALIDATED' THEN 10
+                                            WHEN 'EXPIRED' THEN 20
+                                            WHEN 'EXITED' THEN 30
+                                            WHEN 'WEAKENED' THEN 40
+                                            WHEN 'UPGRADED' THEN 50
+                                            WHEN 'REENTERED' THEN 60
+                                            WHEN 'FIRST_ENROLLED' THEN 70
+                                            WHEN 'RISK_WORSENED' THEN 80
+                                            WHEN 'RISK_IMPROVED' THEN 90
+                                            ELSE 95
+                                        END ASC,
+                                        e.display_order ASC,
+                                        e.id ASC
                                     LIMIT 1
                                 ) rd ON TRUE
                                 LEFT JOIN LATERAL (
@@ -8091,13 +8128,25 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 }
                 raw_day = day_versions.get("RAW_UNADJUSTED")
                 qfq_day = day_versions.get("FORWARD_ADJUSTED")
-                raw_conflict = bool(raw_day) and (
-                    raw_day.get("capture_count") != 1
-                    or raw_day.get("source_capture_id") is None
+                raw_conflict = bool(raw_day) and not (
+                    raw_day.get("source_capture_id") is not None
+                    and (
+                        raw_day.get("capture_count") == 1
+                        or (
+                            int(raw_day.get("capture_count") or 0) > 1
+                            and raw_day.get("coverage_status") == "COMPLETE"
+                        )
+                    )
                 )
-                qfq_conflict = bool(qfq_day) and (
-                    qfq_day.get("capture_count") != 1
-                    or qfq_day.get("source_capture_id") is None
+                qfq_conflict = bool(qfq_day) and not (
+                    qfq_day.get("source_capture_id") is not None
+                    and (
+                        qfq_day.get("capture_count") == 1
+                        or (
+                            int(qfq_day.get("capture_count") or 0) > 1
+                            and qfq_day.get("coverage_status") == "COMPLETE"
+                        )
+                    )
                 )
                 raw_source_capture_id = (
                     int(raw_day["source_capture_id"])
@@ -8123,15 +8172,26 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     if qfq_day
                     else "MISSING"
                 )
+                qfq_valid_caps = (
+                    {
+                        int(v)
+                        for v in (qfq_day.get("source_capture_ids") or ())
+                        if type(v) is int and v > 0
+                    }
+                    if qfq_day
+                    else set()
+                )
+                if qfq_source_capture_id is not None:
+                    qfq_valid_caps.add(qfq_source_capture_id)
                 if (
                     requested_source_capture_id is not None
-                    and qfq_source_capture_id is not None
-                    and requested_source_capture_id != qfq_source_capture_id
+                    and qfq_valid_caps
+                    and requested_source_capture_id not in qfq_valid_caps
                 ):
                     raise PreviewHttpError(
                         409,
                         "PG_RESEARCH_COORDINATE_CAPTURE_MISMATCH",
-                        "指定source_capture_id与目标日FORWARD_ADJUSTED唯一有效捕获不一致",
+                        "指定source_capture_id与目标日FORWARD_ADJUSTED有效捕获集合不一致",
                     )
                 profile_observation = None
                 history_session_count = None
@@ -8337,11 +8397,25 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     qfq_capture_count = int(qfq_version.get("capture_count", 0))
                     raw_capture_id = raw_version.get("source_capture_id")
                     qfq_capture_id = qfq_version.get("source_capture_id")
-                    raw_conflict = bool(raw_version) and (
-                        raw_capture_count != 1 or raw_capture_id is None
+                    raw_conflict = bool(raw_version) and not (
+                        raw_capture_id is not None
+                        and (
+                            raw_capture_count == 1
+                            or (
+                                raw_capture_count > 1
+                                and raw_version.get("coverage_status") == "COMPLETE"
+                            )
+                        )
                     )
-                    qfq_conflict = bool(qfq_version) and (
-                        qfq_capture_count != 1 or qfq_capture_id is None
+                    qfq_conflict = bool(qfq_version) and not (
+                        qfq_capture_id is not None
+                        and (
+                            qfq_capture_count == 1
+                            or (
+                                qfq_capture_count > 1
+                                and qfq_version.get("coverage_status") == "COMPLETE"
+                            )
+                        )
                     )
                     raw_complete = (
                         bool(raw_version)
@@ -9282,11 +9356,46 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     qfq_history_rows = qfq_history["history_rows"]
                     qfq_capture_id = source_context.get("qfq_source_capture_id")
                 qfq_row_capture_ids = {
-                    int(r["source_capture_id"])
+                    int(r["qfq_source_capture_id"] or r["source_capture_id"])
                     for r in qfq_history_rows
-                    if r.get("source_capture_id") is not None
+                    if (r.get("qfq_source_capture_id") or r.get("source_capture_id"))
+                    is not None
                 }
-                qfq_cross_capture_unknown = len(qfq_row_capture_ids) > 1
+                if len(qfq_row_capture_ids) <= 1:
+                    qfq_cross_capture_unknown = False
+                else:
+                    from stock_a.research.d0_price_facts import (
+                        qfq_series_economically_comparable,
+                    )
+
+                    qfq_rows_by_day = {
+                        (
+                            date.fromisoformat(r["session_date"])
+                            if isinstance(r.get("session_date"), str)
+                            else r.get("session_date")
+                        ): r
+                        for r in qfq_history_rows
+                        if r.get("session_date") is not None
+                    }
+                    actual_qfq_days = sorted(
+                        d
+                        for d, r in qfq_rows_by_day.items()
+                        if type(d) is date
+                        and r.get("qfq_bar_status") == "TARGET_PRESENT"
+                    )
+                    qfq_cross_capture_unknown = not (
+                        bool(actual_qfq_days)
+                        and qfq_series_economically_comparable(
+                            qfq_rows_by_day,
+                            actual_qfq_days[0],
+                            actual_qfq_days[-1],
+                            official_sessions=[
+                                d
+                                for d in sessions
+                                if actual_qfq_days[0] <= d <= actual_qfq_days[-1]
+                            ],
+                        )
+                    )
                 history_summary = summarize_raw_history_rows(
                     session_dates=sessions,
                     history_rows=history["history_rows"],

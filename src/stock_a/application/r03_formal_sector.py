@@ -489,16 +489,39 @@ def _load_endpoint_observations(
                 """
                 SELECT source_symbol, session_date, bar_status, raw_tradestatus_value,
                        raw_tradestatus_quality, qfq_bar_status, qfq_open, qfq_high,
-                       qfq_low, qfq_close, qfq_price_quality,qfq_source_capture_id
+                       qfq_low, qfq_close, qfq_price_quality, qfq_source_capture_id,
+                       raw_close, raw_close_quality, price_quality,
+                       raw_preclose, raw_preclose_quality,
+                       qfq_preclose, qfq_preclose_quality
                 FROM stock.source_raw_daily
                 WHERE source_symbol=ANY(%s)
                   AND session_date >= %s
-                  AND session_date < %s
+                  AND session_date <= %s
                 """,
                 (suspended_syms, expected_desc[-1], session),
             )
             hist_by_sym_day = {(str(r[0]), r[1]): r for r in cur.fetchall()}
+            from stock_a.research.d0_price_facts import BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+
             for sym in suspended_syms:
+                cur_row = hist_by_sym_day.get((sym, session))
+                cur_cap = obs[sym].get("qfq_source_capture_id")
+                cur_raw_pre = (
+                    Fraction(str(cur_row[15]))
+                    if cur_row is not None
+                    and cur_row[16] == "OBSERVED"
+                    and cur_row[15] is not None
+                    and Fraction(str(cur_row[15])) > 0
+                    else None
+                )
+                cur_qfq_pre = (
+                    Fraction(str(cur_row[17]))
+                    if cur_row is not None
+                    and cur_row[18] == "OBSERVED"
+                    and cur_row[17] is not None
+                    and Fraction(str(cur_row[17])) > 0
+                    else None
+                )
                 for idx_age, exp_day in enumerate(expected_desc, start=1):
                     h_row = hist_by_sym_day.get((sym, exp_day))
                     if h_row is None:
@@ -517,6 +540,13 @@ def _load_endpoint_observations(
                         h_qc,
                         h_qpq,
                         h_qfq_capture_id,
+                        h_rc,
+                        h_rc_q,
+                        h_pq,
+                        _h_rpc,
+                        _h_rpc_q,
+                        _h_qpc,
+                        _h_qpc_q,
                     ) = h_row
                     if (
                         h_bs == "TARGET_PRESENT"
@@ -525,10 +555,41 @@ def _load_endpoint_observations(
                         and h_qbs == "TARGET_PRESENT"
                         and h_qpq == "OBSERVED"
                         and _is_valid_ohlc(h_qo, h_qh, h_ql, h_qc)
-                        and h_qfq_capture_id == obs[sym].get("qfq_source_capture_id")
                     ):
-                        obs[sym]["last_actual_qfq_close"] = Fraction(str(h_qc))
-                        obs[sym]["quote_age"] = idx_age
+                        h_qc_f = Fraction(str(h_qc))
+                        same_cap = (
+                            h_qfq_capture_id is not None and h_qfq_capture_id == cur_cap
+                        )
+                        cross_cap_ok = False
+                        if not same_cap and cur_qfq_pre is not None:
+                            h_rc_f = (
+                                Fraction(str(h_rc))
+                                if h_rc is not None
+                                and (h_rc_q == "OBSERVED" or h_pq == "OBSERVED")
+                                and Fraction(str(h_rc)) > 0
+                                else None
+                            )
+                            # 停牌期间无新除权：昨收与停牌前最后实际收盘在容差内一致
+                            if (
+                                cur_raw_pre is not None
+                                and h_rc_f is not None
+                                and cur_raw_pre == h_rc_f
+                                and abs(h_qc_f - cur_qfq_pre)
+                                <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+                            ):
+                                cross_cap_ok = True
+                            elif (
+                                cur_raw_pre is not None
+                                and h_rc_f is not None
+                                and cur_raw_pre != h_rc_f
+                                and h_qc_f != h_rc_f
+                                and abs(h_qc_f - cur_qfq_pre)
+                                <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+                            ):
+                                cross_cap_ok = True
+                        if same_cap or cross_cap_ok:
+                            obs[sym]["last_actual_qfq_close"] = h_qc_f
+                            obs[sym]["quote_age"] = idx_age
                         break
                     if not (h_ts_q == "OBSERVED" and str(h_ts) == "0"):
                         # 区间存在非已证停牌的未知缺口，禁止估值
@@ -714,11 +775,16 @@ def _load_snapshot_boards(
             """,
             (int(snap_id), kind),
         )
+        from stock_a.sources.tdx.sector_members import EXCLUDED_NON_CONCEPT_GN_BOARD_IDS
+
         by_board: dict[str, list[MemberSlot]] = {}
         seen_slots: set[tuple[str, str]] = set()
         actual_has_unmapped = False
         for bid, m_id, sym, mq in cur.fetchall():
             bid_str = str(bid)
+            # 正式确认排除的 7 个非题材 GN 板块不进入正式板块研究（绝不覆盖历史快照原表，动态决定合法目录）
+            if kind == "CONCEPT" and bid_str in EXCLUDED_NON_CONCEPT_GN_BOARD_IDS:
+                continue
             by_board.setdefault(bid_str, [])
             if m_id is None:
                 continue

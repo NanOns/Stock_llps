@@ -814,11 +814,13 @@ def _verify_raw_source(
         if not symbols:
             return None
         cursor.execute(
-            """SELECT count(*),count(DISTINCT source_symbol),
-                      count(DISTINCT qfq_source_capture_id),min(qfq_source_capture_id)
-               FROM source_raw_daily
-               WHERE session_date=%s AND board IN ('MAIN_BOARD','GEM','STAR_BOARD')
-                 AND source_symbol=ANY(%s::text[])""",
+            """SELECT count(*),count(DISTINCT r.source_symbol),
+                      count(*) FILTER (WHERE r.qfq_source_capture_id IS NOT NULL AND c.capture_id IS NOT NULL),
+                      array_agg(DISTINCT r.qfq_source_capture_id ORDER BY r.qfq_source_capture_id)
+               FROM source_raw_daily r
+               LEFT JOIN stock.source_captures c ON c.capture_id = r.qfq_source_capture_id
+               WHERE r.session_date=%s AND r.board IN ('MAIN_BOARD','GEM','STAR_BOARD')
+                 AND r.source_symbol=ANY(%s::text[])""",
             (session, sorted(symbols)),
         )
         return cursor.fetchone()
@@ -826,20 +828,22 @@ def _verify_raw_source(
     target = raw_scope(facts.target_session, target_symbols)
     before = raw_scope(facts.before_session, before_symbols) if include_d0 else None
     target_count = facts.d0_target_source_count if include_d0 else facts.d1_source_count
+    target_caps = set(target[3] or ()) if target is not None else set()
+    before_caps = set(before[3] or ()) if before is not None else set()
     if (
         target is None
         or (include_d0 and before is None)
         or target[0] != target_count
         or target[1] != target_count
-        or target[2] != 1
-        or target[3] != facts.target_capture_id
+        or target[2] != target_count
+        or facts.target_capture_id not in target_caps
         or (
             include_d0
             and (
                 before[0] != facts.d0_before_source_count
                 or before[1] != facts.d0_before_source_count
-                or before[2] != 1
-                or before[3] != facts.before_capture_id
+                or before[2] != facts.d0_before_source_count
+                or facts.before_capture_id not in before_caps
             )
         )
     ):

@@ -711,7 +711,15 @@ def generate_stock_radar_events(
     events: list[RadarEvent] = []
     seen_ep_tr: set[tuple[str | None, str]] = set()
     for st in states_for_transitions:
-        for tr in st.transitions:
+        ep_transitions: list[str] = list(st.transitions)
+        # 兜底确保当日已达退出终态（INVALIDATED / EXPIRED / EXITED）的真实退出事件不因次级转移漏出
+        if (
+            st.exit_ordinal == session_ordinal
+            and st.exit_reason in {"INVALIDATED", "EXPIRED", "EXITED"}
+            and st.exit_reason not in ep_transitions
+        ):
+            ep_transitions.append(st.exit_reason)
+        for tr in ep_transitions:
             if tr not in RADAR_PRIMARY_PRIORITY:
                 continue
             # 首次左截尾加载不伪装自然启动；仅当非 FIRST_OBSERVATION 或确为合法新事件出生时保留

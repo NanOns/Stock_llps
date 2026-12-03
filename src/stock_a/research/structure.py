@@ -98,6 +98,7 @@ def generate(
     source_event: Event | None = None,
     previous_anchor: Anchor | None = None,
     prior_qualified: FieldValue | None = None,
+    event_admission_checked: bool = True,
     capability_state,
 ):
     capability(capability_state)
@@ -202,14 +203,17 @@ def generate(
             "DYNAMIC_MA5": {"T0_MA5"},
             "DYNAMIC_MA20": {"T0_MA20", "T0_MA20_FALLBACK"},
         }
+        if source_event is None:
+            if not event_admission_checked:
+                return unknown("REGISTERED_MA_ADMISSION_UNPROVEN")
+            return FieldValue(None, "NOT_APPLICABLE", "NO_REGISTERED_MA_SOURCE_EVENT")
         if (
-            source_event is None
-            or source_event.entity_id != entity_id
+            source_event.entity_id != entity_id
             or source_event.session_ordinal != ordinal
             or source_event.failure_line.source_ref not in allowed[kind]
             or source_event.failure_line.coordinate_id != coordinate_id
         ):
-            return unknown("REGISTERED_MA_SOURCE_EVENT_REQUIRED")
+            raise ValueError("动态MA来源事件实体/会话/来源或坐标引用不匹配")
         if vals[n] != source_event.failure_line.value:
             raise ValueError("动态MA出生值与来源事件不符")
         bounds = vals[n], vals[n]

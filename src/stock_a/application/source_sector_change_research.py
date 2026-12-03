@@ -781,13 +781,30 @@ def read_retrospective_rotation(
             return None
         return close
 
+    from stock_a.research.d0_price_facts import qfq_series_economically_comparable
+
     def matching_source_versions(symbol, indexes):
+        idx_list = sorted(indexes)
+        if not idx_list:
+            return False
         qfq_rows = qfq_by_symbol.get(symbol, {})
-        return all(
+        if any(
+            qfq_rows.get(sessions[i], {}).get("qfq_price_coordinate")
+            != "FORWARD_ADJUSTED"
+            for i in idx_list
+        ):
+            return False
+        if all(
             qfq_rows.get(sessions[i], {}).get("source_capture_id") == source_capture_id
-            and qfq_rows.get(sessions[i], {}).get("qfq_price_coordinate")
-            == "FORWARD_ADJUSTED"
-            for i in indexes
+            for i in idx_list
+        ):
+            return True
+        lo_idx, hi_idx = idx_list[0], idx_list[-1]
+        return qfq_series_economically_comparable(
+            qfq_rows,
+            sessions[lo_idx],
+            sessions[hi_idx],
+            official_sessions=sessions[lo_idx : hi_idx + 1],
         )
 
     endpoints = {}

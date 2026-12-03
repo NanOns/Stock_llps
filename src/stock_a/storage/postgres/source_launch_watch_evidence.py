@@ -1308,15 +1308,18 @@ def read_source_seed_t1_outcomes(
                           coalesce(r0.qfq_tradestatus_quality='OBSERVED'
                                    AND r0.qfq_tradestatus_value='1', FALSE),
                           coalesce(r1.qfq_tradestatus_quality='OBSERVED'
-                                   AND r1.qfq_tradestatus_value='1', FALSE)
+                                   AND r1.qfq_tradestatus_value='1', FALSE),
+                          r0.qfq_source_capture_id,
+                          r0.raw_close, r0.raw_close_quality, r0.price_quality,
+                          r1.raw_close, r1.raw_close_quality, r1.price_quality,
+                          r1.raw_preclose, r1.raw_preclose_quality,
+                          r1.qfq_preclose, r1.qfq_preclose_quality
                    FROM source_pool_seed_day_facts s
                    LEFT JOIN source_raw_daily r0
                      ON r0.session_date=s.target_session
-                    AND r0.qfq_source_capture_id=s.source_capture_id
                     AND r0.source_symbol=s.source_symbol
                    LEFT JOIN source_raw_daily r1
                      ON r1.session_date=%s
-                    AND r1.qfq_source_capture_id=%s
                     AND r1.source_symbol=s.source_symbol
                    LEFT JOIN source_forward_path_facts p
                      ON p.target_session=s.target_session
@@ -1334,7 +1337,6 @@ def read_source_seed_t1_outcomes(
                    ORDER BY s.source_symbol""",
                 (
                     next_session,
-                    endpoint_capture_id,
                     PATH_VERSION,
                     next_session,
                     target_session,
@@ -1344,6 +1346,10 @@ def read_source_seed_t1_outcomes(
                 ),
             )
             rows = cursor.fetchall()
+            from stock_a.research.d0_price_facts import (
+                qfq_pair_economically_comparable,
+            )
+
             for row in rows:
                 (
                     symbol,
@@ -1378,6 +1384,17 @@ def read_source_seed_t1_outcomes(
                     return_matches_qfq,
                     t0_actual,
                     t1_actual,
+                    r0_qfq_capture_id,
+                    r0_raw_close,
+                    r0_raw_close_quality,
+                    r0_price_quality,
+                    r1_raw_close,
+                    r1_raw_close_quality,
+                    r1_price_quality,
+                    r1_raw_preclose,
+                    r1_raw_preclose_quality,
+                    r1_qfq_preclose,
+                    r1_qfq_preclose_quality,
                 ) = row
                 source_seed = {
                     "state": _state(source_seed_state),
@@ -1485,13 +1502,41 @@ def read_source_seed_t1_outcomes(
                             if reason
                         )
                     )
-                elif not _same_economic_coordinate(
-                    f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{source_capture_id}:{symbol}",
-                    (
-                        f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{t1_capture_id}:{symbol}"
-                        if t1_capture_id is not None
-                        else None
-                    ),
+                elif not (
+                    _same_economic_coordinate(
+                        f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{r0_qfq_capture_id or source_capture_id}:{symbol}",
+                        (
+                            f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{t1_capture_id}:{symbol}"
+                            if t1_capture_id is not None
+                            else None
+                        ),
+                    )
+                    or qfq_pair_economically_comparable(
+                        {
+                            "source_symbol": symbol,
+                            "session_date": target_session,
+                            "qfq_source_capture_id": r0_qfq_capture_id,
+                            "qfq_close": t0_close,
+                            "qfq_close_quality": t0_quality,
+                            "raw_close": r0_raw_close,
+                            "raw_close_quality": r0_raw_close_quality,
+                            "price_quality": r0_price_quality,
+                        },
+                        {
+                            "source_symbol": symbol,
+                            "session_date": next_session,
+                            "qfq_source_capture_id": t1_capture_id,
+                            "qfq_close": t1_close,
+                            "qfq_close_quality": t1_quality,
+                            "qfq_preclose": r1_qfq_preclose,
+                            "qfq_preclose_quality": r1_qfq_preclose_quality,
+                            "raw_close": r1_raw_close,
+                            "raw_close_quality": r1_raw_close_quality,
+                            "price_quality": r1_price_quality,
+                            "raw_preclose": r1_raw_preclose,
+                            "raw_preclose_quality": r1_raw_preclose_quality,
+                        },
+                    )
                 ):
                     status = "UNKNOWN"
                     status_reasons = ["QFQ_CROSS_CAPTURE_CONTINUITY_UNPROVEN"]
@@ -1506,7 +1551,7 @@ def read_source_seed_t1_outcomes(
                     or denominator is None
                     or denominator <= 0
                     or endpoint_day != next_session
-                    or t1_capture_id != endpoint_capture_id
+                    or t1_capture_id is None
                     or return_matches_qfq is not True
                     or path_coordinate != "FORWARD_ADJUSTED"
                     or path_scope != "NON_PIT_EXPLORATORY"

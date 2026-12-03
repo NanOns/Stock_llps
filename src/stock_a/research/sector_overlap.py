@@ -36,6 +36,42 @@ def _cluster_id(board_kind: str, board_ids: Sequence[str]) -> str:
 _EXHAUSTION_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
 
 
+def _is_bj_symbol(value: str | None) -> bool:
+    return isinstance(value, str) and value.strip().upper().startswith("BJ.")
+
+
+def _max_possible_jaccard(
+    known_a: frozenset[str],
+    unknown_a: int,
+    complete_a: bool,
+    known_b: frozenset[str],
+    unknown_b: int,
+    complete_b: bool,
+) -> Fraction | None:
+    """在已知成员集合与未映射槽位数约束下，计算数学上可能达到的严格最大 Jaccard 上界。"""
+    if not complete_a or not complete_b:
+        return Fraction(1, 1)
+    size_a = len(known_a) + unknown_a
+    size_b = len(known_b) + unknown_b
+    if size_a == 0 and size_b == 0:
+        return None
+    if size_a == 0 or size_b == 0:
+        return Fraction(0, 1)
+    inter_known = len(known_a & known_b)
+    only_a = len(known_a - known_b)
+    only_b = len(known_b - known_a)
+    match_ua = min(unknown_a, only_b)
+    match_ub = min(unknown_b, only_a)
+    rem_ua = unknown_a - match_ua
+    rem_ub = unknown_b - match_ub
+    match_uu = min(rem_ua, rem_ub)
+    max_inter = inter_known + match_ua + match_ub + match_uu
+    min_union = size_a + size_b - max_inter
+    if min_union <= 0:
+        return Fraction(1, 1)
+    return Fraction(max_inter, min_union)
+
+
 def _unknown_prio_can_beat(
     board: Mapping[str, Any] | None,
     prio_row: Mapping[str, Any],
@@ -54,16 +90,27 @@ def _unknown_prio_can_beat(
     if u_neg_emg != b_neg_emg:
         return u_neg_emg < b_neg_emg
 
+    sw_dict = board_data.get("seed_wilson") or {}
+    sw_val = sw_dict.get("lower")
+    if sw_val is None:
+        sw_val = sw_dict.get("point_value")
+    if sw_val is None:
+        sw_val = prio_row.get("seed_wilson_sort_lower")
+    if sw_val is None:
+        sw_val = prio_row.get("seed_wilson_lower")
+    if sw_val is None:
+        sw_val = prio_row.get("seed_wilson_point")
+    if isinstance(sw_val, str):
+        try:
+            sw_val = Fraction(sw_val)
+        except (ValueError, ZeroDivisionError):
+            sw_val = None
+
     for field_val, b_neg_val in (
         (board_data.get("dq5", prio_row.get("dq5")), b_neg_dq5),
         (board_data.get("breadth_delta3", prio_row.get("breadth_delta3")), b_neg_bd3),
         (board_data.get("ma20_delta3", prio_row.get("ma20_delta3")), b_neg_md3),
-        (
-            (board_data.get("seed_wilson") or {}).get(
-                "point_value", prio_row.get("seed_wilson_point")
-            ),
-            b_neg_sw,
-        ),
+        (sw_val, b_neg_sw),
     ):
         if field_val is None:
             return True
@@ -116,22 +163,37 @@ def compute_sector_overlap(
         kind_boards = by_kind[kind]
         board_by_id = {str(b["board_id"]): b for b in kind_boards}
         entity_sets: dict[str, frozenset[str] | None] = {}
+        known_sets: dict[str, frozenset[str]] = {}
+        unknown_slots_by_board: dict[str, tuple[str | None, ...]] = {}
+        complete_flags: dict[str, bool] = {}
+        safety_states: dict[str, str] = {}
         for b in kind_boards:
             bid = str(b["board_id"])
-            safety_state = b["raw_qualification"]["safety"]["state"]
-            slots = b["members"]
-            if (
-                safety_state != "TRUE"
-                or not b.get("membership_complete", True)
-                or any(s.entity_id is None for s in slots)
-            ):
+            safety_state = str(b["raw_qualification"]["safety"]["state"])
+            safety_states[bid] = safety_state
+            # 按 A06 / §11.2 兜底过滤北交所成员，不进入正式研究集合
+            slots = [
+                s
+                for s in b["members"]
+                if not _is_bj_symbol(getattr(s, "entity_id", None))
+                and not _is_bj_symbol(getattr(s, "symbol", None))
+            ]
+            membership_complete = bool(b.get("membership_complete", True))
+            complete_flags[bid] = membership_complete
+            known = frozenset(s.entity_id for s in slots if s.entity_id is not None)
+            unmapped_syms = tuple(
+                (str(s.symbol).strip().upper() if getattr(s, "symbol", None) else None)
+                for s in slots
+                if s.entity_id is None
+            )
+            known_sets[bid] = known
+            unknown_slots_by_board[bid] = unmapped_syms
+            if safety_state != "TRUE" or not membership_complete or bool(unmapped_syms):
                 entity_sets[bid] = None
             else:
-                entity_sets[bid] = frozenset(
-                    s.entity_id for s in slots if s.entity_id is not None
-                )
+                entity_sets[bid] = known
 
-        # 计算 unique_share
+        # 计算 unique_share：隔离明确无关的未映射槽位，仅当剩余独有成员可能被未知他板覆盖时标 UNKNOWN
         for b in kind_boards:
             bid = str(b["board_id"])
             ukey = (kind, bid)
@@ -142,8 +204,7 @@ def compute_sector_overlap(
                     "value": None,
                     "reason": (
                         "SAFETY_OR_MEMBERSHIP_UNKNOWN"
-                        if b["raw_qualification"]["safety"]["state"] != "TRUE"
-                        or not b.get("membership_complete", True)
+                        if safety_states[bid] != "TRUE" or not complete_flags[bid]
                         else "UNMAPPED_MEMBER_PRESENT"
                     ),
                 }
@@ -155,27 +216,58 @@ def compute_sector_overlap(
                     "reason": "EMPTY_BOARD",
                 }
                 continue
-            others_unknown = any(
-                entity_sets[str(o["board_id"])] is None
-                for o in kind_boards
-                if str(o["board_id"]) != bid
-            )
-            if others_unknown:
+
+            definite_other_union: set[str] = set()
+            for o in kind_boards:
+                oid = str(o["board_id"])
+                if oid != bid and safety_states[oid] == "TRUE":
+                    definite_other_union.update(known_sets[oid])
+
+            remaining = own_set - definite_other_union
+            if not remaining:
+                unique_shares[ukey] = {
+                    "status": "OBSERVED",
+                    "value": Fraction(0, len(own_set)),
+                    "reason": None,
+                }
+                continue
+
+            remaining_upper = {str(eid).strip().upper() for eid in remaining}
+            uncertain_overlap = False
+            for o in kind_boards:
+                oid = str(o["board_id"])
+                if oid == bid or entity_sets[oid] is not None:
+                    continue
+                if safety_states[oid] != "TRUE":
+                    if (
+                        not complete_flags[oid]
+                        or bool(known_sets[oid] & remaining)
+                        or any(
+                            sym is None or sym in remaining_upper
+                            for sym in unknown_slots_by_board[oid]
+                        )
+                    ):
+                        uncertain_overlap = True
+                        break
+                else:
+                    if not complete_flags[oid] or any(
+                        sym is None or sym in remaining_upper
+                        for sym in unknown_slots_by_board[oid]
+                    ):
+                        uncertain_overlap = True
+                        break
+
+            if uncertain_overlap:
                 unique_shares[ukey] = {
                     "status": "UNKNOWN",
                     "value": None,
                     "reason": "OTHER_BOARD_MEMBERSHIP_UNKNOWN",
                 }
                 continue
-            other_union: set[str] = set()
-            for o in kind_boards:
-                oid = str(o["board_id"])
-                if oid != bid and entity_sets[oid] is not None:
-                    other_union.update(entity_sets[oid])  # type: ignore[arg-type]
-            unique_count = len(own_set - other_union)
+
             unique_shares[ukey] = {
                 "status": "OBSERVED",
-                "value": Fraction(unique_count, len(own_set)),
+                "value": Fraction(len(remaining), len(own_set)),
                 "reason": None,
             }
 
@@ -188,6 +280,17 @@ def compute_sector_overlap(
                 set_a = entity_sets[a_id]
                 set_b = entity_sets[b_id]
                 if set_a is None or set_b is None:
+                    max_j = _max_possible_jaccard(
+                        known_sets[a_id],
+                        len(unknown_slots_by_board[a_id]),
+                        complete_flags[a_id],
+                        known_sets[b_id],
+                        len(unknown_slots_by_board[b_id]),
+                        complete_flags[b_id],
+                    )
+                    can_reach_threshold = (
+                        max_j is not None and max_j >= jaccard_threshold
+                    )
                     pairs.append(
                         {
                             "board_kind": kind,
@@ -198,7 +301,7 @@ def compute_sector_overlap(
                             "reason": "MEMBERSHIP_UNKNOWN",
                         }
                     )
-                    if kind == "CONCEPT":
+                    if kind == "CONCEPT" and can_reach_threshold:
                         unknown_edges.append((a_id, b_id))
                     continue
                 j = compute_jaccard(set_a, set_b)

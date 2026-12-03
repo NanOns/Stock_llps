@@ -311,13 +311,27 @@ def exploratory_raw_path(
         )
     symbol_text = symbols[0]
     t0_coord = _row_qfq_coordinate_id(birth, symbol=symbol_text)
+    from stock_a.research.d0_price_facts import qfq_series_economically_comparable
+
+    def _comparable_to_t0(
+        target_day: date, target_row: Mapping[str, Any] | None
+    ) -> bool:
+        target_coord = _row_qfq_coordinate_id(target_row, symbol=symbol_text)
+        if _same_economic_coordinate(t0_coord, target_coord):
+            return True
+        return qfq_series_economically_comparable(
+            by_date,
+            session_vector[0],
+            target_day,
+            official_sessions=session_vector,
+        )
+
     facts = post_signal_price_facts(session_vector, rows, horizon)
     endpoint = facts["points"][horizon - 1]
     is_due = len(session_vector) == horizon + 1
     if is_due:
         end_row = by_date.get(session_vector[-1])
-        end_coord = _row_qfq_coordinate_id(end_row, symbol=symbol_text)
-        if not _same_economic_coordinate(t0_coord, end_coord):
+        if not _comparable_to_t0(session_vector[-1], end_row):
             endpoint = dict(endpoint)
             endpoint["qfq_close_relative_change"] = {
                 "value": None,
@@ -378,8 +392,7 @@ def exploratory_raw_path(
 
         for day in session_vector[1:]:
             row = by_date.get(day)
-            day_coord = _row_qfq_coordinate_id(row, symbol=symbol_text)
-            if not _same_economic_coordinate(t0_coord, day_coord):
+            if not _comparable_to_t0(day, row):
                 err = "QFQ_CROSS_CAPTURE_CONTINUITY_UNPROVEN"
                 if mfe_err is None:
                     mfe_err = err

@@ -150,6 +150,7 @@ def run_source_sector_pulse_followup_day(
         for horizon in due_targets
         if target_capture_ids is not None and horizon in target_capture_ids
     }
+    calendar_sessions = tuple(calendar["sessions"])
     context = read_source_sector_pulse_followup_inputs(
         config,
         t0_session=target_session,
@@ -157,6 +158,7 @@ def run_source_sector_pulse_followup_day(
         source_capture_id=source_capture_id,
         due_targets=due_targets,
         target_capture_ids=resolved_target_capture_ids or None,
+        official_sessions=calendar_sessions,
     )
     t0_source = context.get("t0_source_version")
     t0_coords = (
@@ -226,6 +228,7 @@ def run_source_sector_pulse_followup_day(
                 target_source_capture_id=context["target_source_versions"][horizon][
                     "source_capture_id"
                 ],
+                official_sessions=calendar_sessions,
             )
             outcomes.append(
                 {

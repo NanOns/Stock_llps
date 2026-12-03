@@ -120,6 +120,27 @@ def read_source_version_context(
     by_coordinate = {item.get("price_coordinate"): item for item in day_versions}
     raw = by_coordinate.get("RAW_UNADJUSTED")
     qfq = by_coordinate.get("FORWARD_ADJUSTED")
+
+    def _version_has_valid_capture(ver: Mapping[str, Any] | None) -> bool:
+        if not isinstance(ver, Mapping) or ver.get("source_capture_id") is None:
+            return False
+        cap_cnt = int(ver.get("capture_count") or 0)
+        return cap_cnt == 1 or (
+            cap_cnt > 1 and ver.get("coverage_status") == "COMPLETE"
+        )
+
+    def _version_capture_set(ver: Mapping[str, Any] | None) -> set[int]:
+        if not isinstance(ver, Mapping):
+            return set()
+        ids = {
+            int(v)
+            for v in (ver.get("source_capture_ids") or ())
+            if type(v) is int and v > 0
+        }
+        if type(ver.get("source_capture_id")) is int and ver["source_capture_id"] > 0:
+            ids.add(int(ver["source_capture_id"]))
+        return ids
+
     if coordinate_scoped:
         selected = by_coordinate.get(price_coordinate)
         if selected is None:
@@ -127,33 +148,23 @@ def read_source_version_context(
                 "PG_RESEARCH_SOURCE_VERSION_UNAVAILABLE",
                 f"该日期没有可读的 {price_coordinate} BaoStock价格捕获。",
             )
-        if (
-            selected.get("capture_count") != 1
-            or selected.get("source_capture_id") is None
-        ):
+        if not _version_has_valid_capture(selected):
             raise PgResearchBindingError(
                 "PG_RESEARCH_SOURCE_VERSION_AMBIGUOUS",
-                f"该目标日 {price_coordinate} 对应多个BaoStock捕获，存在来源冲突。",
+                f"该目标日 {price_coordinate} 对应多个BaoStock捕获且未完整闭合，存在来源冲突。",
             )
         capture_id = int(selected["source_capture_id"])
-        if source_capture_id is not None and source_capture_id != capture_id:
+        selected_caps = _version_capture_set(selected)
+        if source_capture_id is not None and source_capture_id not in selected_caps:
             raise PgResearchBindingError(
                 "PG_RESEARCH_COORDINATE_CAPTURE_MISMATCH",
-                "指定捕获与目标价格坐标的唯一真实来源捕获不一致。",
+                "指定捕获与目标价格坐标的有效来源捕获集合不一致。",
             )
         raw_capture_id = (
-            int(raw["source_capture_id"])
-            if raw is not None
-            and raw.get("capture_count") == 1
-            and raw.get("source_capture_id") is not None
-            else None
+            int(raw["source_capture_id"]) if _version_has_valid_capture(raw) else None
         )
         qfq_capture_id = (
-            int(qfq["source_capture_id"])
-            if qfq is not None
-            and qfq.get("capture_count") == 1
-            and qfq.get("source_capture_id") is not None
-            else None
+            int(qfq["source_capture_id"]) if _version_has_valid_capture(qfq) else None
         )
     else:
         if raw is None or qfq is None:
@@ -161,19 +172,14 @@ def read_source_version_context(
                 "PG_RESEARCH_PAIRED_COORDINATE_MISSING",
                 "目标日缺少RAW_UNADJUSTED或FORWARD_ADJUSTED目录事实。",
             )
-        if (
-            raw.get("capture_count") != 1
-            or raw.get("source_capture_id") is None
-            or qfq.get("capture_count") != 1
-            or qfq.get("source_capture_id") is None
-        ):
+        if not _version_has_valid_capture(raw) or not _version_has_valid_capture(qfq):
             raise PgResearchBindingError(
                 "PG_RESEARCH_SOURCE_VERSION_AMBIGUOUS",
-                "该目标日某坐标对应多个BaoStock捕获，存在来源冲突。",
+                "该目标日某坐标对应多个BaoStock捕获且未完整闭合，存在来源冲突。",
             )
         raw_capture_id = int(raw["source_capture_id"])
         qfq_capture_id = int(qfq["source_capture_id"])
-        valid_capture_ids = {raw_capture_id, qfq_capture_id}
+        valid_capture_ids = _version_capture_set(raw) | _version_capture_set(qfq)
         if source_capture_id is not None:
             if source_capture_id not in valid_capture_ids:
                 raise PgResearchBindingError(
@@ -185,7 +191,8 @@ def read_source_version_context(
             capture_id = raw_capture_id
         selected = (
             qfq
-            if capture_id == qfq_capture_id and capture_id != raw_capture_id
+            if capture_id in _version_capture_set(qfq)
+            and capture_id not in _version_capture_set(raw)
             else raw
         )
     roster = None

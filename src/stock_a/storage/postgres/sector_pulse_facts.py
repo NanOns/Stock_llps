@@ -414,13 +414,16 @@ def _validate_write_scope(
             "SECTOR_PULSE_CAPTURE_REVISION_MISMATCH", "目标QFQ捕获身份或时钟修订已变化"
         )
     cursor.execute(
-        "SELECT count(*)::bigint,count(DISTINCT source_symbol)::bigint, "
-        "count(DISTINCT qfq_source_capture_id)::bigint "
-        "FROM source_raw_daily WHERE session_date=%s AND qfq_source_capture_id=%s "
-        "AND qfq_price_quality IS NOT NULL",
-        (target_session, source_capture_id),
+        "SELECT count(*)::bigint,count(DISTINCT r.source_symbol)::bigint, "
+        "count(*) FILTER (WHERE r.qfq_source_capture_id IS NOT NULL AND c.capture_id IS NOT NULL)::bigint, "
+        "array_agg(DISTINCT r.qfq_source_capture_id ORDER BY r.qfq_source_capture_id) "
+        "FROM source_raw_daily r "
+        "LEFT JOIN stock.source_captures c ON c.capture_id = r.qfq_source_capture_id "
+        "WHERE r.session_date=%s AND r.qfq_source_capture_id IS NOT NULL "
+        "AND r.qfq_price_quality IS NOT NULL",
+        (target_session,),
     )
-    raw_count, unique_symbols, capture_count = cursor.fetchone()
+    raw_count, unique_symbols, valid_capture_rows, qfq_cap_ids = cursor.fetchone()
     expected_count_value = source_version.get("coordinate_row_count")
     if expected_count_value is None:
         expected_count_value = source_version.get("raw_row_count")
@@ -430,15 +433,16 @@ def _validate_write_scope(
             "目标QFQ坐标来源分母缺失或非法",
         )
     expected_count = expected_count_value
+    valid_qfq_caps = {int(v) for v in (qfq_cap_ids or ()) if v is not None}
     if (
         int(raw_count),
         int(unique_symbols),
-        int(capture_count),
+        int(valid_capture_rows),
     ) != (
         expected_count,
         expected_count,
-        1,
-    ):
+        expected_count,
+    ) or source_capture_id not in valid_qfq_caps:
         raise SectorPulsePgError(
             "SECTOR_PULSE_RAW_PARTITION_OPEN", "目标QFQ来源池分区已变化或未完整闭合"
         )
@@ -466,14 +470,18 @@ def _validate_write_scope(
                 "SECTOR_PULSE_SNAPSHOT_REVISION_MISMATCH",
                 f"{kind}成员快照身份或质量已变化",
             )
+        from stock_a.sources.tdx.sector_members import EXCLUDED_NON_CONCEPT_GN_BOARD_IDS
+
         cursor.execute(
             "SELECT c.id, c.board_native_id, c.board_name, count(m.source_symbol)::integer "
             "FROM tdx_sector_catalog c LEFT JOIN tdx_sector_members m "
             "ON m.catalog_id=c.id AND m.board_kind=c.board_kind "
             "AND m.board_native_id=c.board_native_id "
+            "AND LEFT(m.source_symbol, 3) <> 'BJ.' "
             "WHERE c.snapshot_id=%s AND c.board_kind=%s "
+            "AND NOT (c.board_kind='CONCEPT' AND c.board_native_id = ANY(%s::text[])) "
             'GROUP BY c.id, c.board_native_id, c.board_name ORDER BY c.board_native_id COLLATE "C"',
-            (snapshot_id, kind),
+            (snapshot_id, kind, sorted(EXCLUDED_NON_CONCEPT_GN_BOARD_IDS)),
         )
         actual_boards = cursor.fetchall()
         expected_boards = all_results[kind]

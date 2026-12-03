@@ -1659,14 +1659,17 @@ FROM tdx_sector_source_snapshots WHERE snapshot_id=%s""",
             raise TdxSectorMembersPgError(
                 "SECTOR_SNAPSHOT_MODE_REJECTED", "成员快照来源或后验研究模式不匹配"
             )
+        from stock_a.sources.tdx.sector_members import EXCLUDED_NON_CONCEPT_GN_BOARD_IDS
+
         cursor.execute(
             """SELECT c.id, c.board_native_id, c.board_name, m.source_symbol
 FROM tdx_sector_catalog c LEFT JOIN tdx_sector_members m
-ON m.catalog_id=c.id
+ON m.catalog_id=c.id AND LEFT(m.source_symbol, 3) <> 'BJ.'
 WHERE c.snapshot_id=%s AND c.board_kind=%s
+  AND NOT (c.board_kind='CONCEPT' AND c.board_native_id = ANY(%s::text[]))
 ORDER BY c.board_native_id COLLATE "C", m.source_symbol COLLATE "C"
 """,
-            (snapshot_id, board_kind),
+            (snapshot_id, board_kind, sorted(EXCLUDED_NON_CONCEPT_GN_BOARD_IDS)),
         )
         boards: dict[str, dict[str, Any]] = {}
         for catalog_id, board_id, board_name, symbol in cursor.fetchall():

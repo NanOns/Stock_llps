@@ -121,54 +121,94 @@ def _read_source_version(
     cursor.execute(
         """SELECT count(*)::bigint,count(DISTINCT source_symbol)::bigint,
                   count(*) FILTER (WHERE board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD'))::bigint,
+                  count(DISTINCT qfq_source_capture_id)::bigint,
+                  array_agg(DISTINCT qfq_source_capture_id ORDER BY qfq_source_capture_id),
                   count(DISTINCT raw_source_capture_id)::bigint,
-                  min(raw_source_capture_id),
+                  array_agg(DISTINCT raw_source_capture_id ORDER BY raw_source_capture_id),
                   count(*) FILTER (WHERE price_quality IS NOT NULL)::bigint
            FROM stock.source_raw_daily
-           WHERE qfq_source_capture_id=%s AND session_date=%s
+           WHERE session_date=%s
+             AND qfq_source_capture_id IS NOT NULL
              AND qfq_price_quality IS NOT NULL""",
-        (source_capture_id, target_session),
+        (target_session,),
     )
     (
         stored_rows,
         stored_symbols,
         research_expected_rows,
+        qfq_cap_count,
+        qfq_cap_ids_raw,
         raw_cap_count,
-        resolved_raw_cap_id,
+        raw_cap_ids_raw,
         raw_quality_rows,
     ) = cursor.fetchone()
     stored_rows = int(stored_rows)
     stored_symbols = int(stored_symbols)
     research_expected_rows = int(research_expected_rows)
+    qfq_cap_ids = sorted({int(v) for v in (qfq_cap_ids_raw or ()) if v is not None})
+    raw_cap_ids = sorted({int(v) for v in (raw_cap_ids_raw or ()) if v is not None})
+    if (
+        int(qfq_cap_count or 0) < 1
+        or source_capture_id not in qfq_cap_ids
+        or stored_rows != stored_symbols
+    ):
+        raise D0RawPgError(
+            "D0_SOURCE_CAPTURE_ROWS_INCOMPLETE",
+            "目标会话QFQ来源行缺失或未包含目标来源捕获。",
+        )
+    # 核验当日所有参与的 QFQ 捕获（含常规批次及单股除权换基批次）各自请求闭合且并集覆盖一致
+    cursor.execute(
+        """WITH qfq_request_codes AS (
+               SELECT upper(source_code) AS source_code,
+                      bool_and(request_status IN ('COMPLETED','NO_DATA')
+                        AND (request_status='NO_DATA'
+                             OR completed_through_session>=range_end_session)) AS complete,
+                      min(eligible_start_session) AS eligible_start,
+                      max(eligible_end_session) AS eligible_end
+               FROM stock.source_capture_requests
+               WHERE capture_id=ANY(%s::bigint[]) AND adjustment_flag='2' AND range_end_session<=%s
+               GROUP BY upper(source_code)
+           )
+           SELECT count(*) FILTER (
+                      WHERE %s BETWEEN eligible_start AND eligible_end
+                  )::bigint,
+                  count(*) FILTER (
+                      WHERE %s BETWEEN eligible_start AND eligible_end AND complete
+                  )::bigint
+           FROM qfq_request_codes""",
+        (qfq_cap_ids, research_cutoff, target_session, target_session),
+    )
+    union_qfq_eligible, union_qfq_complete = (int(v or 0) for v in cursor.fetchone())
     raw_coord_closed = False
     if (
-        int(raw_cap_count or 0) == 1
-        and resolved_raw_cap_id is not None
+        int(raw_cap_count or 0) >= 1
+        and raw_cap_ids
         and int(raw_quality_rows or 0) == stored_rows
     ):
         cursor.execute(
             """WITH raw_request_codes AS (
-                   SELECT source_code,
-                          count(*)=1
-                            AND bool_and(request_status IN ('COMPLETED','NO_DATA')
-                              AND (request_status='NO_DATA'
-                                   OR completed_through_session>=range_end_session)) AS complete,
+                   SELECT upper(source_code) AS source_code,
+                          bool_and(request_status IN ('COMPLETED','NO_DATA')
+                            AND (request_status='NO_DATA'
+                                 OR completed_through_session>=range_end_session)) AS complete,
                           min(eligible_start_session) AS eligible_start,
                           max(eligible_end_session) AS eligible_end
                    FROM stock.source_capture_requests
-                   WHERE capture_id=%s AND adjustment_flag='3' AND range_end_session<=%s
-                   GROUP BY source_code
+                   WHERE capture_id=ANY(%s::bigint[]) AND adjustment_flag='3' AND range_end_session<=%s
+                   GROUP BY upper(source_code)
                )
                SELECT count(*) FILTER (WHERE %s BETWEEN eligible_start AND eligible_end)::bigint,
                       count(*) FILTER (WHERE %s BETWEEN eligible_start AND eligible_end AND complete)::bigint
                FROM raw_request_codes""",
-            (int(resolved_raw_cap_id), research_cutoff, target_session, target_session),
+            (raw_cap_ids, research_cutoff, target_session, target_session),
         )
         raw_exp, raw_comp = (int(v or 0) for v in cursor.fetchone())
         raw_coord_closed = raw_exp == stored_rows and raw_comp == stored_rows
     if (
-        stored_rows != eligible_count
-        or stored_symbols != eligible_count
+        stored_rows <= 0
+        or stored_rows != union_qfq_eligible
+        or union_qfq_complete != union_qfq_eligible
+        or stored_symbols != union_qfq_eligible
         or not raw_coord_closed
     ):
         raise D0RawPgError(
@@ -178,6 +218,8 @@ def _read_source_version(
     return {
         "target_session": target_session,
         "source_capture_id": source_capture_id,
+        "qfq_source_capture_ids": tuple(qfq_cap_ids),
+        "raw_source_capture_ids": tuple(raw_cap_ids),
         "capture_uuid": str(capture_uuid),
         "provider": provider,
         "range_start_session": range_start,
@@ -185,7 +227,7 @@ def _read_source_version(
         "price_coordinates": ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"),
         "parser_contract": parser_contract,
         "unit_contract_version": unit_contract_version,
-        "capture_expected_row_count": eligible_count,
+        "capture_expected_row_count": union_qfq_eligible,
         "research_expected_row_count": research_expected_rows,
         "capture_normalized_row_count": normalized_count,
         "requested_symbol_count": requested_symbol_count,
@@ -248,10 +290,13 @@ def _validate_target_rows(
             "D0_TARGET_RAW_PARTITION_MISMATCH",
             "目标日Raw来源池与有效证券分母或Bar质量分区不一致。",
         )
+    valid_qfq_caps = set(
+        source_version.get("qfq_source_capture_ids") or (source_capture_id,)
+    )
     for row in target_rows:
         if (
             row["session_date"] != target_session
-            or row.get("qfq_source_capture_id") != source_capture_id
+            or row.get("qfq_source_capture_id") not in valid_qfq_caps
             or row.get("price_quality") is None
             or row.get("qfq_price_quality") is None
         ):
@@ -270,8 +315,11 @@ def _read_target_rows(
                   raw_source_capture_id,qfq_source_capture_id,
                   bar_status,bar_reason,qfq_bar_status,qfq_bar_reason,
                   raw_open,raw_high,raw_low,raw_close,
+                  raw_close_quality,raw_close_reason,
                   price_quality,price_reason,raw_preclose,raw_preclose_quality,
                   raw_preclose_reason,qfq_open,qfq_high,qfq_low,qfq_close,
+                  qfq_close_quality,qfq_close_reason,
+                  qfq_preclose,qfq_preclose_quality,qfq_preclose_reason,
                   qfq_price_quality,qfq_price_reason,raw_amount,raw_amount_quality,
                   raw_amount_reason,amount_quality,amount_reason,amount_unit_status,
                   raw_volume,raw_volume_quality,raw_volume_reason,volume_quality,
@@ -283,11 +331,12 @@ def _read_target_rows(
                   source_code,returned_fields,unit_contract_version,observed_started_at,
                   observed_completed_at,source_clock_role,source_available_at
            FROM stock.source_raw_daily
-           WHERE session_date=%s AND qfq_source_capture_id=%s
+           WHERE session_date=%s
+             AND qfq_source_capture_id IS NOT NULL
              AND board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
              AND price_quality IS NOT NULL AND qfq_price_quality IS NOT NULL
            ORDER BY source_symbol""",
-        (target_session, source_capture_id),
+        (target_session,),
     )
     names = [column.name for column in cursor.description]
     return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
@@ -314,8 +363,10 @@ def _read_history_grid(
                       r.raw_source_capture_id,r.qfq_source_capture_id,
                       r.bar_status,r.bar_reason,r.qfq_bar_status,r.qfq_bar_reason,
                       r.raw_open,r.raw_high,r.raw_low,r.raw_close,
+                      r.raw_close_quality,r.raw_close_reason,
                       r.price_quality,r.price_reason,r.raw_preclose,r.raw_preclose_quality,
                       r.raw_preclose_reason,r.qfq_open,r.qfq_high,r.qfq_low,r.qfq_close,
+                      r.qfq_preclose,r.qfq_preclose_quality,r.qfq_preclose_reason,
                       r.qfq_open_quality,r.qfq_open_reason,
                       r.qfq_high_quality,r.qfq_high_reason,
                       r.qfq_low_quality,r.qfq_low_reason,
@@ -377,13 +428,12 @@ def _read_history_grid(
         present_rows += 1
         row_coordinates = tuple(row["price_coordinates"] or ())
         row["reference_quality"] = (
-            row["source_capture_id"] == source_capture_id
+            row["qfq_source_capture_id"] is not None
             and row["capture_uuid"] is not None
             and row["provider"] == "BAOSTOCK"
             and row["range_end_session"] is not None
             and row["range_end_session"] <= source_version["range_end_session"]
-            and len(row_coordinates) == 2
-            and set(row_coordinates) == set(source_version["price_coordinates"])
+            and "FORWARD_ADJUSTED" in set(row_coordinates)
             and row["unit_contract_version"] == source_version["unit_contract_version"]
             and row["registered_clock_role"] == "BAOSTOCK_QUERY_CAPTURED_NON_PIT"
             and row["source_available_at"] is None

@@ -243,9 +243,9 @@ def produce_formal_focus_day(
             )
             if is_mature:
                 status = "ACTIVE"
-            elif not quality_known or tracking == "PAUSED":
+            elif not quality_known:
                 status = "PAUSED_UNKNOWN"
-            elif eligible is False:
+            elif eligible is False or maturity not in {"WARM", "CONFIRMED"}:
                 status = "PAUSED_NOT_QUALIFIED"
             else:
                 status = "PAUSED_UNKNOWN"

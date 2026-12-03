@@ -2256,7 +2256,7 @@ def prepare_source_research_day(
             concept_snapshot_id=None,
             include_source_symbol_structure_results=True,
             include_impulse=include_impulse,
-            dynamic_ma_events_by_symbol=dynamic_ma_events_by_symbol or None,
+            dynamic_ma_events_by_symbol=dynamic_ma_events_by_symbol,
         )
         d1_wall_seconds = time.perf_counter() - d1_started
         d1 = prepared["d1"]

@@ -397,7 +397,63 @@ def reduce_episode(
             improvement_baseline=None,
         )
         prior = None
-    if actual is not True or exact is None or invalidation_unknown:
+    # 防非法复活：若未退出旧 episode 昨日经历真未知中断（非确认停牌），
+    # 昨日是否破线无证可查，绝不允许在今日未破线时凭上涨无条件复活为 VALID/FRESH。
+    prior_unknown_interrupted = (
+        prior is not None
+        and prior.episode_id is not None
+        and prior.validity.quality != "OBSERVED"
+        and "SUSPENDED_HOLD" not in prior.transitions
+    )
+    if prior_unknown_interrupted:
+        return replace(
+            state,
+            validity=unknown("PRIOR_UNKNOWN_INTERRUPTION_NOT_RESURRECTABLE"),
+            freshness="STALE",
+            tracking="PAUSED",
+            transitions=tuple(events + ["STALE"]),
+        )
+    # 严格区分确认停牌与真未知缺失：确认停牌保留原合法 validity，不构成真未知中断
+    if actual is False:
+        preserved_validity = (
+            prior.validity
+            if prior is not None and prior.episode_id is not None
+            else unknown("ACTUAL_SUSPENDED")
+        )
+        return replace(
+            state,
+            validity=preserved_validity,
+            freshness="STALE",
+            tracking="PAUSED" if prior is not None and prior.episode_id else "CLOSED",
+            transitions=tuple(events + ["SUSPENDED_HOLD"]),
+        )
+    if actual is None or invalidation_unknown:
+        return replace(
+            state,
+            validity=unknown("VALIDITY_INPUT_UNKNOWN"),
+            freshness="STALE",
+            transitions=tuple(events + ["STALE"]),
+        )
+    # 四维独立：对于已存活且未破线的旧 FORMAL episode，若仅今日资格输入未知（exact is None），
+    # 绝不抹除其已证 VALID 有效性及独立计算的今日 health，仅将今日资格诚实保留 UNKNOWN。
+    if exact is None:
+        if (
+            prior is not None
+            and prior.episode_id is not None
+            and prior.kind == "FORMAL"
+            and prior.event is not None
+        ):
+            return replace(
+                state,
+                validity=FieldValue("VALID"),
+                freshness="FRESH",
+                effective_eligibility=unknown("TODAY_QUALIFICATION_UNKNOWN"),
+                effective_bucket=None,
+                tracking="PAUSED",
+                transitions=tuple(
+                    events + ["QUALIFICATION_UNKNOWN_VALIDITY_PRESERVED"]
+                ),
+            )
         return replace(
             state,
             validity=unknown("VALIDITY_INPUT_UNKNOWN"),
@@ -414,6 +470,21 @@ def reduce_episode(
     if exact == "NONE":
         eligibility, candidate = False, "NONE"
     elif safety is None:
+        if (
+            prior is not None
+            and prior.episode_id is not None
+            and prior.kind == "FORMAL"
+            and prior.event is not None
+        ):
+            return replace(
+                state,
+                validity=FieldValue("VALID"),
+                freshness="FRESH",
+                effective_eligibility=unknown("TODAY_SAFETY_UNKNOWN"),
+                effective_bucket=None,
+                tracking="PAUSED",
+                transitions=tuple(events + ["SAFETY_UNKNOWN_VALIDITY_PRESERVED"]),
+            )
         return replace(
             state,
             validity=unknown("VALIDITY_INPUT_UNKNOWN"),

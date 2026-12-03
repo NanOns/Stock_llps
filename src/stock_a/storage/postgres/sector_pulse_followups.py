@@ -345,6 +345,7 @@ def read_source_sector_pulse_followup_inputs(
     source_capture_id: int,
     due_targets: Mapping[int, date],
     target_capture_ids: Mapping[int, int] | None = None,
+    official_sessions: Sequence[date] | None = None,
 ) -> dict[str, Any]:
     """在一个只读快照中读T0完整PULSE、固定成员和已闭合后继Raw。"""
     if (
@@ -369,6 +370,9 @@ def read_source_sector_pulse_followup_inputs(
         raise SectorPulseFollowupPgError(
             "PULSE_FOLLOWUP_INPUT_INVALID", "后继生产输入日期、期限或来源包无效"
         )
+    from stock_a.sources.tdx.sector_members import EXCLUDED_NON_CONCEPT_GN_BOARD_IDS
+
+    excluded_gn_ids = sorted(EXCLUDED_NON_CONCEPT_GN_BOARD_IDS)
     with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
         _connection,
         cursor,
@@ -397,10 +401,10 @@ def read_source_sector_pulse_followup_inputs(
             )
         cursor.execute(
             """SELECT count(*)::bigint FROM source_raw_daily
-               WHERE session_date=%s AND qfq_source_capture_id=%s
+               WHERE session_date=%s
                  AND board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
                  AND qfq_price_quality IS NOT NULL""",
-            (t0_session, source_capture_id),
+            (t0_session,),
         )
         research_expected_count = int(cursor.fetchone()[0])
         cursor.execute(
@@ -436,11 +440,13 @@ WHERE target_session=%s AND source_capture_id=%s
                 """SELECT c.board_native_id, c.board_name, count(m.source_symbol)::integer,
        COALESCE(array_agg(m.source_symbol ORDER BY m.source_symbol)
            FILTER (WHERE m.source_symbol IS NOT NULL), ARRAY[]::text[])
-FROM tdx_sector_catalog c LEFT JOIN tdx_sector_members m ON m.catalog_id=c.id
+FROM tdx_sector_catalog c LEFT JOIN tdx_sector_members m
+  ON m.catalog_id=c.id AND LEFT(m.source_symbol, 3) <> 'BJ.'
 WHERE c.snapshot_id=%s AND c.board_kind=%s
+  AND NOT (c.board_kind='CONCEPT' AND c.board_native_id = ANY(%s::text[]))
 GROUP BY c.board_native_id,c.board_name ORDER BY c.board_native_id COLLATE "C"
 """,
-                (snapshot_id, kind),
+                (snapshot_id, kind, excluded_gn_ids),
             )
             directory = cursor.fetchall()
             group = [row for row in pulses if row["board_kind"] == kind]
@@ -488,28 +494,30 @@ GROUP BY c.board_native_id,c.board_name ORDER BY c.board_native_id COLLATE "C"
             )
         )
         versions = [t0_source, *target_versions.values()]
+        saved_through = max(version["session_date"] for version in versions)
+        if official_sessions:
+            span_sessions = tuple(
+                sorted(
+                    {s for s in official_sessions if t0_session <= s <= saved_through}
+                    | {v["session_date"] for v in versions}
+                )
+            )
+        else:
+            span_sessions = tuple(sorted({v["session_date"] for v in versions}))
         raw_rows = []
-        for version in versions:
+        if symbols and span_sessions:
             from stock_a.storage.postgres.baostock_price_facts import (
                 read_baostock_price_history_rows_cursor,
             )
 
-            rows = read_baostock_price_history_rows_cursor(
+            raw_rows = read_baostock_price_history_rows_cursor(
                 cursor,
                 source_symbols=symbols,
-                sessions=(version["session_date"],),
-                source_capture_id=version["source_capture_id"],
+                sessions=span_sessions,
+                source_capture_id=None,
                 cutoff=research_cutoff,
                 price_coordinate="FORWARD_ADJUSTED",
             )
-            if any(
-                row["source_capture_id"] != version["source_capture_id"] for row in rows
-            ):
-                raise SectorPulseFollowupPgError(
-                    "PULSE_FOLLOWUP_RAW_BINDING_INVALID", "Raw行与选定的来源捕获不一致"
-                )
-            raw_rows.extend(rows)
-        saved_through = max(version["session_date"] for version in versions)
     rows_by_symbol: dict[str, list[dict[str, Any]]] = {symbol: [] for symbol in symbols}
     for row in raw_rows:
         rows_by_symbol[row["source_symbol"]].append(row)
@@ -697,17 +705,22 @@ def _validate_write_scope(cursor: Any, context: Mapping[str, Any]) -> None:
             raise SectorPulseFollowupPgError(
                 "PULSE_FOLLOWUP_RAW_CHANGED", "T0或后继Raw来源分区在生产期间发生变化"
             )
+    from stock_a.sources.tdx.sector_members import EXCLUDED_NON_CONCEPT_GN_BOARD_IDS
+
+    excluded_gn_ids = sorted(EXCLUDED_NON_CONCEPT_GN_BOARD_IDS)
     for kind in _KINDS:
         snapshot_id = next(r["snapshot_id"] for r in current if r["board_kind"] == kind)
         cursor.execute(
             """SELECT c.board_native_id, c.board_name,
        COALESCE(array_agg(m.source_symbol ORDER BY m.source_symbol)
            FILTER (WHERE m.source_symbol IS NOT NULL), ARRAY[]::text[])
-FROM tdx_sector_catalog c LEFT JOIN tdx_sector_members m ON m.catalog_id=c.id
+FROM tdx_sector_catalog c LEFT JOIN tdx_sector_members m
+  ON m.catalog_id=c.id AND LEFT(m.source_symbol, 3) <> 'BJ.'
 WHERE c.snapshot_id=%s AND c.board_kind=%s
+  AND NOT (c.board_kind='CONCEPT' AND c.board_native_id = ANY(%s::text[]))
 GROUP BY c.board_native_id,c.board_name ORDER BY c.board_native_id COLLATE "C"
 """,
-            (snapshot_id, kind),
+            (snapshot_id, kind, excluded_gn_ids),
         )
         actual = {(b, n): tuple(s or ()) for b, n, s in cursor.fetchall()}
         expected = {

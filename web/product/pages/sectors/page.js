@@ -507,16 +507,16 @@ export function mount(root, routeContext) {
     exhConcl.className = "explain-conclusion";
     if (exhLv === "HIGH") {
       exhConcl.textContent =
-        "当前判定为「高风险」：板块已处高位（RS20≥80），同时近5日动量明显掉头向下（DQ5≤-5）且近3日跟涨宽度明显收缩（≤-5%），高位退潮迹象明显。";
+        "当前判定为「高风险」：板块已处高位（RS20 ≥ 80），同时 5 日强度位次较 3 日前明显回落（DQ5 ≤ -5 个百分点）且近 3 日上涨占比变化收缩（breadth_delta3 ≤ -5 个百分点），高位退潮迹象明显。";
     } else if (exhLv === "MEDIUM") {
       exhConcl.textContent =
-        "当前判定为「中风险」：板块已处高位（RS20≥80），且近5日动量开始转弱（DQ5<0），但尚未出现宽度大幅收缩，属于高位降温预警。";
+        "当前判定为「中风险」：板块已处高位（RS20 ≥ 80），且 5 日强度位次较 3 日前转弱（DQ5 < 0），但尚未出现上涨占比大幅收缩，属于高位降温预警。";
     } else if (exhLv === "LOW") {
       const lowReason = b.exhaustion_reason
         ? reasonLabel(b.exhaustion_reason)
         : rs20Val !== null && rs20Val < 80
-          ? "板块尚未进入高位区（RS20<80），暂不构成高位衰竭"
-          : "板块动量未转负，暂未出现高位衰竭迹象";
+          ? "板块尚未达到高位区（RS20 < 80），暂不构成高位衰竭"
+          : "板块 5 日强度位次未转负，暂未出现高位衰竭迹象";
       exhConcl.textContent = `当前判定为「低风险」：${lowReason}。`;
     } else {
       const unkReason = b.exhaustion_reason
@@ -530,7 +530,7 @@ export function mount(root, routeContext) {
     exhFactors.appendChild(
       makeFactorRow(
         "1. 是否已处高位（RS20 位次 ≥ 80）",
-        `当前 20 日强度同类位次：${rs20Val !== null ? formatRankScore(rs20Val) : "缺失"}（超过 80 才进入高位警戒区）`,
+        `当前 20 日强度同类位次：${rs20Val !== null ? formatRankScore(rs20Val) : "缺失"}（达到 80 即进入高位警戒区）`,
         rs20Val === null
           ? "数据缺失"
           : rs20Val >= 80
@@ -545,8 +545,8 @@ export function mount(root, routeContext) {
     );
     exhFactors.appendChild(
       makeFactorRow(
-        "2. 近 5 日动量是否掉头（DQ5）",
-        `当前 5 日动量变化：${dq5Val !== null ? formatPercentagePoint(dq5Val) : "缺失"}（<0 触发中风险，≤-5 满足高风险条件）`,
+        "2. 5 日强度位次 3 日变化（DQ5）",
+        `RS5 同类位次较 3 个交易日前变化：${dq5Val !== null ? formatPercentagePoint(dq5Val) : "缺失"}（< 0 触发中风险，≤ -5 个百分点满足高风险条件）`,
         dq5Val === null
           ? "数据缺失"
           : dq5Val <= -5
@@ -565,8 +565,8 @@ export function mount(root, routeContext) {
     );
     exhFactors.appendChild(
       makeFactorRow(
-        "3. 近 3 日参与宽度是否收缩",
-        `近 3 日跟涨宽度变化：${bd3Val !== null ? formatPercent(bd3Val, { signed: true }) : "缺失"}（≤-5% 说明多数成分股在掉队）`,
+        "3. 近 3 日上涨占比变化（breadth_delta3）",
+        `近 3 个交易日成分股上涨占比变化：${bd3Val !== null ? formatPercentagePoint(bd3Val * 100) : "缺失"}（下降 ≥ 5 个百分点，即 ≤ -5 个百分点说明参与面明显收缩）`,
         bd3Val === null
           ? "数据缺失"
           : bd3Val <= -0.05

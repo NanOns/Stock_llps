@@ -467,11 +467,18 @@ def _read_tdx_board_catalog_in_cursor(
     )
     if int(cursor.fetchone()[0] or 0) != int(progress[2]):
         return []
+    from stock_a.sources.tdx.sector_members import EXCLUDED_NON_CONCEPT_GN_BOARD_IDS
+
     cursor.execute(
         """SELECT DISTINCT board_kind,board_native_id
-           FROM stock.tdx_sector_catalog WHERE snapshot_id=ANY(%s::bigint[])
+           FROM stock.tdx_sector_catalog
+           WHERE snapshot_id=ANY(%s::bigint[])
+             AND NOT (board_kind='CONCEPT' AND board_native_id=ANY(%s::text[]))
            ORDER BY board_kind,board_native_id""",
-        ([int(progress[0]), int(progress[1])],),
+        (
+            [int(progress[0]), int(progress[1])],
+            sorted(EXCLUDED_NON_CONCEPT_GN_BOARD_IDS),
+        ),
     )
     return [(str(row[0]), str(row[1])) for row in cursor.fetchall()]
 
@@ -608,12 +615,20 @@ def produce_formal_cohort_day(
                     and security_type != "STOCK"
                 ):
                     universe_status = "EXCLUDED"
-                elif board == "BEIJING_BOARD":
+                    entity_id = f"EXCLUDED:{symbol}"
+                    identity_quality = "UNKNOWN"
+                elif board == "BEIJING_BOARD" or symbol.startswith("BJ."):
                     universe_status = "EXCLUDED"
+                    entity_id = f"EXCLUDED:{symbol}"
+                    identity_quality = "UNKNOWN"
                 elif board not in ("MAIN_BOARD", "GEM", "STAR_BOARD"):
                     universe_status = "UNMAPPED_UNKNOWN"
+                    entity_id = f"UNMAPPED:{symbol}"
+                    identity_quality = "UNKNOWN"
                 elif str(market) not in {"SH", "SZ"}:
                     universe_status = "UNMAPPED_UNKNOWN"
+                    entity_id = f"UNMAPPED:{symbol}"
+                    identity_quality = "UNKNOWN"
                 elif (
                     basic_quality == "OBSERVED"
                     and ipo_date is not None
@@ -624,15 +639,29 @@ def produce_formal_cohort_day(
                     and target_session >= out_date
                 ):
                     universe_status = "EXCLUDED"
+                    entity_id = f"EXCLUDED:{symbol}"
+                    identity_quality = "UNKNOWN"
+                elif (
+                    basic_quality == "OBSERVED"
+                    and security_type == "STOCK"
+                    and ipo_date is not None
+                    and target_session >= ipo_date
+                    and (out_date is None or target_session < out_date)
+                ):
+                    # 按 §11.8 唯一代码级 NON_PIT 描述性研究口径：
+                    # 承认合法 BaoStock 基础资料、实际上市期间与无冲突沪深来源代码作为描述性身份。
+                    universe_status = "ELIGIBLE"
+                    entity_id = symbol
+                    identity_quality = "OBSERVED"
                 else:
-                    # 现役PG没有稳定security_id签发事实；来源代码留隔离槽，不冒充实体。
                     universe_status = "UNMAPPED_UNKNOWN"
-                entity_id = f"UNMAPPED:{symbol}"
+                    entity_id = f"UNMAPPED:{symbol}"
+                    identity_quality = "UNKNOWN"
                 universe_by_symbol[symbol] = (
                     universe_status,
                     entity_id,
                     board,
-                    "UNKNOWN",
+                    identity_quality,
                 )
                 if raw is None:
                     raw_stocks.append(
@@ -1027,7 +1056,7 @@ def produce_formal_cohort_day(
             for r in cursor.fetchall():
                 cross_by_symbol[r[0]] = r
 
-            # 只接受已存R03 LOO事实中的唯一T0主行业；多义时不按目录顺序择一。
+            # 承认个股自身唯一合法 TDX 主行业（不因 LOO support_status 为 NA/UNKNOWN 或无关缺行业记录阻断）
             cursor.execute(
                 """SELECT target_entity_id,primary_industry_id,support_status
                    FROM stock.r03_sector_loo_support_facts
@@ -1042,13 +1071,56 @@ def produce_formal_cohort_day(
                 )
             for sym, rows in industry_rows_by_symbol.items():
                 ids = {str(row[0]) for row in rows if row[0] is not None}
-                if len(ids) == 1 and all(
-                    row[1] not in {"UNKNOWN", "NOT_COMPUTED"} for row in rows
-                ):
+                if len(ids) == 1:
                     industry_by_symbol[sym] = next(iter(ids))
                     industry_quality_by_symbol[sym] = "NON_PIT"
                 else:
                     industry_quality_by_symbol[sym] = "UNKNOWN"
+
+            # 兜底：若 T0 当日存在实际采集且在截止前可取得的 TDX 行业快照，为缺失个股补齐唯一行业（绝不为无快照历史日伪造）
+            cursor.execute(
+                """SELECT snapshot_id
+                   FROM stock.tdx_sector_source_snapshots
+                   WHERE source_kind='TDX_TDXHY_CFG'
+                     AND observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                     AND (
+                         (observed_at AT TIME ZONE 'Asia/Shanghai')::date = %s
+                         OR snapshot_id IN (
+                             SELECT p.industry_snapshot_id
+                             FROM stock.data_job_progress p
+                             WHERE p.target_session=%s
+                               AND p.business_table='stock.tdx_sector_members'
+                               AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                               AND p.industry_snapshot_id IS NOT NULL
+                         )
+                     )
+                   ORDER BY observed_at DESC, snapshot_id DESC
+                   LIMIT 1""",
+                (research_cutoff, target_session, target_session),
+            )
+            t0_ind_snap = cursor.fetchone()
+            if t0_ind_snap is not None:
+                cursor.execute(
+                    """SELECT m.source_symbol, m.board_native_id
+                       FROM stock.tdx_sector_members m
+                       JOIN stock.tdx_sector_catalog c ON c.id=m.catalog_id
+                       WHERE c.snapshot_id=%s
+                         AND m.board_kind='INDUSTRY'
+                         AND m.membership_quality='OBSERVED_SOURCE_RELATION'
+                         AND LEFT(m.source_symbol, 3) <> 'BJ.'""",
+                    (int(t0_ind_snap[0]),),
+                )
+                snap_ind_by_sym: dict[str, set[str]] = {}
+                for sym_v, bid_v in cursor.fetchall():
+                    if sym_v and bid_v:
+                        snap_ind_by_sym.setdefault(str(sym_v), set()).add(str(bid_v))
+                for sym_v, bids in snap_ind_by_sym.items():
+                    if sym_v not in industry_by_symbol:
+                        if len(bids) == 1:
+                            industry_by_symbol[sym_v] = next(iter(bids))
+                            industry_quality_by_symbol[sym_v] = "NON_PIT"
+                        else:
+                            industry_quality_by_symbol[sym_v] = "UNKNOWN"
 
         native_sectors: list[tuple[Any, ...]] = []
         rotation_by_board: dict[tuple[str, str], tuple[Any, ...]] = {}
@@ -1832,7 +1904,7 @@ def produce_formal_cohort_day(
                     if details:
                         subrows_by_eval_key[(rule_id, "STOCK", entity_id)] = sub_list
 
-            if u_status == "UNMAPPED_UNKNOWN" and eval_state != "UNKNOWN":
+            if u_status == "UNMAPPED_UNKNOWN" and eval_state == "TRUE":
                 eval_state = "UNKNOWN"
                 reasons = list(
                     dict.fromkeys(["STABLE_SECURITY_ID_NOT_VERIFIED", *reasons])
@@ -1857,7 +1929,7 @@ def produce_formal_cohort_day(
                 )
             )
 
-            # T0观察仅在实体身份已证时建立；本现役库无security_id签发事实，普通股票槽保持UNKNOWN。
+            # T0观察在合法代码级描述性实体身份（ELIGIBLE）下建立；未映射槽保持隔离。
             if (
                 u_status == "ELIGIBLE"
                 and not observation_specs
@@ -1896,6 +1968,12 @@ def produce_formal_cohort_day(
                 p0_quality = (
                     "OBSERVED" if all(value is not None for value in p0) else "UNKNOWN"
                 )
+                t0_coord_id = (
+                    f"BAOSTOCK_QFQ_CAPTURE:{int(qfq_cap)}"
+                    if qfq_cap is not None and p0_quality == "OBSERVED"
+                    else None
+                )
+                t0_coord_quality = "OBSERVED" if t0_coord_id is not None else "UNKNOWN"
                 pos_quality = (
                     "OBSERVED" if profile and profile[3] == "OBSERVED" else "UNKNOWN"
                 )
@@ -1972,8 +2050,8 @@ def produce_formal_cohort_day(
                             linked_anchor_id=None,
                             p0=p0,
                             p0_quality=p0_quality,
-                            coordinate_id=None,
-                            coordinate_quality="UNKNOWN",
+                            coordinate_id=t0_coord_id,
+                            coordinate_quality=t0_coord_quality,
                             rps20=rps20,
                             rps20_quality=rps_quality,
                             pos60=pos60,
@@ -2006,69 +2084,16 @@ def produce_formal_cohort_day(
                 and value[0] != "EXIT_PROVED"
             ]
             if observation_specs or u_status == "UNMAPPED_UNKNOWN" or active_history:
-                p0 = _to_fraction_pair(qfq_close if qfq_qual == "OBSERVED" else None)
-                profile = profile_by_symbol.get(sym)
-                cross = cross_by_symbol.get(sym)
-                pos60 = (
-                    (int(profile[1]), int(profile[2]))
-                    if profile and profile[1] is not None and profile[2] is not None
-                    else (None, None)
-                )
-                amount20 = (
-                    (int(profile[4]), int(profile[5]))
-                    if profile and profile[4] is not None and profile[5] is not None
-                    else (None, None)
-                )
-                rps20 = _to_fraction_pair(cross[1] if cross else None)
-                safety_state = (
-                    str(seed[3]) if seed and seed[3] is not None else "UNKNOWN"
-                )
-                safety_gate = (
-                    True
-                    if safety_state == "TRUE"
-                    else False
-                    if safety_state == "FALSE"
-                    else None
-                )
-                capture_for_clock = qfq_cap or raw_cap
-                clock = (
-                    capture_clock_by_id.get(int(capture_for_clock))
-                    if capture_for_clock is not None
-                    else None
-                )
-                if time_lane in {"L", "LATE"} and (
-                    clock is None
-                    or clock[2] != "VERIFIED_SOURCE_TIME"
-                    or clock[1] is None
-                    or clock[1] != source_available_at
-                    or clock[0] != first_captured_at
-                ):
-                    raise ValueError("L/LATE观察时钟与已存真实来源捕获不匹配")
-                observed_at = (
-                    first_captured_at
-                    if time_lane in {"L", "LATE"}
-                    else clock[0]
-                    if clock
-                    else None
-                )
-                available_at = (
-                    source_available_at
-                    if time_lane in {"L", "LATE"}
-                    else clock[1]
-                    if clock and clock[2] == "VERIFIED_SOURCE_TIME"
-                    else None
-                )
-                active_history = [
-                    (key, value)
-                    for key, value in enrollment_history.items()
-                    if key[:3] == (rule_id, "STOCK", entity_id)
-                    and value[1] is not None
-                    and value[0] != "EXIT_PROVED"
-                ]
-            if observation_specs or u_status == "UNMAPPED_UNKNOWN" or active_history:
                 profile = profile_by_symbol.get(sym)
                 cross = cross_by_symbol.get(sym)
                 p0 = _to_fraction_pair(qfq_close if qfq_qual == "OBSERVED" else None)
+                p0_obs = all(value is not None for value in p0)
+                t0_coord_id = (
+                    f"BAOSTOCK_QFQ_CAPTURE:{int(qfq_cap)}"
+                    if qfq_cap is not None and p0_obs
+                    else None
+                )
+                t0_coord_quality = "OBSERVED" if t0_coord_id is not None else "UNKNOWN"
                 pos60 = (
                     (int(profile[1]), int(profile[2]))
                     if profile and profile[1] is not None and profile[2] is not None
@@ -2146,11 +2171,9 @@ def produce_formal_cohort_day(
                             event_id=spec.get("event_id"),
                             linked_anchor_id=spec.get("linked_anchor_id"),
                             p0=p0,
-                            p0_quality="OBSERVED"
-                            if all(value is not None for value in p0)
-                            else "UNKNOWN",
-                            coordinate_id=None,
-                            coordinate_quality="UNKNOWN",
+                            p0_quality="OBSERVED" if p0_obs else "UNKNOWN",
+                            coordinate_id=t0_coord_id,
+                            coordinate_quality=t0_coord_quality,
                             rps20=rps20,
                             rps20_quality="OBSERVED"
                             if cross and cross[2] == "OBSERVED"

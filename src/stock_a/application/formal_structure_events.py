@@ -350,7 +350,6 @@ def _rotation_observation_result(
         or episode.get("t0_session") > t0_session
         or int(episode.get("id")) != raw_id
         or episode.get("episode_key") != observation.get("event_id")
-        or episode.get("episode_key") != observation.get("event_id")
     ):
         reasons.append("R03_ROTATION_ORIGINAL_EPISODE_IDENTITY_MISMATCH")
     if observation.get("linked_anchor_id") is not None:
@@ -373,10 +372,6 @@ def _rotation_observation_result(
                 "ROTATION_"
             )
             if previous_state != expected_state:
-                reasons.append("R03_ROTATION_T0_RULE_STATE_MISMATCH")
-            if previous_state != str(observation.get("rule_id", "")).removeprefix(
-                "ROTATION_"
-            ):
                 reasons.append("R03_ROTATION_T0_RULE_STATE_MISMATCH")
 
     day_map: dict[date, dict[str, Any]] = {}

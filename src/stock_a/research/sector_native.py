@@ -969,13 +969,37 @@ def compute_sector_exhaustion_risk(
     return {"level": "LOW", "reason": med.get("reason")}
 
 
+def _wilson_sort_lower(seed_wilson: Mapping[str, Any] | None) -> Fraction | None:
+    """提取 §11.2 板块排序与 LOO 并列次序采用的 Wilson 保守下界（u=0 时恒等于 point_value）。"""
+    if not isinstance(seed_wilson, Mapping):
+        return None
+    lower = _to_fraction(seed_wilson.get("lower"))
+    if lower is not None:
+        return lower
+    return _to_fraction(seed_wilson.get("point_value"))
+
+
 def compute_sector_emergence(
     *,
     dq5: Fraction | None,
     breadth_delta3: Fraction | None,
-    seed_wilson_point: Fraction | None,
+    seed_wilson_point: Fraction | None = None,
+    seed_wilson_lower: Fraction | None = None,
+    seed_wilson_upper: Fraction | None = None,
 ) -> dict[str, Any]:
-    """按 ALG-32 计算板块 emergence 等级（HIGH/MEDIUM/LOW/NONE/UNKNOWN）。"""
+    """按 ALG-32 / §11.2 计算板块 emergence 等级（HIGH/MEDIUM/LOW/NONE/UNKNOWN），保留 Wilson 区间阈值判定。"""
+    sw_lo = seed_wilson_lower if seed_wilson_lower is not None else seed_wilson_point
+    sw_hi = seed_wilson_upper if seed_wilson_upper is not None else seed_wilson_point
+    if sw_lo is not None and sw_hi is not None:
+        if sw_lo >= Fraction(1, 10):
+            sw_tri = tri(True)
+        elif sw_hi < Fraction(1, 10):
+            sw_tri = tri(False, "SEED_WIDTH_BELOW_0_10")
+        else:
+            sw_tri = tri(None, "SEED_WIDTH_INTERVAL_SPANS_0_10")
+    else:
+        sw_tri = tri(None, "SEED_WIDTH_POINT_UNKNOWN")
+
     high = tri_and(
         tri(dq5 >= Fraction(10), "DQ5_BELOW_10")
         if dq5 is not None
@@ -983,9 +1007,7 @@ def compute_sector_emergence(
         tri(breadth_delta3 >= Fraction(5, 100), "BREADTH_DELTA3_BELOW_0_05")
         if breadth_delta3 is not None
         else tri(None, "BREADTH_DELTA3_UNKNOWN"),
-        tri(seed_wilson_point >= Fraction(1, 10), "SEED_WIDTH_BELOW_0_10")
-        if seed_wilson_point is not None
-        else tri(None, "SEED_WIDTH_POINT_UNKNOWN"),
+        sw_tri,
     )
     if high["state"] == "TRUE":
         return {"level": "HIGH", "rank": 3, "reason": None}
@@ -1018,7 +1040,7 @@ _EXHAUSTION_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
 def compute_sector_priority(
     boards: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """按 ALG-32 / §11.7 对板块进行确定性有序 Priority 排序（含 RANKABLE/EXCLUDED/UNKNOWN）。"""
+    """按 ALG-32 / §11.2 / §11.7 对板块进行确定性有序 Priority 排序（Wilson 键采用保守下界）。"""
     rankable: list[dict[str, Any]] = []
     non_rankable: list[dict[str, Any]] = []
     for board in boards:
@@ -1050,7 +1072,7 @@ def compute_sector_priority(
         dq5 = board.get("dq5")
         bd3 = board.get("breadth_delta3")
         md3 = board.get("ma20_delta3")
-        sw_point = _to_fraction(board["seed_wilson"].get("point_value"))
+        sw_lower = _wilson_sort_lower(board.get("seed_wilson"))
 
         if (
             safety_state != "TRUE"
@@ -1060,7 +1082,7 @@ def compute_sector_priority(
             or dq5 is None
             or bd3 is None
             or md3 is None
-            or sw_point is None
+            or sw_lower is None
         ):
             non_rankable.append(
                 {
@@ -1078,7 +1100,7 @@ def compute_sector_priority(
             -dq5,
             -bd3,
             -md3,
-            -sw_point,
+            -sw_lower,
             _EXHAUSTION_RANK[exh["level"]],
             (str(board["board_kind"]), str(board["board_id"])),
         )
@@ -1091,6 +1113,7 @@ def compute_sector_priority(
                 "sort_key": sort_key,
                 "emergence": emg["level"],
                 "exhaustion": exh["level"],
+                "seed_wilson_sort_lower": sw_lower,
             }
         )
 
@@ -1221,10 +1244,14 @@ def compute_sector_native_day(
             breadth_delta3=bd3_info["delta"],
         )
         sw_point = _to_fraction(nt["seed_wilson"].get("point_value"))
+        sw_lower = _to_fraction(nt["seed_wilson"].get("lower"))
+        sw_upper = _to_fraction(nt["seed_wilson"].get("upper"))
         emergence = compute_sector_emergence(
             dq5=dq5,
             breadth_delta3=bd3_info["delta"],
             seed_wilson_point=sw_point,
+            seed_wilson_lower=sw_lower,
+            seed_wilson_upper=sw_upper,
         )
         m_delta_status = (
             str(bd3_info.get("membership_delta_status", "UNKNOWN"))
@@ -1283,6 +1310,63 @@ def compute_sector_native_day(
     return results
 
 
+def _board_has_unmapped_slot(board: Mapping[str, Any]) -> bool:
+    return any(s.entity_id is None for s in board["members"])
+
+
+def _board_unmapped_symbols(board: Mapping[str, Any]) -> tuple[str | None, ...]:
+    return tuple(
+        (str(s.symbol).strip().upper() if s.symbol else None)
+        for s in board["members"]
+        if s.entity_id is None
+    )
+
+
+def _loo_slot_blocks_target(
+    *,
+    target_entity_id: str,
+    member_keys: set[tuple[str, str]],
+    t_by_key: Mapping[tuple[str, str], Mapping[str, Any]],
+    t1_by_key: Mapping[tuple[str, str], Mapping[str, Any]],
+    t3_by_key: Mapping[tuple[str, str], Mapping[str, Any]],
+    incomplete_keys: set[tuple[str, str]] | None = None,
+    unmapped_symbols_by_key: Mapping[tuple[str, str], tuple[str | None, ...]]
+    | None = None,
+) -> bool:
+    """按 §11.2 局部判定未映射/不完整成员是否阻断目标证券的 LOO（保留 ALG-25 同类型全集排名）。
+
+    - 任一同类型板块声明成员总数不完整（membership_complete=False）→ 阻断；
+    - 目标所属候选板块在 t/t-1/t-3 存在任意未映射槽位 → 阻断；
+    - 非所属同类型板块仅当存在无法排除为目标股的未映射槽位（symbol 为空或等于 target_entity_id）时阻断；
+      明确异代码的未映射槽位已由该非所属板块自身分母与覆盖率承接，不全局连坐无关股票。
+    """
+    target_upper = str(target_entity_id).strip().upper()
+    if incomplete_keys is not None and unmapped_symbols_by_key is not None:
+        if incomplete_keys:
+            return True
+        for bkey, syms in unmapped_symbols_by_key.items():
+            if not syms:
+                continue
+            if bkey in member_keys:
+                return True
+            if any(sym is None or sym == target_upper for sym in syms):
+                return True
+        return False
+
+    for mapping in (t_by_key, t1_by_key, t3_by_key):
+        for bkey, b in mapping.items():
+            if not b.get("membership_complete", True):
+                return True
+            syms = _board_unmapped_symbols(b)
+            if not syms:
+                continue
+            if bkey in member_keys:
+                return True
+            if any(sym is None or sym == target_upper for sym in syms):
+                return True
+    return False
+
+
 def prepare_sector_loo_baseline(
     *,
     boards_t: Sequence[Mapping[str, Any]],
@@ -1333,13 +1417,16 @@ def prepare_sector_loo_baseline(
             if s.entity_id is not None:
                 entity_to_t3_keys.setdefault(str(s.entity_id), set()).add(k)
 
-    all_scoped_endpoints = [*scoped_t, *scoped_t1.values(), *scoped_t3.values()]
-    has_unmapped_slot = any(
-        any(s.entity_id is None for s in b["members"]) for b in all_scoped_endpoints
-    )
-    has_incomplete_membership = any(
-        not b.get("membership_complete", True) for b in all_scoped_endpoints
-    )
+    incomplete_keys: set[tuple[str, str]] = set()
+    unmapped_symbols_by_key: dict[tuple[str, str], list[str | None]] = {}
+    for mapping in (t_by_key, t1_by_key, t3_by_key):
+        for k, b in mapping.items():
+            if not b.get("membership_complete", True):
+                incomplete_keys.add(k)
+            syms = _board_unmapped_symbols(b)
+            if syms:
+                unmapped_symbols_by_key.setdefault(k, []).extend(syms)
+    unmapped_symbols_frozen = {k: tuple(v) for k, v in unmapped_symbols_by_key.items()}
     t1_norm_members = {
         k: normalize_member_slots(b["members"]) for k, b in t1_by_key.items()
     }
@@ -1356,8 +1443,10 @@ def prepare_sector_loo_baseline(
         "entity_to_t_keys": entity_to_t_keys,
         "entity_to_t1_keys": entity_to_t1_keys,
         "entity_to_t3_keys": entity_to_t3_keys,
-        "has_unmapped_slot": has_unmapped_slot,
-        "has_incomplete_membership": has_incomplete_membership,
+        "incomplete_keys": incomplete_keys,
+        "unmapped_symbols_by_key": unmapped_symbols_frozen,
+        "has_unmapped_slot": bool(unmapped_symbols_frozen),
+        "has_incomplete_membership": bool(incomplete_keys),
     }
 
 
@@ -1470,10 +1559,14 @@ def _compute_native_subset_from_ranked(
             breadth_delta3=bd3_info["delta"],
         )
         sw_point = _to_fraction(nt["seed_wilson"].get("point_value"))
+        sw_lower = _to_fraction(nt["seed_wilson"].get("lower"))
+        sw_upper = _to_fraction(nt["seed_wilson"].get("upper"))
         emergence = compute_sector_emergence(
             dq5=dq5,
             breadth_delta3=bd3_info["delta"],
             seed_wilson_point=sw_point,
+            seed_wilson_lower=sw_lower,
+            seed_wilson_upper=sw_upper,
         )
         m_delta_status = (
             str(bd3_info.get("membership_delta_status", "UNKNOWN"))
@@ -1602,9 +1695,14 @@ def compute_sector_loo_and_support(
             ]
         else:
             candidates = []
-        has_unmapped_slot = bool(precomputed_baseline["has_unmapped_slot"])
-        has_incomplete_membership = bool(
-            precomputed_baseline["has_incomplete_membership"]
+        blocked_by_slot = _loo_slot_blocks_target(
+            target_entity_id=target_entity_id,
+            member_keys=member_keys,
+            t_by_key=precomputed_baseline["t_by_key"],
+            t1_by_key=precomputed_baseline["t1_by_key"],
+            t3_by_key=precomputed_baseline["t3_by_key"],
+            incomplete_keys=precomputed_baseline.get("incomplete_keys"),
+            unmapped_symbols_by_key=precomputed_baseline.get("unmapped_symbols_by_key"),
         )
     else:
         scoped_t = [
@@ -1684,12 +1782,15 @@ def compute_sector_loo_and_support(
         else:
             candidates = []
 
-        all_scoped_endpoints = [*scoped_t, *scoped_t1.values(), *scoped_t3.values()]
-        has_unmapped_slot = any(
-            any(s.entity_id is None for s in b["members"]) for b in all_scoped_endpoints
-        )
-        has_incomplete_membership = any(
-            not b.get("membership_complete", True) for b in all_scoped_endpoints
+        t_by_key = {_board_key(b): b for b in scoped_t}
+        t1_by_key = {_board_key(b): b for b in scoped_t1.values()}
+        t3_by_key = {_board_key(b): b for b in scoped_t3.values()}
+        blocked_by_slot = _loo_slot_blocks_target(
+            target_entity_id=target_entity_id,
+            member_keys=member_keys,
+            t_by_key=t_by_key,
+            t1_by_key=t1_by_key,
+            t3_by_key=t3_by_key,
         )
 
     def _qual_bounds(row: Mapping[str, Any]) -> tuple[int, int]:
@@ -1720,7 +1821,7 @@ def compute_sector_loo_and_support(
         if lo == up and lo > 0:
             qualified_candidates.append((lo, c))
 
-    if not membership_known or has_unmapped_slot or has_incomplete_membership:
+    if not membership_known or blocked_by_slot:
         return {
             "target_entity_id": target_entity_id,
             "primary_industry_id": primary_industry_id,
@@ -1775,10 +1876,10 @@ def compute_sector_loo_and_support(
 
     top_tier = [c for qr, c in qualified_candidates if qr == max_known_lower]
     if len(top_tier) > 1:
-        # 多个最高档候选并列时，若任一候选的 emergence 或 Seed 点值未知，无法确定唯一赢家 -> UNKNOWN
+        # 多个最高档候选并列时，按 §11.2 改用 Wilson 保守下界排序；若 emergence 或下界仍未知 -> UNKNOWN
         if any(
             c["emergence"]["rank"] is None
-            or _to_fraction(c["seed_wilson"].get("point_value")) is None
+            or _wilson_sort_lower(c.get("seed_wilson")) is None
             for c in top_tier
         ):
             return {
@@ -1794,7 +1895,7 @@ def compute_sector_loo_and_support(
         top_tier.sort(
             key=lambda c: (
                 -int(c["emergence"]["rank"]),
-                -_to_fraction(c["seed_wilson"].get("point_value")),  # type: ignore[operator]
+                -_wilson_sort_lower(c.get("seed_wilson")),  # type: ignore[operator]
                 str(c["board_id"]),
             )
         )

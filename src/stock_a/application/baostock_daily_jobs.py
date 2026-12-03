@@ -1757,14 +1757,16 @@ def detect_ex_dividend_symbols_for_session(
     config: Mapping[str, Any],
     *,
     target_session: date,
-    prev_session: date,
+    prev_session: date | None = None,
 ) -> tuple[str, ...]:
-    """基于 PG 已存双坐标事实，筛出当日发生除权除息且前复权历史尚未对齐的股票代码。
+    """基于 PG 已存双坐标事实，筛出当日发生除权除息或前复权基准未对齐的股票代码。
 
-    判定口径（纯事实比对，排除新股上市首日与停牌/缺失行）：
-    - 两日均有 OBSERVED 有效 raw_close / qfq_close，且当日有 OBSERVED 有效 raw_preclose / qfq_preclose；
-    - 当日 raw_preclose != 前日 raw_close（存在真实除权除息跳口）或
-      当日 qfq_preclose != 前日 qfq_close（前复权基准未连续）。
+    判定口径（纯事实比对，自动覆盖跨停牌复牌与日更断档，排除新股上市首日）：
+    - 对目标日存在合法 OBSERVED raw_close/raw_preclose/qfq_close/qfq_preclose 的每只股票，
+      查找其在 PG 中早于 target_session 的最近一个实际有效交易日（不限于昨日 prev_session）；
+    - 若当日 raw_preclose != 前最近实际日 raw_close（发生真实除权除息）或
+      abs(当日 qfq_preclose - 前最近实际日 qfq_close) > 0.0001（前复权基准未连续），
+      则纳入定向换基刷新清单。
     """
     from stock_a.storage.postgres import source_raw
 
@@ -1777,33 +1779,48 @@ def detect_ex_dividend_symbols_for_session(
             """
             SELECT d2.source_symbol
             FROM stock.source_raw_daily d2
-            JOIN stock.source_raw_daily d1
-              ON d1.source_symbol = d2.source_symbol
-             AND d1.session_date = %s
+            CROSS JOIN LATERAL (
+                SELECT d1.session_date,
+                       d1.raw_close,
+                       d1.qfq_close
+                FROM stock.source_raw_daily d1
+                WHERE d1.source_symbol = d2.source_symbol
+                  AND d1.session_date < d2.session_date
+                  AND d1.bar_status = 'TARGET_PRESENT'
+                  AND d1.qfq_bar_status = 'TARGET_PRESENT'
+                  AND d1.raw_close_quality = 'OBSERVED'
+                  AND d1.qfq_close_quality = 'OBSERVED'
+                  AND d1.raw_close > 0
+                  AND d1.qfq_close > 0
+                  AND (
+                      d1.qfq_tradestatus_value IS NULL
+                      OR d1.qfq_tradestatus_value::text <> '0'
+                  )
+                ORDER BY d1.session_date DESC
+                LIMIT 1
+            ) prev_bar
             WHERE d2.session_date = %s
-              AND d1.bar_status = 'TARGET_PRESENT'
               AND d2.bar_status = 'TARGET_PRESENT'
-              AND d1.qfq_bar_status = 'TARGET_PRESENT'
               AND d2.qfq_bar_status = 'TARGET_PRESENT'
-              AND d1.raw_close_quality = 'OBSERVED'
               AND d2.raw_close_quality = 'OBSERVED'
               AND d2.raw_preclose_quality = 'OBSERVED'
-              AND d1.qfq_close_quality = 'OBSERVED'
               AND d2.qfq_close_quality = 'OBSERVED'
               AND d2.qfq_preclose_quality = 'OBSERVED'
-              AND d1.raw_close > 0
               AND d2.raw_close > 0
               AND d2.raw_preclose > 0
-              AND d1.qfq_close > 0
               AND d2.qfq_close > 0
               AND d2.qfq_preclose > 0
               AND (
-                  d2.raw_preclose <> d1.raw_close
-                  OR abs(d2.qfq_preclose - d1.qfq_close) > 0.0001
+                  d2.qfq_tradestatus_value IS NULL
+                  OR d2.qfq_tradestatus_value::text <> '0'
+              )
+              AND (
+                  d2.raw_preclose <> prev_bar.raw_close
+                  OR abs(d2.qfq_preclose - prev_bar.qfq_close) > 0.0001
               )
             ORDER BY d2.source_symbol
             """,
-            (prev_session, target_session),
+            (target_session,),
         )
         return tuple(str(row[0]) for row in cursor.fetchall())
 
@@ -1818,14 +1835,25 @@ def backfill_ex_dividend_qfq_history(
     transport: object | None = None,
     enforce_quota: bool = True,
 ) -> dict[str, Any]:
-    """对当日除权除息的极少数股票自动调用 BaoStock adjustflag=2 重拉窗口期前复权历史并覆盖 PG。
+    """对当日除权除息的极少数股票自动调用 BaoStock adjustflag=2 规范换基写入 PG。
 
-    设计边界：
+    设计边界（P0-Q 完整闭环）：
     1. 100% 使用 BaoStock adjustflag=2 返回的原值，绝不做任何二次复权计算；
-    2. 仅覆盖这几只除权股的历史 qfq_* 字段与观测时间，严格保留未复权 raw_* 与单日唯一 qfq_source_capture_id；
-    3. 未除权股票零额外外部请求。
+    2. 严禁无证原地覆盖并保留旧 qfq_source_capture_id：每次定向换基都在
+       stock.source_captures 与 stock.source_capture_requests 登记独立真实的新
+       qfq_source_capture_id（price_coordinates=['FORWARD_ADJUSTED']）；
+    3. 单股完整校验（响应状态、code/date/adjustflag=2 身份、覆盖该股原有全部有效 QFQ
+       历史交易日、与当日最新 QFQ 基准在舍入容差 <= 1e-4 内衔接连续）；任何校验不通过的
+       股票整股拒写（不留半成品、不破坏旧历史），记入 failed_symbols 由下游诚实标 UNKNOWN；
+    4. 仅规范更新该股 qfq_* 字段、qfq_source_capture_id、qfq_response_* 与 qfq_observed_*，
+       严格保留未复权 raw_*、raw_source_capture_id 与 source_capture_id；
+    5. 真实累加数据库 cursor.rowcount，并返回受影响股票与历史起止日期供协调器联动派生失效。
     """
     from datetime import timezone as _tz
+    from decimal import Decimal
+    from fractions import Fraction
+    from uuid import uuid4
+    from stock_a.research.d0_price_facts import BAOSTOCK_QFQ_ROUNDING_TOLERANCE
     from stock_a.sources.baostock.evidence import _UNITS as documented_units
     from stock_a.storage.postgres import source_raw
 
@@ -1843,42 +1871,87 @@ def backfill_ex_dividend_qfq_history(
                 }
             )
         )
-    elif prev_session is not None:
+    else:
         target_symbols = detect_ex_dividend_symbols_for_session(
             config, target_session=target_session, prev_session=prev_session
         )
-    else:
-        target_symbols = ()
 
     if not target_symbols:
         return {
             "status": "NO_EX_DIVIDEND_SYMBOLS",
             "target_session": target_session.isoformat(),
             "symbols": [],
+            "failed_symbols": {},
+            "new_qfq_capture_id": None,
+            "affected_history_start": None,
             "updated_rows": 0,
         }
 
-    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
+    # 1. 只读查询每只除权股的历史有效 QFQ 日期集合、日期边界、当日基准与单位合同
+    expected_dates_by_sym: dict[str, set[date]] = {sym: set() for sym in target_symbols}
+    all_stored_dates_by_sym: dict[str, set[date]] = {
+        sym: set() for sym in target_symbols
+    }
+    target_day_anchor_by_sym: dict[str, tuple[Decimal | None, Decimal | None]] = {}
+    unit_contract_version: str | None = None
+    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
         _conn,
         cursor,
         _scope,
     ):
         cursor.execute(
             """
-            SELECT min(session_date), max(session_date), count(DISTINCT session_date)
+            SELECT source_symbol,
+                   session_date,
+                   qfq_bar_status,
+                   qfq_close_quality,
+                   qfq_close,
+                   qfq_preclose,
+                   unit_contract_version
             FROM stock.source_raw_daily
             WHERE session_date <= %s
               AND source_symbol = ANY(%s)
+            ORDER BY source_symbol, session_date
             """,
             (target_session, list(target_symbols)),
         )
-        row_bounds = cursor.fetchone()
-        history_start = (
-            row_bounds[0] if row_bounds and row_bounds[0] else target_session
-        )
-        history_session_count = max(
-            1, int(row_bounds[2]) if row_bounds and row_bounds[2] else 1
-        )
+        for (
+            sym,
+            sdate,
+            qfq_bar_status,
+            qfq_close_quality,
+            qfq_close_val,
+            qfq_preclose_val,
+            ucv,
+        ) in cursor.fetchall():
+            sym_u = str(sym).upper()
+            all_stored_dates_by_sym.setdefault(sym_u, set()).add(sdate)
+            if (
+                qfq_bar_status == "TARGET_PRESENT"
+                and qfq_close_quality == "OBSERVED"
+                and qfq_close_val is not None
+            ):
+                expected_dates_by_sym.setdefault(sym_u, set()).add(sdate)
+            if sdate == target_session:
+                target_day_anchor_by_sym[sym_u] = (qfq_close_val, qfq_preclose_val)
+            if unit_contract_version is None and isinstance(ucv, str) and ucv.strip():
+                unit_contract_version = ucv.strip()
+
+    all_dates = [d for ds in all_stored_dates_by_sym.values() for d in ds]
+    if not all_dates:
+        return {
+            "status": "NO_STORED_HISTORY_FOR_EX_DIVIDEND",
+            "target_session": target_session.isoformat(),
+            "symbols": [],
+            "failed_symbols": {
+                sym: "NO_STORED_HISTORY_IN_PG" for sym in target_symbols
+            },
+            "new_qfq_capture_id": None,
+            "affected_history_start": None,
+            "updated_rows": 0,
+        }
+    history_start = min(all_dates)
+    history_session_count = max(1, len(set(all_dates)))
 
     source_policy = config.get("source_policy", {})
     primary = (
@@ -1909,9 +1982,6 @@ def backfill_ex_dividend_qfq_history(
     )
     query_completed_at = datetime.now(_tz.utc)
 
-    from decimal import Decimal
-    from fractions import Fraction
-
     def _to_pg_numeric(field: FieldValue) -> Decimal | None:
         if field.quality != "OBSERVED" or field.value is None:
             return None
@@ -1922,9 +1992,25 @@ def backfill_ex_dividend_qfq_history(
             return (Decimal(val.numerator) / Decimal(val.denominator)).normalize()
         return Decimal(str(val))
 
+    def _to_fraction_safe(val: Any) -> Fraction | None:
+        if val is None or isinstance(val, bool):
+            return None
+        if isinstance(val, Fraction):
+            return val
+        if isinstance(val, Decimal):
+            return Fraction(val) if val.is_finite() else None
+        try:
+            d = Decimal(str(val))
+            return Fraction(d) if d.is_finite() else None
+        except Exception:
+            return None
+
+    # 2. 逐股完整响应与连续性校验（不完整或未衔接则整股拒写，绝不半成品覆盖历史）
     results_by_code = response.get("responses", {})
-    update_params: list[tuple[Any, ...]] = []
-    per_symbol_counts: dict[str, int] = {}
+    validated_rows_by_sym: dict[str, list[dict[str, Any]]] = {}
+    validated_fields_by_sym: dict[str, list[str]] = {}
+    failed_symbols: dict[str, str] = {}
+
     for raw_code, sym in zip(raw_codes, target_symbols, strict=True):
         entry = results_by_code.get(raw_code)
         if (
@@ -1932,25 +2018,36 @@ def backfill_ex_dividend_qfq_history(
             or entry.get("status") != "RESPONSE_RECEIVED"
             or str(entry.get("query_error_code", "")) != "0"
         ):
-            raise BaoStockDailyJobError(
-                "EX_DIVIDEND_QFQ_FETCH_FAILED",
-                f"除权股 {sym} 历史前复权补拉失败：{entry}",
-            )
-        returned_fields = tuple(
-            entry.get("response_fields") or entry.get("fields") or ()
-        )
+            failed_symbols[sym] = "EX_DIVIDEND_QFQ_FETCH_FAILED"
+            continue
+        returned_fields = [
+            str(f)
+            for f in (entry.get("response_fields") or entry.get("fields") or ())
+            if isinstance(f, str) and f.strip()
+        ]
+        if not {"date", "code", "close"}.issubset(set(returned_fields)):
+            failed_symbols[sym] = "EX_DIVIDEND_QFQ_RESPONSE_FIELDS_INCOMPLETE"
+            continue
         rows = entry.get("rows") or ()
-        sym_count = 0
+        parsed_by_date: dict[date, dict[str, Any]] = {}
+        identity_error: str | None = None
         for raw_row in rows:
             obs = normalize_daily_row(
                 raw_row,
-                returned_fields,
+                tuple(returned_fields),
                 _FIELD_MAP,
                 documented_units,
                 adjustflag="2",
             )
             if obs.session_date < history_start or obs.session_date > target_session:
                 continue
+            resp_code = str(getattr(obs, "source_code", "") or "").strip().lower()
+            if resp_code and resp_code != sym.lower():
+                identity_error = "EX_DIVIDEND_QFQ_RESPONSE_CODE_MISMATCH"
+                break
+            if obs.session_date in parsed_by_date:
+                identity_error = "EX_DIVIDEND_QFQ_DUPLICATE_SESSION"
+                break
             price_qual = (
                 "OBSERVED"
                 if all(
@@ -1971,73 +2068,267 @@ def backfill_ex_dividend_qfq_history(
                     "QFQ_PRICE_UNKNOWN",
                 )
             )
-            update_params.append(
+            parsed_by_date[obs.session_date] = {
+                "session_date": obs.session_date,
+                "open": _to_pg_numeric(obs.open),
+                "open_q": obs.open.quality,
+                "open_r": obs.open.reason,
+                "high": _to_pg_numeric(obs.high),
+                "high_q": obs.high.quality,
+                "high_r": obs.high.reason,
+                "low": _to_pg_numeric(obs.low),
+                "low_q": obs.low.quality,
+                "low_r": obs.low.reason,
+                "close": _to_pg_numeric(obs.close),
+                "close_q": obs.close.quality,
+                "close_r": obs.close.reason,
+                "preclose": _to_pg_numeric(obs.preclose),
+                "preclose_q": obs.preclose.quality,
+                "preclose_r": obs.preclose.reason,
+                "price_qual": price_qual,
+                "price_reason": price_reason,
+                "response_code": sym.lower(),
+            }
+        if identity_error is not None:
+            failed_symbols[sym] = identity_error
+            continue
+        expected_dates = expected_dates_by_sym.get(sym, set())
+        covered_observed_dates = {
+            d
+            for d, item in parsed_by_date.items()
+            if item["close_q"] == "OBSERVED" and item["close"] is not None
+        }
+        missing_dates = expected_dates - covered_observed_dates
+        if missing_dates:
+            failed_symbols[sym] = (
+                f"EX_DIVIDEND_QFQ_HISTORY_INCOMPLETE(missing={len(missing_dates)})"
+            )
+            continue
+        # 校验最新坐标与当日基准衔接一致（不让过时/错误坐标覆盖已有历史）
+        anchor_close, anchor_preclose = target_day_anchor_by_sym.get(sym, (None, None))
+        anchor_close_f = _to_fraction_safe(anchor_close)
+        anchor_preclose_f = _to_fraction_safe(anchor_preclose)
+        target_parsed = parsed_by_date.get(target_session)
+        if anchor_close_f is not None and target_parsed is not None:
+            parsed_t_close = _to_fraction_safe(target_parsed["close"])
+            if (
+                parsed_t_close is None
+                or abs(parsed_t_close - anchor_close_f)
+                > BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+            ):
+                failed_symbols[sym] = "EX_DIVIDEND_QFQ_TARGET_ANCHOR_MISMATCH"
+                continue
+        prior_obs_dates = sorted(
+            d for d in covered_observed_dates if d < target_session
+        )
+        if anchor_preclose_f is not None and prior_obs_dates:
+            prev_parsed_close = _to_fraction_safe(
+                parsed_by_date[prior_obs_dates[-1]]["close"]
+            )
+            if (
+                prev_parsed_close is None
+                or abs(prev_parsed_close - anchor_preclose_f)
+                > BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+            ):
+                failed_symbols[sym] = "EX_DIVIDEND_QFQ_PRECLOSE_CONTINUITY_MISMATCH"
+                continue
+        stored_dates = all_stored_dates_by_sym.get(sym, set())
+        rows_for_pg = [
+            parsed_by_date[d] for d in sorted(parsed_by_date) if d in stored_dates
+        ]
+        if not rows_for_pg:
+            failed_symbols[sym] = "EX_DIVIDEND_QFQ_NO_MATCHING_STORED_ROWS"
+            continue
+        validated_rows_by_sym[sym] = rows_for_pg
+        validated_fields_by_sym[sym] = returned_fields
+
+    if not validated_rows_by_sym:
+        return {
+            "status": "FAILED_NO_HISTORY_OVERWRITTEN",
+            "target_session": target_session.isoformat(),
+            "history_start": history_start.isoformat(),
+            "symbols": [],
+            "failed_symbols": failed_symbols,
+            "new_qfq_capture_id": None,
+            "affected_history_start": None,
+            "per_symbol_rows": {},
+            "updated_rows": 0,
+        }
+
+    # 3. 同一 SERIALIZABLE 事务内登记独立新 qfq_source_capture_id 与 requests 并规范更新 QFQ 列
+    validated_symbols = sorted(validated_rows_by_sym)
+    min_written_date = min(
+        item["session_date"] for rows in validated_rows_by_sym.values() for item in rows
+    )
+    max_written_date = max(
+        item["session_date"] for rows in validated_rows_by_sym.values() for item in rows
+    )
+    capture_uuid = uuid4()
+    updated_rows = 0
+    per_symbol_counts: dict[str, int] = {}
+    new_qfq_capture_id: int | None = None
+
+    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        effective_unit_contract = unit_contract_version
+        if not effective_unit_contract:
+            cursor.execute(
+                """
+                SELECT unit_contract_version
+                FROM stock.source_baostock_unit_contracts
+                ORDER BY unit_contract_version DESC
+                LIMIT 1
+                """
+            )
+            uc_row = cursor.fetchone()
+            if uc_row is None or not uc_row[0]:
+                raise RuntimeError("BAOSTOCK_UNIT_CONTRACT_VERSION_MISSING")
+            effective_unit_contract = str(uc_row[0])
+        cursor.execute(
+            """
+            INSERT INTO stock.source_captures
+              (provider, capture_uuid, range_start_session, range_end_session,
+               price_coordinates, parser_contract, read_started_at, validated_at,
+               source_available_at, source_time_quality, source_clock_role,
+               normalized_count, requested_symbol_count, unit_contract_version)
+            VALUES ('BAOSTOCK', %s, %s, %s, %s, %s, %s, %s, NULL,
+                    'NON_PIT_OBSERVED', 'BAOSTOCK_QUERY_CAPTURED_NON_PIT',
+                    0, %s, %s)
+            RETURNING capture_id
+            """,
+            (
+                capture_uuid,
+                min_written_date,
+                max_written_date,
+                ["FORWARD_ADJUSTED"],
+                "BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1",
+                query_started_at,
+                query_completed_at,
+                len(validated_symbols),
+                effective_unit_contract,
+            ),
+        )
+        new_qfq_capture_id = int(cursor.fetchone()[0])
+
+        for sym in validated_symbols:
+            sym_rows = validated_rows_by_sym[sym]
+            sym_fields = validated_fields_by_sym[sym]
+            sym_dates = [r["session_date"] for r in sym_rows]
+            sym_min = min(sym_dates)
+            sym_max = max(sym_dates)
+            cursor.execute(
+                """
+                INSERT INTO stock.source_capture_requests
+                  (capture_id, source_code, adjustment_flag,
+                   range_start_session, range_end_session,
+                   eligible_start_session, eligible_end_session,
+                   request_status, attempt_count, completed_through_session,
+                   response_row_count, returned_fields,
+                   last_attempt_started_at, last_attempt_completed_at)
+                VALUES (%s, %s, '2', %s, %s, %s, %s,
+                        'COMPLETED', 1, %s, %s, %s, %s, %s)
+                """,
                 (
-                    _to_pg_numeric(obs.open),
-                    obs.open.quality,
-                    obs.open.reason,
-                    _to_pg_numeric(obs.high),
-                    obs.high.quality,
-                    obs.high.reason,
-                    _to_pg_numeric(obs.low),
-                    obs.low.quality,
-                    obs.low.reason,
-                    _to_pg_numeric(obs.close),
-                    obs.close.quality,
-                    obs.close.reason,
-                    _to_pg_numeric(obs.preclose),
-                    obs.preclose.quality,
-                    obs.preclose.reason,
-                    price_qual,
-                    price_reason,
+                    new_qfq_capture_id,
+                    sym.lower(),
+                    min_written_date,
+                    max_written_date,
+                    sym_min,
+                    sym_max,
+                    sym_max,
+                    len(sym_rows),
+                    sym_fields,
                     query_started_at,
                     query_completed_at,
-                    sym,
-                    obs.session_date,
+                ),
+            )
+            sym_updated = 0
+            for item in sym_rows:
+                cursor.execute(
+                    """
+                    UPDATE stock.source_raw_daily
+                    SET qfq_source_capture_id = %s,
+                        qfq_open = %s,
+                        qfq_open_quality = %s,
+                        qfq_open_reason = %s,
+                        qfq_high = %s,
+                        qfq_high_quality = %s,
+                        qfq_high_reason = %s,
+                        qfq_low = %s,
+                        qfq_low_quality = %s,
+                        qfq_low_reason = %s,
+                        qfq_close = %s,
+                        qfq_close_quality = %s,
+                        qfq_close_reason = %s,
+                        qfq_preclose = %s,
+                        qfq_preclose_quality = %s,
+                        qfq_preclose_reason = %s,
+                        qfq_price_quality = %s,
+                        qfq_price_reason = %s,
+                        qfq_response_session_date = %s,
+                        qfq_response_source_code = %s,
+                        qfq_adjustflag = '2',
+                        qfq_response_fields = %s,
+                        qfq_observed_started_at = %s,
+                        qfq_observed_completed_at = %s
+                    WHERE source_symbol = %s
+                      AND session_date = %s
+                    """,
+                    (
+                        new_qfq_capture_id,
+                        item["open"],
+                        item["open_q"],
+                        item["open_r"],
+                        item["high"],
+                        item["high_q"],
+                        item["high_r"],
+                        item["low"],
+                        item["low_q"],
+                        item["low_r"],
+                        item["close"],
+                        item["close_q"],
+                        item["close_r"],
+                        item["preclose"],
+                        item["preclose_q"],
+                        item["preclose_r"],
+                        item["price_qual"],
+                        item["price_reason"],
+                        item["session_date"],
+                        item["response_code"],
+                        sym_fields,
+                        query_started_at,
+                        query_completed_at,
+                        sym,
+                        item["session_date"],
+                    ),
                 )
-            )
-            sym_count += 1
-        per_symbol_counts[sym] = sym_count
+                sym_updated += max(0, int(cursor.rowcount or 0))
+            per_symbol_counts[sym] = sym_updated
+            updated_rows += sym_updated
 
-    updated_rows = 0
-    if update_params:
-        with source_raw._transaction(
-            config, write=True, statement_timeout_ms=30000
-        ) as (_conn, cursor, _scope):
-            cursor.executemany(
-                """
-                UPDATE stock.source_raw_daily
-                SET qfq_open = %s,
-                    qfq_open_quality = %s,
-                    qfq_open_reason = %s,
-                    qfq_high = %s,
-                    qfq_high_quality = %s,
-                    qfq_high_reason = %s,
-                    qfq_low = %s,
-                    qfq_low_quality = %s,
-                    qfq_low_reason = %s,
-                    qfq_close = %s,
-                    qfq_close_quality = %s,
-                    qfq_close_reason = %s,
-                    qfq_preclose = %s,
-                    qfq_preclose_quality = %s,
-                    qfq_preclose_reason = %s,
-                    qfq_price_quality = %s,
-                    qfq_price_reason = %s,
-                    qfq_observed_started_at = %s,
-                    qfq_observed_completed_at = %s
-                WHERE source_symbol = %s
-                  AND session_date = %s
-                """,
-                update_params,
-            )
-            updated_rows = len(update_params)
+        cursor.execute(
+            """
+            UPDATE stock.source_captures
+            SET normalized_count = %s,
+                validated_at = %s
+            WHERE capture_id = %s
+            """,
+            (updated_rows, datetime.now(_tz.utc), new_qfq_capture_id),
+        )
 
     return {
-        "status": "BACKFILLED",
+        "status": "PARTIAL_BACKFILLED" if failed_symbols else "BACKFILLED",
         "target_session": target_session.isoformat(),
         "history_start": history_start.isoformat(),
-        "symbols": list(target_symbols),
+        "affected_history_start": min_written_date.isoformat(),
+        "affected_history_end": max_written_date.isoformat(),
+        "new_qfq_capture_id": new_qfq_capture_id,
+        "capture_uuid": str(capture_uuid),
+        "symbols": validated_symbols,
+        "failed_symbols": failed_symbols,
         "per_symbol_rows": per_symbol_counts,
         "updated_rows": updated_rows,
     }

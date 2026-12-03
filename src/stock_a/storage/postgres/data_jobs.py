@@ -987,6 +987,8 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
                    SELECT b.session_date,b.coordinate,
                           array_agg(DISTINCT b.capture_id ORDER BY b.capture_id)
                               AS source_capture_ids,
+                          (array_agg(b.capture_id ORDER BY b.row_count DESC, b.capture_id ASC))[1]
+                              AS primary_capture_id,
                           count(DISTINCT b.capture_id)::bigint AS capture_count,
                           sum(b.row_count)::bigint AS row_count,
                           sum(b.row_count)::bigint AS symbol_count,
@@ -1058,6 +1060,7 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
                      FROM expected_multi
                )
                 SELECT f.session_date,f.coordinate,f.source_capture_ids,
+                       f.primary_capture_id,
                        f.capture_count,f.requests_complete,
                        coalesce(e.expected_symbol_count,0),
                        f.capture_request_response_row_count,f.row_count,
@@ -1113,6 +1116,7 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
             session,
             coordinate,
             source_capture_ids,
+            primary_capture_id,
             capture_count,
             requests_complete,
             expected_symbols,
@@ -1137,16 +1141,25 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
             and symbol_count == row_count
             and quality_count == row_count
         )
+        representative_capture_id = (
+            capture_ids[0]
+            if len(capture_ids) == 1
+            else (
+                int(primary_capture_id)
+                if closed and primary_capture_id is not None
+                else None
+            )
+        )
         version = {
             "session_date": session_text,
-            "source_capture_id": capture_ids[0] if len(capture_ids) == 1 else None,
+            "source_capture_id": representative_capture_id,
             "source_capture_ids": capture_ids,
             "capture_count": capture_count,
             "price_coordinate": coordinate,
             "coverage_status": "COMPLETE" if closed else "INCOMPLETE",
             "requests_complete": bool(requests_complete),
             "capture_requested_symbol_count": (
-                expected_symbols if len(capture_ids) == 1 else None
+                expected_symbols if (len(capture_ids) == 1 or closed) else None
             ),
             "row_count": row_count,
             "expected_row_count": expected_symbols,
