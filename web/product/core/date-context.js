@@ -72,17 +72,22 @@ export async function loadDateCatalog({ force = false, signal = null } = {}) {
 
 /**
  * 切换全站研究日期（带世代号与请求取消）。
+ * 默认直接复用已验证的目录元数据立即就绪，不再在首页与常规切日路径阻塞/争抢请求
+ * 昂贵的 /api/preview/sector-change-context；如需完整上下文，可显式传入 loadContext=true
+ * 或按需调用 loadDateContext()。
  */
-export async function selectTradeDate(targetDate, { force = false } = {}) {
+export async function selectTradeDate(
+  targetDate,
+  { force = false, loadContext = false } = {},
+) {
   if (!targetDate) return null;
   const entry = pickEntryForDate(targetDate);
   if (!entry) return null;
 
   if (activeContextController) {
     activeContextController.abort();
+    activeContextController = null;
   }
-  activeContextController = new AbortController();
-  const { signal } = activeContextController;
 
   appState.dateGeneration += 1;
   const generation = appState.dateGeneration;
@@ -96,14 +101,41 @@ export async function selectTradeDate(targetDate, { force = false } = {}) {
   appState.industrySnapshotId = null;
   appState.conceptSnapshotId = null;
 
-  // 立即通知 UI 更新日期与清除旧日期数值（不等慢接口返回）
+  // 立即通知 UI 更新日期与清除旧日期数值
   emit("date-changing", {
     tradeDate: targetDate,
     generation,
     entry,
   });
 
-  // 轻量读取当日板块快照绑定上下文（不触发全站无关业务读取）
+  if (!loadContext) {
+    emit("date-ready", {
+      tradeDate: targetDate,
+      generation,
+      context: null,
+      entry,
+    });
+    return null;
+  }
+
+  return loadDateContext(targetDate, { force, generation, entry });
+}
+
+/**
+ * 按需加载单日板块快照绑定上下文（带世代号与请求取消）。
+ */
+export async function loadDateContext(
+  targetDate = appState.tradeDate,
+  { force = false, generation = appState.dateGeneration, entry = null } = {},
+) {
+  if (!targetDate) return null;
+  const resolvedEntry = entry || pickEntryForDate(targetDate);
+  if (activeContextController) {
+    activeContextController.abort();
+  }
+  activeContextController = new AbortController();
+  const { signal } = activeContextController;
+
   try {
     const ctx = await requestRead("/api/preview/sector-change-context", {
       params: {
@@ -157,18 +189,17 @@ export async function selectTradeDate(targetDate, { force = false } = {}) {
       tradeDate: targetDate,
       generation,
       context: ctx,
-      entry,
+      entry: resolvedEntry,
     });
     return ctx;
   } catch (err) {
     if (err?.name === "AbortError") return null;
     if (generation !== appState.dateGeneration) return null;
-    // 上下文读取失败也不阻断独立可显示的模块，如实发事件
     emit("date-ready", {
       tradeDate: targetDate,
       generation,
       context: null,
-      entry,
+      entry: resolvedEntry,
       error: err,
     });
     return null;

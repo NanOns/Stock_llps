@@ -5902,7 +5902,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             if search_text in str(it.get("board_name") or "").casefold()
                             or search_text in str(it.get("board_id") or "").casefold()
                         ]
-                    if sort_by:
+                    if sort_by and not changes_only:
                         field_map = {
                             "rs5": ("rs5_pct", "rs5_rank_pct", "rs5_percentile"),
                             "dq5": ("dq5", "dq5_delta"),

@@ -135,8 +135,9 @@ export function mount(root, routeContext) {
 
       const bot = document.createElement("div");
       bot.className = `index-card-pct mono ${tone}`;
+      // ret1_fraction / raw_pct_chg 均为小数比例，显式按比例格式化，不按数值大小猜测单位
       bot.textContent = formatPercent(pct, {
-        alreadyPercent: Math.abs(Number(pct || 0)) > 0.5,
+        alreadyPercent: false,
       });
 
       card.append(top, mid, bot);
@@ -253,9 +254,15 @@ export function mount(root, routeContext) {
     return strip;
   }
 
-  function renderChangesTab() {
+  let marketSlot = null;
+  let sectorsSlot = null;
+  let stocksSlot = null;
+
+  function renderMarketSection() {
+    if (!marketSlot) return;
+    marketSlot.innerHTML = "";
     if (state.errors.market && !state.market) {
-      bodyHost.appendChild(
+      marketSlot.appendChild(
         createStatusView({
           kind: "error",
           title: "市场摘要加载失败",
@@ -265,27 +272,29 @@ export function mount(root, routeContext) {
         }),
       );
     } else if (state.market) {
-      bodyHost.append(
+      marketSlot.append(
         renderIndicesStrip(state.market),
         renderAxesStrip(state.market),
       );
     } else {
-      bodyHost.appendChild(
+      marketSlot.appendChild(
         createStatusView({ kind: "loading", title: "正在加载市场概况…" }),
       );
     }
+  }
 
-    // 双栏榜单：左板块（≤15），右独立个股（≤30）
-    const grid = document.createElement("div");
-    grid.className = "overview-boards-grid";
-
+  function renderSectorsSection() {
+    if (!sectorsSlot) return;
+    sectorsSlot.innerHTML = "";
     // 左：今日变化板块（仅真实变化，上限15，不以静态排名补满）
     const secPanel = document.createElement("div");
     secPanel.className = "panel";
     const secHeader = document.createElement("div");
     secHeader.className = "panel-header";
     const secStatus = state.sectors?.native?.status || "";
-    const secTotal = Number(state.sectors?.native?.total ?? 0);
+    const secTotal = Number(
+      state.sectors?.native?.total_count ?? state.sectors?.native?.total ?? 0,
+    );
     secHeader.innerHTML = `<h3 class="panel-title">今日真实变化板块（${secTotal > 0 ? `共${secTotal}个 · 上限15` : "上限15"}）</h3>`;
     const secMore = document.createElement("button");
     secMore.type = "button";
@@ -390,7 +399,12 @@ export function mount(root, routeContext) {
       onRowClick: (b) =>
         navigateToSector(b.board_kind, b.board_id, { from: "overview" }),
     });
+    sectorsSlot.appendChild(secPanel);
+  }
 
+  function renderStocksSection() {
+    if (!stocksSlot) return;
+    stocksSlot.innerHTML = "";
     // 右：今日真实变化个股（独立去重，上限30，不以静态Priority补满）
     const stkPanel = document.createElement("div");
     stkPanel.className = "panel";
@@ -485,8 +499,9 @@ export function mount(root, routeContext) {
             const v = s.raw_pct_chg ?? s.pct_chg ?? s.return_1d;
             const sp = document.createElement("span");
             sp.className = changeToneClass(v);
+            // 后端 raw_pct_chg=(close-preclose)/preclose 明确为小数比例
             sp.textContent = formatPercent(v, {
-              alreadyPercent: Math.abs(Number(v || 0)) > 0.5,
+              alreadyPercent: false,
             });
             return sp;
           },
@@ -512,9 +527,21 @@ export function mount(root, routeContext) {
       onRowClick: (s) =>
         navigateToStock(normalizeSourceSymbol(s), { from: "overview" }),
     });
+    stocksSlot.appendChild(stkPanel);
+  }
 
-    grid.append(secPanel, stkPanel);
-    bodyHost.appendChild(grid);
+  function renderChangesTab() {
+    marketSlot = document.createElement("div");
+    // 双栏榜单：左板块（≤15），右独立个股（≤30）
+    const grid = document.createElement("div");
+    grid.className = "overview-boards-grid";
+    sectorsSlot = document.createElement("div");
+    stocksSlot = document.createElement("div");
+    grid.append(sectorsSlot, stocksSlot);
+    bodyHost.append(marketSlot, grid);
+    renderMarketSection();
+    renderSectorsSection();
+    renderStocksSection();
   }
 
   function renderDetailTab() {
@@ -581,6 +608,9 @@ export function mount(root, routeContext) {
 
   function renderBody() {
     bodyHost.innerHTML = "";
+    marketSlot = null;
+    sectorsSlot = null;
+    stocksSlot = null;
     if (state.tab === "detail") {
       renderDetailTab();
     } else {
@@ -588,12 +618,13 @@ export function mount(root, routeContext) {
     }
   }
 
-  async function loadAll() {
+  function loadAll() {
     if (!appState.tradeDate) return;
     if (activeCtrl) activeCtrl.abort();
     activeCtrl = new AbortController();
     const { signal } = activeCtrl;
     const gen = appState.dateGeneration;
+    const tradeDate = appState.tradeDate;
 
     state.market = null;
     state.sectors = null;
@@ -601,26 +632,47 @@ export function mount(root, routeContext) {
     state.errors = {};
     renderBody();
 
-    const [mRes, sRes, kRes] = await Promise.allSettled([
-      fetchMarketSummary({ tradeDate: appState.tradeDate, signal }),
-      fetchOverviewTopSectors({ tradeDate: appState.tradeDate, signal }),
-      fetchOverviewTopStocks({ tradeDate: appState.tradeDate, signal }),
-    ]);
-    if (destroyed || gen !== appState.dateGeneration) return;
+    // 三块独立并发拉取，各自到达即局部渲染，不再互相等待阻塞首屏
+    fetchMarketSummary({ tradeDate, signal })
+      .then((val) => {
+        if (destroyed || gen !== appState.dateGeneration) return;
+        state.market = val;
+        if (state.tab === "detail") renderBody();
+        else renderMarketSection();
+      })
+      .catch((err) => {
+        if (destroyed || gen !== appState.dateGeneration) return;
+        if (err?.name === "AbortError") return;
+        state.errors.market = err;
+        if (state.tab === "detail") renderBody();
+        else renderMarketSection();
+      });
 
-    if (mRes.status === "fulfilled") state.market = mRes.value;
-    else if (mRes.reason?.name !== "AbortError")
-      state.errors.market = mRes.reason;
+    fetchOverviewTopSectors({ tradeDate, signal })
+      .then((val) => {
+        if (destroyed || gen !== appState.dateGeneration) return;
+        state.sectors = val;
+        if (state.tab === "changes") renderSectorsSection();
+      })
+      .catch((err) => {
+        if (destroyed || gen !== appState.dateGeneration) return;
+        if (err?.name === "AbortError") return;
+        state.errors.sectors = err;
+        if (state.tab === "changes") renderSectorsSection();
+      });
 
-    if (sRes.status === "fulfilled") state.sectors = sRes.value;
-    else if (sRes.reason?.name !== "AbortError")
-      state.errors.sectors = sRes.reason;
-
-    if (kRes.status === "fulfilled") state.stocks = kRes.value;
-    else if (kRes.reason?.name !== "AbortError")
-      state.errors.stocks = kRes.reason;
-
-    renderBody();
+    fetchOverviewTopStocks({ tradeDate, signal })
+      .then((val) => {
+        if (destroyed || gen !== appState.dateGeneration) return;
+        state.stocks = val;
+        if (state.tab === "changes") renderStocksSection();
+      })
+      .catch((err) => {
+        if (destroyed || gen !== appState.dateGeneration) return;
+        if (err?.name === "AbortError") return;
+        state.errors.stocks = err;
+        if (state.tab === "changes") renderStocksSection();
+      });
   }
 
   loadAll();

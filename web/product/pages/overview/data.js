@@ -23,8 +23,6 @@ export async function fetchOverviewTopSectors({ tradeDate, signal = null }) {
       offset: 0,
       include_overlap: 0,
       changes_only: 1,
-      sort_by: "dq5",
-      sort_dir: "desc",
     },
     priority: "high",
     domain: "sectors",

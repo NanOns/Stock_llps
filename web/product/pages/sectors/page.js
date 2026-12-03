@@ -531,8 +531,9 @@ export function mount(root, routeContext) {
               const v = s.raw_pct_chg ?? s.pct_chg ?? s.return_1d;
               const sp = document.createElement("span");
               sp.className = changeToneClass(v);
+              // 后端 raw_pct_chg=(close-preclose)/preclose 明确为小数比例
               sp.textContent = formatPercent(v, {
-                alreadyPercent: Math.abs(Number(v || 0)) > 0.5,
+                alreadyPercent: false,
               });
               return sp;
             },

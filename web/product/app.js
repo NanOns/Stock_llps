@@ -203,15 +203,20 @@ function bindShellControls() {
 
 async function bootstrap() {
   bindShellControls();
+  // 与日期目录加载并行预加载当前路由 ES 模块，避免目录返回后再串行拉取首屏脚本
+  const initialCtx = parseHash(window.location.hash);
+  const initialLoader =
+    ROUTE_LOADERS[initialCtx.route] || ROUTE_LOADERS.overview;
+  const preloadPromise = initialLoader().catch(() => null);
   try {
     const latestDate = await loadDateCatalog();
     if (latestDate) {
-      // 不阻塞首屏路由挂载：先设置日期再后台补齐上下文
       selectTradeDate(latestDate);
     }
   } catch (err) {
     console.error("[app] catalog init failed", err);
   }
+  await preloadPromise;
   await renderRoute();
 }
 

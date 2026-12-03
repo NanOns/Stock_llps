@@ -8876,11 +8876,12 @@ def _formal_t0_forward_member_inputs_in_cursor(
                         return {
                             "universe_complete": False,
                             "entity_by_symbol": {},
-                            "price_by_symbol": {},
+                            "tdx_t0_price_info": {},
                             "market_members": None,
                             "tdx_members_by_board": {},
                             "tdx_non_pit_only_confirmed": True,
-                            "m5_candidates_by_rule": {},
+                            "m5_evaluation_candidates": {},
+                            "m5_inputs_complete": False,
                         }
 
     def _completed_progress_matches(
@@ -10268,23 +10269,27 @@ def read_formal_maturation_work_scope(
                             "M5_CONTROL_T0_PRICE_ANCHOR_INCOMPLETE"
                         )
 
-                member_oracle_by_pit: dict[bool, dict[str, Any]] = {}
+                member_oracle_by_pit: dict[bool, tuple[bool, dict[str, Any]]] = {}
                 t0_has_stock_obs = bool(
                     target_outcome_observation_ids or m5_observation_ids
                 )
 
-                def _get_member_oracle(pit_flag: bool) -> dict[str, Any]:
-                    if pit_flag not in member_oracle_by_pit:
-                        member_oracle_by_pit[pit_flag] = (
-                            _formal_t0_forward_member_inputs_in_cursor(
-                                cursor,
-                                target_session=t0,
-                                cutoff=cutoff,
-                                enforce_pit_clock=pit_flag,
-                                tdx_only_fast_path=(not t0_has_stock_obs),
-                            )
-                        )
-                    return member_oracle_by_pit[pit_flag]
+                def _get_member_oracle(
+                    pit_flag: bool, *, require_full: bool = False
+                ) -> dict[str, Any]:
+                    need_full = bool(require_full or t0_has_stock_obs)
+                    cached = member_oracle_by_pit.get(pit_flag)
+                    if cached is not None and (cached[0] or not need_full):
+                        return cached[1]
+                    oracle = _formal_t0_forward_member_inputs_in_cursor(
+                        cursor,
+                        target_session=t0,
+                        cutoff=cutoff,
+                        enforce_pit_clock=pit_flag,
+                        tdx_only_fast_path=(not need_full),
+                    )
+                    member_oracle_by_pit[pit_flag] = (need_full, oracle)
+                    return oracle
 
                 expected_target_keys = {
                     (obs_id, horizon)
@@ -10451,11 +10456,15 @@ def read_formal_maturation_work_scope(
                         (cutoff, rotation_ids, t0, cutoff),
                     )
                     raw_rot_rows = cursor.fetchall()
-                    needed_rot_pits = {
-                        row[8] != "H" for row in unfrozen_rotation_observations
-                    }
+                    needed_rot_pits = (
+                        {row[8] != "H" for row in unfrozen_rotation_observations}
+                        if raw_rot_rows
+                        else set()
+                    )
                     for pit_flag in needed_rot_pits:
-                        oracle = _get_member_oracle(pit_flag)
+                        # 存在匹配当前 T0 出生日的未冻结轮动篮子时，必须复用完整 oracle 核验成员映射与 T0 价格，
+                        # 绝不能因无历史 TDX 快照而走 tdx_only_fast_path 用空映射假称已证无成员。
+                        oracle = _get_member_oracle(pit_flag, require_full=True)
                         source_symbol_by_entity = {
                             entity_id: symbol
                             for symbol, entity_id in oracle["entity_by_symbol"].items()
@@ -10500,8 +10509,10 @@ def read_formal_maturation_work_scope(
                             weights: list[Fraction] = []
                             for entity_id, raw_weight, raw_p0 in rows:
                                 symbol = source_symbol_by_entity.get(entity_id)
-                                price_info = oracle["tdx_t0_price_info"].get(
-                                    symbol or {}, {}
+                                price_info = (
+                                    oracle["tdx_t0_price_info"].get(symbol, {})
+                                    if symbol
+                                    else {}
                                 )
                                 try:
                                     weight = Fraction(str(raw_weight))

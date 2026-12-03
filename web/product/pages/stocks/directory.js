@@ -100,8 +100,9 @@ export function renderStockDirectory(
         const v = r.raw_pct_chg ?? r.pct_chg ?? r.return_1d;
         const span = document.createElement("span");
         span.className = changeToneClass(v);
+        // 后端 raw_pct_chg=(close-preclose)/preclose 明确为小数比例
         span.textContent = formatPercent(v, {
-          alreadyPercent: Math.abs(Number(v || 0)) > 0.5,
+          alreadyPercent: false,
         });
         return span;
       },
