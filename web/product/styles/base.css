@@ -36,6 +36,12 @@ textarea {
   color: var(--text);
 }
 
+option,
+optgroup {
+  background-color: var(--surface);
+  color: var(--text);
+}
+
 button {
   cursor: pointer;
 }

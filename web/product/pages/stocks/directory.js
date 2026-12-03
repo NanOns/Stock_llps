@@ -25,6 +25,9 @@ import {
 export function renderStockDirectory(
   container,
   {
+    mode = "ranking",
+    status = "",
+    hasFilter = false,
     rows = [],
     total = 0,
     page = 1,
@@ -43,7 +46,8 @@ export function renderStockDirectory(
       rows: [],
       emptyState: {
         kind: "error",
-        title: "个股研究列表读取失败",
+        title:
+          mode === "changes" ? "今日变化个股读取失败" : "个股研究列表读取失败",
         detail: error.message || "请稍后重试",
         actionLabel: "重试",
         onAction: onRetry,
@@ -131,7 +135,7 @@ export function renderStockDirectory(
     },
     {
       key: "rps20",
-      label: "RPS20",
+      label: "20日相对强度(RPS20)",
       numeric: true,
       render: (r) => formatRankScore(r.rps20 ?? r.rps_20),
     },
@@ -156,25 +160,72 @@ export function renderStockDirectory(
       key: "reason",
       label: "主要变化 / 原因",
       render: (r) => {
-        const rawText =
-          r.why_now ||
-          r.material_change_reason ||
-          r.exclusion_reasons ||
-          r.exclusion_reason ||
-          r.near_miss_reason ||
-          r.reason ||
-          "";
-        const text = rawText ? reasonLabel(rawText) : "—";
+        let fullText = "";
+        let shortText = "";
+        if (r.why_now) {
+          fullText = reasonLabel(r.why_now);
+          shortText = fullText;
+        } else if (r.material_change_reason) {
+          fullText = reasonLabel(r.material_change_reason);
+          shortText = fullText;
+        } else if (
+          r.priority_status === "RANKABLE" &&
+          r.improvement_age != null &&
+          Number(r.improvement_age) > 0
+        ) {
+          fullText = `持续改善第 ${Number(r.improvement_age)} 个交易日，指标齐全`;
+          shortText = `持续改善第 ${Number(r.improvement_age)} 日`;
+        } else if (
+          Array.isArray(r.exclusion_reasons) &&
+          r.exclusion_reasons.length > 0
+        ) {
+          const translated = Array.from(
+            new Set(r.exclusion_reasons.map((code) => reasonLabel(code))),
+          );
+          fullText = translated.join("；");
+          shortText =
+            translated.length > 2
+              ? `${translated.slice(0, 2).join("；")} 等${translated.length}项`
+              : fullText;
+        } else {
+          const fallback =
+            r.exclusion_reason || r.near_miss_reason || r.reason || "";
+          fullText = fallback ? reasonLabel(fallback) : "—";
+          shortText = fullText;
+        }
         const span = document.createElement("span");
         span.className = "text-sm text-secondary truncate";
         span.style.display = "inline-block";
         span.style.maxWidth = "260px";
-        span.title = String(text);
-        span.textContent = String(text);
+        span.title = String(fullText || "—");
+        span.textContent = String(shortText || "—");
         return span;
       },
     },
   ];
+
+  const isChanges = mode === "changes";
+  const isNotComputed = status === "NOT_COMPUTED";
+  const emptyState = isNotComputed
+    ? {
+        kind: "not_computed",
+        title: "该日期尚未计算正式个股研究事实",
+        detail: "请切换至已完成正式业务日。",
+      }
+    : isChanges && !hasFilter
+      ? {
+          kind: "empty",
+          title: "已完成 · 当日无真实变化个股",
+          detail:
+            "仅展示当日正式 Radar 变化、D2 状态迁移、正式准入或材料级结构变化的独立个股，不拿静态高 Priority 补满。",
+        }
+      : {
+          kind: "empty",
+          title: isChanges
+            ? "当前筛选条件下无变化个股"
+            : "当前筛选条件下无记录",
+          detail: `该研究日共检索 ${formatInt(total)} 条记录，请调整筛选条件或切换已完成正式业务日。`,
+        };
 
   renderDataTable(container, {
     columns,
@@ -186,11 +237,7 @@ export function renderStockDirectory(
     selectedKey: selectedSymbol,
     getRowKey: (r) => normalizeSourceSymbol(r),
     maxHeight: "calc(100vh - 235px)",
-    emptyState: {
-      kind: "empty",
-      title: "当前筛选条件下无记录",
-      detail: `该研究日共检索 ${formatInt(total)} 条记录，请调整筛选条件或切换已完成正式业务日。`,
-    },
+    emptyState,
     onRowClick: (r) => onOpenStock(normalizeSourceSymbol(r), r),
     onPageChange: (nextOffset, nextLimit) => {
       onPageChange(Math.floor(nextOffset / nextLimit) + 1, nextLimit);

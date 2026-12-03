@@ -90,6 +90,7 @@ def _qfq_window_row_state(
     session: date,
     source_capture_id: int,
     target_row: Mapping[str, Any] | None = None,
+    rows_by_session: Mapping[date, Mapping[str, Any]] | None = None,
 ) -> tuple[str, str | None]:
     """核对单日QFQ坐标和响应身份；支持同basis跨捕获放行，停牌不误判为未知缺行。"""
     if row is None:
@@ -105,7 +106,7 @@ def _qfq_window_row_state(
     if target_qfq_cap is None:
         return "UNKNOWN", "QFQ_TARGET_CAPTURE_MISSING"
     if row_qfq_cap != target_qfq_cap and not _has_qfq_comparable_evidence(
-        row, target_row
+        row, target_row, rows_by_session=rows_by_session
     ):
         return "UNKNOWN", "MIXED_PRICE_COORDINATE"
     if (
@@ -176,6 +177,7 @@ def _coordinate_window_gate(
             session=session,
             source_capture_id=source_capture_id,
             target_row=target_row,
+            rows_by_session=history,
         )
         for session in sessions
     ]
@@ -536,6 +538,7 @@ def _line_inputs(
             session=session,
             source_capture_id=source_capture_id,
             target_row=current,
+            rows_by_session=history,
         )
         trade_state, trade_reason = trade_status_state_from_pg_row(
             row, price_coordinate="FORWARD_ADJUSTED"

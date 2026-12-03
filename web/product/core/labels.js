@@ -25,6 +25,8 @@ export const STATUS_LABELS = {
   DAILY_LANDMARK: "持续观察",
   FIRST_OBSERVED_LEFT_CENSORED: "首次观测",
   UNKNOWN_PAUSED: "未知暂停",
+  PAUSED_UNKNOWN: "未知暂停",
+  IN: "观察中",
   NATIVE_MEMBER_SNAPSHOT_UNPROVEN: "板块成员快照未证明",
   CONFLICT: "来源冲突",
   MISSING: "缺失",
@@ -40,10 +42,17 @@ export const STATUS_LABELS = {
   EXITED: "已退出",
   EXIT_PROVED: "已证退出",
   INVALIDATED: "已失效",
+  EXPIRED: "已到期",
+  WEAKENED: "转弱",
+  UPGRADED: "升级",
+  FIRST_ENROLLED: "首次入池",
+  RISK_WORSENED: "风险升级",
+  RISK_IMPROVED: "风险缓释",
   REENTERED: "重入",
   ENTRY: "首次进入",
   REENTRY: "再次重入",
   NO_ACTIVE_EPISODE: "已计算、无活跃周期",
+  NO_OBSERVED_SAMPLE: "当前无已观测样本",
   PENDING: "等待中",
   RUNNING: "运行中",
   FAILED: "失败",
@@ -59,6 +68,12 @@ export const STATUS_LABELS = {
   CONFIRMED: "已确认",
   PREWATCH: "预观察",
   WARM: "升温观察",
+  PULSE: "脉冲观察",
+  EXPANDING: "轮动扩散",
+  REACCELERATING: "轮动再加速",
+  COOLING: "降温观察",
+  EXHAUSTED: "衰竭警示",
+  NONE: "无状态",
   NOT_APPLICABLE: "无正式场景",
 };
 
@@ -102,8 +117,44 @@ export const RULE_LABELS = {
 };
 
 export const REASON_LABELS = {
-  ALL_PRIORITY_KEYS_READY: "排序前置指标齐全",
+  ALL_PRIORITY_KEYS_READY: "指标齐全，保持观察",
+  PRIORITY_KEY_INCOMPLETE: "部分排序指标尚未齐全",
   NO_PROVEN_IMPROVEMENT: "尚无已证改善天数",
+  ELIGIBILITY_FALSE: "未满足入选条件",
+  PRIMARY_SELECTION_UNKNOWN: "主场景数据不足",
+  PRIMARY_EPISODE_UNKNOWN: "跟踪周期信息不足",
+  STRUCTURE_SCOPE_INCOMPLETE: "形态结构历史不足",
+  STRUCTURE_RANK_UNKNOWN: "形态结构暂无法评定",
+  RISK_COMPLETION_AMBIGUOUS: "风险指标待补齐",
+  RISK_LEVEL_UNKNOWN: "风险等级暂无法评定",
+  RPS5_DELTA3_UNKNOWN: "短期动量变化不足",
+  RPS20_UNKNOWN: "20日相对强度不足",
+  PRIOR20_AMOUNT_MEAN_UNKNOWN: "20日均成交额不足",
+  IMPROVEMENT_AGE_UNKNOWN: "改善天数暂无法评定",
+  SINGLE_MODERATE_WARNING: "单居中度警示（轻度偏离或轻破支撑二选一）",
+  MULTI_MODERATE_WARNING: "多项中度警示（轻度偏离且轻破支撑）",
+  MULTIPLE_MODERATE_WARNINGS: "多项中度警示（轻度偏离且轻破支撑）",
+  NO_REGISTERED_WARNING: "4项检查均正常，未触发任何风险警示",
+  HIGH_EXTENSION: "短期偏离过高（离均线过远，注意过热回调）",
+  EXTREME_EXTENSION: "短期极度偏离（涨势过急过远，极易剧烈回调）",
+  PRICE_DAMAGE: "价格走势已受损（出现明显破位或破坏性下跌）",
+  CORE_PRICE_DAMAGE: "价格走势已受损（出现明显破位或破坏性下跌）",
+  CURRENT_EPISODE_INVALIDATED: "当前看涨结构已失效（收盘跌破冻结失效线）",
+  EXTENSION_WITH_SOFT_BREACH: "短期高偏离叠加轻破支撑位",
+  DAMAGE_WITH_SECOND_WARNING: "价格走势受损并叠加高偏离或轻破支撑",
+  RS20_PCT_BELOW_80: "20日强度位次低于80，尚未进入高位衰竭区",
+  RS20_PCT_UNKNOWN: "20日强度位次缺失，无法判定高位衰竭",
+  DQ5_NON_NEGATIVE: "近5日动量未转负（DQ5≥0），暂未出现高位转弱",
+  DQ5_ABOVE_NEG5: "近5日动量跌幅未达-5，未触发高衰竭",
+  DQ5_UNKNOWN: "近5日动量变化缺失",
+  BREADTH_DELTA3_ABOVE_NEG0_05: "近3日参与宽度未显著收缩",
+  BREADTH_DELTA3_UNKNOWN: "近3日参与宽度变化缺失",
+  EXITED: "连续降级或触发退出条件，已退出跟踪",
+  NO_APPLICABLE_BOARD: "该证券在当前快照下无适用同类板块",
+  NO_QUALIFIED_LOO_BOARD: "剔除目标后无满足资格的支持板块",
+  LOO_NO_QUALIFIED_BOARD: "剔除目标后无满足资格的支持板块",
+  LOO_TIEBREAK_KEY_UNKNOWN: "存在多个合格候选板块且平局排序键缺失，无法唯一裁决",
+  LOO_QUALIFICATION_UNKNOWN: "剔除目标后候选板块资格关键指标缺失，无法判定",
   LOO_MEMBERSHIP_OR_SLOT_UNKNOWN:
     "剔除目标后同类成员或席位不足，无法判定 LOO 支持",
   OUT_OF_FORMAL_RESEARCH_MARKET_OR_BOARD:
@@ -113,6 +164,10 @@ export const REASON_LABELS = {
   MISSING_T0_BASKET: "缺少 T0 历史成分篮子，暂停正式基准对比",
   BLOCKED_NOT_AUTHORIZED: "当前服务处于只读保护模式，未开启数据写入授权",
   NO_CHANGE: "数据已完整，无需重复采集或重算",
+  "KNOWN_FALSE:AMR20_MEAN_PRIOR_AT_LEAST_120": "20日额比低于1.2倍量能门槛",
+  "KNOWN_FALSE:CLOSE_ABOVE_PHC20": "收盘价未突破前20日收盘高点",
+  "KNOWN_FALSE:CLOSE_ABOVE_MA20": "收盘价未站上20日均线",
+  "KNOWN_FALSE:MA20_SLOPE_POSITIVE": "20日均线斜率未转正",
 };
 
 export const COORDINATE_LABELS = {
@@ -133,14 +188,17 @@ export const SCENARIO_LABELS = {
   RECOVERY_TURN: "修复转强",
   STRONG_PULLBACK: "强势回踩",
   TREND_CONTINUATION: "趋势延续",
+  TREND_CONTINUE: "趋势延续",
   CORE_EARLY: "早期结构",
   SELECTED: "已入选",
   NO_ACTIVE_EPISODE: "无活跃周期",
   NOT_APPLICABLE: "无正式场景",
+  UNKNOWN: "无法判断",
   NONE: "无入选场景",
 };
 
 export const RISK_LEVEL_LABELS = {
+  EXTREME: "极高风险",
   HIGH: "高风险",
   MEDIUM: "中风险",
   LOW: "低风险",
@@ -148,6 +206,40 @@ export const RISK_LEVEL_LABELS = {
   OUT_OF_SCOPE: "不适用（范围外）",
   UNKNOWN: "风险未知",
   NOT_COMPUTED: "未计算",
+};
+
+export const PROFILE_REVISION_LABELS = {
+  PROFILE_R01: "正式画像口径 R01",
+  PROFILE_R02: "正式画像口径 R02",
+};
+
+export const FEP_SCOPE_LABELS = {
+  T0: "T0 当日截面",
+  PERIOD: "区间汇总",
+  ALL: "全周期汇总",
+};
+
+export const FEP_GROUP_LABELS = {
+  MATCH: "规则匹配组",
+  NO_MATCH: "未匹配对照组",
+  MATCH_VS_NO_MATCH: "匹配组对比对照组",
+  UNKNOWN: "无法判断组",
+  ALL: "全量样本",
+};
+
+export const FEP_METRIC_LABELS = {
+  RAW_CLOSE_RETURN: "收盘收益率",
+  RAW_MFE: "最大有利波动(MFE)",
+  RAW_MAE: "最大不利波动(MAE)",
+  RAW_MDD_CLOSE: "收盘最大回撤",
+};
+
+export const FEP_CONDITION_LABELS = {
+  ALL: "全部环境",
+  B_FIXED_UNKNOWN: "基准环境未知",
+  STRONG: "强势环境",
+  NEUTRAL: "中性环境",
+  WEAK: "偏弱环境",
 };
 
 export const MARKET_CLASS_LABELS = {
@@ -159,6 +251,7 @@ export const MARKET_CLASS_LABELS = {
   LOW: "偏低",
   ACTIVE: "活跃",
   NORMAL: "常规",
+  THIN: "偏薄",
   COLD: "低迷",
   EXPANDING: "扩张",
   CONTRACTING: "收缩",
@@ -248,7 +341,189 @@ export function reasonLabel(code) {
   }
   const str = String(code).trim();
   const key = str.toUpperCase();
-  return REASON_LABELS[key] || STATUS_LABELS[key] || str;
+  return REASON_LABELS[key] || STATUS_LABELS[key] || localizeBusinessText(str);
+}
+
+export function profileRevisionLabel(code) {
+  if (!code) return "—";
+  const key = String(code).toUpperCase();
+  return PROFILE_REVISION_LABELS[key] || `画像口径 ${code}`;
+}
+
+export function fepScopeLabel(code) {
+  if (!code) return "—";
+  const key = String(code).toUpperCase();
+  return FEP_SCOPE_LABELS[key] || statusLabel(key);
+}
+
+export function fepGroupLabel(code) {
+  if (!code) return "—";
+  const key = String(code).toUpperCase();
+  return FEP_GROUP_LABELS[key] || statusLabel(key);
+}
+
+export function fepMetricLabel(code) {
+  if (!code) return "—";
+  const key = String(code).toUpperCase();
+  return FEP_METRIC_LABELS[key] || String(code);
+}
+
+export function fepConditionLabel(code) {
+  if (!code) return "—";
+  const key = String(code).toUpperCase();
+  return FEP_CONDITION_LABELS[key] || marketClassLabel(key);
+}
+
+/**
+ * 将后端复合业务短语（如 "轮动转移(NONE->REJECTED)"、"D0正式准入:LAUNCH_CONFIRM"、
+ * "D2新出生:SELECTED"、"D1已证结构变化:BREAKOUT"）翻译为自然中文，避免界面裸露英文状态码。
+ */
+export function localizeBusinessText(text) {
+  if (!text) return "—";
+  let out = String(text).trim();
+  // 0. 将后端 Radar / D2 内部术语句式转换为直观中文
+  out = out
+    .replace(
+      /^当前episode\(([A-Z0-9_]+)\)成熟度升级至([A-Z0-9_]+)。?$/,
+      (_m, sc, mat) => `${scenarioLabel(sc)}升级为${statusLabel(mat)}`,
+    )
+    .replace(
+      /^在已证退出后出现新合格信号\(([A-Z0-9_]+)\)，建立带父谱系的新episode。?$/,
+      (_m, sc) => `前期退出后再次触发${scenarioLabel(sc)}信号`,
+    )
+    .replace(
+      /^首次由无匹配转为合格\(([A-Z0-9_]+)\)并建立episode。?$/,
+      (_m, sc) => `首次触发${scenarioLabel(sc)}信号，进入跟踪`,
+    )
+    .replace(
+      /^当前episode\(([A-Z0-9_]+)\)成熟度确认下调。?$/,
+      (_m, sc) => `${scenarioLabel(sc)}阶段转弱`,
+    )
+    .replace(
+      /^当前episode\(([A-Z0-9_]+)\)连续降级达到退出条件。?$/,
+      (_m, sc) => `${scenarioLabel(sc)}连续转弱，已退出跟踪`,
+    )
+    .replace(
+      /^当前episode\(([A-Z0-9_]+)\)连续无已证改善达到到期上限。?$/,
+      (_m, sc) => `${scenarioLabel(sc)}长期无改善，已到期退出`,
+    )
+    .replace(
+      /^当前episode\(([A-Z0-9_]+)\)触发冻结失效线或关联支撑硬破坏。?$/,
+      (_m, sc) => `${scenarioLabel(sc)}跌破失效位，已失效退出`,
+    )
+    .replace(
+      /^同规则可比条件下风险由([A-Z]+)升至([A-Z]+)\(([^)]+)\)。?$/,
+      (_m, prev, curr, rs) =>
+        `风险由${riskLabel(prev)}升至${riskLabel(curr)}（${reasonLabel(rs)}）`,
+    )
+    .replace(
+      /^同规则可比条件下风险由([A-Z]+)降至([A-Z]+)。?$/,
+      (_m, prev, curr) => `风险由${riskLabel(prev)}降至${riskLabel(curr)}`,
+    );
+  // 1. 翻译 A->B / A→B 状态转移（如 NONE->REJECTED / NONE→REJECTED / PULSE→REJECTED / IN→ACCEPTED）
+  out = out.replace(
+    /([A-Z][A-Z0-9_]*)\s*(?:->|→)\s*([A-Z][A-Z0-9_]*)/g,
+    (_m, from, to) => `${statusLabel(from)} → ${statusLabel(to)}`,
+  );
+  // 2. 翻译紧贴中文前缀的英文标识（如 轮动脉冲PULSE -> 轮动脉冲）
+  out = out.replace(/轮动脉冲\s*PULSE/g, "轮动脉冲");
+  // 3. 翻译冒号后的规则/场景/状态/结构标识（如 D0正式准入:LAUNCH_CONFIRM / D2新出生:SELECTED）
+  out = out.replace(/[:：]\s*([A-Z][A-Z0-9_]*)/g, (_m, tok) => {
+    const mapped =
+      SCENARIO_LABELS[tok] ||
+      D1_STRUCTURE_LABELS[tok] ||
+      RULE_LABELS[tok] ||
+      STATUS_LABELS[tok] ||
+      REASON_LABELS[tok];
+    return mapped ? `：${mapped}` : `：${tok}`;
+  });
+  // 4. 翻译句子中残留的大写英文枚举词（如 CORE_EARLY / WARM / SINGLE_MODERATE_WARNING）
+  out = out.replace(/\b([A-Z][A-Z0-9_]{2,})\b/g, (tok) => {
+    return (
+      REASON_LABELS[tok] ||
+      SCENARIO_LABELS[tok] ||
+      RISK_LEVEL_LABELS[tok] ||
+      STATUS_LABELS[tok] ||
+      RULE_LABELS[tok] ||
+      D1_STRUCTURE_LABELS[tok] ||
+      tok
+    );
+  });
+  // 5. 翻译整词英文枚举（如果整串是单个大写枚举）
+  const upper = out.trim().toUpperCase();
+  if (/^[A-Z][A-Z0-9_]+$/.test(upper)) {
+    return (
+      REASON_LABELS[upper] ||
+      SCENARIO_LABELS[upper] ||
+      RISK_LEVEL_LABELS[upper] ||
+      RULE_LABELS[upper] ||
+      STATUS_LABELS[upper] ||
+      D1_STRUCTURE_LABELS[upper] ||
+      out
+    );
+  }
+  return out;
+}
+
+export const SCENARIO_DESCRIPTIONS = {
+  CORE_EARLY: {
+    summary: "刚冒头的预备役，走势开始转暖，但尚未走出标准确认形态。",
+    watch: "重点看它后续能否放量突破平台、站稳均线或走出强势回踩。",
+  },
+  LAUNCH_CONFIRM: {
+    summary: "放量突破平台：收盘创近20日新高、量能放大，且收在当日高位（未冲高回落）。",
+    watch: "重点看突破后的平台支撑是否守住、不要迅速跌回突破位下方。",
+  },
+  RECOVERY_TURN: {
+    summary: "跌完重新站回均线：前期在5日或20日均线下方，今日放量上涨重新站回均线且短期动能转强。",
+    watch: "重点看站回均线后能否继续走强，不再次有效跌破触发均线。",
+  },
+  REPAIR_STRENGTHEN: {
+    summary: "跌完重新站回均线：前期在5日或20日均线下方，今日放量上涨重新站回均线且短期动能转强。",
+    watch: "重点看站回均线后能否继续走强，不再次有效跌破触发均线。",
+  },
+  STRONG_PULLBACK: {
+    summary: "强势回踩企稳：前期已走出一波上涨，随后缩量小幅回调未破坏趋势，今日止跌企稳或重新站回短期均线。",
+    watch: "重点看回踩确认后的支撑位是否稳固，能否顺势再创新高。",
+  },
+  TREND_CONTINUE: {
+    summary: "多头趋势延续：均线呈上涨排列、个股自身强势且有强势板块呼应，今日继续稳步创20日新高。",
+    watch: "重点防短期涨太急导致偏离过大，同时守住下方趋势支撑。",
+  },
+  TREND_CONTINUATION: {
+    summary: "多头趋势延续：均线呈上涨排列、个股自身强势且有强势板块呼应，今日继续稳步创20日新高。",
+    watch: "重点防短期涨太急导致偏离过大，同时守住下方趋势支撑。",
+  },
+  NONE: {
+    summary: "当前未命中任何正式场景规则，也不在活跃跟踪周期内。",
+    watch: "可结合下方「入选与未入选解释」查看具体未达标条件。",
+  },
+};
+
+export const SECTOR_MATURITY_DESCRIPTIONS = {
+  CONFIRMED: "正式确认：板块强度、动量与参与宽度均已达标，属于当前市场主线或强势方向。",
+  WARM: "升温观察：板块动量明显改善、多只成分股开始走强，正在向正式确认演进。",
+  PREWATCH: "预观察：板块刚出现初步异动或转暖迹象，仍在早期观察阶段。",
+  NONE: "无活跃阶段：当前未进入预观察/升温/确认状态，暂不作为强势主线。",
+  UNKNOWN: "阶段暂无法评定：部分历史或成分指标缺失，系统保持诚实未知。",
+};
+
+export function scenarioDescription(code) {
+  const key = String(code || "NONE").toUpperCase();
+  return (
+    SCENARIO_DESCRIPTIONS[key] || {
+      summary: "系统研究场景，详情可结合下方准入与结构事实查看。",
+      watch: "结合趋势、量能与风险分项综合观察。",
+    }
+  );
+}
+
+export function sectorMaturityDescription(code) {
+  const key = String(code || "NONE").toUpperCase();
+  return (
+    SECTOR_MATURITY_DESCRIPTIONS[key] ||
+    "板块所处研究阶段，结合强度、宽度与衰竭风险共同观察。"
+  );
 }
 
 /**
@@ -260,6 +535,7 @@ export function statusTagClass(code) {
     key === "FAILED" ||
     key === "CONFLICT" ||
     key === "HIGH" ||
+    key === "EXTREME" ||
     key === "INVALIDATED" ||
     key === "ERROR"
   ) {
@@ -286,7 +562,8 @@ export function statusTagClass(code) {
     key === "ACCEPTED" ||
     key === "ACTIVE" ||
     key === "TRUE" ||
-    key === "MATCH"
+    key === "MATCH" ||
+    key === "LOW"
   ) {
     return "tag tag-down";
   }

@@ -160,19 +160,10 @@ def _source_d1_column(
 def _qfq_pair_economically_comparable(
     prev_row: Mapping[str, Any], cur_row: Mapping[str, Any]
 ) -> bool:
-    """核验跨捕获QFQ行是否具有合法可比经济坐标证据；不以相邻close==preclose推定整窗可比。"""
-    prev_explicit = prev_row.get("qfq_coordinate_id")
-    cur_explicit = cur_row.get("qfq_coordinate_id")
-    if (
-        isinstance(prev_explicit, str)
-        and prev_explicit
-        and isinstance(cur_explicit, str)
-        and cur_explicit
-    ):
-        return prev_explicit == cur_explicit
-    prev_cap = prev_row.get("qfq_source_capture_id")
-    cur_cap = cur_row.get("qfq_source_capture_id")
-    return type(prev_cap) is int and prev_cap > 0 and prev_cap == cur_cap
+    """核验跨捕获QFQ相邻实际交易日是否同复权基准（复用d0_price_facts唯一权威判定）。"""
+    from stock_a.research.d0_price_facts import qfq_pair_economically_comparable
+
+    return qfq_pair_economically_comparable(prev_row, cur_row)
 
 
 def _resolve_qfq_coordinates(

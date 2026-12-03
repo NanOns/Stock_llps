@@ -110,9 +110,15 @@ def persist_source_s2_t1_cohort_in_transaction(
         session=endpoint_session,
     )
     for label, scope in (("T0", t0_scope), ("T+1", endpoint_scope)):
-        if (
+        count_invalid = (
             scope["source_count"] != expected_count
             or scope["distinct_source_count"] != expected_count
+            if label == "T0"
+            else scope["source_count"] < 1
+            or scope["distinct_source_count"] != scope["source_count"]
+        )
+        if (
+            count_invalid
             or scope["research_mode"] != "NON_PIT_RETROSPECTIVE"
             or scope["price_coordinate"] != "FORWARD_ADJUSTED"
             or scope["source_time_quality"] != "NON_PIT_OBSERVED"
@@ -122,12 +128,16 @@ def persist_source_s2_t1_cohort_in_transaction(
             raise SourceS2T1CohortError(f"{label} Seed不是完整且合法的NON_PIT范围")
 
     cursor.execute(
-        """SELECT t0.source_symbol, t0.s2_state, t1.s2_state, t1.s2_reasons,
+        """SELECT t0.source_symbol, t0.s2_state,
+                  COALESCE(t1.s2_state, 'UNKNOWN'),
+                  CASE WHEN t1.source_symbol IS NULL
+                       THEN ARRAY['T1_SEED_SYMBOL_NOT_PRESENT']::text[]
+                       ELSE t1.s2_reasons END,
                   p.endpoint_quality, p.endpoint_reason,
                   p.endpoint_numerator, p.endpoint_denominator,
                   p.price_coordinate, p.scope
            FROM source_pool_seed_day_facts t0
-           JOIN source_pool_seed_day_facts t1
+           LEFT JOIN source_pool_seed_day_facts t1
              ON t1.source_symbol=t0.source_symbol
             AND t1.target_session=%s
             AND t1.producer_contract=%s
@@ -522,9 +532,7 @@ def _read_exact_scope(
                 "status": "INCOMPLETE",
                 "reason_codes": ["T1_FORWARD_PATH_MISSING_OR_INCOMPLETE"],
             }
-        if payload.get("source_pool_count") != endpoint_capture_count or (
-            payload.get("source_pool_count") != target_capture_count
-        ):
+        if payload.get("source_pool_count") != target_capture_count:
             return {
                 "status": "INCOMPLETE",
                 "reason_codes": ["SESSION_AND_STATS_DENOMINATOR_MISMATCH"],

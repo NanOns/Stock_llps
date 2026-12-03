@@ -18,6 +18,7 @@ def produce_source_observation_segments(
     rule_ids: Sequence[str] | None = None,
     target_sessions: Sequence[date] | None = None,
     replace_known_incomplete_successors: bool = False,
+    cross_capture: bool = False,
 ) -> dict[str, Any]:
     """只从已存登记和规则事实生产逐官方会话typed观察段。"""
     return _persist_source_observation_segments(
@@ -27,4 +28,5 @@ def produce_source_observation_segments(
         rule_ids=rule_ids,
         target_sessions=target_sessions,
         replace_known_incomplete_successors=replace_known_incomplete_successors,
+        cross_capture=cross_capture,
     )

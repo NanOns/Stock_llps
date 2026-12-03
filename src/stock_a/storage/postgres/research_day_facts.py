@@ -135,6 +135,14 @@ def _select_verified_d0_scope(
         )
     before_window_start = sessions[before_index - 20]
     target_window_start = sessions[target_index - 20]
+    allowed_revisions = {revision_chain}
+    single_year_revision = payload.get("revision") or payload.get("calendar_revision")
+    if (
+        isinstance(single_year_revision, str)
+        and single_year_revision
+        and before_window_start.year == target_session.year
+    ):
+        allowed_revisions.add(single_year_revision)
     compatible = [
         scope
         for scope in scopes
@@ -148,7 +156,7 @@ def _select_verified_d0_scope(
         and scope[7] == before_window_start
         and scope[8] == target_window_start
         and scope[9] == payload.get("calendar_id")
-        and scope[10] == revision_chain
+        and scope[10] in allowed_revisions
         and scope[14] == "NON_PIT_RETROSPECTIVE"
         and scope[15] == "FORWARD_ADJUSTED"
         and scope[16] == source_capture_id
@@ -1004,14 +1012,14 @@ def _persist_source_research_day_once(
     inserted = {}
     expected_rows: dict[str, int] = {}
     existing_scopes: list[bool] = []
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    existing_present: list[bool] = []
+    with source_raw._transaction(config, write=True, statement_timeout_ms=120000) as (
         _connection,
         cursor,
         _connection_identity,
     ):
         _ensure_tables(cursor)
         _verify_raw_source(cursor, facts, include_d0=include_d0, include_d1=include_d1)
-        any_existing = False
         if include_d0:
             predicate, params = _scope_predicate("source_d0_launch_day_facts", facts)
             existing_d0 = _select_rows(
@@ -1021,7 +1029,7 @@ def _persist_source_research_day_once(
                 _row_matches(expected, actual)
                 for expected, actual in zip(d0_rows, existing_d0, strict=True)
             )
-            any_existing = any_existing or bool(existing_d0)
+            existing_present.append(bool(existing_d0))
             existing_scopes.append(d0_matches)
             expected_rows["source_d0_launch_day_facts"] = len(d0_rows)
             if not d0_matches:
@@ -1117,7 +1125,7 @@ def _persist_source_research_day_once(
                 _row_matches(expected, actual)
                 for expected, actual in zip(d1_rows, existing_d1, strict=True)
             )
-            any_existing = any_existing or bool(existing_d1)
+            existing_present.append(bool(existing_d1))
             existing_scopes.append(d1_matches)
             expected_rows["source_d1_structure_day_facts"] = len(d1_rows)
             if not d1_matches:
@@ -1174,7 +1182,7 @@ def _persist_source_research_day_once(
                     "RESEARCH_DAY_CONTENT_CONFLICT",
                     "相同D1材料锚业务键已有不同或不完整事实",
                 )
-            any_existing = any_existing or bool(existing_anchor)
+            existing_present.append(bool(existing_anchor))
             existing_scopes.append(len(existing_anchor) == len(anchor_rows))
             expected_rows["source_d1_material_anchor_day_facts"] = len(anchor_rows)
             if not existing_anchor:
@@ -1212,7 +1220,11 @@ def _persist_source_research_day_once(
                         "D1 typed事实事务内读回不一致，拒绝提交",
                     )
 
-        if any_existing and not all(existing_scopes):
+        if (
+            len(existing_present) > 1
+            and any(existing_present)
+            and not all(existing_present)
+        ):
             raise ResearchDayPgError(
                 "RESEARCH_DAY_CROSS_TABLE_PARTIAL_SCOPE",
                 "所选D0或D1事实表的既存范围不完整，拒绝跨表补写",
@@ -2077,7 +2089,14 @@ def read_source_research_day(
                 d0_source_capture_id=d0_scope[16],
                 d1_source_capture_id=source_capture_id,
             )
-        if d0_scope[10] != calendar_revision or d0_scope[17] != before_session:
+        if d0_scope[17] != before_session or (
+            d0_scope[10] != calendar_revision
+            and not (
+                isinstance(d0_scope[10], str)
+                and isinstance(calendar_revision, str)
+                and calendar_revision.endswith(f":{d0_scope[10]}")
+            )
+        ):
             return incomplete_result(
                 "D0与D1目标日、前态或官方日历上下文不一致",
                 d0_before_session=_json_value(d0_scope[17]),
@@ -3129,7 +3148,7 @@ def persist_d1_active_anchors_and_observations(
     structure_day_updates: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, int]:
     """在独立事务中持久化D1稳定出生锚、当日全量支撑观察及同日结构事实同步（供动态MA局部补齐调用）。"""
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=120000) as (
         _conn,
         cursor,
         _scope,

@@ -46,6 +46,21 @@ class SectorCatalogRow:
     board_name: str
 
 
+# 通达信 infoharbor_block.dat 中挂在 #GN_ 前缀下但属于跨市场上市属性、风险警示、
+# 上市时长风格或通达信自定义指数成分的非题材概念板块，按产品需求排除出正式概念目录。
+EXCLUDED_NON_CONCEPT_GN_BOARD_IDS: frozenset[str] = frozenset(
+    {
+        "880501",  # 含H股（跨市场上市属性）
+        "880502",  # 含B股（跨市场上市属性）
+        "880515",  # 通达信88（通达信自定义指数成分）
+        "880516",  # ST板块（风险警示状态）
+        "880524",  # 含可转债（融资工具属性）
+        "880529",  # 次新股（上市时长风格）
+        "880634",  # 含GDR（跨市场上市属性）
+    }
+)
+
+
 @dataclass(frozen=True)
 class SectorMemberRow:
     board_kind: str
@@ -343,6 +358,8 @@ def _concept_snapshot(
     occurrence_ordinal = 0
     style_member_count = 0
     index_member_count = 0
+    excluded_non_concept_boards: set[str] = set()
+    excluded_non_concept_member_count = 0
     concept_prefix = {"GN": "CONCEPT", "FG": "STYLE", "ZS": "INDEX_GROUP"}
 
     for line_number, raw_line in enumerate(lines, 1):
@@ -385,7 +402,10 @@ def _concept_snapshot(
                     )
                 seen_concept_ids.add(native_id)
                 current_id = native_id
-                catalogs.append(SectorCatalogRow("CONCEPT", native_id, name))
+                if native_id in EXCLUDED_NON_CONCEPT_GN_BOARD_IDS:
+                    excluded_non_concept_boards.add(native_id)
+                else:
+                    catalogs.append(SectorCatalogRow("CONCEPT", native_id, name))
             else:
                 current_id = native_id or name
             current = (prefix, current_id, name)
@@ -414,6 +434,9 @@ def _concept_snapshot(
             prefix, native_id, _name = current
             source_symbol = f"{_MARKET_PREFIX[market_number]}.{code}"
             if prefix == "GN":
+                if native_id in EXCLUDED_NON_CONCEPT_GN_BOARD_IDS:
+                    excluded_non_concept_member_count += 1
+                    continue
                 key = (native_id, source_symbol)
                 if key in seen_concept_members:
                     raise TdxSectorSourceError(
@@ -446,7 +469,9 @@ def _concept_snapshot(
     source_quality = (
         "COMPLETE_NON_PIT;UNMAPPED_SOURCE_ROWS=0;"
         f"EMPTY_BOARDS={empty_board_count};STYLE_MEMBERS_EXCLUDED={style_member_count};"
-        f"INDEX_GROUP_MEMBERS_EXCLUDED={index_member_count}"
+        f"INDEX_GROUP_MEMBERS_EXCLUDED={index_member_count};"
+        f"NON_CONCEPT_GN_BOARDS_EXCLUDED={len(excluded_non_concept_boards)};"
+        f"NON_CONCEPT_GN_MEMBERS_EXCLUDED={excluded_non_concept_member_count}"
     )
     return SectorSourceSnapshot(
         source_kind="TDX_INFOHARBOR_BLOCK_DAT",

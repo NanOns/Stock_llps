@@ -1005,7 +1005,8 @@ def compute_source_pool_seed(
                 max_target_session=research_cutoff,
                 source_capture_id=source_capture_id,
                 offset=profile_offset,
-                limit=100,
+                limit=10000,
+                _allow_full_pool=True,
             )
         except PgPriceProfileError as error:
             if (
@@ -1089,7 +1090,7 @@ def compute_source_pool_seed(
                     config,
                     source_symbols=page_symbols,
                     sessions=sessions,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=None,
                     price_coordinate="FORWARD_ADJUSTED",
                     cutoff=research_cutoff,
                     offset=history_offset,

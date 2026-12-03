@@ -117,8 +117,7 @@ def _validate_producer_arguments(
     ):
         raise ValueError("来源观察段目标登记会话范围无效")
     if type(replace_known_incomplete_successors) is not bool or (
-        replace_known_incomplete_successors
-        and (target_sessions is None or len(target_sessions) != 1)
+        replace_known_incomplete_successors and not target_sessions
     ):
         raise ValueError("来源观察段陈旧事实修复必须绑定显式登记会话")
 
@@ -162,11 +161,10 @@ def _is_known_incomplete_successor(
     )
     return (
         expected["observation_session"] > expected["t0_session"]
-        and expected["previous_session"] == expected["t0_session"]
         and all(actual[key] == expected[key] for key in immutable_columns)
         and all(actual[key] is None for key in missing_context_columns)
-        and actual["lifecycle"] == "PAUSED"
-        and actual["event_code"] == "PAUSED_UNKNOWN"
+        and (actual["lifecycle"], actual["event_code"])
+        in {("PAUSED", "PAUSED_UNKNOWN"), ("EXITED_UNKNOWN", "UNKNOWN")}
         and actual["quality_status"] == "INCOMPLETE"
         and actual["comparability_status"] == "INCOMPLETE"
         and actual["reason_code"] == "NO_STORED_FACT"
@@ -236,10 +234,13 @@ def _anchor_rows(
     cutoff: date,
     rule_ids: Sequence[str] | None,
     target_sessions: Sequence[date] | None = None,
+    cross_capture: bool = False,
 ) -> list[tuple[Any, ...]]:
     rule_filter = "AND r.rule_id = ANY(%s)" if rule_ids else ""
     target_filter = "AND r.target_session=ANY(%s)" if target_sessions else ""
-    params: list[Any] = [source_capture_id, cutoff]
+    capture_filter = "" if cross_capture else "r.source_capture_id=%s AND "
+    params: list[Any] = [] if cross_capture else [source_capture_id]
+    params.append(cutoff)
     if target_sessions:
         params.append(list(target_sessions))
     if rule_ids:
@@ -252,7 +253,7 @@ def _anchor_rows(
                   e.parent_enrollment_id
            FROM source_research_enrollments e
            JOIN source_rule_evaluations r ON r.id=e.rule_fact_id
-           WHERE r.source_capture_id=%s AND r.target_session<=%s
+           WHERE {capture_filter}r.target_session<=%s
              {target_filter}
              AND e.enrollment_kind IN
                  ('ENTRY','FIRST_OBSERVED_LEFT_CENSORED','REENTRY')
@@ -270,18 +271,22 @@ def _fact_groups(
     sessions: Sequence[date],
     symbols: Sequence[str],
     rule_ids: Sequence[str],
+    cross_capture: bool = False,
 ) -> dict[tuple[str, str], dict[date, list[tuple[Any, ...]]]]:
     if not sessions or not symbols or not rule_ids:
         return {}
+    capture_filter = "" if cross_capture else "source_capture_id=%s AND "
+    params: list[Any] = [] if cross_capture else [source_capture_id]
+    params.extend([list(sessions), list(symbols), list(rule_ids)])
     cursor.execute(
-        """SELECT target_session,id,source_symbol,rule_id,rule_version,state,
+        f"""SELECT target_session,id,source_symbol,rule_id,rule_version,state,
                   profile_revision,history_session_count,d1_history_session_count,
                   event_window_start,calendar_revision,scope,source_capture_id,reasons
            FROM source_rule_evaluations
-           WHERE source_capture_id=%s AND target_session=ANY(%s)
+           WHERE {capture_filter}target_session=ANY(%s)
              AND source_symbol=ANY(%s) AND rule_id=ANY(%s)
            ORDER BY source_symbol,rule_id,target_session,id""",
-        (source_capture_id, list(sessions), list(symbols), list(rule_ids)),
+        tuple(params),
     )
     grouped: dict[tuple[str, str], dict[date, list[tuple[Any, ...]]]] = {}
     for row in cursor.fetchall():
@@ -375,6 +380,7 @@ def _compute_segment_rows(
     official_sessions: Sequence[date],
     source_capture_id: int,
     research_cutoff: date,
+    cross_capture: bool = False,
 ) -> list[tuple[Any, ...]]:
     by_fact_id = {
         row[2]: {
@@ -450,10 +456,11 @@ def _compute_segment_rows(
         initial_reason = (
             enrollment_reason if anchor_matches else "ANCHOR_RULE_CONTEXT_NOT_CLOSED"
         )
+        row_package_id = anchor_capture_id if cross_capture else source_capture_id
         rows.append(
             _rule_observation_row(
                 enrollment_id=enrollment_id,
-                package=source_capture_id,
+                package=row_package_id,
                 symbol=symbol,
                 rule_id=rule_id,
                 rule_version=rule_version,
@@ -610,7 +617,7 @@ def _compute_segment_rows(
             rows.append(
                 _rule_observation_row(
                     enrollment_id=enrollment_id,
-                    package=source_capture_id,
+                    package=row_package_id,
                     symbol=symbol,
                     rule_id=rule_id,
                     rule_version=rule_version,
@@ -649,8 +656,11 @@ def persist_source_observation_segments(
     rule_ids: Sequence[str] | None = None,
     target_sessions: Sequence[date] | None = None,
     replace_known_incomplete_successors: bool = False,
+    cross_capture: bool = False,
 ) -> dict[str, Any]:
     """从已存来源规则登记离线生成逐会话观察段；一次事务整体提交。"""
+    if type(cross_capture) is not bool:
+        raise ValueError("cross_capture参数必须为布尔值")
     selected_rules = tuple(rule_ids) if rule_ids is not None else None
     _validate_producer_arguments(
         research_cutoff=research_cutoff,
@@ -669,7 +679,7 @@ def persist_source_observation_segments(
         session not in calendar_sessions for session in selected_sessions
     ):
         raise ValueError("来源观察段目标登记会话不在正式交易日历中")
-    with _transaction(config, write=True, statement_timeout_ms=30000) as (
+    with _transaction(config, write=True, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -680,6 +690,7 @@ def persist_source_observation_segments(
             cutoff=research_cutoff,
             rule_ids=selected_rules,
             target_sessions=selected_sessions,
+            cross_capture=cross_capture,
         )
         if not anchors:
             return {
@@ -700,7 +711,9 @@ def persist_source_observation_segments(
             if first_session <= session <= research_cutoff
         )
         contexts = _read_rule_day_contexts(
-            cursor, sessions=sessions, source_capture_id=source_capture_id
+            cursor,
+            sessions=sessions,
+            source_capture_id=None if cross_capture else source_capture_id,
         )
         facts = _fact_groups(
             cursor,
@@ -708,6 +721,7 @@ def persist_source_observation_segments(
             sessions=sessions,
             symbols=tuple(sorted({row[3] for row in anchors})),
             rule_ids=tuple(sorted({row[4] for row in anchors})),
+            cross_capture=cross_capture,
         )
         rows = _compute_segment_rows(
             anchors=anchors,
@@ -716,6 +730,7 @@ def persist_source_observation_segments(
             official_sessions=calendar_sessions,
             source_capture_id=source_capture_id,
             research_cutoff=research_cutoff,
+            cross_capture=cross_capture,
         )
         expected_by_key = {(row[0], row[10]): row for row in rows}
         if len(expected_by_key) != len(rows):
@@ -756,7 +771,7 @@ def persist_source_observation_segments(
             link_row = existing_by_key.get((parent_id, child_session))
             proved_old_link = bool(
                 link_row
-                and link_row[1] == source_capture_id
+                and link_row[1] == (link_row[7] if cross_capture else source_capture_id)
                 and link_row[2] == child[3]
                 and link_row[3] == child[4]
                 and link_row[4] == child[5]

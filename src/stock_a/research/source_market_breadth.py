@@ -63,6 +63,8 @@ class SourceMarketBreadthInput:
     calendar_revision: str
     official_sessions: tuple[date, ...]
     observations: tuple[QfqPriceObservation, ...]
+    comparable_pair_t_symbols: frozenset[str] = frozenset()
+    comparable_pair_t3_symbols: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -327,20 +329,30 @@ def calculate_source_market_breadth(
             bars.get((source_symbol, t_minus_3)),
             bars.get((source_symbol, t_minus_4)),
         )
-        if ret_t is not None and (
-            pair_t[0] is None
-            or pair_t[1] is None
-            or pair_t[0].source_capture_id is None
-            or pair_t[0].source_capture_id != pair_t[1].source_capture_id
-        ):
+        pair_t_comparable = (
+            pair_t[0] is not None
+            and pair_t[1] is not None
+            and pair_t[0].source_capture_id is not None
+            and pair_t[1].source_capture_id is not None
+            and (
+                pair_t[0].source_capture_id == pair_t[1].source_capture_id
+                or source_symbol in inputs.comparable_pair_t_symbols
+            )
+        )
+        pair_t3_comparable = (
+            pair_t3[0] is not None
+            and pair_t3[1] is not None
+            and pair_t3[0].source_capture_id is not None
+            and pair_t3[1].source_capture_id is not None
+            and (
+                pair_t3[0].source_capture_id == pair_t3[1].source_capture_id
+                or source_symbol in inputs.comparable_pair_t3_symbols
+            )
+        )
+        if ret_t is not None and not pair_t_comparable:
             ret_t = None
             reason_t = "QFQ_SOURCE_CAPTURE_MISMATCH"
-        if ret_t3 is not None and (
-            pair_t3[0] is None
-            or pair_t3[1] is None
-            or pair_t3[0].source_capture_id is None
-            or pair_t3[0].source_capture_id != pair_t3[1].source_capture_id
-        ):
+        if ret_t3 is not None and not pair_t3_comparable:
             ret_t3 = None
             reason_t3 = "QFQ_SOURCE_CAPTURE_MISMATCH"
         if ret_t is not None and ret_t3 is not None:
@@ -349,7 +361,8 @@ def calculate_source_market_breadth(
                 for observation in (*pair_t, *pair_t3)
                 if observation is not None
             }
-            if len(qfq_sources) != 1 or None in qfq_sources:
+            both_pairs_proven = pair_t_comparable and pair_t3_comparable
+            if (len(qfq_sources) != 1 or None in qfq_sources) and not both_pairs_proven:
                 ret_t = None
                 ret_t3 = None
                 reason_t = "QFQ_CROSS_PERIOD_BASIS_UNPROVEN"

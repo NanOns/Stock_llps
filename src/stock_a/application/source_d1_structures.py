@@ -358,6 +358,7 @@ def _match_all_dynamic_ma_events(
     accepted_entities = {symbol, entity_id}
     matched: list[tuple[Event, str]] = []
     seen_event_ids: set[str] = set()
+    seen_evidence_keys: set[tuple[str, str, str]] = set()
     for raw_event in events_by_symbol.get(symbol, ()):
         if isinstance(raw_event, Event):
             if raw_event.entity_id not in accepted_entities:
@@ -382,7 +383,17 @@ def _match_all_dynamic_ma_events(
                 continue
             if raw_event.event_id in seen_event_ids:
                 continue
+            ev_ref_key = (
+                (raw_event.scenario, str(normalized_ref), str(raw_event.evidence_ref))
+                if raw_event.evidence_ref
+                and raw_event.evidence_ref != raw_event.event_id
+                else None
+            )
+            if ev_ref_key is not None and ev_ref_key in seen_evidence_keys:
+                continue
             seen_event_ids.add(raw_event.event_id)
+            if ev_ref_key is not None:
+                seen_evidence_keys.add(ev_ref_key)
             adapted = Event(
                 event_id=raw_event.event_id,
                 entity_id=entity_id,
@@ -449,6 +460,17 @@ def _match_all_dynamic_ma_events(
                 continue
             if event_id in seen_event_ids:
                 continue
+            raw_scenario = str(raw_event.get("scenario") or "RECOVERY_TURN")
+            raw_evidence_ref = str(
+                raw_event.get("failure_source_event_ref") or ""
+            ).strip()
+            ev_ref_key = (
+                (raw_scenario, str(normalized_ref), raw_evidence_ref)
+                if raw_evidence_ref and raw_evidence_ref != event_id
+                else None
+            )
+            if ev_ref_key is not None and ev_ref_key in seen_evidence_keys:
+                continue
             raw_val = raw_event.get("failure_line_value")
             if raw_val is None:
                 num = raw_event.get("failure_level_numerator")
@@ -459,11 +481,13 @@ def _match_all_dynamic_ma_events(
             else:
                 raw_val = exact_number(raw_val)
             seen_event_ids.add(event_id)
+            if ev_ref_key is not None:
+                seen_evidence_keys.add(ev_ref_key)
             adapted = Event(
                 event_id=event_id,
                 entity_id=entity_id,
                 session_ordinal=ordinal,
-                scenario=str(raw_event.get("scenario") or "RECOVERY_TURN"),
+                scenario=raw_scenario,
                 failure_line=FrozenLine(
                     value=raw_val,
                     coordinate_id=coordinate_id,

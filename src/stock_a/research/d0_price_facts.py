@@ -279,12 +279,148 @@ def _to_fraction(value: Any) -> Fraction | None:
     return None
 
 
+def _observed_positive_fraction(
+    row: Mapping[str, Any], value_key: str, *quality_keys: str
+) -> Fraction | None:
+    """提取已观测且严格大于0的精确分数价格；质量不明确或非正数返回None。"""
+    quality_ok = False
+    for qkey in quality_keys:
+        if qkey in row and row.get(qkey) is not None:
+            if row.get(qkey) != "OBSERVED":
+                return None
+            quality_ok = True
+    if not quality_ok:
+        return None
+    val = _to_fraction(row.get(value_key))
+    if val is None or val <= 0:
+        return None
+    return val
+
+
+def qfq_pair_economically_comparable(
+    prev_row: Mapping[str, Any], cur_row: Mapping[str, Any]
+) -> bool:
+    """核验相邻实际交易日跨捕获QFQ行是否同复权基准。
+
+    除同显式坐标或同qfq_source_capture_id外，跨捕获放行须同时满足精确数学不变式：
+    1) prev_raw_close == cur_raw_preclose（两日间无除权除息事件）；
+    2) prev_qfq_close == cur_qfq_preclose（前复权昨收严格连续）；
+    3) prev_qfq_close * cur_raw_close == cur_qfq_close * prev_raw_close（前后日复权因子完全相等）。
+    一旦发生除权除息或任一价格/质量缺失，立即返回False以阻断跨基准混算。
+    """
+    prev_explicit = prev_row.get("qfq_coordinate_id")
+    cur_explicit = cur_row.get("qfq_coordinate_id")
+    if (
+        isinstance(prev_explicit, str)
+        and prev_explicit
+        and isinstance(cur_explicit, str)
+        and cur_explicit
+    ):
+        return prev_explicit == cur_explicit
+    prev_cap = prev_row.get("qfq_source_capture_id")
+    cur_cap = cur_row.get("qfq_source_capture_id")
+    if type(prev_cap) is int and prev_cap > 0 and prev_cap == cur_cap:
+        return True
+    if not (
+        type(prev_cap) is int and prev_cap > 0 and type(cur_cap) is int and cur_cap > 0
+    ):
+        return False
+    prev_raw_close = _observed_positive_fraction(
+        prev_row, "raw_close", "raw_close_quality", "price_quality"
+    )
+    prev_qfq_close = _observed_positive_fraction(
+        prev_row, "qfq_close", "qfq_close_quality", "qfq_price_quality"
+    )
+    cur_raw_close = _observed_positive_fraction(
+        cur_row, "raw_close", "raw_close_quality", "price_quality"
+    )
+    cur_qfq_close = _observed_positive_fraction(
+        cur_row, "qfq_close", "qfq_close_quality", "qfq_price_quality"
+    )
+    cur_raw_preclose = _observed_positive_fraction(
+        cur_row, "raw_preclose", "raw_preclose_quality"
+    )
+    cur_qfq_preclose = _observed_positive_fraction(
+        cur_row, "qfq_preclose", "qfq_preclose_quality"
+    )
+    if (
+        prev_raw_close is None
+        or prev_qfq_close is None
+        or cur_raw_close is None
+        or cur_qfq_close is None
+        or cur_raw_preclose is None
+        or cur_qfq_preclose is None
+    ):
+        return False
+    # 情况1：无除权除息常规日，前日未复权收盘==当日未复权昨收，且前后日复权因子完全一致
+    if (
+        prev_raw_close == cur_raw_preclose
+        and prev_qfq_close == cur_qfq_preclose
+        and prev_qfq_close * cur_raw_close == cur_qfq_close * prev_raw_close
+    ):
+        return True
+    # 情况2：除权除息日已定向用 BaoStock adjustflag=2 补拉并覆盖前日前复权价，
+    # 表现为 prev_raw_close != cur_raw_preclose（发生除权），且前日 qfq_close 已对齐至当日 qfq_preclose
+    # （容忍 BaoStock 前复权因子小数舍入误差 <= 1e-4），同时前日 qfq_close != prev_raw_close（已复权而非旧原值）。
+    if (
+        prev_raw_close != cur_raw_preclose
+        and prev_qfq_close != prev_raw_close
+        and abs(prev_qfq_close - cur_qfq_preclose) <= Fraction(1, 10000)
+    ):
+        return True
+    return False
+
+
 def _has_qfq_comparable_evidence(
-    row: Mapping[str, Any], target_row: Mapping[str, Any] | None
+    row: Mapping[str, Any],
+    target_row: Mapping[str, Any] | None,
+    *,
+    rows_by_session: Mapping[Any, Any] | None = None,
 ) -> bool:
     """判断跨捕获QFQ行是否携带真实合法同basis可比证据；无证跨捕获返回False。"""
-    del row, target_row
-    return False
+    if not isinstance(row, Mapping) or not isinstance(target_row, Mapping):
+        return False
+    row_date = row.get("session_date")
+    target_date = target_row.get("session_date")
+    if type(row_date) is not date or type(target_date) is not date:
+        return False
+    if row_date == target_date:
+        return qfq_pair_economically_comparable(row, target_row)
+    lo, hi = (
+        (row_date, target_date) if row_date < target_date else (target_date, row_date)
+    )
+    if isinstance(rows_by_session, Mapping):
+        dated_sessions = sorted(
+            d for d in rows_by_session.keys() if type(d) is date and lo <= d <= hi
+        )
+        if not dated_sessions or dated_sessions[0] != lo or dated_sessions[-1] != hi:
+            return False
+        prev_actual: Mapping[str, Any] | None = None
+        for d in dated_sessions:
+            item = rows_by_session.get(d)
+            if not isinstance(item, Mapping):
+                return False
+            trade_state, _ = trade_status_state_from_pg_row(
+                item, price_coordinate="FORWARD_ADJUSTED"
+            )
+            if trade_state == "CONFIRMED_SUSPENSION":
+                continue
+            if (
+                trade_state != "ACTUAL"
+                or item.get("qfq_bar_status") != "TARGET_PRESENT"
+            ):
+                return False
+            if prev_actual is not None and not qfq_pair_economically_comparable(
+                prev_actual, item
+            ):
+                return False
+            prev_actual = item
+        return prev_actual is not None
+    # 无完整区间行映射时，仅当两行直接满足相邻无除权连续不变式才放行
+    first_row, second_row = (
+        (row, target_row) if row_date < target_date else (target_row, row)
+    )
+    return qfq_pair_economically_comparable(first_row, second_row)
 
 
 def _validate_window_sessions(
@@ -313,6 +449,7 @@ def _extract_strict_qfq_close(
     source_symbol: str,
     target_qfq_capture_id: int | None,
     target_row: Mapping[str, Any] | None,
+    rows_by_session: Mapping[Any, Any] | None = None,
 ) -> tuple[Fraction | None, str | None]:
     """按F02规则提取单日严格QFQ收盘价：支持同basis跨捕获放行，无证跨捕获标MIXED_PRICE_COORDINATE。"""
     if row is None:
@@ -325,7 +462,7 @@ def _extract_strict_qfq_close(
     if target_qfq_capture_id is None:
         return None, "QFQ_TARGET_CAPTURE_MISSING"
     if row_qfq_cap != target_qfq_capture_id and not _has_qfq_comparable_evidence(
-        row, target_row
+        row, target_row, rows_by_session=rows_by_session
     ):
         return None, "MIXED_PRICE_COORDINATE"
     row_coord = row.get("qfq_price_coordinate", row.get("price_coordinate"))
@@ -477,6 +614,7 @@ def calculate_d0_ols20(
             source_symbol=source_symbol,
             target_qfq_capture_id=target_qfq_cap,
             target_row=target_row,
+            rows_by_session=history_rows_by_session,
         )
         if err is not None or val is None:
             missing.append(session)
@@ -611,6 +749,7 @@ def calculate_d0_prior5_below(
             source_symbol=source_symbol,
             target_qfq_capture_id=target_qfq_cap,
             target_row=target_row,
+            rows_by_session=history_rows_by_session,
         )
         if err is not None or val is None:
             missing.append(session)
@@ -813,6 +952,7 @@ def calculate_d0_severe_drop(
         source_symbol=source_symbol,
         target_qfq_capture_id=target_qfq_cap,
         target_row=target_row,
+        rows_by_session=history_rows_by_session,
     )
     if err_prev is not None or c_prev is None:
         code = err_prev or "OFFICIAL_SESSION_BAR_MISSING"
@@ -834,6 +974,7 @@ def calculate_d0_severe_drop(
         source_symbol=source_symbol,
         target_qfq_capture_id=target_qfq_cap,
         target_row=target_row,
+        rows_by_session=history_rows_by_session,
     )
     if err_curr is not None or c_curr is None:
         code = err_curr or "OFFICIAL_SESSION_BAR_MISSING"
@@ -907,6 +1048,7 @@ def calculate_d0_severe_drop(
             source_symbol=source_symbol,
             target_qfq_capture_id=target_qfq_cap,
             target_row=target_row,
+            rows_by_session=history_rows_by_session,
         )
         if err is not None or val is None:
             missing.append(session)

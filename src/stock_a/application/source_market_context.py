@@ -346,6 +346,28 @@ def compute_source_market_context(
         calendar_revision=calendar["calendar_revision"],
     )
     observations = tuple(observations)
+    from stock_a.research.d0_price_facts import qfq_pair_economically_comparable
+
+    t_minus_4, t_minus_3, _t_minus_2, t_minus_1, _t_cur = session_window
+    comparable_pair_t: set[str] = set()
+    comparable_pair_t3: set[str] = set()
+    for symbol in source_symbols:
+        row_t1 = rows_by_key.get((symbol, t_minus_1))
+        row_t = rows_by_key.get((symbol, target_session))
+        if (
+            row_t1 is not None
+            and row_t is not None
+            and qfq_pair_economically_comparable(row_t1, row_t)
+        ):
+            comparable_pair_t.add(symbol)
+        row_t4 = rows_by_key.get((symbol, t_minus_4))
+        row_t3 = rows_by_key.get((symbol, t_minus_3))
+        if (
+            row_t4 is not None
+            and row_t3 is not None
+            and qfq_pair_economically_comparable(row_t4, row_t3)
+        ):
+            comparable_pair_t3.add(symbol)
     try:
         calculation = calculate_source_market_breadth(
             SourceMarketBreadthInput(
@@ -356,6 +378,8 @@ def compute_source_market_context(
                 calendar_revision=calendar["calendar_revision"],
                 official_sessions=calendar["sessions"],
                 observations=observations,
+                comparable_pair_t_symbols=frozenset(comparable_pair_t),
+                comparable_pair_t3_symbols=frozenset(comparable_pair_t3),
             )
         )
     except ValueError as error:

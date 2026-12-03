@@ -25,6 +25,8 @@ function findPreviousSession(dateStr) {
 export async function loadDateCatalog({ force = false, signal = null } = {}) {
   const versions = [];
   let offset = 0;
+  let serverCutoff = null;
+  let serverD1History = null;
   for (let page = 0; page < 10; page += 1) {
     const data = await requestRead("/api/preview/catalog", {
       params: { offset, limit: 100 },
@@ -33,6 +35,12 @@ export async function loadDateCatalog({ force = false, signal = null } = {}) {
       domain: "catalog",
       signal,
     });
+    if (data?.research_cutoff) {
+      serverCutoff = data.research_cutoff;
+    }
+    if (Number.isInteger(data?.d1_history_session_count)) {
+      serverD1History = data.d1_history_session_count;
+    }
     const batch = Array.isArray(data?.versions) ? data.versions : [];
     versions.push(...batch);
     if (
@@ -59,9 +67,13 @@ export async function loadDateCatalog({ force = false, signal = null } = {}) {
     completeRaw[completeRaw.length - 1] ||
     versions[versions.length - 1] ||
     null;
-  if (latestEntry) {
-    appState.researchCutoff =
-      latestEntry.session_date || appState.researchCutoff;
+  if (serverCutoff) {
+    appState.researchCutoff = serverCutoff;
+  } else if (latestEntry && !appState.researchCutoff) {
+    appState.researchCutoff = latestEntry.session_date;
+  }
+  if (serverD1History) {
+    appState.d1HistorySessionCount = serverD1History;
   }
   emit("catalog-loaded", {
     versions,

@@ -8,7 +8,7 @@ import { createTabBar } from "../../components/tabs.js";
 import { normalizeSourceSymbol } from "../../core/format.js";
 import { navigateTo, navigateToStock } from "../../core/router.js";
 import { appState, getPageState, rememberPageState } from "../../core/state.js";
-import { fetchStockRanking } from "./data.js";
+import { fetchStockChanges, fetchStockRanking } from "./data.js";
 import { mountStockDetailView } from "./detail.js";
 import { renderStockDirectory } from "./directory.js";
 
@@ -104,35 +104,57 @@ export function mount(root, routeContext) {
     activeCtrl = new AbortController();
     const { signal } = activeCtrl;
     const reqGen = appState.dateGeneration;
+    const currentMode = state.mode === "changes" ? "changes" : "ranking";
 
     renderStockDirectory(tableHost, {
+      mode: currentMode,
       loading: true,
       page: state.page,
       pageSize: state.pageSize,
     });
 
     try {
-      const res = await fetchStockRanking({
-        tradeDate: appState.tradeDate,
-        page: state.page,
-        pageSize: state.pageSize,
-        priorityStatus: state.priorityStatus,
-        signal,
-      });
-      if (destroyed || reqGen !== appState.dateGeneration) return;
+      let items = [];
+      let total = 0;
+      let status = "";
 
-      const sp = res?.r04_formal_summary?.stock_priority;
-      const items =
-        sp?.items ||
-        res?.results?.stock_priority_items ||
-        res?.results?.items ||
-        res?.results?.stocks ||
-        [];
-      const total =
-        sp?.total ??
-        res?.results?.stock_priority_total ??
-        res?.results?.total ??
-        items.length;
+      if (currentMode === "changes") {
+        const res = await fetchStockChanges({
+          tradeDate: appState.tradeDate,
+          page: state.page,
+          pageSize: state.pageSize,
+          priorityStatus: state.priorityStatus,
+          signal,
+        });
+        if (destroyed || reqGen !== appState.dateGeneration) return;
+        const ch = res?.today_changes || {};
+        items = Array.isArray(ch.items) ? ch.items : [];
+        total = Number(ch.total ?? items.length);
+        status = ch.status || res?.status || "";
+      } else {
+        const res = await fetchStockRanking({
+          tradeDate: appState.tradeDate,
+          page: state.page,
+          pageSize: state.pageSize,
+          priorityStatus: state.priorityStatus,
+          signal,
+        });
+        if (destroyed || reqGen !== appState.dateGeneration) return;
+
+        const sp = res?.r04_formal_summary?.stock_priority;
+        items =
+          sp?.items ||
+          res?.results?.stock_priority_items ||
+          res?.results?.items ||
+          res?.results?.stocks ||
+          [];
+        total =
+          sp?.total ??
+          res?.results?.stock_priority_total ??
+          res?.results?.total ??
+          items.length;
+        status = sp?.status || res?.status || "";
+      }
 
       state.rows = items;
       state.total = total;
@@ -140,12 +162,16 @@ export function mount(root, routeContext) {
         .map((r) => normalizeSourceSymbol(r))
         .filter(Boolean);
       rememberPageState("stocks", {
+        mode: currentMode,
         page: state.page,
         pageSize: state.pageSize,
         siblings: state.siblings,
       });
 
       renderStockDirectory(tableHost, {
+        mode: currentMode,
+        status,
+        hasFilter: Boolean(state.priorityStatus),
         rows: items,
         total,
         page: state.page,
@@ -162,6 +188,7 @@ export function mount(root, routeContext) {
     } catch (err) {
       if (err?.name === "AbortError" || destroyed) return;
       renderStockDirectory(tableHost, {
+        mode: currentMode,
         loading: false,
         error: err,
         onRetry: loadList,
@@ -180,7 +207,10 @@ export function mount(root, routeContext) {
       symbol,
       tradeDate: appState.tradeDate,
       siblings: state.siblings,
-      onBack: () => navigateTo("stocks", { tab: saved.mode || "ranking" }),
+      onBack: () =>
+        navigateTo("stocks", {
+          tab: getPageState("stocks").mode || "ranking",
+        }),
       onSelectSibling: (nextSym) =>
         navigateToStock(nextSym, { from: "stocks" }),
     });
@@ -192,7 +222,8 @@ export function mount(root, routeContext) {
       renderDetail(sym);
     } else {
       state.symbol = null;
-      state.mode = ctx?.params?.tab || saved.mode || "ranking";
+      state.mode =
+        ctx?.params?.tab || getPageState("stocks").mode || "ranking";
       renderListShell();
     }
   }

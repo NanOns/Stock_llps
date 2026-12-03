@@ -1697,6 +1697,20 @@ def load_ready_dynamic_ma_events(
 
     events_by_symbol: dict[str, list[dict[str, Any]]] = {}
     seen_event_ids: set[str] = set()
+    seen_semantic_keys: set[tuple[str, Any, str, str, str]] = set()
+
+    def _semantic_key(rec: Mapping[str, Any]) -> tuple[str, Any, str, str, str] | None:
+        ref = str(rec.get("failure_source_event_ref") or "").strip()
+        if not ref:
+            return None
+        return (
+            str(rec.get("source_symbol") or ""),
+            rec.get("target_session"),
+            str(rec.get("scenario") or ""),
+            str(rec.get("failure_source") or ""),
+            ref,
+        )
+
     with source_raw._transaction(config, write=False) as (_conn, cur, _scope):
         cur.execute(
             """
@@ -1718,7 +1732,12 @@ def load_ready_dynamic_ma_events(
             ev_id = str(rec.get("event_id") or "")
             if not ev_id or ev_id in seen_event_ids:
                 continue
+            sem_key = _semantic_key(rec)
+            if sem_key is not None and sem_key in seen_semantic_keys:
+                continue
             seen_event_ids.add(ev_id)
+            if sem_key is not None:
+                seen_semantic_keys.add(sem_key)
             events_by_symbol.setdefault(str(rec["source_symbol"]), []).append(rec)
 
         cur.execute(
@@ -1745,6 +1764,9 @@ def load_ready_dynamic_ma_events(
             ev_id = str(rec.get("event_id") or "")
             if not ev_id or ev_id in seen_event_ids:
                 continue
+            sem_key = _semantic_key(rec)
+            if sem_key is not None and sem_key in seen_semantic_keys:
+                continue
             coord = str(rec.get("failure_coordinate") or "")
             if coord.startswith("BAOSTOCK_QFQ:"):
                 try:
@@ -1754,6 +1776,8 @@ def load_ready_dynamic_ma_events(
                     continue
             rec["admission_status"] = "READY"
             seen_event_ids.add(ev_id)
+            if sem_key is not None:
+                seen_semantic_keys.add(sem_key)
             events_by_symbol.setdefault(str(rec["source_symbol"]), []).append(rec)
     return events_by_symbol
 

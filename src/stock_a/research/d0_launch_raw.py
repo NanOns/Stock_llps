@@ -167,7 +167,7 @@ def _window_source_row(
     if target_qfq_cap is None:
         return row, "QFQ_TARGET_CAPTURE_MISSING"
     if row_qfq_cap != target_qfq_cap and not _has_qfq_comparable_evidence(
-        row, target_row
+        row, target_row, rows_by_session=rows
     ):
         return row, "MIXED_PRICE_COORDINATE"
     row_coord = row.get("qfq_price_coordinate", row.get("price_coordinate"))

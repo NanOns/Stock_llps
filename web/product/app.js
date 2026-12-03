@@ -4,16 +4,24 @@
  * 不承载任何具体业务计算或业务 DOM 渲染。
  */
 
-import { invalidateCache } from "./core/api.js";
+import { invalidateCache, requestRead } from "./core/api.js";
 import {
   jumpLatestTradeDate,
   loadDateCatalog,
   selectTradeDate,
   stepTradeDate,
 } from "./core/date-context.js";
+import { JOB_MODE_LABELS } from "./core/labels.js";
 import { parseHash } from "./core/router.js";
 import { mountGlobalSearch } from "./core/search.js";
-import { appState, applyTheme, subscribe, updatePref } from "./core/state.js";
+import {
+  appState,
+  applyTheme,
+  notifyBusinessDataUpdated,
+  setRunningJob,
+  subscribe,
+  updatePref,
+} from "./core/state.js";
 
 const ROUTE_LOADERS = {
   overview: () => import("./pages/overview/page.js"),
@@ -28,6 +36,49 @@ const ROUTE_LOADERS = {
 let currentRouteName = null;
 let currentPageHandle = null;
 let routeSeq = 0;
+let globalJobTimer = null;
+let globalJobWasRunning = false;
+
+const ACTIVE_JOB_STATUSES = new Set(["RUNNING", "PENDING", "QUEUED"]);
+
+function isGlobalJobActive(job) {
+  return Boolean(
+    job && ACTIVE_JOB_STATUSES.has(String(job.status || "").toUpperCase()),
+  );
+}
+
+function scheduleGlobalJobPoll(delayMs = 4000) {
+  clearTimeout(globalJobTimer);
+  if (document.hidden) return;
+  if (currentRouteName === "daily" || currentRouteName === "initialize") return;
+  if (!isGlobalJobActive(appState.runningJob)) return;
+  globalJobTimer = setTimeout(pollGlobalRunningJob, delayMs);
+}
+
+async function pollGlobalRunningJob() {
+  clearTimeout(globalJobTimer);
+  try {
+    const resp = await requestRead("/api/product/data-jobs/latest", {
+      params: { include_progress: 0 },
+      priority: "low",
+      cache: false,
+    });
+    const running = resp?.running_job || null;
+    const active = isGlobalJobActive(running);
+    if (globalJobWasRunning && !active) {
+      notifyBusinessDataUpdated({});
+    }
+    globalJobWasRunning = active;
+    setRunningJob(active ? running : null);
+    if (active) {
+      scheduleGlobalJobPoll(4000);
+    }
+  } catch {
+    if (globalJobWasRunning) {
+      scheduleGlobalJobPoll(6000);
+    }
+  }
+}
 
 function updateNavActive(route) {
   for (const el of document.querySelectorAll(".sidebar-nav .nav-item")) {
@@ -186,19 +237,57 @@ function bindShellControls() {
   });
   subscribe("running-job-change", (job) => {
     const el = document.getElementById("status-job-text");
+    const active = isGlobalJobActive(job);
+    globalJobWasRunning = active;
     if (el) {
-      const jid = job?.job_id ?? job?.id ?? "";
-      el.textContent =
-        job && job.status === "RUNNING"
-          ? `运行中任务：${job.mode}${jid ? ` #${jid}` : ""}`
+      if (active) {
+        const modeLabel = JOB_MODE_LABELS[job.mode] || job.mode || "数据任务";
+        const done =
+          typeof job.completed_units === "number" ? job.completed_units : null;
+        const planned =
+          typeof job.planned_units === "number" ? job.planned_units : null;
+        const unitPart =
+          done !== null && planned !== null && planned > 0
+            ? ` ${done}/${planned} (${Math.min(100, Math.round((done / planned) * 100))}%)`
+            : "";
+        const stagePart = job.live_progress?.stage_label
+          ? ` · ${job.live_progress.stage_label}`
           : "";
+        el.textContent = `${modeLabel}运行中${unitPart}${stagePart}（点击查看）`;
+        el.style.cursor = "pointer";
+        el.onclick = () => {
+          window.location.hash =
+            job.mode === "INITIALIZE" ? "#/initialize" : "#/daily";
+        };
+      } else {
+        el.textContent = "";
+        el.style.cursor = "";
+        el.onclick = null;
+      }
+    }
+    if (active) {
+      scheduleGlobalJobPoll(4000);
+    } else {
+      clearTimeout(globalJobTimer);
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && isGlobalJobActive(appState.runningJob)) {
+      scheduleGlobalJobPoll(1000);
+    } else if (document.hidden) {
+      clearTimeout(globalJobTimer);
     }
   });
   subscribe("business-data-updated", () => {
     loadDateCatalog({ force: true }).catch(() => {});
   });
 
-  window.addEventListener("hashchange", renderRoute);
+  window.addEventListener("hashchange", () => {
+    renderRoute();
+    if (isGlobalJobActive(appState.runningJob)) {
+      scheduleGlobalJobPoll(2000);
+    }
+  });
 }
 
 async function bootstrap() {
@@ -218,6 +307,9 @@ async function bootstrap() {
   }
   await preloadPromise;
   await renderRoute();
+  if (currentRouteName !== "daily" && currentRouteName !== "initialize") {
+    pollGlobalRunningJob();
+  }
 }
 
 bootstrap();

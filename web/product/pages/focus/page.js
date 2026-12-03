@@ -17,6 +17,11 @@ import {
 } from "../../core/format.js";
 import {
   entityTypeLabel,
+  fepConditionLabel,
+  fepGroupLabel,
+  fepMetricLabel,
+  fepScopeLabel,
+  profileRevisionLabel,
   reasonLabel,
   riskLabel,
   ruleLabel,
@@ -311,11 +316,34 @@ export function mount(root, routeContext) {
               "风险等级",
               riskLabel(sel.risk_tier || sel.risk_level || "UNKNOWN"),
             ],
-            ["为什么关注", sel.why_now || "—"],
+            [
+              "最近核验日",
+              sel.last_verified_event_date || sel.target_session || "—",
+            ],
+            [
+              "最近核验事件",
+              statusLabel(sel.last_verified_event_type || "UNKNOWN"),
+            ],
+            [
+              "失效参考位",
+              sel.failure_level?.numerator && sel.failure_level?.denominator
+                ? (
+                    Number(sel.failure_level.numerator) /
+                    Number(sel.failure_level.denominator)
+                  ).toFixed(2)
+                : "—",
+            ],
+            [
+              "为什么关注",
+              sel.why_now || statusLabel(sel.last_verified_event_type) || "—",
+            ],
             ["等待条件", sel.waiting_for || "尚无已保存等待条件"],
             [
               "失效条件",
-              sel.invalid_if || sel.invalidation_reason || "尚无已保存失效条件",
+              sel.invalid_if ||
+                sel.exit_reason ||
+                sel.invalidation_reason ||
+                "尚无已保存失效条件",
             ],
           ],
         }),
@@ -551,27 +579,178 @@ export function mount(root, routeContext) {
       );
     } else {
       const d = state.exploreData;
-      const list = d.segments || d.keys || d.baselines || d.items || [];
+      const list =
+        d.segments || d.keys || d.baselines || d.rows || d.items || [];
       if (Array.isArray(list) && list.length > 0) {
-        const colNames = {
-          rule: "规则名称",
-          history: "历史窗口",
-          d1_history: "D1结构窗口",
-          window: "统计窗口",
-          profile_revision: "画像口径",
-          count: "样本数",
-          capture_count: "来源捕获数",
-        };
+        let columns = [];
+        if (state.exploreTopic === "segments") {
+          columns = [
+            {
+              key: "symbol",
+              label: "证券名称 / 代码",
+              render: (row) =>
+                `${displayStockName(row)}（${displayStockCode(row)}）`,
+            },
+            {
+              key: "rule_id",
+              label: "研究规则",
+              render: (row) => ruleLabel(row.rule_id || row.rule),
+            },
+            {
+              key: "segment_status",
+              label: "观察段状态",
+              render: (row) => {
+                const st = row.segment_status || row.status || "UNKNOWN";
+                const tag = document.createElement("span");
+                tag.className = statusTagClass(st);
+                tag.textContent = statusLabel(st);
+                return tag;
+              },
+            },
+            {
+              key: "entry_session",
+              label: "入段日期",
+              render: (row) => row.entry_session || row.start_session || "—",
+            },
+            {
+              key: "latest_session",
+              label: "最新日期",
+              render: (row) => row.latest_session || row.as_of || "—",
+            },
+            {
+              key: "session_count",
+              label: "持续会话数",
+              numeric: true,
+              render: (row) =>
+                formatInt(row.session_count ?? row.observed_sessions),
+            },
+            {
+              key: "latest_event",
+              label: "最新事件",
+              render: (row) => statusLabel(row.latest_event || row.event_code),
+            },
+          ];
+        } else if (state.exploreTopic === "cohort_keys") {
+          columns = [
+            {
+              key: "rule",
+              label: "规则名称",
+              render: (row) => ruleLabel(row.rule || row.rule_id),
+            },
+            {
+              key: "history",
+              label: "历史预热窗口",
+              numeric: true,
+              render: (row) =>
+                row.history != null ? `${formatInt(row.history)} 日` : "—",
+            },
+            {
+              key: "d1_history",
+              label: "D1 结构窗口",
+              numeric: true,
+              render: (row) =>
+                row.d1_history != null
+                  ? `${formatInt(row.d1_history)} 日`
+                  : "—",
+            },
+            {
+              key: "window",
+              label: "窗口起始日",
+              render: (row) => row.window || "—",
+            },
+            {
+              key: "profile_revision",
+              label: "画像口径",
+              render: (row) => profileRevisionLabel(row.profile_revision),
+            },
+            {
+              key: "count",
+              label: "覆盖样本数",
+              numeric: true,
+              render: (row) => formatInt(row.count),
+            },
+            {
+              key: "capture_count",
+              label: "来源捕获数",
+              numeric: true,
+              render: (row) => formatInt(row.capture_count),
+            },
+          ];
+        } else {
+          // FEP 描述基线（全中文业务列，隐藏英文元数据键）
+          columns = [
+            {
+              key: "summary_scope",
+              label: "统计维度",
+              render: (row) => fepScopeLabel(row.summary_scope),
+            },
+            {
+              key: "group_code",
+              label: "样本分组",
+              render: (row) => fepGroupLabel(row.group_code),
+            },
+            {
+              key: "metric_code",
+              label: "评价指标",
+              render: (row) => fepMetricLabel(row.metric_code),
+            },
+            {
+              key: "condition_code",
+              label: "市场条件",
+              render: (row) => {
+                const c1 = fepConditionLabel(row.condition_code);
+                const c2 = row.market_condition_code
+                  ? fepConditionLabel(row.market_condition_code)
+                  : "";
+                return c2 && c2 !== c1 ? `${c1} · ${c2}` : c1;
+              },
+            },
+            {
+              key: "status",
+              label: "评价状态",
+              render: (row) => {
+                const st = row.status || "UNKNOWN";
+                const tag = document.createElement("span");
+                tag.className = statusTagClass(st);
+                tag.textContent = statusLabel(st);
+                return tag;
+              },
+            },
+            {
+              key: "member_count",
+              label: "样本成员数",
+              numeric: true,
+              render: (row) => formatInt(row.member_count),
+            },
+            {
+              key: "observed_count",
+              label: "已观测数",
+              numeric: true,
+              render: (row) => formatInt(row.observed_count),
+            },
+            {
+              key: "positive_count",
+              label: "正收益数",
+              numeric: true,
+              render: (row) => formatInt(row.positive_count),
+            },
+            {
+              key: "p50",
+              label: "中位数 (P50)",
+              numeric: true,
+              render: (row) => {
+                const val = row.p50?.decimal ?? row.p50;
+                return val != null
+                  ? formatPercent(val, { signed: true, alreadyPercent: false })
+                  : "—";
+              },
+            },
+          ];
+        }
         renderDataTable(pb, {
           rows: list.slice(0, 50),
           maxHeight: "420px",
-          columns: Object.keys(list[0])
-            .slice(0, 7)
-            .map((k) => ({
-              key: k,
-              label: colNames[k] || k,
-              render: k === "rule" ? (row) => ruleLabel(row[k]) : undefined,
-            })),
+          columns,
         });
       } else {
         pb.appendChild(

@@ -24,8 +24,10 @@ import {
 } from "../../core/format.js";
 import {
   boardKindLabel,
+  reasonLabel,
   riskLabel,
   scenarioLabel,
+  sectorMaturityDescription,
   statusLabel,
   statusTagClass,
 } from "../../core/labels.js";
@@ -46,14 +48,17 @@ export function mount(root, routeContext) {
   let chart = null;
 
   const saved = getPageState("sectors");
+  const hasIncomingBoard = Boolean(routeContext.params.boardId);
   const state = {
-    boardKind: routeContext.params.boardKind || saved.boardKind || "",
-    search: saved.search || "",
+    boardKind: hasIncomingBoard
+      ? routeContext.params.boardKind || ""
+      : saved.boardKind || "",
+    search: hasIncomingBoard ? "" : saved.search || "",
     sortBy: saved.sortBy || "rs5",
     sortDir: saved.sortDir || "desc",
-    offset: saved.offset || 0,
+    offset: hasIncomingBoard ? 0 : saved.offset || 0,
     limit: saved.limit || 50,
-    selected: routeContext.params.boardId
+    selected: hasIncomingBoard
       ? {
           board_kind: routeContext.params.boardKind || "INDUSTRY",
           board_id: routeContext.params.boardId,
@@ -63,11 +68,20 @@ export function mount(root, routeContext) {
     memberOffset: 0,
     dirItems: [],
     dirTotal: 0,
+    selectedDetailRow: null,
     rotationData: null,
     pulseData: null,
     membersData: null,
     overlapData: null,
   };
+  if (hasIncomingBoard) {
+    rememberPageState("sectors", {
+      boardKind: state.boardKind,
+      search: "",
+      offset: 0,
+      selected: state.selected,
+    });
+  }
 
   root.innerHTML = "";
 
@@ -186,16 +200,28 @@ export function mount(root, routeContext) {
 
   function getSelectedRow() {
     if (!state.selected) return null;
-    return (
-      state.dirItems.find(
-        (b) =>
-          b.board_kind === state.selected.board_kind &&
-          String(b.board_id) === String(state.selected.board_id),
-      ) || state.selected
+    const dirMatch = state.dirItems.find(
+      (b) =>
+        b.board_kind === state.selected.board_kind &&
+        String(b.board_id) === String(state.selected.board_id),
     );
+    if (dirMatch) return dirMatch;
+    if (
+      state.selectedDetailRow &&
+      state.selectedDetailRow.board_kind === state.selected.board_kind &&
+      String(state.selectedDetailRow.board_id) ===
+        String(state.selected.board_id)
+    ) {
+      return state.selectedDetailRow;
+    }
+    return state.selected;
   }
 
-  function renderDirectoryTable(loading = false, error = null) {
+  function renderDirectoryTable(
+    loading = false,
+    error = null,
+    { scrollSelected = false } = {},
+  ) {
     if (error) {
       renderDataTable(leftBody, {
         loading: false,
@@ -215,9 +241,23 @@ export function mount(root, routeContext) {
       ? `${state.selected.board_kind}:${state.selected.board_id}`
       : null;
 
+    // 若目标板块不在当前分页中且已有完整详情行，则置顶展示并高亮，保证左右视图严格一致
+    const inDir =
+      selKey !== null &&
+      state.dirItems.some((b) => `${b.board_kind}:${b.board_id}` === selKey);
+    const pinnedRow =
+      !loading &&
+      !inDir &&
+      state.selectedDetailRow &&
+      selKey ===
+        `${state.selectedDetailRow.board_kind}:${state.selectedDetailRow.board_id}`
+        ? state.selectedDetailRow
+        : null;
+    const displayRows = pinnedRow ? [pinnedRow, ...state.dirItems] : state.dirItems;
+
     renderDataTable(leftBody, {
       loading,
-      rows: state.dirItems,
+      rows: displayRows,
       total: state.dirTotal,
       offset: state.offset,
       limit: state.limit,
@@ -241,12 +281,19 @@ export function mount(root, routeContext) {
             kd.style.marginLeft = "6px";
             kd.textContent = boardKindLabel(b.board_kind);
             box.append(nm, kd);
+            if (pinnedRow && b === pinnedRow) {
+              const pin = document.createElement("span");
+              pin.className = "tag tag-accent";
+              pin.style.marginLeft = "4px";
+              pin.textContent = "已定位";
+              box.appendChild(pin);
+            }
             return box;
           },
         },
         {
           key: "rs5",
-          label: "RS5",
+          label: "5日强度(RS5)",
           numeric: true,
           sortable: true,
           render: (b) =>
@@ -254,14 +301,14 @@ export function mount(root, routeContext) {
         },
         {
           key: "dq5",
-          label: "DQ5",
+          label: "动量变化(DQ5)",
           numeric: true,
           sortable: true,
           render: (b) => formatPercentagePoint(b.dq5 ?? b.dq5_delta),
         },
         {
           key: "breadth",
-          label: "MA20宽度",
+          label: "20日均线宽度",
           numeric: true,
           sortable: true,
           render: (b) =>
@@ -308,6 +355,15 @@ export function mount(root, routeContext) {
         loadDirectory();
       },
     });
+
+    if (scrollSelected && selKey) {
+      requestAnimationFrame(() => {
+        const selectedTr = leftBody.querySelector("tr.selected");
+        if (selectedTr && typeof selectedTr.scrollIntoView === "function") {
+          selectedTr.scrollIntoView({ block: "nearest" });
+        }
+      });
+    }
   }
 
   function renderSelectedSummary() {
@@ -332,29 +388,29 @@ export function mount(root, routeContext) {
     kindTag.textContent = boardKindLabel(b.board_kind);
     const nonPitTag = document.createElement("span");
     nonPitTag.className = "tag tag-warn";
-    nonPitTag.textContent = "当前快照 NON_PIT";
+    nonPitTag.textContent = "当前快照（后验回看）";
     summaryBadges.append(kindTag, nonPitTag);
 
     const strip = document.createElement("div");
     strip.className = "metric-strip";
     const cards = [
       [
-        "RS5 同类位次",
+        "5日强度同类位次 (RS5)",
         formatRankScore(b.rs5_pct ?? b.rs5_rank_pct ?? b.rs5_percentile),
         "同类型全集分母",
       ],
       [
-        "RS20 同类位次",
+        "20日强度同类位次 (RS20)",
         formatRankScore(b.rs20_pct ?? b.rs20_rank_pct ?? b.rs20_percentile),
         "同类型全集分母",
       ],
       [
-        "DQ5 变化",
+        "5日动量变化 (DQ5)",
         formatPercentagePoint(b.dq5 ?? b.dq5_delta),
         "前序不足时为空",
       ],
       [
-        "MA20 宽度",
+        "20日均线宽度 (MA20)",
         formatPercent(
           b.ma20_width ?? b.breadth ?? b.ma20_breadth_ratio ?? b.breadth_ratio,
           {
@@ -366,10 +422,10 @@ export function mount(root, routeContext) {
       [
         "正式资格",
         statusLabel(b.eligibility_status || b.formal_status || "UNKNOWN"),
-        "Native 事实",
+        "板块原生事实",
       ],
       [
-        "衰竭/风险",
+        "衰竭 / 风险",
         riskLabel(b.exhaustion_level || b.risk_level || "UNKNOWN"),
         "独立风险族",
       ],
@@ -381,6 +437,242 @@ export function mount(root, routeContext) {
       strip.appendChild(card);
     }
     summaryMetrics.appendChild(strip);
+
+    // 板块风险判定与外部健康因素拆解（2 列直观卡片）
+    const makeFactorRow = (name, desc, badgeText, badgeClass = "tag") => {
+      const item = document.createElement("div");
+      item.className = "factor-item";
+      const left = document.createElement("div");
+      left.className = "factor-left";
+      const nm = document.createElement("div");
+      nm.className = "factor-name";
+      nm.textContent = name;
+      const ds = document.createElement("div");
+      ds.className = "factor-desc";
+      ds.textContent = desc;
+      left.append(nm, ds);
+      const right = document.createElement("div");
+      right.className = "factor-right";
+      const tag = document.createElement("span");
+      tag.className = badgeClass;
+      tag.textContent = badgeText;
+      right.appendChild(tag);
+      item.append(left, right);
+      return item;
+    };
+
+    const explainGrid = document.createElement("div");
+    explainGrid.className = "explain-grid explain-grid-2";
+    explainGrid.style.marginTop = "10px";
+
+    // 卡片 1：高位衰竭风险判定依据
+    const exhCard = document.createElement("div");
+    exhCard.className = "explain-card";
+    const exhLv = String(
+      b.exhaustion_level || b.risk_level || "UNKNOWN",
+    ).toUpperCase();
+    const prevExh = String(b.prev_exhaustion_level || "").toUpperCase();
+
+    const exhHead = document.createElement("div");
+    exhHead.className = "explain-card-head";
+    const exhTitle = document.createElement("span");
+    exhTitle.className = "explain-card-title";
+    exhTitle.textContent = "一、板块高位衰竭风险判定依据";
+    const exhBadges = document.createElement("div");
+    exhBadges.className = "factor-right";
+    if (
+      prevExh &&
+      prevExh !== "UNKNOWN" &&
+      exhLv !== "UNKNOWN" &&
+      prevExh !== exhLv
+    ) {
+      const chgTag = document.createElement("span");
+      chgTag.className = "tag";
+      chgTag.textContent = `前日 ${riskLabel(prevExh)} → 今日`;
+      exhBadges.appendChild(chgTag);
+    }
+    const exhBadge = document.createElement("span");
+    exhBadge.className = statusTagClass(exhLv);
+    exhBadge.textContent = riskLabel(exhLv);
+    exhBadges.appendChild(exhBadge);
+    exhHead.append(exhTitle, exhBadges);
+
+    const rs20Val = toFiniteNumber(
+      b.rs20_pct ?? b.rs20_rank_pct ?? b.rs20_percentile,
+    );
+    const dq5Val = toFiniteNumber(b.dq5 ?? b.dq5_delta);
+    const bd3Val = toFiniteNumber(b.breadth_delta3);
+
+    const exhConcl = document.createElement("div");
+    exhConcl.className = "explain-conclusion";
+    if (exhLv === "HIGH") {
+      exhConcl.textContent =
+        "当前判定为「高风险」：板块已处高位（RS20≥80），同时近5日动量明显掉头向下（DQ5≤-5）且近3日跟涨宽度明显收缩（≤-5%），高位退潮迹象明显。";
+    } else if (exhLv === "MEDIUM") {
+      exhConcl.textContent =
+        "当前判定为「中风险」：板块已处高位（RS20≥80），且近5日动量开始转弱（DQ5<0），但尚未出现宽度大幅收缩，属于高位降温预警。";
+    } else if (exhLv === "LOW") {
+      const lowReason = b.exhaustion_reason
+        ? reasonLabel(b.exhaustion_reason)
+        : rs20Val !== null && rs20Val < 80
+          ? "板块尚未进入高位区（RS20<80），暂不构成高位衰竭"
+          : "板块动量未转负，暂未出现高位衰竭迹象";
+      exhConcl.textContent = `当前判定为「低风险」：${lowReason}。`;
+    } else {
+      const unkReason = b.exhaustion_reason
+        ? reasonLabel(b.exhaustion_reason)
+        : "部分历史强度或宽度指标缺失";
+      exhConcl.textContent = `当前风险「无法判断」：${unkReason}。系统不猜低风险，缺项补齐后自动判定。`;
+    }
+
+    const exhFactors = document.createElement("div");
+    exhFactors.className = "factor-list";
+    exhFactors.appendChild(
+      makeFactorRow(
+        "1. 是否已处高位（RS20 位次 ≥ 80）",
+        `当前 20 日强度同类位次：${rs20Val !== null ? formatRankScore(rs20Val) : "缺失"}（超过 80 才进入高位警戒区）`,
+        rs20Val === null
+          ? "数据缺失"
+          : rs20Val >= 80
+            ? "已处高位"
+            : "未达高位",
+        rs20Val === null
+          ? "tag tag-warn"
+          : rs20Val >= 80
+            ? "tag tag-warn"
+            : "tag tag-down",
+      ),
+    );
+    exhFactors.appendChild(
+      makeFactorRow(
+        "2. 近 5 日动量是否掉头（DQ5）",
+        `当前 5 日动量变化：${dq5Val !== null ? formatPercentagePoint(dq5Val) : "缺失"}（<0 触发中风险，≤-5 满足高风险条件）`,
+        dq5Val === null
+          ? "数据缺失"
+          : dq5Val <= -5
+            ? "明显掉头"
+            : dq5Val < 0
+              ? "开始转弱"
+              : "保持向上",
+        dq5Val === null
+          ? "tag tag-warn"
+          : dq5Val <= -5
+            ? "tag tag-err"
+            : dq5Val < 0
+              ? "tag tag-warn"
+              : "tag tag-down",
+      ),
+    );
+    exhFactors.appendChild(
+      makeFactorRow(
+        "3. 近 3 日参与宽度是否收缩",
+        `近 3 日跟涨宽度变化：${bd3Val !== null ? formatPercent(bd3Val, { signed: true }) : "缺失"}（≤-5% 说明多数成分股在掉队）`,
+        bd3Val === null
+          ? "数据缺失"
+          : bd3Val <= -0.05
+            ? "明显收缩"
+            : bd3Val < 0
+              ? "小幅回落"
+              : "保持扩散",
+        bd3Val === null
+          ? "tag tag-warn"
+          : bd3Val <= -0.05
+            ? "tag tag-err"
+            : bd3Val < 0
+              ? "tag tag-warn"
+              : "tag tag-down",
+      ),
+    );
+    exhCard.append(exhHead, exhConcl, exhFactors);
+
+    // 卡片 2：板块所处阶段与外部健康因素
+    const extCard = document.createElement("div");
+    extCard.className = "explain-card";
+    const maturity = String(
+      b.display_maturity || b.effective_maturity || b.maturity_stage || "NONE",
+    ).toUpperCase();
+
+    const extHead = document.createElement("div");
+    extHead.className = "explain-card-head";
+    const extTitle = document.createElement("span");
+    extTitle.className = "explain-card-title";
+    extTitle.textContent = "二、板块所处阶段与外部健康因素";
+    const matBadge = document.createElement("span");
+    matBadge.className =
+      maturity === "CONFIRMED"
+        ? "tag tag-accent"
+        : maturity === "WARM" || maturity === "PREWATCH"
+          ? "tag tag-warn"
+          : "tag";
+    matBadge.textContent = statusLabel(maturity);
+    extHead.append(extTitle, matBadge);
+
+    const extConcl = document.createElement("div");
+    extConcl.className = "explain-conclusion";
+    const extraReason = b.reason_code ? `（补充原因：${reasonLabel(b.reason_code)}）` : "";
+    extConcl.textContent = `${sectorMaturityDescription(maturity)}${extraReason}`;
+
+    const extFactors = document.createElement("div");
+    extFactors.className = "factor-list";
+
+    const top1 = toFiniteNumber(b.top1_concentration);
+    const top3 = toFiniteNumber(b.top3_concentration);
+    const concText =
+      top1 !== null || top3 !== null
+        ? `前1股占 ${formatPercent(top1, { signed: false })}，前3股占 ${formatPercent(top3, { signed: false })}（占比过高说明只靠少数龙头硬撑）`
+        : "当前无集中度数值";
+    extFactors.appendChild(
+      makeFactorRow(
+        "领涨集中度（是否只靠龙头硬撑）",
+        concText,
+        statusLabel(b.concentration_status || (top3 !== null ? "AVAILABLE" : "UNKNOWN")),
+        statusTagClass(b.concentration_status || ""),
+      ),
+    );
+
+    const ma20W = toFiniteNumber(b.ma20_width ?? b.breadth);
+    const ma20D3 = toFiniteNumber(b.ma20_delta3);
+    const amrMed = toFiniteNumber(b.amr20_median);
+    const emgMap = {
+      HIGH: "强萌芽",
+      MEDIUM: "中等萌芽",
+      LOW: "弱萌芽",
+      NONE: "无萌芽",
+      UNKNOWN: "萌芽未知",
+    };
+    const emgKey = String(b.emergence_level || "").toUpperCase();
+    extFactors.appendChild(
+      makeFactorRow(
+        "参与面与资金活跃度",
+        `站上20日线占比 ${formatPercent(ma20W, { signed: false })}（近3日 ${ma20D3 !== null ? formatPercent(ma20D3, { signed: true }) : "—"}）；中位20日量比 ${amrMed !== null ? amrMed.toFixed(2) + "x" : "—"}`,
+        emgMap[emgKey] || "常规观察",
+        emgKey === "HIGH"
+          ? "tag tag-accent"
+          : emgKey === "MEDIUM"
+            ? "tag tag-warn"
+            : "tag",
+      ),
+    );
+
+    const actCnt = b.actual_quote_count;
+    const suspCnt = b.suspended_count;
+    const memCnt = b.member_count ?? b.evaluable_member_count;
+    const covText =
+      memCnt != null
+        ? `共 ${formatInt(memCnt)} 只成分股（正常交易 ${formatInt(actCnt)}、停牌 ${formatInt(suspCnt)}）`
+        : "成员覆盖统计暂缺";
+    extFactors.appendChild(
+      makeFactorRow(
+        "安全状态与成员行情覆盖",
+        `${covText}${b.safety_reason ? `；安全说明：${reasonLabel(b.safety_reason)}` : ""}`,
+        statusLabel(b.safety_state || "UNKNOWN"),
+        statusTagClass(b.safety_state || ""),
+      ),
+    );
+
+    extCard.append(extHead, extConcl, extFactors);
+    explainGrid.append(exhCard, extCard);
+    summaryMetrics.appendChild(explainGrid);
   }
 
   function renderChartFromRotation() {
@@ -540,7 +832,7 @@ export function mount(root, routeContext) {
           },
           {
             key: "rps20",
-            label: "RPS20",
+            label: "20日相对强度(RPS20)",
             numeric: true,
             render: (s) => formatRankScore(s.rps20 ?? s.rps_20),
           },
@@ -754,6 +1046,7 @@ export function mount(root, routeContext) {
     const gen = appState.dateGeneration;
 
     if (!onlyMembers) {
+      state.selectedDetailRow = null;
       state.rotationData = null;
       state.pulseData = null;
       state.membersData = null;
@@ -774,6 +1067,11 @@ export function mount(root, routeContext) {
       }),
     ];
     if (!onlyMembers) {
+      const inCurrentDir = state.dirItems.some(
+        (item) =>
+          item.board_kind === b.board_kind &&
+          String(item.board_id) === String(b.board_id),
+      );
       tasks.push(
         fetchSectorRotation({
           tradeDate: appState.tradeDate,
@@ -788,18 +1086,66 @@ export function mount(root, routeContext) {
           signal,
         }),
       );
+      if (!inCurrentDir) {
+        tasks.push(
+          fetchSectorDirectory({
+            tradeDate: appState.tradeDate,
+            boardKind: b.board_kind,
+            search: String(b.board_id),
+            limit: 10,
+            offset: 0,
+            signal,
+          }),
+        );
+      }
     }
 
     const settled = await Promise.allSettled(tasks);
     if (destroyed || gen !== appState.dateGeneration) return;
 
-    if (settled[0].status === "fulfilled") state.membersData = settled[0].value;
+    let hydratedDetail = false;
+    if (settled[0].status === "fulfilled") {
+      state.membersData = settled[0].value;
+      const memberNativeItem = state.membersData?.native?.items?.[0] || null;
+      if (
+        memberNativeItem &&
+        state.selected &&
+        memberNativeItem.board_kind === state.selected.board_kind &&
+        String(memberNativeItem.board_id) === String(state.selected.board_id)
+      ) {
+        state.selectedDetailRow = memberNativeItem;
+        if (!state.selected.board_name) {
+          state.selected.board_name = memberNativeItem.board_name;
+        }
+        hydratedDetail = true;
+      }
+    }
     if (!onlyMembers && settled[1]?.status === "fulfilled") {
       state.rotationData = settled[1].value;
       renderChartFromRotation();
     }
     if (!onlyMembers && settled[2]?.status === "fulfilled") {
       state.pulseData = settled[2].value;
+    }
+    if (!onlyMembers && !hydratedDetail && settled[3]?.status === "fulfilled") {
+      const lookupItems = settled[3].value?.native?.items || [];
+      const exactRow =
+        lookupItems.find(
+          (item) =>
+            item.board_kind === b.board_kind &&
+            String(item.board_id) === String(b.board_id),
+        ) || null;
+      if (exactRow) {
+        state.selectedDetailRow = exactRow;
+        if (state.selected && !state.selected.board_name) {
+          state.selected.board_name = exactRow.board_name;
+        }
+        hydratedDetail = true;
+      }
+    }
+    if (hydratedDetail) {
+      renderSelectedSummary();
+      renderDirectoryTable(false, null, { scrollSelected: true });
     }
     renderDetailTab();
   }
@@ -847,7 +1193,7 @@ export function mount(root, routeContext) {
           board_name: state.dirItems[0].board_name,
         };
       }
-      renderDirectoryTable(false);
+      renderDirectoryTable(false, null, { scrollSelected: true });
       if (state.selected) {
         loadSelectedBoard(getSelectedRow());
       } else {
@@ -864,15 +1210,28 @@ export function mount(root, routeContext) {
   return {
     updateContext(nextCtx) {
       if (nextCtx?.params?.boardId) {
+        const nextKind = nextCtx.params.boardKind || "";
+        state.boardKind = nextKind;
+        state.search = "";
+        state.offset = 0;
+        searchInput.value = "";
+        kindTabs.setActive(state.boardKind, { silent: true });
         state.selected = {
           board_kind: nextCtx.params.boardKind || "INDUSTRY",
           board_id: nextCtx.params.boardId,
         };
+        state.selectedDetailRow = null;
         if (nextCtx.params.tab) {
           state.detailTab = nextCtx.params.tab;
           detailTabs.setActive(state.detailTab, { silent: true });
         }
-        loadSelectedBoard(getSelectedRow());
+        rememberPageState("sectors", {
+          boardKind: state.boardKind,
+          search: "",
+          offset: 0,
+          selected: state.selected,
+        });
+        loadDirectory();
       }
     },
     onDateChanged() {

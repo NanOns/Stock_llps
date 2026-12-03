@@ -90,25 +90,51 @@ export function mount(root) {
         Boolean(plan.executable) && Boolean(caps?.execution_authorized);
       startBtn.disabled = !executable;
 
+      const planKind =
+        plan.daily_scope_summary?.kind ||
+        plan.daily_plan_kind ||
+        plan.plan_kind ||
+        plan.status;
+      const blockedReasons = Array.isArray(plan.blocked_reasons)
+        ? plan.blocked_reasons.join("；")
+        : "";
+      const summaryNote =
+        plan.reason ||
+        plan.daily_scope_summary?.reason ||
+        plan.summary ||
+        plan.message ||
+        blockedReasons ||
+        (plan.intraday_cutoff_adjusted
+          ? `今日尚未收盘（15:30前），目标日已自动对齐至最近已收盘交易日 ${plan.target_session || plan.research_cutoff || "—"}`
+          : "—");
+
       planBody.appendChild(
         createEvidenceBlock({
-          summary: `计划判定：${statusLabel(plan.daily_plan_kind || plan.plan_kind || plan.status)}（${executable ? "可执行" : "当前只读或无需执行"}）`,
+          summary: `计划判定：${statusLabel(planKind)}（${executable ? "可执行" : "当前只读或无需执行"}）`,
           open: true,
           rows: [
+            ["计划类别", statusLabel(planKind)],
             [
-              "计划类别",
-              statusLabel(
-                plan.daily_plan_kind || plan.plan_kind || plan.status,
-              ),
+              "目标交易日",
+              plan.target_session ||
+                plan.research_cutoff ||
+                caps?.effective_daily_cutoff ||
+                caps?.research_cutoff ||
+                "—",
             ],
-            ["目标截止日", plan.target_session || caps?.research_cutoff || "—"],
+            [
+              "计划执行单元",
+              typeof plan.planned_unit_count === "number"
+                ? `${plan.planned_unit_count} 项`
+                : "—",
+            ],
             [
               "服务写授权状态",
               caps?.execution_authorized
                 ? "已授权"
                 : `只读保护（${caps?.execution_reason || "未开启写授权"}）`,
             ],
-            ["说明", plan.reason || plan.summary || plan.message || "—"],
+            ["说明", summaryNote],
           ],
         }),
       );

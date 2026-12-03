@@ -3400,36 +3400,83 @@ def read_baostock_price_history_batch(
             )
         elif include_coverage:
             cursor.execute(
-                f"""WITH session_codes AS (
+                f"""WITH requested AS MATERIALIZED (
+                       SELECT source_symbol, source_code
+                       FROM unnest(%s::text[], %s::text[]) AS r(source_symbol, source_code)
+                   ), basic_life AS MATERIALIZED (
+                       SELECT DISTINCT ON (b.source_symbol)
+                              b.source_symbol, b.ipo_date, b.out_date
+                       FROM stock.source_baostock_stock_basic b
+                       JOIN stock.source_captures bcap
+                         ON bcap.capture_id=b.source_capture_id
+                       WHERE b.source_symbol=ANY(%s::text[])
+                         AND bcap.range_end_session<=%s
+                       ORDER BY b.source_symbol, b.source_capture_id DESC
+                   ), raw_grid AS MATERIALIZED (
                        SELECT d.session_date,
-                              requested.source_code,
-                              coalesce(
-                                  rd.{coordinate_capture_column},
-                                  fallback_req.capture_id
-                              ) AS source_capture_id
+                              req.source_symbol,
+                              req.source_code,
+                              rd.{coordinate_capture_column} AS raw_capture_id
                        FROM (SELECT unnest(%s::date[]) AS session_date) d
-                       CROSS JOIN unnest(%s::text[], %s::text[]) AS requested(source_symbol, source_code)
+                       CROSS JOIN requested req
                        LEFT JOIN stock.source_raw_daily rd
-                         ON rd.source_symbol=requested.source_symbol
+                         ON rd.source_symbol=req.source_symbol
                         AND rd.session_date=d.session_date
                         AND rd.session_date<=%s
+                   ), valid_caps AS MATERIALIZED (
+                       SELECT capture_id
+                       FROM stock.source_captures
+                       WHERE provider='BAOSTOCK'
+                         AND range_end_session<=%s
+                         AND price_coordinates @> ARRAY[%s]::text[]
+                   ), missing_fallback AS MATERIALIZED (
+                       SELECT rg.session_date,
+                              rg.source_code,
+                              fallback_req.capture_id
+                       FROM raw_grid rg
+                       LEFT JOIN basic_life bl
+                         ON bl.source_symbol=rg.source_symbol
                        LEFT JOIN LATERAL (
                            SELECT req.capture_id
                            FROM stock.source_capture_requests req
-                           JOIN stock.source_captures cap
+                           JOIN valid_caps cap
                              ON cap.capture_id=req.capture_id
-                           WHERE rd.{coordinate_capture_column} IS NULL
-                             AND req.source_code=requested.source_code
+                           WHERE req.source_code=rg.source_code
                              AND req.adjustment_flag=%s
                              AND req.range_end_session<=%s
-                             AND cap.provider='BAOSTOCK'
-                             AND cap.range_end_session<=%s
-                             AND cap.price_coordinates @> ARRAY[%s]::text[]
-                             AND d.session_date BETWEEN req.range_start_session
-                                                    AND req.range_end_session
-                           ORDER BY req.capture_id DESC
+                             AND (
+                                 rg.session_date BETWEEN req.range_start_session
+                                                     AND req.range_end_session
+                                 OR (
+                                     bl.ipo_date IS NOT NULL
+                                     AND rg.session_date < bl.ipo_date
+                                     AND rg.session_date < req.eligible_start_session
+                                 )
+                                 OR (
+                                     bl.out_date IS NOT NULL
+                                     AND rg.session_date > bl.out_date
+                                     AND rg.session_date > req.eligible_end_session
+                                 )
+                             )
+                           ORDER BY CASE
+                                        WHEN rg.session_date BETWEEN req.range_start_session
+                                                                 AND req.range_end_session
+                                        THEN 0
+                                        ELSE 1
+                                    END,
+                                    req.capture_id DESC
                            LIMIT 1
                        ) fallback_req ON TRUE
+                       WHERE rg.raw_capture_id IS NULL
+                   ), session_codes AS (
+                       SELECT rg.session_date,
+                              rg.source_code,
+                              coalesce(rg.raw_capture_id, mf.capture_id) AS source_capture_id
+                       FROM raw_grid rg
+                       LEFT JOIN missing_fallback mf
+                         ON rg.raw_capture_id IS NULL
+                        AND mf.session_date=rg.session_date
+                        AND mf.source_code=rg.source_code
                    ), request_codes AS (
                        SELECT sc.session_date,
                               sc.source_code,
@@ -3494,14 +3541,16 @@ def read_baostock_price_history_batch(
                    FROM eligible e LEFT JOIN stored s USING (session_date)
                    ORDER BY e.session_date""",
                 (
-                    list(target_sessions),
                     list(symbols),
                     list(source_codes),
+                    list(symbols),
                     cutoff,
-                    coordinate_flag,
+                    list(target_sessions),
                     cutoff,
                     cutoff,
                     price_coordinate,
+                    coordinate_flag,
+                    cutoff,
                     coordinate_flag,
                     cutoff,
                     list(symbols),

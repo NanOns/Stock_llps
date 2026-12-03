@@ -8,7 +8,7 @@ import json
 import os
 import re
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import Any
@@ -3353,8 +3353,18 @@ class DataJobCoordinator:
             return {"phase": "FINISHED", "source_cache_stats": dict(finished_stats)}
         return None
 
-    def _coverage(self) -> dict[str, Any]:
-        return data_job_pg.read_raw_coverage(self.config, cutoff=self.research_cutoff)
+    def _effective_daily_cutoff(self) -> date:
+        """自动日更有效截止日：若 research_cutoff 覆盖上海当日且早于收盘（15:30），退回前一日。"""
+        now_sh = _current_shanghai_datetime()
+        today_sh = now_sh.date()
+        if self.research_cutoff >= today_sh and (now_sh.hour, now_sh.minute) < (15, 30):
+            return min(self.research_cutoff, today_sh - timedelta(days=1))
+        return self.research_cutoff
+
+    def _coverage(self, *, cutoff: date | None = None) -> dict[str, Any]:
+        return data_job_pg.read_raw_coverage(
+            self.config, cutoff=cutoff or self.research_cutoff
+        )
 
     @staticmethod
     def _contiguous_coverage(
@@ -3419,8 +3429,10 @@ class DataJobCoordinator:
         coverage: Mapping[str, Any],
         official_sessions: Sequence[date],
         target: date,
+        cutoff: date | None = None,
     ) -> dict[str, Any]:
         """基于官方日历、合法初始化请求范围、各独立来源覆盖、模块完成水位与到期后继，自动求取日更范围。"""
+        scope_cutoff = cutoff or self.research_cutoff
         eligible = [d for d in official_sessions if d <= target]
         if not eligible:
             return {
@@ -3428,9 +3440,7 @@ class DataJobCoordinator:
                 "target_session": target.isoformat(),
                 "reason": "没有截止内官方交易会话。",
             }
-        capture_versions, _ = _price_coordinate_versions(
-            coverage, cutoff=self.research_cutoff
-        )
+        capture_versions, _ = _price_coordinate_versions(coverage, cutoff=scope_cutoff)
         complete_price_days = {
             sess
             for sess, coords in capture_versions.items()
@@ -3442,7 +3452,7 @@ class DataJobCoordinator:
             if "RAW_UNADJUSTED" in coords or "FORWARD_ADJUSTED" in coords
         }
         watermarks = data_job_pg.read_module_completion_watermarks(
-            self.config, cutoff=self.research_cutoff
+            self.config, cutoff=scope_cutoff
         )
         completed_by_mod = watermarks.get("completed_sessions_by_module", {})
 
@@ -3560,7 +3570,7 @@ class DataJobCoordinator:
         px_window_check = _check_baostock_prices_window_complete(
             self.config,
             sessions=base_expected_days,
-            cutoff=self.research_cutoff,
+            cutoff=scope_cutoff,
         )
         verified_price_days = {
             iso
@@ -3578,7 +3588,7 @@ class DataJobCoordinator:
         univ_check = _check_baostock_universe_complete(
             self.config,
             sessions=base_expected_days,
-            cutoff=self.research_cutoff,
+            cutoff=scope_cutoff,
         )
         needed_univ_days = sorted(
             d.isoformat()
@@ -3607,7 +3617,7 @@ class DataJobCoordinator:
         tdx_needed = not _check_tdx_sector_members_complete(
             self.config,
             target_session=target,
-            cutoff=self.research_cutoff,
+            cutoff=scope_cutoff,
             sector_pair=tdx_pair,
         )
         qfq_price_days = {
@@ -3821,7 +3831,7 @@ class DataJobCoordinator:
         try:
             r05_scope = data_job_pg.read_formal_maturation_work_scope(
                 self.config,
-                cutoff=self.research_cutoff,
+                cutoff=scope_cutoff,
                 official_sessions=tuple(eligible),
                 target_sessions=tuple(biz_expected_days),
             )
@@ -3966,7 +3976,7 @@ class DataJobCoordinator:
             try:
                 fep_scope_check = inspect_fep_baseline_scope_completeness(
                     self.config,
-                    research_cutoff=self.research_cutoff,
+                    research_cutoff=scope_cutoff,
                     target_sessions=tuple(biz_expected_days),
                     rule_ids=fep_rules,
                     horizons=fep_horizons,
@@ -4126,23 +4136,28 @@ class DataJobCoordinator:
         )
 
         sector_pair = resolve_source_sector_snapshot_pair(self.config)
+        daily_cutoff = self._effective_daily_cutoff()
+        daily_coverage = (
+            coverage
+            if daily_cutoff == self.research_cutoff
+            else self._coverage(cutoff=daily_cutoff)
+        )
         try:
             _calendar_id, _calendar_revision, all_sessions = _load_official_sessions(
-                self.research_cutoff
+                daily_cutoff
             )
-            eligible_sessions = [
-                item for item in all_sessions if item <= self.research_cutoff
-            ]
+            eligible_sessions = [item for item in all_sessions if item <= daily_cutoff]
             target_sessions = [item.isoformat() for item in eligible_sessions]
         except DataJobError:
             eligible_sessions = []
-            target_sessions = list(coverage.get("closed_sessions", ()))
+            target_sessions = list(daily_coverage.get("closed_sessions", ()))
 
         daily_scope_preview = (
             self._compute_auto_daily_scope(
-                coverage=coverage,
+                coverage=daily_coverage,
                 official_sessions=eligible_sessions,
                 target=eligible_sessions[-1],
+                cutoff=daily_cutoff,
             )
             if eligible_sessions
             else {"kind": "NOT_INITIALIZED", "reason": "官方日历不可用。"}
@@ -4184,6 +4199,8 @@ class DataJobCoordinator:
             if self.execution_authorized
             else "BLOCKED_NOT_AUTHORIZED",
             "research_cutoff": self.research_cutoff.isoformat(),
+            "effective_daily_cutoff": daily_cutoff.isoformat(),
+            "intraday_cutoff_adjusted": daily_cutoff < self.research_cutoff,
             "raw_coverage": coverage,
             "coverage_summary": {
                 "target_session": target_sessions[-1] if target_sessions else None,
@@ -4252,26 +4269,27 @@ class DataJobCoordinator:
             return self._plan_impl(body)
 
     def _plan_impl(self, body: Any) -> dict[str, Any]:
-        coverage = self._coverage()
         request = _request_fields(body)
+        is_auto_daily = bool(
+            request.get("simplified_daily") and request["target_session"] is None
+        )
+        plan_cutoff = (
+            self._effective_daily_cutoff() if is_auto_daily else self.research_cutoff
+        )
+        coverage = self._coverage(cutoff=plan_cutoff)
         reset_preflight_required = (
             request["mode"] == "INITIALIZE"
             and request["initialization_mode"] == "RESET_ALL_BUSINESS_FACTS"
         )
-        _, _, _all_sess = _load_official_sessions(self.research_cutoff)
-        _eligible_through_cutoff = tuple(
-            s for s in _all_sess if s <= self.research_cutoff
-        )
+        _, _, _all_sess = _load_official_sessions(plan_cutoff)
+        _eligible_through_cutoff = tuple(s for s in _all_sess if s <= plan_cutoff)
         auto_daily_scope: dict[str, Any] | None = None
-        if (
-            request.get("simplified_daily")
-            and request["target_session"] is None
-            and _eligible_through_cutoff
-        ):
+        if is_auto_daily and _eligible_through_cutoff:
             auto_daily_scope = self._compute_auto_daily_scope(
                 coverage=coverage,
                 official_sessions=_eligible_through_cutoff,
                 target=_eligible_through_cutoff[-1],
+                cutoff=plan_cutoff,
             )
         sector_pair = {"status": "NOT_REQUESTED", "snapshot_ids": None}
         if {
@@ -4327,13 +4345,16 @@ class DataJobCoordinator:
         forward_path_seed_availability: dict[str, bool] = {}
         plan = build_data_job_plan(
             body,
-            cutoff=self.research_cutoff,
+            cutoff=plan_cutoff,
             raw_coverage=coverage,
             execution_authorized=self.execution_authorized,
             sector_pair=sector_pair,
             _forward_path_seed_availability_out=forward_path_seed_availability,
             auto_daily_scope=auto_daily_scope,
         )
+        if plan_cutoff < self.research_cutoff:
+            plan["intraday_cutoff_adjusted"] = True
+            plan["configured_research_cutoff"] = self.research_cutoff.isoformat()
         if plan.get("status") in {"NOT_INITIALIZED", "NO_CHANGE"} and request.get(
             "simplified_daily"
         ):
@@ -6215,7 +6236,7 @@ class DataJobCoordinator:
                 "request_key": request_key,
                 "mode": plan["mode"],
                 "target_session": date.fromisoformat(plan["target_session"]),
-                "research_cutoff": self.research_cutoff,
+                "research_cutoff": date.fromisoformat(plan["research_cutoff"]),
                 "history_session_count": (
                     int(plan["history_session_count"])
                     if int(plan.get("history_session_count") or 0) > 0
@@ -6548,11 +6569,20 @@ class DataJobCoordinator:
                     if plan.get("operation") == "CLEAR_DERIVED":
                         data_job_pg.finish_job(self.config, job_id=job_id)
                         return
+                effective_plan_cutoff = (
+                    date.fromisoformat(str(execution_plan["research_cutoff"]))
+                    if isinstance(execution_plan.get("research_cutoff"), str)
+                    and execution_plan.get("research_cutoff")
+                    else self.research_cutoff
+                )
                 _execute_shared_production_chain(
                     config=self.config,
                     job_id=job_id,
                     plan=execution_plan,
-                    progress_callback=self._record_verified_unit,
+                    progress_callback=lambda **kwargs: self._record_verified_unit(
+                        research_cutoff=effective_plan_cutoff,
+                        **kwargs,
+                    ),
                     begin_callback=self._begin_units,
                 )
                 data_job_pg.finish_job(self.config, job_id=job_id)
@@ -6633,6 +6663,7 @@ class DataJobCoordinator:
         time_lane: str | None = None,
         warning_code: str | None = None,
         warning_message: str | None = None,
+        research_cutoff: date | None = None,
     ) -> None:
         scope_rule_ids = tuple(sorted(set(rule_ids))) if rule_ids is not None else None
         scope_followup_sessions = (
@@ -6673,7 +6704,7 @@ class DataJobCoordinator:
             self.config,
             business_table=business_table,
             target_session=target_session,
-            research_cutoff=self.research_cutoff,
+            research_cutoff=research_cutoff or self.research_cutoff,
             source_capture_id=source_capture_id,
             profile_history_session_count=profile_history_session_count,
             d1_history_session_count=d1_history_session_count,
@@ -10790,6 +10821,27 @@ def _execute_baostock_source_stage(
     resolved_target_capture = (
         final_px_check.get("target_capture_id") or source_capture_id
     )
+    ex_div_backfill: dict[str, Any] | None = None
+    if plan.get("mode") == "MANUAL_DAILY" and sessions:
+        from stock_a.application.baostock_daily_jobs import (
+            backfill_ex_dividend_qfq_history,
+        )
+
+        target_day = sessions[-1]
+        prev_day = None
+        if target_day in official_sessions:
+            t_idx = official_sessions.index(target_day)
+            if t_idx > 0:
+                prev_day = official_sessions[t_idx - 1]
+        if prev_day is not None:
+            ex_div_backfill = backfill_ex_dividend_qfq_history(
+                config,
+                target_session=target_day,
+                prev_session=prev_day,
+                cutoff=cutoff,
+                transport=plan.get("_baostock_transport"),
+                enforce_quota=True,
+            )
     if isinstance(plan, dict):
         plan["_paired_source_capture_id"] = resolved_target_capture
         plan["_paired_capture_uuid"] = str(capture_uuid)
@@ -10805,15 +10857,20 @@ def _execute_baostock_source_stage(
         "batch_results": batch_results,
         "names_result": names_result,
         "price_window_state": final_px_check,
+        "ex_dividend_qfq_backfill": ex_div_backfill,
     }
+
+
+def _current_shanghai_datetime() -> datetime:
+    """返回当前上海时区时间，用于区分收盘前与盘后以及当日TDX快照语义。"""
+    from zoneinfo import ZoneInfo
+
+    return datetime.now(ZoneInfo("Asia/Shanghai"))
 
 
 def _current_shanghai_date() -> date:
     """返回当前上海时区自然日，用于区分历史日与当日TDX快照语义。"""
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-
-    return datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    return _current_shanghai_datetime().date()
 
 
 def _execute_shared_production_chain(
@@ -11256,13 +11313,33 @@ def _execute_shared_production_chain_impl(
                 )
             )
             if isinstance(plan, dict):
-                # 从当前PG真实目录事实逐日逐坐标解析捕获映射，严禁用单一capture覆盖全历史窗口。
-                plan["endpoint_capture_ids_by_session_coordinate"] = dict(
-                    px_state["endpoint_capture_ids_by_session_coordinate"]
+                # 从当前PG真实目录事实逐日逐坐标合并捕获映射，保留既有历史日映射，严禁用单一capture覆盖全历史窗口。
+                existing_ep_coord = plan.get(
+                    "endpoint_capture_ids_by_session_coordinate"
                 )
-                plan["endpoint_capture_ids_by_session"] = dict(
-                    px_state["endpoint_capture_ids_by_session"]
+                merged_ep_coord: dict[str, dict[str, int]] = (
+                    {
+                        k: dict(v)
+                        for k, v in existing_ep_coord.items()
+                        if isinstance(v, Mapping)
+                    }
+                    if isinstance(existing_ep_coord, Mapping)
+                    else {}
                 )
+                for coord_k, sess_map in px_state[
+                    "endpoint_capture_ids_by_session_coordinate"
+                ].items():
+                    prev_map = merged_ep_coord.get(coord_k, {})
+                    prev_map.update(sess_map)
+                    merged_ep_coord[coord_k] = prev_map
+                plan["endpoint_capture_ids_by_session_coordinate"] = merged_ep_coord
+
+                existing_ep = plan.get("endpoint_capture_ids_by_session")
+                merged_ep = (
+                    dict(existing_ep) if isinstance(existing_ep, Mapping) else {}
+                )
+                merged_ep.update(px_state["endpoint_capture_ids_by_session"])
+                plan["endpoint_capture_ids_by_session"] = merged_ep
                 plan["price_capture_inputs"] = list(px_state["price_capture_inputs"])
                 preview = plan.get("source_capture_preview")
                 if isinstance(preview, dict):
@@ -11690,12 +11767,21 @@ def _execute_shared_production_chain_impl(
                 mkt_prev_t = ordered_mkt_days[mkt_idx - 1] if mkt_idx >= 1 else None
                 mkt_prev_t3 = ordered_mkt_days[mkt_idx - 4] if mkt_idx >= 4 else None
                 cap_by_day_mkt = plan.get("endpoint_capture_ids_by_session")
-                cap_mkt_t = (
-                    int(cap_by_day_mkt[day.isoformat()])
-                    if isinstance(cap_by_day_mkt, Mapping)
+                raw_capture_sessions_set = {
+                    str(s) for s in (plan.get("raw_history_sessions") or ())
+                }
+                if (
+                    isinstance(cap_by_day_mkt, Mapping)
                     and day.isoformat() in cap_by_day_mkt
-                    else source_capture_id
-                )
+                ):
+                    cap_mkt_t = int(cap_by_day_mkt[day.isoformat()])
+                elif (
+                    source_capture_id is not None
+                    and day.isoformat() in raw_capture_sessions_set
+                ):
+                    cap_mkt_t = source_capture_id
+                else:
+                    cap_mkt_t = None
                 if cap_mkt_t is None:
                     from stock_a.storage.postgres.baostock_universe import (
                         resolve_date_effective_universe,
@@ -14143,10 +14229,7 @@ def _execute_shared_production_chain_impl(
                     snapshot_ids=resolved_snapshots,
                     snapshot_ids_by_session=snaps_for_endpoints,
                     modules=day_modules,
-                    allow_revision=bool(
-                        plan.get("allow_revision", False)
-                        or plan.get("_tdx_sector_membership_changed", False)
-                    ),
+                    allow_revision=True,
                 )
                 expected_map = r03_res.get("expected_rows")
                 if not isinstance(expected_map, Mapping):
@@ -15732,9 +15815,14 @@ def _execute_shared_production_chain_impl(
                             "OBSERVATION_SEGMENTS", ()
                         )
                     ),
-                    replace_known_incomplete_successors=plan.get(
-                        "replace_known_incomplete_observation_successors", False
+                    replace_known_incomplete_successors=bool(
+                        plan.get(
+                            "replace_known_incomplete_observation_successors", False
+                        )
+                        or plan.get("operation")
+                        in {"FILL_MISSING", "RECOMPUTE", "CLEAR_AND_REGENERATE"}
                     ),
+                    cross_capture=True,
                 )
                 for unit in seg_units:
                     target_key = unit["target_session"].isoformat()

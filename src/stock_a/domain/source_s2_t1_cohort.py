@@ -179,9 +179,9 @@ def prepare_source_s2_t1_cohort_rows(
             official_revision_chain=official_calendar_revision_chain,
         )
         or t0_scope["source_count"] != expected_source_count
-        or endpoint_scope["source_count"] != expected_source_count
         or t0_scope["distinct_source_count"] != expected_source_count
-        or endpoint_scope["distinct_source_count"] != expected_source_count
+        or endpoint_scope["source_count"] < 1
+        or endpoint_scope["distinct_source_count"] != endpoint_scope["source_count"]
     ):
         raise SourceS2T1CohortError("T0与T+1 Seed合同、时钟、日历或完整分母不一致")
 

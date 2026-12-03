@@ -22,6 +22,7 @@ import {
 } from "../../core/format.js";
 import {
   boardKindLabel,
+  localizeBusinessText,
   marketClassLabel,
   riskLabel,
   scenarioLabel,
@@ -179,9 +180,11 @@ export function mount(root, routeContext) {
     const partRatio =
       axes.participation?.metric?.exact?.display_decimal_12dp ??
       axes.participation?.median_amount_ratio20;
-    const partClass = marketClassLabel(
-      axes.participation?.classification || axes.participation?.status,
-    );
+    const partCode =
+      axes.participation?.status === "NOT_COMPUTED"
+        ? "NOT_COMPUTED"
+        : axes.participation?.classification || axes.participation?.status;
+    const partClass = marketClassLabel(partCode);
     const partVal =
       partRatio !== undefined && partRatio !== null
         ? `${formatRatio(partRatio)}（${partClass}）`
@@ -352,26 +355,29 @@ export function mount(root, routeContext) {
               ? b.change_reasons
               : [];
             return reasons.length > 0
-              ? reasons.slice(0, 2).join(" / ")
+              ? reasons
+                  .slice(0, 2)
+                  .map((r) => localizeBusinessText(r))
+                  .join(" / ")
               : boardKindLabel(b.board_kind);
           },
         },
         {
           key: "rs5",
-          label: "RS5位次",
+          label: "5日强度位次(RS5)",
           numeric: true,
           render: (b) =>
             formatRankScore(b.rs5_pct ?? b.rs5_rank_pct ?? b.rs5_percentile),
         },
         {
           key: "dq5",
-          label: "DQ5",
+          label: "动量变化(DQ5)",
           numeric: true,
           render: (b) => formatPercentagePoint(b.dq5 ?? b.dq5_delta),
         },
         {
           key: "breadth",
-          label: "MA20宽度",
+          label: "20日均线宽度(MA20)",
           numeric: true,
           render: (b) =>
             formatPercent(

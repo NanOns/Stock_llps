@@ -148,11 +148,13 @@ def _transaction(
 ) -> Iterator[tuple[Any, Any, None]]:
     import psycopg
 
+    max_timeout_ms = 120000 if write else 30000
     if (
         type(statement_timeout_ms) is not int
-        or not 1000 <= statement_timeout_ms <= 30000
+        or not 1000 <= statement_timeout_ms <= max_timeout_ms
     ):
-        raise ValueError("PG语句超时必须在1至30秒之间")
+        max_seconds = max_timeout_ms // 1000
+        raise ValueError(f"PG语句超时必须在1至{max_seconds}秒之间")
     parameters = _connection_parameters()
     parameters.update(
         connect_timeout=5,

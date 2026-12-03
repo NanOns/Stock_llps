@@ -17,10 +17,12 @@ export async function fetchStockRanking({
   materialChangeReason = "",
   signal = null,
 }) {
+  const useFastRanking = !structureType && !materialChangeReason;
   return requestRead("/api/product/research-day", {
     params: {
       target_session: tradeDate,
-      d1_history_session_count: appState.d1HistorySessionCount || 75,
+      d1_history_session_count: appState.d1HistorySessionCount || 40,
+      ranking_only: useFastRanking ? 1 : undefined,
       offset: (page - 1) * pageSize,
       limit: Math.min(pageSize, 50),
       priority_page: page,
@@ -28,6 +30,32 @@ export async function fetchStockRanking({
       priority_status: priorityStatus || undefined,
       structure_type: structureType || undefined,
       material_change_reason: materialChangeReason || undefined,
+    },
+    priority: "high",
+    domain: "stocks",
+    tradeDate,
+    signal,
+  });
+}
+
+/**
+ * 读取当日真实变化个股列表（独立去重、服务端分页与排序状态筛选，不以静态排名补满）。
+ */
+export async function fetchStockChanges({
+  tradeDate,
+  page = 1,
+  pageSize = 50,
+  priorityStatus = "",
+  signal = null,
+}) {
+  return requestRead("/api/product/research-day", {
+    params: {
+      target_session: tradeDate,
+      d1_history_session_count: appState.d1HistorySessionCount || 40,
+      changes_only: 1,
+      offset: (page - 1) * pageSize,
+      limit: Math.min(pageSize, 50),
+      priority_status: priorityStatus || undefined,
     },
     priority: "high",
     domain: "stocks",
@@ -47,7 +75,7 @@ export async function fetchStockResearchDay({
   return requestRead("/api/product/research-day", {
     params: {
       target_session: tradeDate,
-      d1_history_session_count: appState.d1HistorySessionCount || 75,
+      d1_history_session_count: appState.d1HistorySessionCount || 40,
       symbol,
       limit: 10,
       offset: 0,

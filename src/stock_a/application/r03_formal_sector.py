@@ -178,58 +178,119 @@ def _check_captures_qfq_comparable(
     session_b: date | None,
     symbols: Sequence[str] | None = None,
 ) -> set[str]:
-    """按证券核实两端实际QFQ来源；不同来源只把该证券的跨日指标降为未知。"""
+    """按证券核实两端实际QFQ来源；同捕获直接放行，跨捕获须沿区间逐相邻实际日满足无除权同基准不变式。"""
+    from stock_a.research.d0_price_facts import qfq_pair_economically_comparable
+
     if session_a is None or session_b is None or not symbols:
         return set()
     required = {str(symbol) for symbol in symbols if symbol}
     if not required:
         return set()
+    lo, hi = (
+        (session_a, session_b) if session_a <= session_b else (session_b, session_a)
+    )
     cur.execute(
         """
-        SELECT source_symbol,session_date,qfq_source_capture_id,
-               qfq_bar_status,qfq_price_quality,qfq_close
+        SELECT source_symbol, session_date, qfq_source_capture_id,
+               qfq_bar_status, qfq_price_quality, qfq_close,
+               raw_close, raw_close_quality,
+               raw_preclose, raw_preclose_quality,
+               qfq_preclose, qfq_preclose_quality,
+               raw_tradestatus_value, raw_tradestatus_quality
         FROM stock.source_raw_daily
-        WHERE session_date=ANY(%s) AND source_symbol=ANY(%s)
-        ORDER BY source_symbol,session_date
+        WHERE session_date BETWEEN %s AND %s
+          AND source_symbol = ANY(%s)
+        ORDER BY source_symbol, session_date
         """,
-        ([session_a, session_b], sorted(required)),
+        (lo, hi, sorted(required)),
     )
-    by_symbol: dict[str, dict[date, tuple[Any, ...]]] = {}
-    for symbol, session, capture_id, bar_status, quality, close in cur.fetchall():
-        by_symbol.setdefault(str(symbol), {})[session] = (
-            capture_id,
-            bar_status,
-            quality,
-            close,
-        )
+    by_symbol: dict[str, dict[date, dict[str, Any]]] = {}
+    for (
+        symbol,
+        session,
+        capture_id,
+        bar_status,
+        quality,
+        close,
+        raw_close,
+        raw_close_qual,
+        raw_preclose,
+        raw_preclose_qual,
+        qfq_preclose,
+        qfq_preclose_qual,
+        raw_ts,
+        raw_ts_qual,
+    ) in cur.fetchall():
+        by_symbol.setdefault(str(symbol), {})[session] = {
+            "qfq_source_capture_id": capture_id,
+            "qfq_bar_status": bar_status,
+            "qfq_price_quality": quality,
+            "qfq_close_quality": quality,
+            "qfq_close": close,
+            "raw_close": raw_close,
+            "raw_close_quality": raw_close_qual,
+            "raw_preclose": raw_preclose,
+            "raw_preclose_quality": raw_preclose_qual,
+            "qfq_preclose": qfq_preclose,
+            "qfq_preclose_quality": qfq_preclose_qual,
+            "raw_tradestatus_value": raw_ts,
+            "raw_tradestatus_quality": raw_ts_qual,
+        }
     if set(by_symbol) != required:
         required.intersection_update(by_symbol)
     comparable: set[str] = set()
     for symbol in required:
-        captures = by_symbol[symbol]
-        rec_a = captures.get(session_a)
-        rec_b = captures.get(session_b)
+        rows_map = by_symbol[symbol]
+        rec_a = rows_map.get(session_a)
+        rec_b = rows_map.get(session_b)
         if rec_a is None or rec_b is None:
             continue
-        cap_a, bar_a, quality_a, close_a = rec_a
-        cap_b, bar_b, quality_b, close_b = rec_b
+        cap_a = rec_a["qfq_source_capture_id"]
+        cap_b = rec_b["qfq_source_capture_id"]
         if (
             type(cap_a) is not int
             or cap_a <= 0
             or type(cap_b) is not int
             or cap_b <= 0
-            or cap_a != cap_b
-            or bar_a != "TARGET_PRESENT"
-            or bar_b != "TARGET_PRESENT"
-            or quality_a != "OBSERVED"
-            or quality_b != "OBSERVED"
-            or close_a is None
-            or close_b is None
-            or Fraction(str(close_a)) <= 0
-            or Fraction(str(close_b)) <= 0
+            or rec_a["qfq_bar_status"] != "TARGET_PRESENT"
+            or rec_b["qfq_bar_status"] != "TARGET_PRESENT"
+            or rec_a["qfq_price_quality"] != "OBSERVED"
+            or rec_b["qfq_price_quality"] != "OBSERVED"
+            or rec_a["qfq_close"] is None
+            or rec_b["qfq_close"] is None
+            or Fraction(str(rec_a["qfq_close"])) <= 0
+            or Fraction(str(rec_b["qfq_close"])) <= 0
         ):
             continue
-        comparable.add(symbol)
+        if cap_a == cap_b:
+            comparable.add(symbol)
+            continue
+        ordered_days = sorted(rows_map.keys())
+        actual_rows: list[dict[str, Any]] = []
+        valid_chain = True
+        for d in ordered_days:
+            r = rows_map[d]
+            if (
+                r["raw_tradestatus_quality"] == "OBSERVED"
+                and str(r["raw_tradestatus_value"]) == "0"
+            ):
+                continue
+            if (
+                r["qfq_bar_status"] != "TARGET_PRESENT"
+                or r["qfq_price_quality"] != "OBSERVED"
+            ):
+                valid_chain = False
+                break
+            actual_rows.append(r)
+        if (
+            valid_chain
+            and len(actual_rows) >= 2
+            and all(
+                qfq_pair_economically_comparable(actual_rows[i], actual_rows[i + 1])
+                for i in range(len(actual_rows) - 1)
+            )
+        ):
+            comparable.add(symbol)
     return comparable
 
 
@@ -661,11 +722,10 @@ def _load_snapshot_boards(
             by_board.setdefault(bid_str, [])
             if m_id is None:
                 continue
-            if (
-                sym is not None
-                and mq != "UNMAPPED"
-                and (known_symbols is None or sym in known_symbols)
-            ):
+            if sym is not None and mq != "UNMAPPED":
+                # 按 A06 规范，北交所（BJ.*）不进入沪深正式研究与选股范围，跳过而不构造未映射污染槽位。
+                if str(sym).startswith("BJ."):
+                    continue
                 if (bid_str, sym) in seen_slots:
                     continue
                 seen_slots.add((bid_str, sym))
@@ -683,8 +743,7 @@ def _load_snapshot_boards(
                     else:
                         primary_industry[sym] = bid_str
             else:
-                if mq == "UNMAPPED" or sym is None:
-                    actual_has_unmapped = True
+                actual_has_unmapped = True
                 slot = MemberSlot(
                     slot_id=f"{kind}:{bid_str}:row_{m_id}",
                     entity_id=None,
@@ -1696,6 +1755,8 @@ def _load_qfq_ret1_from_raw(
     symbols: Sequence[str],
 ) -> dict[str, Fraction | None]:
     """当 Profile 缺失时，直接从现役 source_raw_daily 的合法 QFQ 收盘价计算相邻官方会话 ret1。"""
+    from stock_a.research.d0_price_facts import qfq_pair_economically_comparable
+
     if prev_session is None or not symbols:
         return {}
     sym_list = sorted(set(symbols))
@@ -1704,7 +1765,10 @@ def _load_qfq_ret1_from_raw(
         SELECT source_symbol, session_date, bar_status, qfq_bar_status,
                qfq_open, qfq_high, qfq_low, qfq_close, qfq_price_quality,
                raw_tradestatus_value, raw_tradestatus_quality,
-               qfq_source_capture_id
+               qfq_source_capture_id,
+               raw_close, raw_close_quality,
+               raw_preclose, raw_preclose_quality,
+               qfq_preclose, qfq_preclose_quality
         FROM stock.source_raw_daily
         WHERE session_date=ANY(%s) AND source_symbol=ANY(%s)
         """,
@@ -1717,7 +1781,7 @@ def _load_qfq_ret1_from_raw(
     def _endpoint_valid_close(rec: tuple[Any, ...] | None) -> Fraction | None:
         if rec is None:
             return None
-        bs, q_bs, q_o, q_h, q_l, q_c, q_pq, r_ts, r_ts_q, qfq_capture_id = rec
+        bs, q_bs, q_o, q_h, q_l, q_c, q_pq, r_ts, r_ts_q = rec[:9]
         if (
             bs == "TARGET_PRESENT"
             and q_bs == "TARGET_PRESENT"
@@ -1729,6 +1793,19 @@ def _load_qfq_ret1_from_raw(
             return Fraction(str(q_c))
         return None
 
+    def _to_qfq_basis_row(rec: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "qfq_source_capture_id": rec[9],
+            "qfq_close": rec[5],
+            "qfq_close_quality": rec[6],
+            "raw_close": rec[10],
+            "raw_close_quality": rec[11],
+            "raw_preclose": rec[12],
+            "raw_preclose_quality": rec[13],
+            "qfq_preclose": rec[14],
+            "qfq_preclose_quality": rec[15],
+        }
+
     out: dict[str, Fraction | None] = {}
     for sym in sym_list:
         current = by_sym_day.get((sym, session))
@@ -1738,11 +1815,15 @@ def _load_qfq_ret1_from_raw(
         if (
             current is not None
             and previous is not None
-            and current[-1] is not None
-            and current[-1] == previous[-1]
             and c_val is not None
             and p_val is not None
             and p_val > 0
+            and (
+                (current[9] is not None and current[9] == previous[9])
+                or qfq_pair_economically_comparable(
+                    _to_qfq_basis_row(previous), _to_qfq_basis_row(current)
+                )
+            )
         ):
             out[sym] = (c_val - p_val) / p_val
         else:

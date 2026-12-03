@@ -119,6 +119,7 @@ _MIGRATION_FILES = (
     "0105_drop_legacy_research_events_and_register_rps_pulse.sql",
     "0106_r04_d0_admission_raw_fact_id_idx.sql",
     "0107_star_board_d1_structure_scope.sql",
+    "0108_rps_pulse_t0_change_fk_idx.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -207,6 +208,7 @@ _TASK_SCOPE_MIGRATIONS = {
     "TABLE_AUDIT_DROP_RESEARCH_EVENTS_AND_RPS_PULSE_20261130": frozenset({105}),
     "R04_D0_ADMISSION_FK_INDEX_AND_P0_CLOSURE_20261202": frozenset({106}),
     "T17_STAR_BOARD_RESEARCH_SCOPE_20261202": frozenset({107}),
+    "T18_RPS_PULSE_T0_CHANGE_FK_IDX_20261203": frozenset({108}),
 }
 _BASE_TABLES = {
     "installation_identity",
@@ -505,6 +507,7 @@ _RELATIONS_BY_MIGRATION_COUNT[105] = _RELATIONS_BY_MIGRATION_COUNT[104] - {
 }
 _RELATIONS_BY_MIGRATION_COUNT[106] = _RELATIONS_BY_MIGRATION_COUNT[105]
 _RELATIONS_BY_MIGRATION_COUNT[107] = _RELATIONS_BY_MIGRATION_COUNT[106]
+_RELATIONS_BY_MIGRATION_COUNT[108] = _RELATIONS_BY_MIGRATION_COUNT[107]
 
 
 class BindingRefused(Exception):

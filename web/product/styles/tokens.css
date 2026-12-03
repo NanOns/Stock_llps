@@ -1,6 +1,7 @@
 /* Stock A 正式前端设计令牌：统一浅色（默认）与深色主题 */
 :root,
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #f2f4f7;
   --surface: #ffffff;
   --surface-subtle: #f7f9fc;
@@ -54,6 +55,7 @@
 }
 
 [data-theme="dark"] {
+  color-scheme: dark;
   --bg: #101720;
   --surface: #17212e;
   --surface-subtle: #1d2938;

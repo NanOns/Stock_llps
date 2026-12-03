@@ -143,6 +143,9 @@ def persist_source_cross_section_for_session(
     qfq_capture_by_session: dict[date, dict[str, int]] = {
         sess: {} for sess in price_sessions
     }
+    qfq_row_by_session: dict[date, dict[str, dict[str, Any]]] = {
+        sess: {} for sess in price_sessions
+    }
     session_status_by_session: dict[date, dict[str, str]] = {
         sess: {} for sess in price_sessions
     }
@@ -160,7 +163,10 @@ def persist_source_cross_section_for_session(
         cursor.execute(
             """SELECT session_date, source_symbol, qfq_source_capture_id,
                       qfq_close, qfq_bar_status, qfq_close_quality,
-                      raw_tradestatus_value, raw_tradestatus_quality
+                      raw_tradestatus_value, raw_tradestatus_quality,
+                      raw_close, raw_close_quality,
+                      raw_preclose, raw_preclose_quality,
+                      qfq_preclose, qfq_preclose_quality
                FROM stock.source_raw_daily
                WHERE session_date = ANY(%s)
                  AND source_symbol = ANY(%s)""",
@@ -175,13 +181,32 @@ def persist_source_cross_section_for_session(
             qfq_quality,
             raw_ts_val,
             raw_ts_qual,
+            raw_close,
+            raw_close_qual,
+            raw_preclose,
+            raw_preclose_qual,
+            qfq_preclose,
+            qfq_preclose_qual,
         ) in cursor.fetchall():
             symbol = str(sym)
             # QFQ值来自逐坐标来源请求。捕获不同本身不证明换基，也不证明连续；
-            # 下方仅允许同一坐标请求覆盖的完整窗口参加跨日收益/RPS。
+            # 下方仅允许同捕获或经无除权/复权因子精确不变式证明同基准的完整窗口参加跨日收益/RPS。
             # capture id只用于阻断未经证明的拼接，不作为结果事实的业务键。
             if qfq_capture_id is not None:
                 qfq_capture_by_session[sess][symbol] = int(qfq_capture_id)
+            qfq_row_by_session[sess][symbol] = {
+                "qfq_source_capture_id": int(qfq_capture_id)
+                if qfq_capture_id is not None
+                else None,
+                "raw_close": raw_close,
+                "raw_close_quality": raw_close_qual,
+                "qfq_close": qfq_close,
+                "qfq_close_quality": qfq_quality,
+                "raw_preclose": raw_preclose,
+                "raw_preclose_quality": raw_preclose_qual,
+                "qfq_preclose": qfq_preclose,
+                "qfq_preclose_quality": qfq_preclose_qual,
+            }
             # C02/R04：严格区分 ACTUAL / CONFIRMED_SUSPENSION / UNKNOWN，保留 RAW tradestatus 证据供冲突检测
             if raw_ts_qual == "OBSERVED" and raw_ts_val == "0":
                 raw_tradestatus_by_session[sess][symbol] = "SUSPENDED"
@@ -304,14 +329,35 @@ def persist_source_cross_section_for_session(
                 for d in window_days
             )
             win_statuses[sym] = statuses
+            from stock_a.research.d0_price_facts import (
+                qfq_pair_economically_comparable,
+            )
+
             symbol_capture_ids = {
                 qfq_capture_by_session.get(day, {}).get(sym)
                 for day in window_days
                 if session_status_by_session.get(day, {}).get(sym) == "ACTUAL"
             }
             # 来源捕获按证券溯源；证券间捕获不同不影响本证券的窗口。
-            # 仅该证券窗口跨捕获或缺少来源身份时，阻断其跨日收益。
+            # 若本证券窗口跨捕获，须逐相邻实际交易日满足无除权且复权因子精确相等不变式。
             window_coordinate_closed = _qfq_coordinate_window_closed(symbol_capture_ids)
+            if (
+                not window_coordinate_closed
+                and symbol_capture_ids
+                and None not in symbol_capture_ids
+            ):
+                actual_rows = [
+                    qfq_row_by_session.get(day, {}).get(sym)
+                    for day in window_days
+                    if session_status_by_session.get(day, {}).get(sym) == "ACTUAL"
+                ]
+                if len(actual_rows) >= 2 and all(r is not None for r in actual_rows):
+                    window_coordinate_closed = all(
+                        qfq_pair_economically_comparable(
+                            actual_rows[i], actual_rows[i + 1]
+                        )
+                        for i in range(len(actual_rows) - 1)
+                    )
             # C01：先校验逐日窗口状态（两端必须 ACTUAL，内部仅允许 ACTUAL/CONFIRMED_SUSPENSION），
             # 缺口局部降级为 UNKNOWN，绝不向纯核传入非法已知收益导致整批失败
             endpoints_actual = (

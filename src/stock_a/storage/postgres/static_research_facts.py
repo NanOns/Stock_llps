@@ -806,7 +806,7 @@ def persist_static_research_day(
 def _persist_once(config, scenarios, groups, profile_revision=None) -> dict[str, Any]:
     inserted: dict[str, int] = {}
     scopes = []
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=120000) as (
         _,
         cursor,
         _connection_identity,

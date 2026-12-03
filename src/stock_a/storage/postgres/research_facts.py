@@ -557,7 +557,11 @@ def write_forward_path_rows(
     ):
         raise ValueError("T+1 QFQ路径行存在日期、capture、坐标、期限或键混用")
 
-    with _transaction(config, write=True, statement_timeout_ms=30000) as (_, cursor, _):
+    with _transaction(config, write=True, statement_timeout_ms=120000) as (
+        _,
+        cursor,
+        _,
+    ):
         _require_multisession_key_migration(cursor)
         for capture_id in sorted(target_capture_ids):
             cursor.execute(
@@ -1011,7 +1015,7 @@ def write_computed_rule_rows(
 
     from stock_a.storage.postgres.source_raw import _transaction
 
-    with _transaction(config, write=True, statement_timeout_ms=30000) as (
+    with _transaction(config, write=True, statement_timeout_ms=120000) as (
         _,
         cursor,
         _,
@@ -1158,7 +1162,7 @@ def restate_forward_path_metrics(
     )
     updated_count = 0
     verified_count = 0
-    with _transaction(config, write=True, statement_timeout_ms=30000) as (
+    with _transaction(config, write=True, statement_timeout_ms=120000) as (
         _,
         cursor,
         _,

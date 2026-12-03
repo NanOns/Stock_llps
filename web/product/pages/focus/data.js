@@ -122,14 +122,17 @@ export async function fetchExplorationCohortKeys({ tradeDate, signal = null }) {
 
 export async function fetchExplorationFepBaseline({
   tradeDate,
+  rule = "LAUNCH_CONFIRM",
+  horizon = "5",
+  lane = "ENTRY",
   signal = null,
 }) {
   return requestRead("/api/product/fep-baseline", {
     params: {
       target_session: tradeDate,
-      rule: "D0_LAUNCH",
-      horizon: "5",
-      lane: "ENTRY",
+      rule,
+      horizon,
+      lane,
     },
     priority: "normal",
     domain: "exploration",

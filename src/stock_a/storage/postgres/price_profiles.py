@@ -4648,6 +4648,7 @@ def read_profile_page(
     position_2_field: str | None = None,
     position_2_status: str | None = None,
     bias20_atr_band: str = "ALL",
+    _allow_full_pool: bool = False,
 ) -> dict[str, Any]:
     if type(max_target_session) is not date:
         raise PriceProfilePgError(
@@ -4664,8 +4665,11 @@ def read_profile_page(
         )
     if type(offset) is not int or offset < 0:
         raise PriceProfilePgError("PROFILE_PAGE_INVALID", "画像查询日期或分页偏移无效")
-    if type(limit) is not int or not 1 <= limit <= 100:
-        raise PriceProfilePgError("PROFILE_PAGE_INVALID", "画像页大小必须为1至100")
+    max_limit = 10000 if _allow_full_pool else 100
+    if type(limit) is not int or not 1 <= limit <= max_limit:
+        raise PriceProfilePgError(
+            "PROFILE_PAGE_INVALID", f"画像页大小必须为1至{max_limit}"
+        )
     if market not in {"ALL", "SH", "SZ", "BJ"} or board not in {
         "ALL",
         "MAIN_BOARD",
@@ -4893,7 +4897,12 @@ def read_profile_page(
             str(_BIAS20_ATR_BAND_DEFINITIONS[bias20_atr_band]["predicate"])
         )
     where_sql = " AND ".join(conditions)
-    with _transaction(config, write=False) as (_connection, cursor, _unused):
+    timeout_ms = 30000 if _allow_full_pool else 10000
+    with _transaction(config, write=False, statement_timeout_ms=timeout_ms) as (
+        _connection,
+        cursor,
+        _unused,
+    ):
         snapshot = _snapshot_for_session(
             cursor,
             target_session=target_session,
@@ -4904,7 +4913,24 @@ def read_profile_page(
         resolved_capture_id = snapshot["source_capture_id"]
         parameters[1] = resolved_capture_id
         cursor.execute(
-            """SELECT count(*)::bigint,
+            """WITH expected_qfq AS MATERIALIZED (
+    SELECT count(*)::bigint AS expected_symbol_count
+    FROM (
+        SELECT request.source_code
+        FROM stock.source_capture_requests request
+        WHERE request.capture_id=%s
+          AND request.adjustment_flag='2'
+          AND request.range_end_session<=%s
+        GROUP BY request.source_code
+        HAVING count(*)=1
+          AND bool_and(request.request_status IN ('COMPLETED','NO_DATA')
+            AND (request.request_status='NO_DATA'
+                 OR request.completed_through_session>=request.range_end_session))
+          AND %s BETWEEN min(request.eligible_start_session)
+                     AND max(request.eligible_end_session)
+    ) closed_requests
+)
+SELECT count(*)::bigint,
        count(DISTINCT r.source_symbol)::bigint,
        count(DISTINCT r.qfq_source_capture_id)::bigint,
        min(capture.expected_symbol_count), max(capture.expected_symbol_count),
@@ -4913,29 +4939,15 @@ def read_profile_page(
        count(*) FILTER (WHERE r.price_quality IS NOT NULL)::bigint
 FROM source_raw_daily r
 JOIN stock.source_captures c ON c.capture_id=r.qfq_source_capture_id
-JOIN LATERAL (
-    SELECT count(*)::bigint AS expected_symbol_count
-    FROM (
-        SELECT request.source_code
-        FROM stock.source_capture_requests request
-        WHERE request.capture_id=c.capture_id
-          AND request.adjustment_flag='2'
-          AND request.range_end_session<=%s
-        GROUP BY request.source_code
-        HAVING count(*)=1
-          AND bool_and(request.request_status IN ('COMPLETED','NO_DATA')
-            AND (request.request_status='NO_DATA'
-                 OR request.completed_through_session>=request.range_end_session))
-          AND r.session_date BETWEEN min(request.eligible_start_session)
-                                 AND max(request.eligible_end_session)
-    ) closed_requests
-) capture ON TRUE
+CROSS JOIN expected_qfq capture
 WHERE r.session_date=%s
   AND r.qfq_source_capture_id=%s AND c.provider='BAOSTOCK'
   AND c.range_end_session<=%s
   AND r.qfq_price_quality IS NOT NULL""",
             (
+                resolved_capture_id,
                 max_target_session,
+                target_session,
                 target_session,
                 resolved_capture_id,
                 max_target_session,

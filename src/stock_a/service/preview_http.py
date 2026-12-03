@@ -4444,6 +4444,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "priority_page_size",
                         "priority_status",
                         "changes_only",
+                        "ranking_only",
                     },
                 )
                 required = {
@@ -4460,13 +4461,255 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 _require_research_cutoff(
                     target, self.preview_server.state.research_cutoff
                 )
+                if values.get("ranking_only") == "1":
+                    # 全市场正式 Priority 排序轻量直读快路径（纯 SQL LIMIT/OFFSET 后端分页，仅关联当页 50 行，跳过全池重投影）
+                    page_rk = _positive_int(
+                        _nonnegative_int(
+                            values.get("priority_page", "1"), "priority_page", 10000
+                        ),
+                        "priority_page",
+                        10000,
+                    )
+                    page_size_rk = _positive_int(
+                        _nonnegative_int(
+                            values.get("priority_page_size", "50"),
+                            "priority_page_size",
+                            200,
+                        ),
+                        "priority_page_size",
+                        200,
+                    )
+                    offset_rk = (page_rk - 1) * page_size_rk
+                    priority_status_rk = values.get("priority_status") or None
+                    if priority_status_rk is not None and priority_status_rk not in {
+                        "RANKABLE",
+                        "EXCLUDED",
+                        "UNKNOWN",
+                    }:
+                        raise PreviewHttpError(
+                            400,
+                            "PRIORITY_STATUS_INVALID",
+                            "排序状态筛选须为RANKABLE、EXCLUDED或UNKNOWN",
+                        )
+                    from stock_a.storage.postgres import source_raw
+
+                    with source_raw._transaction(
+                        self.preview_server.state.config,
+                        write=False,
+                        statement_timeout_ms=8000,
+                    ) as (_conn, cur, _scope):
+                        cur.execute(
+                            "SELECT count(*)::bigint FROM stock.stock_priority_day_facts WHERE target_session = %s",
+                            (target,),
+                        )
+                        prio_day_cnt = int(cur.fetchone()[0] or 0)
+                        if prio_day_cnt == 0:
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "status": "NOT_COMPUTED",
+                                    "target_session": target.isoformat(),
+                                    "r04_formal_summary": {
+                                        "status": "NOT_COMPUTED",
+                                        "session_date": target.isoformat(),
+                                        "stock_priority": {
+                                            "status": "NOT_COMPUTED",
+                                            "session_date": target.isoformat(),
+                                            "total": 0,
+                                            "page": page_rk,
+                                            "page_size": page_size_rk,
+                                            "items": [],
+                                        },
+                                    },
+                                },
+                            )
+                            return
+                        cur.execute(
+                            """
+                            WITH filtered AS (
+                                SELECT
+                                    source_symbol,
+                                    priority_status,
+                                    exclusion_reasons,
+                                    bucket,
+                                    improvement_age,
+                                    improvement_age_category,
+                                    priority_rank
+                                FROM stock.stock_priority_day_facts
+                                WHERE target_session = %s
+                                  AND (%s::text IS NULL OR priority_status = %s::text)
+                            ),
+                            tot AS (SELECT count(*)::bigint AS total_cnt FROM filtered),
+                            paged AS (
+                                SELECT
+                                    f.source_symbol,
+                                    f.priority_status,
+                                    f.exclusion_reasons,
+                                    f.bucket,
+                                    f.improvement_age,
+                                    f.improvement_age_category,
+                                    f.priority_rank,
+                                    row_number() OVER (
+                                        ORDER BY
+                                            (f.priority_status = 'RANKABLE') DESC,
+                                            f.priority_rank ASC NULLS LAST,
+                                            (f.priority_status = 'EXCLUDED') DESC,
+                                            f.source_symbol ASC
+                                    ) AS rn
+                                FROM filtered f
+                                ORDER BY rn ASC
+                                LIMIT %s
+                                OFFSET %s
+                            )
+                            SELECT
+                                p.source_symbol,
+                                n.display_name,
+                                p.priority_status,
+                                p.exclusion_reasons,
+                                p.bucket,
+                                p.improvement_age,
+                                p.improvement_age_category,
+                                p.priority_rank,
+                                r.raw_close,
+                                r.raw_preclose,
+                                r.raw_amount,
+                                r.raw_turn_value,
+                                rk.risk_level,
+                                d2.primary_status,
+                                d2e.scenario,
+                                cs.rps5,
+                                cs.rps20,
+                                rd.why_now,
+                                rd.waiting_for,
+                                rd.invalid_if,
+                                t.total_cnt
+                            FROM tot t
+                            LEFT JOIN paged p ON TRUE
+                            LEFT JOIN stock.source_symbol_display_names n ON n.source_symbol = p.source_symbol
+                            LEFT JOIN stock.source_raw_daily r
+                                ON r.source_symbol = p.source_symbol AND r.session_date = %s
+                            LEFT JOIN stock.stock_risk_day_facts rk
+                                ON rk.source_symbol = p.source_symbol AND rk.target_session = %s
+                            LEFT JOIN stock.d2_primary_episode_day_facts d2
+                                ON d2.entity_type = 'STOCK'
+                               AND d2.entity_id = p.source_symbol
+                               AND d2.session_date = %s
+                            LEFT JOIN stock.d2_episodes d2e
+                                ON d2e.episode_id = d2.primary_episode_id
+                            LEFT JOIN stock.source_cross_section_day_facts cs
+                                ON cs.source_symbol = p.source_symbol AND cs.target_session = %s
+                            LEFT JOIN LATERAL (
+                                SELECT why_now, waiting_for, invalid_if
+                                FROM stock.stock_radar_day_events e
+                                WHERE e.source_symbol = p.source_symbol
+                                  AND e.target_session = %s
+                                ORDER BY e.id DESC
+                                LIMIT 1
+                            ) rd ON TRUE
+                            ORDER BY p.rn ASC NULLS LAST
+                            """,
+                            (
+                                target,
+                                priority_status_rk,
+                                priority_status_rk,
+                                page_size_rk,
+                                offset_rk,
+                                target,
+                                target,
+                                target,
+                                target,
+                                target,
+                            ),
+                        )
+                        rk_rows = cur.fetchall()
+                        rk_total = int(rk_rows[0][20]) if rk_rows else 0
+                        rk_items = []
+                        for row in rk_rows:
+                            if row[0] is None:
+                                continue
+                            raw_c = float(row[8]) if row[8] is not None else None
+                            raw_p = float(row[9]) if row[9] is not None else None
+                            pct = (
+                                (raw_c - raw_p) / raw_p
+                                if raw_c is not None and raw_p is not None and raw_p > 0
+                                else None
+                            )
+                            rk_items.append(
+                                {
+                                    "target_session": target.isoformat(),
+                                    "source_symbol": str(row[0]),
+                                    "display_name": row[1],
+                                    "priority_status": row[2] or "UNKNOWN",
+                                    "exclusion_reasons": list(row[3])
+                                    if row[3] is not None
+                                    else [],
+                                    "bucket": row[4],
+                                    "improvement_age": row[5],
+                                    "improvement_age_category": row[6],
+                                    "priority_rank": row[7],
+                                    "raw_close": raw_c,
+                                    "raw_pct_chg": pct,
+                                    "raw_amount": float(row[10])
+                                    if row[10] is not None
+                                    else None,
+                                    "turnover_rate": float(row[11])
+                                    if row[11] is not None
+                                    else None,
+                                    "risk_level": row[12] or "UNKNOWN",
+                                    "d2_state": row[13] or "NO_ACTIVE_EPISODE",
+                                    "primary_scenario": row[14] or "NONE",
+                                    "rps5": float(row[15])
+                                    if row[15] is not None
+                                    else None,
+                                    "rps20": float(row[16])
+                                    if row[16] is not None
+                                    else None,
+                                    "why_now": row[17],
+                                    "waiting_for": row[18],
+                                    "invalid_if": row[19],
+                                }
+                            )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "status": "AVAILABLE",
+                            "target_session": target.isoformat(),
+                            "r04_formal_summary": {
+                                "status": "AVAILABLE",
+                                "session_date": target.isoformat(),
+                                "stock_priority": {
+                                    "status": "AVAILABLE",
+                                    "session_date": target.isoformat(),
+                                    "total": rk_total,
+                                    "page": page_rk,
+                                    "page_size": page_size_rk,
+                                    "items": rk_items,
+                                },
+                            },
+                        },
+                    )
+                    return
                 if values.get("changes_only") == "1":
-                    # A04-4.1 & A05：首页真实变化个股轻量直读快路径（独立去重、不以静态 Priority 补满、跳过 1.7s 全池重投影）
+                    # A04-4.1 & A05：今日真实变化个股轻量直读快路径（独立去重、支持分页与排序状态筛选、不以静态 Priority 补满）
+                    offset_ch = _nonnegative_int(values.get("offset", "0"), "offset")
                     limit_ch = _positive_int(
                         _nonnegative_int(values.get("limit", "30"), "limit", 50),
                         "limit",
                         50,
                     )
+                    priority_status_ch = values.get("priority_status") or None
+                    if priority_status_ch is not None and priority_status_ch not in {
+                        "RANKABLE",
+                        "EXCLUDED",
+                        "UNKNOWN",
+                    }:
+                        raise PreviewHttpError(
+                            400,
+                            "PRIORITY_STATUS_INVALID",
+                            "排序状态筛选须为RANKABLE、EXCLUDED或UNKNOWN",
+                        )
                     from stock_a.storage.postgres import source_raw
 
                     with source_raw._transaction(
@@ -4489,6 +4732,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     "today_changes": {
                                         "status": "NOT_COMPUTED",
                                         "total": 0,
+                                        "offset": offset_ch,
+                                        "limit": limit_ch,
                                         "items": [],
                                     },
                                 },
@@ -4572,44 +4817,88 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 FROM raw_changes
                                 ORDER BY source_symbol ASC, prio ASC, change_type ASC, change_reason ASC
                             ),
-                            tot AS (SELECT count(*)::bigint AS total_cnt FROM dedup)
+                            filtered AS (
+                                SELECT
+                                    d.source_symbol,
+                                    d.prio,
+                                    d.change_type,
+                                    d.change_reason,
+                                    d.waiting_for,
+                                    d.invalid_if,
+                                    p.priority_rank,
+                                    p.priority_status,
+                                    p.bucket
+                                FROM dedup d
+                                LEFT JOIN stock.stock_priority_day_facts p
+                                    ON p.source_symbol = d.source_symbol AND p.target_session = %s
+                                WHERE (%s::text IS NULL OR COALESCE(p.priority_status, 'UNKNOWN') = %s::text)
+                            ),
+                            tot AS (SELECT count(*)::bigint AS total_cnt FROM filtered),
+                            paged AS (
+                                SELECT
+                                    f.source_symbol,
+                                    n.display_name,
+                                    f.change_type,
+                                    f.change_reason,
+                                    f.waiting_for,
+                                    f.invalid_if,
+                                    r.raw_close,
+                                    r.raw_preclose,
+                                    r.raw_amount,
+                                    r.raw_turn_value,
+                                    f.priority_rank,
+                                    f.priority_status,
+                                    COALESCE(d2e.scenario, 'NONE') AS primary_scenario,
+                                    rk.risk_level,
+                                    cs.rps5,
+                                    cs.rps20,
+                                    d2.primary_status,
+                                    row_number() OVER (
+                                        ORDER BY
+                                            f.prio ASC,
+                                            CASE f.priority_status
+                                                WHEN 'RANKABLE' THEN 0
+                                                WHEN 'EXCLUDED' THEN 1
+                                                ELSE 2
+                                            END ASC,
+                                            f.priority_rank ASC NULLS LAST,
+                                            f.source_symbol ASC
+                                    ) AS rn
+                                FROM filtered f
+                                LEFT JOIN stock.source_symbol_display_names n ON n.source_symbol = f.source_symbol
+                                LEFT JOIN stock.source_raw_daily r ON r.source_symbol = f.source_symbol AND r.session_date = %s
+                                LEFT JOIN stock.stock_risk_day_facts rk ON rk.source_symbol = f.source_symbol AND rk.target_session = %s
+                                LEFT JOIN stock.source_cross_section_day_facts cs ON cs.source_symbol = f.source_symbol AND cs.target_session = %s
+                                LEFT JOIN stock.d2_primary_episode_day_facts d2
+                                    ON d2.entity_type = 'STOCK' AND d2.entity_id = f.source_symbol AND d2.session_date = %s
+                                LEFT JOIN stock.d2_episodes d2e
+                                    ON d2e.episode_id = d2.primary_episode_id
+                                ORDER BY rn ASC
+                                LIMIT %s
+                                OFFSET %s
+                            )
                             SELECT
-                                d.source_symbol,
-                                n.display_name,
-                                d.change_type,
-                                d.change_reason,
-                                d.waiting_for,
-                                d.invalid_if,
-                                r.raw_close,
-                                r.raw_preclose,
-                                r.raw_amount,
-                                r.raw_turn_value,
+                                p.source_symbol,
+                                p.display_name,
+                                p.change_type,
+                                p.change_reason,
+                                p.waiting_for,
+                                p.invalid_if,
+                                p.raw_close,
+                                p.raw_preclose,
+                                p.raw_amount,
+                                p.raw_turn_value,
                                 p.priority_rank,
                                 p.priority_status,
-                                p.bucket,
-                                rk.risk_level,
-                                cs.rps5,
-                                cs.rps20,
-                                d2.primary_status,
-                                (SELECT total_cnt FROM tot) AS total_cnt
-                            FROM dedup d
-                            LEFT JOIN stock.source_symbol_display_names n ON n.source_symbol = d.source_symbol
-                            LEFT JOIN stock.source_raw_daily r ON r.source_symbol = d.source_symbol AND r.session_date = %s
-                            LEFT JOIN stock.stock_priority_day_facts p ON p.source_symbol = d.source_symbol AND p.target_session = %s
-                            LEFT JOIN stock.stock_risk_day_facts rk ON rk.source_symbol = d.source_symbol AND rk.target_session = %s
-                            LEFT JOIN stock.source_cross_section_day_facts cs ON cs.source_symbol = d.source_symbol AND cs.target_session = %s
-                            LEFT JOIN stock.d2_primary_episode_day_facts d2
-                                ON d2.entity_type = 'STOCK' AND d2.entity_id = d.source_symbol AND d2.session_date = %s
-                            ORDER BY
-                                d.prio ASC,
-                                CASE p.priority_status
-                                    WHEN 'RANKABLE' THEN 0
-                                    WHEN 'EXCLUDED' THEN 1
-                                    ELSE 2
-                                END ASC,
-                                p.priority_rank ASC NULLS LAST,
-                                d.source_symbol ASC
-                            LIMIT %s
+                                p.primary_scenario,
+                                p.risk_level,
+                                p.rps5,
+                                p.rps20,
+                                p.primary_status,
+                                t.total_cnt
+                            FROM tot t
+                            LEFT JOIN paged p ON TRUE
+                            ORDER BY p.rn ASC NULLS LAST
                             """,
                             (
                                 target,
@@ -4618,17 +4907,22 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 target,
                                 target,
                                 target,
+                                priority_status_ch,
+                                priority_status_ch,
                                 target,
                                 target,
                                 target,
                                 target,
                                 limit_ch,
+                                offset_ch,
                             ),
                         )
                         ch_rows = cur.fetchall()
                         ch_total = int(ch_rows[0][17]) if ch_rows else 0
                         ch_items = []
                         for row in ch_rows:
+                            if row[0] is None:
+                                continue
                             raw_c = float(row[6]) if row[6] is not None else None
                             raw_p = float(row[7]) if row[7] is not None else None
                             pct = (
@@ -4674,9 +4968,11 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             "target_session": target.isoformat(),
                             "today_changes": {
                                 "status": "AVAILABLE"
-                                if ch_items
+                                if ch_total > 0
                                 else "AVAILABLE_ZERO_CHANGES",
                                 "total": ch_total,
+                                "offset": offset_ch,
+                                "limit": limit_ch,
                                 "items": ch_items,
                             },
                         },
@@ -4978,7 +5274,30 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     rk.risk_level,
                                     d2.primary_status,
                                     cs.rps5,
-                                    cs.rps20
+                                    cs.rps20,
+                                    pp.amount_ratio20,
+                                    pp.volume_ratio20,
+                                    rd.why_now,
+                                    rd.waiting_for,
+                                    rd.invalid_if,
+                                    COALESCE(d1c.cnt, 0),
+                                    rk.risk_quality,
+                                    rk.risk_reason,
+                                    rk.lower_bound,
+                                    rk.upper_bound,
+                                    rk.primary_reason,
+                                    rk.confirmed_reasons,
+                                    rk.possible_reasons,
+                                    rk.structure_applicability,
+                                    rk.support_applicability,
+                                    rk.damage_value,
+                                    rk.damage_quality,
+                                    rk.extension_value,
+                                    rk.extension_quality,
+                                    rk.invalidated_value,
+                                    rk.invalidated_quality,
+                                    rk.shallow_breach_value,
+                                    rk.shallow_breach_quality
                                 FROM stock.source_raw_daily r
                                 LEFT JOIN stock.stock_risk_day_facts rk
                                     ON rk.source_symbol = r.source_symbol
@@ -4990,6 +5309,25 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 LEFT JOIN stock.source_cross_section_day_facts cs
                                     ON cs.source_symbol = r.source_symbol
                                    AND cs.target_session = r.session_date
+                                LEFT JOIN stock.source_symbol_price_profiles pp
+                                    ON pp.source_symbol = r.source_symbol
+                                   AND pp.target_session = r.session_date
+                                   AND pp.price_coordinate = 'FORWARD_ADJUSTED'
+                                LEFT JOIN LATERAL (
+                                    SELECT why_now, waiting_for, invalid_if
+                                    FROM stock.stock_radar_day_events e
+                                    WHERE e.source_symbol = r.source_symbol
+                                      AND e.target_session = r.session_date
+                                    ORDER BY e.id DESC
+                                    LIMIT 1
+                                ) rd ON TRUE
+                                LEFT JOIN LATERAL (
+                                    SELECT count(*)::bigint AS cnt
+                                    FROM stock.source_d1_structure_day_facts s1
+                                    WHERE s1.source_symbol = r.source_symbol
+                                      AND s1.target_session = r.session_date
+                                      AND s1.generation_state = 'GENERATED'
+                                ) d1c ON TRUE
                                 WHERE r.session_date = %s
                                   AND r.source_symbol = ANY(%s)
                                 """,
@@ -5027,6 +5365,45 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     else None,
                                     "rps20": float(row[8])
                                     if row[8] is not None
+                                    else None,
+                                    "amount_ratio20": float(row[9])
+                                    if row[9] is not None
+                                    else None,
+                                    "volume_ratio20": float(row[10])
+                                    if row[10] is not None
+                                    else None,
+                                    "why_now": row[11],
+                                    "waiting_for": row[12],
+                                    "invalid_if": row[13],
+                                    "d1_structure_count": int(row[14] or 0),
+                                    "risk_quality": row[15],
+                                    "risk_reason": row[16] or row[19],
+                                    "risk_primary_reason": row[19],
+                                    "risk_detail": {
+                                        "risk_level": row[5] or "UNKNOWN",
+                                        "risk_quality": row[15],
+                                        "risk_reason": row[16],
+                                        "lower_bound": row[17],
+                                        "upper_bound": row[18],
+                                        "primary_reason": row[19],
+                                        "confirmed_reasons": list(row[20])
+                                        if row[20] is not None
+                                        else [],
+                                        "possible_reasons": list(row[21])
+                                        if row[21] is not None
+                                        else [],
+                                        "structure_applicability": row[22],
+                                        "support_applicability": row[23],
+                                        "damage_value": row[24],
+                                        "damage_quality": row[25],
+                                        "extension_value": row[26],
+                                        "extension_quality": row[27],
+                                        "invalidated_value": row[28],
+                                        "invalidated_quality": row[29],
+                                        "shallow_breach_value": row[30],
+                                        "shallow_breach_quality": row[31],
+                                    }
+                                    if row[15] is not None or row[5] is not None
                                     else None,
                                 }
                         for it in sp_items:
@@ -5559,7 +5936,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 rk.risk_level,
                                 cs.rps5,
                                 cs.rps20,
-                                d2.primary_status
+                                d2.primary_status,
+                                rk.risk_quality
                             FROM mem
                             LEFT JOIN stock.source_symbol_display_names n
                                 ON n.source_symbol = mem.source_symbol
@@ -5651,7 +6029,14 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                         else "OUT_OF_SCOPE"
                                     ),
                                     "risk_level": (
-                                        row[8] or "NOT_COMPUTED"
+                                        (
+                                            row[8]
+                                            or (
+                                                "UNKNOWN"
+                                                if row[12] is not None
+                                                else "NOT_COMPUTED"
+                                            )
+                                        )
                                         if eligible
                                         else "OUT_OF_SCOPE"
                                     ),
@@ -8069,10 +8454,34 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         _capture_id(version["raw_source_capture_id"])
                     if version.get("qfq_source_capture_id") is not None:
                         _capture_id(version["qfq_source_capture_id"])
+                d1_history_default = None
+                try:
+                    from stock_a.storage.postgres import source_raw
+
+                    with source_raw._transaction(
+                        self.preview_server.state.config,
+                        write=False,
+                        statement_timeout_ms=3000,
+                    ) as (_conn, cur, _scope):
+                        cur.execute(
+                            """
+                            SELECT d1_history_session_count
+                            FROM stock.source_d1_structure_day_facts
+                            ORDER BY target_session DESC
+                            LIMIT 1
+                            """
+                        )
+                        row_d1 = cur.fetchone()
+                        if row_d1 and row_d1[0] is not None:
+                            d1_history_default = int(row_d1[0])
+                except Exception:
+                    d1_history_default = None
                 self._send_json(
                     200,
                     {
                         "ok": True,
+                        "research_cutoff": self.preview_server.state.research_cutoff.isoformat(),
+                        "d1_history_session_count": d1_history_default,
                         "offset": offset,
                         "limit": limit,
                         "page_count": len(versions),

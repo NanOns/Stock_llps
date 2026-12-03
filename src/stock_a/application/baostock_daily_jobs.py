@@ -1751,3 +1751,293 @@ def run_manual_baostock_daily_capture(
     else:
         outcome["status"] = "COMPLETED"
     return outcome
+
+
+def detect_ex_dividend_symbols_for_session(
+    config: Mapping[str, Any],
+    *,
+    target_session: date,
+    prev_session: date,
+) -> tuple[str, ...]:
+    """基于 PG 已存双坐标事实，筛出当日发生除权除息且前复权历史尚未对齐的股票代码。
+
+    判定口径（纯事实比对，排除新股上市首日与停牌/缺失行）：
+    - 两日均有 OBSERVED 有效 raw_close / qfq_close，且当日有 OBSERVED 有效 raw_preclose / qfq_preclose；
+    - 当日 raw_preclose != 前日 raw_close（存在真实除权除息跳口）或
+      当日 qfq_preclose != 前日 qfq_close（前复权基准未连续）。
+    """
+    from stock_a.storage.postgres import source_raw
+
+    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        cursor.execute(
+            """
+            SELECT d2.source_symbol
+            FROM stock.source_raw_daily d2
+            JOIN stock.source_raw_daily d1
+              ON d1.source_symbol = d2.source_symbol
+             AND d1.session_date = %s
+            WHERE d2.session_date = %s
+              AND d1.bar_status = 'TARGET_PRESENT'
+              AND d2.bar_status = 'TARGET_PRESENT'
+              AND d1.qfq_bar_status = 'TARGET_PRESENT'
+              AND d2.qfq_bar_status = 'TARGET_PRESENT'
+              AND d1.raw_close_quality = 'OBSERVED'
+              AND d2.raw_close_quality = 'OBSERVED'
+              AND d2.raw_preclose_quality = 'OBSERVED'
+              AND d1.qfq_close_quality = 'OBSERVED'
+              AND d2.qfq_close_quality = 'OBSERVED'
+              AND d2.qfq_preclose_quality = 'OBSERVED'
+              AND d1.raw_close > 0
+              AND d2.raw_close > 0
+              AND d2.raw_preclose > 0
+              AND d1.qfq_close > 0
+              AND d2.qfq_close > 0
+              AND d2.qfq_preclose > 0
+              AND (
+                  d2.raw_preclose <> d1.raw_close
+                  OR abs(d2.qfq_preclose - d1.qfq_close) > 0.0001
+              )
+            ORDER BY d2.source_symbol
+            """,
+            (prev_session, target_session),
+        )
+        return tuple(str(row[0]) for row in cursor.fetchall())
+
+
+def backfill_ex_dividend_qfq_history(
+    config: Mapping[str, Any],
+    *,
+    target_session: date,
+    prev_session: date | None,
+    cutoff: date,
+    symbols_override: Sequence[str] | None = None,
+    transport: object | None = None,
+    enforce_quota: bool = True,
+) -> dict[str, Any]:
+    """对当日除权除息的极少数股票自动调用 BaoStock adjustflag=2 重拉窗口期前复权历史并覆盖 PG。
+
+    设计边界：
+    1. 100% 使用 BaoStock adjustflag=2 返回的原值，绝不做任何二次复权计算；
+    2. 仅覆盖这几只除权股的历史 qfq_* 字段与观测时间，严格保留未复权 raw_* 与单日唯一 qfq_source_capture_id；
+    3. 未除权股票零额外外部请求。
+    """
+    from datetime import timezone as _tz
+    from stock_a.sources.baostock.evidence import _UNITS as documented_units
+    from stock_a.storage.postgres import source_raw
+
+    if target_session > cutoff:
+        raise BaoStockDailyJobError(
+            "EX_DIVIDEND_BACKFILL_AFTER_CUTOFF", "除权补拉目标日不得晚于研究截止日"
+        )
+    if symbols_override is not None:
+        target_symbols = tuple(
+            sorted(
+                {
+                    str(s).strip().upper()
+                    for s in symbols_override
+                    if isinstance(s, str) and s.strip()
+                }
+            )
+        )
+    elif prev_session is not None:
+        target_symbols = detect_ex_dividend_symbols_for_session(
+            config, target_session=target_session, prev_session=prev_session
+        )
+    else:
+        target_symbols = ()
+
+    if not target_symbols:
+        return {
+            "status": "NO_EX_DIVIDEND_SYMBOLS",
+            "target_session": target_session.isoformat(),
+            "symbols": [],
+            "updated_rows": 0,
+        }
+
+    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        cursor.execute(
+            """
+            SELECT min(session_date), max(session_date), count(DISTINCT session_date)
+            FROM stock.source_raw_daily
+            WHERE session_date <= %s
+              AND source_symbol = ANY(%s)
+            """,
+            (target_session, list(target_symbols)),
+        )
+        row_bounds = cursor.fetchone()
+        history_start = (
+            row_bounds[0] if row_bounds and row_bounds[0] else target_session
+        )
+        history_session_count = max(
+            1, int(row_bounds[2]) if row_bounds and row_bounds[2] else 1
+        )
+
+    source_policy = config.get("source_policy", {})
+    primary = (
+        source_policy.get("baostock_primary")
+        if isinstance(source_policy, Mapping)
+        else None
+    )
+    budget = primary.get("request_budget") if isinstance(primary, Mapping) else {}
+    timeout_seconds = float(budget.get("query_timeout_seconds", 30.0))
+    max_api_calls = int(budget.get("max_api_calls_per_batch", 100))
+
+    raw_codes = target_symbols
+    query_started_at = datetime.now(_tz.utc)
+    response = query_daily_range_rows(
+        raw_codes,
+        history_start.isoformat(),
+        target_session.isoformat(),
+        timeout_seconds=timeout_seconds,
+        max_rows_per_symbol=_MAX_RAW_SOURCE_ROWS_PER_SYMBOL,
+        adjustflag="2",
+        max_api_calls=max(max_api_calls, len(raw_codes)),
+        target_session_count=history_session_count,
+        transport=transport,
+        config=config,
+        enforce_quota=enforce_quota,
+        bypass_cache=True,
+        observation_context=target_session.isoformat(),
+    )
+    query_completed_at = datetime.now(_tz.utc)
+
+    from decimal import Decimal
+    from fractions import Fraction
+
+    def _to_pg_numeric(field: FieldValue) -> Decimal | None:
+        if field.quality != "OBSERVED" or field.value is None:
+            return None
+        val = field.value
+        if isinstance(val, Decimal):
+            return val
+        if isinstance(val, Fraction):
+            return (Decimal(val.numerator) / Decimal(val.denominator)).normalize()
+        return Decimal(str(val))
+
+    results_by_code = response.get("responses", {})
+    update_params: list[tuple[Any, ...]] = []
+    per_symbol_counts: dict[str, int] = {}
+    for raw_code, sym in zip(raw_codes, target_symbols, strict=True):
+        entry = results_by_code.get(raw_code)
+        if (
+            not isinstance(entry, Mapping)
+            or entry.get("status") != "RESPONSE_RECEIVED"
+            or str(entry.get("query_error_code", "")) != "0"
+        ):
+            raise BaoStockDailyJobError(
+                "EX_DIVIDEND_QFQ_FETCH_FAILED",
+                f"除权股 {sym} 历史前复权补拉失败：{entry}",
+            )
+        returned_fields = tuple(
+            entry.get("response_fields") or entry.get("fields") or ()
+        )
+        rows = entry.get("rows") or ()
+        sym_count = 0
+        for raw_row in rows:
+            obs = normalize_daily_row(
+                raw_row,
+                returned_fields,
+                _FIELD_MAP,
+                documented_units,
+                adjustflag="2",
+            )
+            if obs.session_date < history_start or obs.session_date > target_session:
+                continue
+            price_qual = (
+                "OBSERVED"
+                if all(
+                    f.quality == "OBSERVED"
+                    for f in (obs.open, obs.high, obs.low, obs.close)
+                )
+                else "UNKNOWN"
+            )
+            price_reason = (
+                None
+                if price_qual == "OBSERVED"
+                else next(
+                    (
+                        f.reason
+                        for f in (obs.open, obs.high, obs.low, obs.close)
+                        if f.quality != "OBSERVED"
+                    ),
+                    "QFQ_PRICE_UNKNOWN",
+                )
+            )
+            update_params.append(
+                (
+                    _to_pg_numeric(obs.open),
+                    obs.open.quality,
+                    obs.open.reason,
+                    _to_pg_numeric(obs.high),
+                    obs.high.quality,
+                    obs.high.reason,
+                    _to_pg_numeric(obs.low),
+                    obs.low.quality,
+                    obs.low.reason,
+                    _to_pg_numeric(obs.close),
+                    obs.close.quality,
+                    obs.close.reason,
+                    _to_pg_numeric(obs.preclose),
+                    obs.preclose.quality,
+                    obs.preclose.reason,
+                    price_qual,
+                    price_reason,
+                    query_started_at,
+                    query_completed_at,
+                    sym,
+                    obs.session_date,
+                )
+            )
+            sym_count += 1
+        per_symbol_counts[sym] = sym_count
+
+    updated_rows = 0
+    if update_params:
+        with source_raw._transaction(
+            config, write=True, statement_timeout_ms=30000
+        ) as (_conn, cursor, _scope):
+            cursor.executemany(
+                """
+                UPDATE stock.source_raw_daily
+                SET qfq_open = %s,
+                    qfq_open_quality = %s,
+                    qfq_open_reason = %s,
+                    qfq_high = %s,
+                    qfq_high_quality = %s,
+                    qfq_high_reason = %s,
+                    qfq_low = %s,
+                    qfq_low_quality = %s,
+                    qfq_low_reason = %s,
+                    qfq_close = %s,
+                    qfq_close_quality = %s,
+                    qfq_close_reason = %s,
+                    qfq_preclose = %s,
+                    qfq_preclose_quality = %s,
+                    qfq_preclose_reason = %s,
+                    qfq_price_quality = %s,
+                    qfq_price_reason = %s,
+                    qfq_observed_started_at = %s,
+                    qfq_observed_completed_at = %s
+                WHERE source_symbol = %s
+                  AND session_date = %s
+                """,
+                update_params,
+            )
+            updated_rows = len(update_params)
+
+    return {
+        "status": "BACKFILLED",
+        "target_session": target_session.isoformat(),
+        "history_start": history_start.isoformat(),
+        "symbols": list(target_symbols),
+        "per_symbol_rows": per_symbol_counts,
+        "updated_rows": updated_rows,
+    }
