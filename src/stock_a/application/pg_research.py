@@ -166,6 +166,8 @@ def read_source_version_context(
         qfq_capture_id = (
             int(qfq["source_capture_id"]) if _version_has_valid_capture(qfq) else None
         )
+        allowed_row_captures = selected_caps
+        roster_capture_ids = sorted(selected_caps)
     else:
         if raw is None or qfq is None:
             raise PgResearchBindingError(
@@ -195,22 +197,40 @@ def read_source_version_context(
             and capture_id not in _version_capture_set(raw)
             else raw
         )
+        allowed_row_captures = valid_capture_ids
+        roster_capture_ids = sorted(valid_capture_ids)
     roster = None
-    if capture_id is not None:
+    loaded_rosters: list[Mapping[str, Any]] = []
+    rosters_complete = bool(roster_capture_ids)
+    for roster_cid in roster_capture_ids:
+        item_roster = None
         try:
-            roster = read_baostock_capture_roster(
+            item_roster = read_baostock_capture_roster(
                 config,
-                source_capture_id=int(capture_id),
+                source_capture_id=int(roster_cid),
                 cutoff=cutoff,
             )
         except BaoStockPriceFactsError as error:
             if not coordinate_scoped:
                 raise PgResearchBindingError(error.code, str(error)) from error
-    if not coordinate_scoped and (
-        not isinstance(roster, Mapping)
-        or roster.get("status") != "AVAILABLE"
-        or roster.get("source_capture_id") != capture_id
-    ):
+            rosters_complete = False
+            continue
+        if (
+            not isinstance(item_roster, Mapping)
+            or item_roster.get("status") != "AVAILABLE"
+            or item_roster.get("source_capture_id") != roster_cid
+        ):
+            if not coordinate_scoped:
+                raise PgResearchBindingError(
+                    "PG_RESEARCH_CAPTURE_CLOCK_UNAVAILABLE",
+                    "BaoStock capture roster缺少已存的真实read_started_at/validated_at。",
+                )
+            rosters_complete = False
+            continue
+        loaded_rosters.append(item_roster)
+        if roster_cid == capture_id:
+            roster = item_roster
+    if not coordinate_scoped and roster is None:
         raise PgResearchBindingError(
             "PG_RESEARCH_CAPTURE_CLOCK_UNAVAILABLE",
             "BaoStock capture roster缺少已存的真实read_started_at/validated_at。",
@@ -231,11 +251,6 @@ def read_source_version_context(
             "目标日RAW行数与BaoStock捕获目录不一致。",
         )
     if target_raw_rows and capture_id is not None:
-        allowed_row_captures = (
-            {capture_id}
-            if coordinate_scoped
-            else {cid for cid in (raw_capture_id, qfq_capture_id) if cid is not None}
-        )
         target_rows = [
             row
             for row in target_raw_rows
@@ -252,20 +267,23 @@ def read_source_version_context(
     from stock_a.sources.baostock.identity import eligible_research_board
 
     target_iso = target_session.isoformat()
-    research_expected_rows = (
-        sum(
-            1
-            for item in roster.get("symbols", [])
-            if eligible_research_board(item.get("source_symbol")) is not None
+    if rosters_complete and loaded_rosters:
+        research_expected_symbols = {
+            str(item["source_symbol"])
+            for item_roster in loaded_rosters
+            for item in item_roster.get("symbols", [])
+            if isinstance(item, Mapping)
+            and isinstance(item.get("source_symbol"), str)
+            and eligible_research_board(item.get("source_symbol")) is not None
             and item.get("eligible_start_session")
             and item.get("eligible_end_session")
             and item["eligible_start_session"]
             <= target_iso
             <= item["eligible_end_session"]
-        )
-        if roster is not None
-        else None
-    )
+        }
+        research_expected_rows: int | None = len(research_expected_symbols)
+    else:
+        research_expected_rows = None
     complete = (
         selected.get("coverage_status") == "COMPLETE"
         if coordinate_scoped and selected is not None

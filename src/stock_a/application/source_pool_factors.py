@@ -224,27 +224,14 @@ def read_source_pool_rps(
         raise ValueError("RPS历史行数与PG分页分母不一致")
 
     coords_by_symbol: dict[str, dict[date, str]] = {}
-    target_coordinates: dict[str, PriceCoordinate] = {}
     for symbol in all_symbols:
         symbol_rows = {
             day: history_rows[(symbol, day)]
             for day in sessions
             if (symbol, day) in history_rows
         }
-        symbol_coords = _resolve_qfq_coordinates(symbol, sessions, symbol_rows)
-        coords_by_symbol[symbol] = symbol_coords
-        target_cap = _resolve_qfq_row_capture_id(symbol_rows.get(target_session))
-        if target_cap is None:
-            for day in reversed(sessions):
-                cap = _resolve_qfq_row_capture_id(symbol_rows.get(day))
-                if cap is not None:
-                    target_cap = cap
-                    break
-        target_coordinates[symbol] = PriceCoordinate(
-            symbol,
-            target_session,
-            symbol_coords[target_session],
-            str(target_cap) if target_cap is not None else "UNKNOWN",
+        coords_by_symbol[symbol] = _resolve_qfq_coordinates(
+            symbol, sessions, symbol_rows
         )
 
     ranked: dict[str, dict[str, FieldValue]] = {}
@@ -258,8 +245,22 @@ def read_source_pool_rps(
         )
         histories: dict[str, tuple[CoreObservation, ...]] = {}
         window_statuses: dict[str, tuple[str, ...]] = {}
+        endpoint_coordinates: dict[str, PriceCoordinate] = {}
         for symbol in members:
             symbol_coords = coords_by_symbol[symbol]
+            endpoint_cap = _resolve_qfq_row_capture_id(history_rows.get((symbol, end)))
+            if endpoint_cap is None:
+                for day in reversed(endpoint_window):
+                    cap = _resolve_qfq_row_capture_id(history_rows.get((symbol, day)))
+                    if cap is not None:
+                        endpoint_cap = cap
+                        break
+            endpoint_coordinates[symbol] = PriceCoordinate(
+                symbol,
+                target_session,
+                symbol_coords[end],
+                str(endpoint_cap) if endpoint_cap is not None else "UNKNOWN",
+            )
             observations = tuple(
                 _core_observation_from_pg_price_row(
                     row,
@@ -301,14 +302,14 @@ def read_source_pool_rps(
                 producer_version="CORE_QFQ_SOURCE_RPS_R2",
                 universe_members=members,
                 returns=period_returns,
-                coordinates={symbol: target_coordinates[symbol] for symbol in members},
+                coordinates=endpoint_coordinates,
                 window_statuses=period_statuses,
             )
             ranked[key] = rank_return_endpoint(
                 endpoint,
                 target_date=target_session,
                 calendar=calendar,
-                target_coordinates=target_coordinates,
+                target_coordinates=endpoint_coordinates,
             )
             known = sum(
                 value.quality == "OBSERVED" for value in period_returns.values()
@@ -320,19 +321,27 @@ def read_source_pool_rps(
                 "session": end.isoformat(),
             }
 
+    prior_end = sessions[-4]
     facts: dict[str, dict[str, FieldValue]] = {}
     for symbol in endpoint_members[0]:
         fact: dict[str, FieldValue] = {}
+        shared_endpoint_coordinate = (
+            coords_by_symbol[symbol][prior_end]
+            == coords_by_symbol[symbol][target_session]
+        )
         for period in (5, 20):
             current = ranked[f"rps{period}_0"][symbol]
             previous = ranked[f"rps{period}_3"].get(
                 symbol, unknown("PRIOR_SOURCE_POOL_MEMBER_MISSING")
             )
-            delta = (
-                FieldValue(current.value - previous.value)
-                if current.quality == previous.quality == "OBSERVED"
-                else unknown(current.reason or previous.reason or "RPS_UNKNOWN")
-            )
+            if current.quality == previous.quality == "OBSERVED":
+                delta = (
+                    FieldValue(current.value - previous.value)
+                    if shared_endpoint_coordinate
+                    else unknown("HISTORICAL_ENDPOINT_COORDINATE_MISMATCH")
+                )
+            else:
+                delta = unknown(current.reason or previous.reason or "RPS_UNKNOWN")
             fact[f"rps{period}"] = current
             fact[f"rps{period}_delta3_pp"] = delta
         facts[symbol] = fact
