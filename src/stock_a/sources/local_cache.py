@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import gzip
 import io
 import json
@@ -788,6 +789,337 @@ def _validate_baostock_daily_payload(
     }
 
 
+def _parse_positive_decimal(raw: Any) -> Decimal | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        val = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return None
+    if not val.is_finite() or val <= 0:
+        return None
+    return val
+
+
+def _resolve_target_dates(
+    req_start: str,
+    req_end: str,
+    required_sessions: Sequence[date] | None = None,
+) -> list[date]:
+    req_s = _validate_iso_date(req_start)
+    req_e = _validate_iso_date(req_end)
+    if req_e < req_s:
+        return []
+    if required_sessions:
+        filtered = sorted(
+            {
+                d
+                for d in required_sessions
+                if isinstance(d, date) and req_s <= d <= req_e
+            }
+        )
+        if filtered:
+            return filtered
+    days: list[date] = []
+    cur = req_s
+    while cur <= req_e:
+        days.append(cur)
+        cur += timedelta(days=1)
+    return days
+
+
+def merge_baostock_daily_responses(
+    segments: Sequence[Mapping[str, Any]],
+    *,
+    symbol: str,
+    req_start: str,
+    req_end: str,
+    adjustflag: str,
+    required_fields: Sequence[str],
+) -> dict[str, Any] | None:
+    """安全合并多个已校验的 BaoStock 单证券日线片段；重叠日期值不一致直接拒绝。"""
+    if not segments:
+        return None
+    req_s = _validate_iso_date(req_start)
+    req_e = _validate_iso_date(req_end)
+    expected_coord = "RAW_UNADJUSTED" if adjustflag == "3" else "FORWARD_ADJUSTED"
+    expected_source_code = f"{symbol[:2].lower()}.{symbol[3:]}"
+
+    common_fields: list[str] | None = None
+    started_clocks: list[str] = []
+    completed_clocks: list[str] = []
+    sdk_version: Any = None
+    query_error_message = ""
+    capture_clock_role = "CAPTURED_AT_THIS_QUERY_NOT_HISTORICAL_FIRST_AVAILABLE"
+
+    for seg in segments:
+        if (
+            not isinstance(seg, Mapping)
+            or seg.get("complete") is not True
+            or seg.get("status") != "RESPONSE_RECEIVED"
+            or str(seg.get("query_error_code") or "") != "0"
+            or seg.get("adjustflag") != adjustflag
+            or seg.get("coordinate") != expected_coord
+        ):
+            return None
+        s_start = seg.get("request_started_at")
+        s_comp = seg.get("request_completed_at")
+        if not _is_valid_tz_iso(s_start) or not _is_valid_tz_iso(s_comp):
+            return None
+        started_clocks.append(str(s_start))
+        completed_clocks.append(str(s_comp))
+        if sdk_version is None and seg.get("sdk_version"):
+            sdk_version = seg.get("sdk_version")
+        if not query_error_message and seg.get("query_error_message"):
+            query_error_message = str(seg.get("query_error_message"))
+        if seg.get("capture_clock_role"):
+            capture_clock_role = str(seg.get("capture_clock_role"))
+        fields = seg.get("response_fields")
+        if (
+            not isinstance(fields, list)
+            or not fields
+            or any(not isinstance(f, str) for f in fields)
+            or len(fields) != len(set(fields))
+            or not set(required_fields).issubset(fields)
+        ):
+            return None
+        if common_fields is None:
+            common_fields = list(fields)
+        else:
+            field_set = set(fields)
+            common_fields = [f for f in common_fields if f in field_set]
+            if not set(required_fields).issubset(common_fields):
+                return None
+
+    assert common_fields is not None
+    rows_by_date: dict[str, dict[str, str]] = {}
+    row_values_by_date: dict[str, list[str]] = {}
+    row_completed_at_by_date: dict[str, str] = {}
+
+    for seg in segments:
+        seg_rows = seg.get("rows")
+        if not isinstance(seg_rows, list):
+            return None
+        seg_comp = str(seg["request_completed_at"])
+        for row in seg_rows:
+            if not isinstance(row, Mapping):
+                return None
+            row_date = row.get("date", "")
+            try:
+                parsed_d = _validate_iso_date(str(row_date))
+            except SourceCacheError:
+                return None
+            if (
+                str(row.get("code", "")).lower() != expected_source_code
+                or str(row.get("adjustflag", "")) != adjustflag
+            ):
+                return None
+            if not (req_s <= parsed_d <= req_e):
+                continue
+            norm_values: list[str] = []
+            norm_row: dict[str, str] = {}
+            for f in common_fields:
+                cell = row.get(f)
+                if not isinstance(cell, str):
+                    return None
+                norm_values.append(cell)
+                norm_row[f] = cell
+            prev_row = rows_by_date.get(str(row_date))
+            if prev_row is not None:
+                if prev_row != norm_row:
+                    return None
+                continue
+            rows_by_date[str(row_date)] = norm_row
+            row_values_by_date[str(row_date)] = norm_values
+            row_completed_at_by_date[str(row_date)] = seg_comp
+
+    ordered_dates = sorted(rows_by_date.keys())
+    merged_rows = [rows_by_date[d] for d in ordered_dates]
+    merged_raw_values = [row_values_by_date[d] for d in ordered_dates]
+    return {
+        "status": "RESPONSE_RECEIVED",
+        "query_error_code": "0",
+        "query_error_message": query_error_message,
+        "response_fields": list(common_fields),
+        "raw_response_fields": list(common_fields),
+        "rows_seen": len(merged_raw_values),
+        "rows": merged_rows,
+        "raw_row_values": merged_raw_values,
+        "complete": True,
+        "adjustflag": adjustflag,
+        "coordinate": expected_coord,
+        "request_started_at": min(started_clocks),
+        "request_completed_at": max(completed_clocks),
+        "row_completed_at_by_date": row_completed_at_by_date,
+        "capture_clock_role": capture_clock_role,
+        "local_error": None,
+        "sdk_version": sdk_version,
+        "from_local_cache": all(bool(seg.get("from_local_cache")) for seg in segments),
+        "cache_sliced": True,
+        "cache_merged_segments": len(segments),
+    }
+
+
+def verify_qfq_tail_continuity(
+    *,
+    prefix_response: Mapping[str, Any],
+    tail_response: Mapping[str, Any],
+    tolerance: Decimal = Decimal("0.0001"),
+) -> tuple[bool, str]:
+    """严格核验 QFQ 历史前缀与新尾部缺口响应在拼接边界无除权换基。"""
+    prefix_rows = [
+        r
+        for r in (prefix_response.get("rows") or ())
+        if isinstance(r, Mapping) and isinstance(r.get("date"), str)
+    ]
+    tail_rows = [
+        r
+        for r in (tail_response.get("rows") or ())
+        if isinstance(r, Mapping) and isinstance(r.get("date"), str)
+    ]
+    if not prefix_rows:
+        return False, "PREFIX_NO_BAR_CANNOT_VERIFY_CONTINUITY"
+    if not tail_rows:
+        return False, "TAIL_NO_BAR_CANNOT_VERIFY_CONTINUITY"
+    prefix_rows.sort(key=lambda r: str(r["date"]))
+    tail_rows.sort(key=lambda r: str(r["date"]))
+    prev_bar = prefix_rows[-1]
+    next_bar = tail_rows[0]
+    if str(next_bar["date"]) <= str(prev_bar["date"]):
+        return False, "TAIL_DATE_NOT_AFTER_PREFIX"
+    prev_close = _parse_positive_decimal(prev_bar.get("close"))
+    next_preclose = _parse_positive_decimal(next_bar.get("preclose"))
+    if prev_close is None or next_preclose is None:
+        return False, "MISSING_OR_NON_POSITIVE_CLOSE_OR_PRECLOSE"
+    if abs(next_preclose - prev_close) > tolerance:
+        return False, "EX_DIVIDEND_REBASE_DETECTED"
+    return True, "CONTINUOUS_NO_REBASE"
+
+
+def _scan_valid_baostock_daily_segments(
+    root: Path,
+    *,
+    symbol: str,
+    adjustflag: str,
+    required_fields: Sequence[str],
+    target_dates: Sequence[date],
+    observation_context: str | None,
+    allow_older_qfq_obs: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
+    """扫描并校验单证券全部与目标日期有交集的合法日线缓存片段。"""
+    base_dir = _baostock_daily_dir(root, adjustflag)
+    if not base_dir.is_dir() or not target_dates:
+        return [], False
+    sym_tok = _safe_symbol_token(symbol)
+    target_set = set(target_dates)
+    req_s = target_dates[0]
+    req_e = target_dates[-1]
+    pattern = (
+        f"{sym_tok}_*_obs{observation_context}.json.gz"
+        if adjustflag == "2" and not allow_older_qfq_obs
+        else f"{sym_tok}_*.json.gz"
+    )
+    candidates: list[tuple[str, int, date, date, Path]] = []
+    for fp in base_dir.glob(pattern):
+        if not fp.is_file() or not fp.name.endswith(".json.gz"):
+            continue
+        stem = fp.name[:-8]
+        parts = stem.split("_")
+        if len(parts) < 4:
+            continue
+        try:
+            cs = _validate_iso_date(parts[2])
+            ce = _validate_iso_date(parts[3])
+        except SourceCacheError:
+            continue
+        if ce < req_s or cs > req_e:
+            continue
+        file_obs = ""
+        if adjustflag == "2":
+            if len(parts) < 5 or not parts[4].startswith("obs"):
+                continue
+            file_obs = parts[4][3:]
+            if not _OBS_CTX_RE.fullmatch(file_obs):
+                continue
+            if not allow_older_qfq_obs and file_obs != observation_context:
+                continue
+            if (
+                allow_older_qfq_obs
+                and observation_context
+                and file_obs > observation_context
+            ):
+                continue
+        candidates.append((file_obs, (ce - cs).days, cs, ce, fp))
+
+    # 优先观察上下文最新、覆盖跨度更长的文件
+    candidates.sort(key=lambda item: (item[0], item[1], item[3]), reverse=True)
+    saw_corrupt = False
+    valid_segments: list[dict[str, Any]] = []
+    for file_obs, _span, cs, ce, fp in candidates:
+        covered = {d for d in target_set if cs <= d <= ce}
+        if not covered:
+            continue
+        payload = _read_json_gz(fp)
+        if payload is None:
+            saw_corrupt = True
+            continue
+        validated = _validate_baostock_daily_payload(
+            payload,
+            symbol=symbol,
+            req_start=cs.isoformat(),
+            req_end=ce.isoformat(),
+            adjustflag=adjustflag,
+            required_fields=required_fields,
+            observation_context=file_obs if adjustflag == "2" else None,
+        )
+        if validated is None:
+            saw_corrupt = True
+            continue
+        valid_segments.append(
+            {
+                "start_date": cs,
+                "end_date": ce,
+                "covered_dates": covered,
+                "observation_context": file_obs if adjustflag == "2" else None,
+                "response": validated,
+            }
+        )
+    return valid_segments, saw_corrupt
+
+
+def _greedy_select_covering_segments(
+    segments: Sequence[Mapping[str, Any]],
+    target_dates: Sequence[date],
+) -> tuple[list[dict[str, Any]], set[date]]:
+    """贪心挑选覆盖目标日期最多的合法片段集合。"""
+    uncovered = set(target_dates)
+    chosen: list[dict[str, Any]] = []
+    remaining = list(segments)
+    while uncovered and remaining:
+        best_idx = -1
+        best_gain = 0
+        best_key: tuple[str, int] = ("", -1)
+        for idx, seg in enumerate(remaining):
+            gain = len(seg["covered_dates"] & uncovered)
+            if gain <= 0:
+                continue
+            rank = (str(seg.get("observation_context") or ""), gain)
+            if gain > best_gain or (gain == best_gain and rank > best_key):
+                best_idx = idx
+                best_gain = gain
+                best_key = rank
+        if best_idx < 0:
+            break
+        picked = remaining.pop(best_idx)
+        chosen.append(dict(picked))
+        uncovered -= picked["covered_dates"]
+    chosen.sort(key=lambda item: (item["start_date"], item["end_date"]))
+    return chosen, uncovered
+
+
 def read_baostock_daily_cache(
     config: Mapping[str, Any] | None,
     *,
@@ -798,8 +1130,9 @@ def read_baostock_daily_cache(
     required_fields: Sequence[str],
     observation_context: str | None = None,
     response_valid: Callable[[Mapping[str, Any]], bool] | None = None,
+    required_sessions: Sequence[date] | None = None,
 ) -> dict[str, Any] | None:
-    """读取并重验 BaoStock 单证券日线本地缓存；支持 RAW 覆盖窗口安全切片与 QFQ 同观察上下文命中。"""
+    """读取并重验 BaoStock 单证券日线本地缓存；支持单文件覆盖切片与同坐标多段无缝拼接。"""
     root = resolve_active_cache_root(config, create_if_missing=False)
     if root is None:
         return None
@@ -885,10 +1218,165 @@ def read_baostock_daily_cache(
                 return validated
             saw_corrupt = True
 
+        # 多段无缝拼接命中：RAW3 跨全部合法片段；QFQ2 严格仅限同一 observation_context
+        target_dates = _resolve_target_dates(start_date, end_date, required_sessions)
+        if len(target_dates) >= 2:
+            valid_segments, seg_corrupt = _scan_valid_baostock_daily_segments(
+                root,
+                symbol=symbol,
+                adjustflag=adjustflag,
+                required_fields=required_fields,
+                target_dates=target_dates,
+                observation_context=obs_ctx,
+                allow_older_qfq_obs=False,
+            )
+            saw_corrupt = saw_corrupt or seg_corrupt
+            if len(valid_segments) >= 2:
+                chosen, uncovered = _greedy_select_covering_segments(
+                    valid_segments, target_dates
+                )
+                if not uncovered and chosen:
+                    merged = merge_baostock_daily_responses(
+                        [item["response"] for item in chosen],
+                        symbol=symbol,
+                        req_start=start_date,
+                        req_end=end_date,
+                        adjustflag=adjustflag,
+                        required_fields=required_fields,
+                    )
+                    if merged is not None and (
+                        response_valid is None or response_valid(merged)
+                    ):
+                        _track_inc("cache_hits", 1)
+                        return merged
+
     if saw_corrupt:
         _track_inc("cache_corrupt", 1)
     _track_inc("cache_misses", 1)
     return None
+
+
+def plan_baostock_daily_cache_gap_fill(
+    config: Mapping[str, Any] | None,
+    *,
+    symbol: str,
+    start_date: str,
+    end_date: str,
+    adjustflag: str,
+    required_fields: Sequence[str],
+    observation_context: str | None = None,
+    required_sessions: Sequence[date] | None = None,
+) -> dict[str, Any] | None:
+    """为未完全命中的单证券规划局部缺口补拉方案。
+
+    - RAW3：复用所有合法已缓存片段，仅向网络请求最小连续缺口子区间；
+    - QFQ2：仅当存在无缝覆盖前缀的旧 obs 历史缓存且缺口全部严格位于尾部时，
+      规划只网拉尾部缺口并核验无除权连续性（检测到除权或无法证实时由调用方回退全段重拉）。
+    """
+    root = resolve_active_cache_root(config, create_if_missing=False)
+    if root is None:
+        return None
+    target_dates = _resolve_target_dates(start_date, end_date, required_sessions)
+    if len(target_dates) < 2:
+        return None
+    obs_ctx = (
+        observation_context or current_observation_date_str(config)
+        if adjustflag == "2"
+        else None
+    )
+    valid_segments, _saw_corrupt = _scan_valid_baostock_daily_segments(
+        root,
+        symbol=symbol,
+        adjustflag=adjustflag,
+        required_fields=required_fields,
+        target_dates=target_dates,
+        observation_context=obs_ctx,
+        allow_older_qfq_obs=(adjustflag == "2"),
+    )
+    if not valid_segments:
+        return None
+
+    chosen, uncovered = _greedy_select_covering_segments(valid_segments, target_dates)
+    if not chosen or not uncovered or len(uncovered) >= len(target_dates):
+        return None
+    missing_sorted = sorted(uncovered)
+    gap_start = missing_sorted[0]
+    gap_end = missing_sorted[-1]
+    gap_sessions = [d for d in target_dates if gap_start <= d <= gap_end]
+    if not gap_sessions or len(gap_sessions) >= len(target_dates):
+        return None
+
+    if adjustflag == "3":
+        # 先验证所选缓存片段自身重叠一致
+        merged_cached = merge_baostock_daily_responses(
+            [item["response"] for item in chosen],
+            symbol=symbol,
+            req_start=start_date,
+            req_end=end_date,
+            adjustflag="3",
+            required_fields=required_fields,
+        )
+        if merged_cached is None:
+            return None
+        return {
+            "mode": "RAW_GAP_FILL",
+            "cached_segments": [item["response"] for item in chosen],
+            "gap_start": gap_start.isoformat(),
+            "gap_end": gap_end.isoformat(),
+            "gap_session_count": len(gap_sessions),
+        }
+
+    # QFQ2：严格要求缺失日期全部严格晚于已覆盖最大日期（纯尾部缺口），且历史前缀段间无除权断点
+    covered_dates = sorted(set(target_dates) - uncovered)
+    if not covered_dates or missing_sorted[0] <= covered_dates[-1]:
+        return None
+
+    # 若历史前缀由多个不同 obs 片段组成，必须逐段核验边界无除权换基
+    prefix_responses = [item["response"] for item in chosen]
+    merged_prefix = prefix_responses[0]
+    for idx in range(1, len(prefix_responses)):
+        prev_seg = chosen[idx - 1]
+        curr_seg = chosen[idx]
+        if prev_seg.get("observation_context") != curr_seg.get("observation_context"):
+            ok, _reason = verify_qfq_tail_continuity(
+                prefix_response=merged_prefix,
+                tail_response=curr_seg["response"],
+            )
+            if not ok:
+                return None
+        next_merged = merge_baostock_daily_responses(
+            [merged_prefix, curr_seg["response"]],
+            symbol=symbol,
+            req_start=start_date,
+            req_end=covered_dates[-1].isoformat(),
+            adjustflag="2",
+            required_fields=required_fields,
+        )
+        if next_merged is None:
+            return None
+        merged_prefix = next_merged
+
+    if len(prefix_responses) == 1:
+        merged_prefix = merge_baostock_daily_responses(
+            [prefix_responses[0]],
+            symbol=symbol,
+            req_start=start_date,
+            req_end=covered_dates[-1].isoformat(),
+            adjustflag="2",
+            required_fields=required_fields,
+        )
+        if merged_prefix is None:
+            return None
+
+    if not merged_prefix.get("rows"):
+        return None
+    return {
+        "mode": "QFQ_TAIL_GAP_VERIFY",
+        "cached_prefix": merged_prefix,
+        "gap_start": gap_start.isoformat(),
+        "gap_end": gap_end.isoformat(),
+        "gap_session_count": len(gap_sessions),
+    }
 
 
 def write_baostock_daily_cache(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, timezone
 import importlib
 from importlib import metadata
@@ -1725,8 +1725,9 @@ def query_daily_range_rows(
     bypass_cache: bool = False,
     observation_context: str | None = None,
     cache_response_valid: Callable[[str, Mapping[str, Any]], bool] | None = None,
+    required_sessions: Sequence[date] | None = None,
 ) -> dict[str, Any]:
-    """按显式范围和坐标查询；缓存命中在登录与配额预扣前确定，仅MISS经全局串行锁与日配额护栏。"""
+    """按显式范围和坐标查询；缓存命中在登录与配额预扣前确定，支持分段缺口补拉与QFQ连续性核验。"""
     from stock_a.sources import local_cache
 
     norm_adjustflag = _validate_adjustflag(adjustflag)
@@ -1740,6 +1741,41 @@ def query_daily_range_rows(
         or len(set(symbols)) != len(symbols)
     ):
         raise ContractError("BaoStock日线范围查询必须显式提供不重复沪深/北交所代码")
+
+    def _issue_verified_captures_for_response(
+        sym: str, resp: Mapping[str, Any]
+    ) -> list[dict[str, str]] | None:
+        if transport is not None:
+            return []
+        issued: list[dict[str, str]] = []
+        row_clocks = resp.get("row_completed_at_by_date")
+        default_clock = resp.get("request_completed_at")
+        for row in resp.get("rows", ()):
+            row_clock = (
+                row_clocks.get(row["date"], default_clock)
+                if isinstance(row_clocks, Mapping)
+                else default_clock
+            )
+            cap = _issue_verified_daily_row_capture(
+                symbol=sym,
+                start_session=start_date,
+                end_session=end_date,
+                fields=tuple(resp["response_fields"]),
+                row=row,
+                captured_at=row_clock,
+                adjustflag=norm_adjustflag,
+                injected_transport=transport is not None,
+            )
+            if cap is None:
+                return None
+            issued.append(
+                {
+                    "date": row["date"],
+                    "code": row["code"],
+                    "verified_source_capture_id": cap.capture_id,
+                }
+            )
+        return issued
 
     cached_responses: dict[str, dict[str, Any]] = {}
     cached_verified: dict[str, list[dict[str, str]]] = {}
@@ -1760,32 +1796,11 @@ def query_daily_range_rows(
                     if cache_response_valid is not None
                     else None
                 ),
+                required_sessions=required_sessions,
             )
             if hit is not None:
-                issued: list[dict[str, str]] = []
-                valid_issue = True
-                for row in hit.get("rows", ()):
-                    cap = _issue_verified_daily_row_capture(
-                        symbol=sym,
-                        start_session=start_date,
-                        end_session=end_date,
-                        fields=tuple(hit["response_fields"]),
-                        row=row,
-                        captured_at=hit["request_completed_at"],
-                        adjustflag=norm_adjustflag,
-                        injected_transport=transport is not None,
-                    )
-                    if cap is None:
-                        valid_issue = False
-                        break
-                    issued.append(
-                        {
-                            "date": row["date"],
-                            "code": row["code"],
-                            "verified_source_capture_id": cap.capture_id,
-                        }
-                    )
-                if valid_issue:
+                issued = _issue_verified_captures_for_response(sym, hit)
+                if issued is not None:
                     cached_responses[sym] = hit
                     cached_verified[sym] = issued
                     continue
@@ -1840,79 +1855,308 @@ def query_daily_range_rows(
             "source_network_called": False,
             "cache_hits": len(symbols),
             "cache_misses": 0,
+            "qfq_rebase_refetch_calls": 0,
+            "cache_gap_filled_symbols": [],
             "error_type": None,
             "reason": f"BaoStock{_price_coordinate(norm_adjustflag)}日线全部命中本地合法缓存；未登录或发送网络请求",
         }
 
-    miss_tuple = tuple(miss_symbols)
-    net_res = _run_with_baostock_guard(
-        config=config,
-        planned_calls=max(1, len(miss_tuple)),
-        api_name="query_history_k_data_plus",
-        injected_transport=transport is not None,
-        enforce_quota=enforce_quota,
-        action=lambda request_sdk_call: _query_daily_range_rows_impl(
-            miss_tuple,
-            start_date,
-            end_date,
-            timeout_seconds=timeout_seconds,
-            max_rows_per_symbol=max_rows_per_symbol,
-            adjustflag=norm_adjustflag,
-            max_api_calls=max_api_calls,
-            target_session_count=target_session_count,
-            transport=transport,
-            request_sdk_call=request_sdk_call,
-        ),
-    )
-    if config is not None and isinstance(net_res, Mapping):
-        net_responses = net_res.get("responses")
-        if isinstance(net_responses, Mapping):
-            for sym, sym_resp in net_responses.items():
-                if (
-                    isinstance(sym_resp, Mapping)
-                    and sym_resp.get("complete") is True
-                    and sym_resp.get("status") == "RESPONSE_RECEIVED"
-                    and (
-                        cache_response_valid is None
-                        or cache_response_valid(str(sym), sym_resp)
-                    )
+    # 对未完全命中的证券尝试规划局部缺口补拉（RAW3 分段拼接 / QFQ2 尾部缺口连续性核验）
+    gap_groups: dict[tuple[str, str, int], list[tuple[str, dict[str, Any]]]] = {}
+    full_miss_symbols: list[str] = []
+    if not bypass_cache and config is not None:
+        for sym in miss_symbols:
+            gap_plan = local_cache.plan_baostock_daily_cache_gap_fill(
+                config,
+                symbol=sym,
+                start_date=start_date,
+                end_date=end_date,
+                adjustflag=norm_adjustflag,
+                required_fields=required_fields,
+                observation_context=observation_context,
+                required_sessions=required_sessions,
+            )
+            if gap_plan is not None:
+                gkey = (
+                    str(gap_plan["gap_start"]),
+                    str(gap_plan["gap_end"]),
+                    int(gap_plan["gap_session_count"]),
+                )
+                gap_groups.setdefault(gkey, []).append((sym, gap_plan))
+            else:
+                full_miss_symbols.append(sym)
+    else:
+        full_miss_symbols = list(miss_symbols)
+
+    gap_filled_responses: dict[str, dict[str, Any]] = {}
+    gap_filled_verified: dict[str, list[dict[str, str]]] = {}
+    gap_network_symbols: list[str] = []
+    qfq_rebase_refetch_symbols: list[str] = []
+    gap_total_calls = 0
+    gap_login_attempted = False
+    gap_logout_attempted = False
+    last_net_res: dict[str, Any] | None = None
+
+    for (gap_start, gap_end, gap_sess_cnt), items in gap_groups.items():
+        grp_syms = tuple(sym for sym, _ in items)
+        gap_max_rows = (
+            min(max_rows_per_symbol, gap_sess_cnt)
+            if isinstance(max_rows_per_symbol, int) and max_rows_per_symbol > 0
+            else gap_sess_cnt
+        )
+        gap_res = _run_with_baostock_guard(
+            config=config,
+            planned_calls=max(1, len(grp_syms)),
+            api_name="query_history_k_data_plus",
+            injected_transport=transport is not None,
+            enforce_quota=enforce_quota,
+            action=lambda request_sdk_call, _gs=grp_syms, _s=gap_start, _e=gap_end, _cnt=gap_sess_cnt, _mr=gap_max_rows: (
+                _query_daily_range_rows_impl(
+                    _gs,
+                    _s,
+                    _e,
+                    timeout_seconds=timeout_seconds,
+                    max_rows_per_symbol=_mr,
+                    adjustflag=norm_adjustflag,
+                    max_api_calls=max_api_calls,
+                    target_session_count=_cnt,
+                    transport=transport,
+                    request_sdk_call=request_sdk_call,
+                )
+            ),
+        )
+        if not isinstance(gap_res, Mapping):
+            full_miss_symbols.extend(grp_syms)
+            continue
+        last_net_res = dict(gap_res)
+        g_calls = int(gap_res.get("query_calls") or 0)
+        gap_total_calls += g_calls
+        gap_login_attempted = gap_login_attempted or bool(
+            gap_res.get("login_attempted")
+        )
+        gap_logout_attempted = gap_logout_attempted or bool(
+            gap_res.get("logout_attempted")
+        )
+        gap_network_symbols.extend(grp_syms[:g_calls])
+        gap_resp_map = gap_res.get("responses")
+        if not isinstance(gap_resp_map, Mapping):
+            full_miss_symbols.extend(grp_syms)
+            continue
+
+        for sym, gap_plan in items:
+            sym_gap_resp = gap_resp_map.get(sym)
+            if (
+                not isinstance(sym_gap_resp, Mapping)
+                or sym_gap_resp.get("complete") is not True
+                or sym_gap_resp.get("status") != "RESPONSE_RECEIVED"
+                or str(sym_gap_resp.get("query_error_code") or "") != "0"
+            ):
+                # 缺口网络调用本身失败或被限流时，保留该失败响应不再盲目加发请求
+                if isinstance(sym_gap_resp, Mapping):
+                    gap_filled_responses[sym] = dict(sym_gap_resp)
+                else:
+                    full_miss_symbols.append(sym)
+                continue
+
+            # 先将合法的缺口单日/小区间原始响应写入原始缓存
+            if config is not None:
+                local_cache.write_baostock_daily_cache(
+                    config,
+                    symbol=sym,
+                    start_date=gap_start,
+                    end_date=gap_end,
+                    adjustflag=norm_adjustflag,
+                    query_fields=_QUERY_FIELDS,
+                    symbol_response=sym_gap_resp,
+                    sdk_version=gap_res.get("sdk_version"),
+                    observation_context=observation_context,
+                )
+
+            if gap_plan["mode"] == "RAW_GAP_FILL":
+                merged_raw = local_cache.merge_baostock_daily_responses(
+                    [*gap_plan["cached_segments"], sym_gap_resp],
+                    symbol=sym,
+                    req_start=start_date,
+                    req_end=end_date,
+                    adjustflag="3",
+                    required_fields=required_fields,
+                )
+                if merged_raw is not None and (
+                    cache_response_valid is None
+                    or cache_response_valid(sym, merged_raw)
                 ):
-                    local_cache.write_baostock_daily_cache(
-                        config,
-                        symbol=str(sym),
-                        start_date=start_date,
-                        end_date=end_date,
-                        adjustflag=norm_adjustflag,
-                        query_fields=_QUERY_FIELDS,
-                        symbol_response=sym_resp,
-                        sdk_version=net_res.get("sdk_version"),
-                        observation_context=observation_context,
+                    issued = _issue_verified_captures_for_response(sym, merged_raw)
+                    if issued is not None:
+                        merged_raw["cache_gap_filled"] = True
+                        gap_filled_responses[sym] = merged_raw
+                        gap_filled_verified[sym] = issued
+                        continue
+                # 合并或校验失败则回退全段重拉
+                full_miss_symbols.append(sym)
+                qfq_rebase_refetch_symbols.append(sym)
+            else:
+                # QFQ_TAIL_GAP_VERIFY：核验尾部缺口与历史前缀无除权换基
+                cont_ok, _cont_reason = local_cache.verify_qfq_tail_continuity(
+                    prefix_response=gap_plan["cached_prefix"],
+                    tail_response=sym_gap_resp,
+                )
+                if cont_ok:
+                    merged_qfq = local_cache.merge_baostock_daily_responses(
+                        [gap_plan["cached_prefix"], sym_gap_resp],
+                        symbol=sym,
+                        req_start=start_date,
+                        req_end=end_date,
+                        adjustflag="2",
+                        required_fields=required_fields,
                     )
-    if not isinstance(net_res, dict):
-        return net_res
+                    if merged_qfq is not None and (
+                        cache_response_valid is None
+                        or cache_response_valid(sym, merged_qfq)
+                    ):
+                        issued = _issue_verified_captures_for_response(sym, merged_qfq)
+                        if issued is not None:
+                            merged_qfq["cache_gap_filled"] = True
+                            gap_filled_responses[sym] = merged_qfq
+                            gap_filled_verified[sym] = issued
+                            # 验证通过的完整今日 obs 响应落盘，当天后续重跑 0 网络请求
+                            if config is not None:
+                                local_cache.write_baostock_daily_cache(
+                                    config,
+                                    symbol=sym,
+                                    start_date=start_date,
+                                    end_date=end_date,
+                                    adjustflag="2",
+                                    query_fields=_QUERY_FIELDS,
+                                    symbol_response=merged_qfq,
+                                    sdk_version=gap_res.get("sdk_version"),
+                                    observation_context=observation_context,
+                                )
+                            continue
+                # 检测到除权换基或无法证明连续性：安全回退全段重拉
+                full_miss_symbols.append(sym)
+                qfq_rebase_refetch_symbols.append(sym)
+
+    full_net_res: dict[str, Any] | None = None
+    full_calls = 0
+    if full_miss_symbols:
+        full_tuple = tuple(dict.fromkeys(full_miss_symbols))
+        raw_full_res = _run_with_baostock_guard(
+            config=config,
+            planned_calls=max(1, len(full_tuple)),
+            api_name="query_history_k_data_plus",
+            injected_transport=transport is not None,
+            enforce_quota=enforce_quota,
+            action=lambda request_sdk_call: _query_daily_range_rows_impl(
+                full_tuple,
+                start_date,
+                end_date,
+                timeout_seconds=timeout_seconds,
+                max_rows_per_symbol=max_rows_per_symbol,
+                adjustflag=norm_adjustflag,
+                max_api_calls=max_api_calls,
+                target_session_count=target_session_count,
+                transport=transport,
+                request_sdk_call=request_sdk_call,
+            ),
+        )
+        if config is not None and isinstance(raw_full_res, Mapping):
+            net_responses = raw_full_res.get("responses")
+            if isinstance(net_responses, Mapping):
+                for sym, sym_resp in net_responses.items():
+                    if (
+                        isinstance(sym_resp, Mapping)
+                        and sym_resp.get("complete") is True
+                        and sym_resp.get("status") == "RESPONSE_RECEIVED"
+                        and (
+                            cache_response_valid is None
+                            or cache_response_valid(str(sym), sym_resp)
+                        )
+                    ):
+                        local_cache.write_baostock_daily_cache(
+                            config,
+                            symbol=str(sym),
+                            start_date=start_date,
+                            end_date=end_date,
+                            adjustflag=norm_adjustflag,
+                            query_fields=_QUERY_FIELDS,
+                            symbol_response=sym_resp,
+                            sdk_version=raw_full_res.get("sdk_version"),
+                            observation_context=observation_context,
+                        )
+        if isinstance(raw_full_res, dict):
+            full_net_res = raw_full_res
+            full_calls = int(raw_full_res.get("query_calls") or 0)
+            last_net_res = raw_full_res
+        elif not gap_filled_responses:
+            return raw_full_res
+
+    base_res: dict[str, Any] = (
+        dict(full_net_res)
+        if full_net_res is not None
+        else (dict(last_net_res) if last_net_res is not None else {})
+    )
     merged_responses: dict[str, Any] = {}
     merged_verified: dict[str, Any] = {}
-    net_resp_map = net_res.get("responses") or {}
-    net_ver_map = net_res.get("verified_source_captures") or {}
+    full_resp_map = (
+        full_net_res.get("responses") or {} if isinstance(full_net_res, Mapping) else {}
+    )
+    full_ver_map = (
+        full_net_res.get("verified_source_captures") or {}
+        if isinstance(full_net_res, Mapping)
+        else {}
+    )
     for sym in symbols:
         if sym in cached_responses:
             merged_responses[sym] = cached_responses[sym]
             if sym in cached_verified:
                 merged_verified[sym] = cached_verified[sym]
-        else:
-            if sym in net_resp_map:
-                merged_responses[sym] = net_resp_map[sym]
-            if sym in net_ver_map:
-                merged_verified[sym] = net_ver_map[sym]
-    q_calls = int(net_res.get("query_calls") or 0)
-    net_res["symbols"] = list(symbols)
-    net_res["cached_symbols"] = list(cached_responses.keys())
-    net_res["network_symbols"] = list(miss_tuple[:q_calls])
-    net_res["responses"] = merged_responses
-    net_res["verified_source_captures"] = merged_verified
-    net_res["cache_hits"] = len(cached_responses)
-    net_res["cache_misses"] = len(miss_tuple)
-    return net_res
+        elif sym in full_resp_map:
+            merged_responses[sym] = full_resp_map[sym]
+            if sym in full_ver_map:
+                merged_verified[sym] = full_ver_map[sym]
+        elif sym in gap_filled_responses:
+            merged_responses[sym] = gap_filled_responses[sym]
+            if sym in gap_filled_verified:
+                merged_verified[sym] = gap_filled_verified[sym]
+
+    all_net_syms = list(
+        dict.fromkeys(
+            [
+                *gap_network_symbols,
+                *(
+                    list(dict.fromkeys(full_miss_symbols))[:full_calls]
+                    if full_calls > 0
+                    else []
+                ),
+            ]
+        )
+    )
+    base_res["symbols"] = list(symbols)
+    base_res["start_date"] = start_date
+    base_res["end_date"] = end_date
+    base_res["cached_symbols"] = list(cached_responses.keys())
+    base_res["cache_gap_filled_symbols"] = [
+        sym
+        for sym in symbols
+        if sym in gap_filled_responses
+        and bool(gap_filled_responses[sym].get("cache_gap_filled"))
+    ]
+    base_res["network_symbols"] = all_net_syms
+    base_res["responses"] = merged_responses
+    base_res["verified_source_captures"] = merged_verified
+    base_res["query_calls"] = gap_total_calls + full_calls
+    base_res["login_attempted"] = bool(
+        gap_login_attempted or (full_net_res and full_net_res.get("login_attempted"))
+    )
+    base_res["logout_attempted"] = bool(
+        gap_logout_attempted or (full_net_res and full_net_res.get("logout_attempted"))
+    )
+    base_res["cache_hits"] = len(cached_responses)
+    base_res["cache_misses"] = len(miss_symbols)
+    base_res["qfq_rebase_refetch_calls"] = len(
+        set(qfq_rebase_refetch_symbols) & set(all_net_syms)
+    )
+    return base_res
 
 
 def _query_daily_range_rows_impl(

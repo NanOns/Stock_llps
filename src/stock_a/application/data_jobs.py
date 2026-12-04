@@ -2042,6 +2042,335 @@ def _read_completed_r03_historical_snapshot_bindings(
         )
 
 
+def _reduce_upstream_invalidated_r03_snapshot_binding_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    candidate_days: Sequence[date] | None = None,
+    allowed_tables: Sequence[str] | None = None,
+    exclude_job_id: Any = None,
+) -> tuple[list[date], dict[str, dict[str, int]], dict[str, str]]:
+    """从被 UPSTREAM_SOURCE_CHANGED 失效的历史 R03 进度行中恢复中断前原绑定。
+
+    - 仅识别 status='NOT_COMPUTED' 且 error_code='UPSTREAM_SOURCE_CHANGED' 的历史 R03 行；
+    - 仅作用于 candidate_days 指定的待补算历史日（若传入）；
+    - 按 (target_session, business_table) 取最新一条记录，复用同一套同次观察与跨表一致性校验；
+    - 快照缺失/非同次观察/多表冲突时诚实标为 UNVERIFIED / CONFLICT，严禁回退更老记录或新快照。
+    """
+    valid_tables = (
+        frozenset(allowed_tables)
+        if allowed_tables is not None
+        else frozenset(_R03_TABLE_BY_MODULE.values())
+    )
+    cand_iso = (
+        frozenset(d.isoformat() for d in candidate_days if isinstance(d, date))
+        if candidate_days is not None
+        else None
+    )
+    excl_job_str = str(exclude_job_id) if exclude_job_id is not None else None
+    latest_by_day_table: dict[
+        tuple[str, str], tuple[tuple[Any, ...], Mapping[str, Any]]
+    ] = {}
+    recovery_day_isos: set[str] = set()
+
+    for seq_idx, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            continue
+        if (
+            row.get("status") != "NOT_COMPUTED"
+            or row.get("error_code") != "UPSTREAM_SOURCE_CHANGED"
+        ):
+            continue
+        row_job_id = row.get("job_id")
+        if (
+            excl_job_str is not None
+            and row_job_id is not None
+            and str(row_job_id) == excl_job_str
+        ):
+            continue
+        b_tbl = str(row.get("business_table") or "")
+        if b_tbl not in valid_tables:
+            continue
+        ts_raw = row.get("target_session")
+        if isinstance(ts_raw, date):
+            day_iso = ts_raw.isoformat()
+        elif isinstance(ts_raw, str) and ts_raw:
+            day_iso = ts_raw
+        else:
+            continue
+        if cand_iso is not None and day_iso not in cand_iso:
+            continue
+        recovery_day_isos.add(day_iso)
+        updated_at = row.get("updated_at")
+        updated_ts = (
+            updated_at.timestamp()
+            if isinstance(updated_at, datetime)
+            else float(updated_at)
+            if isinstance(updated_at, (int, float))
+            else float("-inf")
+        )
+        rank_key = (updated_ts, str(row_job_id or ""), -seq_idx)
+        dt_key = (day_iso, b_tbl)
+        prev = latest_by_day_table.get(dt_key)
+        if prev is None or rank_key > prev[0]:
+            latest_by_day_table[dt_key] = (rank_key, row)
+
+    pairs_by_day: dict[str, set[tuple[int, int]]] = {}
+    invalid_days: set[str] = set()
+    for (day_iso, _b_tbl), (_rk, row) in latest_by_day_table.items():
+        ind_id = row.get("industry_snapshot_id")
+        con_id = row.get("concept_snapshot_id")
+        if (
+            type(ind_id) is not int
+            or type(con_id) is not int
+            or ind_id <= 0
+            or con_id <= 0
+            or ind_id == con_id
+        ):
+            invalid_days.add(day_iso)
+            continue
+        has_meta = any(
+            k in row
+            for k in (
+                "industry_source_kind",
+                "concept_source_kind",
+                "industry_observed_at",
+                "concept_observed_at",
+            )
+        )
+        if has_meta:
+            ind_kind = row.get("industry_source_kind")
+            con_kind = row.get("concept_source_kind")
+            ind_obs = row.get("industry_observed_at")
+            con_obs = row.get("concept_observed_at")
+            if (
+                ind_kind != "TDX_TDXHY_CFG"
+                or con_kind != "TDX_INFOHARBOR_BLOCK_DAT"
+                or ind_obs is None
+                or con_obs is None
+                or ind_obs != con_obs
+            ):
+                invalid_days.add(day_iso)
+                continue
+        pairs_by_day.setdefault(day_iso, set()).add((ind_id, con_id))
+
+    bindings: dict[str, dict[str, int]] = {}
+    errors: dict[str, str] = {}
+    for day_iso in sorted(recovery_day_isos):
+        if day_iso in invalid_days:
+            errors[day_iso] = "DYNAMIC_R03_HISTORICAL_SNAPSHOT_UNVERIFIED"
+            continue
+        day_pairs = pairs_by_day.get(day_iso, set())
+        if len(day_pairs) == 1:
+            ind_id, con_id = next(iter(day_pairs))
+            bindings[day_iso] = {"INDUSTRY": ind_id, "CONCEPT": con_id}
+        elif len(day_pairs) > 1:
+            errors[day_iso] = "DYNAMIC_R03_HISTORICAL_SNAPSHOT_BINDING_CONFLICT"
+        else:
+            errors[day_iso] = "DYNAMIC_R03_HISTORICAL_SNAPSHOT_UNVERIFIED"
+    recovery_days = [date.fromisoformat(d) for d in sorted(recovery_day_isos)]
+    return recovery_days, bindings, errors
+
+
+def _read_persisted_upstream_invalidated_r03_snapshot_bindings_in_cursor(
+    cursor: Any,
+    *,
+    cutoff: date,
+    candidate_days: Sequence[date],
+    exclude_job_id: Any = None,
+) -> tuple[list[date], dict[str, dict[str, int]], dict[str, str]]:
+    """只读恢复因除权换基中途退出而残留的 UPSTREAM_SOURCE_CHANGED 历史 R03 原绑定。"""
+    cand_list = sorted(
+        {d for d in candidate_days if isinstance(d, date) and d <= cutoff}
+    )
+    if not cand_list:
+        return [], {}, {}
+    cursor.execute(
+        """SELECT p.target_session,
+                  p.business_table,
+                  p.job_id,
+                  p.status,
+                  p.error_code,
+                  p.industry_snapshot_id,
+                  p.concept_snapshot_id,
+                  ind_s.source_kind AS industry_source_kind,
+                  con_s.source_kind AS concept_source_kind,
+                  ind_s.observed_at AS industry_observed_at,
+                  con_s.observed_at AS concept_observed_at,
+                  COALESCE(p.updated_at, j.updated_at) AS updated_at
+           FROM stock.data_job_progress p
+           JOIN stock.data_jobs j ON j.job_id = p.job_id
+           LEFT JOIN stock.tdx_sector_source_snapshots ind_s
+             ON ind_s.snapshot_id = p.industry_snapshot_id
+           LEFT JOIN stock.tdx_sector_source_snapshots con_s
+             ON con_s.snapshot_id = p.concept_snapshot_id
+           WHERE p.target_session = ANY(%s)
+             AND p.business_table = ANY(%s::text[])
+             AND p.status = 'NOT_COMPUTED'
+             AND p.error_code = 'UPSTREAM_SOURCE_CHANGED'
+             AND (%s::uuid IS NULL OR p.job_id <> %s)
+           ORDER BY p.target_session,
+                    p.business_table,
+                    COALESCE(p.updated_at, j.updated_at) DESC,
+                    p.job_id DESC""",
+        (
+            cand_list,
+            list(_R03_TABLE_BY_MODULE.values()),
+            exclude_job_id,
+            exclude_job_id,
+        ),
+    )
+    cols = (
+        "target_session",
+        "business_table",
+        "job_id",
+        "status",
+        "error_code",
+        "industry_snapshot_id",
+        "concept_snapshot_id",
+        "industry_source_kind",
+        "concept_source_kind",
+        "industry_observed_at",
+        "concept_observed_at",
+        "updated_at",
+    )
+    inv_rows = [dict(zip(cols, raw, strict=True)) for raw in cursor.fetchall()]
+    recovery_days, inv_bindings, inv_errors = (
+        _reduce_upstream_invalidated_r03_snapshot_binding_rows(
+            inv_rows,
+            candidate_days=cand_list,
+            exclude_job_id=exclude_job_id,
+        )
+    )
+    if not recovery_days:
+        return [], {}, {}
+
+    # 同步读取截止日内其他仍处于有效完成状态的历史 R03 原绑定（供 t-1 / t-3 端点与同日未失效表核对）
+    comp_bindings, comp_errors = (
+        _read_completed_r03_historical_snapshot_bindings_in_cursor(
+            cursor,
+            cutoff=cutoff,
+            exclude_job_id=exclude_job_id,
+        )
+    )
+    merged_bindings: dict[str, dict[str, int]] = dict(comp_bindings)
+    merged_errors: dict[str, str] = dict(comp_errors)
+    for rec_day in recovery_days:
+        day_iso = rec_day.isoformat()
+        if day_iso in inv_errors:
+            merged_bindings.pop(day_iso, None)
+            merged_errors[day_iso] = inv_errors[day_iso]
+        elif day_iso in inv_bindings:
+            comp_pair = comp_bindings.get(day_iso)
+            if day_iso in comp_errors:
+                merged_bindings.pop(day_iso, None)
+                merged_errors[day_iso] = comp_errors[day_iso]
+            elif comp_pair is not None and comp_pair != inv_bindings[day_iso]:
+                merged_bindings.pop(day_iso, None)
+                merged_errors[day_iso] = (
+                    "DYNAMIC_R03_HISTORICAL_SNAPSHOT_BINDING_CONFLICT"
+                )
+            else:
+                merged_bindings[day_iso] = dict(inv_bindings[day_iso])
+                merged_errors.pop(day_iso, None)
+    return recovery_days, merged_bindings, merged_errors
+
+
+def _restore_persisted_dynamic_historical_r03_snapshot_bindings(
+    config: Mapping[str, Any],
+    plan: dict[str, Any],
+    *,
+    exclude_job_id: Any = None,
+) -> dict[str, Any]:
+    """重新建立计划时，从 PG 持久化失效记录恢复中断前历史 R03 成员快照原绑定。
+
+    - 不影响 RESET_ALL_BUSINESS_FACTS、首次 NON_PIT 初始化与当日目标会话生产；
+    - 仅当存在早于 target_session 的待补算 R03 单元，且 PG 中存在 UPSTREAM_SOURCE_CHANGED 失效记录时生效。
+    """
+    if (
+        not isinstance(plan, dict)
+        or plan.get("initialization_mode") == "RESET_ALL_BUSINESS_FACTS"
+        or plan.get("status")
+        in {"NOT_INITIALIZED", "NO_CHANGE", "BLOCKED_NOT_AUTHORIZED"}
+    ):
+        return {
+            "protected_sessions": [],
+            "verified_sessions": [],
+            "missing_sessions": {},
+        }
+    target_raw = plan.get("target_session")
+    cutoff_raw = plan.get("research_cutoff")
+    try:
+        target_day = (
+            target_raw
+            if isinstance(target_raw, date)
+            else date.fromisoformat(str(target_raw))
+        )
+        cutoff_day = (
+            cutoff_raw
+            if isinstance(cutoff_raw, date)
+            else date.fromisoformat(str(cutoff_raw))
+        )
+    except (TypeError, ValueError):
+        return {
+            "protected_sessions": [],
+            "verified_sessions": [],
+            "missing_sessions": {},
+        }
+    candidate_days: set[date] = set()
+    for unit in plan.get("stage_units", ()):
+        if (
+            not isinstance(unit, Mapping)
+            or unit.get("stage_code") not in _R03_TABLE_BY_MODULE
+            or unit.get("status") != "NOT_STARTED"
+        ):
+            continue
+        u_sess = unit.get("target_session")
+        u_day = (
+            u_sess
+            if isinstance(u_sess, date)
+            else (
+                date.fromisoformat(u_sess)
+                if isinstance(u_sess, str) and u_sess
+                else None
+            )
+        )
+        if u_day is not None and u_day < target_day:
+            candidate_days.add(u_day)
+    if not candidate_days:
+        return {
+            "protected_sessions": [],
+            "verified_sessions": [],
+            "missing_sessions": {},
+        }
+    from stock_a.storage.postgres import source_raw as _sr_snap
+
+    with _sr_snap._transaction(
+        config,
+        write=False,
+        statement_timeout_ms=10000,
+    ) as (_conn_rec, cur_rec, _):
+        recovery_days, rec_bindings, rec_errors = (
+            _read_persisted_upstream_invalidated_r03_snapshot_bindings_in_cursor(
+                cur_rec,
+                cutoff=cutoff_day,
+                candidate_days=sorted(candidate_days),
+                exclude_job_id=exclude_job_id,
+            )
+        )
+    if not recovery_days:
+        return {
+            "protected_sessions": [],
+            "verified_sessions": [],
+            "missing_sessions": {},
+        }
+    return _apply_dynamic_historical_r03_snapshot_bindings(
+        plan,
+        dynamic_r03_days=recovery_days,
+        historical_completed_bindings=rec_bindings,
+        historical_binding_errors=rec_errors,
+    )
+
+
 def _apply_dynamic_historical_r03_snapshot_bindings(
     plan: dict[str, Any],
     *,
@@ -5658,6 +5987,7 @@ class DataJobCoordinator:
             _forward_path_seed_availability_out=forward_path_seed_availability,
             auto_daily_scope=auto_daily_scope,
         )
+        _restore_persisted_dynamic_historical_r03_snapshot_bindings(self.config, plan)
         if plan_cutoff < self.research_cutoff:
             plan["intraday_cutoff_adjusted"] = True
             plan["configured_research_cutoff"] = self.research_cutoff.isoformat()

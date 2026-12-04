@@ -5415,6 +5415,24 @@ def apply_r03_upstream_cascade_invalidation(
                    verified_rows=NULL,inserted_rows=0,updated_rows=0,
                    quality_status=NULL,error_code=%s,error_message=%s,
                    deleted_rows=0,
+                   industry_snapshot_id=CASE
+                       WHEN p.completed_at IS NOT NULL
+                            AND p.expected_rows IS NOT NULL
+                            AND p.verified_rows IS NOT NULL
+                            AND p.expected_rows >= 0
+                            AND p.verified_rows = p.expected_rows
+                       THEN p.industry_snapshot_id
+                       ELSE NULL
+                   END,
+                   concept_snapshot_id=CASE
+                       WHEN p.completed_at IS NOT NULL
+                            AND p.expected_rows IS NOT NULL
+                            AND p.verified_rows IS NOT NULL
+                            AND p.expected_rows >= 0
+                            AND p.verified_rows = p.expected_rows
+                       THEN p.concept_snapshot_id
+                       ELSE NULL
+                   END,
                    updated_at=clock_timestamp(),completed_at=NULL,verified_at=NULL
                WHERE p.target_session=ANY(%s)
                  AND p.business_table=ANY(%s)

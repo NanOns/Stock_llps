@@ -773,6 +773,7 @@ def fetch_baostock_price_window(
                                     adjustflag=adjustflag,
                                 )
                             ),
+                            required_sessions=target_sessions,
                         )
                     except Exception as error:
                         login_batch_count_unknown += 1
@@ -800,8 +801,18 @@ def fetch_baostock_price_window(
                     )
                     login_attempted = network_response.get("login_attempted") is True
                     query_count = network_response.get("query_calls", 0)
-                    if type(query_count) is not int or not 0 <= query_count <= len(
-                        symbols_to_query
+                    extra_rebase_calls = network_response.get(
+                        "qfq_rebase_refetch_calls", 0
+                    )
+                    max_allowed_calls = len(symbols_to_query) + (
+                        extra_rebase_calls
+                        if type(extra_rebase_calls) is int
+                        and 0 <= extra_rebase_calls <= len(symbols_to_query)
+                        else 0
+                    )
+                    if (
+                        type(query_count) is not int
+                        or not 0 <= query_count <= max_allowed_calls
                     ):
                         errors.append(
                             {
@@ -813,7 +824,7 @@ def fetch_baostock_price_window(
                             }
                         )
                         query_count = (
-                            min(len(symbols_to_query), max(0, query_count))
+                            min(max_allowed_calls, max(0, query_count))
                             if type(query_count) is int
                             else 0
                         )
@@ -1317,6 +1328,7 @@ def run_manual_baostock_daily_capture(
             units=units,
             adjustflag="3",
         ),
+        required_sessions=sessions,
     )
     response_status = response.get("status")
     if response_status == "REQUEST_BUDGET_EXCEEDED":
