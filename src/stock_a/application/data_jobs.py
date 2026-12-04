@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -1776,6 +1776,426 @@ def _apply_dynamic_recompute_units_to_plan(
         }
     )
     return dyn_units_to_register, all_dyn_days, extra_days_by_stage_mod
+
+
+_COMPLETED_PROGRESS_STATUSES = frozenset({"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"})
+
+
+def _valid_snapshot_pair_ids(value: Any) -> dict[str, int] | None:
+    """校验并返回合法、互异、正整数的行业/概念快照 ID 配对。"""
+    if not isinstance(value, Mapping) or set(value) != {"INDUSTRY", "CONCEPT"}:
+        return None
+    ind_id = value.get("INDUSTRY")
+    con_id = value.get("CONCEPT")
+    if (
+        type(ind_id) is not int
+        or type(con_id) is not int
+        or ind_id <= 0
+        or con_id <= 0
+        or ind_id == con_id
+    ):
+        return None
+    return {"INDUSTRY": ind_id, "CONCEPT": con_id}
+
+
+def _reduce_completed_r03_snapshot_binding_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    exclude_job_id: Any = None,
+    allowed_tables: frozenset[str] | set[str] | None = None,
+) -> tuple[dict[str, dict[str, int]], dict[str, str]]:
+    """从候选进度记录中严格归约每个历史研究日已有效完成的唯一合法 R03 成员快照原绑定。
+
+    规则：
+    1) 仅接受 COMPLETED / ALREADY_COMPLETE / NO_CHANGE，严禁采纳未有效完成的进度
+       （RUNNING / FAILED / INTERRUPTED / INCOMPLETE / NOT_COMPUTED / CLEARED 等）；
+    2) 排除当前运行任务自身（exclude_job_id）；
+    3) 按 (target_session, business_table) 取最新一条有效已完成进度行，严禁在最新有效完成行
+       缺少合法配对快照时静默退回更老记录；
+    4) 校验行业/概念快照 ID 互异为正整数，且在提供来源元数据时确认来源类别与 observed_at 同次观察一致；
+    5) 同日多张 R03 业务表最新有效已完成绑定若不一致，标记冲突而不盲选。
+    """
+    valid_tables = (
+        frozenset(allowed_tables)
+        if allowed_tables is not None
+        else frozenset(_R03_TABLE_BY_MODULE.values())
+    )
+    excl_job_str = str(exclude_job_id) if exclude_job_id is not None else None
+    latest_by_day_table: dict[
+        tuple[str, str], tuple[tuple[Any, ...], Mapping[str, Any]]
+    ] = {}
+
+    for seq_idx, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            continue
+        status = str(row.get("status") or "")
+        if status not in _COMPLETED_PROGRESS_STATUSES:
+            continue
+        row_job_id = row.get("job_id")
+        if (
+            excl_job_str is not None
+            and row_job_id is not None
+            and str(row_job_id) == excl_job_str
+        ):
+            continue
+        b_tbl = str(row.get("business_table") or "")
+        if b_tbl not in valid_tables:
+            continue
+        ts_raw = row.get("target_session")
+        if isinstance(ts_raw, date):
+            day_iso = ts_raw.isoformat()
+        elif isinstance(ts_raw, str) and ts_raw:
+            day_iso = ts_raw
+        else:
+            continue
+        eff_time = row.get("effective_time")
+        eff_ts = (
+            eff_time.timestamp()
+            if isinstance(eff_time, datetime)
+            else float(eff_time)
+            if isinstance(eff_time, (int, float))
+            else float("-inf")
+        )
+        rank_key = (
+            eff_time is not None,
+            eff_ts,
+            str(row_job_id or ""),
+            -seq_idx,
+        )
+        dt_key = (day_iso, b_tbl)
+        prev = latest_by_day_table.get(dt_key)
+        if prev is None or rank_key > prev[0]:
+            latest_by_day_table[dt_key] = (rank_key, row)
+
+    pairs_by_day: dict[str, set[tuple[int, int]]] = {}
+    invalid_days: set[str] = set()
+    for (day_iso, _b_tbl), (_rk, row) in latest_by_day_table.items():
+        ind_id = row.get("industry_snapshot_id")
+        con_id = row.get("concept_snapshot_id")
+        if (
+            type(ind_id) is not int
+            or type(con_id) is not int
+            or ind_id <= 0
+            or con_id <= 0
+            or ind_id == con_id
+        ):
+            invalid_days.add(day_iso)
+            continue
+        has_meta = any(
+            k in row
+            for k in (
+                "industry_source_kind",
+                "concept_source_kind",
+                "industry_observed_at",
+                "concept_observed_at",
+            )
+        )
+        if has_meta:
+            ind_kind = row.get("industry_source_kind")
+            con_kind = row.get("concept_source_kind")
+            ind_obs = row.get("industry_observed_at")
+            con_obs = row.get("concept_observed_at")
+            if (
+                ind_kind != "TDX_TDXHY_CFG"
+                or con_kind != "TDX_INFOHARBOR_BLOCK_DAT"
+                or ind_obs is None
+                or con_obs is None
+                or ind_obs != con_obs
+            ):
+                invalid_days.add(day_iso)
+                continue
+        pairs_by_day.setdefault(day_iso, set()).add((ind_id, con_id))
+
+    bindings: dict[str, dict[str, int]] = {}
+    errors: dict[str, str] = {}
+    for day_iso in sorted(set(pairs_by_day) | invalid_days):
+        if day_iso in invalid_days:
+            errors[day_iso] = "DYNAMIC_R03_HISTORICAL_SNAPSHOT_UNVERIFIED"
+            continue
+        day_pairs = pairs_by_day.get(day_iso, set())
+        if len(day_pairs) == 1:
+            ind_id, con_id = next(iter(day_pairs))
+            bindings[day_iso] = {"INDUSTRY": ind_id, "CONCEPT": con_id}
+        elif len(day_pairs) > 1:
+            errors[day_iso] = "DYNAMIC_R03_HISTORICAL_SNAPSHOT_BINDING_CONFLICT"
+    return bindings, errors
+
+
+def _read_completed_r03_historical_snapshot_bindings_in_cursor(
+    cursor: Any,
+    *,
+    cutoff: date,
+    exclude_job_id: Any = None,
+) -> tuple[dict[str, dict[str, int]], dict[str, str]]:
+    """在失效前只读查询截止日内各历史研究日已有效完成的 R03 成员快照原绑定。"""
+    cursor.execute(
+        """SELECT p.target_session,
+                  p.business_table,
+                  p.job_id,
+                  p.status,
+                  p.industry_snapshot_id,
+                  p.concept_snapshot_id,
+                  ind_s.source_kind AS industry_source_kind,
+                  con_s.source_kind AS concept_source_kind,
+                  ind_s.observed_at AS industry_observed_at,
+                  con_s.observed_at AS concept_observed_at,
+                  COALESCE(
+                      p.completed_at,
+                      p.verified_at,
+                      p.updated_at,
+                      j.completed_at,
+                      j.updated_at
+                  ) AS effective_time
+           FROM stock.data_job_progress p
+           JOIN stock.data_jobs j ON j.job_id = p.job_id
+           LEFT JOIN stock.tdx_sector_source_snapshots ind_s
+             ON ind_s.snapshot_id = p.industry_snapshot_id
+           LEFT JOIN stock.tdx_sector_source_snapshots con_s
+             ON con_s.snapshot_id = p.concept_snapshot_id
+           WHERE p.target_session <= %s
+             AND p.business_table = ANY(%s::text[])
+             AND p.status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+             AND (%s::uuid IS NULL OR p.job_id <> %s)
+           ORDER BY p.target_session,
+                    p.business_table,
+                    COALESCE(
+                        p.completed_at,
+                        p.verified_at,
+                        p.updated_at,
+                        j.completed_at,
+                        j.updated_at
+                    ) DESC,
+                    p.job_id DESC""",
+        (
+            cutoff,
+            list(_R03_TABLE_BY_MODULE.values()),
+            exclude_job_id,
+            exclude_job_id,
+        ),
+    )
+    cols = (
+        "target_session",
+        "business_table",
+        "job_id",
+        "status",
+        "industry_snapshot_id",
+        "concept_snapshot_id",
+        "industry_source_kind",
+        "concept_source_kind",
+        "industry_observed_at",
+        "concept_observed_at",
+        "effective_time",
+    )
+    rows = [dict(zip(cols, raw, strict=True)) for raw in cursor.fetchall()]
+    return _reduce_completed_r03_snapshot_binding_rows(
+        rows, exclude_job_id=exclude_job_id
+    )
+
+
+def _read_completed_r03_historical_snapshot_bindings(
+    config: Mapping[str, Any],
+    *,
+    cutoff: date,
+    exclude_job_id: Any = None,
+) -> tuple[dict[str, dict[str, int]], dict[str, str]]:
+    """通过独立只读事务在失效前捕获历史研究日已有效完成的 R03 成员快照原绑定。"""
+    from stock_a.storage.postgres import source_raw as _sr_snap
+
+    with _sr_snap._transaction(
+        config,
+        write=False,
+        statement_timeout_ms=10000,
+    ) as (_conn_sn, cur_sn, _):
+        return _read_completed_r03_historical_snapshot_bindings_in_cursor(
+            cur_sn,
+            cutoff=cutoff,
+            exclude_job_id=exclude_job_id,
+        )
+
+
+def _apply_dynamic_historical_r03_snapshot_bindings(
+    plan: dict[str, Any],
+    *,
+    dynamic_r03_days: Sequence[date],
+    historical_completed_bindings: Mapping[str, Mapping[str, int]],
+    historical_binding_errors: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """仅针对动态历史 R03 补算路径写入已验证原绑定，并明确标记缺证日。
+
+    - 仅作用于早于本次目标日 (target_session) 的动态历史 R03 研究日；
+    - 不修改正常 NON_PIT 初始化及本次目标日规则；
+    - 有唯一已有效完成原绑定时，强制保护并覆写可能由计划默认填充的最新快照；
+    - 无法确认合法原绑定时，清除该历史日预填默认快照并登记明确缺证原因，交由实际执行入口诚实披露。
+    """
+    target_raw = plan.get("target_session")
+    job_target_day: date | None = (
+        target_raw
+        if isinstance(target_raw, date)
+        else (
+            date.fromisoformat(target_raw)
+            if isinstance(target_raw, str) and target_raw
+            else None
+        )
+    )
+    dyn_hist_days = sorted(
+        {
+            d
+            for d in dynamic_r03_days
+            if isinstance(d, date) and (job_target_day is None or d < job_target_day)
+        }
+    )
+    if not dyn_hist_days:
+        return {
+            "protected_sessions": [],
+            "verified_sessions": [],
+            "missing_sessions": {},
+        }
+
+    protected_days: set[str] = set(
+        str(x) for x in (plan.get("_dynamic_historical_r03_sessions") or ()) if x
+    )
+    verified_map: dict[str, dict[str, int]] = {
+        str(k): dict(v)
+        for k, v in (
+            plan.get("_dynamic_historical_r03_verified_snapshots") or {}
+        ).items()
+        if isinstance(v, Mapping)
+    }
+    error_map: dict[str, str] = {
+        str(k): str(v)
+        for k, v in (plan.get("_dynamic_historical_r03_snapshot_errors") or {}).items()
+        if v
+    }
+    snap_by_day_map = plan.setdefault("sector_snapshot_ids_by_session", {})
+    err_src = historical_binding_errors or {}
+
+    # 同步保存全部历史日（< target_session）的已有效完成原绑定，供动态历史 R03 的 t-1 / t-3 端点安全复用
+    for day_iso, pair in historical_completed_bindings.items():
+        if job_target_day is not None and day_iso >= job_target_day.isoformat():
+            continue
+        valid_pair = _valid_snapshot_pair_ids(pair)
+        if valid_pair is not None:
+            verified_map[day_iso] = valid_pair
+
+    verified_dyn_sessions: list[str] = []
+    missing_dyn_sessions: dict[str, str] = {}
+    for d in dyn_hist_days:
+        day_iso = d.isoformat()
+        protected_days.add(day_iso)
+        valid_pair = _valid_snapshot_pair_ids(
+            historical_completed_bindings.get(day_iso)
+        )
+        if valid_pair is not None:
+            verified_map[day_iso] = dict(valid_pair)
+            snap_by_day_map[day_iso] = dict(valid_pair)
+            error_map.pop(day_iso, None)
+            verified_dyn_sessions.append(day_iso)
+        else:
+            verified_map.pop(day_iso, None)
+            snap_by_day_map.pop(day_iso, None)
+            reason = (
+                str(err_src.get(day_iso))
+                if err_src.get(day_iso)
+                else "DYNAMIC_R03_HISTORICAL_SNAPSHOT_UNVERIFIED"
+            )
+            error_map[day_iso] = reason
+            missing_dyn_sessions[day_iso] = reason
+
+    plan["_dynamic_historical_r03_sessions"] = protected_days
+    plan["_dynamic_historical_r03_verified_snapshots"] = verified_map
+    plan["_dynamic_historical_r03_snapshot_errors"] = error_map
+    return {
+        "protected_sessions": sorted(protected_days),
+        "verified_sessions": verified_dyn_sessions,
+        "missing_sessions": missing_dyn_sessions,
+    }
+
+
+def _resolve_r03_session_snapshots_for_execution(
+    plan: Mapping[str, Any],
+    *,
+    day_text: str,
+    t1_day: date | None,
+    t3_day: date | None,
+    fallback_snapshot_ids: Mapping[str, int] | None,
+    fallback_resolver: Callable[[], dict[str, int]],
+) -> tuple[dict[str, int], dict[str, dict[str, int] | None]]:
+    """在 R03 实际执行入口解析主日与 t-1/t-3 端点成员快照。
+
+    - 动态历史补算路径（day_text 属于 plan['_dynamic_historical_r03_sessions']）：
+      仅允许使用经前置有效完成进度验证的原绑定快照，严禁回退至 fallback_snapshot_ids 或本次新快照；
+      无法确认合法原绑定时抛出 DataJobError 诚实披露缺证。
+      t-1 / t-3 端点同样只使用已验证历史原绑定，缺失时传 None。
+    - 正常 NON_PIT 初始化与常规当日执行路径：
+      完全保留既有解析与回退规则不变。
+    """
+    dyn_hist_days = plan.get("_dynamic_historical_r03_sessions")
+    is_dynamic_historical = (
+        isinstance(dyn_hist_days, (set, frozenset, list, tuple))
+        and day_text in dyn_hist_days
+    )
+    if is_dynamic_historical:
+        verified_map = plan.get("_dynamic_historical_r03_verified_snapshots")
+        bound_pair = (
+            _valid_snapshot_pair_ids(verified_map.get(day_text))
+            if isinstance(verified_map, Mapping)
+            else None
+        )
+        if bound_pair is None:
+            err_map = plan.get("_dynamic_historical_r03_snapshot_errors")
+            err_code = (
+                str(err_map.get(day_text))
+                if isinstance(err_map, Mapping) and err_map.get(day_text)
+                else "DYNAMIC_R03_HISTORICAL_SNAPSHOT_UNVERIFIED"
+            )
+            raise DataJobError(
+                err_code,
+                f"动态历史R03研究日({day_text})无法确认已有效完成的原绑定TDX行业/概念成员快照，拒绝以未完成进度或本次新快照替代。",
+                status=409,
+            )
+
+        def _verified_ep(ep_day: date | None) -> dict[str, int] | None:
+            if ep_day is None or not isinstance(verified_map, Mapping):
+                return None
+            return _valid_snapshot_pair_ids(verified_map.get(ep_day.isoformat()))
+
+        snaps_for_endpoints: dict[str, dict[str, int] | None] = {
+            "t": dict(bound_pair),
+            "t1": _verified_ep(t1_day),
+            "t3": _verified_ep(t3_day),
+        }
+        return dict(bound_pair), snaps_for_endpoints
+
+    snap_by_day = plan.get("sector_snapshot_ids_by_session")
+    if isinstance(snap_by_day, Mapping) and day_text in snap_by_day:
+        resolved_snapshots = dict(snap_by_day[day_text])
+    else:
+        resolved_snapshots = (
+            dict(fallback_snapshot_ids)
+            if fallback_snapshot_ids is not None
+            else fallback_resolver()
+        )
+    if isinstance(snap_by_day, Mapping):
+        snaps_for_endpoints = {
+            "t": resolved_snapshots,
+            "t1": (
+                snap_by_day.get(t1_day.isoformat())
+                if t1_day is not None and t1_day.isoformat() in snap_by_day
+                else None
+            ),
+            "t3": (
+                snap_by_day.get(t3_day.isoformat())
+                if t3_day is not None and t3_day.isoformat() in snap_by_day
+                else None
+            ),
+        }
+    else:
+        snaps_for_endpoints = {
+            "t": resolved_snapshots,
+            "t1": resolved_snapshots,
+            "t3": resolved_snapshots,
+        }
+    return resolved_snapshots, snaps_for_endpoints
 
 
 def _price_coordinate_versions(
@@ -12127,13 +12547,23 @@ def _execute_shared_production_chain_impl(
                             preserve_before.isoformat()
                         )
                     if affected_dates:
+                        cutoff_d_ex = date.fromisoformat(plan["research_cutoff"])
+                        # 必须在失效修改 data_job_progress 状态前，只读捕获历史研究日已有效完成的原绑定成员快照。
+                        (
+                            pre_inv_r03_bindings,
+                            pre_inv_r03_binding_errors,
+                        ) = _read_completed_r03_historical_snapshot_bindings(
+                            config,
+                            cutoff=cutoff_d_ex,
+                            exclude_job_id=job_id,
+                        )
                         ex_inv_report = (
                             data_job_pg.invalidate_derived_for_raw_price_changes(
                                 config,
                                 changed_sessions=affected_dates,
                                 raw_changed_sessions=(),
                                 changed_symbols=rebased_symbols,
-                                cutoff=date.fromisoformat(plan["research_cutoff"]),
+                                cutoff=cutoff_d_ex,
                                 current_job_id=job_id,
                                 preserve_frozen_t0_before=preserve_before,
                             )
@@ -12160,12 +12590,12 @@ def _execute_shared_production_chain_impl(
                                     units=dyn_units_to_register,
                                 )
                             # 同步补充任何历史重算日的 endpoint_capture_ids 与原绑定 TDX 快照映射，
-                            # 严禁动态历史 R03 日因缺少日映射而回退到本次任务的新快照冒充历史成员。
+                            # 严禁动态历史 R03 日因缺少原绑定而回退到未完成进度或本次任务的新快照。
                             if all_dyn_days:
                                 dyn_px = _check_baostock_prices_window_complete(
                                     config,
                                     sessions=all_dyn_days,
-                                    cutoff=date.fromisoformat(plan["research_cutoff"]),
+                                    cutoff=cutoff_d_ex,
                                 )
                                 for ck, smap in dyn_px[
                                     "endpoint_capture_ids_by_session_coordinate"
@@ -12190,77 +12620,12 @@ def _execute_shared_production_chain_impl(
                                 }
                             )
                             if dyn_r03_days:
-                                snap_by_day_map = plan.setdefault(
-                                    "sector_snapshot_ids_by_session", {}
+                                _apply_dynamic_historical_r03_snapshot_bindings(
+                                    plan,
+                                    dynamic_r03_days=dyn_r03_days,
+                                    historical_completed_bindings=pre_inv_r03_bindings,
+                                    historical_binding_errors=pre_inv_r03_binding_errors,
                                 )
-                                missing_snap_days = [
-                                    d
-                                    for d in dyn_r03_days
-                                    if d.isoformat() not in snap_by_day_map
-                                ]
-                                if missing_snap_days:
-                                    from stock_a.storage.postgres import (
-                                        source_raw as _sr_snap,
-                                    )
-                                    from stock_a.storage.postgres.tdx_sector_members import (
-                                        read_legal_t0_tdx_snapshots_in_cursor,
-                                    )
-
-                                    with _sr_snap._transaction(
-                                        config,
-                                        write=False,
-                                        statement_timeout_ms=10000,
-                                    ) as (_c_sn, _cur_sn, _):
-                                        _cur_sn.execute(
-                                            """SELECT DISTINCT ON (p.target_session)
-                                                      p.target_session,
-                                                      p.industry_snapshot_id,
-                                                      p.concept_snapshot_id
-                                               FROM stock.data_job_progress p
-                                               JOIN stock.data_jobs j ON j.job_id=p.job_id
-                                               WHERE p.target_session = ANY(%s::date[])
-                                                 AND p.business_table = ANY(%s::text[])
-                                                 AND p.industry_snapshot_id IS NOT NULL
-                                                 AND p.concept_snapshot_id IS NOT NULL
-                                               ORDER BY p.target_session,
-                                                        COALESCE(p.updated_at, j.updated_at) DESC,
-                                                        p.job_id DESC""",
-                                            (
-                                                missing_snap_days,
-                                                list(_R03_TABLE_BY_MODULE.values()),
-                                            ),
-                                        )
-                                        for ts_sn, ind_sn, con_sn in _cur_sn.fetchall():
-                                            snap_by_day_map[ts_sn.isoformat()] = {
-                                                "INDUSTRY": int(ind_sn),
-                                                "CONCEPT": int(con_sn),
-                                            }
-                                        still_missing = [
-                                            d
-                                            for d in missing_snap_days
-                                            if d.isoformat() not in snap_by_day_map
-                                        ]
-                                        cutoff_d_sn = date.fromisoformat(
-                                            plan["research_cutoff"]
-                                        )
-                                        for d_sn in still_missing:
-                                            legal_sn = (
-                                                read_legal_t0_tdx_snapshots_in_cursor(
-                                                    _cur_sn,
-                                                    t0_session=d_sn,
-                                                    research_cutoff=cutoff_d_sn,
-                                                )
-                                            )
-                                            h_snaps = legal_sn[
-                                                "snapshot_ids_by_pit"
-                                            ].get(False, {})
-                                            ind_ids = h_snaps.get("INDUSTRY") or ()
-                                            con_ids = h_snaps.get("CONCEPT") or ()
-                                            if ind_ids and con_ids:
-                                                snap_by_day_map[d_sn.isoformat()] = {
-                                                    "INDUSTRY": int(ind_ids[0]),
-                                                    "CONCEPT": int(con_ids[0]),
-                                                }
         except Exception as error:  # noqa: BLE001 - 价格来源失败仅阻断依赖它的后继，不回滚已提交的独立来源。
             failed_sources.add("BAOSTOCK_PRICES")
             price_units = [
@@ -15037,16 +15402,6 @@ def _execute_shared_production_chain_impl(
                     if isinstance(cap_by_day, Mapping) and day_text in cap_by_day
                     else source_capture_id
                 )
-                profile_revision = profile_revision_for_session(day, capture_id=cap_t)
-                snap_by_day = plan.get("sector_snapshot_ids_by_session")
-                if isinstance(snap_by_day, Mapping) and day_text in snap_by_day:
-                    resolved_snapshots = snap_by_day[day_text]
-                else:
-                    resolved_snapshots = (
-                        snapshot_ids
-                        if snapshot_ids is not None
-                        else paired_sector_snapshots()
-                    )
                 _cal_id_r03, _cal_rev_r03, _off_r03_all = _load_official_sessions(
                     cutoff
                 )
@@ -15056,6 +15411,17 @@ def _execute_shared_production_chain_impl(
                 )
                 t1_day = official_r03_days[idx_day - 1] if idx_day >= 1 else None
                 t3_day = official_r03_days[idx_day - 3] if idx_day >= 3 else None
+                resolved_snapshots, snaps_for_endpoints = (
+                    _resolve_r03_session_snapshots_for_execution(
+                        plan,
+                        day_text=day_text,
+                        t1_day=t1_day,
+                        t3_day=t3_day,
+                        fallback_snapshot_ids=snapshot_ids,
+                        fallback_resolver=paired_sector_snapshots,
+                    )
+                )
+                profile_revision = profile_revision_for_session(day, capture_id=cap_t)
                 cap_t1 = (
                     int(cap_by_day[t1_day.isoformat()])
                     if isinstance(cap_by_day, Mapping)
@@ -15125,26 +15491,6 @@ def _execute_shared_production_chain_impl(
 
                 prof_rev_t1 = _safe_endpoint_profile_rev(t1_day, ep_cap=cap_t1)
                 prof_rev_t3 = _safe_endpoint_profile_rev(t3_day, ep_cap=cap_t3)
-                if isinstance(snap_by_day, Mapping):
-                    snaps_for_endpoints = {
-                        "t": resolved_snapshots,
-                        "t1": (
-                            snap_by_day.get(t1_day.isoformat())
-                            if t1_day is not None and t1_day.isoformat() in snap_by_day
-                            else None
-                        ),
-                        "t3": (
-                            snap_by_day.get(t3_day.isoformat())
-                            if t3_day is not None and t3_day.isoformat() in snap_by_day
-                            else None
-                        ),
-                    }
-                else:
-                    snaps_for_endpoints = {
-                        "t": resolved_snapshots,
-                        "t1": resolved_snapshots,
-                        "t3": resolved_snapshots,
-                    }
                 bound_r03_units = []
                 for unit in day_units:
                     bu = dict(unit)

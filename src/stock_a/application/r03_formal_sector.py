@@ -1269,6 +1269,34 @@ def _call_compute_sector_native_day(
     return compute_sector_native_day(**kwargs)
 
 
+def _compute_basket_formation_r_t0(
+    basket: FrozenRotationBasket,
+    *,
+    incomparable_price_members: frozenset[str] | set[str] | None = None,
+) -> Fraction | None:
+    """基于同一合法评估篮子与相同经济坐标计算 t0 形成收益 formation_R(t0)。
+
+    - 未换基时与原冻结篮子形成收益一致；
+    - 合法供应方除权换基时基于内存新坐标评估篮子 (eval_b, eval_p) 计算分母，
+      与 evaluate_basket_metrics 中的分子 formation_R(u) 严格同坐标，绝不修改原冻结表；
+    - 若存在坐标不可比成员或缺少合法正价格/权重，诚实返回 None。
+    """
+    if not basket.members:
+        return None
+    incomp = incomparable_price_members or frozenset()
+    acc = Fraction(0)
+    for eid in basket.members:
+        if eid in incomp:
+            return None
+        w = basket.weights.get(eid)
+        bp = basket.b_prices.get(eid)
+        pp = basket.p_prices.get(eid)
+        if w is None or bp is None or bp <= 0 or pp is None or pp <= 0:
+            return None
+        acc += w * (pp / bp - 1)
+    return acc
+
+
 def _call_step_rotation(
     *,
     session_gap: int | None,
@@ -1437,6 +1465,10 @@ def run_r03_formal_sector_day(
                 and not missing_prev_session
                 and contract_ok
             ):
+                eval_formation_r_t0 = _compute_basket_formation_r_t0(
+                    eval_basket,
+                    incomparable_price_members=incomparable_price_members,
+                )
                 basket_metrics = evaluate_basket_metrics(
                     eval_basket,
                     prices_u=rot_in["prices_t"],
@@ -1447,7 +1479,7 @@ def run_r03_formal_sector_day(
                     top1_concentration=nr["concentration"].get("top1_concentration"),
                     quote_states_u=rot_in["quote_states_t"],
                     last_actual_quotes_u=rot_in["last_actual_quotes_t"],
-                    formation_r_t0=rec_prev.get("formation_r_t0") if rec_prev else None,
+                    formation_r_t0=eval_formation_r_t0,
                     incomparable_price_members=incomparable_price_members,
                 )
 
@@ -2227,6 +2259,10 @@ def run_r03_formal_sector_for_session(
                     )
                 )
                 _rec["eval_basket"] = _eval_bask
+                _rec["eval_formation_r_t0"] = _compute_basket_formation_r_t0(
+                    _eval_bask,
+                    incomparable_price_members=_incomp_members,
+                )
                 _rec["incomparable_price_members"] = _incomp_members
                 _rec["origin_coordinate_comparable"] = True
 
