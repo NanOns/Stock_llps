@@ -2259,10 +2259,6 @@ def run_r03_formal_sector_for_session(
                     )
                 )
                 _rec["eval_basket"] = _eval_bask
-                _rec["eval_formation_r_t0"] = _compute_basket_formation_r_t0(
-                    _eval_bask,
-                    incomparable_price_members=_incomp_members,
-                )
                 _rec["incomparable_price_members"] = _incomp_members
                 _rec["origin_coordinate_comparable"] = True
 

@@ -1781,6 +1781,26 @@ def _apply_dynamic_recompute_units_to_plan(
 _COMPLETED_PROGRESS_STATUSES = frozenset({"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"})
 
 
+def _is_verified_completed_progress_row(row: Mapping[str, Any]) -> bool:
+    """复用现有正式完成条件判定历史进度行是否有效完成，排除仅计划性质的 NO_CHANGE。"""
+    status = str(row.get("status") or "")
+    if status not in _COMPLETED_PROGRESS_STATUSES:
+        return False
+    completed_at = row.get("completed_at")
+    if not isinstance(completed_at, datetime):
+        return False
+    expected_rows = row.get("expected_rows")
+    verified_rows = row.get("verified_rows")
+    if (
+        type(expected_rows) is not int
+        or type(verified_rows) is not int
+        or expected_rows < 0
+        or verified_rows != expected_rows
+    ):
+        return False
+    return True
+
+
 def _valid_snapshot_pair_ids(value: Any) -> dict[str, int] | None:
     """校验并返回合法、互异、正整数的行业/概念快照 ID 配对。"""
     if not isinstance(value, Mapping) or set(value) != {"INDUSTRY", "CONCEPT"}:
@@ -1807,11 +1827,13 @@ def _reduce_completed_r03_snapshot_binding_rows(
     """从候选进度记录中严格归约每个历史研究日已有效完成的唯一合法 R03 成员快照原绑定。
 
     规则：
-    1) 仅接受 COMPLETED / ALREADY_COMPLETE / NO_CHANGE，严禁采纳未有效完成的进度
-       （RUNNING / FAILED / INTERRUPTED / INCOMPLETE / NOT_COMPUTED / CLEARED 等）；
+    1) 复用现有正式完成条件：status 属于 COMPLETED / ALREADY_COMPLETE / NO_CHANGE，
+       且具备实际完成时间 completed_at、expected_rows >= 0 且 verified_rows == expected_rows；
+       严禁采纳仅计划性质的 NO_CHANGE（completed_at/expected_rows/verified_rows 为空）
+       及未有效完成的进度（RUNNING / FAILED / INTERRUPTED / INCOMPLETE / NOT_COMPUTED / CLEARED 等）；
     2) 排除当前运行任务自身（exclude_job_id）；
-    3) 按 (target_session, business_table) 取最新一条有效已完成进度行，严禁在最新有效完成行
-       缺少合法配对快照时静默退回更老记录；
+    3) 按 (target_session, business_table) 以实际完成时间 completed_at 取最新一条有效已完成进度行，
+       严禁在最新有效完成行缺少合法配对快照时静默退回更老记录；
     4) 校验行业/概念快照 ID 互异为正整数，且在提供来源元数据时确认来源类别与 observed_at 同次观察一致；
     5) 同日多张 R03 业务表最新有效已完成绑定若不一致，标记冲突而不盲选。
     """
@@ -1828,8 +1850,7 @@ def _reduce_completed_r03_snapshot_binding_rows(
     for seq_idx, row in enumerate(rows):
         if not isinstance(row, Mapping):
             continue
-        status = str(row.get("status") or "")
-        if status not in _COMPLETED_PROGRESS_STATUSES:
+        if not _is_verified_completed_progress_row(row):
             continue
         row_job_id = row.get("job_id")
         if (
@@ -1848,17 +1869,20 @@ def _reduce_completed_r03_snapshot_binding_rows(
             day_iso = ts_raw
         else:
             continue
-        eff_time = row.get("effective_time")
-        eff_ts = (
-            eff_time.timestamp()
-            if isinstance(eff_time, datetime)
-            else float(eff_time)
-            if isinstance(eff_time, (int, float))
+        completed_at = row["completed_at"]
+        assert isinstance(completed_at, datetime)
+        completed_ts = completed_at.timestamp()
+        updated_at = row.get("updated_at")
+        updated_ts = (
+            updated_at.timestamp()
+            if isinstance(updated_at, datetime)
+            else float(updated_at)
+            if isinstance(updated_at, (int, float))
             else float("-inf")
         )
         rank_key = (
-            eff_time is not None,
-            eff_ts,
+            completed_ts,
+            updated_ts,
             str(row_job_id or ""),
             -seq_idx,
         )
@@ -1933,19 +1957,16 @@ def _read_completed_r03_historical_snapshot_bindings_in_cursor(
                   p.business_table,
                   p.job_id,
                   p.status,
+                  p.completed_at,
+                  p.expected_rows,
+                  p.verified_rows,
                   p.industry_snapshot_id,
                   p.concept_snapshot_id,
                   ind_s.source_kind AS industry_source_kind,
                   con_s.source_kind AS concept_source_kind,
                   ind_s.observed_at AS industry_observed_at,
                   con_s.observed_at AS concept_observed_at,
-                  COALESCE(
-                      p.completed_at,
-                      p.verified_at,
-                      p.updated_at,
-                      j.completed_at,
-                      j.updated_at
-                  ) AS effective_time
+                  COALESCE(p.updated_at, j.updated_at) AS updated_at
            FROM stock.data_job_progress p
            JOIN stock.data_jobs j ON j.job_id = p.job_id
            LEFT JOIN stock.tdx_sector_source_snapshots ind_s
@@ -1955,16 +1976,21 @@ def _read_completed_r03_historical_snapshot_bindings_in_cursor(
            WHERE p.target_session <= %s
              AND p.business_table = ANY(%s::text[])
              AND p.status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+             AND NOT (
+                 p.status = 'NO_CHANGE'
+                 AND p.completed_at IS NULL
+                 AND p.expected_rows IS NULL
+             )
+             AND p.completed_at IS NOT NULL
+             AND p.expected_rows IS NOT NULL
+             AND p.verified_rows IS NOT NULL
+             AND p.expected_rows >= 0
+             AND p.verified_rows = p.expected_rows
              AND (%s::uuid IS NULL OR p.job_id <> %s)
            ORDER BY p.target_session,
                     p.business_table,
-                    COALESCE(
-                        p.completed_at,
-                        p.verified_at,
-                        p.updated_at,
-                        j.completed_at,
-                        j.updated_at
-                    ) DESC,
+                    p.completed_at DESC,
+                    COALESCE(p.updated_at, j.updated_at) DESC,
                     p.job_id DESC""",
         (
             cutoff,
@@ -1978,13 +2004,16 @@ def _read_completed_r03_historical_snapshot_bindings_in_cursor(
         "business_table",
         "job_id",
         "status",
+        "completed_at",
+        "expected_rows",
+        "verified_rows",
         "industry_snapshot_id",
         "concept_snapshot_id",
         "industry_source_kind",
         "concept_source_kind",
         "industry_observed_at",
         "concept_observed_at",
-        "effective_time",
+        "updated_at",
     )
     rows = [dict(zip(cols, raw, strict=True)) for raw in cursor.fetchall()]
     return _reduce_completed_r03_snapshot_binding_rows(
@@ -2066,7 +2095,14 @@ def _apply_dynamic_historical_r03_snapshot_bindings(
         for k, v in (plan.get("_dynamic_historical_r03_snapshot_errors") or {}).items()
         if v
     }
-    snap_by_day_map = plan.setdefault("sector_snapshot_ids_by_session", {})
+    raw_snap_by_day = plan.get("sector_snapshot_ids_by_session")
+    snap_by_day_map: dict[str, dict[str, int]] | None = (
+        raw_snap_by_day
+        if isinstance(raw_snap_by_day, dict)
+        else (dict(raw_snap_by_day) if isinstance(raw_snap_by_day, Mapping) else None)
+    )
+    if snap_by_day_map is not None:
+        plan["sector_snapshot_ids_by_session"] = snap_by_day_map
     err_src = historical_binding_errors or {}
 
     # 同步保存全部历史日（< target_session）的已有效完成原绑定，供动态历史 R03 的 t-1 / t-3 端点安全复用
@@ -2085,14 +2121,18 @@ def _apply_dynamic_historical_r03_snapshot_bindings(
         valid_pair = _valid_snapshot_pair_ids(
             historical_completed_bindings.get(day_iso)
         )
+        if valid_pair is None and day_iso not in err_src:
+            valid_pair = _valid_snapshot_pair_ids(verified_map.get(day_iso))
         if valid_pair is not None:
             verified_map[day_iso] = dict(valid_pair)
-            snap_by_day_map[day_iso] = dict(valid_pair)
+            if snap_by_day_map is not None:
+                snap_by_day_map[day_iso] = dict(valid_pair)
             error_map.pop(day_iso, None)
             verified_dyn_sessions.append(day_iso)
         else:
             verified_map.pop(day_iso, None)
-            snap_by_day_map.pop(day_iso, None)
+            if snap_by_day_map is not None:
+                snap_by_day_map.pop(day_iso, None)
             reason = (
                 str(err_src.get(day_iso))
                 if err_src.get(day_iso)
@@ -2109,6 +2149,158 @@ def _apply_dynamic_historical_r03_snapshot_bindings(
         "verified_sessions": verified_dyn_sessions,
         "missing_sessions": missing_dyn_sessions,
     }
+
+
+def _resolve_protected_dynamic_historical_snapshot_pair(
+    plan: Mapping[str, Any],
+    day_text: str,
+) -> tuple[bool, dict[str, int] | None]:
+    """若 day_text 属于动态历史保护日，仅返回已验证历史原绑定，缺证或冲突时直接抛 DataJobError。"""
+    dyn_hist_days = plan.get("_dynamic_historical_r03_sessions")
+    is_dynamic_historical = (
+        isinstance(dyn_hist_days, (set, frozenset, list, tuple))
+        and day_text in dyn_hist_days
+    )
+    if not is_dynamic_historical:
+        return False, None
+    verified_map = plan.get("_dynamic_historical_r03_verified_snapshots")
+    bound_pair = (
+        _valid_snapshot_pair_ids(verified_map.get(day_text))
+        if isinstance(verified_map, Mapping)
+        else None
+    )
+    if bound_pair is None:
+        err_map = plan.get("_dynamic_historical_r03_snapshot_errors")
+        err_code = (
+            str(err_map.get(day_text))
+            if isinstance(err_map, Mapping) and err_map.get(day_text)
+            else "DYNAMIC_R03_HISTORICAL_SNAPSHOT_UNVERIFIED"
+        )
+        raise DataJobError(
+            err_code,
+            f"动态历史R03研究日({day_text})无法确认已有效完成的原绑定TDX行业/概念成员快照，拒绝以未完成进度或本次新快照替代。",
+            status=409,
+        )
+    return True, dict(bound_pair)
+
+
+def _resolve_day_sector_snapshots_for_execution(
+    plan: Mapping[str, Any],
+    *,
+    day_key: str,
+    fallback_snapshot_ids: Mapping[str, int] | None,
+    fallback_resolver: Callable[[], dict[str, int]],
+) -> dict[str, int]:
+    """按日期解析业务执行所需板块成员快照，严禁动态历史保护日回退本次新快照。"""
+    is_protected, bound_pair = _resolve_protected_dynamic_historical_snapshot_pair(
+        plan, day_key
+    )
+    if is_protected:
+        assert bound_pair is not None
+        return dict(bound_pair)
+    snap_by_day = plan.get("sector_snapshot_ids_by_session")
+    if isinstance(snap_by_day, Mapping) and day_key in snap_by_day:
+        return dict(snap_by_day[day_key])
+    return (
+        dict(fallback_snapshot_ids)
+        if fallback_snapshot_ids is not None
+        else fallback_resolver()
+    )
+
+
+def _resolve_sector_transition_snapshots_for_execution(
+    plan: Mapping[str, Any],
+    *,
+    target_text: str,
+    previous_text: str,
+    stored_prev_snapshots: Mapping[str, int] | None,
+    fallback_snapshot_ids: Mapping[str, int] | None,
+    fallback_resolver: Callable[[], dict[str, int]],
+) -> tuple[dict[str, int], dict[str, int]]:
+    """解析 SECTOR_TRANSITION 的目标日与前一日成员快照，严禁受保护历史日回退新快照。"""
+    target_snapshots = _resolve_day_sector_snapshots_for_execution(
+        plan,
+        day_key=target_text,
+        fallback_snapshot_ids=fallback_snapshot_ids,
+        fallback_resolver=fallback_resolver,
+    )
+    if stored_prev_snapshots is not None:
+        prev_snapshots = dict(stored_prev_snapshots)
+    else:
+        is_prev_protected, prev_bound = (
+            _resolve_protected_dynamic_historical_snapshot_pair(plan, previous_text)
+        )
+        if is_prev_protected:
+            assert prev_bound is not None
+            prev_snapshots = dict(prev_bound)
+        else:
+            explicit_snap_map = plan.get("sector_snapshot_ids_by_session")
+            if (
+                isinstance(explicit_snap_map, Mapping)
+                and previous_text in explicit_snap_map
+            ):
+                prev_snapshots = dict(explicit_snap_map[previous_text])
+            else:
+                prev_snapshots = dict(target_snapshots)
+    return target_snapshots, prev_snapshots
+
+
+def _update_plan_sector_snapshots_after_membership_stage(
+    plan: dict[str, Any],
+    *,
+    snapshot_ids: Mapping[str, int],
+    units: Sequence[Mapping[str, Any]],
+    stored_prev_snaps: Mapping[date, Mapping[str, int]],
+) -> None:
+    """在板块成员阶段完成后更新计划默认快照映射，同时保护已确认历史绑定及缺证保护日不被覆盖。"""
+    plan["sector_snapshot_ids"] = dict(snapshot_ids)
+    snap_by_day = plan.get("sector_snapshot_ids_by_session")
+    if not isinstance(snap_by_day, dict):
+        return
+    protected_days = {
+        str(x) for x in (plan.get("_dynamic_historical_r03_sessions") or ()) if x
+    }
+    verified_map = plan.get("_dynamic_historical_r03_verified_snapshots")
+    verified_days = (
+        {
+            str(k): valid_p
+            for k, v in verified_map.items()
+            if (valid_p := _valid_snapshot_pair_ids(v)) is not None
+        }
+        if isinstance(verified_map, Mapping)
+        else {}
+    )
+
+    def _assign_if_unprotected(day_key: str) -> None:
+        if not day_key:
+            return
+        if day_key in protected_days:
+            if day_key in verified_days:
+                snap_by_day[day_key] = dict(verified_days[day_key])
+            else:
+                snap_by_day.pop(day_key, None)
+            return
+        if day_key in verified_days:
+            snap_by_day[day_key] = dict(verified_days[day_key])
+            return
+        snap_by_day[day_key] = dict(snapshot_ids)
+
+    target_day_key = plan.get("target_session")
+    if isinstance(target_day_key, str) and target_day_key:
+        _assign_if_unprotected(target_day_key)
+    for unit in units:
+        u_day = unit.get("target_session")
+        u_day_key = u_day.isoformat() if isinstance(u_day, date) else str(u_day or "")
+        if u_day_key:
+            _assign_if_unprotected(u_day_key)
+    transition_pairs = plan.get("sector_transition_pairs")
+    if isinstance(transition_pairs, Mapping):
+        for prev_text in transition_pairs.values():
+            if not isinstance(prev_text, str) or not prev_text:
+                continue
+            prev_day = date.fromisoformat(prev_text)
+            if prev_day not in stored_prev_snaps:
+                _assign_if_unprotected(prev_text)
 
 
 def _resolve_r03_session_snapshots_for_execution(
@@ -2129,30 +2321,12 @@ def _resolve_r03_session_snapshots_for_execution(
     - 正常 NON_PIT 初始化与常规当日执行路径：
       完全保留既有解析与回退规则不变。
     """
-    dyn_hist_days = plan.get("_dynamic_historical_r03_sessions")
-    is_dynamic_historical = (
-        isinstance(dyn_hist_days, (set, frozenset, list, tuple))
-        and day_text in dyn_hist_days
+    is_dynamic_historical, bound_pair = (
+        _resolve_protected_dynamic_historical_snapshot_pair(plan, day_text)
     )
     if is_dynamic_historical:
+        assert bound_pair is not None
         verified_map = plan.get("_dynamic_historical_r03_verified_snapshots")
-        bound_pair = (
-            _valid_snapshot_pair_ids(verified_map.get(day_text))
-            if isinstance(verified_map, Mapping)
-            else None
-        )
-        if bound_pair is None:
-            err_map = plan.get("_dynamic_historical_r03_snapshot_errors")
-            err_code = (
-                str(err_map.get(day_text))
-                if isinstance(err_map, Mapping) and err_map.get(day_text)
-                else "DYNAMIC_R03_HISTORICAL_SNAPSHOT_UNVERIFIED"
-            )
-            raise DataJobError(
-                err_code,
-                f"动态历史R03研究日({day_text})无法确认已有效完成的原绑定TDX行业/概念成员快照，拒绝以未完成进度或本次新快照替代。",
-                status=409,
-            )
 
         def _verified_ep(ep_day: date | None) -> dict[str, int] | None:
             if ep_day is None or not isinstance(verified_map, Mapping):
@@ -9272,45 +9446,33 @@ def _persist_sector_membership_stage(
         )
     if isinstance(plan, dict):
         old_sector_reason = plan.get("sector_snapshot_pair", {}).get("reason_code")
-        plan["sector_snapshot_ids"] = snapshot_ids
-        if isinstance(plan.get("sector_snapshot_ids_by_session"), dict):
-            target_day_key = plan.get("target_session")
-            if isinstance(target_day_key, str) and target_day_key:
-                plan["sector_snapshot_ids_by_session"][target_day_key] = dict(
-                    snapshot_ids
-                )
-            for unit in units:
-                u_day = unit.get("target_session")
-                u_day_key = (
-                    u_day.isoformat() if isinstance(u_day, date) else str(u_day or "")
-                )
-                if u_day_key:
-                    plan["sector_snapshot_ids_by_session"][u_day_key] = dict(
-                        snapshot_ids
-                    )
-            transition_pairs = plan.get("sector_transition_pairs")
-            if isinstance(transition_pairs, Mapping):
-                from stock_a.storage.postgres.sector_pulse_facts import (
-                    read_stored_sector_pulse_snapshots_by_session,
-                )
+        stored_prev_snaps: dict[date, dict[str, int]] = {}
+        transition_pairs = plan.get("sector_transition_pairs")
+        if isinstance(plan.get("sector_snapshot_ids_by_session"), dict) and isinstance(
+            transition_pairs, Mapping
+        ):
+            from stock_a.storage.postgres.sector_pulse_facts import (
+                read_stored_sector_pulse_snapshots_by_session,
+            )
 
-                prev_days = [
-                    date.fromisoformat(prev_text)
-                    for prev_text in transition_pairs.values()
-                    if isinstance(prev_text, str) and prev_text
-                ]
-                stored_prev_snaps = (
-                    read_stored_sector_pulse_snapshots_by_session(
-                        config, sessions=prev_days
-                    )
-                    if prev_days
-                    else {}
+            prev_days = [
+                date.fromisoformat(prev_text)
+                for prev_text in transition_pairs.values()
+                if isinstance(prev_text, str) and prev_text
+            ]
+            stored_prev_snaps = (
+                read_stored_sector_pulse_snapshots_by_session(
+                    config, sessions=prev_days
                 )
-                for prev_day in prev_days:
-                    if prev_day not in stored_prev_snaps:
-                        plan["sector_snapshot_ids_by_session"][prev_day.isoformat()] = (
-                            dict(snapshot_ids)
-                        )
+                if prev_days
+                else {}
+            )
+        _update_plan_sector_snapshots_after_membership_stage(
+            plan,
+            snapshot_ids=snapshot_ids,
+            units=units,
+            stored_prev_snaps=stored_prev_snaps,
+        )
         plan["sector_snapshot_pair"] = {
             "status": "AVAILABLE",
             "snapshot_ids": snapshot_ids,
@@ -14687,13 +14849,11 @@ def _execute_shared_production_chain_impl(
         )
 
     def _day_sector_snapshots(day_key: str) -> dict[str, int]:
-        snap_by_day = plan.get("sector_snapshot_ids_by_session")
-        if isinstance(snap_by_day, Mapping) and day_key in snap_by_day:
-            return dict(snap_by_day[day_key])
-        return (
-            dict(snapshot_ids)
-            if snapshot_ids is not None
-            else paired_sector_snapshots()
+        return _resolve_day_sector_snapshots_for_execution(
+            plan,
+            day_key=day_key,
+            fallback_snapshot_ids=snapshot_ids,
+            fallback_resolver=paired_sector_snapshots,
         )
 
     if "SECTOR_PULSE" in research_modules:
@@ -14704,8 +14864,6 @@ def _execute_shared_production_chain_impl(
 
         for day_text in plan.get("sector_pulse_sessions", ()):
             day = date.fromisoformat(day_text)
-            day_cap = _day_qfq_capture(day_text)
-            day_snapshots = _day_sector_snapshots(day_text)
             day_units = [
                 unit
                 for unit in plan.get("stage_units", ())
@@ -14714,6 +14872,23 @@ def _execute_shared_production_chain_impl(
                 and unit.get("status") == "NOT_STARTED"
             ]
             if not day_units:
+                continue
+            try:
+                day_cap = _day_qfq_capture(day_text)
+                day_snapshots = _day_sector_snapshots(day_text)
+            except Exception as error:  # noqa: BLE001 - 受保护历史日缺证等异常仅影响该日 SECTOR_PULSE 未闭合单元。
+                mark_units_incomplete(
+                    day_units,
+                    stage_code="SECTOR_PULSE",
+                    error=error,
+                    message_prefix="行业/GN PULSE QFQ生产或独立读回未闭合",
+                )
+                incomplete_stage_errors.append(
+                    (
+                        str(getattr(error, "code", type(error).__name__)),
+                        f"行业/GN PULSE({day_text})未闭合：{str(error)[:300]}",
+                    )
+                )
                 continue
             previous_progress = data_job_pg.read_progress_unit(
                 config,
@@ -14929,7 +15104,6 @@ def _execute_shared_production_chain_impl(
             read_stored_sector_pulse_snapshots_by_session,
         )
 
-        explicit_snap_map = plan.get("sector_snapshot_ids_by_session")
         for target_text, previous_text in sorted(
             plan.get("sector_transition_pairs", {}).items()
         ):
@@ -14937,21 +15111,6 @@ def _execute_shared_production_chain_impl(
                 continue
             target_day = date.fromisoformat(target_text)
             previous_day = date.fromisoformat(previous_text)
-            prev_cap = _day_qfq_capture(previous_text)
-            target_cap = _day_qfq_capture(target_text)
-            target_snapshots = _day_sector_snapshots(target_text)
-            stored_prev = read_stored_sector_pulse_snapshots_by_session(
-                config, sessions=(previous_day,)
-            ).get(previous_day)
-            if stored_prev is not None:
-                prev_snapshots = dict(stored_prev)
-            elif (
-                isinstance(explicit_snap_map, Mapping)
-                and previous_text in explicit_snap_map
-            ):
-                prev_snapshots = dict(explicit_snap_map[previous_text])
-            else:
-                prev_snapshots = dict(target_snapshots)
             day_units = [
                 unit
                 for unit in plan.get("stage_units", ())
@@ -14960,6 +15119,36 @@ def _execute_shared_production_chain_impl(
                 and unit.get("status") == "NOT_STARTED"
             ]
             if not day_units:
+                continue
+            try:
+                prev_cap = _day_qfq_capture(previous_text)
+                target_cap = _day_qfq_capture(target_text)
+                stored_prev = read_stored_sector_pulse_snapshots_by_session(
+                    config, sessions=(previous_day,)
+                ).get(previous_day)
+                target_snapshots, prev_snapshots = (
+                    _resolve_sector_transition_snapshots_for_execution(
+                        plan,
+                        target_text=target_text,
+                        previous_text=previous_text,
+                        stored_prev_snapshots=stored_prev,
+                        fallback_snapshot_ids=snapshot_ids,
+                        fallback_resolver=paired_sector_snapshots,
+                    )
+                )
+            except Exception as error:  # noqa: BLE001 - 受保护历史日缺证等异常仅影响该日 SECTOR_TRANSITION 未闭合单元。
+                mark_units_incomplete(
+                    day_units,
+                    stage_code="SECTOR_TRANSITION",
+                    error=error,
+                    message_prefix="行业/GN相邻变化QFQ生产或独立读回未闭合",
+                )
+                incomplete_stage_errors.append(
+                    (
+                        str(getattr(error, "code", type(error).__name__)),
+                        f"行业/GN相邻变化({target_text})未闭合：{str(error)[:300]}",
+                    )
+                )
                 continue
             if prev_snapshots != target_snapshots:
                 for unit in day_units:
@@ -15666,7 +15855,6 @@ def _execute_shared_production_chain_impl(
         }
         for day_text in plan.get("module_output_sessions", {}).get("FOCUS_FORMAL", ()):
             day = date.fromisoformat(day_text)
-            day_cap = _day_qfq_capture(day_text)
             unit = next(
                 (
                     item
@@ -15681,11 +15869,16 @@ def _execute_shared_production_chain_impl(
             if unit is None:
                 continue
             begin_callback(job_id=job_id, units=[unit])
+            day_cap: int | None = None
             try:
-                context_snapshot_ids = _day_sector_snapshots(day_text)
-            except DataJobError:
-                context_snapshot_ids = None
-            try:
+                day_cap = _day_qfq_capture(day_text)
+                try:
+                    context_snapshot_ids = _day_sector_snapshots(day_text)
+                except DataJobError as snap_error:
+                    if snap_error.code == "SECTOR_SNAPSHOT_PAIR_UNAVAILABLE":
+                        context_snapshot_ids = None
+                    else:
+                        raise
                 profile_revision = profile_revision_for_session(day, capture_id=day_cap)
                 history_count = int(
                     profile_windows.get(
@@ -15807,7 +16000,6 @@ def _execute_shared_production_chain_impl(
 
         for day_text in plan.get("module_output_sessions", {}).get("FOCUS_FORMAL", ()):
             day = date.fromisoformat(day_text)
-            day_cap = _day_qfq_capture(day_text)
             unit = next(
                 (
                     item
@@ -15824,6 +16016,7 @@ def _execute_shared_production_chain_impl(
                 continue
             begin_callback(job_id=job_id, units=[unit])
             try:
+                day_cap = _day_qfq_capture(day_text)
                 day_snapshots = _day_sector_snapshots(day_text)
                 profile_revision = profile_revision_for_session(day, capture_id=day_cap)
                 report = persist_source_t0_early_observations_from_saved(
