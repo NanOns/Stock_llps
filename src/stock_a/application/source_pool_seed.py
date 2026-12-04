@@ -39,6 +39,7 @@ from stock_a.research.entry_context.errors import ResearchEntryError
 from stock_a.research.entry_context.sessions import _load_calendar
 from stock_a.storage.postgres.baostock_price_facts import (
     read_baostock_price_history_batch,
+    read_baostock_price_history_bulk,
     read_baostock_price_page,
 )
 from stock_a.storage.postgres.baostock_universe import resolve_date_effective_universe
@@ -1040,6 +1041,28 @@ def compute_source_pool_seed(
     seed_facts = {}
     offset = 0
     context = (target_session, source_capture_id, sessions, profile_contract)
+    bulk_target_symbols = tuple(
+        sorted(
+            sym
+            for sym in profiles
+            if selected_symbols is None or sym in selected_symbols
+        )
+    )
+    bulk_histories: dict[str, list[dict[str, Any]]] | None = None
+    if len(bulk_target_symbols) > 100:
+        bulk_resp = read_baostock_price_history_bulk(
+            config,
+            source_symbols=bulk_target_symbols,
+            sessions=sessions,
+            price_coordinate="FORWARD_ADJUSTED",
+            cutoff=research_cutoff,
+        )
+        if bulk_resp.get("status") != "AVAILABLE" or any(
+            item.get("coverage_status") != "COMPLETE"
+            for item in bulk_resp.get("coverage", ())
+        ):
+            raise ValueError("Seed QFQ历史请求或行覆盖未闭合")
+        bulk_histories = bulk_resp["rows_by_symbol"]
     with ExitStack() as stack:
         pool = (
             stack.enter_context(
@@ -1082,41 +1105,48 @@ def compute_source_pool_seed(
                 )
             ]
             page_symbols = tuple(row["source_symbol"] for row in selected_target_rows)
-            histories_by_symbol = {symbol: [] for symbol in page_symbols}
-            history_offset = 0
-            history_total = None
-            while page_symbols:
-                history_page = read_baostock_price_history_batch(
-                    config,
-                    source_symbols=page_symbols,
-                    sessions=sessions,
-                    source_capture_id=None,
-                    price_coordinate="FORWARD_ADJUSTED",
-                    cutoff=research_cutoff,
-                    offset=history_offset,
-                    limit=5000,
-                )
-                page_info = history_page["page"]
-                if history_total is None:
-                    history_total = int(page_info["total"])
-                elif int(page_info["total"]) != history_total:
-                    raise ValueError("Seed QFQ历史分页期间分母发生变化")
-                if any(
-                    item.get("coverage_status") != "COMPLETE"
-                    for item in history_page.get("coverage", ())
-                ):
-                    raise ValueError("Seed QFQ历史请求或行覆盖未闭合")
-                for row in history_page.get("rows", ()):
-                    histories_by_symbol[row["source_symbol"]].append(row)
-                next_history = page_info.get("next_offset")
-                if next_history is None:
-                    break
-                history_offset = int(next_history)
-            if (
-                history_total is not None
-                and sum(map(len, histories_by_symbol.values())) != history_total
+            if bulk_histories is not None and all(
+                symbol in bulk_histories for symbol in page_symbols
             ):
-                raise ValueError("Seed QFQ历史页没有闭合")
+                histories_by_symbol = {
+                    symbol: list(bulk_histories[symbol]) for symbol in page_symbols
+                }
+            else:
+                histories_by_symbol = {symbol: [] for symbol in page_symbols}
+                history_offset = 0
+                history_total = None
+                while page_symbols:
+                    history_page = read_baostock_price_history_batch(
+                        config,
+                        source_symbols=page_symbols,
+                        sessions=sessions,
+                        source_capture_id=None,
+                        price_coordinate="FORWARD_ADJUSTED",
+                        cutoff=research_cutoff,
+                        offset=history_offset,
+                        limit=5000,
+                    )
+                    page_info = history_page["page"]
+                    if history_total is None:
+                        history_total = int(page_info["total"])
+                    elif int(page_info["total"]) != history_total:
+                        raise ValueError("Seed QFQ历史分页期间分母发生变化")
+                    if any(
+                        item.get("coverage_status") != "COMPLETE"
+                        for item in history_page.get("coverage", ())
+                    ):
+                        raise ValueError("Seed QFQ历史请求或行覆盖未闭合")
+                    for row in history_page.get("rows", ()):
+                        histories_by_symbol[row["source_symbol"]].append(row)
+                    next_history = page_info.get("next_offset")
+                    if next_history is None:
+                        break
+                    history_offset = int(next_history)
+                if (
+                    history_total is not None
+                    and sum(map(len, histories_by_symbol.values())) != history_total
+                ):
+                    raise ValueError("Seed QFQ历史页没有闭合")
             target_row_by_symbol = {
                 row["source_symbol"]: row for row in selected_target_rows
             }

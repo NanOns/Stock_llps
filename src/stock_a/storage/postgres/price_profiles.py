@@ -882,7 +882,8 @@ def list_profile_snapshots(
                             SELECT 1 FROM stock.source_raw_daily r2
                             WHERE r2.session_date=p.target_session
                               AND r2.source_symbol=p.source_symbol
-                              AND r2.qfq_source_capture_id IS NOT NULL
+                              AND r2.id=p.source_raw_id
+                              AND r2.qfq_source_capture_id=p.source_capture_id
                               AND r2.qfq_price_quality IS NOT NULL
                         )) AS complete,
                       p.history_calendar_id,p.history_calendar_revision,p.price_coordinate
@@ -1001,21 +1002,31 @@ def read_source_profile_observability(
             and source_capture_id in qfq_cap_ids
         ):
             cursor.execute(
-                """WITH qfq_request_codes AS (
-                       SELECT upper(source_code) AS source_code,
-                              bool_and(request_status IN ('COMPLETED','NO_DATA')
-                                AND (request_status='NO_DATA'
-                                     OR completed_through_session>=range_end_session)) AS complete,
-                              min(eligible_start_session) AS eligible_start,
-                              max(eligible_end_session) AS eligible_end
-                       FROM stock.source_capture_requests
-                       WHERE capture_id=ANY(%s::bigint[]) AND adjustment_flag='2' AND range_end_session<=%s
-                       GROUP BY upper(source_code)
+                """WITH target_rows AS (
+                       SELECT source_symbol, qfq_source_capture_id
+                       FROM stock.source_raw_daily
+                       WHERE session_date=%s
+                         AND qfq_source_capture_id IS NOT NULL
+                         AND qfq_price_quality IS NOT NULL
+                   ), row_req AS (
+                       SELECT tr.source_symbol,
+                              count(req.capture_id)::bigint AS matched_reqs,
+                              bool_and(req.request_status IN ('COMPLETED','NO_DATA')
+                                AND (req.request_status='NO_DATA'
+                                     OR req.completed_through_session>=req.range_end_session)) AS all_complete
+                       FROM target_rows tr
+                       LEFT JOIN stock.source_capture_requests req
+                         ON req.capture_id=tr.qfq_source_capture_id
+                        AND upper(req.source_code)=tr.source_symbol
+                        AND req.adjustment_flag='2'
+                        AND req.range_end_session<=%s
+                        AND %s BETWEEN req.eligible_start_session AND req.eligible_end_session
+                       GROUP BY tr.source_symbol
                    )
-                   SELECT count(*) FILTER (WHERE %s BETWEEN eligible_start AND eligible_end)::bigint,
-                          count(*) FILTER (WHERE %s BETWEEN eligible_start AND eligible_end AND complete)::bigint
-                   FROM qfq_request_codes""",
-                (qfq_cap_ids, cutoff, target_session, target_session),
+                   SELECT count(*) FILTER (WHERE matched_reqs > 0)::bigint,
+                          count(*) FILTER (WHERE matched_reqs > 0 AND all_complete)::bigint
+                   FROM row_req""",
+                (target_session, cutoff, target_session),
             )
             qfq_exp, qfq_comp = (int(v or 0) for v in cursor.fetchone())
             qfq_coord_closed = qfq_exp == raw_rows and qfq_comp == raw_rows
@@ -1026,26 +1037,32 @@ def read_source_profile_observability(
             and int(raw_quality_rows) == raw_rows
         ):
             cursor.execute(
-                """WITH raw_request_codes AS (
-                       SELECT upper(source_code) AS source_code,
-                              bool_and(request_status IN ('COMPLETED','NO_DATA')
-                                AND (request_status='NO_DATA'
-                                     OR completed_through_session>=range_end_session)) AS complete,
-                              min(eligible_start_session) AS eligible_start,
-                              max(eligible_end_session) AS eligible_end
-                       FROM stock.source_capture_requests
-                       WHERE capture_id=ANY(%s::bigint[]) AND adjustment_flag='3' AND range_end_session<=%s
-                       GROUP BY upper(source_code)
+                """WITH target_rows AS (
+                       SELECT source_symbol, raw_source_capture_id
+                       FROM stock.source_raw_daily
+                       WHERE session_date=%s
+                         AND qfq_source_capture_id IS NOT NULL
+                         AND qfq_price_quality IS NOT NULL
+                         AND raw_source_capture_id IS NOT NULL
+                   ), row_req AS (
+                       SELECT tr.source_symbol,
+                              count(req.capture_id)::bigint AS matched_reqs,
+                              bool_and(req.request_status IN ('COMPLETED','NO_DATA')
+                                AND (req.request_status='NO_DATA'
+                                     OR req.completed_through_session>=req.range_end_session)) AS all_complete
+                       FROM target_rows tr
+                       LEFT JOIN stock.source_capture_requests req
+                         ON req.capture_id=tr.raw_source_capture_id
+                        AND upper(req.source_code)=tr.source_symbol
+                        AND req.adjustment_flag='3'
+                        AND req.range_end_session<=%s
+                        AND %s BETWEEN req.eligible_start_session AND req.eligible_end_session
+                       GROUP BY tr.source_symbol
                    )
-                   SELECT count(*) FILTER (WHERE %s BETWEEN eligible_start AND eligible_end)::bigint,
-                          count(*) FILTER (WHERE %s BETWEEN eligible_start AND eligible_end AND complete)::bigint
-                   FROM raw_request_codes""",
-                (
-                    raw_cap_ids,
-                    cutoff,
-                    target_session,
-                    target_session,
-                ),
+                   SELECT count(*) FILTER (WHERE matched_reqs > 0)::bigint,
+                          count(*) FILTER (WHERE matched_reqs > 0 AND all_complete)::bigint
+                   FROM row_req""",
+                (target_session, cutoff, target_session),
             )
             raw_exp, raw_comp = (int(v or 0) for v in cursor.fetchone())
             raw_coord_closed = raw_exp == raw_rows and raw_comp == raw_rows
@@ -1148,17 +1165,38 @@ def read_source_profile_observability(
         if selected is not None:
             cursor.execute(
                 """WITH raw_symbols AS (
-                       SELECT DISTINCT source_symbol FROM stock.source_raw_daily
+                       SELECT source_symbol, id AS source_raw_id, qfq_source_capture_id
+                       FROM stock.source_raw_daily
                        WHERE session_date=%s AND qfq_source_capture_id IS NOT NULL
                          AND qfq_price_quality IS NOT NULL
                    ), profile_symbols AS (
-                       SELECT DISTINCT source_symbol FROM stock.source_symbol_price_profiles
+                       SELECT source_symbol, source_raw_id, source_capture_id
+                       FROM stock.source_symbol_price_profiles
                        WHERE target_session=%s
                    )
                    SELECT count(r.source_symbol)::bigint,count(p.source_symbol)::bigint,
-                          count(*) FILTER (WHERE r.source_symbol IS NOT NULL AND p.source_symbol IS NOT NULL)::bigint,
-                          count(*) FILTER (WHERE r.source_symbol IS NOT NULL AND p.source_symbol IS NULL)::bigint,
-                          count(*) FILTER (WHERE r.source_symbol IS NULL AND p.source_symbol IS NOT NULL)::bigint
+                          count(*) FILTER (
+                              WHERE r.source_symbol IS NOT NULL
+                                AND p.source_symbol IS NOT NULL
+                                AND r.source_raw_id=p.source_raw_id
+                                AND r.qfq_source_capture_id=p.source_capture_id
+                          )::bigint,
+                          count(*) FILTER (
+                              WHERE r.source_symbol IS NOT NULL
+                                AND (
+                                    p.source_symbol IS NULL
+                                    OR r.source_raw_id IS DISTINCT FROM p.source_raw_id
+                                    OR r.qfq_source_capture_id IS DISTINCT FROM p.source_capture_id
+                                )
+                          )::bigint,
+                          count(*) FILTER (
+                              WHERE p.source_symbol IS NOT NULL
+                                AND (
+                                    r.source_symbol IS NULL
+                                    OR r.source_raw_id IS DISTINCT FROM p.source_raw_id
+                                    OR r.qfq_source_capture_id IS DISTINCT FROM p.source_capture_id
+                                )
+                          )::bigint
                    FROM raw_symbols r FULL OUTER JOIN profile_symbols p USING (source_symbol)""",
                 (
                     target_session,
@@ -1294,7 +1332,8 @@ def _snapshot_for_session(
                         SELECT 1 FROM stock.source_raw_daily r2
                         WHERE r2.session_date=p.target_session
                           AND r2.source_symbol=p.source_symbol
-                          AND r2.qfq_source_capture_id IS NOT NULL
+                          AND r2.id=p.source_raw_id
+                          AND r2.qfq_source_capture_id=p.source_capture_id
                           AND r2.qfq_price_quality IS NOT NULL
                     )) AS complete
            FROM stock.source_symbol_price_profiles p
@@ -1602,6 +1641,8 @@ WITH old_rows AS (
     LEFT JOIN source_raw_daily r
       ON r.source_symbol=p.source_symbol
      AND r.session_date=p.target_session
+     AND r.id=p.source_raw_id
+     AND r.qfq_source_capture_id=p.source_capture_id
     WHERE p.target_session=%s
       AND p.price_coordinate=%s
 ), new_rows AS (
@@ -1633,6 +1674,8 @@ WITH old_rows AS (
     LEFT JOIN source_raw_daily r
       ON r.source_symbol=p.source_symbol
      AND r.session_date=p.target_session
+     AND r.id=p.source_raw_id
+     AND r.qfq_source_capture_id=p.source_capture_id
     WHERE p.target_session=%s
       AND p.price_coordinate=%s
 ), paired AS (
@@ -4921,24 +4964,33 @@ WHERE r.session_date=%s
             and resolved_capture_id in qfq_cap_ids
         ):
             cursor.execute(
-                """WITH qfq_req AS (
-                       SELECT upper(source_code) AS source_code,
-                              bool_and(request_status IN ('COMPLETED','NO_DATA')
-                                AND (request_status='NO_DATA'
-                                     OR completed_through_session>=range_end_session)) AS complete,
-                              min(eligible_start_session) AS eligible_start,
-                              max(eligible_end_session) AS eligible_end
-                       FROM stock.source_capture_requests
-                       WHERE capture_id=ANY(%s::bigint[]) AND adjustment_flag='2' AND range_end_session<=%s
-                       GROUP BY upper(source_code)
+                """WITH target_rows AS (
+                       SELECT source_symbol, qfq_source_capture_id
+                       FROM stock.source_raw_daily
+                       WHERE session_date=%s
+                         AND qfq_source_capture_id IS NOT NULL
+                         AND qfq_price_quality IS NOT NULL
+                   ), row_req AS (
+                       SELECT tr.source_symbol,
+                              count(req.capture_id)::bigint AS matched_reqs,
+                              bool_and(req.request_status IN ('COMPLETED','NO_DATA')
+                                AND (req.request_status='NO_DATA'
+                                     OR req.completed_through_session>=req.range_end_session)) AS all_complete
+                       FROM target_rows tr
+                       LEFT JOIN stock.source_capture_requests req
+                         ON req.capture_id=tr.qfq_source_capture_id
+                        AND upper(req.source_code)=tr.source_symbol
+                        AND req.adjustment_flag='2'
+                        AND req.range_end_session<=%s
+                        AND %s BETWEEN req.eligible_start_session AND req.eligible_end_session
+                       GROUP BY tr.source_symbol
                    )
-                   SELECT count(*) FILTER (WHERE %s BETWEEN eligible_start AND eligible_end)::bigint,
-                          count(*) FILTER (WHERE %s BETWEEN eligible_start AND eligible_end AND complete)::bigint
-                   FROM qfq_req""",
+                   SELECT count(*) FILTER (WHERE matched_reqs > 0)::bigint,
+                          count(*) FILTER (WHERE matched_reqs > 0 AND all_complete)::bigint
+                   FROM row_req""",
                 (
-                    qfq_cap_ids,
-                    max_target_session,
                     target_session,
+                    max_target_session,
                     target_session,
                 ),
             )
@@ -4952,24 +5004,34 @@ WHERE r.session_date=%s
             and int(raw_quality_total) == expected_total
         ):
             cursor.execute(
-                """WITH raw_req AS (
-                       SELECT upper(source_code) AS source_code,
-                              bool_and(request_status IN ('COMPLETED','NO_DATA')
-                                AND (request_status='NO_DATA'
-                                     OR completed_through_session>=range_end_session)) AS complete,
-                              min(eligible_start_session) AS eligible_start,
-                              max(eligible_end_session) AS eligible_end
-                       FROM stock.source_capture_requests
-                       WHERE capture_id=ANY(%s::bigint[]) AND adjustment_flag='3' AND range_end_session<=%s
-                       GROUP BY upper(source_code)
+                """WITH target_rows AS (
+                       SELECT source_symbol, raw_source_capture_id
+                       FROM stock.source_raw_daily
+                       WHERE session_date=%s
+                         AND qfq_source_capture_id IS NOT NULL
+                         AND qfq_price_quality IS NOT NULL
+                         AND raw_source_capture_id IS NOT NULL
+                   ), row_req AS (
+                       SELECT tr.source_symbol,
+                              count(req.capture_id)::bigint AS matched_reqs,
+                              bool_and(req.request_status IN ('COMPLETED','NO_DATA')
+                                AND (req.request_status='NO_DATA'
+                                     OR req.completed_through_session>=req.range_end_session)) AS all_complete
+                       FROM target_rows tr
+                       LEFT JOIN stock.source_capture_requests req
+                         ON req.capture_id=tr.raw_source_capture_id
+                        AND upper(req.source_code)=tr.source_symbol
+                        AND req.adjustment_flag='3'
+                        AND req.range_end_session<=%s
+                        AND %s BETWEEN req.eligible_start_session AND req.eligible_end_session
+                       GROUP BY tr.source_symbol
                    )
-                   SELECT count(*) FILTER (WHERE %s BETWEEN eligible_start AND eligible_end)::bigint,
-                          count(*) FILTER (WHERE %s BETWEEN eligible_start AND eligible_end AND complete)::bigint
-                   FROM raw_req""",
+                   SELECT count(*) FILTER (WHERE matched_reqs > 0)::bigint,
+                          count(*) FILTER (WHERE matched_reqs > 0 AND all_complete)::bigint
+                   FROM row_req""",
                 (
-                    raw_cap_ids,
-                    max_target_session,
                     target_session,
+                    max_target_session,
                     target_session,
                 ),
             )
@@ -4987,16 +5049,32 @@ WHERE r.session_date=%s
             )
         cursor.execute(
             """WITH raw_syms AS (
-                   SELECT DISTINCT source_symbol FROM source_raw_daily
+                   SELECT source_symbol, id AS source_raw_id, qfq_source_capture_id
+                   FROM source_raw_daily
                    WHERE session_date=%s AND qfq_source_capture_id IS NOT NULL
                      AND qfq_price_quality IS NOT NULL
                ), prof_syms AS (
-                   SELECT DISTINCT source_symbol FROM source_symbol_price_profiles
+                   SELECT source_symbol, source_raw_id, source_capture_id
+                   FROM source_symbol_price_profiles
                    WHERE target_session=%s
                )
                SELECT count(p.source_symbol)::bigint,
-                      count(*) FILTER (WHERE r.source_symbol IS NOT NULL AND p.source_symbol IS NULL)::bigint,
-                      count(*) FILTER (WHERE r.source_symbol IS NULL AND p.source_symbol IS NOT NULL)::bigint
+                      count(*) FILTER (
+                          WHERE r.source_symbol IS NOT NULL
+                            AND (
+                                p.source_symbol IS NULL
+                                OR r.source_raw_id IS DISTINCT FROM p.source_raw_id
+                                OR r.qfq_source_capture_id IS DISTINCT FROM p.source_capture_id
+                            )
+                      )::bigint,
+                      count(*) FILTER (
+                          WHERE p.source_symbol IS NOT NULL
+                            AND (
+                                r.source_symbol IS NULL
+                                OR r.source_raw_id IS DISTINCT FROM p.source_raw_id
+                                OR r.qfq_source_capture_id IS DISTINCT FROM p.source_capture_id
+                            )
+                      )::bigint
                FROM raw_syms r FULL OUTER JOIN prof_syms p USING (source_symbol)""",
             (
                 target_session,
@@ -5123,7 +5201,11 @@ ORDER BY 1, 2, 3""",
                 )
         cursor.execute(
             f"""SELECT count(*)::bigint FROM source_symbol_price_profiles p
-LEFT JOIN source_raw_daily r ON r.source_symbol=p.source_symbol AND r.session_date=p.target_session
+LEFT JOIN source_raw_daily r
+  ON r.source_symbol=p.source_symbol
+ AND r.session_date=p.target_session
+ AND r.id=p.source_raw_id
+ AND r.qfq_source_capture_id=p.source_capture_id
 WHERE {where_sql}""",
             parameters,
         )
@@ -5171,7 +5253,11 @@ WHERE {where_sql}""",
        {position_projection},
        {selected_profile_projection}
 FROM source_symbol_price_profiles p
-LEFT JOIN source_raw_daily r ON r.source_symbol=p.source_symbol AND r.session_date=p.target_session
+LEFT JOIN source_raw_daily r
+  ON r.source_symbol=p.source_symbol
+ AND r.session_date=p.target_session
+ AND r.id=p.source_raw_id
+ AND r.qfq_source_capture_id=p.source_capture_id
 WHERE {where_sql}
 ORDER BY p.source_symbol COLLATE "C" LIMIT %s OFFSET %s""",
             [*selected_profile_parameters, *parameters, limit, offset],

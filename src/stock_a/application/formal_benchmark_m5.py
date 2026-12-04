@@ -2706,6 +2706,23 @@ def produce_formal_benchmarks_and_m5_for_t0(
         controls_p0_updated = 0
         rebuilt_m5_obs_ids: set[int] = set()
         m5_match_reason_by_observation: dict[int, str] = {}
+        eligible_candidates_by_rule: dict[str, list[dict[str, Any]]] = {}
+        for candidate in eval_by_rule_entity.values():
+            if candidate["universe_status"] != "ELIGIBLE":
+                continue
+            sym = candidate["source_symbol"]
+            if entity_by_symbol.get(sym) != candidate["entity_id"]:
+                continue
+            eligible_candidates_by_rule.setdefault(
+                str(candidate["rule_id"]), []
+            ).append(candidate)
+        pool_cache: dict[
+            tuple[str, bool],
+            tuple[
+                list[M5Candidate],
+                dict[tuple[Any, Any, Any], list[M5Candidate]],
+            ],
+        ] = {}
         for obs in obs_rows:
             obs_id = int(obs[0])
             if obs[2] != "STOCK":
@@ -2813,19 +2830,16 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 pos60=_to_fraction(obs[11], obs[12]) if obs[24] == "OBSERVED" else None,
                 amt20=_to_fraction(obs[13], obs[14]) if obs[25] == "OBSERVED" else None,
             )
-            pool: list[M5Candidate] = []
-            for candidate in eval_by_rule_entity.values():
-                if candidate["rule_id"] != rule_id:
-                    continue
-                if candidate["universe_status"] != "ELIGIBLE":
-                    continue
-                sym = candidate["source_symbol"]
-                if entity_by_symbol.get(sym) != candidate["entity_id"]:
-                    continue
-                market_member = market_p0_by_entity.get(candidate["entity_id"])
-                pinfo = price_info_by_symbol.get(sym, {})
-                pool.append(
-                    M5Candidate(
+            pool_key = (rule_id, obs_pit)
+            cached_pool = pool_cache.get(pool_key)
+            if cached_pool is None:
+                pool = []
+                buckets: dict[tuple[Any, Any, Any], list[M5Candidate]] = {}
+                for candidate in eligible_candidates_by_rule.get(rule_id, ()):
+                    sym = candidate["source_symbol"]
+                    market_member = market_p0_by_entity.get(candidate["entity_id"])
+                    pinfo = price_info_by_symbol.get(sym, {})
+                    cand_obj = M5Candidate(
                         entity_id=candidate["entity_id"],
                         source_symbol=sym,
                         rule_state=candidate["state"],
@@ -2844,7 +2858,15 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         pos60=candidate["pos60"],
                         amt20=candidate["amt20"],
                     )
-                )
+                    pool.append(cand_obj)
+                    buckets.setdefault(
+                        (cand_obj.board_type, cand_obj.is_st, cand_obj.industry_id),
+                        [],
+                    ).append(cand_obj)
+                cached_pool = (pool, buckets)
+                pool_cache[pool_key] = cached_pool
+            else:
+                pool, buckets = cached_pool
             industry_snapshot_present = bool(
                 verified_snapshot_ids_by_pit[obs_pit]["INDUSTRY"]
             )
@@ -2855,22 +2877,42 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     "controls": [],
                     "reason": "M5_RESEARCH_UNIVERSE_OR_RULE_KEYS_INCOMPLETE",
                 }
-            elif any(
-                _candidate_m5_state_is_unknown(
-                    target,
-                    candidate,
-                    industry_snapshot_present=industry_snapshot_present,
-                )
-                for candidate in pool
-            ):
-                match = {
-                    "match_status": "UNKNOWN",
-                    "match_k": 0,
-                    "controls": [],
-                    "reason": "M5_POTENTIAL_CONTROL_HAS_UNKNOWN_REQUIRED_FACT",
-                }
             else:
-                match = match_m5_controls_for_t0(target, pool)
+                # 精确三态分桶：与全量扫描 pool 100% 数学等价（包含所有 None 维度通配桶）
+                if (
+                    target.board_type is not None
+                    and target.is_st is not None
+                    and target.industry_id is not None
+                ):
+                    unknown_scan_pool: list[M5Candidate] = []
+                    for tb in (target.board_type, None):
+                        for ts in (target.is_st, None):
+                            for ti in (target.industry_id, None):
+                                bucket_items = buckets.get((tb, ts, ti))
+                                if bucket_items:
+                                    unknown_scan_pool.extend(bucket_items)
+                    exact_match_pool = buckets.get(
+                        (target.board_type, target.is_st, target.industry_id), ()
+                    )
+                else:
+                    unknown_scan_pool = pool
+                    exact_match_pool = pool
+                if any(
+                    _candidate_m5_state_is_unknown(
+                        target,
+                        candidate,
+                        industry_snapshot_present=industry_snapshot_present,
+                    )
+                    for candidate in unknown_scan_pool
+                ):
+                    match = {
+                        "match_status": "UNKNOWN",
+                        "match_k": 0,
+                        "controls": [],
+                        "reason": "M5_POTENTIAL_CONTROL_HAS_UNKNOWN_REQUIRED_FACT",
+                    }
+                else:
+                    match = match_m5_controls_for_t0(target, exact_match_pool)
             if match.get("reason"):
                 m5_match_reason_by_observation[obs_id] = str(match["reason"])
             member_controls = (

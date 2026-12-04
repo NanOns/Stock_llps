@@ -40,6 +40,7 @@ from stock_a.storage.postgres.source_raw import (
 from stock_a.storage.postgres.baostock_price_facts import (
     BaoStockPriceFactsError,
     read_baostock_price_history_batch,
+    read_baostock_price_history_bulk,
 )
 from stock_a.storage.postgres.baostock_universe import resolve_date_effective_universe
 
@@ -461,6 +462,11 @@ def _compute_profile_page_records(
     return page_records, page_failures
 
 
+def _profile_contract_worker_init(profile_contract: Mapping[str, Any]) -> None:
+    """多日共享进程池初始化：仅绑定不随交易日变化的只读合同。"""
+    _PROFILE_PAGE_WORKER_CTX["profile_contract"] = profile_contract
+
+
 def _profile_page_worker_compute(
     page: Mapping[str, Any],
 ) -> tuple[list[dict[str, Any]], int]:
@@ -473,6 +479,95 @@ def _profile_page_worker_compute(
         source_capture_id=_PROFILE_PAGE_WORKER_CTX["source_capture_id"],
         source_context=_PROFILE_PAGE_WORKER_CTX["source_context"],
     )
+
+
+def _profile_page_worker_compute_with_day(
+    payload: tuple[
+        Mapping[str, Any],
+        date,
+        tuple[date, ...],
+        Mapping[str, Any] | None,
+        int | None,
+        Mapping[str, Any],
+    ],
+) -> tuple[list[dict[str, Any]], int]:
+    """多日共享进程池单页计算入口：与单日进程池结果完全等价。"""
+    (
+        page,
+        target_session,
+        session_dates,
+        cross_section_bundle,
+        source_capture_id,
+        source_context,
+    ) = payload
+    return _compute_profile_page_records(
+        page,
+        target_session=target_session,
+        session_dates=session_dates,
+        profile_contract=_PROFILE_PAGE_WORKER_CTX["profile_contract"],
+        cross_section_bundle=cross_section_bundle,
+        source_capture_id=source_capture_id,
+        source_context=source_context,
+    )
+
+
+def _build_profile_page_from_histories(
+    *,
+    source_symbols: tuple[str, ...],
+    histories: Mapping[str, Sequence[dict[str, Any]]],
+    sessions: tuple[date, ...],
+) -> dict[str, Any]:
+    """将批量读取的历史行字典切片为与 _read_baostock_profile_page 完全同构的单页结构。"""
+    candidates = []
+    target_session = sessions[-1]
+    target_status_counts: Counter[str] = Counter()
+    for symbol in source_symbols:
+        rows = sorted(histories.get(symbol, ()), key=lambda item: item["session_date"])
+        row_dates = {item["session_date"] for item in rows}
+        target_row = next(
+            (item for item in rows if item["session_date"] == target_session), None
+        )
+        if target_row is None:
+            raise PgPriceProfileError(
+                "PROFILE_TARGET_RAW_MISSING", f"BaoStock QFQ分页缺少目标日{symbol}"
+            )
+        target_status_counts[str(target_row.get("bar_status") or "READ_FAILED")] += 1
+        candidates.append(
+            {
+                "source_symbol": symbol,
+                "market": target_row["market"],
+                "board": target_row["board"],
+                "history_rows": rows,
+                "missing_sessions": [
+                    session.isoformat()
+                    for session in sessions
+                    if session not in row_dates
+                ],
+            }
+        )
+    if len(candidates) != len(source_symbols):
+        raise PgPriceProfileError(
+            "PROFILE_BATCH_DENOMINATOR_MISMATCH", "BaoStock QFQ来源代码分页没有闭合"
+        )
+    return {
+        "status": "AVAILABLE",
+        "total_count": len(candidates),
+        "version_status": "CLOSED",
+        "version_row_count": len(candidates),
+        "version_expected_row_count": len(candidates),
+        "partition_closed": True,
+        "market_filter": "ALL",
+        "board_filter": "ALL",
+        "session_start": sessions[0].isoformat(),
+        "session_end": sessions[-1].isoformat(),
+        "session_count": len(sessions),
+        "offset": 0,
+        "limit": len(candidates),
+        "page_count": len(candidates),
+        "next_offset": None,
+        "candidates": candidates,
+        "bar_status_counts": dict(target_status_counts),
+    }
 
 
 def _read_baostock_profile_page(
@@ -612,6 +707,7 @@ def run_source_symbol_price_profile(
     profile_contract: dict[str, Any],
     cross_section_universe_version: str | None = None,
     cross_section_universe_capture_id: int | None = None,
+    compute_pool: ProcessPoolExecutor | None = None,
 ) -> dict[str, Any]:
     """按精确Raw包和捕获读取价格，复用Core43/Profile11并保存typed画像。"""
     if scope != SOURCE_SYMBOL_PROFILE_SCOPE:
@@ -740,9 +836,8 @@ def run_source_symbol_price_profile(
         sessions_tuple = tuple(session_dates)
         cpu_count = os.cpu_count() or 1
         compute_workers = min(8, max(1, cpu_count - 2))
-        read_workers = min(4, max(1, len(symbol_pages)))
 
-        if len(symbol_pages) <= 2 or compute_workers <= 1:
+        if len(symbol_pages) <= 2 or (compute_workers <= 1 and compute_pool is None):
             for symbols_page in symbol_pages:
                 page = _read_baostock_profile_page(
                     config,
@@ -769,47 +864,95 @@ def run_source_symbol_price_profile(
                 consumer_failures += page_failures
                 records.extend(page_records)
         else:
+            # 按 500 股大块（11 块替代原 53 页×2=106 次短事务）4 线程读取并与进程池计算流水线重叠
+            bulk_chunks = [
+                source_symbols[start : start + 500]
+                for start in range(0, len(source_symbols), 500)
+            ]
+            read_workers = min(4, max(1, len(bulk_chunks)))
 
-            def _fetch_one(symbols_page: tuple[str, ...]) -> dict[str, Any]:
-                page = _read_baostock_profile_page(
+            def _fetch_bulk_chunk(
+                chunk_symbols: tuple[str, ...],
+            ) -> list[dict[str, Any]]:
+                bulk = read_baostock_price_history_bulk(
                     config,
-                    source_symbols=symbols_page,
-                    source_capture_id=None,
+                    source_symbols=chunk_symbols,
                     sessions=sessions_tuple,
+                    price_coordinate="FORWARD_ADJUSTED",
                     cutoff=research_cutoff,
+                    chunk_size=len(chunk_symbols),
                 )
-                if page["total_count"] != len(symbols_page):
+                if bulk.get("status") != "AVAILABLE" or any(
+                    item.get("coverage_status") != "COMPLETE"
+                    or item.get("row_count") != item.get("expected_symbol_count")
+                    or item.get("completed_request_count")
+                    != item.get("expected_symbol_count")
+                    for item in bulk.get("coverage", ())
+                ):
                     raise PgPriceProfileError(
-                        "PROFILE_SOURCE_PARTITION_CHANGED",
-                        "BaoStock QFQ来源分母发生变化",
+                        "PROFILE_SOURCE_PARTITION_OPEN",
+                        "BaoStock QFQ来源请求或逐会话读回不完整",
                     )
-                return page
+                bulk_histories = bulk["rows_by_symbol"]
+                return [
+                    _build_profile_page_from_histories(
+                        source_symbols=chunk_symbols[pos : pos + page_size],
+                        histories=bulk_histories,
+                        sessions=sessions_tuple,
+                    )
+                    for pos in range(0, len(chunk_symbols), page_size)
+                ]
 
-            with (
-                ThreadPoolExecutor(max_workers=read_workers) as read_pool,
-                ProcessPoolExecutor(
-                    max_workers=compute_workers,
-                    initializer=_profile_page_worker_init,
-                    initargs=(
-                        target_session,
-                        sessions_tuple,
-                        profile_contract,
-                        cross_section_bundle,
-                        source_capture_id,
-                        source_context,
-                    ),
-                ) as compute_pool,
-            ):
-                compute_futures = []
-                for page in read_pool.map(_fetch_one, symbol_pages):
-                    source_status_counts.update(page["bar_status_counts"])
-                    compute_futures.append(
-                        compute_pool.submit(_profile_page_worker_compute, page)
-                    )
-                for fut in compute_futures:
-                    page_records, page_failures = fut.result()
-                    consumer_failures += page_failures
-                    records.extend(page_records)
+            if compute_pool is not None:
+                with ThreadPoolExecutor(max_workers=read_workers) as read_pool:
+                    compute_futures = []
+                    for chunk_pages in read_pool.map(_fetch_bulk_chunk, bulk_chunks):
+                        for page in chunk_pages:
+                            source_status_counts.update(page["bar_status_counts"])
+                            compute_futures.append(
+                                compute_pool.submit(
+                                    _profile_page_worker_compute_with_day,
+                                    (
+                                        page,
+                                        target_session,
+                                        sessions_tuple,
+                                        cross_section_bundle,
+                                        source_capture_id,
+                                        source_context,
+                                    ),
+                                )
+                            )
+                    for fut in compute_futures:
+                        page_records, page_failures = fut.result()
+                        consumer_failures += page_failures
+                        records.extend(page_records)
+            else:
+                with (
+                    ThreadPoolExecutor(max_workers=read_workers) as read_pool,
+                    ProcessPoolExecutor(
+                        max_workers=compute_workers,
+                        initializer=_profile_page_worker_init,
+                        initargs=(
+                            target_session,
+                            sessions_tuple,
+                            profile_contract,
+                            cross_section_bundle,
+                            source_capture_id,
+                            source_context,
+                        ),
+                    ) as local_pool,
+                ):
+                    compute_futures = []
+                    for chunk_pages in read_pool.map(_fetch_bulk_chunk, bulk_chunks):
+                        for page in chunk_pages:
+                            source_status_counts.update(page["bar_status_counts"])
+                            compute_futures.append(
+                                local_pool.submit(_profile_page_worker_compute, page)
+                            )
+                    for fut in compute_futures:
+                        page_records, page_failures = fut.result()
+                        consumer_failures += page_failures
+                        records.extend(page_records)
         if (
             len(records) != raw_total
             or len({item["source_symbol"] for item in records}) != raw_total

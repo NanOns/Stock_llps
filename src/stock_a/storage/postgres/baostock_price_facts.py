@@ -3663,6 +3663,334 @@ def read_baostock_price_history_batch(
     }
 
 
+def read_baostock_price_history_bulk(
+    config: Mapping[str, Any],
+    *,
+    source_symbols: Sequence[str],
+    sessions: Sequence[date],
+    price_coordinate: str,
+    cutoff: date,
+    chunk_size: int = 500,
+) -> dict[str, Any]:
+    """单只读事务一次性校验完整覆盖率并按块拉取全量多证券历史（零重复覆盖率聚合）。"""
+    if type(cutoff) is not date:
+        raise BaoStockPriceFactsError(
+            "PRICE_READ_SCOPE_INVALID", "批量历史缺少有效研究截止"
+        )
+    if price_coordinate not in (RAW_COORDINATE, QFQ_COORDINATE):
+        raise BaoStockPriceFactsError(
+            "PRICE_COORDINATE_INVALID", "批量历史价格坐标无效"
+        )
+    if type(chunk_size) is not int or not 1 <= chunk_size <= 2000:
+        raise BaoStockPriceFactsError("PRICE_PAGE_INVALID", "批量历史块大小须为1至2000")
+    if isinstance(source_symbols, (str, bytes)) or not isinstance(
+        source_symbols, Sequence
+    ):
+        raise BaoStockPriceFactsError(
+            "PRICE_SYMBOL_SCOPE_INVALID", "证券范围必须为显式列表"
+        )
+    symbols = tuple(sorted({_normalized_code(value)[1] for value in source_symbols}))
+    if not symbols or len(symbols) != len(source_symbols):
+        raise BaoStockPriceFactsError(
+            "PRICE_SYMBOL_SCOPE_INVALID", "证券范围为空或包含重复代码"
+        )
+    source_codes = tuple(symbol.lower() for symbol in symbols)
+    coordinate_capture_column = _coordinate_capture_column(price_coordinate)
+    coordinate_capture_alias = _coordinate_capture_alias(price_coordinate)
+    coordinate_flag = _COORDINATE_FLAGS[price_coordinate]
+    target_sessions = _date_list(sessions, label="批量历史官方会话")
+    if any(session > cutoff for session in target_sessions):
+        raise BaoStockPriceFactsError(
+            "PRICE_READ_CUTOFF_EXCEEDED", "批量历史会话超过截止日"
+        )
+    coverage_totals: dict[date, list[int]] = {
+        s: [0, 0, 0, 0, 0, 0, 0] for s in target_sessions
+    }
+    rows_by_symbol: dict[str, list[dict[str, Any]]] = {sym: [] for sym in symbols}
+    total_rows = 0
+    coverage_sql = f"""WITH requested AS MATERIALIZED (
+                   SELECT source_symbol, source_code
+                   FROM unnest(%s::text[], %s::text[]) AS r(source_symbol, source_code)
+               ), basic_life AS MATERIALIZED (
+                   SELECT DISTINCT ON (b.source_symbol)
+                          b.source_symbol, b.ipo_date, b.out_date
+                   FROM stock.source_baostock_stock_basic b
+                   JOIN stock.source_captures bcap
+                     ON bcap.capture_id=b.source_capture_id
+                   WHERE b.source_symbol=ANY(%s::text[])
+                     AND bcap.range_end_session<=%s
+                   ORDER BY b.source_symbol, b.source_capture_id DESC
+               ), raw_grid AS MATERIALIZED (
+                   SELECT d.session_date,
+                          req.source_symbol,
+                          req.source_code,
+                          rd.{coordinate_capture_column} AS raw_capture_id
+                   FROM (SELECT unnest(%s::date[]) AS session_date) d
+                   CROSS JOIN requested req
+                   LEFT JOIN stock.source_raw_daily rd
+                     ON rd.source_symbol=req.source_symbol
+                    AND rd.session_date=d.session_date
+                    AND rd.session_date<=%s
+               ), valid_caps AS MATERIALIZED (
+                   SELECT capture_id
+                   FROM stock.source_captures
+                   WHERE provider='BAOSTOCK'
+                     AND range_end_session<=%s
+                     AND price_coordinates @> ARRAY[%s]::text[]
+               ), missing_fallback AS MATERIALIZED (
+                   SELECT rg.session_date,
+                          rg.source_code,
+                          fallback_req.capture_id
+                   FROM raw_grid rg
+                   LEFT JOIN basic_life bl
+                     ON bl.source_symbol=rg.source_symbol
+                   LEFT JOIN LATERAL (
+                       SELECT req.capture_id
+                       FROM stock.source_capture_requests req
+                       JOIN valid_caps cap
+                         ON cap.capture_id=req.capture_id
+                       WHERE req.source_code=rg.source_code
+                         AND req.adjustment_flag=%s
+                         AND req.range_end_session<=%s
+                         AND (
+                             rg.session_date BETWEEN req.range_start_session
+                                                 AND req.range_end_session
+                             OR (
+                                 bl.ipo_date IS NOT NULL
+                                 AND rg.session_date < bl.ipo_date
+                                 AND rg.session_date < req.eligible_start_session
+                             )
+                             OR (
+                                 bl.out_date IS NOT NULL
+                                 AND rg.session_date > bl.out_date
+                                 AND rg.session_date > req.eligible_end_session
+                             )
+                         )
+                       ORDER BY CASE
+                                    WHEN rg.session_date BETWEEN req.range_start_session
+                                                             AND req.range_end_session
+                                    THEN 0
+                                    ELSE 1
+                                END,
+                                req.capture_id DESC
+                       LIMIT 1
+                   ) fallback_req ON TRUE
+                   WHERE rg.raw_capture_id IS NULL
+               ), session_codes AS (
+                   SELECT rg.session_date,
+                          rg.source_code,
+                          coalesce(rg.raw_capture_id, mf.capture_id) AS source_capture_id
+                   FROM raw_grid rg
+                   LEFT JOIN missing_fallback mf
+                     ON rg.raw_capture_id IS NULL
+                    AND mf.session_date=rg.session_date
+                    AND mf.source_code=rg.source_code
+               ), request_codes AS (
+                   SELECT sc.session_date,
+                          sc.source_code,
+                          count(request.capture_id)::bigint AS request_count,
+                          count(DISTINCT request.adjustment_flag)::bigint
+                              AS coordinate_count,
+                          count(DISTINCT request.eligible_start_session)::bigint
+                              AS start_count,
+                          count(DISTINCT request.eligible_end_session)::bigint
+                              AS end_count,
+                          bool_and(
+                              request.request_status IN ('COMPLETED','NO_DATA')
+                              AND (request.request_status='NO_DATA'
+                                   OR request.completed_through_session>=request.range_end_session)
+                          ) AS complete,
+                          min(request.eligible_start_session) AS eligible_start,
+                          max(request.eligible_end_session) AS eligible_end
+                   FROM session_codes sc
+                   LEFT JOIN stock.source_capture_requests request
+                     ON request.capture_id=sc.source_capture_id
+                    AND request.source_code=sc.source_code
+                    AND request.adjustment_flag=%s
+                    AND request.range_end_session<=%s
+                   GROUP BY sc.session_date, sc.source_code
+               ), eligible AS (
+                   SELECT r.session_date,
+                          count(*) FILTER (
+                              WHERE r.request_count=1 AND r.coordinate_count=1
+                                AND r.start_count=1 AND r.end_count=1
+                                AND r.session_date BETWEEN r.eligible_start AND r.eligible_end
+                          )::bigint AS expected_symbols,
+                          count(*) FILTER (
+                              WHERE r.request_count=1 AND r.coordinate_count=1
+                                AND r.start_count=1 AND r.end_count=1
+                                AND r.session_date BETWEEN r.eligible_start AND r.eligible_end
+                                AND r.complete
+                          )::bigint AS completed_requests,
+                          count(*) FILTER (
+                              WHERE r.request_count<>1 OR r.coordinate_count<>1
+                                OR r.start_count<>1 OR r.end_count<>1
+                          )::bigint AS unregistered_symbols
+                   FROM request_codes r
+                   GROUP BY r.session_date
+               ), stored AS (
+                   SELECT session_date,count(*)::bigint AS row_count,
+                          count(DISTINCT source_symbol)::bigint AS symbol_count,
+                          count(*) FILTER (WHERE price_quality IS NOT NULL)::bigint AS raw_quality_rows,
+                          count(*) FILTER (WHERE price_quality='OBSERVED')::bigint AS raw_observed_rows,
+                          count(*) FILTER (WHERE qfq_price_quality IS NOT NULL)::bigint AS qfq_quality_rows,
+                          count(*) FILTER (WHERE qfq_price_quality='OBSERVED')::bigint AS qfq_observed_rows
+                   FROM stock.source_raw_daily
+                   WHERE {coordinate_capture_column} IS NOT NULL
+                     AND source_symbol=ANY(%s::text[])
+                     AND session_date=ANY(%s::date[]) AND session_date<=%s
+                   GROUP BY session_date
+               )
+                SELECT e.session_date,e.expected_symbols,e.completed_requests,
+                       e.unregistered_symbols,
+                      coalesce(s.row_count,0),coalesce(s.symbol_count,0),
+                      coalesce(s.raw_quality_rows,0),coalesce(s.raw_observed_rows,0),
+                      coalesce(s.qfq_quality_rows,0),coalesce(s.qfq_observed_rows,0)
+               FROM eligible e LEFT JOIN stored s USING (session_date)
+               ORDER BY e.session_date"""
+    select_sql = (
+        _PRICE_READ_SELECT
+        + f" AND {coordinate_capture_alias}.range_end_session<=%s"
+        + f" AND {coordinate_capture_alias}.provider='BAOSTOCK'"
+        + f" AND {coordinate_capture_alias}.price_coordinates @> ARRAY[%s]::text[]"
+        + " AND d.source_symbol=ANY(%s::text[])"
+        + " AND d.session_date=ANY(%s::date[])"
+        + " ORDER BY d.source_symbol, d.session_date"
+    )
+    all_chunks_complete = True
+    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
+        _require_price_field_quality_migration(cursor)
+        _require_coordinate_capture_migration(cursor)
+        for start in range(0, len(symbols), chunk_size):
+            sym_chunk = list(symbols[start : start + chunk_size])
+            code_chunk = list(source_codes[start : start + chunk_size])
+            cursor.execute(
+                coverage_sql,
+                (
+                    sym_chunk,
+                    code_chunk,
+                    sym_chunk,
+                    cutoff,
+                    list(target_sessions),
+                    cutoff,
+                    cutoff,
+                    price_coordinate,
+                    coordinate_flag,
+                    cutoff,
+                    coordinate_flag,
+                    cutoff,
+                    sym_chunk,
+                    list(target_sessions),
+                    cutoff,
+                ),
+            )
+            for row in cursor.fetchall():
+                (
+                    session,
+                    expected,
+                    completed,
+                    unregistered,
+                    row_count,
+                    symbol_count,
+                    raw_quality,
+                    raw_observed,
+                    qfq_quality,
+                    qfq_observed,
+                ) = row
+                quality_count = int(
+                    raw_quality if price_coordinate == RAW_COORDINATE else qfq_quality
+                )
+                observed_count = int(
+                    raw_observed if price_coordinate == RAW_COORDINATE else qfq_observed
+                )
+                acc = coverage_totals[session]
+                acc[0] += int(expected)
+                acc[1] += int(completed)
+                acc[2] += int(unregistered)
+                acc[3] += int(row_count)
+                acc[4] += int(symbol_count)
+                acc[5] += quality_count
+                acc[6] += observed_count
+                if not (
+                    int(unregistered) == 0
+                    and int(expected) == int(completed)
+                    and int(row_count) == int(expected)
+                    and int(symbol_count) == int(row_count)
+                    and quality_count == int(row_count)
+                ):
+                    all_chunks_complete = False
+            if all_chunks_complete:
+                cursor.execute(
+                    select_sql,
+                    (
+                        cutoff,
+                        cutoff,
+                        price_coordinate,
+                        sym_chunk,
+                        list(target_sessions),
+                    ),
+                )
+                names = [column.name for column in cursor.description]
+                for values in cursor.fetchall():
+                    payload = _price_row_payload(
+                        dict(zip(names, values, strict=True)), price_coordinate
+                    )
+                    rows_by_symbol[payload["source_symbol"]].append(payload)
+                    total_rows += 1
+    coverage: list[dict[str, Any]] = []
+    for session in target_sessions:
+        (
+            expected,
+            completed,
+            unregistered,
+            row_count,
+            symbol_count,
+            quality_count,
+            observed_count,
+        ) = coverage_totals[session]
+        complete_rows = (
+            unregistered == 0
+            and expected == completed
+            and row_count == expected
+            and symbol_count == row_count
+            and quality_count == row_count
+        )
+        coverage.append(
+            {
+                "session_date": session.isoformat(),
+                "source_capture_id": None,
+                "price_coordinate": price_coordinate,
+                "expected_symbol_count": expected,
+                "completed_request_count": completed,
+                "unregistered_symbol_count": unregistered,
+                "row_count": row_count,
+                "symbol_count": symbol_count,
+                "quality_row_count": quality_count,
+                "observed_value_row_count": observed_count,
+                "coverage_status": "COMPLETE" if complete_rows else "INCOMPLETE",
+            }
+        )
+    return {
+        "status": "AVAILABLE"
+        if all_chunks_complete
+        and all(item["coverage_status"] == "COMPLETE" for item in coverage)
+        else "INCOMPLETE",
+        "source_capture_id": None,
+        "price_coordinate": price_coordinate,
+        "target_sessions": [item.isoformat() for item in target_sessions],
+        "cutoff": cutoff.isoformat(),
+        "rows_by_symbol": rows_by_symbol if all_chunks_complete else {},
+        "total_rows": total_rows if all_chunks_complete else 0,
+        "coverage": coverage,
+        "database_write_attempted": False,
+        "source_io_attempted": False,
+    }
+
+
 def read_baostock_price_page(
     config: Mapping[str, Any],
     *,

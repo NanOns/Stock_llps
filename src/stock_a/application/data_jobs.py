@@ -14000,70 +14000,100 @@ def _execute_shared_production_chain_impl(
     profile_blocked = set(plan.get("profile_insufficient_history_sessions", ()))
     profile_days = set(plan.get("profile_output_sessions", ())) - profile_blocked
     profile_windows = plan.get("profile_history_session_counts_by_session", {})
-    for day_text in sorted(profile_days):
-        day = date.fromisoformat(day_text)
-        unit = next(
-            (
-                item
-                for item in plan.get("stage_units", ())
-                if item.get("stage_code") == "CORE_PROFILE"
-                and item.get("target_session") == day
-                and item.get("status") == "NOT_STARTED"
-            ),
-            None,
+    pending_profile_days = [
+        day_text
+        for day_text in sorted(profile_days)
+        if any(
+            item.get("stage_code") == "CORE_PROFILE"
+            and item.get("target_session") == date.fromisoformat(day_text)
+            and item.get("status") == "NOT_STARTED"
+            for item in plan.get("stage_units", ())
         )
-        if unit is None:
-            continue
-        history_count = int(
-            profile_windows.get(
-                day_text, plan.get("profile_history_session_count") or 1
+    ]
+    shared_profile_pool = None
+    if len(pending_profile_days) >= 2:
+        import os as _os_prof
+        from concurrent.futures import ProcessPoolExecutor as _ProfPoolExecutor
+        from stock_a.application.pg_price_profiles import (
+            _profile_contract_worker_init,
+        )
+
+        _prof_workers = min(8, max(1, (_os_prof.cpu_count() or 1) - 2))
+        if _prof_workers > 1:
+            shared_profile_pool = _ProfPoolExecutor(
+                max_workers=_prof_workers,
+                initializer=_profile_contract_worker_init,
+                initargs=(profile_contract,),
             )
-        )
-        begin_callback(job_id=job_id, units=[unit])
-        day_cross_section_scope = (
-            plan.get("_cross_section_scope_by_day", {}).get(day_text)
-            if isinstance(plan.get("_cross_section_scope_by_day"), Mapping)
-            else None
-        )
-        if not isinstance(day_cross_section_scope, Mapping):
-            day_cross_section_scope = {}
-        profile = run_source_symbol_price_profile(
-            config,
-            target_session=day,
-            source_capture_id=source_capture_id,
-            research_cutoff=cutoff,
-            scope=SOURCE_SYMBOL_PROFILE_SCOPE,
-            session_count=history_count,
-            page_size=100,
-            profile_contract=profile_contract,
-            cross_section_universe_capture_id=_day_universe_capture_id(day),
-        )
-        profile_revision = profile.get("profile_revision")
-        if isinstance(profile_revision, str) and profile_revision:
-            profile_revision_by_session[day_text] = profile_revision
-        progress_callback(
-            job_id=job_id,
-            stage_code="CORE_PROFILE",
-            target_session=day,
-            business_table="stock.source_symbol_price_profiles",
-            source_capture_id=source_capture_id,
-            profile_history_session_count=history_count,
-            d1_history_session_count=None,
-            expected_rows=int(profile.get("source_candidate_count", 0)),
-            inserted_rows=int(profile.get("inserted_count", 0) or 0),
-            quality_status=profile.get("status"),
-            no_change=profile.get("status") == "IDEMPOTENT_READBACK",
-            profile_revision=profile.get("profile_revision"),
-            calendar_revision=profile.get("calendar_revision"),
-            producer_version="STOCK_A_CORE_PROFILE_BAOSTOCK_QFQ_R2",
-        )
-        resolved_unit_keys.add(unit_key(unit))
-        if profile.get("status") not in {"NO_CHANGE", "IDEMPOTENT_READBACK"}:
-            _invalidate_r03_for_upstream_recompute(
-                day,
-                upstream_module="CORE_PROFILE",
-                profile_revision_filter=profile.get("profile_revision"),
+    try:
+        for day_text in sorted(profile_days):
+            day = date.fromisoformat(day_text)
+            unit = next(
+                (
+                    item
+                    for item in plan.get("stage_units", ())
+                    if item.get("stage_code") == "CORE_PROFILE"
+                    and item.get("target_session") == day
+                    and item.get("status") == "NOT_STARTED"
+                ),
+                None,
             )
+            if unit is None:
+                continue
+            history_count = int(
+                profile_windows.get(
+                    day_text, plan.get("profile_history_session_count") or 1
+                )
+            )
+            begin_callback(job_id=job_id, units=[unit])
+            day_cross_section_scope = (
+                plan.get("_cross_section_scope_by_day", {}).get(day_text)
+                if isinstance(plan.get("_cross_section_scope_by_day"), Mapping)
+                else None
+            )
+            if not isinstance(day_cross_section_scope, Mapping):
+                day_cross_section_scope = {}
+            profile = run_source_symbol_price_profile(
+                config,
+                target_session=day,
+                source_capture_id=source_capture_id,
+                research_cutoff=cutoff,
+                scope=SOURCE_SYMBOL_PROFILE_SCOPE,
+                session_count=history_count,
+                page_size=100,
+                profile_contract=profile_contract,
+                cross_section_universe_capture_id=_day_universe_capture_id(day),
+                compute_pool=shared_profile_pool,
+            )
+            profile_revision = profile.get("profile_revision")
+            if isinstance(profile_revision, str) and profile_revision:
+                profile_revision_by_session[day_text] = profile_revision
+            progress_callback(
+                job_id=job_id,
+                stage_code="CORE_PROFILE",
+                target_session=day,
+                business_table="stock.source_symbol_price_profiles",
+                source_capture_id=source_capture_id,
+                profile_history_session_count=history_count,
+                d1_history_session_count=None,
+                expected_rows=int(profile.get("source_candidate_count", 0)),
+                inserted_rows=int(profile.get("inserted_count", 0) or 0),
+                quality_status=profile.get("status"),
+                no_change=profile.get("status") == "IDEMPOTENT_READBACK",
+                profile_revision=profile.get("profile_revision"),
+                calendar_revision=profile.get("calendar_revision"),
+                producer_version="STOCK_A_CORE_PROFILE_BAOSTOCK_QFQ_R2",
+            )
+            resolved_unit_keys.add(unit_key(unit))
+            if profile.get("status") not in {"NO_CHANGE", "IDEMPOTENT_READBACK"}:
+                _invalidate_r03_for_upstream_recompute(
+                    day,
+                    upstream_module="CORE_PROFILE",
+                    profile_revision_filter=profile.get("profile_revision"),
+                )
+    finally:
+        if shared_profile_pool is not None:
+            shared_profile_pool.shutdown(wait=True)
 
     # Core/Profile 重算会按实际后继窗口失效正式市场宽度。市场宽度首次生产
     # 在前面的 MARKET_BREADTH 段；在同一任务内完成画像后，重产本请求选择的
