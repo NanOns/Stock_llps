@@ -736,10 +736,23 @@ def _validate_baostock_daily_payload(
         or not isinstance(raw_rows, list)
     ):
         return None
+    raw_row_clocks = payload.get("row_completed_at_by_date")
+    if raw_row_clocks is not None:
+        if not isinstance(raw_row_clocks, Mapping):
+            return None
+        for k, v in raw_row_clocks.items():
+            if not isinstance(k, str) or not _is_valid_tz_iso(v):
+                return None
+            try:
+                _validate_iso_date(k)
+            except SourceCacheError:
+                return None
     expected_source_code = f"{symbol[:2].lower()}.{symbol[3:]}"
     seen_dates: set[str] = set()
     sliced_raw_values: list[list[str]] = []
     sliced_rows: list[dict[str, str]] = []
+    sliced_row_clocks: dict[str, str] = {}
+    default_completed_at = str(payload["request_completed_at"])
     for item in raw_rows:
         if (
             not isinstance(item, list)
@@ -764,6 +777,14 @@ def _validate_baostock_daily_payload(
         if r_start_d <= parsed_d <= r_end_d:
             sliced_raw_values.append(list(item))
             sliced_rows.append(row)
+            if raw_row_clocks is not None and row_date in raw_row_clocks:
+                sliced_row_clocks[row_date] = str(raw_row_clocks[row_date])
+            else:
+                sliced_row_clocks[row_date] = default_completed_at
+    if raw_row_clocks is not None and not set(raw_row_clocks.keys()).issubset(
+        seen_dates
+    ):
+        return None
     return {
         "status": "RESPONSE_RECEIVED",
         "query_error_code": "0",
@@ -777,13 +798,15 @@ def _validate_baostock_daily_payload(
         "adjustflag": adjustflag,
         "coordinate": expected_coord,
         "request_started_at": str(payload["request_started_at"]),
-        "request_completed_at": str(payload["request_completed_at"]),
+        "request_completed_at": default_completed_at,
+        "row_completed_at_by_date": sliced_row_clocks,
         "capture_clock_role": str(
             payload.get("capture_clock_role")
             or "CAPTURED_AT_THIS_QUERY_NOT_HISTORICAL_FIRST_AVAILABLE"
         ),
         "local_error": None,
         "sdk_version": payload.get("sdk_version"),
+        "observation_context": payload.get("observation_context"),
         "from_local_cache": True,
         "cache_sliced": (c_start != req_start or c_end != req_end),
     }
@@ -904,6 +927,9 @@ def merge_baostock_daily_responses(
         if not isinstance(seg_rows, list):
             return None
         seg_comp = str(seg["request_completed_at"])
+        seg_row_clocks = seg.get("row_completed_at_by_date")
+        if seg_row_clocks is not None and not isinstance(seg_row_clocks, Mapping):
+            return None
         for row in seg_rows:
             if not isinstance(row, Mapping):
                 return None
@@ -919,6 +945,14 @@ def merge_baostock_daily_responses(
                 return None
             if not (req_s <= parsed_d <= req_e):
                 continue
+            row_date_str = str(row_date)
+            if seg_row_clocks is not None and row_date_str in seg_row_clocks:
+                raw_row_clock = seg_row_clocks[row_date_str]
+                if not _is_valid_tz_iso(raw_row_clock):
+                    return None
+                row_clock = str(raw_row_clock)
+            else:
+                row_clock = seg_comp
             norm_values: list[str] = []
             norm_row: dict[str, str] = {}
             for f in common_fields:
@@ -927,18 +961,26 @@ def merge_baostock_daily_responses(
                     return None
                 norm_values.append(cell)
                 norm_row[f] = cell
-            prev_row = rows_by_date.get(str(row_date))
+            prev_row = rows_by_date.get(row_date_str)
             if prev_row is not None:
                 if prev_row != norm_row:
                     return None
+                # 同一日期重复出现且内容一致时，保留更早的原始捕获时间
+                prev_clock = row_completed_at_by_date[row_date_str]
+                if datetime.fromisoformat(row_clock) < datetime.fromisoformat(
+                    prev_clock
+                ):
+                    row_completed_at_by_date[row_date_str] = row_clock
                 continue
-            rows_by_date[str(row_date)] = norm_row
-            row_values_by_date[str(row_date)] = norm_values
-            row_completed_at_by_date[str(row_date)] = seg_comp
+            rows_by_date[row_date_str] = norm_row
+            row_values_by_date[row_date_str] = norm_values
+            row_completed_at_by_date[row_date_str] = row_clock
 
     ordered_dates = sorted(rows_by_date.keys())
     merged_rows = [rows_by_date[d] for d in ordered_dates]
     merged_raw_values = [row_values_by_date[d] for d in ordered_dates]
+    ordered_row_clocks = {d: row_completed_at_by_date[d] for d in ordered_dates}
+    all_completed_clocks = [*completed_clocks, *ordered_row_clocks.values()]
     return {
         "status": "RESPONSE_RECEIVED",
         "query_error_code": "0",
@@ -951,9 +993,9 @@ def merge_baostock_daily_responses(
         "complete": True,
         "adjustflag": adjustflag,
         "coordinate": expected_coord,
-        "request_started_at": min(started_clocks),
-        "request_completed_at": max(completed_clocks),
-        "row_completed_at_by_date": row_completed_at_by_date,
+        "request_started_at": min(started_clocks, key=datetime.fromisoformat),
+        "request_completed_at": max(all_completed_clocks, key=datetime.fromisoformat),
+        "row_completed_at_by_date": ordered_row_clocks,
         "capture_clock_role": capture_clock_role,
         "local_error": None,
         "sdk_version": sdk_version,
@@ -969,7 +1011,11 @@ def verify_qfq_tail_continuity(
     tail_response: Mapping[str, Any],
     tolerance: Decimal = Decimal("0.0001"),
 ) -> tuple[bool, str]:
-    """严格核验 QFQ 历史前缀与新尾部缺口响应在拼接边界无除权换基。"""
+    """核验 QFQ 前缀与尾部响应的边界与观察上下文一致性。
+
+    仅凭旧末日 close 与新首日 preclose 相等不能证明整个历史前缀的经济坐标一致；
+    跨观察上下文或缺少同一观察上下文证明时一律拒绝拼接复用。
+    """
     prefix_rows = [
         r
         for r in (prefix_response.get("rows") or ())
@@ -996,7 +1042,16 @@ def verify_qfq_tail_continuity(
         return False, "MISSING_OR_NON_POSITIVE_CLOSE_OR_PRECLOSE"
     if abs(next_preclose - prev_close) > tolerance:
         return False, "EX_DIVIDEND_REBASE_DETECTED"
-    return True, "CONTINUOUS_NO_REBASE"
+    prefix_obs = prefix_response.get("observation_context")
+    tail_obs = tail_response.get("observation_context")
+    if (
+        isinstance(prefix_obs, str)
+        and isinstance(tail_obs, str)
+        and _OBS_CTX_RE.fullmatch(prefix_obs)
+        and prefix_obs == tail_obs
+    ):
+        return True, "SAME_OBSERVATION_CONTEXT_CONTINUOUS"
+    return False, "QFQ_FULL_PREFIX_COORDINATE_UNPROVEN"
 
 
 def _scan_valid_baostock_daily_segments(
@@ -1270,28 +1325,25 @@ def plan_baostock_daily_cache_gap_fill(
     """为未完全命中的单证券规划局部缺口补拉方案。
 
     - RAW3：复用所有合法已缓存片段，仅向网络请求最小连续缺口子区间；
-    - QFQ2：仅当存在无缝覆盖前缀的旧 obs 历史缓存且缺口全部严格位于尾部时，
-      规划只网拉尾部缺口并核验无除权连续性（检测到除权或无法证实时由调用方回退全段重拉）。
+    - QFQ2：禁止跨观察日拼接旧 QFQ 前缀；无同观察上下文完整缓存时返回 None，
+      由调用方直接走 BaoStock 完整区间查询以保证金融数值正确。
     """
+    if adjustflag != "3":
+        return None
     root = resolve_active_cache_root(config, create_if_missing=False)
     if root is None:
         return None
     target_dates = _resolve_target_dates(start_date, end_date, required_sessions)
     if len(target_dates) < 2:
         return None
-    obs_ctx = (
-        observation_context or current_observation_date_str(config)
-        if adjustflag == "2"
-        else None
-    )
     valid_segments, _saw_corrupt = _scan_valid_baostock_daily_segments(
         root,
         symbol=symbol,
-        adjustflag=adjustflag,
+        adjustflag="3",
         required_fields=required_fields,
         target_dates=target_dates,
-        observation_context=obs_ctx,
-        allow_older_qfq_obs=(adjustflag == "2"),
+        observation_context=None,
+        allow_older_qfq_obs=False,
     )
     if not valid_segments:
         return None
@@ -1306,73 +1358,20 @@ def plan_baostock_daily_cache_gap_fill(
     if not gap_sessions or len(gap_sessions) >= len(target_dates):
         return None
 
-    if adjustflag == "3":
-        # 先验证所选缓存片段自身重叠一致
-        merged_cached = merge_baostock_daily_responses(
-            [item["response"] for item in chosen],
-            symbol=symbol,
-            req_start=start_date,
-            req_end=end_date,
-            adjustflag="3",
-            required_fields=required_fields,
-        )
-        if merged_cached is None:
-            return None
-        return {
-            "mode": "RAW_GAP_FILL",
-            "cached_segments": [item["response"] for item in chosen],
-            "gap_start": gap_start.isoformat(),
-            "gap_end": gap_end.isoformat(),
-            "gap_session_count": len(gap_sessions),
-        }
-
-    # QFQ2：严格要求缺失日期全部严格晚于已覆盖最大日期（纯尾部缺口），且历史前缀段间无除权断点
-    covered_dates = sorted(set(target_dates) - uncovered)
-    if not covered_dates or missing_sorted[0] <= covered_dates[-1]:
-        return None
-
-    # 若历史前缀由多个不同 obs 片段组成，必须逐段核验边界无除权换基
-    prefix_responses = [item["response"] for item in chosen]
-    merged_prefix = prefix_responses[0]
-    for idx in range(1, len(prefix_responses)):
-        prev_seg = chosen[idx - 1]
-        curr_seg = chosen[idx]
-        if prev_seg.get("observation_context") != curr_seg.get("observation_context"):
-            ok, _reason = verify_qfq_tail_continuity(
-                prefix_response=merged_prefix,
-                tail_response=curr_seg["response"],
-            )
-            if not ok:
-                return None
-        next_merged = merge_baostock_daily_responses(
-            [merged_prefix, curr_seg["response"]],
-            symbol=symbol,
-            req_start=start_date,
-            req_end=covered_dates[-1].isoformat(),
-            adjustflag="2",
-            required_fields=required_fields,
-        )
-        if next_merged is None:
-            return None
-        merged_prefix = next_merged
-
-    if len(prefix_responses) == 1:
-        merged_prefix = merge_baostock_daily_responses(
-            [prefix_responses[0]],
-            symbol=symbol,
-            req_start=start_date,
-            req_end=covered_dates[-1].isoformat(),
-            adjustflag="2",
-            required_fields=required_fields,
-        )
-        if merged_prefix is None:
-            return None
-
-    if not merged_prefix.get("rows"):
+    # 先验证所选缓存片段自身重叠一致
+    merged_cached = merge_baostock_daily_responses(
+        [item["response"] for item in chosen],
+        symbol=symbol,
+        req_start=start_date,
+        req_end=end_date,
+        adjustflag="3",
+        required_fields=required_fields,
+    )
+    if merged_cached is None:
         return None
     return {
-        "mode": "QFQ_TAIL_GAP_VERIFY",
-        "cached_prefix": merged_prefix,
+        "mode": "RAW_GAP_FILL",
+        "cached_segments": [item["response"] for item in chosen],
         "gap_start": gap_start.isoformat(),
         "gap_end": gap_end.isoformat(),
         "gap_session_count": len(gap_sessions),
@@ -1414,7 +1413,13 @@ def write_baostock_daily_cache(
         adjustflag=adjustflag,
         observation_context=obs_ctx,
     )
-    payload = {
+    response_fields = list(
+        symbol_response.get("raw_response_fields")
+        or symbol_response.get("response_fields")
+        or ()
+    )
+    raw_row_values = list(symbol_response.get("raw_row_values") or ())
+    payload: dict[str, Any] = {
         "cache_schema": _BAOSTOCK_DAILY_SCHEMA,
         "source": "BAOSTOCK",
         "api": "query_history_k_data_plus",
@@ -1427,11 +1432,7 @@ def write_baostock_daily_cache(
         "coordinate": "RAW_UNADJUSTED" if adjustflag == "3" else "FORWARD_ADJUSTED",
         "observation_context": obs_ctx,
         "query_fields": query_fields,
-        "response_fields": list(
-            symbol_response.get("raw_response_fields")
-            or symbol_response.get("response_fields")
-            or ()
-        ),
+        "response_fields": response_fields,
         "query_error_code": str(symbol_response.get("query_error_code") or "0"),
         "query_error_message": str(symbol_response.get("query_error_message") or ""),
         "complete": True,
@@ -1439,8 +1440,31 @@ def write_baostock_daily_cache(
         "request_started_at": symbol_response.get("request_started_at"),
         "request_completed_at": symbol_response.get("request_completed_at"),
         "capture_clock_role": symbol_response.get("capture_clock_role"),
-        "raw_row_values": list(symbol_response.get("raw_row_values") or ()),
+        "raw_row_values": raw_row_values,
     }
+    raw_row_clocks = symbol_response.get("row_completed_at_by_date")
+    if raw_row_clocks is not None:
+        if not isinstance(raw_row_clocks, Mapping):
+            return None
+        payload["row_completed_at_by_date"] = {
+            str(k): str(v) for k, v in sorted(raw_row_clocks.items())
+        }
+    req_fields = tuple(f for f in query_fields.split(",") if f) or tuple(
+        response_fields
+    )
+    if (
+        _validate_baostock_daily_payload(
+            payload,
+            symbol=symbol,
+            req_start=start_date,
+            req_end=end_date,
+            adjustflag=adjustflag,
+            required_fields=req_fields,
+            observation_context=obs_ctx,
+        )
+        is None
+    ):
+        return None
     _track_phase("CACHE_WRITE")
     _atomic_write_json_gz(target, payload)
     _track_inc("cache_writes", 1)

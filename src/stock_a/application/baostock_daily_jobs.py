@@ -412,6 +412,18 @@ def _cacheable_daily_response(
         _response_time(response.get("request_completed_at"))
     except BaoStockDailyJobError:
         return False
+    row_clocks = response.get("row_completed_at_by_date")
+    if row_clocks is not None:
+        if not isinstance(row_clocks, Mapping):
+            return False
+        for row in rows:
+            if isinstance(row, Mapping):
+                row_date = row.get("date")
+                if isinstance(row_date, str) and row_date in row_clocks:
+                    try:
+                        _response_time(row_clocks[row_date])
+                    except BaoStockDailyJobError:
+                        return False
     _, invalid_reason = _normalize_daily_response_rows(
         symbol,
         rows,
@@ -671,6 +683,9 @@ def fetch_baostock_price_window(
     coordinate_capture_times: dict[str, dict[str, datetime]] = {
         coordinate: {} for _, coordinate in coordinate_specs
     }
+    coordinate_session_capture_times: dict[str, dict[str, dict[date, datetime]]] = {
+        coordinate: {} for _, coordinate in coordinate_specs
+    }
     attempted_symbols: dict[str, set[str]] = {
         coordinate: set() for _, coordinate in coordinate_specs
     }
@@ -747,7 +762,6 @@ def fetch_baostock_price_window(
                 if symbols_to_query:
                     if login_budget_batches >= max_login_batches:
                         break
-                    login_budget_batches += 1
                     try:
                         network_response = query_daily_range_rows(
                             symbols=tuple(symbols_to_query),
@@ -776,6 +790,7 @@ def fetch_baostock_price_window(
                             required_sessions=target_sessions,
                         )
                     except Exception as error:
+                        login_budget_batches += 1
                         login_batch_count_unknown += 1
                         api_call_count_unknown_batches += 1
                         for symbol in symbols_to_query:
@@ -800,15 +815,24 @@ def fetch_baostock_price_window(
                         network_response.get("status") == "LOGOUT_FAILED"
                     )
                     login_attempted = network_response.get("login_attempted") is True
+                    raw_login_calls = network_response.get("login_calls")
+                    if type(raw_login_calls) is int and raw_login_calls >= 0:
+                        actual_login_calls = raw_login_calls
+                    else:
+                        actual_login_calls = 1 if login_attempted else 0
                     query_count = network_response.get("query_calls", 0)
                     extra_rebase_calls = network_response.get(
                         "qfq_rebase_refetch_calls", 0
                     )
-                    max_allowed_calls = len(symbols_to_query) + (
-                        extra_rebase_calls
-                        if type(extra_rebase_calls) is int
-                        and 0 <= extra_rebase_calls <= len(symbols_to_query)
-                        else 0
+                    max_allowed_calls = min(
+                        max_api_calls_per_batch,
+                        len(symbols_to_query)
+                        + (
+                            extra_rebase_calls
+                            if type(extra_rebase_calls) is int
+                            and 0 <= extra_rebase_calls <= len(symbols_to_query)
+                            else 0
+                        ),
                     )
                     if (
                         type(query_count) is not int
@@ -839,11 +863,12 @@ def fetch_baostock_price_window(
                             }
                         )
                         query_count = 0
-                    if login_attempted:
-                        login_batches += 1
-                        coordinate_stats[coordinate]["login_batches"] += 1
-                    else:
-                        login_budget_batches -= 1
+                    if actual_login_calls > 0:
+                        login_batches += actual_login_calls
+                        login_budget_batches += actual_login_calls
+                        coordinate_stats[coordinate]["login_batches"] += (
+                            actual_login_calls
+                        )
                     api_calls += query_count
                     coordinate_stats[coordinate]["api_calls"] += query_count
                     if attempt > 0:
@@ -1027,16 +1052,59 @@ def fetch_baostock_price_window(
                         )
                         continue
 
+                    raw_row_clocks = symbol_response.get("row_completed_at_by_date")
+                    session_clocks: dict[date, datetime] = {}
+                    clock_invalid_code: str | None = None
+                    if raw_row_clocks is not None:
+                        if not isinstance(raw_row_clocks, Mapping):
+                            clock_invalid_code = "CAPTURE_CLOCK_INVALID"
+                        else:
+                            for sess in symbol_rows:
+                                sess_iso = sess.isoformat()
+                                if sess_iso in raw_row_clocks:
+                                    try:
+                                        session_clocks[sess] = _response_time(
+                                            raw_row_clocks[sess_iso]
+                                        )
+                                    except BaoStockDailyJobError as error:
+                                        clock_invalid_code = error.code
+                                        break
+                                else:
+                                    session_clocks[sess] = captured_at
+                    else:
+                        for sess in symbol_rows:
+                            session_clocks[sess] = captured_at
+
+                    if clock_invalid_code is not None:
+                        request_attempt["status"] = "RESPONSE_REJECTED"
+                        request_attempt["local_error"] = clock_invalid_code
+                        batch_errors.append(
+                            {
+                                "adjustflag": adjustflag,
+                                "coordinate": coordinate,
+                                "attempt": attempt,
+                                "symbol": symbol,
+                                "status": clock_invalid_code,
+                            }
+                        )
+                        continue
+
                     coordinate_rows[coordinate][symbol] = symbol_rows
                     coordinate_capture_times[coordinate][symbol] = captured_at
+                    coordinate_session_capture_times[coordinate][symbol] = (
+                        session_clocks
+                    )
                     stats = coordinate_stats[coordinate]
+                    all_times = list(session_clocks.values()) or [captured_at]
+                    sym_min_t = min(all_times)
+                    sym_max_t = max(all_times)
                     first = stats["first_captured_at"]
                     last = stats["last_captured_at"]
                     stats["first_captured_at"] = (
-                        captured_at if first is None else min(first, captured_at)
+                        sym_min_t if first is None else min(first, sym_min_t)
                     )
                     stats["last_captured_at"] = (
-                        captured_at if last is None else max(last, captured_at)
+                        sym_max_t if last is None else max(last, sym_max_t)
                     )
                 errors.extend(batch_errors)
                 if callable(progress_callback):
@@ -1083,13 +1151,23 @@ def fetch_baostock_price_window(
     for symbol in source_symbols:
         raw_rows = coordinate_rows.get("RAW_UNADJUSTED", {}).get(symbol, {})
         qfq_rows = coordinate_rows.get("FORWARD_ADJUSTED", {}).get(symbol, {})
-        raw_captured_at = coordinate_capture_times.get("RAW_UNADJUSTED", {}).get(symbol)
-        qfq_captured_at = coordinate_capture_times.get("FORWARD_ADJUSTED", {}).get(
-            symbol
-        )
+        raw_default_captured_at = coordinate_capture_times.get(
+            "RAW_UNADJUSTED", {}
+        ).get(symbol)
+        qfq_default_captured_at = coordinate_capture_times.get(
+            "FORWARD_ADJUSTED", {}
+        ).get(symbol)
+        raw_session_times = coordinate_session_capture_times.get(
+            "RAW_UNADJUSTED", {}
+        ).get(symbol, {})
+        qfq_session_times = coordinate_session_capture_times.get(
+            "FORWARD_ADJUSTED", {}
+        ).get(symbol, {})
         for session in target_sessions:
             raw_observation = raw_rows.get(session)
             qfq_observation = qfq_rows.get(session)
+            raw_captured_at = raw_session_times.get(session, raw_default_captured_at)
+            qfq_captured_at = qfq_session_times.get(session, qfq_default_captured_at)
             response_fields_by_coordinate = {
                 coordinate: tuple(
                     request_attempts[coordinate][symbol]["returned_fields"]
@@ -1331,7 +1409,10 @@ def run_manual_baostock_daily_capture(
         required_sessions=sessions,
     )
     response_status = response.get("status")
-    if response_status == "REQUEST_BUDGET_EXCEEDED":
+    if (
+        response_status == "REQUEST_BUDGET_EXCEEDED"
+        and int(response.get("query_calls") or 0) == 0
+    ):
         session_symbol_counts = {
             value.isoformat(): {
                 "requested": len(symbols),
@@ -1409,6 +1490,10 @@ def run_manual_baostock_daily_capture(
             query_failed_symbols += 1
             continue
         captured_at = _response_time(result.get("request_completed_at"))
+        raw_row_clocks = result.get("row_completed_at_by_date")
+        if raw_row_clocks is not None and not isinstance(raw_row_clocks, Mapping):
+            query_failed_symbols += 1
+            continue
         observed_dates: set[date] = set()
         returned_dates: set[date] = set()
         duplicates: set[date] = set()
@@ -1442,12 +1527,20 @@ def run_manual_baostock_daily_capture(
                     duplicates.add(observation.session_date)
                     rejected_rows += 1
                     continue
+                sess_iso = observation.session_date.isoformat()
+                if isinstance(raw_row_clocks, Mapping) and sess_iso in raw_row_clocks:
+                    try:
+                        row_captured_at = _response_time(raw_row_clocks[sess_iso])
+                    except BaoStockDailyJobError as clock_err:
+                        raise ContractError("逐日捕获时钟非法") from clock_err
+                else:
+                    row_captured_at = captured_at
                 observed_dates.add(observation.session_date)
                 symbol_records.append(
                     postgres_baostock.BaoStockDailyRecord(
                         source_symbol=symbol,
                         observation=observation,
-                        captured_at=captured_at,
+                        captured_at=row_captured_at,
                         adjustment_flag=str(result.get("adjustflag", "3")),
                         price_coordinate=str(
                             result.get("coordinate", "RAW_UNADJUSTED")
@@ -1536,7 +1629,11 @@ def run_manual_baostock_daily_capture(
         "adjustment_flag": "3",
         "price_coordinate": "RAW_UNADJUSTED",
         "no_bar_means_suspension": False,
-        "source_network_called": transport is None,
+        "source_network_called": (
+            bool(response.get("source_network_called"))
+            if "source_network_called" in response
+            else transport is None
+        ),
         "synthetic_transport_injected": transport is not None,
         "database_write": False,
         "database_write_attempted": False,

@@ -2053,8 +2053,12 @@ def _reduce_upstream_invalidated_r03_snapshot_binding_rows(
 
     - 仅识别 status='NOT_COMPUTED' 且 error_code='UPSTREAM_SOURCE_CHANGED' 的历史 R03 行；
     - 仅作用于 candidate_days 指定的待补算历史日（若传入）；
-    - 按 (target_session, business_table) 取最新一条记录，复用同一套同次观察与跨表一致性校验；
-    - 快照缺失/非同次观察/多表冲突时诚实标为 UNVERIFIED / CONFLICT，严禁回退更老记录或新快照。
+    - 严禁使用失效操作覆盖后的 updated_at 或 job_id 冒充原有效完成顺序：
+      * 仅当同一 (target_session, business_table) 下全部候选行都具备真实原 completed_at 时，
+        才按真实 completed_at 选出最新完成记录（并列不同绑定则标冲突）；
+      * 当候选行缺少真实 completed_at（PG 失效已清空）时，仅当该 (target_session, business_table)
+        下全部候选行合法且一致指向唯一快照对时才保留原绑定；若混杂非法/缺失记录或存在多个不同快照对，
+        诚实标为 UNVERIFIED / CONFLICT。
     """
     valid_tables = (
         frozenset(allowed_tables)
@@ -2067,12 +2071,10 @@ def _reduce_upstream_invalidated_r03_snapshot_binding_rows(
         else None
     )
     excl_job_str = str(exclude_job_id) if exclude_job_id is not None else None
-    latest_by_day_table: dict[
-        tuple[str, str], tuple[tuple[Any, ...], Mapping[str, Any]]
-    ] = {}
+    rows_by_day_table: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     recovery_day_isos: set[str] = set()
 
-    for seq_idx, row in enumerate(rows):
+    for row in rows:
         if not isinstance(row, Mapping):
             continue
         if (
@@ -2100,23 +2102,9 @@ def _reduce_upstream_invalidated_r03_snapshot_binding_rows(
         if cand_iso is not None and day_iso not in cand_iso:
             continue
         recovery_day_isos.add(day_iso)
-        updated_at = row.get("updated_at")
-        updated_ts = (
-            updated_at.timestamp()
-            if isinstance(updated_at, datetime)
-            else float(updated_at)
-            if isinstance(updated_at, (int, float))
-            else float("-inf")
-        )
-        rank_key = (updated_ts, str(row_job_id or ""), -seq_idx)
-        dt_key = (day_iso, b_tbl)
-        prev = latest_by_day_table.get(dt_key)
-        if prev is None or rank_key > prev[0]:
-            latest_by_day_table[dt_key] = (rank_key, row)
+        rows_by_day_table.setdefault((day_iso, b_tbl), []).append(row)
 
-    pairs_by_day: dict[str, set[tuple[int, int]]] = {}
-    invalid_days: set[str] = set()
-    for (day_iso, _b_tbl), (_rk, row) in latest_by_day_table.items():
+    def _extract_valid_pair(row: Mapping[str, Any]) -> tuple[int, int] | None:
         ind_id = row.get("industry_snapshot_id")
         con_id = row.get("concept_snapshot_id")
         if (
@@ -2126,8 +2114,7 @@ def _reduce_upstream_invalidated_r03_snapshot_binding_rows(
             or con_id <= 0
             or ind_id == con_id
         ):
-            invalid_days.add(day_iso)
-            continue
+            return None
         has_meta = any(
             k in row
             for k in (
@@ -2149,15 +2136,47 @@ def _reduce_upstream_invalidated_r03_snapshot_binding_rows(
                 or con_obs is None
                 or ind_obs != con_obs
             ):
-                invalid_days.add(day_iso)
-                continue
-        pairs_by_day.setdefault(day_iso, set()).add((ind_id, con_id))
+                return None
+        return (ind_id, con_id)
+
+    pairs_by_day: dict[str, set[tuple[int, int]]] = {}
+    invalid_days: set[str] = set()
+    conflict_days: set[str] = set()
+    for (day_iso, _b_tbl), tbl_rows in rows_by_day_table.items():
+        if all(isinstance(r.get("completed_at"), datetime) for r in tbl_rows):
+            max_comp = max(r["completed_at"].timestamp() for r in tbl_rows)
+            selected_rows = [
+                r for r in tbl_rows if r["completed_at"].timestamp() == max_comp
+            ]
+        else:
+            # 缺少真实原完成时间时，绝不用失效操作更新后的 updated_at 排序冒充原完成顺序
+            selected_rows = tbl_rows
+
+        tbl_pairs: set[tuple[int, int]] = set()
+        tbl_invalid = False
+        for row in selected_rows:
+            pair = _extract_valid_pair(row)
+            if pair is None:
+                tbl_invalid = True
+                break
+            tbl_pairs.add(pair)
+        if tbl_invalid:
+            invalid_days.add(day_iso)
+            continue
+        if len(tbl_pairs) > 1:
+            conflict_days.add(day_iso)
+            continue
+        if len(tbl_pairs) == 1:
+            pairs_by_day.setdefault(day_iso, set()).update(tbl_pairs)
 
     bindings: dict[str, dict[str, int]] = {}
     errors: dict[str, str] = {}
     for day_iso in sorted(recovery_day_isos):
         if day_iso in invalid_days:
             errors[day_iso] = "DYNAMIC_R03_HISTORICAL_SNAPSHOT_UNVERIFIED"
+            continue
+        if day_iso in conflict_days:
+            errors[day_iso] = "DYNAMIC_R03_HISTORICAL_SNAPSHOT_BINDING_CONFLICT"
             continue
         day_pairs = pairs_by_day.get(day_iso, set())
         if len(day_pairs) == 1:
@@ -2190,13 +2209,13 @@ def _read_persisted_upstream_invalidated_r03_snapshot_bindings_in_cursor(
                   p.job_id,
                   p.status,
                   p.error_code,
+                  p.completed_at,
                   p.industry_snapshot_id,
                   p.concept_snapshot_id,
                   ind_s.source_kind AS industry_source_kind,
                   con_s.source_kind AS concept_source_kind,
                   ind_s.observed_at AS industry_observed_at,
-                  con_s.observed_at AS concept_observed_at,
-                  COALESCE(p.updated_at, j.updated_at) AS updated_at
+                  con_s.observed_at AS concept_observed_at
            FROM stock.data_job_progress p
            JOIN stock.data_jobs j ON j.job_id = p.job_id
            LEFT JOIN stock.tdx_sector_source_snapshots ind_s
@@ -2210,8 +2229,7 @@ def _read_persisted_upstream_invalidated_r03_snapshot_bindings_in_cursor(
              AND (%s::uuid IS NULL OR p.job_id <> %s)
            ORDER BY p.target_session,
                     p.business_table,
-                    COALESCE(p.updated_at, j.updated_at) DESC,
-                    p.job_id DESC""",
+                    p.job_id""",
         (
             cand_list,
             list(_R03_TABLE_BY_MODULE.values()),
@@ -2225,13 +2243,13 @@ def _read_persisted_upstream_invalidated_r03_snapshot_bindings_in_cursor(
         "job_id",
         "status",
         "error_code",
+        "completed_at",
         "industry_snapshot_id",
         "concept_snapshot_id",
         "industry_source_kind",
         "concept_source_kind",
         "industry_observed_at",
         "concept_observed_at",
-        "updated_at",
     )
     inv_rows = [dict(zip(cols, raw, strict=True)) for raw in cursor.fetchall()]
     recovery_days, inv_bindings, inv_errors = (
@@ -2470,7 +2488,7 @@ def _apply_dynamic_historical_r03_snapshot_bindings(
             error_map[day_iso] = reason
             missing_dyn_sessions[day_iso] = reason
 
-    plan["_dynamic_historical_r03_sessions"] = protected_days
+    plan["_dynamic_historical_r03_sessions"] = sorted(protected_days)
     plan["_dynamic_historical_r03_verified_snapshots"] = verified_map
     plan["_dynamic_historical_r03_snapshot_errors"] = error_map
     return {
