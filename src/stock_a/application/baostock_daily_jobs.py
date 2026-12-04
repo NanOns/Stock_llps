@@ -762,6 +762,7 @@ def fetch_baostock_price_window(
                 if symbols_to_query:
                     if login_budget_batches >= max_login_batches:
                         break
+                    remaining_login_batches = max_login_batches - login_budget_batches
                     try:
                         network_response = query_daily_range_rows(
                             symbols=tuple(symbols_to_query),
@@ -788,6 +789,7 @@ def fetch_baostock_price_window(
                                 )
                             ),
                             required_sessions=target_sessions,
+                            max_login_batches=remaining_login_batches,
                         )
                     except Exception as error:
                         login_budget_batches += 1
@@ -1407,6 +1409,7 @@ def run_manual_baostock_daily_capture(
             adjustflag="3",
         ),
         required_sessions=sessions,
+        max_login_batches=max_logins,
     )
     response_status = response.get("status")
     if (
@@ -1463,6 +1466,7 @@ def run_manual_baostock_daily_capture(
         attempted_queries = 0
 
     session_set = set(sessions)
+    session_cleanup_failed = response_status == "LOGOUT_FAILED"
     records: list[postgres_baostock.BaoStockDailyRecord] = []
     returned_by_symbol: dict[str, set[date]] = {}
     query_failed_symbols = 0
@@ -1473,7 +1477,8 @@ def run_manual_baostock_daily_capture(
         if not isinstance(result, Mapping):
             continue
         if (
-            result.get("status") != "RESPONSE_RECEIVED"
+            session_cleanup_failed
+            or result.get("status") != "RESPONSE_RECEIVED"
             or result.get("complete") is not True
         ):
             query_failed_symbols += 1
@@ -1563,14 +1568,22 @@ def run_manual_baostock_daily_capture(
         returned_by_symbol[symbol] = returned_dates
         records.extend(symbol_records)
 
-    attempted_symbols = min(attempted_queries, len(symbols))
+    if "cached_symbols" in response or "network_symbols" in response:
+        attempted_symbol_set = (
+            set(response.get("cached_symbols") or ())
+            | set(response.get("network_symbols") or ())
+        ) & set(symbols)
+        attempted_symbol_list = [s for s in symbols if s in attempted_symbol_set]
+    else:
+        attempted_symbol_list = list(symbols[: min(attempted_queries, len(symbols))])
+    attempted_symbols = len(attempted_symbol_list)
     query_failed_symbols += sum(
-        1 for symbol in symbols[:attempted_symbols] if symbol not in symbol_responses
+        1 for symbol in attempted_symbol_list if symbol not in symbol_responses
     )
     attempted_symbol_sessions = attempted_symbols * len(sessions)
     successful_bar_rows = len(records)
     unknown_symbol_sessions = max(0, attempted_symbol_sessions - successful_bar_rows)
-    for symbol in symbols[:attempted_symbols]:
+    for symbol in attempted_symbol_list:
         if symbol not in returned_by_symbol:
             continue
         no_bar_sessions += len(session_set - returned_by_symbol[symbol])
@@ -1684,7 +1697,11 @@ def run_manual_baostock_daily_capture(
     else:
         outcome["status"] = (
             "COMPLETED"
-            if unknown_symbol_sessions == 0 and field_unknown_count == 0
+            if unknown_symbol_sessions == 0
+            and field_unknown_count == 0
+            and query_failed_symbols == 0
+            and attempted_symbols == len(symbols)
+            and response_status == "RESPONSE_RECEIVED"
             else "INCOMPLETE"
         )
     outcome.update(
@@ -1855,7 +1872,13 @@ def run_manual_baostock_daily_capture(
         value.isoformat(): int(inserted_by_session.get(value.isoformat(), 0))
         for value in sessions
     }
-    if unknown_symbol_sessions > 0 or field_unknown_count > 0:
+    if (
+        unknown_symbol_sessions > 0
+        or field_unknown_count > 0
+        or query_failed_symbols > 0
+        or attempted_symbols < len(symbols)
+        or response_status != "RESPONSE_RECEIVED"
+    ):
         outcome["status"] = "INCOMPLETE"
     else:
         outcome["status"] = "COMPLETED"

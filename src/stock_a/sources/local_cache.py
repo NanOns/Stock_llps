@@ -9,7 +9,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
 import gzip
 import io
 import json
@@ -812,21 +811,6 @@ def _validate_baostock_daily_payload(
     }
 
 
-def _parse_positive_decimal(raw: Any) -> Decimal | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    try:
-        val = Decimal(text)
-    except (InvalidOperation, ValueError):
-        return None
-    if not val.is_finite() or val <= 0:
-        return None
-    return val
-
-
 def _resolve_target_dates(
     req_start: str,
     req_end: str,
@@ -1003,55 +987,6 @@ def merge_baostock_daily_responses(
         "cache_sliced": True,
         "cache_merged_segments": len(segments),
     }
-
-
-def verify_qfq_tail_continuity(
-    *,
-    prefix_response: Mapping[str, Any],
-    tail_response: Mapping[str, Any],
-    tolerance: Decimal = Decimal("0.0001"),
-) -> tuple[bool, str]:
-    """核验 QFQ 前缀与尾部响应的边界与观察上下文一致性。
-
-    仅凭旧末日 close 与新首日 preclose 相等不能证明整个历史前缀的经济坐标一致；
-    跨观察上下文或缺少同一观察上下文证明时一律拒绝拼接复用。
-    """
-    prefix_rows = [
-        r
-        for r in (prefix_response.get("rows") or ())
-        if isinstance(r, Mapping) and isinstance(r.get("date"), str)
-    ]
-    tail_rows = [
-        r
-        for r in (tail_response.get("rows") or ())
-        if isinstance(r, Mapping) and isinstance(r.get("date"), str)
-    ]
-    if not prefix_rows:
-        return False, "PREFIX_NO_BAR_CANNOT_VERIFY_CONTINUITY"
-    if not tail_rows:
-        return False, "TAIL_NO_BAR_CANNOT_VERIFY_CONTINUITY"
-    prefix_rows.sort(key=lambda r: str(r["date"]))
-    tail_rows.sort(key=lambda r: str(r["date"]))
-    prev_bar = prefix_rows[-1]
-    next_bar = tail_rows[0]
-    if str(next_bar["date"]) <= str(prev_bar["date"]):
-        return False, "TAIL_DATE_NOT_AFTER_PREFIX"
-    prev_close = _parse_positive_decimal(prev_bar.get("close"))
-    next_preclose = _parse_positive_decimal(next_bar.get("preclose"))
-    if prev_close is None or next_preclose is None:
-        return False, "MISSING_OR_NON_POSITIVE_CLOSE_OR_PRECLOSE"
-    if abs(next_preclose - prev_close) > tolerance:
-        return False, "EX_DIVIDEND_REBASE_DETECTED"
-    prefix_obs = prefix_response.get("observation_context")
-    tail_obs = tail_response.get("observation_context")
-    if (
-        isinstance(prefix_obs, str)
-        and isinstance(tail_obs, str)
-        and _OBS_CTX_RE.fullmatch(prefix_obs)
-        and prefix_obs == tail_obs
-    ):
-        return True, "SAME_OBSERVATION_CONTEXT_CONTINUOUS"
-    return False, "QFQ_FULL_PREFIX_COORDINATE_UNPROVEN"
 
 
 def _scan_valid_baostock_daily_segments(

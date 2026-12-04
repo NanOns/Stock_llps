@@ -1726,6 +1726,7 @@ def query_daily_range_rows(
     observation_context: str | None = None,
     cache_response_valid: Callable[[str, Mapping[str, Any]], bool] | None = None,
     required_sessions: Sequence[date] | None = None,
+    max_login_batches: int | None = None,
 ) -> dict[str, Any]:
     """按显式范围和坐标查询；缓存命中在登录与配额预扣前确定，支持分段缺口补拉与QFQ连续性核验。"""
     from stock_a.sources import local_cache
@@ -1749,6 +1750,10 @@ def query_daily_range_rows(
         raise ContractError(
             f"BaoStock单批API查询预算必须在1至{_MAX_API_QUERIES_PER_BATCH}次之间"
         )
+    if max_login_batches is not None and (
+        type(max_login_batches) is not int or max_login_batches < 0
+    ):
+        raise ContractError("BaoStock登录预算必须为非负整数")
 
     def _response_dates_within_sessions(
         resp: Mapping[str, Any],
@@ -1994,6 +1999,14 @@ def query_daily_range_rows(
                     "后续缺口分组未登录或发送请求"
                 )
             continue
+        if max_login_batches is not None and total_login_calls >= max_login_batches:
+            if failure_status is None:
+                failure_status = "REQUEST_BUDGET_EXCEEDED"
+                failure_reason = (
+                    f"本批登录预算已用尽({total_login_calls}/{max_login_batches})；"
+                    "后续缺口分组未登录或发送请求"
+                )
+            continue
         gap_max_rows = (
             min(max_rows_per_symbol, gap_sess_cnt)
             if isinstance(max_rows_per_symbol, int) and max_rows_per_symbol > 0
@@ -2047,22 +2060,87 @@ def query_daily_range_rows(
                 or sym_gap_resp.get("status") != "RESPONSE_RECEIVED"
                 or str(sym_gap_resp.get("query_error_code") or "") != "0"
             ):
-                # 批次或单股失败/被限流时，禁止写入缓存，保留该失败响应不再盲目加发请求
+                # 批次或单股失败/被限流时，禁止写入缓存，且绝不原样保留 RESPONSE_RECEIVED/complete=True
+                batch_err = str(gap_res.get("status") or "GAP_BATCH_FAILED")
+                if batch_err == "RESPONSE_RECEIVED":
+                    batch_err = "GAP_BATCH_FAILED"
                 if isinstance(sym_gap_resp, Mapping):
-                    gap_filled_responses[sym] = dict(sym_gap_resp)
+                    raw_sym_status = sym_gap_resp.get("status")
+                    failed_status = (
+                        batch_err
+                        if not gap_batch_ok
+                        else (
+                            str(raw_sym_status)
+                            if isinstance(raw_sym_status, str)
+                            and raw_sym_status != "RESPONSE_RECEIVED"
+                            else "QUERY_FAILED"
+                        )
+                    )
+                    q_err_code = str(sym_gap_resp.get("query_error_code") or "")
+                    failed_local_error = (
+                        sym_gap_resp.get("local_error")
+                        or (batch_err if not gap_batch_ok else None)
+                        or (
+                            f"QUERY_ERROR_{q_err_code}"
+                            if q_err_code not in ("", "0")
+                            else "GAP_RESPONSE_FAILED"
+                        )
+                    )
+                    failed_reason = (
+                        sym_gap_resp.get("reason")
+                        or gap_res.get("reason")
+                        or f"缺口补拉失败({failed_status})，拒绝作为完整区间响应"
+                    )
+                    failed_resp = dict(sym_gap_resp)
+                    failed_resp["status"] = failed_status
+                    failed_resp["complete"] = False
+                    failed_resp["local_error"] = failed_local_error
+                    failed_resp["reason"] = failed_reason
+                    gap_filled_responses[sym] = failed_resp
+                    if failure_status is None:
+                        failure_status = failed_status
+                        failure_error_type = str(failed_local_error)
+                        failure_reason = str(failed_reason)
+                elif failure_status is None:
+                    failure_status = batch_err if not gap_batch_ok else "QUERY_FAILED"
+                    failure_reason = (
+                        str(gap_res.get("reason"))
+                        if gap_res.get("reason")
+                        else f"缺口补拉未返回有效响应({failure_status})"
+                    )
                 continue
 
             # 缓存准入：必须先通过对应官方交易日范围与现有规范化合同校验，再写入合法原始缓存
-            gap_valid = _response_dates_within_sessions(
+            gap_dates_ok = _response_dates_within_sessions(
                 sym_gap_resp,
                 range_start=gap_start,
                 range_end=gap_end,
                 allowed_sessions=gap_allowed_sessions,
-            ) and (
+            )
+            gap_valid = gap_dates_ok and (
                 cache_response_valid is None or cache_response_valid(sym, sym_gap_resp)
             )
             if not gap_valid:
-                gap_filled_responses[sym] = dict(sym_gap_resp)
+                reject_code = (
+                    "GAP_RESPONSE_OUT_OF_RANGE"
+                    if not gap_dates_ok
+                    else "GAP_RESPONSE_INVALID"
+                )
+                reject_reason = (
+                    f"缺口补拉响应日期超出请求缺口区间[{gap_start},{gap_end}]或不在允许会话内，拒绝合并与缓存"
+                    if not gap_dates_ok
+                    else f"缺口补拉响应未通过规范化合同校验[{gap_start},{gap_end}]，拒绝合并与缓存"
+                )
+                rejected_resp = dict(sym_gap_resp)
+                rejected_resp["status"] = "RESPONSE_REJECTED"
+                rejected_resp["complete"] = False
+                rejected_resp["local_error"] = reject_code
+                rejected_resp["reason"] = reject_reason
+                gap_filled_responses[sym] = rejected_resp
+                if failure_status is None:
+                    failure_status = "RESPONSE_REJECTED"
+                    failure_error_type = reject_code
+                    failure_reason = reject_reason
                 continue
 
             if config is not None:
@@ -2110,6 +2188,13 @@ def query_daily_range_rows(
                 failure_status = "REQUEST_BUDGET_EXCEEDED"
                 failure_reason = (
                     f"本批API调用预算已用尽({total_query_calls}/{max_api_calls})；"
+                    "全段回退未登录或发送请求"
+                )
+        elif max_login_batches is not None and total_login_calls >= max_login_batches:
+            if failure_status is None:
+                failure_status = "REQUEST_BUDGET_EXCEEDED"
+                failure_reason = (
+                    f"本批登录预算已用尽({total_login_calls}/{max_login_batches})；"
                     "全段回退未登录或发送请求"
                 )
         else:
@@ -2205,6 +2290,11 @@ def query_daily_range_rows(
 
     full_net_syms = list(full_tuple[:full_calls]) if full_calls > 0 else []
     all_net_syms = list(dict.fromkeys([*gap_network_symbols, *full_net_syms]))
+    base_res.setdefault("contract", "STOCK-A-BAOSTOCK-DAILY-RANGE-READ/R1")
+    base_res.setdefault("source", "BAOSTOCK")
+    base_res.setdefault("fields", list(required_fields))
+    base_res.setdefault("adjustflag", norm_adjustflag)
+    base_res.setdefault("coordinate", _price_coordinate(norm_adjustflag))
     base_res["symbols"] = list(symbols)
     base_res["start_date"] = start_date
     base_res["end_date"] = end_date
