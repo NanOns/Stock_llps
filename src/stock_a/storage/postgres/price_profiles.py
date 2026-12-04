@@ -728,24 +728,17 @@ def _persist_profile_records_once(
     ]
     first = prepared[0]
     target_session = first["target_session"]
-    batch_key = (
-        target_session,
-        first["source_capture_id"],
-    )
     for item in prepared:
-        if (
-            item["target_session"],
-            item["source_capture_id"],
-        ) != batch_key:
+        if item["target_session"] != target_session:
             raise PriceProfilePgError(
-                "PROFILE_BATCH_KEY_MIXED", "单次画像写入混入不同来源捕获"
+                "PROFILE_BATCH_DATE_MIXED", "单次画像写入不得混合目标日期"
             )
     capture_ids = {item["source_capture_id"] for item in prepared}
-    if len(capture_ids) != 1:
+    if not capture_ids or any(type(cid) is not int or cid <= 0 for cid in capture_ids):
         raise PriceProfilePgError(
-            "PROFILE_BATCH_CAPTURE_MIXED", "单次画像写入必须绑定唯一Raw捕获"
+            "PROFILE_BATCH_CAPTURE_INVALID", "单次画像写入存在无效来源捕获"
         )
-    source_capture_id = next(iter(capture_ids))
+    source_capture_id = max(capture_ids)
     requested = {item["source_symbol"]: item for item in prepared}
     with _transaction(config, write=True, statement_timeout_ms=60000) as (
         _connection,
@@ -769,22 +762,17 @@ ORDER BY source_symbol""",
                 item["source_raw_id"],
                 item["market"],
                 item["board"],
+                item["source_capture_id"],
             )
             for item in prepared
         }
         actual_by_symbol = {
-            symbol: (raw_id, market, board)
-            for raw_id, symbol, market, board, _capture_id in source_rows
-        }
-        actual_qfq_caps = {
-            int(capture_id)
-            for _raw_id, _symbol, _market, _board, capture_id in source_rows
+            symbol: (raw_id, market, board, int(capture_id))
+            for raw_id, symbol, market, board, capture_id in source_rows
             if capture_id is not None
         }
-        if (
-            actual_by_symbol != expected_by_symbol
-            or set(expected_by_symbol) != set(requested)
-            or source_capture_id not in actual_qfq_caps
+        if actual_by_symbol != expected_by_symbol or set(expected_by_symbol) != set(
+            requested
         ):
             raise PriceProfilePgError(
                 "PROFILE_SOURCE_SYMBOL_SET_MISMATCH", "画像来源代码集合与PG Raw不一致"
@@ -883,7 +871,7 @@ def list_profile_snapshots(
         )
     with _transaction(config, write=False) as (_connection, cursor, _scope):
         cursor.execute(
-            """SELECT p.target_session,p.source_capture_id,
+            """SELECT p.target_session,max(p.source_capture_id)::bigint,
                       p.history_window_start,p.history_window_end,
                       p.history_requested_session_count,count(*)::bigint AS profile_rows,
                       min(r.qfq_row_count) AS expected_rows,
@@ -909,11 +897,11 @@ def list_profile_snapshots(
                    GROUP BY session_date
                ) r ON r.session_date=p.target_session
                WHERE p.target_session<=%s AND p.source_capture_id IS NOT NULL
-               GROUP BY p.target_session,p.source_capture_id,
+               GROUP BY p.target_session,
                         p.history_window_start,p.history_window_end,
                         p.history_requested_session_count,p.history_calendar_id,
                         p.history_calendar_revision,p.price_coordinate
-               ORDER BY p.target_session DESC,p.source_capture_id
+               ORDER BY p.target_session DESC
                LIMIT 2000""",
             (max_target_session,),
         )
@@ -1165,7 +1153,7 @@ def read_source_profile_observability(
                          AND qfq_price_quality IS NOT NULL
                    ), profile_symbols AS (
                        SELECT DISTINCT source_symbol FROM stock.source_symbol_price_profiles
-                       WHERE target_session=%s AND source_capture_id=%s
+                       WHERE target_session=%s
                    )
                    SELECT count(r.source_symbol)::bigint,count(p.source_symbol)::bigint,
                           count(*) FILTER (WHERE r.source_symbol IS NOT NULL AND p.source_symbol IS NOT NULL)::bigint,
@@ -1175,7 +1163,6 @@ def read_source_profile_observability(
                 (
                     target_session,
                     target_session,
-                    source_capture_id,
                 ),
             )
             comparison = cursor.fetchone()
@@ -1289,11 +1276,12 @@ def _snapshot_for_session(
         "p.price_coordinate=%s",
     ]
     parameters: list[Any] = [target_session, max_target_session, price_coordinate]
+    having_sql = ""
     if source_capture_id is not None:
-        predicates.append("p.source_capture_id=%s")
+        having_sql = " HAVING bool_or(p.source_capture_id=%s)"
         parameters.append(source_capture_id)
     cursor.execute(
-        """SELECT p.target_session,p.source_capture_id,
+        """SELECT p.target_session,max(p.source_capture_id)::bigint,
                   p.history_calendar_id,p.history_calendar_revision,
                   p.history_window_start,p.history_window_end,
                   p.history_requested_session_count,p.price_coordinate,
@@ -1322,11 +1310,13 @@ def _snapshot_for_session(
            WHERE """
         + " AND ".join(predicates)
         + """
-           GROUP BY p.target_session,p.source_capture_id,
+           GROUP BY p.target_session,
                     p.history_calendar_id,p.history_calendar_revision,
                     p.history_window_start,p.history_window_end,p.price_coordinate,
-                    p.history_requested_session_count
-           ORDER BY p.source_capture_id
+                    p.history_requested_session_count"""
+        + having_sql
+        + """
+           ORDER BY p.target_session DESC
            LIMIT %s""",
         [*parameters, MAX_PROFILE_OBSERVATION_REVISIONS + 1],
     )
@@ -1613,7 +1603,6 @@ WITH old_rows AS (
       ON r.source_symbol=p.source_symbol
      AND r.session_date=p.target_session
     WHERE p.target_session=%s
-      AND p.source_capture_id=%s
       AND p.price_coordinate=%s
 ), new_rows AS (
     SELECT p.*,
@@ -1645,7 +1634,6 @@ WITH old_rows AS (
       ON r.source_symbol=p.source_symbol
      AND r.session_date=p.target_session
     WHERE p.target_session=%s
-      AND p.source_capture_id=%s
       AND p.price_coordinate=%s
 ), paired AS (
     SELECT COALESCE(o.source_symbol, n.source_symbol) AS source_symbol,
@@ -2522,7 +2510,6 @@ MAX_PROFILE_CHANGE_HIGHLIGHTS = 30
 def _profile_change_snapshot_parameters(snapshot: Mapping[str, Any]) -> tuple[Any, ...]:
     return (
         snapshot["target_session"],
-        snapshot["source_capture_id"],
         snapshot["price_coordinate"],
     )
 
@@ -4803,12 +4790,10 @@ def read_profile_page(
 
     conditions = [
         "p.target_session=%s",
-        "p.source_capture_id=%s",
         "p.price_coordinate=%s",
     ]
     parameters: list[Any] = [
         target_session,
-        source_capture_id,
         price_coordinate,
     ]
     if market != "ALL":
@@ -4897,7 +4882,6 @@ def read_profile_page(
             price_coordinate=price_coordinate,
         )
         resolved_capture_id = snapshot["source_capture_id"]
-        parameters[1] = resolved_capture_id
         cursor.execute(
             """SELECT count(*)::bigint,
        count(DISTINCT r.source_symbol)::bigint,
@@ -5008,7 +4992,7 @@ WHERE r.session_date=%s
                      AND qfq_price_quality IS NOT NULL
                ), prof_syms AS (
                    SELECT DISTINCT source_symbol FROM source_symbol_price_profiles
-                   WHERE target_session=%s AND source_capture_id=%s
+                   WHERE target_session=%s
                )
                SELECT count(p.source_symbol)::bigint,
                       count(*) FILTER (WHERE r.source_symbol IS NOT NULL AND p.source_symbol IS NULL)::bigint,
@@ -5017,7 +5001,6 @@ WHERE r.session_date=%s
             (
                 target_session,
                 target_session,
-                resolved_capture_id,
             ),
         )
         snapshot_total_val, raw_only_syms, prof_only_syms = cursor.fetchone()
@@ -5037,7 +5020,7 @@ WHERE r.session_date=%s
             cursor.execute(
                 """SELECT count(*)::bigint
 FROM source_symbol_price_profiles p
-WHERE p.target_session=%s AND p.source_capture_id=%s
+WHERE p.target_session=%s
   AND (
     COALESCE(array_ndims(p.profile_field_ids), 0) <> 1
     OR COALESCE(array_length(p.profile_field_ids, 1), 0) <> 11
@@ -5064,7 +5047,6 @@ WHERE p.target_session=%s AND p.source_capture_id=%s
   )""",
                 (
                     target_session,
-                    resolved_capture_id,
                     profile_ids,
                     profile_ids,
                 ),
@@ -5082,13 +5064,12 @@ WHERE p.target_session=%s AND p.source_capture_id=%s
 FROM source_symbol_price_profiles p
 CROSS JOIN LATERAL generate_subscripts(p.profile_field_ids, 1)
   AS field_index(subscript)
-WHERE p.target_session=%s AND p.source_capture_id=%s
+WHERE p.target_session=%s
   AND p.profile_field_ids[field_index.subscript]=%s
 GROUP BY 1, 2, 3
 ORDER BY 1, 2, 3""",
                 (
                     target_session,
-                    resolved_capture_id,
                     profile_field_id,
                 ),
             )
