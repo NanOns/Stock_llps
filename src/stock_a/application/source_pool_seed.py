@@ -33,6 +33,7 @@ from stock_a.application.tdx_sector_members import (
 from stock_a.research.core import MarketSessionCalendar, calculate_core_ma20
 from stock_a.research.entry_history.support import _core_observation_from_pg_price_row
 from stock_a.research.entry_history.history_preview import (
+    _resolve_qfq_coordinates,
     research_stock_pg_history_preview,
 )
 from stock_a.research.entry_context.errors import ResearchEntryError
@@ -770,18 +771,49 @@ def _stored_seed_core(candidate: Mapping[str, Any], saved: Mapping[str, Any]):
     return result
 
 
+def _resolve_seed_target_capture_ids(
+    target_row: Mapping[str, Any] | None,
+) -> tuple[int | None, int | None]:
+    """提取目标日行真实的QFQ与RAW来源捕获ID，允许双坐标独立捕获且不伪造缺失身份。"""
+    if not isinstance(target_row, Mapping):
+        return None, None
+    if "qfq_source_capture_id" in target_row:
+        raw_qfq = target_row.get("qfq_source_capture_id")
+        qfq_capture_id = raw_qfq if type(raw_qfq) is int and raw_qfq > 0 else None
+    else:
+        raw_cap = target_row.get("source_capture_id")
+        qfq_capture_id = raw_cap if type(raw_cap) is int and raw_cap > 0 else None
+    if "raw_source_capture_id" in target_row:
+        raw_val = target_row.get("raw_source_capture_id")
+        raw_capture_id = raw_val if type(raw_val) is int and raw_val > 0 else None
+    else:
+        raw_capture_id = qfq_capture_id
+    return qfq_capture_id, raw_capture_id
+
+
 def _seed_preview_init(context: tuple[Any, ...]) -> None:
     global _SEED_WORKER_CONTEXT
     _SEED_WORKER_CONTEXT = context
 
 
 def _seed_preview(candidate: Mapping[str, Any], context: tuple[Any, ...]):
-    target_session, source_capture_id, sessions, profile_contract = context
+    target_session, _representative_capture_id, sessions, profile_contract = context
+    target_row = next(
+        (
+            row
+            for row in candidate["history_rows"]
+            if row.get("session_date") == target_session
+        ),
+        None,
+    )
+    symbol_qfq_capture_id, symbol_raw_capture_id = _resolve_seed_target_capture_ids(
+        target_row
+    )
     try:
         preview = research_stock_pg_history_preview(
             symbol=candidate["source_symbol"],
             target_session=target_session.isoformat(),
-            source_capture_id=source_capture_id,
+            source_capture_id=symbol_qfq_capture_id,
             price_coordinate="FORWARD_ADJUSTED",
             session_dates=sessions,
             history_rows=candidate["history_rows"],
@@ -797,23 +829,23 @@ def _seed_preview(candidate: Mapping[str, Any], context: tuple[Any, ...]):
         if error.code != "PG_HISTORY_INPUT_CONFLICT":
             raise
         return None, error.code
-    target_row = next(
-        (
-            row
-            for row in candidate["history_rows"]
-            if row.get("session_date") == target_session
-        ),
-        None,
+    if preview.get("ok") is not True:
+        raise ResearchEntryError(
+            str(preview.get("reason_code") or "PG_HISTORY_CAPTURE_BINDING_INVALID"),
+            str(preview.get("reason") or "Seed目标日QFQ来源身份无效或不可计算"),
+        )
+    raw_coordinate_id = (
+        f"RAW_UNADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{symbol_raw_capture_id}:"
+        f"{candidate['source_symbol']}"
+        if symbol_raw_capture_id is not None
+        else f"RAW_UNADJUSTED:BAOSTOCK_COORDINATE_UNKNOWN:{candidate['source_symbol']}"
     )
     target_observation = _core_observation_from_pg_price_row(
         target_row,
         session=target_session,
-        source_capture_id=source_capture_id,
+        source_capture_id=symbol_qfq_capture_id,
         price_coordinate="RAW_UNADJUSTED",
-        coordinate_id=(
-            f"RAW_UNADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{source_capture_id}:"
-            f"{candidate['source_symbol']}"
-        ),
+        coordinate_id=raw_coordinate_id,
     )
     actual_quote_reason = (
         target_observation.close.reason
@@ -1081,7 +1113,7 @@ def compute_source_pool_seed(
                 config,
                 target_session=target_session,
                 cutoff=research_cutoff,
-                source_capture_id=source_capture_id,
+                source_capture_id=None,
                 price_coordinate="FORWARD_ADJUSTED",
                 offset=offset,
                 limit=100,
@@ -1188,16 +1220,17 @@ def compute_source_pool_seed(
                     continue
                 by_date = {row["session_date"]: row for row in rows}
                 target_row = by_date[target_session]
-                coordinate_id = f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{source_capture_id}:{symbol}"
+                symbol_qfq_capture_id, _ = _resolve_seed_target_capture_ids(target_row)
+                coords_by_session = _resolve_qfq_coordinates(symbol, sessions, by_date)
                 observations = tuple(
                     _core_observation_from_pg_price_row(
                         by_date.get(day),
                         session=day,
-                        source_capture_id=source_capture_id
+                        source_capture_id=symbol_qfq_capture_id
                         if day == target_session
                         else None,
                         price_coordinate="FORWARD_ADJUSTED",
-                        coordinate_id=coordinate_id,
+                        coordinate_id=coords_by_session[day],
                     )
                     for day in sessions
                 )
