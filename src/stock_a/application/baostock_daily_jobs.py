@@ -478,6 +478,35 @@ def _normalize_daily_response_rows(
     return observations, None
 
 
+def _fetch_baostock_batch_worker(
+    payload: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """子进程顶层入口：独立BaoStock连接拉取单批股票，不写PG业务表。"""
+    from stock_a.sources import local_cache
+
+    with local_cache.bind_source_cache_tracker() as tracker:
+        outcome = fetch_baostock_price_window(
+            payload["symbols"],
+            payload["sessions"],
+            cutoff=payload["cutoff"],
+            units=payload["units"],
+            max_api_calls_per_batch=payload["max_api_calls_per_batch"],
+            max_login_batches=payload["max_login_batches"],
+            query_timeout_seconds=payload["query_timeout_seconds"],
+            max_history_session_count=payload["max_history_session_count"],
+            max_retry_attempts=payload["max_retry_attempts"],
+            retry_backoff_seconds=payload["retry_backoff_seconds"],
+            coordinates=(payload["coordinate"],),
+            transport=None,
+            request_attempt_offsets=payload["request_attempt_offsets"],
+            config=payload["config"],
+            progress_callback=None,
+            enforce_quota=False,
+            bypass_cache=bool(payload["bypass_cache"]),
+        )
+        return outcome, tracker.snapshot()
+
+
 def fetch_baostock_price_window(
     symbols: Sequence[str],
     official_sessions: Sequence[date],

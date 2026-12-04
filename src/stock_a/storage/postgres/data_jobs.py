@@ -760,7 +760,11 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
         raise DataJobPgError(
             "DATA_JOB_CUTOFF_REQUIRED", "Raw覆盖核验必须绑定研究截止日"
         )
-    with source_raw._transaction(config, write=False) as (_connection, cursor, _scope):
+    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
         cursor.execute(
             """WITH valid_captures AS (
                    SELECT c.capture_id,
@@ -1388,7 +1392,11 @@ def read_raw_symbols_by_session(
     if source_capture_id is not None:
         params.append(source_capture_id)
     params.append(cutoff)
-    with source_raw._transaction(config, write=False) as (_connection, cursor, _scope):
+    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
         cursor.execute(
             f"""SELECT d.session_date,
                       array_agg(DISTINCT d.source_symbol ORDER BY d.source_symbol),
@@ -1686,7 +1694,11 @@ def read_module_completion_watermarks(
     )
     if req_cache is not None and cache_key in req_cache:
         return req_cache[cache_key]
-    with source_raw._transaction(config, write=False) as (_connection, cursor, _scope):
+    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
         cursor.execute(
             """SELECT DISTINCT ON (
                           p.business_table,
@@ -6420,7 +6432,11 @@ def preview_derived_cleanup(
     """预览一个已登记派生模块的日期、行数与外键依赖。"""
     _spec, sessions = _cleanup_scope(module_code, target_sessions, cutoff)
     cohort_rules = _formal_cohort_cleanup_rules(module_code, formal_cohort_rule_ids)
-    with source_raw._transaction(config, write=False) as (_connection, cursor, _scope):
+    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
         preview = _cleanup_preview_in_cursor(
             cursor,
             module_code=module_code,
@@ -6471,7 +6487,11 @@ def clear_derived_module(
         raise DataJobPgError(
             "DATA_JOB_CLEANUP_PREVIEW_REQUIRED", "执行清理前必须提交完整预览键"
         )
-    with source_raw._transaction(config, write=True) as (_connection, cursor, _scope):
+    with source_raw._transaction(config, write=True, statement_timeout_ms=120000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
         preview = _cleanup_preview_in_cursor(
             cursor,
             module_code=module_code,
@@ -14965,7 +14985,7 @@ def invalidate_derived_for_raw_price_changes(
             "invalidated_sessions": [],
             "recompute_sessions_by_table": {},
         }
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=120000) as (
         _conn,
         cursor,
         _scope,
@@ -15092,11 +15112,14 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
 
     if True:
         min_changed = min(changed_sorted)
+        max_changed = max(changed_sorted)
         cursor.execute(
             """SELECT DISTINCT target_session
                FROM stock.source_symbol_price_profiles
                WHERE target_session >= %s AND target_session <= %s
                  AND (%s::text[] IS NULL OR source_symbol = ANY(%s::text[]))
+                 AND history_window_start <= %s
+                 AND history_window_end >= %s
                  AND EXISTS (
                      SELECT 1 FROM unnest(%s::date[]) AS ch(d)
                      WHERE history_window_start <= ch.d AND ch.d <= history_window_end
@@ -15106,6 +15129,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 cutoff,
                 symbol_list or None,
                 symbol_list or None,
+                max_changed,
+                min_changed,
                 changed_sorted,
             ),
         )
@@ -15177,29 +15202,37 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         cs_list = sorted(cs_sessions)
         if cs_list:
             cursor.execute(
-                """DELETE FROM stock.source_cross_section_endpoints
-                   WHERE target_session = ANY(%s::date[])
-                   RETURNING target_session""",
+                """WITH del AS (
+                       DELETE FROM stock.source_cross_section_endpoints
+                       WHERE target_session = ANY(%s::date[])
+                       RETURNING target_session
+                   )
+                   SELECT target_session, count(*)::bigint FROM del GROUP BY target_session""",
                 (cs_list,),
             )
-            cse_days = {row[0] for row in cursor.fetchall()}
+            cse_agg = cursor.fetchall()
+            cse_days = {row[0] for row in cse_agg if type(row[0]) is date}
             _mark(
                 "stock.source_cross_section_endpoints",
                 cse_days | cs_sessions,
-                len(cse_days),
+                sum(int(row[1]) for row in cse_agg),
                 actual_deleted_days=cse_days,
             )
             cursor.execute(
-                """DELETE FROM stock.source_cross_section_day_facts
-                   WHERE target_session = ANY(%s::date[])
-                   RETURNING target_session""",
+                """WITH del AS (
+                       DELETE FROM stock.source_cross_section_day_facts
+                       WHERE target_session = ANY(%s::date[])
+                       RETURNING target_session
+                   )
+                   SELECT target_session, count(*)::bigint FROM del GROUP BY target_session""",
                 (cs_list,),
             )
-            csd_days = {row[0] for row in cursor.fetchall()}
+            csd_agg = cursor.fetchall()
+            csd_days = {row[0] for row in csd_agg if type(row[0]) is date}
             _mark(
                 "stock.source_cross_section_day_facts",
                 csd_days | cs_sessions,
-                len(csd_days),
+                sum(int(row[1]) for row in csd_agg),
                 actual_deleted_days=csd_days,
             )
 
@@ -15696,21 +15729,25 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         prof_list = sorted(profile_sessions)
         if prof_list:
             cursor.execute(
-                """DELETE FROM stock.source_symbol_price_profiles
-                   WHERE target_session = ANY(%s::date[])
-                     AND (
-                         target_session = ANY(%s::date[])
-                         OR %s::text[] IS NULL
-                         OR source_symbol = ANY(%s::text[])
-                     )
-                   RETURNING target_session""",
+                """WITH del AS (
+                       DELETE FROM stock.source_symbol_price_profiles
+                       WHERE target_session = ANY(%s::date[])
+                         AND (
+                             target_session = ANY(%s::date[])
+                             OR %s::text[] IS NULL
+                             OR source_symbol = ANY(%s::text[])
+                         )
+                       RETURNING target_session
+                   )
+                   SELECT target_session, count(*)::bigint FROM del GROUP BY target_session""",
                 (prof_list, cs_list, symbol_list or None, symbol_list or None),
             )
-            prof_days = {row[0] for row in cursor.fetchall()}
+            prof_agg = cursor.fetchall()
+            prof_days = {row[0] for row in prof_agg if type(row[0]) is date}
             _mark(
                 "stock.source_symbol_price_profiles",
                 prof_days | profile_sessions,
-                len(prof_days),
+                sum(int(row[1]) for row in prof_agg),
                 actual_deleted_days=prof_days,
             )
 

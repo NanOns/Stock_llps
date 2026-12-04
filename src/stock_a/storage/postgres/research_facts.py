@@ -1294,7 +1294,7 @@ def write_research_rows(config, *, rules, paths, previous_session, events=None):
     ]
     if len(rule_keys) != len(set(rule_keys)) or len(path_keys) != len(set(path_keys)):
         raise ValueError("同一研究批次内存在重复真实业务键")
-    with _transaction(config, write=True) as (_, cursor, _):
+    with _transaction(config, write=True, statement_timeout_ms=60000) as (_, cursor, _):
         _require_multisession_key_migration(cursor)
         cursor.execute(
             """SELECT source_symbol,raw_source_capture_id FROM source_raw_daily

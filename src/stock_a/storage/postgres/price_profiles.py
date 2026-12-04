@@ -747,7 +747,11 @@ def _persist_profile_records_once(
         )
     source_capture_id = next(iter(capture_ids))
     requested = {item["source_symbol"]: item for item in prepared}
-    with _transaction(config, write=True) as (_connection, cursor, _scope):
+    with _transaction(config, write=True, statement_timeout_ms=60000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
         cursor.execute(
             """SELECT id, source_symbol, market, board, qfq_source_capture_id
 FROM source_raw_daily

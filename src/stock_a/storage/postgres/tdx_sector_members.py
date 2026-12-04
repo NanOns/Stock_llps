@@ -730,7 +730,11 @@ def persist_sector_source_snapshots(
     new_source_kinds: set[str] = set()
     invalidation_result: Any = None
     try:
-        with _transaction(config, write=True) as (_connection, cursor, _scope):
+        with _transaction(config, write=True, statement_timeout_ms=60000) as (
+            _connection,
+            cursor,
+            _scope,
+        ):
             cursor.execute(
                 "LOCK TABLE tdx_sector_source_snapshots IN SHARE ROW EXCLUSIVE MODE"
             )

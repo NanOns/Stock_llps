@@ -1699,6 +1699,7 @@ def _validate_baostock_index_payload(
     req_start: str,
     req_end: str,
     required_fields: Sequence[str],
+    expected_sessions: Sequence[str] | None = None,
 ) -> dict[str, Any] | None:
     if (
         payload.get("cache_schema") != _BAOSTOCK_INDEX_SCHEMA
@@ -1764,6 +1765,13 @@ def _validate_baostock_index_payload(
         seen_dates.add(row_date)
         if r_start_d <= parsed_d <= r_end_d:
             rows.append(row)
+    sliced_dates = {row["date"] for row in rows}
+    if not rows or req_end not in sliced_dates:
+        return None
+    if expected_sessions is not None and not set(expected_sessions).issubset(
+        sliced_dates
+    ):
+        return None
     return {
         "symbol": symbol,
         "response_fields": list(fields),
@@ -1791,6 +1799,7 @@ def read_baostock_index_daily_cache(
         "close",
         "preclose",
     ),
+    expected_sessions: Sequence[str] | None = None,
 ) -> dict[str, Any] | None:
     """读取并重验 BaoStock 参考指数日线缓存（支持覆盖窗口安全切片）。"""
     root = resolve_active_cache_root(config, create_if_missing=False)
@@ -1810,6 +1819,7 @@ def read_baostock_index_daily_cache(
                 req_start=start_date,
                 req_end=end_date,
                 required_fields=required_fields,
+                expected_sessions=expected_sessions,
             )
             if validated is not None:
                 _track_inc("cache_hits", 1)
@@ -1846,6 +1856,7 @@ def read_baostock_index_daily_cache(
                 req_start=start_date,
                 req_end=end_date,
                 required_fields=required_fields,
+                expected_sessions=expected_sessions,
             )
             if validated is not None:
                 _track_inc("cache_hits", 1)
@@ -1871,7 +1882,12 @@ def write_baostock_index_daily_cache(
     request_completed_at: str,
     sdk_version: str | None = None,
 ) -> Path | None:
-    if not response_fields:
+    if not response_fields or not rows:
+        return None
+    returned_dates = {
+        str(row.get("date", "")) for row in rows if isinstance(row, Mapping)
+    }
+    if end_date not in returned_dates:
         return None
     root = resolve_active_cache_root(config, create_if_missing=True)
     if root is None:
