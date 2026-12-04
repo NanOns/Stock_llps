@@ -408,6 +408,54 @@ def d2_cohort_episode_keys(
     )
 
 
+def classify_code_level_stock_identity(
+    *,
+    symbol: str,
+    market: str | None,
+    board: str | None,
+    basic: tuple[Any, ...] | None,
+    target_session: date,
+) -> tuple[str, str, str]:
+    """按 §11.8 唯一代码级 NON_PIT 描述性研究口径判定单股当日身份。
+
+    返回 `(universe_status, entity_id, identity_quality)`，供生产器与独立键核验器共享。
+    """
+    security_type, ipo_date, out_date, basic_quality = (
+        basic if basic is not None else (None, None, None, None)
+    )
+    if (
+        basic_quality == "OBSERVED"
+        and security_type is not None
+        and security_type != "STOCK"
+    ):
+        return ("EXCLUDED", f"EXCLUDED:{symbol}", "UNKNOWN")
+    if board == "BEIJING_BOARD" or symbol.startswith("BJ."):
+        return ("EXCLUDED", f"EXCLUDED:{symbol}", "UNKNOWN")
+    if board not in ("MAIN_BOARD", "GEM", "STAR_BOARD"):
+        return ("UNMAPPED_UNKNOWN", f"UNMAPPED:{symbol}", "UNKNOWN")
+    if str(market) not in {"SH", "SZ"}:
+        return ("UNMAPPED_UNKNOWN", f"UNMAPPED:{symbol}", "UNKNOWN")
+    if (
+        basic_quality == "OBSERVED"
+        and ipo_date is not None
+        and target_session < ipo_date
+    ) or (
+        basic_quality == "OBSERVED"
+        and out_date is not None
+        and target_session >= out_date
+    ):
+        return ("EXCLUDED", f"EXCLUDED:{symbol}", "UNKNOWN")
+    if (
+        basic_quality == "OBSERVED"
+        and security_type == "STOCK"
+        and ipo_date is not None
+        and target_session >= ipo_date
+        and (out_date is None or target_session < out_date)
+    ):
+        return ("ELIGIBLE", symbol, "OBSERVED")
+    return ("UNMAPPED_UNKNOWN", f"UNMAPPED:{symbol}", "UNKNOWN")
+
+
 def d0_admission_observation_subkey(event_id: Any) -> str:
     """D0 Admission事件在Observation业务键中的稳定子键。"""
     return str(event_id)

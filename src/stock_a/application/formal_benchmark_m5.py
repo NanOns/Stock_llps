@@ -332,32 +332,60 @@ def _symbol_session_row_map(
     return by_session
 
 
-def _verified_qfq_close(
+def _parse_qfq_capture_from_coord(coord_id: Any) -> int | None:
+    if not isinstance(coord_id, str):
+        return None
+    for prefix in ("BAOSTOCK_QFQ_CAPTURE:", "BAOSTOCK_QFQ:"):
+        if coord_id.startswith(prefix):
+            tail = coord_id[len(prefix) :].strip()
+            if tail.isdigit():
+                return int(tail)
+    return None
+
+
+def _is_supplier_rebase_capture(capture: Mapping[str, Any] | None) -> bool:
+    return (
+        isinstance(capture, Mapping)
+        and capture.get("parser_contract") == "BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1"
+        and bool(capture.get("unit_contract_version"))
+    )
+
+
+def _verified_qfq_close_with_basis(
     *,
     source_symbol: str,
     session: date,
     t0_session: date,
     frozen_p0: Fraction | None,
+    frozen_capture_id: int | None = None,
     coordinate_end_session: date | None = None,
     all_sessions: Sequence[date] | None = None,
     qfq_rows_by_symbol_session: Mapping[tuple[str, date], Sequence[Mapping[str, Any]]],
     capture_by_id: Mapping[int, Mapping[str, Any]],
     trade_status_by_symbol_session: Mapping[tuple[str, date], set[str]],
-) -> tuple[Fraction | None, str | None]:
+) -> tuple[Fraction | None, Fraction | None, str | None]:
+    """核验 T0 至 endpoint 同经济坐标 QFQ 收盘价，返回 (effective_p0, endpoint_close, reason)。
+
+    严格区分两类合法路径，绝不混坐标或用旧冻结 P0 除新换基价格：
+    1) 未换基路径：PG 中 T0 收盘价与冻结 P0 在舍入容差内一致，且单捕获覆盖或跨捕获连续可比；
+    2) 合法供应方除权换基路径：PG 中 T0 行已由 BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1 独立换基捕获刷新
+       （且与原冻结捕获不同），且 [t0_session, session] 全程连续经济可比；返回供应方同新坐标的
+       (t0_new_qfq_close, endpoint_qfq_close)，严禁修改原 T0 冻结表记录，也严禁自研复权比例。
+    """
     if frozen_p0 is None:
-        return None, "T0_PRICE_UNKNOWN"
+        return None, None, "T0_PRICE_UNKNOWN"
     coordinate_end = coordinate_end_session or session
     endpoint_statuses = trade_status_by_symbol_session.get(
         (source_symbol, session), set()
     )
     if len(endpoint_statuses) > 1:
-        return None, "OFFICIAL_SESSION_TRADE_STATUS_CONFLICT"
+        return None, None, "OFFICIAL_SESSION_TRADE_STATUS_CONFLICT"
     directory_status = next(iter(endpoint_statuses)) if endpoint_statuses else None
     if directory_status is not None and directory_status != "TRADING":
-        return None, "OFFICIAL_SESSION_NOT_TRADING"
+        return None, None, "OFFICIAL_SESSION_NOT_TRADING"
     t0_statuses = trade_status_by_symbol_session.get((source_symbol, t0_session), set())
     if len(t0_statuses) > 1:
-        return None, "T0_OFFICIAL_TRADE_STATUS_CONFLICT"
+        return None, None, "T0_OFFICIAL_TRADE_STATUS_CONFLICT"
     t0_directory_status = next(iter(t0_statuses)) if t0_statuses else None
 
     t0_rows = qfq_rows_by_symbol_session.get((source_symbol, t0_session), ())
@@ -404,11 +432,12 @@ def _verified_qfq_close(
                 endpoint_values.add(close)
         if len(endpoint_values) == 1:
             return (
+                frozen_p0,
                 next(iter(endpoint_values)),
                 "QFQ2_CAPTURE_COVERS_T0_ENDPOINT_AND_MATCHES_FROZEN_T0_CLOSE",
             )
         if len(endpoint_values) > 1:
-            return None, "QFQ_ENDPOINT_CAPTURE_CONFLICT"
+            return None, None, "QFQ_ENDPOINT_CAPTURE_CONFLICT"
 
     # 连续多捕获路径（§11.9）：经统一跨捕获经济坐标证明核验 [t0_session, session] 相邻实际交易日同基准
     from stock_a.research.d0_price_facts import (
@@ -424,24 +453,66 @@ def _verified_qfq_close(
     t0_row = by_session.get(t0_session)
     ep_row = by_session.get(session)
     if t0_row is None or ep_row is None:
-        return None, "NO_QFQ_CAPTURE_COVERS_T0_AND_ENDPOINT_WITH_FROZEN_T0_ANCHOR"
+        return None, None, "NO_QFQ_CAPTURE_COVERS_T0_AND_ENDPOINT_WITH_FROZEN_T0_ANCHOR"
     t0_close = _row_is_actual_qfq(t0_row, directory_trade_status=t0_directory_status)
     ep_close = _row_is_actual_qfq(ep_row, directory_trade_status=directory_status)
     if t0_close is None or ep_close is None:
-        return None, "QFQ_ENDPOINT_MISSING_OR_COORDINATE_UNPROVEN"
-    if abs(t0_close - frozen_p0) > BAOSTOCK_QFQ_ROUNDING_TOLERANCE:
-        return None, "NO_QFQ_CAPTURE_COVERS_T0_AND_ENDPOINT_WITH_FROZEN_T0_ANCHOR"
-    if session == t0_session or qfq_series_economically_comparable(
+        return None, None, "QFQ_ENDPOINT_MISSING_OR_COORDINATE_UNPROVEN"
+
+    comparable_span = session == t0_session or qfq_series_economically_comparable(
         by_session,
         t0_session,
         session,
         official_sessions=all_sessions,
-    ):
+    )
+    if not comparable_span:
+        return None, None, "QFQ_ENDPOINT_MISSING_OR_COORDINATE_UNPROVEN"
+
+    if abs(t0_close - frozen_p0) <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE:
         return (
+            frozen_p0,
             ep_close,
             "QFQ2_CROSS_CAPTURE_ECONOMICALLY_COMPARABLE_AND_MATCHES_FROZEN_T0_CLOSE",
         )
-    return None, "QFQ_ENDPOINT_MISSING_OR_COORDINATE_UNPROVEN"
+
+    # 合法供应方除权换基后同新坐标重读（不改冻结表原 T0 数值，也不用旧 P0 除新价）
+    t0_cap = t0_row.get("qfq_source_capture_id")
+    t0_capture = capture_by_id.get(t0_cap) if type(t0_cap) is int else None
+    if _is_supplier_rebase_capture(t0_capture) and (
+        frozen_capture_id is None or t0_cap != frozen_capture_id
+    ):
+        return (
+            t0_close,
+            ep_close,
+            "QFQ2_SUPPLIER_REBASED_T0_AND_ENDPOINT_COMPARABLE_NON_PIT",
+        )
+    return None, None, "OBSERVATION_P0_DIFFERS_FROM_VERIFIED_T0_RAW"
+
+
+def _verified_qfq_close(
+    *,
+    source_symbol: str,
+    session: date,
+    t0_session: date,
+    frozen_p0: Fraction | None,
+    coordinate_end_session: date | None = None,
+    all_sessions: Sequence[date] | None = None,
+    qfq_rows_by_symbol_session: Mapping[tuple[str, date], Sequence[Mapping[str, Any]]],
+    capture_by_id: Mapping[int, Mapping[str, Any]],
+    trade_status_by_symbol_session: Mapping[tuple[str, date], set[str]],
+) -> tuple[Fraction | None, str | None]:
+    _, ep_close, reason = _verified_qfq_close_with_basis(
+        source_symbol=source_symbol,
+        session=session,
+        t0_session=t0_session,
+        frozen_p0=frozen_p0,
+        coordinate_end_session=coordinate_end_session,
+        all_sessions=all_sessions,
+        qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
+        capture_by_id=capture_by_id,
+        trade_status_by_symbol_session=trade_status_by_symbol_session,
+    )
+    return ep_close, reason
 
 
 def _trade_status_for_session(
@@ -488,11 +559,13 @@ def _verified_full_qfq_path(
     endpoint_session: date,
     path_sessions: Sequence[date],
     frozen_p0: Fraction | None,
+    frozen_capture_id: int | None = None,
     qfq_rows_by_symbol_session: Mapping[tuple[str, date], Sequence[Mapping[str, Any]]],
     capture_by_id: Mapping[int, Mapping[str, Any]],
     trade_status_by_symbol_session: Mapping[tuple[str, date], set[str]],
     all_sessions: Sequence[date] | None = None,
-) -> dict[date, Fraction] | None:
+    return_effective_p0: bool = False,
+) -> dict[date, Fraction] | tuple[Fraction, dict[date, Fraction]] | None:
     """用单次覆盖响应或跨捕获连续经济坐标证明形成严格 T0..endpoint 路径。"""
     if frozen_p0 is None:
         return None
@@ -552,7 +625,9 @@ def _verified_full_qfq_path(
             candidate_paths.append(candidate)
     if candidate_paths:
         first = candidate_paths[0]
-        return first if all(item == first for item in candidate_paths[1:]) else None
+        if all(item == first for item in candidate_paths[1:]):
+            return (frozen_p0, first) if return_effective_p0 else first
+        return None
 
     # 连续多捕获路径回退：严格核验 [t0_session, endpoint_session] 全路径连续经济可比
     from stock_a.research.d0_price_facts import (
@@ -569,8 +644,19 @@ def _verified_full_qfq_path(
     if t0_row is None:
         return None
     t0_close = _row_is_actual_qfq(t0_row, directory_trade_status=t0_directory_status)
-    if t0_close is None or abs(t0_close - frozen_p0) > BAOSTOCK_QFQ_ROUNDING_TOLERANCE:
+    if t0_close is None:
         return None
+    if abs(t0_close - frozen_p0) <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE:
+        effective_p0 = frozen_p0
+    else:
+        t0_cap = t0_row.get("qfq_source_capture_id")
+        t0_capture = capture_by_id.get(t0_cap) if type(t0_cap) is int else None
+        if not (
+            _is_supplier_rebase_capture(t0_capture)
+            and (frozen_capture_id is None or t0_cap != frozen_capture_id)
+        ):
+            return None
+        effective_p0 = t0_close
     ordered_span = (
         tuple(all_sessions) if all_sessions else tuple([t0_session, *path_sessions])
     )
@@ -598,7 +684,7 @@ def _verified_full_qfq_path(
         if close is None:
             return None
         cross_path[session] = close
-    return cross_path
+    return (effective_p0, cross_path) if return_effective_p0 else cross_path
 
 
 def _resolve_member_endpoint(
@@ -642,20 +728,24 @@ def _resolve_member_endpoint(
                 "terminal_quality": "NOT_APPLICABLE",
                 "reason_codes": ["ENDPOINT_SYMBOL_ENTITY_IDENTITY_CONFLICT"],
             }
-    actual_endpoint, endpoint_reason = _verified_qfq_close(
+    frozen_capture_id = member.get("price_source_capture_id")
+    if type(frozen_capture_id) is not int or frozen_capture_id <= 0:
+        frozen_capture_id = _parse_qfq_capture_from_coord(member.get("coordinate_id"))
+    effective_p0, actual_endpoint, endpoint_reason = _verified_qfq_close_with_basis(
         source_symbol=symbol,
         session=endpoint_session,
         t0_session=t0_session,
         frozen_p0=p0,
+        frozen_capture_id=frozen_capture_id,
         coordinate_end_session=endpoint_session,
         all_sessions=all_sessions,
         qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
         capture_by_id=capture_by_id,
         trade_status_by_symbol_session=trade_status_by_symbol_session,
     )
-    if actual_endpoint is not None:
+    if actual_endpoint is not None and effective_p0 is not None:
         return {
-            "return_value": actual_endpoint / p0 - 1,
+            "return_value": actual_endpoint / effective_p0 - 1,
             "quality": "OBSERVED",
             "quote_age_sessions": None,
             "terminal_value": None,
@@ -719,21 +809,22 @@ def _resolve_member_endpoint(
 
     end_index = all_sessions.index(endpoint_session)
     t0_index = all_sessions.index(t0_session)
-    last_actual: tuple[date, Fraction, str | None] | None = None
+    last_actual: tuple[date, Fraction, Fraction, str | None] | None = None
     for session in reversed(all_sessions[t0_index:end_index]):
-        value, proof = _verified_qfq_close(
+        est_p0, value, proof = _verified_qfq_close_with_basis(
             source_symbol=symbol,
             session=session,
             t0_session=t0_session,
             frozen_p0=p0,
+            frozen_capture_id=frozen_capture_id,
             coordinate_end_session=endpoint_session,
             all_sessions=all_sessions,
             qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
             capture_by_id=capture_by_id,
             trade_status_by_symbol_session=trade_status_by_symbol_session,
         )
-        if value is not None:
-            last_actual = (session, value, proof)
+        if value is not None and est_p0 is not None:
+            last_actual = (session, est_p0, value, proof)
             break
     if last_actual is None:
         return {
@@ -744,7 +835,7 @@ def _resolve_member_endpoint(
             "terminal_quality": "NOT_APPLICABLE",
             "reason_codes": ["SUSPENSION_LAST_ACTUAL_QFQ_CLOSE_UNPROVEN"],
         }
-    last_day, last_close, coordinate_proof = last_actual
+    last_day, est_p0, last_close, coordinate_proof = last_actual
     last_index = all_sessions.index(last_day)
     if (
         _trade_status_for_session(symbol, last_day, trade_status_by_symbol_session)
@@ -774,7 +865,7 @@ def _resolve_member_endpoint(
     quote_age = end_index - last_index
     estimate = evaluate_suspension_marked_estimate(
         trade_status="CONFIRMED_SUSPENSION",
-        t0_close=p0,
+        t0_close=est_p0,
         last_actual_close=last_close,
         quote_age_sessions=quote_age,
         basis_verified=True,
@@ -964,25 +1055,33 @@ def _basket_endpoint(
     for member in members:
         sym = str(member["source_symbol"])
         close_map: dict[date, tuple[Fraction | None, str | None, str]] = {}
-        full_path = _verified_full_qfq_path(
+        member_frozen_cap = member.get("price_source_capture_id")
+        if type(member_frozen_cap) is not int or member_frozen_cap <= 0:
+            member_frozen_cap = _parse_qfq_capture_from_coord(
+                member.get("coordinate_id")
+            )
+        full_path_res = _verified_full_qfq_path(
             source_symbol=sym,
             t0_session=t0_session,
             endpoint_session=endpoint_session,
             path_sessions=path_sessions,
             frozen_p0=member.get("p0"),
+            frozen_capture_id=member_frozen_cap,
             qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
             capture_by_id=capture_by_id,
             trade_status_by_symbol_session=trade_status_by_symbol_session,
             all_sessions=all_sessions,
+            return_effective_p0=True,
         )
         anchor_token = f"T0_ANCHORED:{t0_session.isoformat()}:{sym}"
-        if full_path is None:
+        if full_path_res is None:
             strict_path_complete = False
             close_map[t0_session] = (member.get("p0"), anchor_token, "UNKNOWN")
             for session in path_sessions:
                 close_map[session] = (None, anchor_token, "UNKNOWN")
         else:
-            close_map[t0_session] = (member.get("p0"), anchor_token, "OBSERVED")
+            effective_p0_path, full_path = full_path_res
+            close_map[t0_session] = (effective_p0_path, anchor_token, "OBSERVED")
             for session, close_value in full_path.items():
                 close_map[session] = (close_value, anchor_token, "OBSERVED")
         closes[sym] = close_map
@@ -1388,151 +1487,21 @@ def produce_formal_benchmarks_and_m5_for_t0(
             if type(r[0]) is int and r[0] > 0:
                 capture_ids.add(r[0])
 
-        # 按 §11.9 唯一代码级描述性口径：
+        # 按 §11.9 唯一代码级描述性口径（复用统一 T0 合法快照原语，绝不把非 T0 采集的绑定快照倒签历史 T0）：
         # 1) 保留显式 PIT 快照（source_valid_on=t0_session & VERIFIED_SOURCE_TIME）；
-        # 2) 允许 T0 当日实际采集且在研究截止前可取得的 NON_PIT TDX 快照（或 T0 当日明确绑定的盘后采集快照）；
+        # 2) H 通道允许 T0 当日实际采集且在研究截止前可取得的 NON_PIT TDX 快照；
         # 3) 历史没有实际成员快照的日期绝不伪造 T0 成员。
-        cursor.execute(
-            """SELECT DISTINCT p.industry_snapshot_id, p.concept_snapshot_id
-               FROM stock.data_job_progress p
-               WHERE p.target_session=%s
-                 AND p.business_table='stock.tdx_sector_members'
-                 AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                 AND (p.industry_snapshot_id IS NOT NULL OR p.concept_snapshot_id IS NOT NULL)""",
-            (t0_session,),
+        from stock_a.storage.postgres.tdx_sector_members import (
+            read_legal_t0_tdx_snapshots_in_cursor,
         )
-        t0_bound_snapshot_ids: set[int] = set()
-        for ind_sid, con_sid in cursor.fetchall():
-            if ind_sid is not None:
-                t0_bound_snapshot_ids.add(int(ind_sid))
-            if con_sid is not None:
-                t0_bound_snapshot_ids.add(int(con_sid))
 
-        cursor.execute(
-            """SELECT snapshot_id, source_kind, source_valid_on, source_available_at,
-                      clock_quality, source_quality, observed_at,
-                      (observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')) AS within_pit_clock
-               FROM stock.tdx_sector_source_snapshots
-               WHERE source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
-                 AND (
-                     (
-                         source_valid_on=%s
-                         AND clock_quality='VERIFIED_SOURCE_TIME'
-                         AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-                     )
-                     OR (
-                         observed_at IS NOT NULL
-                         AND observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-                         AND (
-                             (observed_at AT TIME ZONE 'Asia/Shanghai')::date = %s
-                             OR snapshot_id = ANY(%s::bigint[])
-                         )
-                     )
-                 )
-               ORDER BY source_kind, snapshot_id""",
-            (
-                research_cutoff,
-                t0_session,
-                t0_session,
-                research_cutoff,
-                t0_session,
-                sorted(t0_bound_snapshot_ids),
-            ),
+        legal_t0_snaps = read_legal_t0_tdx_snapshots_in_cursor(
+            cursor,
+            t0_session=t0_session,
+            research_cutoff=research_cutoff,
         )
-        snapshot_rows = cursor.fetchall()
-        verified_snapshot_ids_by_pit: dict[bool, dict[str, list[int]]] = {
-            False: {"INDUSTRY": [], "CONCEPT": []},
-            True: {"INDUSTRY": [], "CONCEPT": []},
-        }
-        snapshot_meta_by_id: dict[int, dict[str, Any]] = {}
-        pit_snapshots_by_kind: dict[str, list[int]] = {"INDUSTRY": [], "CONCEPT": []}
-        non_pit_same_day_by_kind: dict[str, list[tuple[Any, int]]] = {
-            "INDUSTRY": [],
-            "CONCEPT": [],
-        }
-        non_pit_bound_by_kind: dict[str, list[tuple[Any, int]]] = {
-            "INDUSTRY": [],
-            "CONCEPT": [],
-        }
-        for (
-            snapshot_id,
-            source_kind,
-            valid_on,
-            available_at,
-            clock_quality,
-            source_quality,
-            observed_at,
-            within_pit_clock,
-        ) in snapshot_rows:
-            sid = int(snapshot_id)
-            quality_parts = str(source_quality or "").split(";")
-            quality_name = quality_parts[0]
-            counts: dict[str, int] = {}
-            for part in quality_parts[1:]:
-                if "=" in part:
-                    name, value = part.split("=", 1)
-                    if value.isdecimal():
-                        counts[name.upper()] = int(value)
-            is_strict_pit = (
-                valid_on == t0_session
-                and clock_quality == "VERIFIED_SOURCE_TIME"
-                and available_at is not None
-            )
-            kind = "INDUSTRY" if source_kind == "TDX_TDXHY_CFG" else "CONCEPT"
-            if is_strict_pit:
-                if (
-                    not quality_name.startswith("COMPLETE")
-                    or counts.get("UNMAPPED_SOURCE_ROWS", 0) != 0
-                ):
-                    continue
-                pit_snapshots_by_kind[kind].append(sid)
-                snapshot_meta_by_id[sid] = {
-                    "is_descriptive_non_pit": False,
-                    "observed_at_iso": observed_at.isoformat() if observed_at else None,
-                    "within_pit_clock": bool(within_pit_clock),
-                }
-            else:
-                # 描述性 NON_PIT 当日实采快照允许 COMPLETE_NON_PIT 与 PARTIAL_NON_PIT（不因 79 条无关空行业全局丢弃）
-                if quality_name not in {"COMPLETE_NON_PIT", "PARTIAL_NON_PIT"}:
-                    continue
-                snapshot_meta_by_id[sid] = {
-                    "is_descriptive_non_pit": True,
-                    "observed_at_iso": observed_at.isoformat() if observed_at else None,
-                    "within_pit_clock": bool(within_pit_clock),
-                }
-                obs_date_cn = (
-                    observed_at.astimezone(timezone(timedelta(hours=8))).date()
-                    if isinstance(observed_at, datetime)
-                    and observed_at.tzinfo is not None
-                    else None
-                )
-                if obs_date_cn == t0_session:
-                    non_pit_same_day_by_kind[kind].append((observed_at, sid))
-                elif sid in t0_bound_snapshot_ids:
-                    non_pit_bound_by_kind[kind].append((observed_at, sid))
-
-        for kind in ("INDUSTRY", "CONCEPT"):
-            if pit_snapshots_by_kind[kind]:
-                selected_ids = pit_snapshots_by_kind[kind]
-                verified_snapshot_ids_by_pit[False][kind].extend(selected_ids)
-                for sid in selected_ids:
-                    if snapshot_meta_by_id[sid]["within_pit_clock"]:
-                        verified_snapshot_ids_by_pit[True][kind].append(sid)
-            elif non_pit_same_day_by_kind[kind]:
-                # 优先取 T0 当日实际采集的最新快照
-                _, best_sid = max(
-                    non_pit_same_day_by_kind[kind], key=lambda item: (item[0], item[1])
-                )
-                verified_snapshot_ids_by_pit[False][kind].append(best_sid)
-                if snapshot_meta_by_id[best_sid]["within_pit_clock"]:
-                    verified_snapshot_ids_by_pit[True][kind].append(best_sid)
-            elif non_pit_bound_by_kind[kind]:
-                _, best_sid = max(
-                    non_pit_bound_by_kind[kind], key=lambda item: (item[0], item[1])
-                )
-                verified_snapshot_ids_by_pit[False][kind].append(best_sid)
-                if snapshot_meta_by_id[best_sid]["within_pit_clock"]:
-                    verified_snapshot_ids_by_pit[True][kind].append(best_sid)
+        verified_snapshot_ids_by_pit = legal_t0_snaps["snapshot_ids_by_pit"]
+        snapshot_meta_by_id = legal_t0_snaps["snapshot_meta_by_id"]
 
         all_snapshot_ids = sorted(
             set(
@@ -1604,7 +1573,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
         if capture_ids:
             cursor.execute(
                 """SELECT capture_id, provider, range_start_session, range_end_session,
-                          price_coordinates, unit_contract_version
+                          price_coordinates, unit_contract_version, parser_contract
                    FROM stock.source_captures
                    WHERE capture_id=ANY(%s)""",
                 (sorted(capture_ids),),
@@ -1619,6 +1588,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         "range_end_session": r[3],
                         "price_coordinates": list(r[4] or ()),
                         "unit_contract_version": r[5],
+                        "parser_contract": r[6],
                     }
                 elif r[3] is not None and r[3] > research_cutoff:
                     later_capture_ids.add(cid)
@@ -2063,7 +2033,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
             entity_id: ind_by_symbol[symbol]
             for symbol, entity_id in entity_by_symbol.items()
             if symbol in ind_by_symbol
-            and loo_ind_by_entity.get(entity_id) == ind_by_symbol[symbol]
+            and loo_ind_by_entity.get(entity_id) in {None, ind_by_symbol[symbol]}
         }
         con_quality_by_entity: dict[str, tuple[str | None, str | None]] = {}
         for (
@@ -3101,6 +3071,21 @@ def produce_formal_benchmarks_and_m5_for_t0(
             ):
                 target_member = None
             if target_member is None:
+                obs_frozen_coord = obs[8]
+                obs_frozen_cap = _parse_qfq_capture_from_coord(obs_frozen_coord)
+                raw_cap = raw_info.get("price_source_capture_id")
+                raw_capture = (
+                    capture_by_id.get(raw_cap) if type(raw_cap) is int else None
+                )
+                is_supplier_rebased_target = (
+                    obs[21] == "OBSERVED"
+                    and obs_p0 is not None
+                    and raw_info.get("p0_quality") == "OBSERVED"
+                    and raw_info.get("p0") is not None
+                    and raw_info.get("p0") != obs_p0
+                    and _is_supplier_rebase_capture(raw_capture)
+                    and (obs_frozen_cap is None or raw_cap != obs_frozen_cap)
+                )
                 target_member = {
                     "entity_id": entity_id,
                     "source_symbol": symbol,
@@ -3110,12 +3095,27 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         if obs[21] == "OBSERVED" and obs_p0 is not None
                         else "UNKNOWN"
                     ),
-                    "coordinate_id": raw_info.get("coordinate_id"),
-                    "coordinate_quality": raw_info.get("coordinate_quality", "UNKNOWN"),
+                    "coordinate_id": (
+                        obs_frozen_coord
+                        if is_supplier_rebased_target
+                        else raw_info.get("coordinate_id")
+                    ),
+                    "coordinate_quality": (
+                        str(obs[22])
+                        if is_supplier_rebased_target
+                        else raw_info.get("coordinate_quality", "UNKNOWN")
+                    ),
+                    "price_source_capture_id": (
+                        obs_frozen_cap
+                        if is_supplier_rebased_target
+                        else raw_info.get("price_source_capture_id")
+                    ),
                     "weight": Fraction(1),
                     "reason_codes": list(raw_info.get("reason_codes") or ()),
                 }
-                if obs_p0 is None or raw_info.get("p0") != obs_p0:
+                if obs_p0 is None or (
+                    raw_info.get("p0") != obs_p0 and not is_supplier_rebased_target
+                ):
                     target_member["p0_quality"] = "UNKNOWN"
                     target_member["coordinate_id"] = None
                     target_member["coordinate_quality"] = "UNKNOWN"

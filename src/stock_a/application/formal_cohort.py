@@ -11,6 +11,7 @@ from stock_a.domain.formal_cohort_registration import (
     PriorEnrollment,
     RegistrationCandidate,
     build_observation_key_manifest,
+    classify_code_level_stock_identity,
     d0_admission_observation_subkey,
     d0_parent_detail_observation_subkey,
     d2_cohort_episode_keys,
@@ -415,8 +416,12 @@ def _read_tdx_board_catalog_in_cursor(
            JOIN stock.data_jobs j ON j.job_id=p.job_id
            WHERE p.target_session=%s
              AND p.business_table='stock.tdx_sector_members'
+             AND p.industry_snapshot_id IS NOT NULL
+             AND p.concept_snapshot_id IS NOT NULL
              AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
              AND p.completed_at IS NOT NULL
+             AND p.expected_rows IS NOT NULL
+             AND p.verified_rows=p.expected_rows
            ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
            LIMIT 1""",
         (target_session,),
@@ -606,57 +611,15 @@ def produce_formal_cohort_day(
                 board = str(directory_board)
                 raw = raw_by_symbol.get(symbol)
                 basic = basic_by_symbol.get(symbol)
-                security_type, ipo_date, out_date, basic_quality = (
-                    basic if basic is not None else (None, None, None, None)
+                universe_status, entity_id, identity_quality = (
+                    classify_code_level_stock_identity(
+                        symbol=symbol,
+                        market=str(market) if market is not None else None,
+                        board=board,
+                        basic=basic,
+                        target_session=target_session,
+                    )
                 )
-                if (
-                    basic_quality == "OBSERVED"
-                    and security_type is not None
-                    and security_type != "STOCK"
-                ):
-                    universe_status = "EXCLUDED"
-                    entity_id = f"EXCLUDED:{symbol}"
-                    identity_quality = "UNKNOWN"
-                elif board == "BEIJING_BOARD" or symbol.startswith("BJ."):
-                    universe_status = "EXCLUDED"
-                    entity_id = f"EXCLUDED:{symbol}"
-                    identity_quality = "UNKNOWN"
-                elif board not in ("MAIN_BOARD", "GEM", "STAR_BOARD"):
-                    universe_status = "UNMAPPED_UNKNOWN"
-                    entity_id = f"UNMAPPED:{symbol}"
-                    identity_quality = "UNKNOWN"
-                elif str(market) not in {"SH", "SZ"}:
-                    universe_status = "UNMAPPED_UNKNOWN"
-                    entity_id = f"UNMAPPED:{symbol}"
-                    identity_quality = "UNKNOWN"
-                elif (
-                    basic_quality == "OBSERVED"
-                    and ipo_date is not None
-                    and target_session < ipo_date
-                ) or (
-                    basic_quality == "OBSERVED"
-                    and out_date is not None
-                    and target_session >= out_date
-                ):
-                    universe_status = "EXCLUDED"
-                    entity_id = f"EXCLUDED:{symbol}"
-                    identity_quality = "UNKNOWN"
-                elif (
-                    basic_quality == "OBSERVED"
-                    and security_type == "STOCK"
-                    and ipo_date is not None
-                    and target_session >= ipo_date
-                    and (out_date is None or target_session < out_date)
-                ):
-                    # 按 §11.8 唯一代码级 NON_PIT 描述性研究口径：
-                    # 承认合法 BaoStock 基础资料、实际上市期间与无冲突沪深来源代码作为描述性身份。
-                    universe_status = "ELIGIBLE"
-                    entity_id = symbol
-                    identity_quality = "OBSERVED"
-                else:
-                    universe_status = "UNMAPPED_UNKNOWN"
-                    entity_id = f"UNMAPPED:{symbol}"
-                    identity_quality = "UNKNOWN"
                 universe_by_symbol[symbol] = (
                     universe_status,
                     entity_id,
@@ -1056,71 +1019,79 @@ def produce_formal_cohort_day(
             for r in cursor.fetchall():
                 cross_by_symbol[r[0]] = r
 
-            # 承认个股自身唯一合法 TDX 主行业（不因 LOO support_status 为 NA/UNKNOWN 或无关缺行业记录阻断）
-            cursor.execute(
-                """SELECT target_entity_id,primary_industry_id,support_status
-                   FROM stock.r03_sector_loo_support_facts
-                   WHERE trade_date=%s AND board_kind='INDUSTRY'""",
-                (target_session,),
+            # 按 §11.8/§11.9 严格区分合法 T0 实际可得行业快照与后验解释：
+            # 仅当 T0 存在严格 PIT 快照，或 H 通道存在 T0 当日实际采集且在截止前的 NON_PIT 快照时，
+            # 承认个股自身唯一合法行业归属（并与同日 LOO 交叉核验不冲突）；
+            # 历史没有合法 T0 行业快照的日期绝不拿后验 LOO 或后续快照倒签 T0 行业。
+            from stock_a.storage.postgres.tdx_sector_members import (
+                read_legal_t0_tdx_snapshots_in_cursor,
             )
-            industry_rows_by_symbol: dict[str, list[tuple[Any, ...]]] = {}
-            for entity_id, ind_id, support_status in cursor.fetchall():
-                sym = str(entity_id).split(":", 1)[-1]
-                industry_rows_by_symbol.setdefault(sym, []).append(
-                    (ind_id, support_status)
-                )
-            for sym, rows in industry_rows_by_symbol.items():
-                ids = {str(row[0]) for row in rows if row[0] is not None}
-                if len(ids) == 1:
-                    industry_by_symbol[sym] = next(iter(ids))
-                    industry_quality_by_symbol[sym] = "NON_PIT"
-                else:
-                    industry_quality_by_symbol[sym] = "UNKNOWN"
 
-            # 兜底：若 T0 当日存在实际采集且在截止前可取得的 TDX 行业快照，为缺失个股补齐唯一行业（绝不为无快照历史日伪造）
-            cursor.execute(
-                """SELECT snapshot_id
-                   FROM stock.tdx_sector_source_snapshots
-                   WHERE source_kind='TDX_TDXHY_CFG'
-                     AND observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-                     AND (
-                         (observed_at AT TIME ZONE 'Asia/Shanghai')::date = %s
-                         OR snapshot_id IN (
-                             SELECT p.industry_snapshot_id
-                             FROM stock.data_job_progress p
-                             WHERE p.target_session=%s
-                               AND p.business_table='stock.tdx_sector_members'
-                               AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                               AND p.industry_snapshot_id IS NOT NULL
-                         )
-                     )
-                   ORDER BY observed_at DESC, snapshot_id DESC
-                   LIMIT 1""",
-                (research_cutoff, target_session, target_session),
+            legal_t0_snaps = read_legal_t0_tdx_snapshots_in_cursor(
+                cursor,
+                t0_session=target_session,
+                research_cutoff=research_cutoff,
             )
-            t0_ind_snap = cursor.fetchone()
-            if t0_ind_snap is not None:
+            pit_lane = time_lane in {"L", "LATE"}
+            legal_ind_snap_ids = legal_t0_snaps["snapshot_ids_by_pit"][pit_lane][
+                "INDUSTRY"
+            ]
+            snap_meta_by_id = legal_t0_snaps["snapshot_meta_by_id"]
+            if legal_ind_snap_ids:
                 cursor.execute(
-                    """SELECT m.source_symbol, m.board_native_id
+                    """SELECT target_entity_id, primary_industry_id
+                       FROM stock.r03_sector_loo_support_facts
+                       WHERE trade_date=%s AND board_kind='INDUSTRY'""",
+                    (target_session,),
+                )
+                loo_ind_by_symbol: dict[str, set[str]] = {}
+                for entity_id_v, ind_id_v in cursor.fetchall():
+                    if ind_id_v is not None:
+                        sym_v = str(entity_id_v).split(":", 1)[-1]
+                        loo_ind_by_symbol.setdefault(sym_v, set()).add(str(ind_id_v))
+
+                cursor.execute(
+                    """SELECT c.snapshot_id, m.source_symbol, m.board_native_id
                        FROM stock.tdx_sector_members m
                        JOIN stock.tdx_sector_catalog c ON c.id=m.catalog_id
-                       WHERE c.snapshot_id=%s
+                       WHERE c.snapshot_id=ANY(%s::bigint[])
                          AND m.board_kind='INDUSTRY'
                          AND m.membership_quality='OBSERVED_SOURCE_RELATION'
                          AND LEFT(m.source_symbol, 3) <> 'BJ.'""",
-                    (int(t0_ind_snap[0]),),
+                    (legal_ind_snap_ids,),
                 )
-                snap_ind_by_sym: dict[str, set[str]] = {}
-                for sym_v, bid_v in cursor.fetchall():
+                per_snap_sym_boards: dict[int, dict[str, set[str]]] = {
+                    int(sid): {} for sid in legal_ind_snap_ids
+                }
+                for sid_v, sym_v, bid_v in cursor.fetchall():
                     if sym_v and bid_v:
-                        snap_ind_by_sym.setdefault(str(sym_v), set()).add(str(bid_v))
-                for sym_v, bids in snap_ind_by_sym.items():
-                    if sym_v not in industry_by_symbol:
-                        if len(bids) == 1:
-                            industry_by_symbol[sym_v] = next(iter(bids))
-                            industry_quality_by_symbol[sym_v] = "NON_PIT"
-                        else:
+                        per_snap_sym_boards.setdefault(int(sid_v), {}).setdefault(
+                            str(sym_v), set()
+                        ).add(str(bid_v))
+                snap_maps = [
+                    per_snap_sym_boards[int(sid)] for sid in legal_ind_snap_ids
+                ]
+                if snap_maps and all(m == snap_maps[0] for m in snap_maps[1:]):
+                    is_non_pit_snap = any(
+                        bool(
+                            snap_meta_by_id.get(int(sid), {}).get(
+                                "is_descriptive_non_pit"
+                            )
+                        )
+                        for sid in legal_ind_snap_ids
+                    )
+                    ind_quality = "NON_PIT" if is_non_pit_snap else "OBSERVED"
+                    for sym_v, bids in snap_maps[0].items():
+                        if len(bids) != 1:
                             industry_quality_by_symbol[sym_v] = "UNKNOWN"
+                            continue
+                        bid_only = next(iter(bids))
+                        loo_ids = loo_ind_by_symbol.get(sym_v)
+                        if loo_ids and loo_ids != {bid_only}:
+                            industry_quality_by_symbol[sym_v] = "UNKNOWN"
+                            continue
+                        industry_by_symbol[sym_v] = bid_only
+                        industry_quality_by_symbol[sym_v] = ind_quality
 
         native_sectors: list[tuple[Any, ...]] = []
         rotation_by_board: dict[tuple[str, str], tuple[Any, ...]] = {}

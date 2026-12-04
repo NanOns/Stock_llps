@@ -1186,7 +1186,9 @@ def _persist_source_research_day_once(
                     "RESEARCH_DAY_CONTENT_CONFLICT",
                     "相同D1材料锚业务键已有不同或不完整事实",
                 )
-            existing_present.append(bool(existing_anchor))
+            # 合法零锚点（anchor_rows 为空且 existing_anchor 也为空）不代表跨表缺失，绝不误判为 PARTIAL_SCOPE
+            if anchor_rows or existing_anchor:
+                existing_present.append(bool(existing_anchor))
             existing_scopes.append(len(existing_anchor) == len(anchor_rows))
             expected_rows["source_d1_material_anchor_day_facts"] = len(anchor_rows)
             if not existing_anchor:

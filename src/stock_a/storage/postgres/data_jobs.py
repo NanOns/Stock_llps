@@ -8770,52 +8770,27 @@ def _formal_t0_forward_member_inputs_in_cursor(
     from stock_a.domain.formal_forward_benchmarks import (
         evaluate_market_benchmark_eligibility,
     )
+    from stock_a.sources.tdx.sector_members import EXCLUDED_NON_CONCEPT_GN_BOARD_IDS
     from stock_a.storage.postgres.formal_cohort import FORMAL_STOCK_RULES
+    from stock_a.storage.postgres.tdx_sector_members import (
+        read_legal_t0_tdx_snapshots_in_cursor,
+    )
 
     complete_progress_states = {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+    legal_t0_snaps = read_legal_t0_tdx_snapshots_in_cursor(
+        cursor,
+        t0_session=target_session,
+        research_cutoff=cutoff,
+    )
+    snapshot_ids_by_kind = legal_t0_snaps["snapshot_ids_by_pit"][
+        bool(enforce_pit_clock)
+    ]
+    snapshot_meta_by_id = legal_t0_snaps["snapshot_meta_by_id"]
 
     if tdx_only_fast_path:
-        # 当该 T0 仅有板块观察（无 STOCK/MARKET 需求）且已证全库无 T0 历史 TDX 快照时，
-        # 跳过 3.6 万行全市场股票评价与日线扫描，仅按同口径核实 TDX 非 PIT 状态。
-        if enforce_pit_clock:
-            cursor.execute(
-                """SELECT snapshot_id,source_kind,source_quality
-                   FROM stock.tdx_sector_source_snapshots
-                   WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
-                     AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-                     AND observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-                     AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
-                   ORDER BY source_kind,snapshot_id""",
-                (target_session, target_session, cutoff),
-            )
-        else:
-            cursor.execute(
-                """SELECT snapshot_id,source_kind,source_quality
-                   FROM stock.tdx_sector_source_snapshots
-                   WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
-                     AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-                     AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
-                   ORDER BY source_kind,snapshot_id""",
-                (target_session, target_session),
-            )
-        fast_snap_ids = {"INDUSTRY": [], "CONCEPT": []}
-        for snap_id, s_kind, s_qual in cursor.fetchall():
-            parts = str(s_qual or "").split(";")
-            q_counts: dict[str, int] = {}
-            for item in parts[1:]:
-                if "=" in item:
-                    nm, val = item.split("=", 1)
-                    if val.isdecimal():
-                        q_counts[nm.upper()] = int(val)
-            if (
-                not parts[0].startswith("COMPLETE")
-                or q_counts.get("UNMAPPED_SOURCE_ROWS", 0) != 0
-            ):
-                continue
-            fast_snap_ids[
-                "INDUSTRY" if s_kind == "TDX_TDXHY_CFG" else "CONCEPT"
-            ].append(int(snap_id))
-        if not fast_snap_ids["INDUSTRY"] and not fast_snap_ids["CONCEPT"]:
+        # 当该 T0 仅有板块观察（无 STOCK/MARKET 需求）且已证全库无合法 T0 TDX 快照时，
+        # 跳过全市场股票评价与日线扫描，仅按同口径核实 TDX 非 PIT 状态。
+        if not snapshot_ids_by_kind["INDUSTRY"] and not snapshot_ids_by_kind["CONCEPT"]:
             np_prog: dict[str, tuple[Any, ...] | None] = {}
             for b_tbl in (
                 "stock.tdx_sector_source_snapshots",
@@ -8892,7 +8867,11 @@ def _formal_t0_forward_member_inputs_in_cursor(
                             "tdx_t0_price_info": {},
                             "market_members": None,
                             "tdx_members_by_board": {},
+                            "tdx_board_unavailable_reason": {},
                             "tdx_non_pit_only_confirmed": True,
+                            "industry_snapshot_present": False,
+                            "verified_industry_by_entity": {},
+                            "industry_quality_by_entity": {},
                             "m5_evaluation_candidates": {},
                             "m5_inputs_complete": False,
                         }
@@ -9191,15 +9170,20 @@ def _formal_t0_forward_member_inputs_in_cursor(
         if len(prices) == 1 and len(units) == 1:
             price = next(iter(prices))
             capture_set = {row[1] for row in candidates}
+            sole_cap = next(iter(capture_set)) if len(capture_set) == 1 else None
             t0_price_info[symbol] = {
                 "p0": price,
                 "quality": "OBSERVED",
-                "capture_id": next(iter(capture_set))
-                if len(capture_set) == 1
-                else None,
-                "coordinate_id": None,
-                "coordinate_quality": "UNKNOWN",
-                "reasons": ["T0_ECONOMIC_BASIS_REQUIRES_T0_TO_ENDPOINT_CAPTURE_PROOF"],
+                "capture_id": sole_cap,
+                "coordinate_id": (
+                    f"BAOSTOCK_QFQ_CAPTURE:{sole_cap}" if sole_cap is not None else None
+                ),
+                "coordinate_quality": "OBSERVED" if sole_cap is not None else "UNKNOWN",
+                "reasons": (
+                    []
+                    if sole_cap is not None
+                    else ["T0_ECONOMIC_BASIS_REQUIRES_T0_TO_ENDPOINT_CAPTURE_PROOF"]
+                ),
             }
         else:
             t0_price_info[symbol] = {
@@ -9243,49 +9227,12 @@ def _formal_t0_forward_member_inputs_in_cursor(
                     "source_symbol": symbol,
                     "p0": price["p0"],
                     "p0_quality": "OBSERVED",
-                    "coordinate_id": None,
-                    "coordinate_quality": "UNKNOWN",
+                    "coordinate_id": price["coordinate_id"],
+                    "coordinate_quality": price["coordinate_quality"],
                     "price_source_capture_id": price["capture_id"],
                     "weight": weight,
                 }
 
-    if enforce_pit_clock:
-        cursor.execute(
-            """SELECT snapshot_id,source_kind,source_quality
-               FROM stock.tdx_sector_source_snapshots
-               WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
-                 AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-                 AND observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-                 AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
-               ORDER BY source_kind,snapshot_id""",
-            (target_session, target_session, cutoff),
-        )
-    else:
-        cursor.execute(
-            """SELECT snapshot_id,source_kind,source_quality
-               FROM stock.tdx_sector_source_snapshots
-               WHERE source_valid_on=%s AND clock_quality='VERIFIED_SOURCE_TIME'
-                 AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-                 AND source_kind IN ('TDX_TDXHY_CFG','TDX_INFOHARBOR_BLOCK_DAT')
-               ORDER BY source_kind,snapshot_id""",
-            (target_session, target_session),
-        )
-    snapshot_ids_by_kind: dict[str, list[int]] = {"INDUSTRY": [], "CONCEPT": []}
-    for snapshot_id, source_kind, source_quality in cursor.fetchall():
-        parts = str(source_quality or "").split(";")
-        quality_counts: dict[str, int] = {}
-        for item in parts[1:]:
-            if "=" in item:
-                name, value = item.split("=", 1)
-                if value.isdecimal():
-                    quality_counts[name.upper()] = int(value)
-        if (
-            not parts[0].startswith("COMPLETE")
-            or quality_counts.get("UNMAPPED_SOURCE_ROWS", 0) != 0
-        ):
-            continue
-        kind = "INDUSTRY" if source_kind == "TDX_TDXHY_CFG" else "CONCEPT"
-        snapshot_ids_by_kind[kind].append(int(snapshot_id))
     snapshot_ids = sorted(
         set(snapshot_ids_by_kind["INDUSTRY"] + snapshot_ids_by_kind["CONCEPT"])
     )
@@ -9303,6 +9250,8 @@ def _formal_t0_forward_member_inputs_in_cursor(
                JOIN stock.data_jobs j ON j.job_id=p.job_id
                WHERE p.target_session=%s AND p.stage_code='SOURCE_SECTOR_MEMBERS'
                  AND p.business_table=%s
+                 AND p.industry_snapshot_id IS NOT NULL
+                 AND p.concept_snapshot_id IS NOT NULL
                  AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
                  AND p.completed_at IS NOT NULL
                ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
@@ -9457,9 +9406,11 @@ def _formal_t0_forward_member_inputs_in_cursor(
                         break
                 tdx_non_pit_only_confirmed = counts_match
     tdx_members_by_board: dict[tuple[str, str], dict[str, dict[str, Any]] | None] = {}
+    tdx_board_unavailable_reason: dict[tuple[str, str], str] = {}
     tdx_member_symbols: dict[tuple[int, str, str], set[str]] = {}
     tdx_bad_membership_keys: set[tuple[int, str, str]] = set()
     tdx_catalog_keys: dict[int, set[tuple[str, str]]] = {}
+    excluded_gn_ids = sorted(EXCLUDED_NON_CONCEPT_GN_BOARD_IDS)
     if snapshot_ids:
         cursor.execute(
             """SELECT c.snapshot_id,m.board_kind,m.board_native_id,m.source_symbol,
@@ -9467,11 +9418,14 @@ def _formal_t0_forward_member_inputs_in_cursor(
                FROM stock.tdx_sector_members m
                JOIN stock.tdx_sector_catalog c ON c.id=m.catalog_id
                WHERE c.snapshot_id=ANY(%s::bigint[])
+                 AND NOT (c.board_kind='CONCEPT' AND c.board_native_id=ANY(%s::text[]))
                ORDER BY c.snapshot_id,m.board_kind,m.board_native_id,m.source_symbol""",
-            (snapshot_ids,),
+            (snapshot_ids, excluded_gn_ids),
         )
         for snapshot_id, kind, board_id, symbol, quality in cursor.fetchall():
-            if quality == "OBSERVED_SOURCE_RELATION":
+            if symbol is not None and str(symbol).startswith("BJ."):
+                continue
+            if quality == "OBSERVED_SOURCE_RELATION" and symbol:
                 tdx_member_symbols.setdefault(
                     (int(snapshot_id), str(kind), str(board_id)), set()
                 ).add(str(symbol))
@@ -9481,8 +9435,10 @@ def _formal_t0_forward_member_inputs_in_cursor(
                 )
         cursor.execute(
             """SELECT snapshot_id,board_kind,board_native_id
-               FROM stock.tdx_sector_catalog WHERE snapshot_id=ANY(%s::bigint[])""",
-            (snapshot_ids,),
+               FROM stock.tdx_sector_catalog
+               WHERE snapshot_id=ANY(%s::bigint[])
+                 AND NOT (board_kind='CONCEPT' AND board_native_id=ANY(%s::text[]))""",
+            (snapshot_ids, excluded_gn_ids),
         )
         for snapshot_id, kind, board_id in cursor.fetchall():
             tdx_catalog_keys.setdefault(int(snapshot_id), set()).add(
@@ -9507,6 +9463,9 @@ def _formal_t0_forward_member_inputs_in_cursor(
                 for snapshot_id in current_snapshot_ids
             ):
                 tdx_members_by_board[(board_kind, board_id)] = None
+                tdx_board_unavailable_reason[(board_kind, board_id)] = (
+                    "T0_BOARD_HAS_UNMAPPED_MEMBER_SLOT"
+                )
                 continue
             member_sets = [
                 tdx_member_symbols.get((snapshot_id, board_kind, board_id), set())
@@ -9514,28 +9473,37 @@ def _formal_t0_forward_member_inputs_in_cursor(
             ]
             if any(member_set != member_sets[0] for member_set in member_sets[1:]):
                 tdx_members_by_board[(board_kind, board_id)] = None
+                tdx_board_unavailable_reason[(board_kind, board_id)] = (
+                    "T0_MEMBERSHIP_SNAPSHOT_CONFLICT"
+                )
                 continue
             symbols = sorted(member_sets[0])
+            if not symbols:
+                tdx_members_by_board[(board_kind, board_id)] = None
+                tdx_board_unavailable_reason[(board_kind, board_id)] = (
+                    "T0_BOARD_HAS_NO_MEMBERS"
+                )
+                continue
             if any(symbol not in entity_by_symbol for symbol in symbols):
                 tdx_members_by_board[(board_kind, board_id)] = None
+                tdx_board_unavailable_reason[(board_kind, board_id)] = (
+                    "T0_MEMBER_IDENTITY_UNKNOWN"
+                )
                 continue
-            weight = Fraction(1, len(symbols)) if symbols else None
+            weight = Fraction(1, len(symbols))
             board_members: dict[str, dict[str, Any]] = {}
-            if weight is not None:
-                for symbol in symbols:
-                    info = t0_price_info.get(symbol, {})
-                    board_members[entity_by_symbol[symbol]] = {
-                        "source_symbol": symbol,
-                        "p0": info.get("p0"),
-                        "p0_quality": info.get("quality", "UNKNOWN"),
-                        "coordinate_id": None,
-                        "coordinate_quality": "UNKNOWN",
-                        "price_source_capture_id": info.get("capture_id"),
-                        "weight": weight,
-                    }
-            tdx_members_by_board[(board_kind, board_id)] = (
-                board_members if board_members else None
-            )
+            for symbol in symbols:
+                info = t0_price_info.get(symbol, {})
+                board_members[entity_by_symbol[symbol]] = {
+                    "source_symbol": symbol,
+                    "p0": info.get("p0"),
+                    "p0_quality": info.get("quality", "UNKNOWN"),
+                    "coordinate_id": info.get("coordinate_id"),
+                    "coordinate_quality": info.get("coordinate_quality", "UNKNOWN"),
+                    "price_source_capture_id": info.get("capture_id"),
+                    "weight": weight,
+                }
+            tdx_members_by_board[(board_kind, board_id)] = board_members
 
     industry_membership_maps: list[dict[str, set[str]]] = []
     for snapshot_id in snapshot_ids_by_kind["INDUSTRY"]:
@@ -9546,13 +9514,14 @@ def _formal_t0_forward_member_inputs_in_cursor(
                     symbol_boards.setdefault(symbol, set()).add(board_id)
         industry_membership_maps.append(symbol_boards)
     verified_industry_by_symbol: dict[str, str] = {}
-    if (
-        tdx_progress_complete
-        and industry_membership_maps
-        and all(
-            mapping == industry_membership_maps[0]
-            for mapping in industry_membership_maps[1:]
-        )
+    industry_snapshot_present = bool(snapshot_ids_by_kind["INDUSTRY"])
+    industry_snapshot_is_non_pit = any(
+        bool(snapshot_meta_by_id.get(int(sid), {}).get("is_descriptive_non_pit"))
+        for sid in snapshot_ids_by_kind["INDUSTRY"]
+    )
+    if industry_membership_maps and all(
+        mapping == industry_membership_maps[0]
+        for mapping in industry_membership_maps[1:]
     ):
         verified_industry_by_symbol = {
             symbol: next(iter(board_ids))
@@ -9576,18 +9545,23 @@ def _formal_t0_forward_member_inputs_in_cursor(
                ORDER BY target_entity_id""",
             (target_session, cutoff),
         )
-    loo_industry_values: dict[str, set[str | None]] = {}
+    loo_industry_values: dict[str, set[str]] = {}
     for entity_id, industry_id in cursor.fetchall():
-        loo_industry_values.setdefault(str(entity_id), set()).add(
-            str(industry_id) if industry_id is not None else None
-        )
+        if industry_id is not None:
+            loo_industry_values.setdefault(str(entity_id), set()).add(str(industry_id))
     entity_by_symbol = dict(entity_by_symbol)
-    verified_industry_by_entity = {
-        entity_by_symbol[symbol]: industry_id
-        for symbol, industry_id in verified_industry_by_symbol.items()
-        if symbol in entity_by_symbol
-        and loo_industry_values.get(entity_by_symbol[symbol]) == {industry_id}
-    }
+    verified_industry_by_entity: dict[str, str] = {}
+    industry_quality_by_entity: dict[str, str] = {}
+    resolved_ind_quality = "NON_PIT" if industry_snapshot_is_non_pit else "OBSERVED"
+    for symbol, industry_id in verified_industry_by_symbol.items():
+        ent = entity_by_symbol.get(symbol)
+        if ent is None:
+            continue
+        loo_ids = loo_industry_values.get(ent)
+        if loo_ids and loo_ids != {industry_id}:
+            continue
+        verified_industry_by_entity[ent] = industry_id
+        industry_quality_by_entity[ent] = resolved_ind_quality
 
     m5_eval_by_rule_entity: dict[tuple[str, str], dict[str, Any]] = {}
     m5_eval_inputs_complete = bool(FORMAL_STOCK_RULES)
@@ -9666,9 +9640,7 @@ def _formal_t0_forward_member_inputs_in_cursor(
             "is_st": is_st,
             "is_st_quality": "OBSERVED" if is_st is not None else "UNKNOWN",
             "industry_id": verified_industry_by_entity.get(entity_id),
-            "industry_quality": "OBSERVED"
-            if verified_industry_by_entity.get(entity_id) is not None
-            else "UNKNOWN",
+            "industry_quality": industry_quality_by_entity.get(entity_id, "UNKNOWN"),
             "p0": price_info.get("p0")
             if price_info.get("quality") == "OBSERVED"
             else None,
@@ -9686,16 +9658,13 @@ def _formal_t0_forward_member_inputs_in_cursor(
     if (
         not universe_sets_complete
         or not upstream_progress_complete
-        or not tdx_progress_complete
         or set(m5_eval_by_rule_entity) != expected_m5_eval_keys
     ):
         m5_eval_inputs_complete = False
-    if not tdx_progress_complete:
-        for board in tuple(tdx_members_by_board):
-            tdx_members_by_board[board] = None
 
     return {
         "universe_complete": universe_sets_complete,
+        "upstream_progress_complete": upstream_progress_complete,
         "market_eligible": market_eligible,
         "market_coverage": market_coverage,
         "market_reason": market_reason,
@@ -9703,8 +9672,11 @@ def _formal_t0_forward_member_inputs_in_cursor(
         "tdx_t0_price_info": t0_price_info,
         "market_members": market_members,
         "tdx_members_by_board": tdx_members_by_board,
+        "tdx_board_unavailable_reason": tdx_board_unavailable_reason,
         "tdx_non_pit_only_confirmed": tdx_non_pit_only_confirmed,
+        "industry_snapshot_present": industry_snapshot_present,
         "verified_industry_by_entity": verified_industry_by_entity,
+        "industry_quality_by_entity": industry_quality_by_entity,
         "m5_evaluation_candidates": m5_eval_by_rule_entity,
         "m5_inputs_complete": m5_eval_inputs_complete,
     }
@@ -10546,8 +10518,11 @@ def read_formal_maturation_work_scope(
                                     p0.numerator,
                                     p0.denominator,
                                     "OBSERVED",
-                                    None,
-                                    "UNKNOWN",
+                                    price_info.get("coordinate_id"),
+                                    str(
+                                        price_info.get("coordinate_quality")
+                                        or "UNKNOWN"
+                                    ),
                                     price_info.get("capture_id"),
                                     weight.numerator,
                                     weight.denominator,
@@ -10596,21 +10571,10 @@ def read_formal_maturation_work_scope(
                                 frozen_ref_by_obs_kind[(obs_id, "PRIMARY_INDUSTRY")],
                             )
                         else:
-                            industry_rows = primary_industry_by_entity_pit.get(
-                                (obs_pit, entity_id), []
-                            )
-                            industry_ids = {
-                                value
-                                for value, _status in industry_rows
-                                if value is not None
-                            }
-                            industry_is_known = len(industry_ids) == 1 and all(
-                                status not in {"UNKNOWN", "NOT_COMPUTED"}
-                                for _value, status in industry_rows
-                            )
-                            expected_industry_id = (
-                                next(iter(industry_ids)) if industry_is_known else None
-                            )
+                            obs_member_oracle = _get_member_oracle(obs_pit)
+                            expected_industry_id = obs_member_oracle[
+                                "verified_industry_by_entity"
+                            ].get(entity_id)
                             if industry_id != expected_industry_id:
                                 benchmark_incomplete.append(
                                     "T0_PRIMARY_INDUSTRY_DOES_NOT_MATCH_LOO_SOURCE_FACT"
@@ -10747,27 +10711,13 @@ def read_formal_maturation_work_scope(
 
                 non_pit_no_snapshot_cache: dict[tuple[str, str], bool] = {}
 
-                def _is_confirmed_non_pit_no_t0_snapshot_scope(
+                def _is_confirmed_honest_unknown_scope(
                     scope: tuple[str, str],
                 ) -> bool:
+                    """核验独立 Oracle 已证无法冻结篮子的 scope 是否按合同诚实写入 0 成员与精确原因。"""
                     if scope in non_pit_no_snapshot_cache:
                         return non_pit_no_snapshot_cache[scope]
                     kind_s, ref_s = scope
-                    if kind_s not in {
-                        "SELF_BASKET",
-                        "PRIMARY_INDUSTRY",
-                        "SUPPORT_CONCEPT",
-                    }:
-                        non_pit_no_snapshot_cache[scope] = False
-                        return False
-                    if kind_s == "SELF_BASKET" and ref_s.startswith(
-                        "ROTATION_EPISODE:"
-                    ):
-                        non_pit_no_snapshot_cache[scope] = False
-                        return False
-                    if kind_s == "SUPPORT_CONCEPT" and ref_s == "UNRESOLVED":
-                        non_pit_no_snapshot_cache[scope] = False
-                        return False
                     if (
                         scope in frozen_valid_scopes
                         or t0_members_map.get(scope)
@@ -10777,27 +10727,80 @@ def read_formal_maturation_work_scope(
                         return False
                     pit_flag = True in (unfrozen_scope_pits.get(scope) or {False})
                     oracle = _get_member_oracle(pit_flag)
-                    if oracle.get("tdx_non_pit_only_confirmed") is not True:
-                        non_pit_no_snapshot_cache[scope] = False
-                        return False
-                    if kind_s == "PRIMARY_INDUSTRY":
-                        exp_m = oracle["tdx_members_by_board"].get(("INDUSTRY", ref_s))
-                    elif kind_s == "SUPPORT_CONCEPT":
-                        exp_m = oracle["tdx_members_by_board"].get(("CONCEPT", ref_s))
-                    else:
-                        exp_m = rotation_member_expected_by_scope_pit.get(
-                            (pit_flag, kind_s, ref_s)
-                        )
-                        if exp_m is None:
+                    expected_reasons: set[str] = set()
+                    if kind_s == "MARKET":
+                        if not oracle["universe_complete"] and oracle.get(
+                            "upstream_progress_complete"
+                        ):
+                            expected_reasons = {"T0_RESEARCH_UNIVERSE_INCOMPLETE"}
+                        elif (
+                            oracle["universe_complete"]
+                            and oracle.get("market_eligible") is False
+                        ):
+                            expected_reasons = {
+                                "COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE"
+                            }
+                        else:
+                            non_pit_no_snapshot_cache[scope] = False
+                            return False
+                    elif kind_s == "PRIMARY_INDUSTRY" and ref_s == "UNRESOLVED":
+                        expected_reasons = {"T0_PRIMARY_INDUSTRY_UNKNOWN"}
+                    elif kind_s == "SUPPORT_CONCEPT" and ref_s == "UNRESOLVED":
+                        expected_reasons = {
+                            "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT",
+                            "T0_LOO_SUPPORT_CONCEPT_UNKNOWN",
+                            "T0_LOO_SUPPORT_CONCEPT_FACT_MISSING",
+                            "T0_LOO_CANDIDATE_SET_MISSING",
+                            "T0_LOO_CANDIDATE_SET_INCOMPLETE_OR_CONFLICTED",
+                            "T0_SUPPORT_CONCEPT_NOT_SELECTED_OR_UNKNOWN",
+                        }
+                    elif kind_s in {
+                        "SELF_BASKET",
+                        "PRIMARY_INDUSTRY",
+                        "SUPPORT_CONCEPT",
+                    }:
+                        if kind_s == "SELF_BASKET" and ref_s.startswith(
+                            "ROTATION_EPISODE:"
+                        ):
+                            non_pit_no_snapshot_cache[scope] = False
+                            return False
+                        board_key_tuple: tuple[str, str] | None = None
+                        if kind_s == "PRIMARY_INDUSTRY":
+                            board_key_tuple = ("INDUSTRY", ref_s)
+                        elif kind_s == "SUPPORT_CONCEPT":
+                            board_key_tuple = ("CONCEPT", ref_s)
+                        else:
                             b_kind, sep, b_id = ref_s.partition(":")
                             if sep and b_kind in {"INDUSTRY", "CONCEPT"}:
-                                exp_m = oracle["tdx_members_by_board"].get(
-                                    (b_kind, b_id)
-                                )
-                    if exp_m is not None:
+                                board_key_tuple = (b_kind, b_id)
+                        exp_m = (
+                            oracle["tdx_members_by_board"].get(board_key_tuple)
+                            if board_key_tuple is not None
+                            else None
+                        )
+                        if exp_m is not None:
+                            non_pit_no_snapshot_cache[scope] = False
+                            return False
+                        unavail_reason = (
+                            oracle.get("tdx_board_unavailable_reason", {}).get(
+                                board_key_tuple
+                            )
+                            if board_key_tuple is not None
+                            else None
+                        )
+                        if unavail_reason:
+                            expected_reasons = {f"{kind_s}_{unavail_reason}"}
+                        elif oracle.get("tdx_non_pit_only_confirmed") is True:
+                            expected_reasons = {
+                                f"{kind_s}_NO_T0_EFFECTIVE_MEMBERSHIP_SNAPSHOT"
+                            }
+                        else:
+                            non_pit_no_snapshot_cache[scope] = False
+                            return False
+                    else:
                         non_pit_no_snapshot_cache[scope] = False
                         return False
-                    expected_reason = f"{kind_s}_NO_T0_EFFECTIVE_MEMBERSHIP_SNAPSHOT"
+
                     scope_rows = [
                         (h_val, row_val)
                         for (
@@ -10823,7 +10826,7 @@ def read_formal_maturation_work_scope(
                         exp_ep = endpoints[h_val]
                         due_flag = exp_ep is not None and exp_ep <= cutoff
                         reason_set = {str(x) for x in (rs_val or ())}
-                        if mc_val != 0 or expected_reason not in reason_set:
+                        if mc_val != 0 or not (reason_set & expected_reasons):
                             all_honest = False
                             break
                         if due_flag:
@@ -10836,6 +10839,11 @@ def read_formal_maturation_work_scope(
                                 break
                     non_pit_no_snapshot_cache[scope] = all_honest
                     return all_honest
+
+                def _is_confirmed_non_pit_no_t0_snapshot_scope(
+                    scope: tuple[str, str],
+                ) -> bool:
+                    return _is_confirmed_honest_unknown_scope(scope)
 
                 rotation_unresolved_cache: dict[tuple[str, str], bool] = {}
 
@@ -11027,10 +11035,15 @@ def read_formal_maturation_work_scope(
                     member_oracle = _get_member_oracle(pit_for_scope)
                     if scope == ("MARKET", "MARKET_UNIVERSE"):
                         if not member_oracle["universe_complete"]:
-                            benchmark_incomplete.append(
-                                "T0_MARKET_MEMBER_EXPECTED_ID_SET_UNVERIFIABLE"
-                            )
-                        expected_members = member_oracle.get("market_members")
+                            if not _is_confirmed_honest_unknown_scope(scope):
+                                benchmark_incomplete.append(
+                                    "T0_MARKET_MEMBER_EXPECTED_ID_SET_UNVERIFIABLE"
+                                )
+                                expected_members = None
+                            else:
+                                expected_members = None
+                        else:
+                            expected_members = member_oracle.get("market_members")
                     elif scope[0] == "PRIMARY_INDUSTRY":
                         expected_members = member_oracle["tdx_members_by_board"].get(
                             ("INDUSTRY", scope[1])
@@ -11094,6 +11107,25 @@ def read_formal_maturation_work_scope(
                             benchmark_incomplete.append(
                                 "BENCHMARK_FIXED_MEMBER_KEYSET_INCOMPLETE"
                             )
+                        expected_cap_ids_for_scope = sorted(
+                            {
+                                int(v[6])
+                                for v in expected_fields.values()
+                                if type(v[6]) is int and v[6] > 0
+                            }
+                        )
+                        rebased_cap_ids_for_scope: set[int] = set()
+                        if expected_cap_ids_for_scope:
+                            cursor.execute(
+                                """SELECT capture_id
+                                   FROM stock.source_captures
+                                   WHERE capture_id=ANY(%s::bigint[])
+                                     AND parser_contract='BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'""",
+                                (expected_cap_ids_for_scope,),
+                            )
+                            rebased_cap_ids_for_scope = {
+                                int(r[0]) for r in cursor.fetchall()
+                            }
                         for entity_id in set(actual_members) & set(expected_fields):
                             actual = actual_members[entity_id]
                             actual_p0 = (
@@ -11125,7 +11157,21 @@ def read_formal_maturation_work_scope(
                                 if expected[7] is not None and expected[8] is not None
                                 else None
                             )
-                            if (
+                            # 合法供应方除权换基后，原 T0 冻结成员表严格保留旧 T0 p0 与旧捕获 ID 不得篡改；
+                            # 只要证券、权重与原冻结观测质量有效且当前 PG 捕获为合法换基捕获，即合法放行原冻结证据。
+                            supplier_rebased_frozen_member = (
+                                actual[0] == expected[0]
+                                and actual[7:9] == expected[7:9]
+                                and actual_weight == expected_weight
+                                and actual[3] == "OBSERVED"
+                                and isinstance(actual_p0, Fraction)
+                                and actual_p0 > 0
+                                and expected[3] == "OBSERVED"
+                                and type(expected[6]) is int
+                                and expected[6] in rebased_cap_ids_for_scope
+                                and actual[6] != expected[6]
+                            )
+                            if not supplier_rebased_frozen_member and (
                                 actual[0] != expected[0]
                                 or actual[1:3] != expected[1:3]
                                 or actual[3:7] != expected[3:7]
@@ -11197,7 +11243,10 @@ def read_formal_maturation_work_scope(
                             return None
 
                     def _potential_unknown_m5_candidate(
-                        target: M5Candidate, candidate: M5Candidate
+                        target: M5Candidate,
+                        candidate: M5Candidate,
+                        *,
+                        industry_snapshot_present: bool = False,
                     ) -> bool:
                         if (
                             candidate.entity_id == target.entity_id
@@ -11222,6 +11271,12 @@ def read_formal_maturation_work_scope(
                             target.industry_id is not None
                             and candidate.industry_id is not None
                             and candidate.industry_id != target.industry_id
+                        ):
+                            return False
+                        if (
+                            industry_snapshot_present
+                            and target.industry_id is not None
+                            and candidate.industry_id is None
                         ):
                             return False
                         if candidate.p0 is not None and candidate.p0 <= 0:
@@ -11317,7 +11372,9 @@ def read_formal_maturation_work_scope(
                             and (amt_quality == "OBSERVED")
                             == (candidate["amt20_quality"] == "OBSERVED")
                             and (industry_quality in {"OBSERVED", "NON_PIT"})
-                            == (candidate["industry_quality"] == "OBSERVED")
+                            == (
+                                candidate["industry_quality"] in {"OBSERVED", "NON_PIT"}
+                            )
                             and (board_quality == "OBSERVED")
                             == (candidate["board_quality"] == "OBSERVED")
                             and (is_st_quality == "OBSERVED")
@@ -11356,6 +11413,40 @@ def read_formal_maturation_work_scope(
                             cohort_status=cohort_status,
                         )
                         if not obs_m5_oracle_ok:
+                            # 若因当日存在未映射身份股导致研究总体未闭合，但上游进度完整且 Cohort 可用，
+                            # 按 §11.9 生产端必须诚实落单行 (0, None, None, 'UNKNOWN', 0, None, None)。
+                            if (
+                                not member_oracle["universe_complete"]
+                                and bool(
+                                    member_oracle.get("upstream_progress_complete")
+                                )
+                                and cohort_status == "AVAILABLE"
+                            ):
+                                expected_rows = [
+                                    (0, None, None, "UNKNOWN", 0, None, None)
+                                ]
+                                actual_normalized_u: list[tuple[Any, ...]] = [
+                                    (
+                                        row[0],
+                                        str(row[1]) if row[1] is not None else None,
+                                        str(row[2]) if row[2] is not None else None,
+                                        row[3],
+                                        row[4],
+                                        _fraction_pair(row[5], row[6], "OBSERVED")
+                                        if row[5] is not None and row[6] is not None
+                                        else None,
+                                        _fraction_pair(row[7], row[8], "OBSERVED")
+                                        if row[7] is not None and row[8] is not None
+                                        else None,
+                                    )
+                                    for row in actual_rows
+                                ]
+                                if actual_normalized_u != expected_rows:
+                                    benchmark_incomplete.append(
+                                        "M5_CONTROL_RANK_ID_SYMBOL_DISTANCE_WEIGHT_OR_STATUS_MISMATCH"
+                                    )
+                                expected_control_rows += len(expected_rows)
+                                continue
                             m5_oracle_complete = False
                             benchmark_incomplete.append(
                                 "M5_CANDIDATE_UNIVERSE_OR_STABLE_INPUTS_NOT_INDEPENDENTLY_REBUILT"
@@ -11475,9 +11566,16 @@ def read_formal_maturation_work_scope(
                             ].items()
                             if candidate_rule == str(rule_id)
                         ]
+                        obs_ind_snapshot_present = bool(
+                            member_oracle.get("industry_snapshot_present")
+                        )
                         kernel_match = match_m5_controls_for_t0(target, candidate_pool)
                         if any(
-                            _potential_unknown_m5_candidate(target, candidate)
+                            _potential_unknown_m5_candidate(
+                                target,
+                                candidate,
+                                industry_snapshot_present=obs_ind_snapshot_present,
+                            )
                             for candidate in candidate_pool
                         ):
                             kernel_match = {
@@ -11848,9 +11946,13 @@ def read_formal_cohort_evaluation_keys(
     research_cutoff: date,
     rule_ids: Sequence[str],
 ) -> dict[str, Any]:
-    """以已完成BaoStock名录和TDX/R03板块目录重建Cohort评价短键。"""
+    """以已完成BaoStock名录/基础资料和TDX/R03板块目录独立重建Cohort评价短键。"""
     from datetime import datetime, timezone
 
+    from stock_a.domain.formal_cohort_registration import (
+        classify_code_level_stock_identity,
+    )
+    from stock_a.sources.tdx.sector_members import EXCLUDED_NON_CONCEPT_GN_BOARD_IDS
     from stock_a.storage.postgres.formal_cohort import (
         ALL_FORMAL_COHORT_RULES,
         FORMAL_SECTOR_RULES,
@@ -11880,7 +11982,7 @@ def read_formal_cohort_evaluation_keys(
         cursor,
         _scope,
     ):
-        source_symbols: list[str] = []
+        expected_stock_entities: list[str] = []
         stock_roster_error: str | None = None
         if set(rules) & set(FORMAL_STOCK_RULES):
             cursor.execute(
@@ -11987,6 +12089,102 @@ def read_formal_cohort_evaluation_keys(
                             stock_roster_error = (
                                 "BAOSTOCK_SESSION_DIRECTORY_DUPLICATE_SYMBOL"
                             )
+                        else:
+                            # 独立读取研究截止内已完成最近 stock_basic，按 §11.8 推导代码级身份键
+                            def _ts_rank(val: Any) -> datetime:
+                                if isinstance(val, datetime):
+                                    return (
+                                        val.astimezone(timezone.utc)
+                                        if val.tzinfo is not None
+                                        else val.replace(tzinfo=timezone.utc)
+                                    )
+                                return datetime.min.replace(tzinfo=timezone.utc)
+
+                            cursor.execute(
+                                """SELECT DISTINCT ON (p.source_capture_id)
+                                          p.source_capture_id,p.expected_rows,p.verified_rows,p.status,
+                                          p.completed_at,c.validated_at,c.range_end_session
+                                   FROM stock.data_job_progress p
+                                   JOIN stock.data_jobs j ON j.job_id=p.job_id
+                                   JOIN stock.source_captures c ON c.capture_id=p.source_capture_id
+                                   WHERE p.target_session<=%s
+                                     AND p.business_table='stock.source_baostock_stock_basic'
+                                     AND p.source_capture_id IS NOT NULL
+                                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                                     AND p.completed_at IS NOT NULL
+                                     AND c.provider='BAOSTOCK'
+                                     AND c.range_end_session IS NOT NULL
+                                     AND c.range_end_session<=%s
+                                   ORDER BY p.source_capture_id,COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC""",
+                                (research_cutoff, research_cutoff),
+                            )
+                            basic_candidates = [
+                                row
+                                for row in cursor.fetchall()
+                                if row[1] is not None and row[2] is not None
+                            ]
+                            basic_candidates.sort(
+                                key=lambda r: (_ts_rank(r[5]), _ts_rank(r[4])),
+                                reverse=True,
+                            )
+                            basic_by_symbol: dict[str, tuple[Any, ...]] = {}
+                            for (
+                                b_cap,
+                                b_exp,
+                                b_ver,
+                                _b_st,
+                                b_comp,
+                                b_val,
+                                _b_end,
+                            ) in basic_candidates:
+                                if int(b_exp) != int(b_ver) or b_comp is None:
+                                    continue
+                                cursor.execute(
+                                    """SELECT source_symbol,security_type,ipo_date,out_date,field_quality
+                                       FROM stock.source_baostock_stock_basic
+                                       WHERE source_capture_id=%s
+                                       ORDER BY source_symbol""",
+                                    (b_cap,),
+                                )
+                                b_rows = list(cursor.fetchall())
+                                if len(b_rows) == int(b_exp):
+                                    sel_rank = (_ts_rank(b_val), _ts_rank(b_comp))
+                                    conflict = False
+                                    for peer in basic_candidates:
+                                        peer_rank = (
+                                            _ts_rank(peer[5]),
+                                            _ts_rank(peer[4]),
+                                        )
+                                        if peer[0] == b_cap or peer_rank != sel_rank:
+                                            continue
+                                        cursor.execute(
+                                            """SELECT source_symbol,security_type,ipo_date,out_date,field_quality
+                                               FROM stock.source_baostock_stock_basic
+                                               WHERE source_capture_id=%s
+                                               ORDER BY source_symbol""",
+                                            (peer[0],),
+                                        )
+                                        peer_rows = list(cursor.fetchall())
+                                        if (
+                                            len(peer_rows) == int(peer[1])
+                                            and peer_rows != b_rows
+                                        ):
+                                            conflict = True
+                                            break
+                                    if not conflict:
+                                        basic_by_symbol = {
+                                            str(r[0]): tuple(r[1:]) for r in b_rows
+                                        }
+                                    break
+                            for sym_v, mkt_v, brd_v, _nm, _ts in selected_directory:
+                                _u_st, ent_id, _iq = classify_code_level_stock_identity(
+                                    symbol=str(sym_v),
+                                    market=str(mkt_v) if mkt_v is not None else None,
+                                    board=str(brd_v) if brd_v is not None else None,
+                                    basic=basic_by_symbol.get(str(sym_v)),
+                                    target_session=target_session,
+                                )
+                                expected_stock_entities.append(ent_id)
 
         board_keys: list[tuple[str, str]] = []
         sector_roster_error: str | None = None
@@ -12051,8 +12249,9 @@ def read_formal_cohort_evaluation_keys(
                         """SELECT DISTINCT board_kind,board_native_id
                            FROM stock.tdx_sector_catalog
                            WHERE snapshot_id=ANY(%s::bigint[])
+                             AND NOT (board_kind='CONCEPT' AND board_native_id=ANY(%s::text[]))
                            ORDER BY board_kind,board_native_id""",
-                        (snapshot_ids,),
+                        (snapshot_ids, sorted(EXCLUDED_NON_CONCEPT_GN_BOARD_IDS)),
                     )
                     board_keys = [
                         (str(row[0]), str(row[1])) for row in cursor.fetchall()
@@ -12068,8 +12267,7 @@ def read_formal_cohort_evaluation_keys(
         for rule_id in rules:
             if rule_id in FORMAL_STOCK_RULES:
                 expected_by_rule[rule_id] = tuple(
-                    (rule_id, "STOCK", f"UNMAPPED:{symbol}")
-                    for symbol in source_symbols
+                    (rule_id, "STOCK", ent_id) for ent_id in expected_stock_entities
                 )
                 if stock_roster_error:
                     status_by_rule[rule_id] = "NOT_COMPUTED"
@@ -12192,18 +12390,27 @@ def read_formal_cohort_event_subrow_keys(
             expected_entities = {
                 str(key[2]) for key in expected_eval if key[1] == "STOCK"
             }
-            if any(not entity.startswith("UNMAPPED:") for entity in expected_entities):
-                return {
-                    "status": "NOT_COMPUTED",
-                    "reason_code": "FORMAL_COHORT_STABLE_ID_SOURCE_LINK_UNAVAILABLE",
-                    "expected_keys": (),
-                    "actual_keys": (),
-                    "expected_rows": None,
-                    "actual_rows": None,
-                }
-            symbol_to_entity = {
-                entity.removeprefix("UNMAPPED:"): entity for entity in expected_entities
-            }
+            symbol_to_entity: dict[str, str] = {}
+            for entity in expected_entities:
+                if entity.startswith("UNMAPPED:"):
+                    sym_mapped = entity.removeprefix("UNMAPPED:")
+                elif entity.startswith("EXCLUDED:"):
+                    sym_mapped = entity.removeprefix("EXCLUDED:")
+                else:
+                    sym_mapped = entity
+                if not sym_mapped or (
+                    sym_mapped in symbol_to_entity
+                    and symbol_to_entity[sym_mapped] != entity
+                ):
+                    return {
+                        "status": "NOT_COMPUTED",
+                        "reason_code": "FORMAL_COHORT_STABLE_ID_SOURCE_LINK_UNAVAILABLE",
+                        "expected_keys": (),
+                        "actual_keys": (),
+                        "expected_rows": None,
+                        "actual_rows": None,
+                    }
+                symbol_to_entity[sym_mapped] = entity
             cursor.execute(
                 """SELECT entity_id,source_symbol,universe_status
                    FROM stock.formal_cohort_evaluations
@@ -13487,6 +13694,70 @@ def create_or_resume_job(
     }
 
 
+def register_dynamic_progress_units(
+    config: Mapping[str, Any],
+    *,
+    job_id: UUID,
+    units: Sequence[Mapping[str, Any]],
+) -> int:
+    """为运行中的同一任务动态补充或复位因上游换基失效而需重算的阶段单元。"""
+    if not units:
+        return 0
+    with source_raw._transaction(config, write=True, statement_timeout_ms=15000) as (
+        _,
+        cursor,
+        _,
+    ):
+        changed = 0
+        for unit in units:
+            cursor.execute(
+                """INSERT INTO stock.data_job_progress
+                   (job_id,stage_order,stage_code,target_session,business_table,
+                    planned_units,completed_units,status,error_code,error_message,
+                    updated_at,completed_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,0,'NOT_STARTED',NULL,NULL,clock_timestamp(),NULL)
+                   ON CONFLICT (job_id,stage_code,target_session,business_table) DO UPDATE
+                   SET status='NOT_STARTED',
+                       completed_units=0,
+                       expected_rows=NULL,
+                       verified_rows=NULL,
+                       inserted_rows=0,
+                       updated_rows=0,
+                       quality_status=NULL,
+                       error_code=NULL,
+                       error_message=NULL,
+                       updated_at=clock_timestamp(),
+                       completed_at=NULL,
+                       verified_at=NULL""",
+                (
+                    job_id,
+                    int(unit["stage_order"]),
+                    str(unit["stage_code"]),
+                    unit["target_session"],
+                    str(unit["business_table"]),
+                    int(unit.get("planned_units", 1)),
+                ),
+            )
+            changed += 1
+        cursor.execute(
+            """UPDATE stock.data_jobs j
+               SET planned_units=(
+                       SELECT count(*) FROM stock.data_job_progress p
+                       WHERE p.job_id=j.job_id
+                   ),
+                   completed_units=(
+                       SELECT count(*) FROM stock.data_job_progress p
+                       WHERE p.job_id=j.job_id
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE','CLEARED',
+                                          'SKIPPED_BY_USER','SKIPPED_NOT_IMPLEMENTED')
+                   ),
+                   updated_at=clock_timestamp()
+               WHERE j.job_id=%s""",
+            (job_id,),
+        )
+        return changed
+
+
 def mark_progress_running(
     config: Mapping[str, Any],
     *,
@@ -14561,11 +14832,17 @@ def invalidate_derived_for_raw_price_changes(
     changed_symbols: Sequence[str] | None = None,
     cutoff: date,
     current_job_id: UUID | None = None,
+    preserve_frozen_t0_before: date | None = None,
 ) -> dict[str, Any]:
     """Raw/QFQ价格或捕获发生业务变化时，按公式窗口与真实依赖失效下游派生事实与任务进度。"""
     changed_set = {d for d in changed_sessions if type(d) is date and d <= cutoff}
     if not changed_set:
-        return {"invalidated_tables": [], "invalidated_sessions": []}
+        return {
+            "deleted_by_table": {},
+            "invalidated_tables": [],
+            "invalidated_sessions": [],
+            "recompute_sessions_by_table": {},
+        }
     with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
         _conn,
         cursor,
@@ -14578,6 +14855,7 @@ def invalidate_derived_for_raw_price_changes(
             changed_symbols=changed_symbols,
             cutoff=cutoff,
             current_job_id=current_job_id,
+            preserve_frozen_t0_before=preserve_frozen_t0_before,
         )
 
 
@@ -14589,11 +14867,27 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     changed_symbols: Sequence[str] | None = None,
     cutoff: date,
     current_job_id: UUID | None = None,
+    preserve_frozen_t0_before: date | None = None,
 ) -> dict[str, Any]:
-    """在既有PG写事务cursor内执行Raw/QFQ价格变化后的下游派生事实与任务进度失效。"""
+    """在既有PG写事务cursor内执行Raw/QFQ价格变化后的下游派生事实与任务进度失效。
+
+    当 preserve_frozen_t0_before 指定（例如除权定向换基触发）时：
+    - 严禁删除早于 preserve_frozen_t0_before 的已合法冻结历史 T0 证据
+      （d2_episodes、d2_episode_day_states(<boundary)、formal_cohort_evaluations、
+       formal_cohort_event_subrows、formal_research_observations、
+       formal_forward_benchmark_members、formal_m5_matched_controls）；
+    - 对历史受影响窗口的 Profile/CrossSection/Breadth/Env/D0/D1/R03 以及跨越换基日的
+      历史到期 Forward 结果表精确失效重算；
+    - 对 >= preserve_frozen_t0_before 的日期正常全链失效重算。
+    """
     changed_set = {d for d in changed_sessions if type(d) is date and d <= cutoff}
     if not changed_set:
-        return {"invalidated_tables": [], "invalidated_sessions": []}
+        return {
+            "deleted_by_table": {},
+            "invalidated_tables": [],
+            "invalidated_sessions": [],
+            "recompute_sessions_by_table": {},
+        }
     raw_changed_set = {
         d
         for d in (
@@ -14604,6 +14898,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         if type(d) is date and d <= cutoff
     }
     symbol_list = sorted({str(s) for s in (changed_symbols or ()) if s})
+    preserve_cutoff = (
+        preserve_frozen_t0_before if type(preserve_frozen_t0_before) is date else None
+    )
 
     from stock_a.application.data_jobs import _load_official_sessions
     from stock_a.storage.postgres.research_facts import (
@@ -14645,14 +14942,31 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
 
     deleted_by_table: dict[str, int] = {}
     affected_by_table_sessions: dict[str, set[date]] = {}
+    recompute_sessions_by_table: dict[str, set[date]] = {}
 
-    def _mark(tbl: str, days: Sequence[date] | set[date], count: int = 0) -> None:
+    def _mark(
+        tbl: str,
+        days: Sequence[date] | set[date],
+        count: int = 0,
+        *,
+        actual_deleted_days: Sequence[date] | set[date] | None = None,
+    ) -> None:
         if count:
             deleted_by_table[tbl] = deleted_by_table.get(tbl, 0) + int(count)
         bucket = affected_by_table_sessions.setdefault(tbl, set())
         for d in days:
             if type(d) is date and d <= cutoff:
                 bucket.add(d)
+        if actual_deleted_days is not None:
+            rec_bucket = recompute_sessions_by_table.setdefault(tbl, set())
+            for d in actual_deleted_days:
+                if type(d) is date and d <= cutoff:
+                    rec_bucket.add(d)
+        elif count > 0:
+            rec_bucket = recompute_sessions_by_table.setdefault(tbl, set())
+            for d in days:
+                if type(d) is date and d <= cutoff:
+                    rec_bucket.add(d)
 
     if True:
         min_changed = min(changed_sorted)
@@ -14751,6 +15065,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 "stock.source_cross_section_endpoints",
                 cse_days | cs_sessions,
                 len(cse_days),
+                actual_deleted_days=cse_days,
             )
             cursor.execute(
                 """DELETE FROM stock.source_cross_section_day_facts
@@ -14763,6 +15078,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 "stock.source_cross_section_day_facts",
                 csd_days | cs_sessions,
                 len(csd_days),
+                actual_deleted_days=csd_days,
             )
 
         br_list = sorted(breadth_sessions)
@@ -14770,22 +15086,30 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             cursor.execute(
                 """DELETE FROM stock.source_market_breadth_change_days
                    WHERE target_session = ANY(%s::date[])
-                      OR before_session = ANY(%s::date[])""",
+                      OR before_session = ANY(%s::date[])
+                   RETURNING target_session""",
                 (br_list, br_list),
             )
+            mbc_days = {row[0] for row in cursor.fetchall()}
             _mark(
                 "stock.source_market_breadth_change_days",
                 breadth_sessions,
-                cursor.rowcount,
+                len(mbc_days),
+                actual_deleted_days=mbc_days,
             )
             cursor.execute(
                 """DELETE FROM stock.source_market_breadth_symbols s
                    USING stock.source_market_breadth_days d
-                   WHERE s.breadth_day_id = d.id AND d.target_session = ANY(%s::date[])""",
+                   WHERE s.breadth_day_id = d.id AND d.target_session = ANY(%s::date[])
+                   RETURNING d.target_session""",
                 (br_list,),
             )
+            mbs_days = {row[0] for row in cursor.fetchall()}
             _mark(
-                "stock.source_market_breadth_symbols", breadth_sessions, cursor.rowcount
+                "stock.source_market_breadth_symbols",
+                breadth_sessions,
+                len(mbs_days),
+                actual_deleted_days=mbs_days,
             )
             cursor.execute(
                 """DELETE FROM stock.source_market_breadth_days
@@ -14798,6 +15122,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 "stock.source_market_breadth_days",
                 bd_days | breadth_sessions,
                 len(bd_days),
+                actual_deleted_days=bd_days,
             )
             cursor.execute(
                 """DELETE FROM stock.r03_formal_market_breadth_facts
@@ -14810,6 +15135,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 "stock.r03_formal_market_breadth_facts",
                 set(formal_br_days) | breadth_sessions,
                 len(formal_br_days),
+                actual_deleted_days=formal_br_days,
             )
             if formal_br_days:
                 env_del, _env_inv = (
@@ -14828,6 +15154,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         )
                         + env_del
                     )
+                    recompute_sessions_by_table.setdefault(
+                        "stock.source_market_environment_day_facts", set()
+                    ).update(d for d in formal_br_days if d <= cutoff)
 
         part_list = sorted(participation_sessions)
         if part_list:
@@ -14848,6 +15177,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 "stock.source_market_participation_days",
                 part_days | participation_sessions,
                 len(part_days),
+                actual_deleted_days=part_days,
             )
 
         d0_list = sorted(d0_focus_sessions)
@@ -14945,6 +15275,11 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             )
 
         r04_affected = sorted(set(d0_list) | set(d1_list))
+        if preserve_cutoff is not None:
+            # 除权换基模式下保护早于除权日的历史已冻结 d2_episodes 与历史日状态，仅失效并重算 >= 除权日
+            r04_affected = [d for d in r04_affected if d >= preserve_cutoff]
+            if preserve_cutoff <= cutoff:
+                r04_affected = sorted(set(r04_affected) | {preserve_cutoff})
         if r04_affected:
             r04_min_day = min(r04_affected)
             cursor.execute(
@@ -14966,9 +15301,11 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 ("stock.d2_parent_peak_events", "peak_session"),
             ):
                 cursor.execute(
-                    f"DELETE FROM {tbl} WHERE {date_col} >= %s AND {date_col} <= %s",
+                    f"DELETE FROM {tbl} WHERE {date_col} >= %s AND {date_col} <= %s RETURNING {date_col}",
                     (r04_min_day, r04_max_day),
                 )
+                del_rows_d2 = cursor.fetchall()
+                del_days_d2 = {row[0] for row in del_rows_d2 if type(row[0]) is date}
                 if tbl in (
                     "stock.d2_episode_day_states",
                     "stock.d2_primary_episode_day_facts",
@@ -14977,10 +15314,15 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     "stock.stock_radar_day_events",
                     "stock.stock_near_miss_day_facts",
                 ):
-                    _mark(tbl, d2_del_days, cursor.rowcount)
-                elif cursor.rowcount:
-                    deleted_by_table[tbl] = deleted_by_table.get(tbl, 0) + int(
-                        cursor.rowcount
+                    _mark(
+                        tbl,
+                        d2_del_days,
+                        len(del_rows_d2),
+                        actual_deleted_days=del_days_d2,
+                    )
+                elif del_rows_d2:
+                    deleted_by_table[tbl] = deleted_by_table.get(tbl, 0) + len(
+                        del_rows_d2
                     )
             cursor.execute(
                 """DELETE FROM stock.source_d0_formal_admission_day_facts
@@ -14990,13 +15332,16 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             )
             cursor.execute(
                 """DELETE FROM stock.formal_focus_episode_day_facts
-                   WHERE target_session=ANY(%s::date[])""",
+                   WHERE target_session=ANY(%s::date[])
+                   RETURNING target_session""",
                 (d2_del_days,),
             )
+            ff_rows = cursor.fetchall()
             _mark(
                 "stock.formal_focus_episode_day_facts",
                 d2_del_days,
-                cursor.rowcount,
+                len(ff_rows),
+                actual_deleted_days={r[0] for r in ff_rows if type(r[0]) is date},
             )
             cursor.execute(
                 """DELETE FROM stock.source_d0_scenario_day_facts
@@ -15177,11 +15522,16 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                          s.target_session = ANY(%s::date[])
                          OR %s::text[] IS NULL
                          OR s.source_symbol = ANY(%s::text[])
-                     )""",
+                     )
+                   RETURNING s.target_session""",
                 (d0_list, cs_list, symbol_list or None, symbol_list or None),
             )
+            seed_del_rows = cursor.fetchall()
             _mark(
-                "stock.source_pool_seed_day_facts", d0_focus_sessions, cursor.rowcount
+                "stock.source_pool_seed_day_facts",
+                d0_focus_sessions,
+                len(seed_del_rows),
+                actual_deleted_days={r[0] for r in seed_del_rows},
             )
             cursor.execute(
                 """DELETE FROM stock.source_d0_scenario_day_facts
@@ -15190,11 +15540,16 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                          target_session = ANY(%s::date[])
                          OR %s::text[] IS NULL
                          OR source_symbol = ANY(%s::text[])
-                     )""",
+                     )
+                   RETURNING target_session""",
                 (d0_list, cs_list, symbol_list or None, symbol_list or None),
             )
+            d0s_del_rows = cursor.fetchall()
             _mark(
-                "stock.source_d0_scenario_day_facts", d0_focus_sessions, cursor.rowcount
+                "stock.source_d0_scenario_day_facts",
+                d0_focus_sessions,
+                len(d0s_del_rows),
+                actual_deleted_days={r[0] for r in d0s_del_rows},
             )
 
         prof_list = sorted(profile_sessions)
@@ -15215,12 +15570,16 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 "stock.source_symbol_price_profiles",
                 prof_days | profile_sessions,
                 len(prof_days),
+                actual_deleted_days=prof_days,
             )
 
-        # R05观察受D2后继状态递推影响：从最早变化会话起清理后续T0 Cohort/篮子；
-        # 更早T0仅按官方期限清理被价格路径覆盖的结果，保留未受影响的冻结控制组与成员。
+        # R05观察受D2后继状态递推影响：从最早允许重建T0会话起清理后续T0 Cohort/篮子；
+        # 当 preserve_cutoff 生效（除权换基）时，早于除权日的历史已冻结 T0 Cohort/观察/成员/对照组严格保留，
+        # 仅按官方期限清理被换基路径覆盖的结果表并重算。
         if changed_set:
-            first_changed_session = min(changed_set)
+            first_changed_session = (
+                preserve_cutoff if preserve_cutoff is not None else min(changed_set)
+            )
             cursor.execute(
                 """SELECT target_session FROM stock.formal_cohort_evaluations
                    WHERE target_session >= %s AND target_session <= %s
@@ -15244,9 +15603,12 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                    ORDER BY 1""",
                 (first_changed_session, cutoff) * 9,
             )
-            t0_changed = sorted(
-                set(changed_set) | {row[0] for row in cursor.fetchall()}
+            full_t0_seed = (
+                {d for d in changed_set if d >= first_changed_session}
+                if preserve_cutoff is not None
+                else set(changed_set)
             )
+            t0_changed = sorted(full_t0_seed | {row[0] for row in cursor.fetchall()})
             cursor.execute(
                 """SELECT DISTINCT target_session
                    FROM stock.data_job_progress
@@ -15271,6 +15633,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 ),
             )
             t0_changed = sorted(set(t0_changed) | {row[0] for row in cursor.fetchall()})
+            t0_changed_set = set(t0_changed)
             cursor.execute(
                 """SELECT DISTINCT id,t0_session
                    FROM stock.formal_research_observations
@@ -15390,12 +15753,26 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 endpoint_index = sess_index.get(changed_day)
                 if endpoint_index is None:
                     continue
+                if preserve_cutoff is not None and changed_day < preserve_cutoff:
+                    # 早于除权日但自身被换基刷新了 T0 坐标：该 T0 所有已到期期限均需按供应方同新坐标重算，
+                    # 严禁删除其冻结观察/成员/对照组！
+                    if changed_day not in t0_changed_set:
+                        for h_cand in (1, 3, 5, 10, 20):
+                            if endpoint_index + h_cand < len(official_sessions):
+                                ep_d = official_sessions[endpoint_index + h_cand]
+                                if ep_d <= cutoff:
+                                    t0_for_endpoint_only.setdefault(
+                                        changed_day, set()
+                                    ).add(h_cand)
+                                    horizon_by_t0.setdefault(changed_day, set()).add(
+                                        h_cand
+                                    )
                 for offset in range(1, 21):
                     t0_index = endpoint_index - offset
                     if t0_index < 0:
                         break
                     t0_session = official_sessions[t0_index]
-                    if t0_session in changed_set:
+                    if t0_session in t0_changed_set:
                         continue
                     horizon = offset
                     t0_for_endpoint_only.setdefault(t0_session, set()).add(horizon)
@@ -15549,6 +15926,15 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 for k, v in cnts.items():
                     if v:
                         deleted_by_table[k] = deleted_by_table.get(k, 0) + int(v)
+                        recompute_sessions_by_table.setdefault(k, set()).update(
+                            d
+                            for d in (
+                                r03_plan["market_sessions"]
+                                if k == "stock.r03_formal_market_breadth_facts"
+                                else r03_plan["sector_sessions"]
+                            )
+                            if type(d) is date and d <= cutoff
+                        )
                 for jid, _tbl in inv_rows:
                     r03_invalidated_job_ids.add(jid)
 
@@ -15568,10 +15954,13 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                      AND p.target_session = ANY(%s::date[])
                      AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
                      AND (%s::uuid IS NULL OR p.job_id<>%s)
-                   RETURNING p.job_id""",
+                   RETURNING p.job_id, p.target_session""",
                 (tbl, sorted(days_set), current_job_id, current_job_id),
             )
-            invalidated_job_ids.update(row[0] for row in cursor.fetchall())
+            for jid_v, ts_v in cursor.fetchall():
+                invalidated_job_ids.add(jid_v)
+                if type(ts_v) is date and ts_v <= cutoff:
+                    recompute_sessions_by_table.setdefault(tbl, set()).add(ts_v)
 
         for jid in invalidated_job_ids:
             cursor.execute(
@@ -15596,6 +15985,11 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         "invalidated_sessions": sorted(
             d.isoformat() for days in affected_by_table_sessions.values() for d in days
         ),
+        "recompute_sessions_by_table": {
+            tbl: sorted(d.isoformat() for d in days)
+            for tbl, days in sorted(recompute_sessions_by_table.items())
+            if days
+        },
     }
 
 

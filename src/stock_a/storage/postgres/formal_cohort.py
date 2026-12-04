@@ -1203,6 +1203,7 @@ def read_formal_cohort_observation_manifest(
         }
         seed_complete = False
         pb_cont_seed_symbols: list[str] = []
+        seed_state_by_symbol: dict[str, str] = {}
         pb_cont_roster_complete = False
         if "STOCK_SEED" in rules or pb_cont_rules:
             cursor.execute(
@@ -1225,13 +1226,18 @@ def read_formal_cohort_observation_manifest(
                 and seed_progress[3] is not None
             ):
                 cursor.execute(
-                    """SELECT source_symbol FROM stock.source_pool_seed_day_facts
+                    """SELECT source_symbol, formal_seed_state
+                       FROM stock.source_pool_seed_day_facts
                        WHERE target_session=%s
                          AND producer_version='SOURCE_POOL_SEED_CORE_PROFILE_R2'
                        ORDER BY source_symbol""",
                     (target_session,),
                 )
-                pb_cont_seed_symbols = [str(row[0]) for row in cursor.fetchall()]
+                seed_rows_fetched = cursor.fetchall()
+                pb_cont_seed_symbols = [str(row[0]) for row in seed_rows_fetched]
+                seed_state_by_symbol = {
+                    str(row[0]): str(row[1] or "UNKNOWN") for row in seed_rows_fetched
+                }
                 seed_complete = len(pb_cont_seed_symbols) == int(seed_progress[0])
                 pb_cont_roster_complete = seed_complete and len(
                     set(pb_cont_seed_symbols)
@@ -1489,8 +1495,20 @@ def read_formal_cohort_observation_manifest(
                         )
 
         d2_states_by_symbol: dict[str, list[tuple[Any, ...]]] = {}
+        d2_primary_by_symbol: dict[str, tuple[Any, ...]] = {}
         d2_meta_by_id: dict[str, tuple[Any, ...]] = {}
-        if d2_day_complete and d2_required_rules:
+        if (d2_day_complete and d2_required_rules) or d0_rules:
+            if d2_day_complete and d2_required_rules:
+                cursor.execute(
+                    """SELECT entity_id, primary_status, primary_reason, primary_episode_id
+                       FROM stock.d2_primary_episode_day_facts
+                       WHERE session_date=%s AND entity_type='STOCK'
+                         AND calendar_id=%s AND rule_identity=%s""",
+                    (target_session, calendar_id, d2_rule_identity),
+                )
+                for row in cursor.fetchall():
+                    sym_k = str(row[0]).split(":", 1)[-1]
+                    d2_primary_by_symbol[sym_k] = tuple(row)
             cursor.execute(
                 """SELECT entity_id,episode_id,effective_eligibility_value,
                           effective_eligibility_quality,effective_bucket,display_maturity,
@@ -1508,15 +1526,16 @@ def read_formal_cohort_observation_manifest(
                 symbol = str(row[0]).split(":", 1)[-1]
                 d2_states_by_symbol.setdefault(symbol, []).append(tuple(row))
                 episode_ids.add(str(row[1]))
-            cursor.execute(
-                """SELECT episode_id,entity_id,event_id,parent_episode_id,
-                          linked_anchor_id,birth_session,scenario
-                   FROM stock.d2_episodes
-                   WHERE episode_id=ANY(%s::text[])
-                   ORDER BY episode_id""",
-                (sorted(episode_ids),),
-            )
-            d2_meta_by_id = {str(row[0]): tuple(row) for row in cursor.fetchall()}
+            if episode_ids:
+                cursor.execute(
+                    """SELECT episode_id,entity_id,event_id,parent_episode_id,
+                              linked_anchor_id,birth_session,scenario
+                       FROM stock.d2_episodes
+                       WHERE episode_id=ANY(%s::text[])
+                       ORDER BY episode_id""",
+                    (sorted(episode_ids),),
+                )
+                d2_meta_by_id = {str(row[0]): tuple(row) for row in cursor.fetchall()}
 
         sector_rules = set(rules) & set(FORMAL_SECTOR_RULES)
         tdx_board_keys: list[tuple[str, str]] = []
@@ -1589,12 +1608,17 @@ def read_formal_cohort_observation_manifest(
                 if snapshot_pair_valid and member_rows == int(tdx_progress[2]) == int(
                     tdx_progress[3]
                 ):
+                    from stock_a.sources.tdx.sector_members import (
+                        EXCLUDED_NON_CONCEPT_GN_BOARD_IDS,
+                    )
+
                     cursor.execute(
                         """SELECT DISTINCT board_kind,board_native_id
                            FROM stock.tdx_sector_catalog
                            WHERE snapshot_id=ANY(%s::bigint[])
+                             AND NOT (board_kind='CONCEPT' AND board_native_id=ANY(%s::text[]))
                            ORDER BY board_kind,board_native_id""",
-                        (snapshot_ids,),
+                        (snapshot_ids, sorted(EXCLUDED_NON_CONCEPT_GN_BOARD_IDS)),
                     )
                     tdx_board_keys = [
                         (str(row[0]), str(row[1])) for row in cursor.fetchall()
@@ -2045,6 +2069,12 @@ def read_formal_cohort_observation_manifest(
             "STOCK_D0_TREND_CONTINUE": "TREND_CONTINUE",
         }
 
+        admission_by_symbol_scenario: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
+        for adm_row in admission_rows:
+            admission_by_symbol_scenario.setdefault(
+                (str(adm_row[0]), str(adm_row[1])), []
+            ).append(adm_row)
+
         def add_stock_event_candidate(
             *,
             rule_id: str,
@@ -2067,11 +2097,13 @@ def read_formal_cohort_observation_manifest(
                 universe_status,
                 _reasons,
             ) = eval_row
-            if universe_status == "ELIGIBLE":
-                block(rule_id, "STABLE_SECURITY_ID_OBSERVATION_TRANSITION_NOT_PROVEN")
-                return
-            if universe_status not in {"UNMAPPED_UNKNOWN", "EXCLUDED"}:
+            if universe_status not in {"ELIGIBLE", "UNMAPPED_UNKNOWN", "EXCLUDED"}:
                 block(rule_id, "STOCK_IDENTITY_SCOPE_NOT_PROVEN")
+                return
+            identity_quality = (
+                "OBSERVED" if universe_status == "ELIGIBLE" else "UNKNOWN"
+            )
+            if universe_status == "ELIGIBLE" and state != "TRUE":
                 return
             key = (rule_id, entity_type, entity_id, subkey)
             prior = prior_by_key.get(key)
@@ -2082,8 +2114,8 @@ def read_formal_cohort_observation_manifest(
                 episode_id=parent_episode_id,
             )
             kind, parent_id, _reasons = resolve_event_enrollment_transition(
-                identity_quality="UNKNOWN",
-                state=state,
+                identity_quality=identity_quality,
+                state="TRUE",
                 previous_state=previous_state_by_key.get(
                     (rule_id, entity_type, entity_id)
                 ),
@@ -2155,12 +2187,7 @@ def read_formal_cohort_observation_manifest(
                         status="INCOMPLETE",
                     )
                     continue
-                if universe_status == "ELIGIBLE":
-                    block(
-                        rule_id, "STABLE_SECURITY_ID_OBSERVATION_TRANSITION_NOT_PROVEN"
-                    )
-                    continue
-                if universe_status not in {"UNMAPPED_UNKNOWN", "EXCLUDED"}:
+                if universe_status not in {"ELIGIBLE", "UNMAPPED_UNKNOWN", "EXCLUDED"}:
                     block(rule_id, "STOCK_IDENTITY_SCOPE_NOT_PROVEN")
                     continue
                 if universe_status == "EXCLUDED":
@@ -2171,43 +2198,133 @@ def read_formal_cohort_observation_manifest(
                             status="INCOMPLETE",
                         )
                     continue
-                if state != "UNKNOWN":
+                if universe_status == "UNMAPPED_UNKNOWN":
+                    if state == "TRUE":
+                        block(
+                            rule_id,
+                            "UNMAPPED_STOCK_EVALUATION_NOT_UNKNOWN",
+                            status="INCOMPLETE",
+                        )
+                        continue
+                    if state == "FALSE":
+                        continue
+                    if "STABLE_SECURITY_ID_NOT_VERIFIED" not in set(_reasons):
+                        continue
+                elif (
+                    not source_symbol
+                    or entity_id != source_symbol
+                    or entity_id.startswith(("UNMAPPED:", "EXCLUDED:"))
+                ):
                     block(
                         rule_id,
-                        "UNMAPPED_STOCK_EVALUATION_NOT_UNKNOWN",
+                        "ELIGIBLE_STOCK_IDENTITY_INVALID",
                         status="INCOMPLETE",
                     )
                     continue
-                if "STABLE_SECURITY_ID_NOT_VERIFIED" not in set(_reasons):
-                    continue
-                symbol = str(source_symbol or entity_id.removeprefix("UNMAPPED:"))
-                if rule_id in {"STOCK_WARM", "STOCK_CONFIRMED"}:
-                    matched = d2_cohort_episode_keys(
-                        rule_id=rule_id,
-                        episode_state_rows=d2_states_by_symbol.get(symbol, ()),
+
+                symbol = str(
+                    source_symbol
+                    or entity_id.removeprefix("UNMAPPED:").removeprefix("EXCLUDED:")
+                )
+                if rule_id == "STOCK_SEED":
+                    typed_seed_state = seed_state_by_symbol.get(symbol, "UNKNOWN")
+                    expected_seed_state = (
+                        "UNKNOWN"
+                        if universe_status == "UNMAPPED_UNKNOWN"
+                        and typed_seed_state == "TRUE"
+                        else typed_seed_state
                     )
-                    for episode_state in matched:
-                        meta = d2_meta_by_id.get(str(episode_state[1]))
-                        if meta is None:
-                            block(
-                                rule_id,
-                                "D2_EPISODE_IDENTITY_NOT_PROVEN",
-                                status="INCOMPLETE",
-                            )
-                            continue
-                        episode_id = str(meta[0])
+                    if state != expected_seed_state:
+                        block(
+                            rule_id,
+                            "COHORT_EVAL_STATE_NOT_BACKED_BY_TYPED_UPSTREAM",
+                            status="INCOMPLETE",
+                        )
+                        continue
+                    if universe_status == "ELIGIBLE" and state == "TRUE":
                         add_stock_event_candidate(
                             rule_id=rule_id,
                             eval_row=eval_row,
-                            subkey=episode_id,
-                            episode_id=episode_id,
-                            event_id=str(meta[2]) if meta[2] is not None else None,
-                            parent_episode_id=meta[3],
-                            anchor_id=str(meta[4]) if meta[4] is not None else None,
-                            event_birth=meta[5] == target_session,
-                            origin_kind="D2_EPISODE",
-                            origin_key=(episode_id,),
+                            subkey="PRIMARY",
+                            episode_id=None,
+                            event_id=None,
+                            parent_episode_id=None,
+                            anchor_id=None,
+                            event_birth=False,
+                            origin_kind="SOURCE_POOL_SEED",
+                            origin_key=(symbol,),
                         )
+                elif rule_id in {"STOCK_WARM", "STOCK_CONFIRMED"}:
+                    eps = d2_states_by_symbol.get(symbol, ())
+                    primary = d2_primary_by_symbol.get(symbol)
+                    matched = d2_cohort_episode_keys(
+                        rule_id=rule_id,
+                        episode_state_rows=eps,
+                    )
+                    if (
+                        primary is None
+                        or primary[1] == "UNKNOWN"
+                        or (primary[1] == "SELECTED" and not eps)
+                    ):
+                        source_d2_state = "UNKNOWN"
+                    elif matched:
+                        if all(str(ep[1]) in d2_meta_by_id for ep in matched):
+                            source_d2_state = "TRUE"
+                        else:
+                            source_d2_state = "UNKNOWN"
+                    else:
+                        unknown_eps = [
+                            e
+                            for e in eps
+                            if e[3] != "OBSERVED"
+                            or e[2] is None
+                            or (e[2] is True and e[4] is None)
+                            or e[10] != "OBSERVED"
+                            or e[9] not in {"VALID", "INVALIDATED"}
+                            or e[6] not in {"ACTIVE", "PAUSED", "CLOSED", "FOLLOWUP"}
+                            or e[5]
+                            not in {"SEED", "PREWATCH", "WARM", "CONFIRMED", "NONE"}
+                        ]
+                        source_d2_state = "UNKNOWN" if unknown_eps else "FALSE"
+                    expected_d2_state = (
+                        "UNKNOWN"
+                        if universe_status == "UNMAPPED_UNKNOWN"
+                        and source_d2_state == "TRUE"
+                        else source_d2_state
+                    )
+                    if state != expected_d2_state:
+                        block(
+                            rule_id,
+                            "COHORT_EVAL_STATE_NOT_BACKED_BY_TYPED_UPSTREAM",
+                            status="INCOMPLETE",
+                        )
+                        continue
+                    if (universe_status == "ELIGIBLE" and state == "TRUE") or (
+                        universe_status == "UNMAPPED_UNKNOWN"
+                        and source_d2_state == "TRUE"
+                    ):
+                        for episode_state in matched:
+                            meta = d2_meta_by_id.get(str(episode_state[1]))
+                            if meta is None:
+                                block(
+                                    rule_id,
+                                    "D2_EPISODE_IDENTITY_NOT_PROVEN",
+                                    status="INCOMPLETE",
+                                )
+                                continue
+                            episode_id = str(meta[0])
+                            add_stock_event_candidate(
+                                rule_id=rule_id,
+                                eval_row=eval_row,
+                                subkey=episode_id,
+                                episode_id=episode_id,
+                                event_id=str(meta[2]) if meta[2] is not None else None,
+                                parent_episode_id=meta[3],
+                                anchor_id=str(meta[4]) if meta[4] is not None else None,
+                                event_birth=meta[5] == target_session,
+                                origin_kind="D2_EPISODE",
+                                origin_key=(episode_id,),
+                            )
                 elif rule_id in stock_parent_detail_scenarios:
                     scenario = stock_parent_detail_scenarios[rule_id]
                     scenario_summary = pb_cont_scenario_by_key.get((symbol, scenario))
@@ -2235,9 +2352,12 @@ def read_formal_cohort_observation_manifest(
                     expected_eval_state = (
                         "FALSE"
                         if universe_status == "EXCLUDED"
-                        else "UNKNOWN"
-                        if universe_status == "UNMAPPED_UNKNOWN"
-                        else source_state
+                        else (
+                            "UNKNOWN"
+                            if universe_status == "UNMAPPED_UNKNOWN"
+                            and source_state == "TRUE"
+                            else source_state
+                        )
                     )
                     if (
                         "PB_CONT_DETAIL_ADMISSION_STATE_INVALID"
@@ -2306,9 +2426,47 @@ def read_formal_cohort_observation_manifest(
                         )
                 elif rule_id in stock_d0_admission_scenarios:
                     scenario = stock_d0_admission_scenarios[rule_id]
-                    for admission in admission_rows:
-                        if str(admission[0]) != symbol or str(admission[1]) != scenario:
-                            continue
+                    sym_adms = admission_by_symbol_scenario.get((symbol, scenario), ())
+                    raw_states = {str(row[2]) for row in sym_adms}
+                    raw_state = (
+                        next(iter(raw_states)) if len(raw_states) == 1 else "UNKNOWN"
+                    )
+                    if not sym_adms:
+                        source_adm_state = (
+                            "FALSE" if raw_state == "FALSE" else "UNKNOWN"
+                        )
+                    else:
+                        adm_sub_states: list[str] = []
+                        for adm in sym_adms:
+                            adm_status = str(adm[3])
+                            if adm_status == "READY":
+                                adm_sub_states.append("TRUE")
+                            elif (
+                                adm_status == "NOT_REQUIRED" and raw_state == "FALSE"
+                            ) or adm_status == "BLOCKED":
+                                adm_sub_states.append("FALSE")
+                            else:
+                                adm_sub_states.append("UNKNOWN")
+                        if "TRUE" in adm_sub_states:
+                            source_adm_state = "TRUE"
+                        elif "UNKNOWN" in adm_sub_states:
+                            source_adm_state = "UNKNOWN"
+                        else:
+                            source_adm_state = "FALSE"
+                    expected_adm_state = (
+                        "UNKNOWN"
+                        if universe_status == "UNMAPPED_UNKNOWN"
+                        and source_adm_state == "TRUE"
+                        else source_adm_state
+                    )
+                    if state != expected_adm_state:
+                        block(
+                            rule_id,
+                            "COHORT_EVAL_STATE_NOT_BACKED_BY_TYPED_UPSTREAM",
+                            status="INCOMPLETE",
+                        )
+                        continue
+                    for admission in sym_adms:
                         if str(admission[3]) != "READY":
                             continue
                         event_id = (
@@ -2348,7 +2506,8 @@ def read_formal_cohort_observation_manifest(
                         )
 
         # 未被本日事件集合覆盖的有效Enrollment键仍由当前Eval/D2状态延续；
-        # 当前股票身份为UNKNOWN时只允许UNKNOWN_PAUSED，不伪造退出。
+        # ELIGIBLE 合法身份下按当日 FALSE / D2 明确退出产出 EXIT_PROVED，UNKNOWN 保持 UNKNOWN_PAUSED；
+        # 非 ELIGIBLE 身份只允许 UNKNOWN_PAUSED，不伪造退出。
         for rule_id in rules:
             if (
                 rule_id not in FORMAL_STOCK_RULES
@@ -2365,23 +2524,72 @@ def read_formal_cohort_observation_manifest(
                     universe_status,
                     _reasons,
                 ) = eval_row
-                if universe_status not in {"UNMAPPED_UNKNOWN", "EXCLUDED"}:
+                if universe_status not in {"ELIGIBLE", "UNMAPPED_UNKNOWN", "EXCLUDED"}:
                     continue
                 current_subkeys = current_candidate_subkeys.get(
                     (rule_id, entity_type, entity_id), set()
                 )
+                symbol = str(
+                    source_symbol
+                    or entity_id.removeprefix("UNMAPPED:").removeprefix("EXCLUDED:")
+                )
+                d2_state_map = {
+                    str(row[1]): row for row in d2_states_by_symbol.get(symbol, ())
+                }
+                detail_state_map: dict[str, str] = {}
+                if rule_id in stock_parent_detail_scenarios:
+                    scen = stock_parent_detail_scenarios[rule_id]
+                    scenario_summary = pb_cont_scenario_by_key.get((symbol, scen))
+                    total_admission = pb_cont_admission_by_key.get((symbol, scen))
+                    details = detail_rows_by_symbol_scenario.get((symbol, scen), ())
+                    if scenario_summary is not None and total_admission is not None:
+                        res_detail = resolve_parent_scenario_cohort_state(
+                            total_raw_state=scenario_summary[0],
+                            total_admission_status=str(total_admission[3]),
+                            detail_facts=[(str(d[5]), str(d[6])) for d in details],
+                        )
+                        for d_row, d_state in zip(
+                            details, res_detail.detail_states, strict=True
+                        ):
+                            d_sub = d0_parent_detail_observation_subkey(
+                                d_row[2],
+                                d_row[4],
+                                str(d_row[8]) if d_row[8] is not None else None,
+                            )
+                            detail_state_map[d_sub] = d_state
                 for prior in active_history_by_entity.get(
                     (rule_id, entity_type, entity_id), ()
                 ):
                     subkey = prior.key.observation_sub_key
                     if subkey in current_subkeys:
                         continue
+                    if universe_status != "ELIGIBLE" or state == "UNKNOWN":
+                        prior_kind = "UNKNOWN_PAUSED"
+                    else:
+                        ep_state = (
+                            d2_state_map.get(str(prior.episode_id))
+                            if prior.episode_id is not None
+                            else None
+                        )
+                        explicit_exit = (
+                            bool(
+                                ep_state
+                                and ep_state[7] is not None
+                                and ep_state[8] in {"INVALIDATED", "EXPIRED", "EXITED"}
+                                and ep_state[10] == "OBSERVED"
+                            )
+                            or detail_state_map.get(subkey) == "FALSE"
+                        )
+                        if state == "FALSE" or explicit_exit:
+                            prior_kind = "EXIT_PROVED"
+                        else:
+                            prior_kind = "UNKNOWN_PAUSED"
                     add_candidate(
                         rule_id=rule_id,
                         entity_type=entity_type,
                         entity_id=entity_id,
                         subkey=subkey,
-                        enrollment_kind="UNKNOWN_PAUSED",
+                        enrollment_kind=prior_kind,
                         parent_id=prior.root_observation_id,
                         source_symbol=source_symbol,
                         episode_id=prior.episode_id,

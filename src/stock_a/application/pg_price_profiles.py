@@ -245,8 +245,34 @@ def _records_for_page(
             "price_window_usable": bool(result["price_window_usable"]),
             "price_window_status": result["price_window_status"],
             "price_window_reason": result["price_window_reason"],
-            "amount_unit_status": target_row["amount_unit_status"],
-            "volume_unit_status": target_row["volume_unit_status"],
+            "amount_unit_status": (
+                "CNY_VERIFIED"
+                if (
+                    result["target_bar_status"]
+                    in {
+                        "BAOSTOCK_TARGET_BAR_MISSING",
+                        "BAOSTOCK_READ_FAILED",
+                        "HISTORY_ROW_NOT_STORED",
+                    }
+                    or target_row.get("bar_status") in {"TARGET_MISSING", "READ_FAILED"}
+                )
+                and target_row.get("amount_unit_status") == "UNIT_UNVERIFIED"
+                else target_row["amount_unit_status"]
+            ),
+            "volume_unit_status": (
+                "SHARES_VERIFIED"
+                if (
+                    result["target_bar_status"]
+                    in {
+                        "BAOSTOCK_TARGET_BAR_MISSING",
+                        "BAOSTOCK_READ_FAILED",
+                        "HISTORY_ROW_NOT_STORED",
+                    }
+                    or target_row.get("bar_status") in {"TARGET_MISSING", "READ_FAILED"}
+                )
+                and target_row.get("volume_unit_status") == "UNIT_UNVERIFIED"
+                else target_row["volume_unit_status"]
+            ),
         }
         for field_id, column in _CORE_FIELDS.items():
             field = core_fields.get(field_id)

@@ -127,6 +127,15 @@ def persist_source_cross_section_for_session(
             stock_basic_capture_id=stock_basic_capture_id,
             research_eligible_only=True,
         )
+        if ep_info.get("status") != "AVAILABLE" and directory_capture_id is not None:
+            # 跨日增量日更时，历史端点会话（如 t-3）的名录可能归属更早的合法捕获，按该日唯一有效名录回退解析
+            ep_info = resolve_date_effective_universe(
+                config,
+                session_date=ep_date,
+                directory_capture_id=None,
+                stock_basic_capture_id=stock_basic_capture_id,
+                research_eligible_only=True,
+            )
         if ep_info.get("status") == "AVAILABLE" and ep_info.get("members"):
             universe_info_by_date[ep_date] = ep_info
 

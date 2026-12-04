@@ -281,10 +281,18 @@ def read_fep_source_contexts(
                 }
 
             cursor.execute(
-                """SELECT source_symbol FROM source_raw_daily
-                   WHERE session_date=%s AND qfq_source_capture_id=%s
-                     AND board IN ('MAIN_BOARD','GEM','STAR_BOARD')
-                   ORDER BY source_symbol""",
+                """SELECT r.source_symbol FROM source_raw_daily r
+                   WHERE r.session_date=%s
+                     AND (
+                         r.qfq_source_capture_id=%s
+                         OR EXISTS (
+                             SELECT 1 FROM source_captures c
+                             WHERE c.capture_id=r.qfq_source_capture_id
+                               AND c.parser_contract='BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'
+                         )
+                     )
+                     AND r.board IN ('MAIN_BOARD','GEM','STAR_BOARD')
+                   ORDER BY r.source_symbol""",
                 (target, capture),
             )
             raw_symbols = [row[0] for row in cursor.fetchall()]

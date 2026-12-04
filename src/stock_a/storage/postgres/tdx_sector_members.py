@@ -3701,3 +3701,145 @@ def _validate_page(offset: int, limit: int) -> None:
         )
     if type(limit) is not int or not 1 <= limit <= MAX_PAGE_SIZE:
         raise TdxSectorMembersPgError("PAGE_LIMIT_INVALID", "分页大小必须在1至100之间")
+
+
+def read_legal_t0_tdx_snapshots_in_cursor(
+    cursor: Any,
+    *,
+    t0_session: date,
+    research_cutoff: date,
+) -> dict[str, Any]:
+    """按 §11.8/§11.9 选出合法 T0 TDX 行业/概念快照（严禁把后来采集的快照倒签给历史 T0）。
+
+    规则：
+    1. 严格 PIT 快照优先：source_valid_on == t0_session、clock_quality == 'VERIFIED_SOURCE_TIME'、
+       source_available_at < (t0_session + 1 day 00:00 Asia/Shanghai)、COMPLETE* 且 UNMAPPED_SOURCE_ROWS == 0；
+    2. H 通道描述性 NON_PIT 仅允许 T0 当日实际采集且在研究截止日之前取得的快照：
+       observed_at IS NOT NULL、(observed_at AT TIME ZONE 'Asia/Shanghai')::date == t0_session、
+       observed_at < (research_cutoff + 1 day 00:00 Asia/Shanghai)，允许 COMPLETE_NON_PIT / PARTIAL_NON_PIT；
+    3. 严禁因 data_job_progress 曾将历史日绑定到后续初始化/日更快照，就把 observed_at 非 T0 当日的快照冒充 T0 成员。
+    """
+    from datetime import datetime, timedelta, timezone
+
+    verified_by_pit: dict[bool, dict[str, list[int]]] = {
+        False: {"INDUSTRY": [], "CONCEPT": []},
+        True: {"INDUSTRY": [], "CONCEPT": []},
+    }
+    snapshot_meta_by_id: dict[int, dict[str, Any]] = {}
+    pit_snapshots_by_kind: dict[str, list[int]] = {"INDUSTRY": [], "CONCEPT": []}
+    non_pit_same_day_by_kind: dict[str, list[tuple[Any, int]]] = {
+        "INDUSTRY": [],
+        "CONCEPT": [],
+    }
+    if (
+        type(t0_session) is not date
+        or type(research_cutoff) is not date
+        or t0_session > research_cutoff
+    ):
+        return {
+            "snapshot_ids_by_pit": verified_by_pit,
+            "snapshot_meta_by_id": snapshot_meta_by_id,
+            "pit_snapshots_by_kind": pit_snapshots_by_kind,
+            "non_pit_same_day_by_kind": {"INDUSTRY": [], "CONCEPT": []},
+        }
+
+    cursor.execute(
+        """SELECT snapshot_id, source_kind, source_valid_on, source_available_at,
+                  clock_quality, source_quality, observed_at,
+                  (observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')) AS within_pit_clock
+           FROM stock.tdx_sector_source_snapshots
+           WHERE source_kind IN ('TDX_TDXHY_CFG', 'TDX_INFOHARBOR_BLOCK_DAT')
+             AND (
+                 (
+                     source_valid_on = %s
+                     AND clock_quality = 'VERIFIED_SOURCE_TIME'
+                     AND source_available_at IS NOT NULL
+                     AND source_available_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                 )
+                 OR (
+                     observed_at IS NOT NULL
+                     AND observed_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                     AND (observed_at AT TIME ZONE 'Asia/Shanghai')::date = %s
+                 )
+             )
+           ORDER BY source_kind, snapshot_id""",
+        (research_cutoff, t0_session, t0_session, research_cutoff, t0_session),
+    )
+    cn_tz = timezone(timedelta(hours=8))
+    for (
+        snapshot_id,
+        source_kind,
+        valid_on,
+        available_at,
+        clock_quality,
+        source_quality,
+        observed_at,
+        within_pit_clock,
+    ) in cursor.fetchall():
+        sid = int(snapshot_id)
+        quality_parts = str(source_quality or "").split(";")
+        quality_name = quality_parts[0]
+        counts: dict[str, int] = {}
+        for part in quality_parts[1:]:
+            if "=" in part:
+                name, value = part.split("=", 1)
+                if value.isdecimal():
+                    counts[name.upper()] = int(value)
+        is_strict_pit = (
+            valid_on == t0_session
+            and clock_quality == "VERIFIED_SOURCE_TIME"
+            and available_at is not None
+        )
+        kind = "INDUSTRY" if source_kind == "TDX_TDXHY_CFG" else "CONCEPT"
+        if is_strict_pit:
+            if (
+                not quality_name.startswith("COMPLETE")
+                or counts.get("UNMAPPED_SOURCE_ROWS", 0) != 0
+            ):
+                continue
+            pit_snapshots_by_kind[kind].append(sid)
+            snapshot_meta_by_id[sid] = {
+                "is_descriptive_non_pit": False,
+                "observed_at_iso": observed_at.isoformat() if observed_at else None,
+                "within_pit_clock": bool(within_pit_clock),
+                "source_quality": str(source_quality or ""),
+            }
+        else:
+            if quality_name not in {"COMPLETE_NON_PIT", "PARTIAL_NON_PIT"}:
+                continue
+            obs_date_cn = (
+                observed_at.astimezone(cn_tz).date()
+                if isinstance(observed_at, datetime) and observed_at.tzinfo is not None
+                else None
+            )
+            if obs_date_cn != t0_session or not bool(within_pit_clock):
+                continue
+            snapshot_meta_by_id[sid] = {
+                "is_descriptive_non_pit": True,
+                "observed_at_iso": observed_at.isoformat() if observed_at else None,
+                "within_pit_clock": bool(within_pit_clock),
+                "source_quality": str(source_quality or ""),
+            }
+            non_pit_same_day_by_kind[kind].append((observed_at, sid))
+
+    for kind in ("INDUSTRY", "CONCEPT"):
+        if pit_snapshots_by_kind[kind]:
+            selected_ids = pit_snapshots_by_kind[kind]
+            verified_by_pit[False][kind].extend(selected_ids)
+            for sid in selected_ids:
+                if snapshot_meta_by_id[sid]["within_pit_clock"]:
+                    verified_by_pit[True][kind].append(sid)
+        elif non_pit_same_day_by_kind[kind]:
+            _, best_sid = max(
+                non_pit_same_day_by_kind[kind], key=lambda item: (item[0], item[1])
+            )
+            verified_by_pit[False][kind].append(best_sid)
+
+    return {
+        "snapshot_ids_by_pit": verified_by_pit,
+        "snapshot_meta_by_id": snapshot_meta_by_id,
+        "pit_snapshots_by_kind": pit_snapshots_by_kind,
+        "non_pit_same_day_by_kind": {
+            k: [sid for _, sid in v] for k, v in non_pit_same_day_by_kind.items()
+        },
+    }

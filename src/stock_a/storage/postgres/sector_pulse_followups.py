@@ -262,11 +262,29 @@ def _source_version(
     )
     expected_count, complete_count = (int(value or 0) for value in cursor.fetchone())
     cursor.execute(
-        """SELECT count(*)::bigint,count(DISTINCT source_symbol)::bigint,
-                  count(*) FILTER (WHERE qfq_price_quality IS NOT NULL)::bigint
-           FROM source_raw_daily
-           WHERE session_date=%s AND qfq_source_capture_id=%s AND session_date<=%s""",
-        (session, source_capture_id, research_cutoff),
+        """SELECT count(*)::bigint,count(DISTINCT r.source_symbol)::bigint,
+                  count(*) FILTER (WHERE r.qfq_price_quality IS NOT NULL)::bigint
+           FROM source_raw_daily r
+           WHERE r.session_date=%s
+             AND r.session_date<=%s
+             AND (
+                 r.qfq_source_capture_id=%s
+                 OR EXISTS (
+                     SELECT 1
+                     FROM source_captures c
+                     JOIN source_capture_requests req
+                       ON req.capture_id=c.capture_id
+                      AND req.adjustment_flag='2'
+                      AND upper(req.source_code)=upper(r.source_symbol)
+                      AND req.request_status='COMPLETED'
+                      AND %s BETWEEN req.eligible_start_session AND req.eligible_end_session
+                     WHERE c.capture_id=r.qfq_source_capture_id
+                       AND c.provider='BAOSTOCK'
+                       AND c.parser_contract='BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'
+                       AND c.range_end_session<=%s
+                 )
+             )""",
+        (session, research_cutoff, source_capture_id, session, research_cutoff),
     )
     row_count, symbol_count, qfq_quality_count = (
         int(value or 0) for value in cursor.fetchone()
@@ -321,6 +339,7 @@ def _target_version(
            WHERE r.session_date=%s AND c.provider='BAOSTOCK'
              AND c.range_start_session<=%s AND c.range_end_session<=%s
              AND c.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]
+             AND c.parser_contract IS DISTINCT FROM 'BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'
            ORDER BY c.capture_id""",
         (session, session, research_cutoff),
     )

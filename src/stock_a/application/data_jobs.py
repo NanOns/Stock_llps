@@ -1839,6 +1839,16 @@ def build_data_job_plan(
                 module_output_sessions["CORE_PROFILE"] = tuple(
                     sorted(orig_cp | extra_cp)
                 )
+                # CORE_PROFILE 在带显式研究总体捕获下强制依赖同日 CROSS_SECTION，
+                # 必须同步将预热日并入 CROSS_SECTION，避免全新 INITIALIZE (N>M) 报 PROFILE_CROSS_SECTION_SCOPE_NOT_FOUND
+                if "CROSS_SECTION" in selected_base_modules:
+                    orig_cs_for_cp = set(
+                        module_output_sessions.get("CROSS_SECTION", ())
+                    )
+                    if extra_cp - orig_cs_for_cp:
+                        module_output_sessions["CROSS_SECTION"] = tuple(
+                            sorted(orig_cs_for_cp | extra_cp)
+                        )
         if "R03_SECTOR_ROTATION" in r03_warmup_mods and r03_t1_warmup:
             if "CROSS_SECTION" in selected_base_modules:
                 orig_cs = set(module_output_sessions.get("CROSS_SECTION", ()))
@@ -3462,7 +3472,13 @@ class DataJobCoordinator:
 
         core_done = _mod_done("CORE_PROFILE")
         d0_done = _mod_done("D0")
-        _warmup_only_mods = {"CORE_PROFILE", "CROSS_SECTION", "D0"}
+        _warmup_only_mods = {
+            "CORE_PROFILE",
+            "CROSS_SECTION",
+            "D0",
+            "SEED",
+            "STATIC_RESEARCH",
+        }
         formal_biz_done_union: set[str] = set()
         all_biz_done_union: set[str] = set()
         for mod in (*_ALL_BASE_MODULES, *_ALL_RESEARCH_MODULES):
@@ -3501,7 +3517,23 @@ class DataJobCoordinator:
                     req_base_anchors.append(
                         eligible_to_job[-min(len(eligible_to_job), hist_cnt)]
                     )
-            biz_cnts = [
+            _warmup_expanded_mods = {
+                "CORE_PROFILE",
+                "CROSS_SECTION",
+                "D0",
+                "SEED",
+                "STATIC_RESEARCH",
+            }
+            formal_biz_cnts = [
+                int(mod_cnts[idx])
+                for idx, mod in enumerate(sel_mods)
+                if mod not in _ALL_SOURCE_MODULES
+                and mod not in _warmup_expanded_mods
+                and idx < len(mod_cnts)
+                and isinstance(mod_cnts[idx], int)
+                and mod_cnts[idx] > 0
+            ]
+            biz_cnts = formal_biz_cnts or [
                 int(mod_cnts[idx])
                 for idx, mod in enumerate(sel_mods)
                 if mod not in _ALL_SOURCE_MODULES
@@ -3815,6 +3847,93 @@ class DataJobCoordinator:
                     for (td_val,) in _r03_cur.fetchall():
                         if isinstance(td_val, date):
                             r03_dep_recompute_days.add(td_val.isoformat())
+                    # A03：即使表内已无排除 GN 残留，也必须核验实际板块键集/行数与
+                    # data_job_progress(expected_rows/verified_rows) 及绑定合法 TDX 目录一致
+                    _r03_cur.execute(
+                        """
+                        SELECT trade_date,
+                               array_agg(DISTINCT (board_kind || ':' || board_id) ORDER BY (board_kind || ':' || board_id))
+                        FROM stock.r03_sector_native_day_facts
+                        WHERE trade_date = ANY(%s::date[])
+                        GROUP BY trade_date
+                        """,
+                        (list(r03_existing_check_days),),
+                    )
+                    actual_r03_keys_by_day: dict[date, set[str]] = {
+                        td_val: {str(k) for k in (keys_arr or ())}
+                        for td_val, keys_arr in _r03_cur.fetchall()
+                        if isinstance(td_val, date)
+                    }
+                    _r03_cur.execute(
+                        """
+                        SELECT DISTINCT ON (target_session)
+                               target_session,
+                               expected_rows,
+                               verified_rows,
+                               industry_snapshot_id,
+                               concept_snapshot_id
+                        FROM stock.data_job_progress
+                        WHERE target_session = ANY(%s::date[])
+                          AND business_table = 'stock.r03_sector_native_day_facts'
+                          AND status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+                        ORDER BY target_session, completed_at DESC NULLS LAST, id DESC
+                        """,
+                        (list(r03_existing_check_days),),
+                    )
+                    prog_by_day: dict[date, tuple[Any, ...]] = {}
+                    snap_ids_to_check: set[int] = set()
+                    for row_p in _r03_cur.fetchall():
+                        td_p = row_p[0]
+                        if isinstance(td_p, date):
+                            prog_by_day[td_p] = row_p
+                            for sid_val in (row_p[3], row_p[4]):
+                                if type(sid_val) is int and sid_val > 0:
+                                    snap_ids_to_check.add(sid_val)
+                    catalog_keys_by_snap: dict[tuple[int, str], set[str]] = {}
+                    if snap_ids_to_check:
+                        _r03_cur.execute(
+                            """
+                            SELECT snapshot_id, board_kind, board_native_id
+                            FROM stock.tdx_sector_catalog
+                            WHERE snapshot_id = ANY(%s::bigint[])
+                              AND NOT (board_kind = 'CONCEPT' AND board_native_id = ANY(%s::text[]))
+                            """,
+                            (
+                                sorted(snap_ids_to_check),
+                                sorted(EXCLUDED_NON_CONCEPT_GN_BOARD_IDS),
+                            ),
+                        )
+                        for s_id, b_kind, b_id in _r03_cur.fetchall():
+                            catalog_keys_by_snap.setdefault(
+                                (int(s_id), str(b_kind)), set()
+                            ).add(f"{b_kind}:{b_id}")
+                    for chk_day in r03_existing_check_days:
+                        actual_keys = actual_r03_keys_by_day.get(chk_day, set())
+                        actual_cnt = len(actual_keys)
+                        prog_row = prog_by_day.get(chk_day)
+                        if prog_row is None or actual_cnt <= 0:
+                            r03_dep_recompute_days.add(chk_day.isoformat())
+                            continue
+                        _td_p, exp_r, ver_r, ind_sid, con_sid = prog_row
+                        if (
+                            exp_r is None
+                            or ver_r is None
+                            or int(exp_r) != actual_cnt
+                            or int(ver_r) != actual_cnt
+                        ):
+                            r03_dep_recompute_days.add(chk_day.isoformat())
+                            continue
+                        if (
+                            type(ind_sid) is int
+                            and ind_sid > 0
+                            and type(con_sid) is int
+                            and con_sid > 0
+                        ):
+                            expected_cat_keys = catalog_keys_by_snap.get(
+                                (ind_sid, "INDUSTRY"), set()
+                            ) | catalog_keys_by_snap.get((con_sid, "CONCEPT"), set())
+                            if expected_cat_keys and actual_keys != expected_cat_keys:
+                                r03_dep_recompute_days.add(chk_day.isoformat())
             except Exception:  # noqa: BLE001
                 pass
         r03_missing_core_endpoints: set[str] = set()
@@ -3847,6 +3966,10 @@ class DataJobCoordinator:
         if r03_missing_core_endpoints:
             module_sessions["CORE_PROFILE"] = sorted(
                 set(module_sessions.get("CORE_PROFILE", ()))
+                | r03_missing_core_endpoints
+            )
+            module_sessions["CROSS_SECTION"] = sorted(
+                set(module_sessions.get("CROSS_SECTION", ()))
                 | r03_missing_core_endpoints
             )
         if r03_missing_cs_d0_endpoints:
@@ -10911,6 +11034,7 @@ def _execute_baostock_source_stage(
             backfill_ex_dividend_qfq_history,
         )
 
+        # A02：多日断档全扫描（不只最后一个新增日）；对已换基对齐股 100% 幂等不重复外采
         target_day = sessions[-1]
         prev_day = None
         if target_day in official_sessions:
@@ -10922,6 +11046,8 @@ def _execute_baostock_source_stage(
             target_session=target_day,
             prev_session=prev_day,
             cutoff=cutoff,
+            target_sessions=sessions,
+            official_sessions=official_sessions,
             transport=plan.get("_baostock_transport"),
             enforce_quota=True,
         )
@@ -11286,6 +11412,15 @@ def _execute_shared_production_chain_impl(
                 plan["_universe_source_capture_id"] = int(
                     universe_result["source_capture_id"]
                 )
+                plan["_universe_written_directory_sessions"] = {
+                    str(item)
+                    for item in (universe_result.get("directory_sessions") or ())
+                    if item
+                }
+                basic_cap_val = universe_result.get("basic_source_capture_id")
+                plan["_universe_basic_source_capture_id"] = (
+                    int(basic_cap_val) if type(basic_cap_val) is int else None
+                )
         except Exception as error:  # noqa: BLE001 - 独立来源失败隔离，不阻断其他无依赖来源。
             failed_sources.add("BAOSTOCK_UNIVERSE")
             universe_units = [
@@ -11443,6 +11578,382 @@ def _execute_shared_production_chain_impl(
                         if px_state["window_status"] == "PAIRED_CAPTURE_ID_AVAILABLE"
                         else None
                     )
+                # A02.4：若本轮发生除权定向换基，真正接入受影响股票与历史日期的派生依赖失效与同任务重算，
+                # 同时严格保护早于除权日的已合法冻结历史 T0 证据（d2_episodes / formal_research_observations / 成员 / 对照组）
+                ex_div_info = plan.get("_ex_dividend_qfq_backfill")
+                if isinstance(ex_div_info, Mapping) and ex_div_info.get("symbols"):
+                    rebased_symbols = tuple(
+                        str(s) for s in ex_div_info.get("symbols", ()) if s
+                    )
+                    affected_dates = [
+                        date.fromisoformat(s)
+                        for s in (ex_div_info.get("affected_sessions") or ())
+                        if isinstance(s, str)
+                    ]
+                    ex_div_day_map = ex_div_info.get("ex_dividend_sessions_by_symbol")
+                    ex_div_days = [
+                        date.fromisoformat(v)
+                        for v in (
+                            ex_div_day_map.values()
+                            if isinstance(ex_div_day_map, Mapping)
+                            else ()
+                        )
+                        if isinstance(v, str)
+                    ]
+                    preserve_before = (
+                        min(ex_div_days)
+                        if ex_div_days
+                        else (
+                            date.fromisoformat(str(ex_div_info["target_session"]))
+                            if ex_div_info.get("target_session")
+                            else None
+                        )
+                    )
+                    if affected_dates:
+                        ex_inv_report = (
+                            data_job_pg.invalidate_derived_for_raw_price_changes(
+                                config,
+                                changed_sessions=affected_dates,
+                                raw_changed_sessions=(),
+                                changed_symbols=rebased_symbols,
+                                cutoff=date.fromisoformat(plan["research_cutoff"]),
+                                current_job_id=job_id,
+                                preserve_frozen_t0_before=preserve_before,
+                            )
+                        )
+                        plan["_ex_dividend_invalidation_report"] = ex_inv_report
+                        recompute_by_tbl = ex_inv_report.get(
+                            "recompute_sessions_by_table"
+                        )
+                        if isinstance(recompute_by_tbl, Mapping) and recompute_by_tbl:
+                            _table_to_stage_mod: dict[str, tuple[str, str, str]] = {
+                                "stock.source_symbol_price_profiles": (
+                                    "CORE_PROFILE",
+                                    "CORE_PROFILE",
+                                    "BASE",
+                                ),
+                                "stock.source_cross_section_day_facts": (
+                                    "CROSS_SECTION",
+                                    "CROSS_SECTION",
+                                    "BASE",
+                                ),
+                                "stock.source_cross_section_endpoints": (
+                                    "CROSS_SECTION",
+                                    "CROSS_SECTION",
+                                    "BASE",
+                                ),
+                                "stock.source_market_breadth_days": (
+                                    "MARKET_BREADTH",
+                                    "MARKET_BREADTH",
+                                    "BASE",
+                                ),
+                                "stock.source_market_breadth_symbols": (
+                                    "MARKET_BREADTH",
+                                    "MARKET_BREADTH",
+                                    "BASE",
+                                ),
+                                "stock.source_market_breadth_change_days": (
+                                    "MARKET_BREADTH",
+                                    "MARKET_BREADTH",
+                                    "BASE",
+                                ),
+                                "stock.r03_formal_market_breadth_facts": (
+                                    "MARKET_BREADTH",
+                                    "MARKET_BREADTH",
+                                    "BASE",
+                                ),
+                                "stock.source_market_participation_days": (
+                                    "MARKET_PARTICIPATION",
+                                    "MARKET_PARTICIPATION",
+                                    "BASE",
+                                ),
+                                "stock.source_market_environment_day_facts": (
+                                    "MARKET_INDICES_ENV",
+                                    "MARKET_INDICES_ENV",
+                                    "BASE",
+                                ),
+                                "stock.source_d0_scenario_day_facts": (
+                                    "STATIC_RESEARCH",
+                                    "D0",
+                                    "RESEARCH",
+                                ),
+                                "stock.source_pool_seed_day_facts": (
+                                    "STATIC_RESEARCH",
+                                    "D0",
+                                    "RESEARCH",
+                                ),
+                                "stock.source_d0_launch_day_facts": (
+                                    "D0_D1",
+                                    "D0",
+                                    "RESEARCH",
+                                ),
+                                "stock.source_d1_structure_day_facts": (
+                                    "D0_D1",
+                                    "D1",
+                                    "RESEARCH",
+                                ),
+                                "stock.source_d1_material_anchor_day_facts": (
+                                    "D0_D1",
+                                    "D1",
+                                    "RESEARCH",
+                                ),
+                                "stock.source_d1_anchor_day_observations": (
+                                    "D0_D1",
+                                    "D1",
+                                    "RESEARCH",
+                                ),
+                                "stock.source_research_enrollments": (
+                                    "D0_D1",
+                                    "D0",
+                                    "RESEARCH",
+                                ),
+                                "stock.source_d0_formal_admission_day_facts": (
+                                    "FOCUS_FORMAL",
+                                    "FOCUS_FORMAL",
+                                    "RESEARCH",
+                                ),
+                                "stock.r03_sector_native_day_facts": (
+                                    "R03_SECTOR_NATIVE",
+                                    "R03_SECTOR_NATIVE",
+                                    "RESEARCH",
+                                ),
+                                "stock.r03_sector_rotation_episodes": (
+                                    "R03_SECTOR_ROTATION",
+                                    "R03_SECTOR_ROTATION",
+                                    "RESEARCH",
+                                ),
+                                "stock.r03_sector_overlap_day_facts": (
+                                    "R03_SECTOR_OVERLAP",
+                                    "R03_SECTOR_OVERLAP",
+                                    "RESEARCH",
+                                ),
+                                "stock.r03_sector_loo_support_facts": (
+                                    "R03_SECTOR_LOO",
+                                    "R03_SECTOR_LOO",
+                                    "RESEARCH",
+                                ),
+                                "stock.d2_episode_day_states": (
+                                    "D2_LIFECYCLE",
+                                    "D2_LIFECYCLE",
+                                    "RESEARCH",
+                                ),
+                                "stock.d2_primary_episode_day_facts": (
+                                    "D2_LIFECYCLE",
+                                    "D2_LIFECYCLE",
+                                    "RESEARCH",
+                                ),
+                                "stock.stock_risk_day_facts": (
+                                    "D2_LIFECYCLE",
+                                    "D2_LIFECYCLE",
+                                    "RESEARCH",
+                                ),
+                                "stock.stock_priority_day_facts": (
+                                    "D2_LIFECYCLE",
+                                    "D2_LIFECYCLE",
+                                    "RESEARCH",
+                                ),
+                                "stock.stock_radar_day_events": (
+                                    "D2_LIFECYCLE",
+                                    "D2_LIFECYCLE",
+                                    "RESEARCH",
+                                ),
+                                "stock.stock_near_miss_day_facts": (
+                                    "D2_LIFECYCLE",
+                                    "D2_LIFECYCLE",
+                                    "RESEARCH",
+                                ),
+                                "stock.formal_focus_episode_day_facts": (
+                                    "FORMAL_FOCUS",
+                                    "FORMAL_FOCUS",
+                                    "RESEARCH",
+                                ),
+                                "stock.source_forward_path_facts": (
+                                    "FORWARD_PATH",
+                                    "FORWARD_PATH",
+                                    "RESEARCH",
+                                ),
+                                "stock.formal_cohort_evaluations": (
+                                    "FORMAL_COHORT",
+                                    "FORMAL_COHORT",
+                                    "RESEARCH",
+                                ),
+                                "stock.formal_cohort_event_subrows": (
+                                    "FORMAL_COHORT",
+                                    "FORMAL_COHORT",
+                                    "RESEARCH",
+                                ),
+                                "stock.formal_research_observations": (
+                                    "FORMAL_COHORT",
+                                    "FORMAL_COHORT",
+                                    "RESEARCH",
+                                ),
+                                "stock.formal_forward_benchmark_members": (
+                                    "FORMAL_BENCHMARK_M5",
+                                    "FORMAL_BENCHMARK_M5",
+                                    "RESEARCH",
+                                ),
+                                "stock.formal_forward_target_outcomes": (
+                                    "FORMAL_BENCHMARK_M5",
+                                    "FORMAL_BENCHMARK_M5",
+                                    "RESEARCH",
+                                ),
+                                "stock.formal_forward_benchmarks": (
+                                    "FORMAL_BENCHMARK_M5",
+                                    "FORMAL_BENCHMARK_M5",
+                                    "RESEARCH",
+                                ),
+                                "stock.formal_m5_matched_controls": (
+                                    "FORMAL_BENCHMARK_M5",
+                                    "FORMAL_BENCHMARK_M5",
+                                    "RESEARCH",
+                                ),
+                                "stock.formal_m5_control_outcomes": (
+                                    "FORMAL_BENCHMARK_M5",
+                                    "FORMAL_BENCHMARK_M5",
+                                    "RESEARCH",
+                                ),
+                                "stock.formal_structure_first_events": (
+                                    "FORMAL_STRUCTURE_EVENTS",
+                                    "FORMAL_STRUCTURE_EVENTS",
+                                    "RESEARCH",
+                                ),
+                            }
+                            _r03_stage_tables = {
+                                "R03_SECTOR_NATIVE": (
+                                    "stock.r03_sector_native_day_facts",
+                                ),
+                                "R03_SECTOR_ROTATION": (
+                                    "stock.r03_sector_rotation_episodes",
+                                ),
+                                "R03_SECTOR_OVERLAP": (
+                                    "stock.r03_sector_overlap_day_facts",
+                                ),
+                                "R03_SECTOR_LOO": (
+                                    "stock.r03_sector_loo_support_facts",
+                                ),
+                            }
+                            stage_units_list = list(plan.get("stage_units", ()))
+                            unit_index_by_key: dict[tuple[str, date, str], int] = {
+                                (
+                                    str(u["stage_code"]),
+                                    u["target_session"],
+                                    str(u["business_table"]),
+                                ): idx
+                                for idx, u in enumerate(stage_units_list)
+                                if isinstance(u, Mapping)
+                            }
+                            mod_out_map = dict(plan.get("module_output_sessions") or {})
+                            dyn_units_to_register: list[dict[str, Any]] = []
+                            extra_days_by_stage_mod: dict[
+                                tuple[str, str, str], set[str]
+                            ] = {}
+                            for tbl_name, day_isos in recompute_by_tbl.items():
+                                mapping_entry = _table_to_stage_mod.get(tbl_name)
+                                if mapping_entry is None:
+                                    continue
+                                extra_days_by_stage_mod.setdefault(
+                                    mapping_entry, set()
+                                ).update(str(d) for d in day_isos)
+                            for (
+                                st_code,
+                                mod_code,
+                                mod_layer,
+                            ), d_isos in extra_days_by_stage_mod.items():
+                                if not d_isos:
+                                    continue
+                                if mod_layer == "BASE":
+                                    base_modules.add(mod_code)
+                                else:
+                                    research_modules.add(mod_code)
+                                merged_mod_days = sorted(
+                                    set(mod_out_map.get(mod_code, ())) | d_isos
+                                )
+                                mod_out_map[mod_code] = merged_mod_days
+                                if mod_code == "CORE_PROFILE":
+                                    plan["profile_output_sessions"] = sorted(
+                                        set(plan.get("profile_output_sessions", ()))
+                                        | d_isos
+                                    )
+                                elif mod_code == "D0":
+                                    plan["d0_output_sessions"] = sorted(
+                                        set(plan.get("d0_output_sessions", ())) | d_isos
+                                    )
+                                elif mod_code == "D1":
+                                    plan["d1_output_sessions"] = sorted(
+                                        set(plan.get("d1_output_sessions", ())) | d_isos
+                                    )
+                                tables_for_stage = _STAGE_TABLES.get(
+                                    st_code
+                                ) or _r03_stage_tables.get(st_code, ())
+                                for d_iso in sorted(d_isos):
+                                    d_obj = date.fromisoformat(d_iso)
+                                    for b_tbl in tables_for_stage:
+                                        uk = (st_code, d_obj, b_tbl)
+                                        if uk in unit_index_by_key:
+                                            existing_u = dict(
+                                                stage_units_list[unit_index_by_key[uk]]
+                                            )
+                                            if (
+                                                existing_u.get("status")
+                                                != "NOT_STARTED"
+                                            ):
+                                                existing_u["status"] = "NOT_STARTED"
+                                                existing_u["error_code"] = None
+                                                existing_u["error_message"] = None
+                                                stage_units_list[
+                                                    unit_index_by_key[uk]
+                                                ] = existing_u
+                                                dyn_units_to_register.append(existing_u)
+                                        else:
+                                            new_u = {
+                                                "stage_order": _STAGE_ORDER[st_code],
+                                                "stage_code": st_code,
+                                                "target_session": d_obj,
+                                                "business_table": b_tbl,
+                                                "planned_units": 1,
+                                                "status": "NOT_STARTED",
+                                                "error_code": None,
+                                                "error_message": None,
+                                                "source_capture_id": None,
+                                                "price_coordinates": [],
+                                            }
+                                            unit_index_by_key[uk] = len(
+                                                stage_units_list
+                                            )
+                                            stage_units_list.append(new_u)
+                                            dyn_units_to_register.append(new_u)
+                            plan["module_output_sessions"] = mod_out_map
+                            plan["stage_units"] = stage_units_list
+                            if dyn_units_to_register:
+                                data_job_pg.register_dynamic_progress_units(
+                                    config,
+                                    job_id=job_id,
+                                    units=dyn_units_to_register,
+                                )
+                            # 同步补充任何历史重算日的 endpoint_capture_ids 映射
+                            all_dyn_days = sorted(
+                                {
+                                    date.fromisoformat(d_iso)
+                                    for d_set in extra_days_by_stage_mod.values()
+                                    for d_iso in d_set
+                                }
+                            )
+                            if all_dyn_days:
+                                dyn_px = _check_baostock_prices_window_complete(
+                                    config,
+                                    sessions=all_dyn_days,
+                                    cutoff=date.fromisoformat(plan["research_cutoff"]),
+                                )
+                                for ck, smap in dyn_px[
+                                    "endpoint_capture_ids_by_session_coordinate"
+                                ].items():
+                                    plan.setdefault(
+                                        "endpoint_capture_ids_by_session_coordinate",
+                                        {},
+                                    ).setdefault(ck, {}).update(smap)
+                                plan.setdefault(
+                                    "endpoint_capture_ids_by_session", {}
+                                ).update(dyn_px["endpoint_capture_ids_by_session"])
         except Exception as error:  # noqa: BLE001 - 价格来源失败仅阻断依赖它的后继，不回滚已提交的独立来源。
             failed_sources.add("BAOSTOCK_PRICES")
             price_units = [
@@ -11717,6 +12228,18 @@ def _execute_shared_production_chain_impl(
                         f"连板梯队({day})未闭合：{str(error)[:300]}",
                     )
                 )
+
+    def _day_universe_capture_id(target_day: date) -> int | None:
+        """仅对本次实际新写入目录的会话锁定新目录捕获；历史会话返回 None 按单日唯一有效名录解析。"""
+        written_days = plan.get("_universe_written_directory_sessions")
+        if (
+            isinstance(written_days, (set, frozenset, list, tuple))
+            and target_day.isoformat() in written_days
+        ):
+            cap_val = plan.get("_universe_source_capture_id")
+            return int(cap_val) if type(cap_val) is int else None
+        return None
+
     if "CROSS_SECTION" in base_modules:
         from stock_a.application.source_cross_section import (
             persist_source_cross_section_for_session,
@@ -11739,16 +12262,9 @@ def _execute_shared_production_chain_impl(
                 continue
             begin_callback(job_id=job_id, units=day_units)
             try:
-                selected_universe_capture_id = plan.get("_universe_source_capture_id")
-                univ_written_days = set(
-                    (plan.get("module_output_sessions") or {}).get(
-                        "BAOSTOCK_UNIVERSE", ()
-                    )
-                )
-                day_dir_capture_id = (
-                    selected_universe_capture_id
-                    if day.isoformat() in univ_written_days
-                    else None
+                day_dir_capture_id = _day_universe_capture_id(day)
+                selected_basic_capture_id = plan.get(
+                    "_universe_basic_source_capture_id"
                 )
                 report = persist_source_cross_section_for_session(
                     config,
@@ -11756,7 +12272,7 @@ def _execute_shared_production_chain_impl(
                     research_cutoff=cutoff,
                     source_capture_id=source_capture_id,
                     directory_capture_id=day_dir_capture_id,
-                    stock_basic_capture_id=selected_universe_capture_id,
+                    stock_basic_capture_id=selected_basic_capture_id,
                 )
                 expected_by_table = {
                     "stock.source_cross_section_day_facts": report["row_count"],
@@ -12335,7 +12851,7 @@ def _execute_shared_production_chain_impl(
             session_count=history_count,
             page_size=100,
             profile_contract=profile_contract,
-            cross_section_universe_capture_id=plan.get("_universe_source_capture_id"),
+            cross_section_universe_capture_id=_day_universe_capture_id(day),
         )
         profile_revision = profile.get("profile_revision")
         if isinstance(profile_revision, str) and profile_revision:
@@ -12539,19 +13055,6 @@ def _execute_shared_production_chain_impl(
                 continue
             begin_callback(job_id=job_id, units=day_units)
             try:
-                market = read_source_market_context(
-                    config,
-                    target_session=day,
-                    research_cutoff=cutoff,
-                    source_capture_id=source_capture_id,
-                    include_symbols=True,
-                )
-                if market.pg_result.get("storage_status") != "SAVED":
-                    raise DataJobError(
-                        "MARKET_PARTICIPATION_BREADTH_REQUIRED",
-                        "成交参与依赖的精确市场宽度未保存。",
-                        status=409,
-                    )
                 from stock_a.application.pg_price_profiles import (
                     source_symbol_price_profile_snapshots,
                 )
@@ -12565,18 +13068,47 @@ def _execute_shared_production_chain_impl(
                 profile_catalog = source_symbol_price_profile_snapshots(
                     config, max_target_session=day
                 )
-                profile_candidates = [
+                day_profile_all = [
                     item
                     for item in profile_catalog.get("snapshots", ())
                     if item.get("target_session") == day.isoformat()
-                    and item.get("source_capture_id") == source_capture_id
                     and item.get("history_session_count") == expected_profile_window
                     and item.get("complete") is True
                 ]
-                if len(profile_candidates) != 1:
+                if len(day_profile_all) > 1 and source_capture_id is not None:
+                    matched_same_cap = [
+                        item
+                        for item in day_profile_all
+                        if item.get("source_capture_id") == source_capture_id
+                    ]
+                    if len(matched_same_cap) == 1:
+                        day_profile_all = matched_same_cap
+                if len(day_profile_all) != 1:
                     raise DataJobError(
                         "MARKET_PARTICIPATION_PROFILE_SCOPE_AMBIGUOUS",
                         "成交参与没有唯一绑定同日、同捕获、同窗口的完整Core/Profile。",
+                        status=409,
+                    )
+                day_mp_capture_id = int(day_profile_all[0]["source_capture_id"])
+                market = read_source_market_context(
+                    config,
+                    target_session=day,
+                    research_cutoff=cutoff,
+                    source_capture_id=day_mp_capture_id,
+                    include_symbols=True,
+                )
+                if market.pg_result.get("storage_status") != "SAVED":
+                    market = read_source_market_context(
+                        config,
+                        target_session=day,
+                        research_cutoff=cutoff,
+                        source_capture_id=None,
+                        include_symbols=True,
+                    )
+                if market.pg_result.get("storage_status") != "SAVED":
+                    raise DataJobError(
+                        "MARKET_PARTICIPATION_BREADTH_REQUIRED",
+                        "成交参与依赖的精确市场宽度未保存。",
                         status=409,
                     )
                 profile_revision = None
@@ -12591,13 +13123,14 @@ def _execute_shared_production_chain_impl(
                 unknown_count = len(
                     readback.get("denominator", {}).get("unknown_reason_counts", {})
                 )
+                mp_effective_capture_id = market.cohort.source_capture_id
                 for unit in day_units:
                     table = unit["business_table"]
                     actual_rows = data_job_pg.read_business_table_count(
                         config,
                         business_table=table,
                         target_session=day,
-                        source_capture_id=source_capture_id,
+                        source_capture_id=mp_effective_capture_id,
                         producer_version=producer_version,
                         calendar_revision=market.calendar["calendar_revision"],
                         research_cutoff=cutoff,
@@ -12625,7 +13158,7 @@ def _execute_shared_production_chain_impl(
                         stage_code="MARKET_PARTICIPATION",
                         target_session=day,
                         business_table=table,
-                        source_capture_id=source_capture_id,
+                        source_capture_id=mp_effective_capture_id,
                         profile_history_session_count=None,
                         d1_history_session_count=None,
                         expected_rows=expected_rows,
@@ -12768,9 +13301,7 @@ def _execute_shared_production_chain_impl(
                     include_d1=include_d1,
                     include_static=include_d0,
                     worker_count=min(8, max(1, os.cpu_count() or 1)),
-                    cross_section_universe_capture_id=plan.get(
-                        "_universe_source_capture_id"
-                    ),
+                    cross_section_universe_capture_id=_day_universe_capture_id(day),
                 )
                 if report.get("status") != "PERSISTED":
                     raise DataJobError(
@@ -13475,7 +14006,13 @@ def _execute_shared_production_chain_impl(
                 )
         if day_key_str in _qfq_cap_cache:
             return _qfq_cap_cache[day_key_str]
-        return source_capture_id
+        if day_key_str == plan.get("target_session") and source_capture_id is not None:
+            return source_capture_id
+        raise DataJobError(
+            "DAY_QFQ_CAPTURE_MAPPING_MISSING",
+            f"会话 {day_key_str} 缺少已闭合的当日 QFQ 捕获映射，拒绝盲回退至其他交易日最新捕获。",
+            status=409,
+        )
 
     def _day_sector_snapshots(day_key: str) -> dict[str, int]:
         snap_by_day = plan.get("sector_snapshot_ids_by_session")
@@ -14777,15 +15314,8 @@ def _execute_shared_production_chain_impl(
                 )
                 continue
             begin_callback(job_id=job_id, units=day_units)
-            cap_by_day_d2 = plan.get("endpoint_capture_ids_by_session")
-            day_source_capture_id = (
-                int(cap_by_day_d2[day_text])
-                if isinstance(cap_by_day_d2, Mapping)
-                and day_text in cap_by_day_d2
-                and cap_by_day_d2[day_text] is not None
-                else source_capture_id
-            )
             try:
+                day_source_capture_id = _day_qfq_capture(day_text)
                 d2_report = run_r04_d2_and_downstream_day(
                     config,
                     target_session=day,

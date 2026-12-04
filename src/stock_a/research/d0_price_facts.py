@@ -311,26 +311,41 @@ def _row_has_valid_qfq_identity(row: Mapping[str, Any]) -> bool:
     """核验单行 QFQ 响应身份、交易日一致性与基础正价格观测质量。"""
     if not isinstance(row, Mapping):
         return False
-    if "qfq_adjustflag" in row and row.get("qfq_adjustflag") not in (None, "2", 2):
+    if "qfq_adjustflag" in row and row.get("qfq_adjustflag") not in ("2", 2):
         return False
-    if "qfq_bar_status" in row and row.get("qfq_bar_status") not in (
-        None,
-        "TARGET_PRESENT",
+    if (
+        "qfq_price_coordinate" in row
+        and row.get("qfq_price_coordinate") != "FORWARD_ADJUSTED"
     ):
+        return False
+    if "qfq_bar_status" in row and row.get("qfq_bar_status") != "TARGET_PRESENT":
         return False
     row_date = row.get("session_date")
-    resp_date = row.get("qfq_response_session_date")
-    if type(row_date) is date and type(resp_date) is date and resp_date != row_date:
+    if "session_date" in row and type(row_date) is not date:
         return False
+    if "qfq_response_session_date" in row:
+        resp_date = row.get("qfq_response_session_date")
+        if isinstance(resp_date, str):
+            try:
+                resp_date = date.fromisoformat(resp_date)
+            except ValueError:
+                return False
+        if (
+            type(resp_date) is not date
+            or type(row_date) is not date
+            or resp_date != row_date
+        ):
+            return False
     sym = _row_symbol_key(row)
-    resp_code = row.get("qfq_response_source_code")
-    if (
-        sym is not None
-        and isinstance(resp_code, str)
-        and resp_code.strip()
-        and resp_code.strip().upper() != sym
-    ):
-        return False
+    if "qfq_response_source_code" in row:
+        resp_code = row.get("qfq_response_source_code")
+        if (
+            sym is None
+            or not isinstance(resp_code, str)
+            or not resp_code.strip()
+            or resp_code.strip().upper() != sym
+        ):
+            return False
     qfq_close = _observed_positive_fraction(
         row, "qfq_close", "qfq_close_quality", "qfq_price_quality"
     )
@@ -360,12 +375,26 @@ def qfq_pair_economically_comparable(
         return False
     prev_sym = _row_symbol_key(prev_row)
     cur_sym = _row_symbol_key(cur_row)
+    if (
+        ("source_symbol" in prev_row or "source_code" in prev_row) and prev_sym is None
+    ) or (("source_symbol" in cur_row or "source_code" in cur_row) and cur_sym is None):
+        return False
     if prev_sym is not None and cur_sym is not None and prev_sym != cur_sym:
         return False
     prev_date = prev_row.get("session_date")
     cur_date = cur_row.get("session_date")
     if type(prev_date) is date and type(cur_date) is date and prev_date > cur_date:
         return False
+    for candidate_row in (prev_row, cur_row):
+        if (
+            "qfq_tradestatus_quality" in candidate_row
+            or "qfq_tradestatus_value" in candidate_row
+        ):
+            t_state, _ = trade_status_state_from_pg_row(
+                candidate_row, price_coordinate="FORWARD_ADJUSTED"
+            )
+            if t_state != "ACTUAL":
+                return False
     prev_explicit = prev_row.get("qfq_coordinate_id")
     cur_explicit = cur_row.get("qfq_coordinate_id")
     if (
@@ -506,6 +535,66 @@ def qfq_series_economically_comparable(
     return prev_actual is not None
 
 
+def qfq_series_comparable_without_rebase(
+    rows_by_session: Mapping[Any, Any],
+    start_session: date,
+    end_session: date,
+    *,
+    official_sessions: Sequence[date] | None = None,
+) -> bool:
+    """核验 [start_session, end_session] 闭区间内 QFQ 连续可比且全程未发生除权除息换基。
+
+    用于判断历史旧冻结价格数值（如旧冻结失效线、旧支撑锚、旧冻结峰、旧冻结 P0）是否仍直接处于
+    当前价格经济坐标：若区间内任一相邻实际交易日存在 raw_preclose != prev_raw_close（除权断口），
+    即使 QFQ 已经定向换基连续可比，也严禁直接拿旧冻结价格数值与今日新 QFQ 价格比较。
+    """
+    if not qfq_series_economically_comparable(
+        rows_by_session,
+        start_session,
+        end_session,
+        official_sessions=official_sessions,
+    ):
+        return False
+    lo, hi = (
+        (start_session, end_session)
+        if start_session <= end_session
+        else (end_session, start_session)
+    )
+    if official_sessions is not None:
+        dated_sessions = [
+            d for d in official_sessions if type(d) is date and lo <= d <= hi
+        ]
+    else:
+        dated_sessions = sorted(
+            d for d in rows_by_session.keys() if type(d) is date and lo <= d <= hi
+        )
+    prev_actual: Mapping[str, Any] | None = None
+    for d in dated_sessions:
+        item = rows_by_session.get(d)
+        if not isinstance(item, Mapping):
+            return False
+        trade_state, _ = trade_status_state_from_pg_row(
+            item, price_coordinate="FORWARD_ADJUSTED"
+        )
+        if trade_state == "CONFIRMED_SUSPENSION":
+            continue
+        if prev_actual is not None:
+            prev_raw_close = _observed_positive_fraction(
+                prev_actual, "raw_close", "raw_close_quality", "price_quality"
+            )
+            cur_raw_preclose = _observed_positive_fraction(
+                item, "raw_preclose", "raw_preclose_quality"
+            )
+            if (
+                prev_raw_close is None
+                or cur_raw_preclose is None
+                or prev_raw_close != cur_raw_preclose
+            ):
+                return False
+        prev_actual = item
+    return prev_actual is not None
+
+
 def _has_qfq_comparable_evidence(
     row: Mapping[str, Any],
     target_row: Mapping[str, Any] | None,
@@ -572,6 +661,7 @@ def _extract_strict_qfq_close(
     target_qfq_capture_id: int | None,
     target_row: Mapping[str, Any] | None,
     rows_by_session: Mapping[Any, Any] | None = None,
+    official_sessions: Sequence[date] | None = None,
 ) -> tuple[Fraction | None, str | None]:
     """按F02规则提取单日严格QFQ收盘价：支持同basis跨捕获放行，无证跨捕获标MIXED_PRICE_COORDINATE。"""
     if row is None:
@@ -584,7 +674,10 @@ def _extract_strict_qfq_close(
     if target_qfq_capture_id is None:
         return None, "QFQ_TARGET_CAPTURE_MISSING"
     if row_qfq_cap != target_qfq_capture_id and not _has_qfq_comparable_evidence(
-        row, target_row, rows_by_session=rows_by_session
+        row,
+        target_row,
+        rows_by_session=rows_by_session,
+        official_sessions=official_sessions,
     ):
         return None, "MIXED_PRICE_COORDINATE"
     row_coord = row.get("qfq_price_coordinate", row.get("price_coordinate"))
@@ -737,6 +830,7 @@ def calculate_d0_ols20(
             target_qfq_capture_id=target_qfq_cap,
             target_row=target_row,
             rows_by_session=history_rows_by_session,
+            official_sessions=window,
         )
         if err is not None or val is None:
             missing.append(session)
@@ -872,6 +966,7 @@ def calculate_d0_prior5_below(
             target_qfq_capture_id=target_qfq_cap,
             target_row=target_row,
             rows_by_session=history_rows_by_session,
+            official_sessions=window,
         )
         if err is not None or val is None:
             missing.append(session)
@@ -1075,6 +1170,7 @@ def calculate_d0_severe_drop(
         target_qfq_capture_id=target_qfq_cap,
         target_row=target_row,
         rows_by_session=history_rows_by_session,
+        official_sessions=sessions,
     )
     if err_prev is not None or c_prev is None:
         code = err_prev or "OFFICIAL_SESSION_BAR_MISSING"
@@ -1097,6 +1193,7 @@ def calculate_d0_severe_drop(
         target_qfq_capture_id=target_qfq_cap,
         target_row=target_row,
         rows_by_session=history_rows_by_session,
+        official_sessions=sessions,
     )
     if err_curr is not None or c_curr is None:
         code = err_curr or "OFFICIAL_SESSION_BAR_MISSING"
@@ -1171,6 +1268,7 @@ def calculate_d0_severe_drop(
             target_qfq_capture_id=target_qfq_cap,
             target_row=target_row,
             rows_by_session=history_rows_by_session,
+            official_sessions=window_22,
         )
         if err is not None or val is None:
             missing.append(session)
@@ -1237,5 +1335,6 @@ __all__ = [
     "calculate_d0_prior5_below",
     "calculate_d0_severe_drop",
     "qfq_pair_economically_comparable",
+    "qfq_series_comparable_without_rebase",
     "qfq_series_economically_comparable",
 ]
