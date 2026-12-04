@@ -3449,17 +3449,26 @@ def read_baostock_price_history_batch(
                        WHERE b.source_symbol=ANY(%s::text[])
                          AND bcap.range_end_session<=%s
                        ORDER BY b.source_symbol, b.source_capture_id DESC
+                   ), filtered_raw AS MATERIALIZED (
+                       SELECT session_date,
+                              source_symbol,
+                              {coordinate_capture_column} AS raw_capture_id,
+                              price_quality,
+                              qfq_price_quality
+                       FROM stock.source_raw_daily
+                       WHERE source_symbol=ANY(%s::text[])
+                         AND session_date=ANY(%s::date[])
+                         AND session_date<=%s
                    ), raw_grid AS MATERIALIZED (
                        SELECT d.session_date,
                               req.source_symbol,
                               req.source_code,
-                              rd.{coordinate_capture_column} AS raw_capture_id
+                              rd.raw_capture_id
                        FROM (SELECT unnest(%s::date[]) AS session_date) d
                        CROSS JOIN requested req
-                       LEFT JOIN stock.source_raw_daily rd
+                       LEFT JOIN filtered_raw rd
                          ON rd.source_symbol=req.source_symbol
                         AND rd.session_date=d.session_date
-                        AND rd.session_date<=%s
                    ), valid_caps AS MATERIALIZED (
                        SELECT capture_id
                        FROM stock.source_captures
@@ -3564,10 +3573,8 @@ def read_baostock_price_history_batch(
                               count(*) FILTER (WHERE price_quality='OBSERVED')::bigint AS raw_observed_rows,
                               count(*) FILTER (WHERE qfq_price_quality IS NOT NULL)::bigint AS qfq_quality_rows,
                               count(*) FILTER (WHERE qfq_price_quality='OBSERVED')::bigint AS qfq_observed_rows
-                       FROM stock.source_raw_daily
-                       WHERE {coordinate_capture_column} IS NOT NULL
-                         AND source_symbol=ANY(%s::text[])
-                         AND session_date=ANY(%s::date[]) AND session_date<=%s
+                       FROM filtered_raw
+                       WHERE raw_capture_id IS NOT NULL
                        GROUP BY session_date
                    )
                     SELECT e.session_date,e.expected_symbols,e.completed_requests,
@@ -3582,16 +3589,15 @@ def read_baostock_price_history_batch(
                     list(source_codes),
                     list(symbols),
                     cutoff,
+                    list(symbols),
                     list(target_sessions),
                     cutoff,
+                    list(target_sessions),
                     cutoff,
                     price_coordinate,
                     coordinate_flag,
                     cutoff,
                     coordinate_flag,
-                    cutoff,
-                    list(symbols),
-                    list(target_sessions),
                     cutoff,
                 ),
             )
@@ -3723,17 +3729,26 @@ def read_baostock_price_history_bulk(
                    WHERE b.source_symbol=ANY(%s::text[])
                      AND bcap.range_end_session<=%s
                    ORDER BY b.source_symbol, b.source_capture_id DESC
+               ), filtered_raw AS MATERIALIZED (
+                   SELECT session_date,
+                          source_symbol,
+                          {coordinate_capture_column} AS raw_capture_id,
+                          price_quality,
+                          qfq_price_quality
+                   FROM stock.source_raw_daily
+                   WHERE source_symbol=ANY(%s::text[])
+                     AND session_date=ANY(%s::date[])
+                     AND session_date<=%s
                ), raw_grid AS MATERIALIZED (
                    SELECT d.session_date,
                           req.source_symbol,
                           req.source_code,
-                          rd.{coordinate_capture_column} AS raw_capture_id
+                          rd.raw_capture_id
                    FROM (SELECT unnest(%s::date[]) AS session_date) d
                    CROSS JOIN requested req
-                   LEFT JOIN stock.source_raw_daily rd
+                   LEFT JOIN filtered_raw rd
                      ON rd.source_symbol=req.source_symbol
                     AND rd.session_date=d.session_date
-                    AND rd.session_date<=%s
                ), valid_caps AS MATERIALIZED (
                    SELECT capture_id
                    FROM stock.source_captures
@@ -3838,10 +3853,8 @@ def read_baostock_price_history_bulk(
                           count(*) FILTER (WHERE price_quality='OBSERVED')::bigint AS raw_observed_rows,
                           count(*) FILTER (WHERE qfq_price_quality IS NOT NULL)::bigint AS qfq_quality_rows,
                           count(*) FILTER (WHERE qfq_price_quality='OBSERVED')::bigint AS qfq_observed_rows
-                   FROM stock.source_raw_daily
-                   WHERE {coordinate_capture_column} IS NOT NULL
-                     AND source_symbol=ANY(%s::text[])
-                     AND session_date=ANY(%s::date[]) AND session_date<=%s
+                   FROM filtered_raw
+                   WHERE raw_capture_id IS NOT NULL
                    GROUP BY session_date
                )
                 SELECT e.session_date,e.expected_symbols,e.completed_requests,
@@ -3858,7 +3871,6 @@ def read_baostock_price_history_bulk(
         + f" AND {coordinate_capture_alias}.price_coordinates @> ARRAY[%s]::text[]"
         + " AND d.source_symbol=ANY(%s::text[])"
         + " AND d.session_date=ANY(%s::date[])"
-        + " ORDER BY d.source_symbol, d.session_date"
     )
     all_chunks_complete = True
     with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
@@ -3878,16 +3890,15 @@ def read_baostock_price_history_bulk(
                     code_chunk,
                     sym_chunk,
                     cutoff,
+                    sym_chunk,
                     list(target_sessions),
                     cutoff,
+                    list(target_sessions),
                     cutoff,
                     price_coordinate,
                     coordinate_flag,
                     cutoff,
                     coordinate_flag,
-                    cutoff,
-                    sym_chunk,
-                    list(target_sessions),
                     cutoff,
                 ),
             )
@@ -3954,6 +3965,10 @@ def read_baostock_price_history_bulk(
                     else:
                         all_chunks_complete = False
                     total_rows += 1
+    if all_chunks_complete:
+        for symbol_rows in rows_by_symbol.values():
+            if len(symbol_rows) > 1:
+                symbol_rows.sort(key=lambda item: item["session_date"])
     expected_total_rows = sum(acc[3] for acc in coverage_totals.values())
     rows_consistent = all_chunks_complete and total_rows == expected_total_rows
     coverage: list[dict[str, Any]] = []

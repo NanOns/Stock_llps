@@ -864,12 +864,13 @@ def run_source_symbol_price_profile(
                 consumer_failures += page_failures
                 records.extend(page_records)
         else:
-            # 按 500 股大块（11 块替代原 53 页×2=106 次短事务）4 线程读取并与进程池计算流水线重叠
+            # 按 500 股大块（11 块替代原 53 页×2=106 次短事务）先以低并发完成 PG 只读拉取，
+            # 再交给多进程池并行计算，避免 8 进程满载计算与 PG 批量查询争抢 CPU 触发只读超时。
             bulk_chunks = [
                 source_symbols[start : start + 500]
                 for start in range(0, len(source_symbols), 500)
             ]
-            read_workers = min(4, max(1, len(bulk_chunks)))
+            read_workers = min(2, max(1, len(bulk_chunks)))
 
             def _fetch_bulk_chunk(
                 chunk_symbols: tuple[str, ...],
@@ -903,52 +904,49 @@ def run_source_symbol_price_profile(
                     for pos in range(0, len(chunk_symbols), page_size)
                 ]
 
+            all_pages: list[dict[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=read_workers) as read_pool:
+                for chunk_pages in read_pool.map(_fetch_bulk_chunk, bulk_chunks):
+                    for page in chunk_pages:
+                        source_status_counts.update(page["bar_status_counts"])
+                        all_pages.append(page)
+
             if compute_pool is not None:
-                with ThreadPoolExecutor(max_workers=read_workers) as read_pool:
-                    compute_futures = []
-                    for chunk_pages in read_pool.map(_fetch_bulk_chunk, bulk_chunks):
-                        for page in chunk_pages:
-                            source_status_counts.update(page["bar_status_counts"])
-                            compute_futures.append(
-                                compute_pool.submit(
-                                    _profile_page_worker_compute_with_day,
-                                    (
-                                        page,
-                                        target_session,
-                                        sessions_tuple,
-                                        cross_section_bundle,
-                                        source_capture_id,
-                                        source_context,
-                                    ),
-                                )
-                            )
-                    for fut in compute_futures:
-                        page_records, page_failures = fut.result()
-                        consumer_failures += page_failures
-                        records.extend(page_records)
-            else:
-                with (
-                    ThreadPoolExecutor(max_workers=read_workers) as read_pool,
-                    ProcessPoolExecutor(
-                        max_workers=compute_workers,
-                        initializer=_profile_page_worker_init,
-                        initargs=(
+                compute_futures = [
+                    compute_pool.submit(
+                        _profile_page_worker_compute_with_day,
+                        (
+                            page,
                             target_session,
                             sessions_tuple,
-                            profile_contract,
                             cross_section_bundle,
                             source_capture_id,
                             source_context,
                         ),
-                    ) as local_pool,
-                ):
-                    compute_futures = []
-                    for chunk_pages in read_pool.map(_fetch_bulk_chunk, bulk_chunks):
-                        for page in chunk_pages:
-                            source_status_counts.update(page["bar_status_counts"])
-                            compute_futures.append(
-                                local_pool.submit(_profile_page_worker_compute, page)
-                            )
+                    )
+                    for page in all_pages
+                ]
+                for fut in compute_futures:
+                    page_records, page_failures = fut.result()
+                    consumer_failures += page_failures
+                    records.extend(page_records)
+            else:
+                with ProcessPoolExecutor(
+                    max_workers=compute_workers,
+                    initializer=_profile_page_worker_init,
+                    initargs=(
+                        target_session,
+                        sessions_tuple,
+                        profile_contract,
+                        cross_section_bundle,
+                        source_capture_id,
+                        source_context,
+                    ),
+                ) as local_pool:
+                    compute_futures = [
+                        local_pool.submit(_profile_page_worker_compute, page)
+                        for page in all_pages
+                    ]
                     for fut in compute_futures:
                         page_records, page_failures = fut.result()
                         consumer_failures += page_failures
