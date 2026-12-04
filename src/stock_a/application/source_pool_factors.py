@@ -18,10 +18,36 @@ from stock_a.research.cross_section import (
     rank_return_endpoint,
 )
 from stock_a.research.entry import _load_calendar
+from stock_a.research.entry_history.history_preview import _resolve_qfq_coordinates
 from stock_a.storage.postgres.baostock_price_facts import (
     read_baostock_price_history_batch,
     read_baostock_price_page,
 )
+
+
+def _resolve_qfq_row_capture_id(row: Mapping[str, Any] | None) -> int | None:
+    """提取并校验单行真实QFQ来源捕获ID，禁止身份错配或非法值。"""
+    if not isinstance(row, Mapping):
+        return None
+    if "qfq_source_capture_id" in row:
+        qfq_capture_id = row.get("qfq_source_capture_id")
+        if qfq_capture_id is not None and (
+            type(qfq_capture_id) is not int or qfq_capture_id <= 0
+        ):
+            raise ValueError("RPS历史行qfq_source_capture_id无效")
+        if "source_capture_id" in row:
+            row_capture_id = row.get("source_capture_id")
+            if row_capture_id is not None and row_capture_id != qfq_capture_id:
+                raise ValueError(
+                    "RPS历史行source_capture_id与qfq_source_capture_id错配"
+                )
+        return qfq_capture_id
+    row_capture_id = row.get("source_capture_id")
+    if row_capture_id is not None and (
+        type(row_capture_id) is not int or row_capture_id <= 0
+    ):
+        raise ValueError("RPS历史行source_capture_id无效")
+    return row_capture_id
 
 
 def read_source_pool_rps(
@@ -32,7 +58,7 @@ def read_source_pool_rps(
     source_capture_id: int,
     page_size: int = 5000,
 ) -> dict[str, Any]:
-    """按paired BaoStock capture读取两个完整QFQ横截面端点。"""
+    """按唯一有效QFQ业务事实与逐股坐标可比性读取两个完整横截面端点。"""
     if (
         type(target_session) is not date
         or type(research_cutoff) is not date
@@ -50,8 +76,8 @@ def read_source_pool_rps(
     _, sessions, revision = resolve_pg_history_window(target_session.isoformat(), 24)
     calendar_data, _, _, _ = _load_calendar(target_session)
     calendar = MarketSessionCalendar(calendar_data["calendar_id"], revision, sessions)
-    coordinate_id = f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{source_capture_id}"
     endpoint_members: dict[int, tuple[str, ...]] = {}
+    target_page_capture_by_symbol: dict[str, int | None] = {}
     for offset in (0, 3):
         endpoint = sessions[-1 - offset]
         if offset == 3:
@@ -86,7 +112,7 @@ def read_source_pool_rps(
                 config,
                 target_session=endpoint,
                 cutoff=research_cutoff,
-                source_capture_id=source_capture_id if offset == 0 else None,
+                source_capture_id=None,
                 price_coordinate="FORWARD_ADJUSTED",
                 offset=page_offset,
                 limit=page_size,
@@ -94,8 +120,6 @@ def read_source_pool_rps(
                 board="ALL",
                 allow_full_pool_page=True,
             )
-            if offset == 0 and page.get("source_capture_id") != source_capture_id:
-                raise ValueError("RPS端点没有绑定请求的paired capture")
             if (
                 page.get("version_status") != "CLOSED"
                 or page.get("partition_closed") is not True
@@ -116,12 +140,20 @@ def read_source_pool_rps(
 
             page_rows = page.get("rows", ())
             raw_seen += len(page_rows)
-            symbols.extend(
-                str(row["source_symbol"])
-                for row in page_rows
-                if isinstance(row, Mapping)
-                and eligible_research_board(row.get("source_symbol")) is not None
-            )
+            for row in page_rows:
+                if (
+                    isinstance(row, Mapping)
+                    and eligible_research_board(row.get("source_symbol")) is not None
+                ):
+                    symbol = str(row["source_symbol"])
+                    row_qfq_cap = _resolve_qfq_row_capture_id(row)
+                    if (
+                        row.get("qfq_bar_status") == "TARGET_PRESENT"
+                        and row_qfq_cap is None
+                    ):
+                        raise ValueError("RPS目标日QFQ行缺少有效捕获身份")
+                    symbols.append(symbol)
+                    target_page_capture_by_symbol[symbol] = row_qfq_cap
             next_offset = page.get("next_offset")
             if next_offset is None:
                 break
@@ -168,12 +200,21 @@ def read_source_pool_rps(
         for row in batch.get("rows", ()):
             if not isinstance(row, Mapping):
                 raise ValueError("RPS历史行不是字段映射")
-            key = (str(row["source_symbol"]), row["session_date"])
-            if key in history_rows or (
-                row.get("session_date") == target_session
-                and row.get("source_capture_id") != source_capture_id
+            symbol = str(row["source_symbol"])
+            session_day = row["session_date"]
+            key = (symbol, session_day)
+            if key in history_rows:
+                raise ValueError("RPS历史行重复")
+            row_qfq_cap = _resolve_qfq_row_capture_id(row)
+            if row.get("qfq_bar_status") == "TARGET_PRESENT" and row_qfq_cap is None:
+                raise ValueError("RPS历史行缺少有效QFQ捕获身份")
+            if (
+                session_day == target_session
+                and symbol in target_page_capture_by_symbol
+                and target_page_capture_by_symbol[symbol] is not None
+                and row_qfq_cap != target_page_capture_by_symbol[symbol]
             ):
-                raise ValueError("RPS历史行重复或source_capture_id不匹配")
+                raise ValueError("RPS目标日历史行与分页捕获身份不一致")
             history_rows[key] = row
         next_offset = page.get("next_offset")
         if next_offset is None:
@@ -182,12 +223,30 @@ def read_source_pool_rps(
     if total_rows is None or len(history_rows) != total_rows:
         raise ValueError("RPS历史行数与PG分页分母不一致")
 
-    target_coordinates = {
-        symbol: PriceCoordinate(
-            symbol, target_session, coordinate_id, str(source_capture_id)
+    coords_by_symbol: dict[str, dict[date, str]] = {}
+    target_coordinates: dict[str, PriceCoordinate] = {}
+    for symbol in all_symbols:
+        symbol_rows = {
+            day: history_rows[(symbol, day)]
+            for day in sessions
+            if (symbol, day) in history_rows
+        }
+        symbol_coords = _resolve_qfq_coordinates(symbol, sessions, symbol_rows)
+        coords_by_symbol[symbol] = symbol_coords
+        target_cap = _resolve_qfq_row_capture_id(symbol_rows.get(target_session))
+        if target_cap is None:
+            for day in reversed(sessions):
+                cap = _resolve_qfq_row_capture_id(symbol_rows.get(day))
+                if cap is not None:
+                    target_cap = cap
+                    break
+        target_coordinates[symbol] = PriceCoordinate(
+            symbol,
+            target_session,
+            symbol_coords[target_session],
+            str(target_cap) if target_cap is not None else "UNKNOWN",
         )
-        for symbol in all_symbols
-    }
+
     ranked: dict[str, dict[str, FieldValue]] = {}
     counts: dict[str, dict[str, Any]] = {}
     for offset in (0, 3):
@@ -200,17 +259,19 @@ def read_source_pool_rps(
         histories: dict[str, tuple[CoreObservation, ...]] = {}
         window_statuses: dict[str, tuple[str, ...]] = {}
         for symbol in members:
+            symbol_coords = coords_by_symbol[symbol]
             observations = tuple(
                 _core_observation_from_pg_price_row(
-                    history_rows.get((symbol, day)),
+                    row,
                     session=day,
-                    source_capture_id=source_capture_id
-                    if day == target_session
-                    else None,
+                    source_capture_id=(
+                        _resolve_qfq_row_capture_id(row) if row is not None else None
+                    ),
                     price_coordinate="FORWARD_ADJUSTED",
-                    coordinate_id=coordinate_id,
+                    coordinate_id=symbol_coords[day],
                 )
                 for day in endpoint_window
+                for row in (history_rows.get((symbol, day)),)
             )
             histories[symbol] = observations
             window_statuses[symbol] = tuple(
