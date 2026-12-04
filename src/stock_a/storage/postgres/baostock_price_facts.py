@@ -1915,6 +1915,41 @@ def _persist_capture_requests(
     return written, previous_statuses, len(rows)
 
 
+def _coordinate_observed_clock(
+    *,
+    complete: bool,
+    has_bar: bool,
+    bar_captured_at: Any,
+    request: Mapping[str, Any],
+    fallback_started_at: datetime,
+    fallback_completed_at: datetime,
+    label: str,
+) -> tuple[datetime | None, datetime | None]:
+    if not complete:
+        return None, None
+    req_started = (
+        _parse_optional_clock(
+            request.get("last_attempt_started_at"), label=f"{label}请求开始时间"
+        )
+        or fallback_started_at
+    )
+    req_completed = (
+        _parse_optional_clock(
+            request.get("last_attempt_completed_at"), label=f"{label}请求完成时间"
+        )
+        or fallback_completed_at
+    )
+    if has_bar:
+        row_captured = _parse_optional_clock(
+            bar_captured_at, label=f"{label}逐日捕获时间"
+        )
+        completed_at = row_captured if row_captured is not None else req_completed
+    else:
+        completed_at = req_completed
+    started_at = req_started if req_started <= completed_at else completed_at
+    return started_at, completed_at
+
+
 def _build_price_row(
     record: Any,
     *,
@@ -2000,6 +2035,24 @@ def _build_price_row(
     else:
         bar_status = "TARGET_PRESENT"
         bar_reason = None
+    raw_observed_started_at, raw_observed_completed_at = _coordinate_observed_clock(
+        complete=raw_complete,
+        has_bar=raw_observation is not None,
+        bar_captured_at=_get(record, "raw_captured_at"),
+        request=raw_request,
+        fallback_started_at=observed_started_at,
+        fallback_completed_at=observed_completed_at,
+        label="RAW",
+    )
+    qfq_observed_started_at, qfq_observed_completed_at = _coordinate_observed_clock(
+        complete=qfq_complete,
+        has_bar=(qfq_observation is not None or qfq_ohlc is not None),
+        bar_captured_at=_get(record, "qfq_captured_at"),
+        request=qfq_request,
+        fallback_started_at=observed_started_at,
+        fallback_completed_at=observed_completed_at,
+        label="QFQ",
+    )
     return {
         "source_symbol": source_symbol,
         "market": market,
@@ -2008,26 +2061,10 @@ def _build_price_row(
         "source_capture_id": capture_id,
         "raw_source_capture_id": capture_id if raw_complete else None,
         "qfq_source_capture_id": capture_id if qfq_complete else None,
-        "raw_observed_started_at": (
-            raw_request.get("last_attempt_started_at") or observed_started_at
-            if raw_complete
-            else None
-        ),
-        "raw_observed_completed_at": (
-            raw_request.get("last_attempt_completed_at") or observed_completed_at
-            if raw_complete
-            else None
-        ),
-        "qfq_observed_started_at": (
-            qfq_request.get("last_attempt_started_at") or observed_started_at
-            if qfq_complete
-            else None
-        ),
-        "qfq_observed_completed_at": (
-            qfq_request.get("last_attempt_completed_at") or observed_completed_at
-            if qfq_complete
-            else None
-        ),
+        "raw_observed_started_at": raw_observed_started_at,
+        "raw_observed_completed_at": raw_observed_completed_at,
+        "qfq_observed_started_at": qfq_observed_started_at,
+        "qfq_observed_completed_at": qfq_observed_completed_at,
         "bar_status": bar_status,
         "bar_reason": bar_reason,
         **raw_payload,
