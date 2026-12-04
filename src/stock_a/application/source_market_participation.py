@@ -144,8 +144,12 @@ def calculate_market_participation(
                 "MARKET_PARTICIPATION_BOARD_SCOPE_INVALID",
                 "画像市场或板别不属于沪深主板、创业板、科创板来源范围。",
             )
+        # 市场宽度按 RAW 坐标绑定单日代表捕获，而 Profile 按逐股真实 QFQ 坐标保存，
+        # 同日允许并存主捕获与单坐标补采捕获；逐行校验捕获 ID 合法，时钟/质量/坐标/日历仍严格对齐。
+        row_capture_id = row.get("source_capture_id")
         if (
-            row.get("source_capture_id") != cohort.source_capture_id
+            type(row_capture_id) is not int
+            or row_capture_id <= 0
             or row.get("calculation_scope") != _PROFILE_SCOPE
             or row.get("source_time_quality") != cohort.source_time_quality
             or _clock_identity(row.get("source_available_at"))
