@@ -20,6 +20,9 @@ export function mount(root) {
   let ctrl = new AbortController();
   let caps = null;
   let lastPlan = null;
+  let lastRecomputePlan = null;
+  let lastResetPlan = null;
+  let lastResetParams = null;
 
   root.innerHTML = "";
   const header = document.createElement("div");
@@ -81,12 +84,13 @@ export function mount(root) {
     }),
   );
 
-  // 折叠高级维护区（有界重算与受控 RESET 预览）
+  // 折叠高级维护区（保留基础数据重算业务数据 & 受控 RESET）
   const maintDetails = document.createElement("details");
   maintDetails.className = "evidence-block";
   const maintSum = document.createElement("summary");
   maintSum.className = "evidence-summary";
-  maintSum.textContent = "高级维护区（受控只读预览 / 二次确认保护）";
+  maintSum.textContent =
+    "高级维护区（保留基础数据重算业务数据 / 受控全业务重置）";
   const maintBody = document.createElement("div");
   maintBody.className = "evidence-content ops-maint-box";
 
@@ -95,13 +99,41 @@ export function mount(root) {
   maintNote.textContent =
     "高风险操作仅允许在后端明确授权且完成实时预览核验与二次确认后执行；当前只读模式下自动拒绝写入。";
 
+  const recomputeActions = document.createElement("div");
+  recomputeActions.className = "ops-input-row";
+  const recomputePreviewBtn = document.createElement("button");
+  recomputePreviewBtn.type = "button";
+  recomputePreviewBtn.className = "btn btn-sm";
+  recomputePreviewBtn.textContent = "预览重算业务数据（保留基础数据）";
+  const recomputeStartBtn = document.createElement("button");
+  recomputeStartBtn.type = "button";
+  recomputeStartBtn.className = "btn btn-sm btn-primary";
+  recomputeStartBtn.textContent = "执行重算业务数据（保留基础数据）";
+  recomputeStartBtn.disabled = true;
+  recomputeActions.append(recomputePreviewBtn, recomputeStartBtn);
+  const recomputeHost = document.createElement("div");
+
+  const resetActions = document.createElement("div");
+  resetActions.className = "ops-input-row";
   const resetPreviewBtn = document.createElement("button");
   resetPreviewBtn.type = "button";
   resetPreviewBtn.className = "btn btn-sm";
   resetPreviewBtn.textContent = "预览全业务事实重置范围（只读）";
+  const resetStartBtn = document.createElement("button");
+  resetStartBtn.type = "button";
+  resetStartBtn.className = "btn btn-sm btn-danger";
+  resetStartBtn.textContent = "执行全业务事实重置并重建";
+  resetStartBtn.disabled = true;
+  resetActions.append(resetPreviewBtn, resetStartBtn);
 
   const resetHost = document.createElement("div");
-  maintBody.append(maintNote, resetPreviewBtn, resetHost);
+  maintBody.append(
+    maintNote,
+    recomputeActions,
+    recomputeHost,
+    resetActions,
+    resetHost,
+  );
   maintDetails.append(maintSum, maintBody);
 
   formBody.append(row, planResultHost, maintDetails);
@@ -217,9 +249,126 @@ export function mount(root) {
     });
   });
 
+  function invalidatePreviews() {
+    lastPlan = null;
+    lastRecomputePlan = null;
+    lastResetPlan = null;
+    lastResetParams = null;
+    startBtn.disabled = true;
+    recomputeStartBtn.disabled = true;
+    resetStartBtn.disabled = true;
+  }
+  nInput.addEventListener("input", invalidatePreviews);
+  mInput.addEventListener("input", invalidatePreviews);
+
+  recomputePreviewBtn.addEventListener("click", async () => {
+    const m = Number(mInput.value);
+    recomputeHost.innerHTML = "";
+    recomputeStartBtn.disabled = true;
+    lastRecomputePlan = null;
+    if (!Number.isInteger(m) || m <= 0) {
+      recomputeHost.appendChild(
+        createStatusView({
+          kind: "error",
+          inline: true,
+          title: "重算系统业务数据时，业务数据 M 必须为大于 0 的整数。",
+        }),
+      );
+      return;
+    }
+    recomputeHost.appendChild(
+      createStatusView({
+        kind: "loading",
+        inline: true,
+        title: "正在生成业务数据重算计划预览…",
+      }),
+    );
+    try {
+      const resp = await previewDataJobPlan(
+        {
+          mode: "INITIALIZE",
+          operation: "RECOMPUTE",
+          initialization_mode: "REUSE_RAW",
+          history_session_count: 0,
+          business_output_session_count: m,
+        },
+        { signal: ctrl.signal },
+      );
+      if (destroyed) return;
+      const plan = resp?.plan || resp || {};
+      lastRecomputePlan = { plan, m };
+      const canRun =
+        Boolean(plan.executable) && Boolean(caps?.execution_authorized);
+      recomputeStartBtn.disabled = !canRun;
+      recomputeHost.innerHTML = "";
+      recomputeHost.appendChild(
+        createEvidenceBlock({
+          summary: `重算计划：${statusLabel(plan.status || "AVAILABLE")}（保留基础数据，重算最近 M=${m} 日业务数据）`,
+          open: true,
+          rows: [
+            ["模式", "保留第一层基础数据 / 强制重算全部二三层业务数据"],
+            ["目标日期", plan.target_session || caps?.research_cutoff || "—"],
+            [
+              "计划执行单元",
+              typeof plan.planned_unit_count === "number"
+                ? `${plan.planned_unit_count} 项`
+                : "—",
+            ],
+            [
+              "服务写授权",
+              caps?.execution_authorized
+                ? "已授权"
+                : statusLabel(
+                    caps?.execution_reason || "BLOCKED_NOT_AUTHORIZED",
+                  ),
+            ],
+            ["说明", plan.reason || plan.summary || plan.message || "—"],
+          ],
+        }),
+      );
+    } catch (err) {
+      if (err?.name === "AbortError" || destroyed) return;
+      recomputeHost.innerHTML = "";
+      recomputeHost.appendChild(
+        createStatusView({
+          kind: "error",
+          inline: true,
+          title: "业务数据重算计划预览失败",
+          detail: err.message,
+        }),
+      );
+    }
+  });
+
+  recomputeStartBtn.addEventListener("click", () => {
+    if (!lastRecomputePlan || !caps?.execution_authorized) return;
+    const { m } = lastRecomputePlan;
+    openConfirmModal({
+      title: "确认重新计算系统业务数据",
+      bodyText: `将保留第一层基础数据（不重采来源），强制重算最近 ${m} 个输出交易日的全部二三层业务数据并替换旧结果。`,
+      confirmLabel: "确认重算",
+      onConfirm: async () => {
+        await startDataJob({
+          mode: "INITIALIZE",
+          operation: "RECOMPUTE",
+          initialization_mode: "REUSE_RAW",
+          history_session_count: 0,
+          business_output_session_count: m,
+        });
+        recomputeStartBtn.disabled = true;
+        progressHandle.refresh();
+      },
+    });
+  });
+
   resetPreviewBtn.addEventListener("click", async () => {
     const check = getValidatedNM();
+    const resetN = check.ok && check.n > 0 ? check.n : 80;
+    const resetM = check.ok ? check.m : 5;
     resetHost.innerHTML = "";
+    resetStartBtn.disabled = true;
+    lastResetPlan = null;
+    lastResetParams = null;
     resetHost.appendChild(
       createStatusView({
         kind: "loading",
@@ -233,22 +382,42 @@ export function mount(root) {
           mode: "INITIALIZE",
           initialization_mode: "RESET_ALL_BUSINESS_FACTS",
           operation: "FILL_MISSING",
-          history_session_count: check.ok && check.n > 0 ? check.n : 80,
-          business_output_session_count: check.ok ? check.m : 5,
+          history_session_count: resetN,
+          business_output_session_count: resetM,
         },
         { signal: ctrl.signal },
       );
       if (destroyed) return;
       const plan = resp?.plan || resp || {};
       const resetInfo = plan.reset_preview || plan.reset_scope || plan;
+      const fingerprint =
+        plan.reset_preview_fingerprint ||
+        resetInfo.reset_preview_fingerprint ||
+        "";
+      lastResetPlan = plan;
+      lastResetParams = { n: resetN, m: resetM, fingerprint };
+      const canReset =
+        Boolean(fingerprint) &&
+        Boolean(plan.executable) &&
+        Boolean(caps?.execution_authorized);
+      resetStartBtn.disabled = !canReset;
       resetHost.innerHTML = "";
       resetHost.appendChild(
         createEvidenceBlock({
-          summary: `受控重置只读预览（表数：${resetInfo.table_count ?? resetInfo.business_table_count ?? "实时统计"} · 当前不自动执行）`,
+          summary: `受控重置只读预览（表数：${resetInfo.table_count ?? resetInfo.business_table_count ?? "实时统计"} · N=${resetN}, M=${resetM}）`,
           open: true,
           rows: [
             ["状态", statusLabel(plan.status || "AVAILABLE")],
-            ["保留项", "来源根只读保护、迁移账本与配置保留"],
+            ["预览指纹", fingerprint || "—"],
+            [
+              "服务写授权",
+              caps?.execution_authorized
+                ? "已授权"
+                : statusLabel(
+                    caps?.execution_reason || "BLOCKED_NOT_AUTHORIZED",
+                  ),
+            ],
+            ["保留项", "来源根只读保护、本地原始缓存、迁移账本与配置保留"],
             [
               "说明",
               plan.reason ||
@@ -271,6 +440,35 @@ export function mount(root) {
         }),
       );
     }
+  });
+
+  resetStartBtn.addEventListener("click", () => {
+    if (
+      !lastResetPlan ||
+      !lastResetParams?.fingerprint ||
+      !caps?.execution_authorized
+    ) {
+      return;
+    }
+    const { n, m, fingerprint } = lastResetParams;
+    openConfirmModal({
+      title: "二次确认：清空全部业务事实并重建",
+      bodyText: `高风险操作：将清空 PG 全业务事实表（保留本地原始缓存与配置）并按基础 ${n} 日 / 业务 ${m} 日重新初始化。确认继续？`,
+      confirmLabel: "确认清空并重建",
+      onConfirm: async () => {
+        await startDataJob({
+          mode: "INITIALIZE",
+          initialization_mode: "RESET_ALL_BUSINESS_FACTS",
+          operation: "FILL_MISSING",
+          history_session_count: n,
+          business_output_session_count: m,
+          reset_confirmed: true,
+          reset_preview_fingerprint: fingerprint,
+        });
+        resetStartBtn.disabled = true;
+        progressHandle.refresh();
+      },
+    });
   });
 
   fetchDataJobCapabilities({ signal: ctrl.signal })
