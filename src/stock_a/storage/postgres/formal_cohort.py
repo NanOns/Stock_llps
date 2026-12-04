@@ -371,6 +371,122 @@ def _formal_cohort_output_status_in_cursor(
     return "AVAILABLE", None
 
 
+def read_formal_cohort_rule_completion_statuses_in_cursor(
+    cursor: Any,
+    *,
+    target_session: date,
+    rule_ids: Sequence[str],
+    time_lane: str = "H",
+) -> dict[str, tuple[str, str | None]]:
+    """在既有只读/写游标内批量核验指定日各正式Cohort规则切片的真实完成状态。"""
+    rules = tuple(dict.fromkeys(str(item) for item in rule_ids))
+    if not rules:
+        return {}
+    result: dict[str, tuple[str, str | None]] = {}
+    valid_rules = [item for item in rules if item in ALL_FORMAL_COHORT_RULES]
+    for item in rules:
+        if item not in ALL_FORMAL_COHORT_RULES:
+            result[item] = ("NOT_COMPUTED", "FORMAL_COHORT_RULE_UNKNOWN")
+    if not valid_rules:
+        return result
+    cursor.execute(
+        """SELECT DISTINCT ON (p.stage_code,p.business_table)
+                  p.stage_code,p.business_table,p.status,p.expected_rows,
+                  p.verified_rows,p.completed_at
+           FROM stock.data_job_progress p
+           JOIN stock.data_jobs j ON j.job_id=p.job_id
+           WHERE p.target_session=%s
+             AND p.business_table=ANY(%s::text[])
+             AND p.stage_code=ANY(%s::text[])
+             AND NOT (p.status='NO_CHANGE' AND p.completed_at IS NULL
+                      AND p.expected_rows IS NULL)
+           ORDER BY p.stage_code,p.business_table,
+                    COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC""",
+        (
+            target_session,
+            list(_FORMAL_COHORT_PROGRESS_TABLES),
+            [f"FORMAL_COHORT:{rule}" for rule in valid_rules],
+        ),
+    )
+    progress_by_rule_table: dict[tuple[str, str], tuple[Any, ...]] = {}
+    for (
+        stage_code,
+        table,
+        status,
+        expected,
+        verified,
+        completed_at,
+    ) in cursor.fetchall():
+        selected_rule = str(stage_code).removeprefix("FORMAL_COHORT:")
+        progress_by_rule_table[(selected_rule, str(table))] = (
+            status,
+            expected,
+            verified,
+            completed_at,
+        )
+
+    cursor.execute(
+        """SELECT rule_id, count(*)::bigint
+           FROM stock.formal_cohort_evaluations
+           WHERE target_session=%s AND rule_id=ANY(%s::text[])
+           GROUP BY rule_id""",
+        (target_session, valid_rules),
+    )
+    eval_counts = {str(r[0]): int(r[1] or 0) for r in cursor.fetchall()}
+    cursor.execute(
+        """SELECT rule_id, count(*)::bigint
+           FROM stock.formal_cohort_event_subrows
+           WHERE target_session=%s AND rule_id=ANY(%s::text[])
+           GROUP BY rule_id""",
+        (target_session, valid_rules),
+    )
+    subrow_counts = {str(r[0]): int(r[1] or 0) for r in cursor.fetchall()}
+    cursor.execute(
+        """SELECT rule_id, count(*)::bigint
+           FROM stock.formal_research_observations
+           WHERE t0_session=%s AND rule_id=ANY(%s::text[]) AND time_lane=%s
+           GROUP BY rule_id""",
+        (target_session, valid_rules, time_lane),
+    )
+    obs_counts = {str(r[0]): int(r[1] or 0) for r in cursor.fetchall()}
+    actual_by_table = {
+        "stock.formal_cohort_evaluations": eval_counts,
+        "stock.formal_cohort_event_subrows": subrow_counts,
+        "stock.formal_research_observations": obs_counts,
+    }
+    for selected_rule in valid_rules:
+        rule_entries = [
+            progress_by_rule_table.get((selected_rule, tbl))
+            for tbl in _FORMAL_COHORT_PROGRESS_TABLES
+        ]
+        if all(entry is None for entry in rule_entries):
+            result[selected_rule] = ("NOT_COMPUTED", "FORMAL_COHORT_NOT_COMPUTED")
+            continue
+        if any(entry is None for entry in rule_entries):
+            result[selected_rule] = ("INCOMPLETE", "FORMAL_COHORT_PROGRESS_MISSING")
+            continue
+        status_out: tuple[str, str | None] = ("AVAILABLE", None)
+        for tbl in _FORMAL_COHORT_PROGRESS_TABLES:
+            status, expected, verified, completed_at = progress_by_rule_table[
+                (selected_rule, tbl)
+            ]
+            if (
+                status not in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+                or expected is None
+                or verified is None
+                or completed_at is None
+                or int(expected) != int(verified)
+            ):
+                status_out = ("INCOMPLETE", "FORMAL_COHORT_PROGRESS_NOT_COMPLETE")
+                break
+            actual = actual_by_table[tbl].get(selected_rule, 0)
+            if actual != int(expected):
+                status_out = ("INCOMPLETE", "FORMAL_COHORT_FACT_COUNT_MISMATCH")
+                break
+        result[selected_rule] = status_out
+    return result
+
+
 def read_formal_cohort_rule_completion_statuses(
     config: Mapping[str, Any],
     *,
@@ -382,114 +498,20 @@ def read_formal_cohort_rule_completion_statuses(
     rules = tuple(dict.fromkeys(str(item) for item in rule_ids))
     if not rules:
         return {}
-    result: dict[str, tuple[str, str | None]] = {}
     valid_rules = [item for item in rules if item in ALL_FORMAL_COHORT_RULES]
-    for item in rules:
-        if item not in ALL_FORMAL_COHORT_RULES:
-            result[item] = ("NOT_COMPUTED", "FORMAL_COHORT_RULE_UNKNOWN")
     if not valid_rules:
-        return result
+        return {item: ("NOT_COMPUTED", "FORMAL_COHORT_RULE_UNKNOWN") for item in rules}
     with _transaction(config, write=False, statement_timeout_ms=15000) as (
         _,
         cursor,
         _,
     ):
-        cursor.execute(
-            """SELECT DISTINCT ON (p.stage_code,p.business_table)
-                      p.stage_code,p.business_table,p.status,p.expected_rows,
-                      p.verified_rows,p.completed_at
-               FROM stock.data_job_progress p
-               JOIN stock.data_jobs j ON j.job_id=p.job_id
-               WHERE p.target_session=%s
-                 AND p.business_table=ANY(%s::text[])
-                 AND p.stage_code=ANY(%s::text[])
-                 AND NOT (p.status='NO_CHANGE' AND p.completed_at IS NULL
-                          AND p.expected_rows IS NULL)
-               ORDER BY p.stage_code,p.business_table,
-                        COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC""",
-            (
-                target_session,
-                list(_FORMAL_COHORT_PROGRESS_TABLES),
-                [f"FORMAL_COHORT:{rule}" for rule in valid_rules],
-            ),
+        return read_formal_cohort_rule_completion_statuses_in_cursor(
+            cursor,
+            target_session=target_session,
+            rule_ids=rules,
+            time_lane=time_lane,
         )
-        progress_by_rule_table: dict[tuple[str, str], tuple[Any, ...]] = {}
-        for (
-            stage_code,
-            table,
-            status,
-            expected,
-            verified,
-            completed_at,
-        ) in cursor.fetchall():
-            selected_rule = str(stage_code).removeprefix("FORMAL_COHORT:")
-            progress_by_rule_table[(selected_rule, str(table))] = (
-                status,
-                expected,
-                verified,
-                completed_at,
-            )
-
-        cursor.execute(
-            """SELECT rule_id, count(*)::bigint
-               FROM stock.formal_cohort_evaluations
-               WHERE target_session=%s AND rule_id=ANY(%s::text[])
-               GROUP BY rule_id""",
-            (target_session, valid_rules),
-        )
-        eval_counts = {str(r[0]): int(r[1] or 0) for r in cursor.fetchall()}
-        cursor.execute(
-            """SELECT rule_id, count(*)::bigint
-               FROM stock.formal_cohort_event_subrows
-               WHERE target_session=%s AND rule_id=ANY(%s::text[])
-               GROUP BY rule_id""",
-            (target_session, valid_rules),
-        )
-        subrow_counts = {str(r[0]): int(r[1] or 0) for r in cursor.fetchall()}
-        cursor.execute(
-            """SELECT rule_id, count(*)::bigint
-               FROM stock.formal_research_observations
-               WHERE t0_session=%s AND rule_id=ANY(%s::text[]) AND time_lane=%s
-               GROUP BY rule_id""",
-            (target_session, valid_rules, time_lane),
-        )
-        obs_counts = {str(r[0]): int(r[1] or 0) for r in cursor.fetchall()}
-        actual_by_table = {
-            "stock.formal_cohort_evaluations": eval_counts,
-            "stock.formal_cohort_event_subrows": subrow_counts,
-            "stock.formal_research_observations": obs_counts,
-        }
-        for selected_rule in valid_rules:
-            rule_entries = [
-                progress_by_rule_table.get((selected_rule, tbl))
-                for tbl in _FORMAL_COHORT_PROGRESS_TABLES
-            ]
-            if all(entry is None for entry in rule_entries):
-                result[selected_rule] = ("NOT_COMPUTED", "FORMAL_COHORT_NOT_COMPUTED")
-                continue
-            if any(entry is None for entry in rule_entries):
-                result[selected_rule] = ("INCOMPLETE", "FORMAL_COHORT_PROGRESS_MISSING")
-                continue
-            status_out: tuple[str, str | None] = ("AVAILABLE", None)
-            for tbl in _FORMAL_COHORT_PROGRESS_TABLES:
-                status, expected, verified, completed_at = progress_by_rule_table[
-                    (selected_rule, tbl)
-                ]
-                if (
-                    status not in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
-                    or expected is None
-                    or verified is None
-                    or completed_at is None
-                    or int(expected) != int(verified)
-                ):
-                    status_out = ("INCOMPLETE", "FORMAL_COHORT_PROGRESS_NOT_COMPLETE")
-                    break
-                actual = actual_by_table[tbl].get(selected_rule, 0)
-                if actual != int(expected):
-                    status_out = ("INCOMPLETE", "FORMAL_COHORT_FACT_COUNT_MISMATCH")
-                    break
-            result[selected_rule] = status_out
-    return result
 
 
 def persist_formal_cohort_day(

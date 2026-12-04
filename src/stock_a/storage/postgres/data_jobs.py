@@ -4841,8 +4841,16 @@ def _resolve_r03_upstream_cascade_plan(
     module_code: str,
     versions: Sequence[Mapping[str, Any]],
     cutoff: date,
+    preserve_frozen_t0_before: date | None = None,
 ) -> dict[str, Any]:
-    """按官方日历窗口偏移与状态机后继解析受影响的 R03 板块日期与正式市场宽度日期。"""
+    """按官方日历窗口偏移与状态机后继解析受影响的 R03 板块日期与正式市场宽度日期。
+
+    当 preserve_frozen_t0_before 指定（例如除权换基）时，严禁将早于该边界的
+    历史 R03 板块状态、Rotation Episode 与冻结篮子纳入清理计划，仅清理 >= 边界的受影响后继。
+    """
+    preserve_cutoff = (
+        preserve_frozen_t0_before if type(preserve_frozen_t0_before) is date else None
+    )
     empty: dict[str, Any] = {
         "sector_sessions": set(),
         "rotation_episode_cutoffs": {},
@@ -4904,6 +4912,9 @@ def _resolve_r03_upstream_cascade_plan(
             for s in official_sessions:
                 if v_day <= s <= cutoff:
                     sector_sessions.add(s)
+
+    if preserve_cutoff is not None and sector_sessions:
+        sector_sessions = {d for d in sector_sessions if d >= preserve_cutoff}
 
     if sector_sessions:
         direct_sec_days = sorted(sector_sessions)
@@ -5005,29 +5016,45 @@ def _resolve_r03_upstream_cascade_plan(
         )
         for ep_id, td in cursor.fetchall():
             ep_i = int(ep_id)
+            eff_td = max(td, preserve_cutoff) if preserve_cutoff is not None else td
             if (
                 ep_i not in rotation_episode_cutoffs
-                or td < rotation_episode_cutoffs[ep_i]
+                or eff_td < rotation_episode_cutoffs[ep_i]
             ):
-                rotation_episode_cutoffs[ep_i] = td
+                rotation_episode_cutoffs[ep_i] = eff_td
 
     if rotation_episode_cutoffs:
         ep_frontier = set(rotation_episode_cutoffs.keys())
         while ep_frontier:
-            cursor.execute(
-                """SELECT id, t0_session
-                   FROM stock.r03_sector_rotation_episodes
-                   WHERE parent_episode_id = ANY(%s) AND t0_session <= %s""",
-                (sorted(ep_frontier), cutoff),
-            )
+            if preserve_cutoff is not None:
+                cursor.execute(
+                    """SELECT id, t0_session
+                       FROM stock.r03_sector_rotation_episodes
+                       WHERE parent_episode_id = ANY(%s)
+                         AND t0_session >= %s
+                         AND t0_session <= %s""",
+                    (sorted(ep_frontier), preserve_cutoff, cutoff),
+                )
+            else:
+                cursor.execute(
+                    """SELECT id, t0_session
+                       FROM stock.r03_sector_rotation_episodes
+                       WHERE parent_episode_id = ANY(%s) AND t0_session <= %s""",
+                    (sorted(ep_frontier), cutoff),
+                )
             new_children = set()
             for ch_id, ch_t0 in cursor.fetchall():
                 ch_i = int(ch_id)
+                eff_ch_t0 = (
+                    max(ch_t0, preserve_cutoff)
+                    if preserve_cutoff is not None
+                    else ch_t0
+                )
                 if (
                     ch_i not in rotation_episode_cutoffs
-                    or ch_t0 < rotation_episode_cutoffs[ch_i]
+                    or eff_ch_t0 < rotation_episode_cutoffs[ch_i]
                 ):
-                    rotation_episode_cutoffs[ch_i] = ch_t0
+                    rotation_episode_cutoffs[ch_i] = eff_ch_t0
                     new_children.add(ch_i)
             ep_frontier = new_children
 
@@ -5039,7 +5066,8 @@ def _resolve_r03_upstream_cascade_plan(
                 (ep_i, min_ep_d, cutoff),
             )
             for (td,) in cursor.fetchall():
-                sector_sessions.add(td)
+                if preserve_cutoff is None or td >= preserve_cutoff:
+                    sector_sessions.add(td)
 
     counts_by_table: dict[str, int] = {}
     affected_sessions: set[date] = set()
@@ -5089,7 +5117,9 @@ def _resolve_r03_upstream_cascade_plan(
         cursor.execute(
             """SELECT count(*)::bigint
                FROM stock.r03_sector_rotation_basket_members bm
+               JOIN stock.r03_sector_rotation_episodes e ON e.id = bm.episode_id
                WHERE bm.episode_id = ANY(%s::bigint[])
+                 AND (%s::date IS NULL OR e.t0_session >= %s)
                  AND NOT EXISTS (
                      SELECT 1 FROM stock.r03_sector_rotation_day_states s
                      LEFT JOIN unnest(%s::bigint[], %s::date[]) AS ep(eid, min_d)
@@ -5097,7 +5127,7 @@ def _resolve_r03_upstream_cascade_plan(
                      WHERE s.episode_id = bm.episode_id
                        AND (ep.eid IS NULL OR s.trade_date < ep.min_d OR s.trade_date > %s)
                  )""",
-            (ep_ids, ep_ids, ep_dates, cutoff),
+            (ep_ids, preserve_cutoff, preserve_cutoff, ep_ids, ep_dates, cutoff),
         )
         cnt_bm = int(cursor.fetchone()[0])
         if cnt_bm:
@@ -5106,6 +5136,7 @@ def _resolve_r03_upstream_cascade_plan(
             """SELECT count(*)::bigint
                FROM stock.r03_sector_rotation_episodes e
                WHERE e.id = ANY(%s::bigint[])
+                 AND (%s::date IS NULL OR e.t0_session >= %s)
                  AND NOT EXISTS (
                      SELECT 1 FROM stock.r03_sector_rotation_day_states s
                      LEFT JOIN unnest(%s::bigint[], %s::date[]) AS ep(eid, min_d)
@@ -5113,7 +5144,7 @@ def _resolve_r03_upstream_cascade_plan(
                      WHERE s.episode_id = e.id
                        AND (ep.eid IS NULL OR s.trade_date < ep.min_d OR s.trade_date > %s)
                  )""",
-            (ep_ids, ep_ids, ep_dates, cutoff),
+            (ep_ids, preserve_cutoff, preserve_cutoff, ep_ids, ep_dates, cutoff),
         )
         cnt_ep = int(cursor.fetchone()[0])
         if cnt_ep:
@@ -5148,10 +5179,11 @@ def _cascade_invalidate_market_environment_for_formal_breadth(
     cutoff: date | None = None,
     current_job_id: UUID | None = None,
     error_code: str = "DERIVED_RESULT_CLEARED",
-) -> tuple[int, list[tuple[Any, Any]]]:
+    return_sessions: bool = False,
+) -> tuple[Any, ...]:
     """清理或失效正式市场宽度时，按 >= min_day（<= cutoff）级联删除复合市场环境并重置对应进度。"""
     if not deleted_formal_sessions:
-        return 0, []
+        return (0, [], []) if return_sessions else (0, [])
     min_day = min(deleted_formal_sessions)
     if cutoff is not None:
         cursor.execute(
@@ -5186,6 +5218,8 @@ def _cascade_invalidate_market_environment_for_formal_breadth(
             (error_code, deleted_env_sessions, current_job_id, current_job_id),
         )
         inv_rows.extend(cursor.fetchall())
+    if return_sessions:
+        return len(deleted_env_sessions), inv_rows, deleted_env_sessions
     return len(deleted_env_sessions), inv_rows
 
 
@@ -5197,13 +5231,28 @@ def apply_r03_upstream_cascade_invalidation(
     current_job_id: UUID | None = None,
     error_code: str = "DERIVED_RESULT_CLEARED",
     error_message: str = "对应派生结果或其依赖的上游横截面/Profile/前态已清理；需按依赖重新生成。",
-) -> tuple[dict[str, int], set[date], list[tuple[Any, str]]]:
-    """根据 _resolve_r03_upstream_cascade_plan 的结果事务删除受影响 R03 事实并失效对应 data_job_progress。"""
+    preserve_frozen_t0_before: date | None = None,
+    return_sessions_by_table: bool = False,
+) -> tuple[Any, ...]:
+    """根据 _resolve_r03_upstream_cascade_plan 的结果事务删除受影响 R03 事实并失效对应 data_job_progress。
+
+    当 preserve_frozen_t0_before 指定（例如除权换基）时，SQL 级硬锁保护早于该边界的历史
+    R03 板块日事实、Rotation Episode 与冻结篮子成员，仅清理 >= 边界的受影响状态。
+    """
+    preserve_cutoff = (
+        preserve_frozen_t0_before if type(preserve_frozen_t0_before) is date else None
+    )
     r03_cascade_counts: dict[str, int] = {}
     r03_cascade_sessions: set[date] = set()
+    r03_sessions_by_table: dict[str, set[date]] = {}
     invalidated_rows: list[tuple[Any, str]] = []
 
-    sector_sessions = sorted(r03_plan.get("sector_sessions") or ())
+    raw_sector_sessions = r03_plan.get("sector_sessions") or ()
+    sector_sessions = sorted(
+        d
+        for d in raw_sector_sessions
+        if type(d) is date and (preserve_cutoff is None or d >= preserve_cutoff)
+    )
     if sector_sessions:
         cursor.execute(
             """DELETE FROM stock.r03_sector_loo_candidate_facts c
@@ -5217,6 +5266,9 @@ def apply_r03_upstream_cascade_invalidation(
                 r03_cascade_counts.get("stock.r03_sector_loo_candidate_facts", 0) + 1
             )
             r03_cascade_sessions.add(row[0])
+            r03_sessions_by_table.setdefault(
+                "stock.r03_sector_loo_candidate_facts", set()
+            ).add(row[0])
         for tbl in (
             "stock.r03_sector_loo_support_facts",
             "stock.r03_sector_overlap_pair_facts",
@@ -5232,46 +5284,77 @@ def apply_r03_upstream_cascade_invalidation(
             for row in cursor.fetchall():
                 r03_cascade_counts[tbl] = r03_cascade_counts.get(tbl, 0) + 1
                 r03_cascade_sessions.add(row[0])
+                r03_sessions_by_table.setdefault(tbl, set()).add(row[0])
 
     if r03_plan.get("rotation_episode_cutoffs"):
         ep_ids = list(r03_plan["rotation_episode_cutoffs"].keys())
-        ep_dates = [r03_plan["rotation_episode_cutoffs"][eid] for eid in ep_ids]
+        ep_dates = [
+            max(r03_plan["rotation_episode_cutoffs"][eid], preserve_cutoff)
+            if preserve_cutoff is not None
+            else r03_plan["rotation_episode_cutoffs"][eid]
+            for eid in ep_ids
+        ]
         cursor.execute(
             """DELETE FROM stock.r03_sector_rotation_day_states s
                USING unnest(%s::bigint[], %s::date[]) AS ep(eid, min_d)
-               WHERE s.episode_id=ep.eid AND s.trade_date>=ep.min_d AND s.trade_date<=%s
+               WHERE s.episode_id=ep.eid
+                 AND s.trade_date>=ep.min_d
+                 AND s.trade_date<=%s
+                 AND (%s::date IS NULL OR s.trade_date>=%s)
                RETURNING s.trade_date""",
-            (ep_ids, ep_dates, cutoff),
+            (ep_ids, ep_dates, cutoff, preserve_cutoff, preserve_cutoff),
         )
         for row in cursor.fetchall():
             r03_cascade_counts["stock.r03_sector_rotation_day_states"] = (
                 r03_cascade_counts.get("stock.r03_sector_rotation_day_states", 0) + 1
             )
             r03_cascade_sessions.add(row[0])
+            r03_sessions_by_table.setdefault(
+                "stock.r03_sector_rotation_day_states", set()
+            ).add(row[0])
         cursor.execute(
             """DELETE FROM stock.r03_sector_rotation_basket_members bm
-               WHERE bm.episode_id = ANY(%s::bigint[])
-                 AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=bm.episode_id)""",
-            (ep_ids,),
+               USING stock.r03_sector_rotation_episodes e
+               WHERE bm.episode_id = e.id
+                 AND bm.episode_id = ANY(%s::bigint[])
+                 AND (%s::date IS NULL OR e.t0_session >= %s)
+                 AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=bm.episode_id)
+               RETURNING e.t0_session""",
+            (ep_ids, preserve_cutoff, preserve_cutoff),
         )
-        if cursor.rowcount:
-            r03_cascade_counts["stock.r03_sector_rotation_basket_members"] = (
-                cursor.rowcount
+        bm_del_rows = cursor.fetchall()
+        if bm_del_rows:
+            r03_cascade_counts["stock.r03_sector_rotation_basket_members"] = len(
+                bm_del_rows
             )
+            r03_sessions_by_table.setdefault(
+                "stock.r03_sector_rotation_basket_members", set()
+            ).update(row[0] for row in bm_del_rows if type(row[0]) is date)
         cursor.execute(
             """UPDATE stock.r03_sector_rotation_episodes e SET parent_episode_id=NULL
                WHERE e.parent_episode_id = ANY(%s::bigint[])
+                 AND EXISTS (
+                     SELECT 1 FROM stock.r03_sector_rotation_episodes pe
+                     WHERE pe.id = e.parent_episode_id
+                       AND (%s::date IS NULL OR pe.t0_session >= %s)
+                 )
                  AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=e.parent_episode_id)""",
-            (ep_ids,),
+            (ep_ids, preserve_cutoff, preserve_cutoff),
         )
         cursor.execute(
             """DELETE FROM stock.r03_sector_rotation_episodes e
                WHERE e.id = ANY(%s::bigint[])
-                 AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=e.id)""",
-            (ep_ids,),
+                 AND (%s::date IS NULL OR e.t0_session >= %s)
+                 AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=e.id)
+               RETURNING e.t0_session""",
+            (ep_ids, preserve_cutoff, preserve_cutoff),
         )
-        if cursor.rowcount:
-            r03_cascade_counts["stock.r03_sector_rotation_episodes"] = cursor.rowcount
+        ep_del_rows = cursor.fetchall()
+        if ep_del_rows:
+            r03_cascade_counts["stock.r03_sector_rotation_episodes"] = len(ep_del_rows)
+            r03_sessions_by_table.setdefault(
+                "stock.r03_sector_rotation_episodes", set()
+            ).update(row[0] for row in ep_del_rows if type(row[0]) is date)
 
     market_sessions = sorted(r03_plan.get("market_sessions") or ())
     if market_sessions:
@@ -5287,13 +5370,17 @@ def apply_r03_upstream_cascade_invalidation(
                 deleted_formal_sessions
             )
             r03_cascade_sessions.update(deleted_formal_sessions)
-            env_del_cnt, env_inv = (
+            r03_sessions_by_table.setdefault(
+                "stock.r03_formal_market_breadth_facts", set()
+            ).update(deleted_formal_sessions)
+            env_del_cnt, env_inv, deleted_env_sessions = (
                 _cascade_invalidate_market_environment_for_formal_breadth(
                     cursor,
                     deleted_formal_sessions=deleted_formal_sessions,
                     cutoff=cutoff,
                     current_job_id=current_job_id,
                     error_code=error_code,
+                    return_sessions=True,
                 )
             )
             if env_del_cnt > 0:
@@ -5303,6 +5390,10 @@ def apply_r03_upstream_cascade_invalidation(
                     )
                     + env_del_cnt
                 )
+                r03_cascade_sessions.update(deleted_env_sessions)
+                r03_sessions_by_table.setdefault(
+                    "stock.source_market_environment_day_facts", set()
+                ).update(deleted_env_sessions)
             invalidated_rows.extend(env_inv)
 
     if sector_sessions:
@@ -5329,7 +5420,7 @@ def apply_r03_upstream_cascade_invalidation(
                  AND p.business_table=ANY(%s)
                  AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
                  AND (%s::uuid IS NULL OR p.job_id<>%s)
-               RETURNING job_id, business_table""",
+               RETURNING job_id, business_table, target_session""",
             (
                 error_code,
                 error_message,
@@ -5339,7 +5430,10 @@ def apply_r03_upstream_cascade_invalidation(
                 current_job_id,
             ),
         )
-        invalidated_rows.extend(cursor.fetchall())
+        for inv_jid, inv_tbl, inv_ts in cursor.fetchall():
+            invalidated_rows.append((inv_jid, inv_tbl))
+            if type(inv_ts) is date and inv_ts <= cutoff:
+                r03_sessions_by_table.setdefault(str(inv_tbl), set()).add(inv_ts)
 
     if market_sessions:
         cursor.execute(
@@ -5354,11 +5448,21 @@ def apply_r03_upstream_cascade_invalidation(
                  AND p.business_table='stock.r03_formal_market_breadth_facts'
                  AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
                  AND (%s::uuid IS NULL OR p.job_id<>%s)
-               RETURNING job_id, business_table""",
+               RETURNING job_id, business_table, target_session""",
             (error_code, market_sessions, current_job_id, current_job_id),
         )
-        invalidated_rows.extend(cursor.fetchall())
+        for inv_jid, inv_tbl, inv_ts in cursor.fetchall():
+            invalidated_rows.append((inv_jid, inv_tbl))
+            if type(inv_ts) is date and inv_ts <= cutoff:
+                r03_sessions_by_table.setdefault(str(inv_tbl), set()).add(inv_ts)
 
+    if return_sessions_by_table:
+        return (
+            r03_cascade_counts,
+            r03_cascade_sessions,
+            invalidated_rows,
+            r03_sessions_by_table,
+        )
     return r03_cascade_counts, r03_cascade_sessions, invalidated_rows
 
 
@@ -15138,13 +15242,14 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 actual_deleted_days=formal_br_days,
             )
             if formal_br_days:
-                env_del, _env_inv = (
+                env_del, _env_inv, deleted_env_days = (
                     _cascade_invalidate_market_environment_for_formal_breadth(
                         cursor,
                         deleted_formal_sessions=formal_br_days,
                         cutoff=cutoff,
                         current_job_id=current_job_id,
                         error_code="UPSTREAM_SOURCE_CHANGED",
+                        return_sessions=True,
                     )
                 )
                 if env_del:
@@ -15156,7 +15261,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     )
                     recompute_sessions_by_table.setdefault(
                         "stock.source_market_environment_day_facts", set()
-                    ).update(d for d in formal_br_days if d <= cutoff)
+                    ).update(
+                        d for d in deleted_env_days if type(d) is date and d <= cutoff
+                    )
 
         part_list = sorted(participation_sessions)
         if part_list:
@@ -15180,6 +15287,14 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 actual_deleted_days=part_days,
             )
 
+        # 除权换基模式下保护早于除权日的历史 D0 登记、正式准入、冻结规则评价、
+        # T0 早期观察、D1 冻结锚与历史锚点观察，绝不因正常除权撤销已合法产生的历史事件。
+        if preserve_cutoff is not None:
+            d0_focus_sessions = {d for d in d0_focus_sessions if d >= preserve_cutoff}
+            d1_sessions = {d for d in d1_sessions if d >= preserve_cutoff}
+            if preserve_cutoff <= cutoff:
+                d0_focus_sessions.add(preserve_cutoff)
+                d1_sessions.add(preserve_cutoff)
         d0_list = sorted(d0_focus_sessions)
         d1_list = sorted(d1_sessions)
         if d0_list:
@@ -15267,11 +15382,12 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             cursor.execute(
                 """DELETE FROM stock.source_d1_anchors a
                    WHERE a.created_session = ANY(%s::date[])
+                     AND (%s::date IS NULL OR a.created_session >= %s)
                      AND NOT EXISTS (
                          SELECT 1 FROM stock.source_d1_anchor_day_observations o
                          WHERE o.anchor_id = a.id
                      )""",
-                (d1_list,),
+                (d1_list, preserve_cutoff, preserve_cutoff),
             )
 
         r04_affected = sorted(set(d0_list) | set(d1_list))
@@ -15313,6 +15429,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     "stock.stock_priority_day_facts",
                     "stock.stock_radar_day_events",
                     "stock.stock_near_miss_day_facts",
+                    "stock.d0_parent_scenario_detail_facts",
                 ):
                     _mark(
                         tbl,
@@ -15416,6 +15533,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                    WHERE e.d0_fact_id IN (
                        SELECT d.id FROM stock.source_d0_launch_day_facts d
                        WHERE d.target_session = ANY(%s::date[])
+                         AND (%s::date IS NULL OR d.target_session >= %s)
                          AND (
                              d.target_session = ANY(%s::date[])
                              OR %s::text[] IS NULL
@@ -15425,6 +15543,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                    OR e.adjacent_d0_fact_id IN (
                        SELECT d.id FROM stock.source_d0_launch_day_facts d
                        WHERE d.target_session = ANY(%s::date[])
+                         AND (%s::date IS NULL OR d.target_session >= %s)
                          AND (
                              d.target_session = ANY(%s::date[])
                              OR %s::text[] IS NULL
@@ -15433,10 +15552,14 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                    )""",
                 (
                     d0_list,
+                    preserve_cutoff,
+                    preserve_cutoff,
                     cs_list,
                     symbol_list or None,
                     symbol_list or None,
                     d0_list,
+                    preserve_cutoff,
+                    preserve_cutoff,
                     cs_list,
                     symbol_list or None,
                     symbol_list or None,
@@ -15909,31 +16032,33 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 module_code=r03_mod,
                 versions=versions_arg,
                 cutoff=cutoff,
+                preserve_frozen_t0_before=preserve_cutoff,
             )
             if (
                 r03_plan["sector_sessions"]
                 or r03_plan["rotation_episode_cutoffs"]
                 or r03_plan["market_sessions"]
             ):
-                cnts, sess_set, inv_rows = apply_r03_upstream_cascade_invalidation(
-                    cursor,
-                    r03_plan=r03_plan,
-                    cutoff=cutoff,
-                    current_job_id=current_job_id,
-                    error_code="UPSTREAM_SOURCE_CHANGED",
-                    error_message="上游Raw/QFQ价格或捕获发生业务变化，R03后继需重算。",
+                cnts, sess_set, inv_rows, sess_by_tbl = (
+                    apply_r03_upstream_cascade_invalidation(
+                        cursor,
+                        r03_plan=r03_plan,
+                        cutoff=cutoff,
+                        current_job_id=current_job_id,
+                        error_code="UPSTREAM_SOURCE_CHANGED",
+                        error_message="上游Raw/QFQ价格或捕获发生业务变化，R03后继需重算。",
+                        preserve_frozen_t0_before=preserve_cutoff,
+                        return_sessions_by_table=True,
+                    )
                 )
                 for k, v in cnts.items():
                     if v:
                         deleted_by_table[k] = deleted_by_table.get(k, 0) + int(v)
+                for k, d_set in sess_by_tbl.items():
+                    valid_days = {d for d in d_set if type(d) is date and d <= cutoff}
+                    if valid_days:
                         recompute_sessions_by_table.setdefault(k, set()).update(
-                            d
-                            for d in (
-                                r03_plan["market_sessions"]
-                                if k == "stock.r03_formal_market_breadth_facts"
-                                else r03_plan["sector_sessions"]
-                            )
-                            if type(d) is date and d <= cutoff
+                            valid_days
                         )
                 for jid, _tbl in inv_rows:
                     r03_invalidated_job_ids.add(jid)

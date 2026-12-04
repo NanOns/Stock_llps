@@ -139,6 +139,7 @@ def evaluate_basket_metrics(
     quote_states_u: Mapping[str, str] | None = None,
     last_actual_quotes_u: Mapping[str, tuple[Fraction, int]] | None = None,
     formation_r_t0: Fraction | None = None,
+    incomparable_price_members: frozenset[str] | set[str] | None = None,
 ) -> dict[str, Any]:
     """计算后继日 u 的 formation_R、post_R（支持<=20会话已证停牌MARKED_ESTIMATE）、价格留存、三留存与扩散指标。"""
     form_r_acc = Fraction(0)
@@ -148,7 +149,14 @@ def evaluate_basket_metrics(
     has_unknown_price = False
     valuation_reason: str | None = None
     max_quote_age_val = 0
+    incomparable_set = incomparable_price_members or frozenset()
     for eid in basket.members:
+        if eid in incomparable_set:
+            eff_prices[eid] = None
+            has_unknown_price = True
+            if valuation_reason is None:
+                valuation_reason = "BASKET_COORDINATE_INCOMPARABLE"
+            continue
         q_state = (
             quote_states_u.get(eid, "TRUE") if quote_states_u is not None else "TRUE"
         )

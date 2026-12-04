@@ -1068,6 +1068,104 @@ def _serialize_pb_cont_for_pg(
     return facts, details_out
 
 
+_SCENARIO_TO_COHORT_RULE: dict[str, str] = {
+    "LAUNCH_CONFIRM": "STOCK_D0_LAUNCH_CONFIRM",
+    "RECOVERY_TURN": "STOCK_D0_RECOVERY_TURN",
+    "STRONG_PULLBACK": "STOCK_D0_STRONG_PULLBACK",
+    "TREND_CONTINUE": "STOCK_D0_TREND_CONTINUE",
+}
+
+
+def _applicable_stock_cohort_rules_by_session(
+    *,
+    kind: str,
+    scenario: str | None,
+    birth_session: date,
+    active_span: Sequence[date],
+) -> dict[date, tuple[str, ...]]:
+    """返回单个 STOCK Episode 在其活跃期内每个交易日实际适用的正式 Cohort 观察规则集合。"""
+    if kind == "CORE" or (kind != "FORMAL" and scenario == "CORE_EARLY"):
+        daily_rules: tuple[str, ...] = ("STOCK_WARM",)
+        birth_extra: tuple[str, ...] = ()
+    else:
+        daily_rules = ("STOCK_WARM", "STOCK_CONFIRMED")
+        mapped_rule = (
+            _SCENARIO_TO_COHORT_RULE.get(str(scenario))
+            if scenario is not None
+            else None
+        )
+        birth_extra = (
+            (mapped_rule,)
+            if mapped_rule is not None
+            else tuple(_SCENARIO_TO_COHORT_RULE.values())
+        )
+    by_day: dict[date, tuple[str, ...]] = {}
+    for d in active_span:
+        if d == birth_session and birth_extra:
+            by_day[d] = tuple(dict.fromkeys((*daily_rules, *birth_extra)))
+        else:
+            by_day[d] = daily_rules
+    return by_day
+
+
+def _evaluate_no_observation_followup_complete(
+    *,
+    prior_st: State,
+    birth_session: date | None,
+    sessions: Sequence[date],
+    rule_status_by_day_rule: Mapping[tuple[date, str], tuple[str, str | None]],
+) -> FieldValue:
+    """在确认无已登记观察记录时，按现役正式 Cohort 规则完成性判断是否允许关闭 FOLLOWUP。
+
+    严格区分：
+    - 尚未退出（exit_ordinal is None）-> FieldValue(False)；
+    - 活跃期内全部适用观察规则均为 AVAILABLE 且确无观察（含已完成零观察与真实已算合法 UNKNOWN）-> FieldValue(True)；
+    - 存在适用观察规则为 INCOMPLETE（计算失败/缺表/行数不匹配）-> unknown('FOLLOWUP_COHORT_RULE_INCOMPLETE')；
+    - 存在适用观察规则为 NOT_COMPUTED（未计算/仅完成无关规则）-> unknown('FOLLOWUP_COHORT_RULE_NOT_COMPUTED')。
+    """
+    b_ord = prior_st.birth_ordinal
+    b_sess = birth_session
+    if b_sess is None and b_ord is not None and 0 <= b_ord < len(sessions):
+        b_sess = sessions[b_ord]
+    if b_ord is None or b_sess is None:
+        return unknown("FOLLOWUP_BIRTH_SESSION_UNKNOWN")
+    if prior_st.exit_ordinal is None:
+        return FieldValue(False)
+    exit_ord = int(prior_st.exit_ordinal)
+    if not (0 <= b_ord <= exit_ord < len(sessions)):
+        return unknown("FOLLOWUP_EXIT_ORDINAL_INVALID")
+    active_span = sessions[b_ord : exit_ord + 1]
+    required_by_day = _applicable_stock_cohort_rules_by_session(
+        kind=prior_st.kind,
+        scenario=prior_st.scenario,
+        birth_session=b_sess,
+        active_span=active_span,
+    )
+    has_incomplete = False
+    has_not_computed = False
+    has_other_unavailable = False
+    for d, req_rules in required_by_day.items():
+        for rule_id in req_rules:
+            st, _reason = rule_status_by_day_rule.get(
+                (d, rule_id), ("NOT_COMPUTED", "FORMAL_COHORT_NOT_COMPUTED")
+            )
+            if st == "AVAILABLE":
+                continue
+            if st == "INCOMPLETE":
+                has_incomplete = True
+            elif st == "NOT_COMPUTED":
+                has_not_computed = True
+            else:
+                has_other_unavailable = True
+    if has_incomplete:
+        return unknown("FOLLOWUP_COHORT_RULE_INCOMPLETE")
+    if has_not_computed:
+        return unknown("FOLLOWUP_COHORT_RULE_NOT_COMPUTED")
+    if has_other_unavailable:
+        return unknown("FOLLOWUP_COHORT_RULE_STATUS_UNKNOWN")
+    return FieldValue(True)
+
+
 def run_r04_d2_and_downstream_day(
     config: Mapping[str, Any],
     *,
@@ -1600,7 +1698,9 @@ def run_r04_d2_and_downstream_day(
         obs_bench_done_horizons: dict[int, set[int]] = {}
         obs_m5_done_horizons: dict[int, set[int]] = {}
         obs_struct_done_horizons: dict[int, set[int]] = {}
-        cohort_completed_sessions: set[date] = set()
+        cohort_rule_status_by_day_rule: dict[
+            tuple[date, str], tuple[str, str | None]
+        ] = {}
         if prior_ep_ids:
             cursor.execute(
                 """
@@ -1684,19 +1784,45 @@ def run_r04_d2_and_downstream_day(
                         obs_struct_done_horizons.setdefault(int(obs_id), set()).add(
                             int(h_val)
                         )
-            cursor.execute(
-                """
-                SELECT DISTINCT target_session
-                FROM stock.data_job_progress
-                WHERE business_table = 'stock.formal_research_observations'
-                  AND status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
-                  AND target_session <= %s
-                """,
-                (target_session,),
+            from stock_a.storage.postgres.formal_cohort import (
+                read_formal_cohort_rule_completion_statuses_in_cursor,
             )
-            cohort_completed_sessions = {
-                row[0] for row in cursor.fetchall() if isinstance(row[0], date)
-            }
+
+            needed_rules_by_day: dict[date, set[str]] = {}
+            for sts in prior_states_by_symbol.values():
+                for prior_st in sts:
+                    ep_id = prior_st.episode_id
+                    if not ep_id or obs_by_episode.get(ep_id):
+                        continue
+                    if prior_st.exit_ordinal is None or prior_st.birth_ordinal is None:
+                        continue
+                    b_ord = int(prior_st.birth_ordinal)
+                    e_ord = int(prior_st.exit_ordinal)
+                    if not (0 <= b_ord <= e_ord < len(sessions)):
+                        continue
+                    b_sess = prior_episode_birth_session.get(ep_id, sessions[b_ord])
+                    req_by_day = _applicable_stock_cohort_rules_by_session(
+                        kind=prior_st.kind,
+                        scenario=prior_st.scenario,
+                        birth_session=b_sess,
+                        active_span=sessions[b_ord : e_ord + 1],
+                    )
+                    for req_day, req_rules in req_by_day.items():
+                        if req_day <= target_session:
+                            needed_rules_by_day.setdefault(req_day, set()).update(
+                                req_rules
+                            )
+            for req_day, req_rules_set in sorted(needed_rules_by_day.items()):
+                day_rule_statuses = (
+                    read_formal_cohort_rule_completion_statuses_in_cursor(
+                        cursor,
+                        target_session=req_day,
+                        rule_ids=sorted(req_rules_set),
+                        time_lane="H",
+                    )
+                )
+                for rule_id, st_pair in day_rule_statuses.items():
+                    cohort_rule_status_by_day_rule[(req_day, rule_id)] = st_pair
 
     # 3. 逐股生产 PB/CONTINUE 与推进 D2 生命周期
     episodes_to_upsert: list[dict[str, Any]] = []
@@ -2329,36 +2455,14 @@ def run_r04_d2_and_downstream_day(
                             "FOLLOWUP_OBSERVATION_RESULTS_NOT_COMPLETE"
                         )
             else:
-                b_ord = prior_st.birth_ordinal
-                b_sess = prior_episode_birth_session.get(
-                    ep_id,
-                    sessions[b_ord]
-                    if b_ord is not None and 0 <= b_ord < len(sessions)
-                    else None,
-                )
-                if b_ord is None or b_sess is None:
-                    followup_complete_by_episode[ep_id] = unknown(
-                        "FOLLOWUP_BIRTH_SESSION_UNKNOWN"
+                followup_complete_by_episode[ep_id] = (
+                    _evaluate_no_observation_followup_complete(
+                        prior_st=prior_st,
+                        birth_session=prior_episode_birth_session.get(ep_id),
+                        sessions=sessions,
+                        rule_status_by_day_rule=cohort_rule_status_by_day_rule,
                     )
-                elif prior_st.exit_ordinal is None:
-                    # 尚未在前一日退出：当日若退出，当日 FORMAL_COHORT 尚未运行，先留在 FOLLOWUP
-                    followup_complete_by_episode[ep_id] = FieldValue(False)
-                else:
-                    exit_ord = int(prior_st.exit_ordinal)
-                    if not (0 <= b_ord <= exit_ord < len(sessions)):
-                        followup_complete_by_episode[ep_id] = unknown(
-                            "FOLLOWUP_EXIT_ORDINAL_INVALID"
-                        )
-                    else:
-                        active_span = sessions[b_ord : exit_ord + 1]
-                        if all(d in cohort_completed_sessions for d in active_span):
-                            # 已证实该已退出 episode 在其全部活跃日 FORMAL_COHORT 已完成且确无任何已登记观察，
-                            # 按 §10.2 真实不适用结束，不强造 20 日等待也不拿 source_forward_path_facts 冒充
-                            followup_complete_by_episode[ep_id] = FieldValue(True)
-                        else:
-                            followup_complete_by_episode[ep_id] = unknown(
-                                "FOLLOWUP_COHORT_SCOPE_NOT_COMPUTED"
-                            )
+                )
 
         d2_inp = D2DayInputs(
             entity_id=sym,

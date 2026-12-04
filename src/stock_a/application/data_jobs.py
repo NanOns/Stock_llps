@@ -417,6 +417,274 @@ _STAGE_TABLES = {
     "OBSERVATION_SEGMENTS": ("stock.source_research_observation_segment_days",),
     "RPS_PULSE_GROUPS": ("stock.source_rps_pulse_t0_change_facts",),
 }
+_R03_TABLE_BY_MODULE: dict[str, str] = {
+    "R03_SECTOR_NATIVE": "stock.r03_sector_native_day_facts",
+    "R03_SECTOR_ROTATION": "stock.r03_sector_rotation_board_day_facts",
+    "R03_SECTOR_OVERLAP": "stock.r03_sector_overlap_clusters",
+    "R03_SECTOR_LOO": "stock.r03_sector_loo_support_facts",
+}
+_DYNAMIC_RECOMPUTE_TABLE_TO_STAGE_MOD: dict[str, tuple[str, str, str]] = {
+    "stock.source_price_limit_day_facts": (
+        "PRICE_LIMITS",
+        "PRICE_LIMITS",
+        "BASE",
+    ),
+    "stock.source_limit_up_streak_day_facts": (
+        "LIMIT_UP_LADDER",
+        "LIMIT_UP_LADDER",
+        "BASE",
+    ),
+    "stock.source_symbol_price_profiles": (
+        "CORE_PROFILE",
+        "CORE_PROFILE",
+        "BASE",
+    ),
+    "stock.source_cross_section_day_facts": (
+        "CROSS_SECTION",
+        "CROSS_SECTION",
+        "BASE",
+    ),
+    "stock.source_cross_section_endpoints": (
+        "CROSS_SECTION",
+        "CROSS_SECTION",
+        "BASE",
+    ),
+    "stock.source_market_breadth_days": (
+        "MARKET_BREADTH",
+        "MARKET_BREADTH",
+        "BASE",
+    ),
+    "stock.source_market_breadth_symbols": (
+        "MARKET_BREADTH",
+        "MARKET_BREADTH",
+        "BASE",
+    ),
+    "stock.source_market_breadth_change_days": (
+        "MARKET_BREADTH",
+        "MARKET_BREADTH",
+        "BASE",
+    ),
+    "stock.r03_formal_market_breadth_facts": (
+        "MARKET_BREADTH",
+        "MARKET_BREADTH",
+        "BASE",
+    ),
+    "stock.source_market_participation_days": (
+        "MARKET_PARTICIPATION",
+        "MARKET_PARTICIPATION",
+        "BASE",
+    ),
+    "stock.source_market_participation_unknown_reasons": (
+        "MARKET_PARTICIPATION",
+        "MARKET_PARTICIPATION",
+        "BASE",
+    ),
+    "stock.source_market_environment_day_facts": (
+        "MARKET_INDICES_ENV",
+        "MARKET_INDICES_ENV",
+        "BASE",
+    ),
+    "stock.source_d0_scenario_day_facts": (
+        "STATIC_RESEARCH",
+        "D0",
+        "RESEARCH",
+    ),
+    "stock.source_pool_seed_day_facts": (
+        "STATIC_RESEARCH",
+        "D0",
+        "RESEARCH",
+    ),
+    "stock.source_d0_launch_day_facts": (
+        "D0_D1",
+        "D0",
+        "RESEARCH",
+    ),
+    "stock.source_research_enrollments": (
+        "D0_D1",
+        "D0",
+        "RESEARCH",
+    ),
+    "stock.source_d1_structure_day_facts": (
+        "D0_D1",
+        "D1",
+        "RESEARCH",
+    ),
+    "stock.source_d1_material_anchor_day_facts": (
+        "D0_D1",
+        "D1",
+        "RESEARCH",
+    ),
+    "stock.source_d1_anchor_day_observations": (
+        "D0_D1",
+        "D1",
+        "RESEARCH",
+    ),
+    "stock.source_d0_formal_admission_day_facts": (
+        "FOCUS_FORMAL",
+        "FOCUS_FORMAL",
+        "RESEARCH",
+    ),
+    "stock.source_rule_evaluations": (
+        "FOCUS_RESEARCH_CONTEXT",
+        "FOCUS_FORMAL",
+        "RESEARCH",
+    ),
+    "stock.source_t0_early_observation_facts": (
+        "FOCUS_RESEARCH_CONTEXT",
+        "FOCUS_FORMAL",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_native_day_facts": (
+        "R03_SECTOR_NATIVE",
+        "R03_SECTOR_NATIVE",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_rotation_board_day_facts": (
+        "R03_SECTOR_ROTATION",
+        "R03_SECTOR_ROTATION",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_rotation_day_states": (
+        "R03_SECTOR_ROTATION",
+        "R03_SECTOR_ROTATION",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_rotation_basket_members": (
+        "R03_SECTOR_ROTATION",
+        "R03_SECTOR_ROTATION",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_rotation_episodes": (
+        "R03_SECTOR_ROTATION",
+        "R03_SECTOR_ROTATION",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_overlap_clusters": (
+        "R03_SECTOR_OVERLAP",
+        "R03_SECTOR_OVERLAP",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_overlap_board_facts": (
+        "R03_SECTOR_OVERLAP",
+        "R03_SECTOR_OVERLAP",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_overlap_pair_facts": (
+        "R03_SECTOR_OVERLAP",
+        "R03_SECTOR_OVERLAP",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_loo_support_facts": (
+        "R03_SECTOR_LOO",
+        "R03_SECTOR_LOO",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_loo_candidate_facts": (
+        "R03_SECTOR_LOO",
+        "R03_SECTOR_LOO",
+        "RESEARCH",
+    ),
+    "stock.d2_episode_day_states": (
+        "D2_LIFECYCLE",
+        "D2_LIFECYCLE",
+        "RESEARCH",
+    ),
+    "stock.d2_primary_episode_day_facts": (
+        "D2_LIFECYCLE",
+        "D2_LIFECYCLE",
+        "RESEARCH",
+    ),
+    "stock.stock_risk_day_facts": (
+        "D2_LIFECYCLE",
+        "D2_LIFECYCLE",
+        "RESEARCH",
+    ),
+    "stock.stock_priority_day_facts": (
+        "D2_LIFECYCLE",
+        "D2_LIFECYCLE",
+        "RESEARCH",
+    ),
+    "stock.stock_radar_day_events": (
+        "D2_LIFECYCLE",
+        "D2_LIFECYCLE",
+        "RESEARCH",
+    ),
+    "stock.stock_near_miss_day_facts": (
+        "D2_LIFECYCLE",
+        "D2_LIFECYCLE",
+        "RESEARCH",
+    ),
+    "stock.d0_parent_scenario_detail_facts": (
+        "D2_LIFECYCLE",
+        "D2_LIFECYCLE",
+        "RESEARCH",
+    ),
+    "stock.formal_focus_episode_day_facts": (
+        "FORMAL_FOCUS",
+        "FORMAL_FOCUS",
+        "RESEARCH",
+    ),
+    "stock.source_forward_path_facts": (
+        "FORWARD_PATH",
+        "FORWARD_PATH",
+        "RESEARCH",
+    ),
+    "stock.source_cohort_group_stats": (
+        "COHORT_STATS",
+        "COHORT_STATS",
+        "RESEARCH",
+    ),
+    "stock.source_rps_pulse_t0_change_facts": (
+        "RPS_PULSE_GROUPS",
+        "RPS_PULSE_GROUPS",
+        "RESEARCH",
+    ),
+    "stock.formal_cohort_evaluations": (
+        "FORMAL_COHORT",
+        "FORMAL_COHORT",
+        "RESEARCH",
+    ),
+    "stock.formal_cohort_event_subrows": (
+        "FORMAL_COHORT",
+        "FORMAL_COHORT",
+        "RESEARCH",
+    ),
+    "stock.formal_research_observations": (
+        "FORMAL_COHORT",
+        "FORMAL_COHORT",
+        "RESEARCH",
+    ),
+    "stock.formal_forward_benchmark_members": (
+        "FORMAL_BENCHMARK_M5",
+        "FORMAL_BENCHMARK_M5",
+        "RESEARCH",
+    ),
+    "stock.formal_forward_target_outcomes": (
+        "FORMAL_BENCHMARK_M5",
+        "FORMAL_BENCHMARK_M5",
+        "RESEARCH",
+    ),
+    "stock.formal_forward_benchmarks": (
+        "FORMAL_BENCHMARK_M5",
+        "FORMAL_BENCHMARK_M5",
+        "RESEARCH",
+    ),
+    "stock.formal_m5_matched_controls": (
+        "FORMAL_BENCHMARK_M5",
+        "FORMAL_BENCHMARK_M5",
+        "RESEARCH",
+    ),
+    "stock.formal_m5_control_outcomes": (
+        "FORMAL_BENCHMARK_M5",
+        "FORMAL_BENCHMARK_M5",
+        "RESEARCH",
+    ),
+    "stock.formal_structure_first_events": (
+        "FORMAL_STRUCTURE_EVENTS",
+        "FORMAL_STRUCTURE_EVENTS",
+        "RESEARCH",
+    ),
+}
 
 
 def _validated_baostock_symbol(value: Any, *, label: str) -> str:
@@ -1265,6 +1533,249 @@ def _unit(
             "price_coordinates": list(price_coordinates or ()),
         }
     )
+
+
+def _append_formal_cohort_rule_units(
+    units: list[dict[str, Any]],
+    *,
+    target_session: date,
+    rule_id: str,
+    tables: Sequence[str] | None = None,
+    status: str = "NOT_STARTED",
+) -> list[dict[str, Any]]:
+    """正常计划与动态补算共享的 FORMAL_COHORT 规则单元构造函数（统一业务键与字段）。"""
+    created: list[dict[str, Any]] = []
+    for tbl in tables or _STAGE_TABLES["FORMAL_COHORT"]:
+        _unit(
+            units,
+            stage="FORMAL_COHORT",
+            target_session=target_session,
+            business_table=tbl,
+            status=status,
+        )
+        rule_unit = units[-1]
+        rule_unit["stage_code"] = f"FORMAL_COHORT:{rule_id}"
+        rule_unit["formal_cohort_rule_id"] = rule_id
+        created.append(rule_unit)
+    return created
+
+
+def _dynamic_recompute_progress_tables(
+    stage_code: str,
+    module_code: str,
+) -> tuple[str, ...]:
+    """返回与正常计划及执行器一致的标准进度业务表清单（不混入无进度子表或跨模块表）。"""
+    if stage_code == "D0_D1":
+        if module_code == "D0":
+            return (
+                "stock.source_d0_launch_day_facts",
+                "stock.source_research_enrollments",
+            )
+        if module_code == "D1":
+            return (
+                "stock.source_d1_structure_day_facts",
+                "stock.source_d1_material_anchor_day_facts",
+            )
+    if stage_code == "MARKET_INDICES_ENV":
+        return ("stock.source_market_environment_day_facts",)
+    if stage_code in _R03_TABLE_BY_MODULE:
+        return (_R03_TABLE_BY_MODULE[stage_code],)
+    return tuple(_STAGE_TABLES.get(stage_code, ()))
+
+
+def _apply_dynamic_recompute_units_to_plan(
+    plan: dict[str, Any],
+    *,
+    recompute_sessions_by_table: Mapping[str, Sequence[str]],
+    base_modules: set[str],
+    research_modules: set[str],
+    cohort_rule_ids_by_session: Mapping[str, Sequence[str]] | None = None,
+) -> tuple[list[dict[str, Any]], list[date], dict[tuple[str, str, str], set[str]]]:
+    """将价格变化/换基失效返回的表级重算日期按现役正常计划契约合并到 plan['stage_units']。
+
+    - 复用正常 FORMAL_COHORT:{rule_id} + formal_cohort_rule_id 构造契约，正确复位已有 NO_CHANGE/完成任务并补充新任务；
+    - 复用正常 R03/D0_D1/MARKET_INDICES_ENV 等标准业务表映射，同一模块同一业务日多个子表失效仅登记一次；
+    - 返回 (需注册或复位的 PG 进度单元列表, 全部动态重算日期列表, 按 (stage_code, mod_code, layer) 归并的重算日期)。
+    """
+    from stock_a.storage.postgres.formal_cohort import ALL_FORMAL_COHORT_RULES
+
+    stage_units_list = list(plan.get("stage_units", ()))
+
+    def _unit_session_date(value: Any) -> date | None:
+        if isinstance(value, date):
+            return value
+        if isinstance(value, str) and value:
+            return date.fromisoformat(value)
+        return None
+
+    unit_index_by_key: dict[tuple[str, date, str], int] = {
+        (
+            str(u["stage_code"]),
+            sess_d,
+            str(u["business_table"]),
+        ): idx
+        for idx, u in enumerate(stage_units_list)
+        if isinstance(u, Mapping)
+        and (sess_d := _unit_session_date(u.get("target_session"))) is not None
+    }
+    mod_out_map = dict(plan.get("module_output_sessions") or {})
+    dyn_units_to_register: list[dict[str, Any]] = []
+    extra_days_by_stage_mod: dict[tuple[str, str, str], set[str]] = {}
+    for tbl_name, day_isos in recompute_sessions_by_table.items():
+        mapping_entry = _DYNAMIC_RECOMPUTE_TABLE_TO_STAGE_MOD.get(tbl_name)
+        if mapping_entry is None:
+            continue
+        extra_days_by_stage_mod.setdefault(mapping_entry, set()).update(
+            str(d) for d in day_isos
+        )
+
+    plan_cohort_rules_raw = plan.get("formal_cohort_rule_ids")
+    default_cohort_rules = tuple(
+        sorted(
+            {
+                str(r)
+                for r in (
+                    plan_cohort_rules_raw
+                    if isinstance(plan_cohort_rules_raw, Sequence)
+                    and not isinstance(plan_cohort_rules_raw, (str, bytes))
+                    and plan_cohort_rules_raw
+                    else ALL_FORMAL_COHORT_RULES
+                )
+                if str(r) in ALL_FORMAL_COHORT_RULES
+            }
+        )
+    )
+
+    for (
+        st_code,
+        mod_code,
+        mod_layer,
+    ), d_isos in extra_days_by_stage_mod.items():
+        if not d_isos:
+            continue
+        if mod_layer == "BASE":
+            base_modules.add(mod_code)
+        else:
+            research_modules.add(mod_code)
+        merged_mod_days = sorted(set(mod_out_map.get(mod_code, ())) | d_isos)
+        mod_out_map[mod_code] = merged_mod_days
+        if mod_code == "CORE_PROFILE":
+            plan["profile_output_sessions"] = sorted(
+                set(plan.get("profile_output_sessions", ())) | d_isos
+            )
+        elif mod_code == "D0":
+            plan["d0_output_sessions"] = sorted(
+                set(plan.get("d0_output_sessions", ())) | d_isos
+            )
+        elif mod_code == "D1":
+            plan["d1_output_sessions"] = sorted(
+                set(plan.get("d1_output_sessions", ())) | d_isos
+            )
+
+        if st_code == "FORMAL_COHORT":
+            cohort_tables = _STAGE_TABLES["FORMAL_COHORT"]
+            for d_iso in sorted(d_isos):
+                d_obj = date.fromisoformat(d_iso)
+                override_rules = (
+                    cohort_rule_ids_by_session.get(d_iso)
+                    if isinstance(cohort_rule_ids_by_session, Mapping)
+                    else None
+                )
+                if override_rules:
+                    rules_for_day = tuple(
+                        sorted(
+                            {
+                                str(r)
+                                for r in override_rules
+                                if str(r) in ALL_FORMAL_COHORT_RULES
+                            }
+                        )
+                    )
+                else:
+                    existing_day_rules = {
+                        str(
+                            u.get("formal_cohort_rule_id")
+                            or str(u.get("stage_code", "")).removeprefix(
+                                "FORMAL_COHORT:"
+                            )
+                        )
+                        for u in stage_units_list
+                        if isinstance(u, Mapping)
+                        and _unit_session_date(u.get("target_session")) == d_obj
+                        and str(u.get("stage_code", "")).startswith("FORMAL_COHORT:")
+                    }
+                    rules_for_day = tuple(
+                        sorted(
+                            (set(default_cohort_rules) | existing_day_rules)
+                            & set(ALL_FORMAL_COHORT_RULES)
+                        )
+                    )
+                for rule_id in rules_for_day:
+                    rule_stage_code = f"FORMAL_COHORT:{rule_id}"
+                    for b_tbl in cohort_tables:
+                        uk = (rule_stage_code, d_obj, b_tbl)
+                        if uk in unit_index_by_key:
+                            idx = unit_index_by_key[uk]
+                            existing_u = dict(stage_units_list[idx])
+                            existing_u["formal_cohort_rule_id"] = rule_id
+                            if existing_u.get("status") != "NOT_STARTED":
+                                existing_u["status"] = "NOT_STARTED"
+                                existing_u["error_code"] = None
+                                existing_u["error_message"] = None
+                                stage_units_list[idx] = existing_u
+                                dyn_units_to_register.append(existing_u)
+                            else:
+                                stage_units_list[idx] = existing_u
+                        else:
+                            created_units = _append_formal_cohort_rule_units(
+                                stage_units_list,
+                                target_session=d_obj,
+                                rule_id=rule_id,
+                                tables=(b_tbl,),
+                                status="NOT_STARTED",
+                            )
+                            new_u = created_units[0]
+                            unit_index_by_key[uk] = len(stage_units_list) - 1
+                            dyn_units_to_register.append(new_u)
+            continue
+
+        tables_for_stage = _dynamic_recompute_progress_tables(st_code, mod_code)
+        for d_iso in sorted(d_isos):
+            d_obj = date.fromisoformat(d_iso)
+            for b_tbl in tables_for_stage:
+                uk = (st_code, d_obj, b_tbl)
+                if uk in unit_index_by_key:
+                    idx = unit_index_by_key[uk]
+                    existing_u = dict(stage_units_list[idx])
+                    if existing_u.get("status") != "NOT_STARTED":
+                        existing_u["status"] = "NOT_STARTED"
+                        existing_u["error_code"] = None
+                        existing_u["error_message"] = None
+                        stage_units_list[idx] = existing_u
+                        dyn_units_to_register.append(existing_u)
+                else:
+                    _unit(
+                        stage_units_list,
+                        stage=st_code,
+                        target_session=d_obj,
+                        business_table=b_tbl,
+                        status="NOT_STARTED",
+                    )
+                    new_u = stage_units_list[-1]
+                    unit_index_by_key[uk] = len(stage_units_list) - 1
+                    dyn_units_to_register.append(new_u)
+
+    plan["module_output_sessions"] = mod_out_map
+    plan["stage_units"] = stage_units_list
+    plan["planned_unit_count"] = len(stage_units_list)
+    all_dyn_days = sorted(
+        {
+            date.fromisoformat(d_iso)
+            for d_set in extra_days_by_stage_mod.values()
+            for d_iso in d_set
+        }
+    )
+    return dyn_units_to_register, all_dyn_days, extra_days_by_stage_mod
 
 
 def _price_coordinate_versions(
@@ -5015,12 +5526,6 @@ class DataJobCoordinator:
                         "message": "行业与GN概念来源快照对不可用。",
                     }
                 )
-        _R03_TABLE_BY_MODULE = {
-            "R03_SECTOR_NATIVE": "stock.r03_sector_native_day_facts",
-            "R03_SECTOR_ROTATION": "stock.r03_sector_rotation_board_day_facts",
-            "R03_SECTOR_OVERLAP": "stock.r03_sector_overlap_clusters",
-            "R03_SECTOR_LOO": "stock.r03_sector_loo_support_facts",
-        }
         _r03_watermarks = (
             data_job_pg.read_module_completion_watermarks(
                 self.config, cutoff=date.fromisoformat(plan["research_cutoff"])
@@ -5512,17 +6017,13 @@ class DataJobCoordinator:
                         if rule_status == "NOT_STARTED":
                             cohort_rule_needs_run.add(rule_id)
                             cohort_planned_run_sessions.add(day_text)
-                        for r05_tbl in r05_tables:
-                            _unit(
-                                plan["stage_units"],
-                                stage=r05_mod,
-                                target_session=day,
-                                business_table=r05_tbl,
-                                status=rule_status,
-                            )
-                            rule_unit = plan["stage_units"][-1]
-                            rule_unit["stage_code"] = f"FORMAL_COHORT:{rule_id}"
-                            rule_unit["formal_cohort_rule_id"] = rule_id
+                        _append_formal_cohort_rule_units(
+                            plan["stage_units"],
+                            target_session=day,
+                            rule_id=rule_id,
+                            tables=r05_tables,
+                            status=rule_status,
+                        )
                 continue
             maturity_scope_available = (
                 r05_mod not in {"FORMAL_BENCHMARK_M5", "FORMAL_STRUCTURE_EVENTS"}
@@ -11217,6 +11718,16 @@ def _execute_shared_production_chain_impl(
         from stock_a.storage.postgres import source_raw as _sr_inv
 
         versions_arg = [{"target_session": from_session, "version_key": {}}]
+        raw_preserve_before = plan.get("_ex_dividend_preserve_frozen_t0_before")
+        preserve_before_arg = (
+            raw_preserve_before
+            if isinstance(raw_preserve_before, date)
+            else (
+                date.fromisoformat(raw_preserve_before)
+                if isinstance(raw_preserve_before, str) and raw_preserve_before
+                else None
+            )
+        )
         with _sr_inv._transaction(config, write=True, statement_timeout_ms=10000) as (
             _c,
             _cur,
@@ -11227,6 +11738,7 @@ def _execute_shared_production_chain_impl(
                 module_code=upstream_module,
                 versions=versions_arg,
                 cutoff=cutoff,
+                preserve_frozen_t0_before=preserve_before_arg,
             )
             if not (
                 r03_plan["sector_sessions"]
@@ -11242,6 +11754,7 @@ def _execute_shared_production_chain_impl(
                     current_job_id=job_id,
                     error_code="UPSTREAM_RECOMPUTED",
                     error_message="上游输入已修订重算，R03后继需按依赖重算。",
+                    preserve_frozen_t0_before=preserve_before_arg,
                 )
             )
             for inv_jid in {r[0] for r in inv_rows}:
@@ -11609,6 +12122,10 @@ def _execute_shared_production_chain_impl(
                             else None
                         )
                     )
+                    if preserve_before is not None:
+                        plan["_ex_dividend_preserve_frozen_t0_before"] = (
+                            preserve_before.isoformat()
+                        )
                     if affected_dates:
                         ex_inv_report = (
                             data_job_pg.invalidate_derived_for_raw_price_changes(
@@ -11626,318 +12143,24 @@ def _execute_shared_production_chain_impl(
                             "recompute_sessions_by_table"
                         )
                         if isinstance(recompute_by_tbl, Mapping) and recompute_by_tbl:
-                            _table_to_stage_mod: dict[str, tuple[str, str, str]] = {
-                                "stock.source_symbol_price_profiles": (
-                                    "CORE_PROFILE",
-                                    "CORE_PROFILE",
-                                    "BASE",
-                                ),
-                                "stock.source_cross_section_day_facts": (
-                                    "CROSS_SECTION",
-                                    "CROSS_SECTION",
-                                    "BASE",
-                                ),
-                                "stock.source_cross_section_endpoints": (
-                                    "CROSS_SECTION",
-                                    "CROSS_SECTION",
-                                    "BASE",
-                                ),
-                                "stock.source_market_breadth_days": (
-                                    "MARKET_BREADTH",
-                                    "MARKET_BREADTH",
-                                    "BASE",
-                                ),
-                                "stock.source_market_breadth_symbols": (
-                                    "MARKET_BREADTH",
-                                    "MARKET_BREADTH",
-                                    "BASE",
-                                ),
-                                "stock.source_market_breadth_change_days": (
-                                    "MARKET_BREADTH",
-                                    "MARKET_BREADTH",
-                                    "BASE",
-                                ),
-                                "stock.r03_formal_market_breadth_facts": (
-                                    "MARKET_BREADTH",
-                                    "MARKET_BREADTH",
-                                    "BASE",
-                                ),
-                                "stock.source_market_participation_days": (
-                                    "MARKET_PARTICIPATION",
-                                    "MARKET_PARTICIPATION",
-                                    "BASE",
-                                ),
-                                "stock.source_market_environment_day_facts": (
-                                    "MARKET_INDICES_ENV",
-                                    "MARKET_INDICES_ENV",
-                                    "BASE",
-                                ),
-                                "stock.source_d0_scenario_day_facts": (
-                                    "STATIC_RESEARCH",
-                                    "D0",
-                                    "RESEARCH",
-                                ),
-                                "stock.source_pool_seed_day_facts": (
-                                    "STATIC_RESEARCH",
-                                    "D0",
-                                    "RESEARCH",
-                                ),
-                                "stock.source_d0_launch_day_facts": (
-                                    "D0_D1",
-                                    "D0",
-                                    "RESEARCH",
-                                ),
-                                "stock.source_d1_structure_day_facts": (
-                                    "D0_D1",
-                                    "D1",
-                                    "RESEARCH",
-                                ),
-                                "stock.source_d1_material_anchor_day_facts": (
-                                    "D0_D1",
-                                    "D1",
-                                    "RESEARCH",
-                                ),
-                                "stock.source_d1_anchor_day_observations": (
-                                    "D0_D1",
-                                    "D1",
-                                    "RESEARCH",
-                                ),
-                                "stock.source_research_enrollments": (
-                                    "D0_D1",
-                                    "D0",
-                                    "RESEARCH",
-                                ),
-                                "stock.source_d0_formal_admission_day_facts": (
-                                    "FOCUS_FORMAL",
-                                    "FOCUS_FORMAL",
-                                    "RESEARCH",
-                                ),
-                                "stock.r03_sector_native_day_facts": (
-                                    "R03_SECTOR_NATIVE",
-                                    "R03_SECTOR_NATIVE",
-                                    "RESEARCH",
-                                ),
-                                "stock.r03_sector_rotation_episodes": (
-                                    "R03_SECTOR_ROTATION",
-                                    "R03_SECTOR_ROTATION",
-                                    "RESEARCH",
-                                ),
-                                "stock.r03_sector_overlap_day_facts": (
-                                    "R03_SECTOR_OVERLAP",
-                                    "R03_SECTOR_OVERLAP",
-                                    "RESEARCH",
-                                ),
-                                "stock.r03_sector_loo_support_facts": (
-                                    "R03_SECTOR_LOO",
-                                    "R03_SECTOR_LOO",
-                                    "RESEARCH",
-                                ),
-                                "stock.d2_episode_day_states": (
-                                    "D2_LIFECYCLE",
-                                    "D2_LIFECYCLE",
-                                    "RESEARCH",
-                                ),
-                                "stock.d2_primary_episode_day_facts": (
-                                    "D2_LIFECYCLE",
-                                    "D2_LIFECYCLE",
-                                    "RESEARCH",
-                                ),
-                                "stock.stock_risk_day_facts": (
-                                    "D2_LIFECYCLE",
-                                    "D2_LIFECYCLE",
-                                    "RESEARCH",
-                                ),
-                                "stock.stock_priority_day_facts": (
-                                    "D2_LIFECYCLE",
-                                    "D2_LIFECYCLE",
-                                    "RESEARCH",
-                                ),
-                                "stock.stock_radar_day_events": (
-                                    "D2_LIFECYCLE",
-                                    "D2_LIFECYCLE",
-                                    "RESEARCH",
-                                ),
-                                "stock.stock_near_miss_day_facts": (
-                                    "D2_LIFECYCLE",
-                                    "D2_LIFECYCLE",
-                                    "RESEARCH",
-                                ),
-                                "stock.formal_focus_episode_day_facts": (
-                                    "FORMAL_FOCUS",
-                                    "FORMAL_FOCUS",
-                                    "RESEARCH",
-                                ),
-                                "stock.source_forward_path_facts": (
-                                    "FORWARD_PATH",
-                                    "FORWARD_PATH",
-                                    "RESEARCH",
-                                ),
-                                "stock.formal_cohort_evaluations": (
-                                    "FORMAL_COHORT",
-                                    "FORMAL_COHORT",
-                                    "RESEARCH",
-                                ),
-                                "stock.formal_cohort_event_subrows": (
-                                    "FORMAL_COHORT",
-                                    "FORMAL_COHORT",
-                                    "RESEARCH",
-                                ),
-                                "stock.formal_research_observations": (
-                                    "FORMAL_COHORT",
-                                    "FORMAL_COHORT",
-                                    "RESEARCH",
-                                ),
-                                "stock.formal_forward_benchmark_members": (
-                                    "FORMAL_BENCHMARK_M5",
-                                    "FORMAL_BENCHMARK_M5",
-                                    "RESEARCH",
-                                ),
-                                "stock.formal_forward_target_outcomes": (
-                                    "FORMAL_BENCHMARK_M5",
-                                    "FORMAL_BENCHMARK_M5",
-                                    "RESEARCH",
-                                ),
-                                "stock.formal_forward_benchmarks": (
-                                    "FORMAL_BENCHMARK_M5",
-                                    "FORMAL_BENCHMARK_M5",
-                                    "RESEARCH",
-                                ),
-                                "stock.formal_m5_matched_controls": (
-                                    "FORMAL_BENCHMARK_M5",
-                                    "FORMAL_BENCHMARK_M5",
-                                    "RESEARCH",
-                                ),
-                                "stock.formal_m5_control_outcomes": (
-                                    "FORMAL_BENCHMARK_M5",
-                                    "FORMAL_BENCHMARK_M5",
-                                    "RESEARCH",
-                                ),
-                                "stock.formal_structure_first_events": (
-                                    "FORMAL_STRUCTURE_EVENTS",
-                                    "FORMAL_STRUCTURE_EVENTS",
-                                    "RESEARCH",
-                                ),
-                            }
-                            _r03_stage_tables = {
-                                "R03_SECTOR_NATIVE": (
-                                    "stock.r03_sector_native_day_facts",
-                                ),
-                                "R03_SECTOR_ROTATION": (
-                                    "stock.r03_sector_rotation_episodes",
-                                ),
-                                "R03_SECTOR_OVERLAP": (
-                                    "stock.r03_sector_overlap_day_facts",
-                                ),
-                                "R03_SECTOR_LOO": (
-                                    "stock.r03_sector_loo_support_facts",
-                                ),
-                            }
-                            stage_units_list = list(plan.get("stage_units", ()))
-                            unit_index_by_key: dict[tuple[str, date, str], int] = {
-                                (
-                                    str(u["stage_code"]),
-                                    u["target_session"],
-                                    str(u["business_table"]),
-                                ): idx
-                                for idx, u in enumerate(stage_units_list)
-                                if isinstance(u, Mapping)
-                            }
-                            mod_out_map = dict(plan.get("module_output_sessions") or {})
-                            dyn_units_to_register: list[dict[str, Any]] = []
-                            extra_days_by_stage_mod: dict[
-                                tuple[str, str, str], set[str]
-                            ] = {}
-                            for tbl_name, day_isos in recompute_by_tbl.items():
-                                mapping_entry = _table_to_stage_mod.get(tbl_name)
-                                if mapping_entry is None:
-                                    continue
-                                extra_days_by_stage_mod.setdefault(
-                                    mapping_entry, set()
-                                ).update(str(d) for d in day_isos)
-                            for (
-                                st_code,
-                                mod_code,
-                                mod_layer,
-                            ), d_isos in extra_days_by_stage_mod.items():
-                                if not d_isos:
-                                    continue
-                                if mod_layer == "BASE":
-                                    base_modules.add(mod_code)
-                                else:
-                                    research_modules.add(mod_code)
-                                merged_mod_days = sorted(
-                                    set(mod_out_map.get(mod_code, ())) | d_isos
-                                )
-                                mod_out_map[mod_code] = merged_mod_days
-                                if mod_code == "CORE_PROFILE":
-                                    plan["profile_output_sessions"] = sorted(
-                                        set(plan.get("profile_output_sessions", ()))
-                                        | d_isos
-                                    )
-                                elif mod_code == "D0":
-                                    plan["d0_output_sessions"] = sorted(
-                                        set(plan.get("d0_output_sessions", ())) | d_isos
-                                    )
-                                elif mod_code == "D1":
-                                    plan["d1_output_sessions"] = sorted(
-                                        set(plan.get("d1_output_sessions", ())) | d_isos
-                                    )
-                                tables_for_stage = _STAGE_TABLES.get(
-                                    st_code
-                                ) or _r03_stage_tables.get(st_code, ())
-                                for d_iso in sorted(d_isos):
-                                    d_obj = date.fromisoformat(d_iso)
-                                    for b_tbl in tables_for_stage:
-                                        uk = (st_code, d_obj, b_tbl)
-                                        if uk in unit_index_by_key:
-                                            existing_u = dict(
-                                                stage_units_list[unit_index_by_key[uk]]
-                                            )
-                                            if (
-                                                existing_u.get("status")
-                                                != "NOT_STARTED"
-                                            ):
-                                                existing_u["status"] = "NOT_STARTED"
-                                                existing_u["error_code"] = None
-                                                existing_u["error_message"] = None
-                                                stage_units_list[
-                                                    unit_index_by_key[uk]
-                                                ] = existing_u
-                                                dyn_units_to_register.append(existing_u)
-                                        else:
-                                            new_u = {
-                                                "stage_order": _STAGE_ORDER[st_code],
-                                                "stage_code": st_code,
-                                                "target_session": d_obj,
-                                                "business_table": b_tbl,
-                                                "planned_units": 1,
-                                                "status": "NOT_STARTED",
-                                                "error_code": None,
-                                                "error_message": None,
-                                                "source_capture_id": None,
-                                                "price_coordinates": [],
-                                            }
-                                            unit_index_by_key[uk] = len(
-                                                stage_units_list
-                                            )
-                                            stage_units_list.append(new_u)
-                                            dyn_units_to_register.append(new_u)
-                            plan["module_output_sessions"] = mod_out_map
-                            plan["stage_units"] = stage_units_list
+                            (
+                                dyn_units_to_register,
+                                all_dyn_days,
+                                extra_days_by_stage_mod,
+                            ) = _apply_dynamic_recompute_units_to_plan(
+                                plan,
+                                recompute_sessions_by_table=recompute_by_tbl,
+                                base_modules=base_modules,
+                                research_modules=research_modules,
+                            )
                             if dyn_units_to_register:
                                 data_job_pg.register_dynamic_progress_units(
                                     config,
                                     job_id=job_id,
                                     units=dyn_units_to_register,
                                 )
-                            # 同步补充任何历史重算日的 endpoint_capture_ids 映射
-                            all_dyn_days = sorted(
-                                {
-                                    date.fromisoformat(d_iso)
-                                    for d_set in extra_days_by_stage_mod.values()
-                                    for d_iso in d_set
-                                }
-                            )
+                            # 同步补充任何历史重算日的 endpoint_capture_ids 与原绑定 TDX 快照映射，
+                            # 严禁动态历史 R03 日因缺少日映射而回退到本次任务的新快照冒充历史成员。
                             if all_dyn_days:
                                 dyn_px = _check_baostock_prices_window_complete(
                                     config,
@@ -11954,6 +12177,90 @@ def _execute_shared_production_chain_impl(
                                 plan.setdefault(
                                     "endpoint_capture_ids_by_session", {}
                                 ).update(dyn_px["endpoint_capture_ids_by_session"])
+                            dyn_r03_days = sorted(
+                                {
+                                    date.fromisoformat(d_iso)
+                                    for (
+                                        st_c,
+                                        _m_c,
+                                        _l_c,
+                                    ), d_set in extra_days_by_stage_mod.items()
+                                    if st_c in _R03_TABLE_BY_MODULE
+                                    for d_iso in d_set
+                                }
+                            )
+                            if dyn_r03_days:
+                                snap_by_day_map = plan.setdefault(
+                                    "sector_snapshot_ids_by_session", {}
+                                )
+                                missing_snap_days = [
+                                    d
+                                    for d in dyn_r03_days
+                                    if d.isoformat() not in snap_by_day_map
+                                ]
+                                if missing_snap_days:
+                                    from stock_a.storage.postgres import (
+                                        source_raw as _sr_snap,
+                                    )
+                                    from stock_a.storage.postgres.tdx_sector_members import (
+                                        read_legal_t0_tdx_snapshots_in_cursor,
+                                    )
+
+                                    with _sr_snap._transaction(
+                                        config,
+                                        write=False,
+                                        statement_timeout_ms=10000,
+                                    ) as (_c_sn, _cur_sn, _):
+                                        _cur_sn.execute(
+                                            """SELECT DISTINCT ON (p.target_session)
+                                                      p.target_session,
+                                                      p.industry_snapshot_id,
+                                                      p.concept_snapshot_id
+                                               FROM stock.data_job_progress p
+                                               JOIN stock.data_jobs j ON j.job_id=p.job_id
+                                               WHERE p.target_session = ANY(%s::date[])
+                                                 AND p.business_table = ANY(%s::text[])
+                                                 AND p.industry_snapshot_id IS NOT NULL
+                                                 AND p.concept_snapshot_id IS NOT NULL
+                                               ORDER BY p.target_session,
+                                                        COALESCE(p.updated_at, j.updated_at) DESC,
+                                                        p.job_id DESC""",
+                                            (
+                                                missing_snap_days,
+                                                list(_R03_TABLE_BY_MODULE.values()),
+                                            ),
+                                        )
+                                        for ts_sn, ind_sn, con_sn in _cur_sn.fetchall():
+                                            snap_by_day_map[ts_sn.isoformat()] = {
+                                                "INDUSTRY": int(ind_sn),
+                                                "CONCEPT": int(con_sn),
+                                            }
+                                        still_missing = [
+                                            d
+                                            for d in missing_snap_days
+                                            if d.isoformat() not in snap_by_day_map
+                                        ]
+                                        cutoff_d_sn = date.fromisoformat(
+                                            plan["research_cutoff"]
+                                        )
+                                        for d_sn in still_missing:
+                                            legal_sn = (
+                                                read_legal_t0_tdx_snapshots_in_cursor(
+                                                    _cur_sn,
+                                                    t0_session=d_sn,
+                                                    research_cutoff=cutoff_d_sn,
+                                                )
+                                            )
+                                            h_snaps = legal_sn[
+                                                "snapshot_ids_by_pit"
+                                            ].get(False, {})
+                                            ind_ids = h_snaps.get("INDUSTRY") or ()
+                                            con_ids = h_snaps.get("CONCEPT") or ()
+                                            if ind_ids and con_ids:
+                                                snap_by_day_map[d_sn.isoformat()] = {
+                                                    "INDUSTRY": int(ind_ids[0]),
+                                                    "CONCEPT": int(con_ids[0]),
+                                                }
         except Exception as error:  # noqa: BLE001 - 价格来源失败仅阻断依赖它的后继，不回滚已提交的独立来源。
             failed_sources.add("BAOSTOCK_PRICES")
             price_units = [

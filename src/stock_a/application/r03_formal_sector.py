@@ -1387,6 +1387,14 @@ def run_r03_formal_sector_day(
             prev_basket: FrozenRotationBasket | None = (
                 rec_prev.get("basket") if rec_prev else None
             )
+            eval_basket: FrozenRotationBasket | None = (
+                rec_prev.get("eval_basket") or prev_basket if rec_prev else None
+            )
+            incomparable_price_members: frozenset[str] = (
+                frozenset(rec_prev.get("incomparable_price_members") or ())
+                if rec_prev
+                else frozenset()
+            )
             prev_state_dict = rec_prev.get("state_dict") if rec_prev else None
             prev_d2 = None
             if previous_states:
@@ -1398,7 +1406,7 @@ def run_r03_formal_sector_day(
                 dq5=nr.get("dq5"),
                 breadth_delta1=nr.get("breadth_delta1"),
             )
-            rot_in = _extract_rotation_inputs(bt, bt1, prev_basket=prev_basket)
+            rot_in = _extract_rotation_inputs(bt, bt1, prev_basket=eval_basket)
             active_prev = prev_state_dict is not None and (
                 prev_state_dict.get("last_known_state")
                 if prev_state_dict.get("state") in {"UNKNOWN", "REJECTED"}
@@ -1425,12 +1433,12 @@ def run_r03_formal_sector_day(
             )
             if (
                 active_prev
-                and prev_basket is not None
+                and eval_basket is not None
                 and not missing_prev_session
                 and contract_ok
             ):
                 basket_metrics = evaluate_basket_metrics(
-                    prev_basket,
+                    eval_basket,
                     prices_u=rot_in["prices_t"],
                     seed_u=rot_in["seed_t"],
                     seed_prev=rot_in["seed_t1"],
@@ -1440,6 +1448,7 @@ def run_r03_formal_sector_day(
                     quote_states_u=rot_in["quote_states_t"],
                     last_actual_quotes_u=rot_in["last_actual_quotes_t"],
                     formation_r_t0=rec_prev.get("formation_r_t0") if rec_prev else None,
+                    incomparable_price_members=incomparable_price_members,
                 )
 
             if missing_prev_session and prev_state_dict is not None and active_prev:
@@ -1995,6 +2004,176 @@ def produce_formal_market_breadth_for_session(
     return {**res, "pg_result": pg_res}
 
 
+def _resolve_rotation_basket_coordinate_alignment(
+    cur: Any,
+    *,
+    basket: FrozenRotationBasket,
+    target_session: date,
+    official_sessions: Sequence[date],
+) -> tuple[FrozenRotationBasket, frozenset[str]]:
+    """核验冻结篮子成员自 [t0-1, target_session] 的经济坐标对齐状态（绝不改写原冻结篮子表）。
+
+    返回 (eval_basket, incomparable_price_members)：
+    1) 未换基同坐标：PG 中 t0-1 / t0 合法 QFQ 实际收盘价在容差内匹配原冻结 (b_price, p_price)
+       且 [t0-1, target_session] 全程满足 qfq_series_comparable_without_rebase -> 沿用原冻结价；
+    2) 合法供应方除权换基：PG 中 t0-1 / t0 行均由 BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1 捕获提供
+       且 [t0-1, target_session] 全程满足 qfq_series_economically_comparable -> 仅在内存中以供应方
+       同新坐标 (pg_b, pg_p) 评估收益与留存，原冻结表成员、固定权重与冻结基准价一字不改；
+    3) 缺合法经济坐标证明：纳入 incomparable_price_members，由 evaluate_basket_metrics 将相应价格比较
+       诚实标为 UNKNOWN，不拿旧冻结价除新价制造错误 FAILED/OUT。
+    """
+    from dataclasses import replace as _dc_replace
+
+    from stock_a.research.d0_price_facts import (
+        BAOSTOCK_QFQ_ROUNDING_TOLERANCE,
+        qfq_series_comparable_without_rebase,
+        qfq_series_economically_comparable,
+    )
+
+    t0_day = date.fromisoformat(basket.t0_session)
+    if t0_day not in official_sessions or target_session < t0_day:
+        return basket, frozenset(basket.members)
+    t0_idx = official_sessions.index(t0_day)
+    if t0_idx <= 0:
+        return basket, frozenset(basket.members)
+    t0_minus_1_day = official_sessions[t0_idx - 1]
+    window_sessions = tuple(
+        d for d in official_sessions if t0_minus_1_day <= d <= target_session
+    )
+    if (
+        not window_sessions
+        or window_sessions[0] != t0_minus_1_day
+        or window_sessions[-1] != target_session
+    ):
+        return basket, frozenset(basket.members)
+
+    cur.execute(
+        """
+        SELECT r.source_symbol, r.session_date, r.qfq_source_capture_id,
+               r.bar_status, r.qfq_bar_status, r.qfq_price_quality,
+               r.qfq_close, r.qfq_close_quality,
+               r.raw_close, r.raw_close_quality, r.price_quality,
+               r.raw_preclose, r.raw_preclose_quality,
+               r.qfq_preclose, r.qfq_preclose_quality,
+               r.raw_tradestatus_value, r.raw_tradestatus_quality,
+               r.qfq_tradestatus_value, r.qfq_tradestatus_quality,
+               r.qfq_response_session_date, r.qfq_response_source_code,
+               r.qfq_adjustflag,
+               sc.parser_contract, sc.unit_contract_version
+        FROM stock.source_raw_daily r
+        LEFT JOIN stock.source_captures sc ON sc.capture_id = r.qfq_source_capture_id
+        WHERE r.session_date BETWEEN %s AND %s
+          AND r.source_symbol = ANY(%s::text[])
+        ORDER BY r.source_symbol, r.session_date
+        """,
+        (t0_minus_1_day, target_session, sorted(basket.members)),
+    )
+    rows_by_sym: dict[str, dict[date, dict[str, Any]]] = {}
+    for row in cur.fetchall():
+        sym = str(row[0])
+        sess = row[1]
+        rows_by_sym.setdefault(sym, {})[sess] = {
+            "source_symbol": sym,
+            "session_date": sess,
+            "qfq_source_capture_id": row[2],
+            "bar_status": row[3],
+            "qfq_bar_status": row[4],
+            "qfq_price_quality": row[5],
+            "qfq_close": row[6],
+            "qfq_close_quality": row[7] or row[5],
+            "raw_close": row[8],
+            "raw_close_quality": row[9],
+            "price_quality": row[10],
+            "raw_preclose": row[11],
+            "raw_preclose_quality": row[12],
+            "qfq_preclose": row[13],
+            "qfq_preclose_quality": row[14],
+            "raw_tradestatus_value": row[15],
+            "raw_tradestatus_quality": row[16],
+            "qfq_tradestatus_value": row[17],
+            "qfq_tradestatus_quality": row[18],
+            "qfq_response_session_date": row[19],
+            "qfq_response_source_code": row[20],
+            "qfq_adjustflag": row[21],
+            "parser_contract": row[22],
+            "unit_contract_version": row[23],
+        }
+
+    eval_b_prices = dict(basket.b_prices)
+    eval_p_prices = dict(basket.p_prices)
+    incomparable_members: set[str] = set()
+    any_rebased = False
+
+    def _valid_actual_qfq_close(rec: Mapping[str, Any] | None) -> Fraction | None:
+        if not isinstance(rec, Mapping):
+            return None
+        if (
+            rec.get("bar_status") != "TARGET_PRESENT"
+            or rec.get("qfq_bar_status") != "TARGET_PRESENT"
+            or rec.get("qfq_price_quality") != "OBSERVED"
+            or rec.get("raw_tradestatus_quality") != "OBSERVED"
+            or str(rec.get("raw_tradestatus_value")) != "1"
+            or rec.get("qfq_close") is None
+        ):
+            return None
+        val = Fraction(str(rec["qfq_close"]))
+        return val if val > 0 else None
+
+    for eid in basket.members:
+        sym_rows = rows_by_sym.get(eid)
+        if not sym_rows:
+            incomparable_members.add(eid)
+            continue
+        rec_b = sym_rows.get(t0_minus_1_day)
+        rec_p = sym_rows.get(t0_day)
+        pg_b = _valid_actual_qfq_close(rec_b)
+        pg_p = _valid_actual_qfq_close(rec_p)
+        if pg_b is None or pg_p is None or rec_b is None or rec_p is None:
+            incomparable_members.add(eid)
+            continue
+        frozen_b = basket.b_prices[eid]
+        frozen_p = basket.p_prices[eid]
+        matches_frozen = (
+            abs(pg_b - frozen_b) <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+            and abs(pg_p - frozen_p) <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+        )
+        if matches_frozen and qfq_series_comparable_without_rebase(
+            sym_rows,
+            t0_minus_1_day,
+            target_session,
+            official_sessions=window_sessions,
+        ):
+            continue
+        is_supplier_rebased = (
+            rec_b.get("parser_contract") == "BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1"
+            and bool(rec_b.get("unit_contract_version"))
+            and rec_p.get("parser_contract") == "BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1"
+            and bool(rec_p.get("unit_contract_version"))
+            and qfq_series_economically_comparable(
+                sym_rows,
+                t0_minus_1_day,
+                target_session,
+                official_sessions=window_sessions,
+            )
+        )
+        if is_supplier_rebased:
+            eval_b_prices[eid] = pg_b
+            eval_p_prices[eid] = pg_p
+            any_rebased = True
+            continue
+        incomparable_members.add(eid)
+
+    if any_rebased:
+        eval_basket = _dc_replace(
+            basket,
+            b_prices=eval_b_prices,
+            p_prices=eval_p_prices,
+        )
+    else:
+        eval_basket = basket
+    return eval_basket, frozenset(incomparable_members)
+
+
 def run_r03_formal_sector_for_session(
     config: Mapping[str, Any],
     *,
@@ -2023,6 +2202,11 @@ def run_r03_formal_sector_for_session(
         else {}
     )
     if rot_recovery:
+        from stock_a.application.data_jobs import _load_official_sessions
+
+        _cal_id_rot, _cal_rev_rot, official_rot_sessions = _load_official_sessions(
+            target_session
+        )
         with source_raw._transaction(
             config, write=False, statement_timeout_ms=10000
         ) as (
@@ -2034,15 +2218,17 @@ def run_r03_formal_sector_for_session(
                 _bask = _rec.get("basket")
                 if _bask is None:
                     continue
-                _t0_d = date.fromisoformat(_bask.t0_session)
-                _rec["origin_coordinate_comparable"] = set(_bask.members).issubset(
-                    _check_captures_qfq_comparable(
+                _eval_bask, _incomp_members = (
+                    _resolve_rotation_basket_coordinate_alignment(
                         _cur_chk,
-                        session_a=_t0_d,
-                        session_b=target_session,
-                        symbols=list(_bask.members),
+                        basket=_bask,
+                        target_session=target_session,
+                        official_sessions=official_rot_sessions,
                     )
                 )
+                _rec["eval_basket"] = _eval_bask
+                _rec["incomparable_price_members"] = _incomp_members
+                _rec["origin_coordinate_comparable"] = True
 
     extra_entities_by_board = {
         _bk_k: tuple(_rec["basket"].members)
