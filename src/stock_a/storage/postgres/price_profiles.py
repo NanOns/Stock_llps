@@ -1022,14 +1022,39 @@ def read_source_profile_observability(
                         AND req.range_end_session<=%s
                         AND %s BETWEEN req.eligible_start_session AND req.eligible_end_session
                        GROUP BY tr.source_symbol
+                   ), expected_universe AS (
+                       SELECT count(DISTINCT upper(req.source_code))::bigint AS expected_symbols
+                       FROM stock.source_capture_requests req
+                       JOIN stock.source_captures cap ON cap.capture_id=req.capture_id
+                       WHERE cap.provider='BAOSTOCK'
+                         AND cap.range_end_session<=%s
+                         AND req.adjustment_flag='2'
+                         AND req.range_end_session<=%s
+                         AND req.eligible_start_session IS NOT NULL
+                         AND req.eligible_end_session IS NOT NULL
+                         AND req.eligible_start_session<=req.eligible_end_session
+                         AND %s BETWEEN req.eligible_start_session AND req.eligible_end_session
                    )
                    SELECT count(*) FILTER (WHERE matched_reqs > 0)::bigint,
-                          count(*) FILTER (WHERE matched_reqs > 0 AND all_complete)::bigint
+                          count(*) FILTER (WHERE matched_reqs > 0 AND all_complete)::bigint,
+                          (SELECT expected_symbols FROM expected_universe)
                    FROM row_req""",
-                (target_session, cutoff, target_session),
+                (
+                    target_session,
+                    cutoff,
+                    target_session,
+                    cutoff,
+                    cutoff,
+                    target_session,
+                ),
             )
-            qfq_exp, qfq_comp = (int(v or 0) for v in cursor.fetchone())
-            qfq_coord_closed = qfq_exp == raw_rows and qfq_comp == raw_rows
+            qfq_exp, qfq_comp, qfq_denom = (int(v or 0) for v in cursor.fetchone())
+            qfq_coord_closed = (
+                qfq_denom > 0
+                and raw_rows == qfq_denom
+                and qfq_exp == raw_rows
+                and qfq_comp == raw_rows
+            )
         raw_coord_closed = False
         if (
             int(raw_capture_count or 0) >= 1
@@ -1058,14 +1083,39 @@ def read_source_profile_observability(
                         AND req.range_end_session<=%s
                         AND %s BETWEEN req.eligible_start_session AND req.eligible_end_session
                        GROUP BY tr.source_symbol
+                   ), expected_universe AS (
+                       SELECT count(DISTINCT upper(req.source_code))::bigint AS expected_symbols
+                       FROM stock.source_capture_requests req
+                       JOIN stock.source_captures cap ON cap.capture_id=req.capture_id
+                       WHERE cap.provider='BAOSTOCK'
+                         AND cap.range_end_session<=%s
+                         AND req.adjustment_flag='3'
+                         AND req.range_end_session<=%s
+                         AND req.eligible_start_session IS NOT NULL
+                         AND req.eligible_end_session IS NOT NULL
+                         AND req.eligible_start_session<=req.eligible_end_session
+                         AND %s BETWEEN req.eligible_start_session AND req.eligible_end_session
                    )
                    SELECT count(*) FILTER (WHERE matched_reqs > 0)::bigint,
-                          count(*) FILTER (WHERE matched_reqs > 0 AND all_complete)::bigint
+                          count(*) FILTER (WHERE matched_reqs > 0 AND all_complete)::bigint,
+                          (SELECT expected_symbols FROM expected_universe)
                    FROM row_req""",
-                (target_session, cutoff, target_session),
+                (
+                    target_session,
+                    cutoff,
+                    target_session,
+                    cutoff,
+                    cutoff,
+                    target_session,
+                ),
             )
-            raw_exp, raw_comp = (int(v or 0) for v in cursor.fetchone())
-            raw_coord_closed = raw_exp == raw_rows and raw_comp == raw_rows
+            raw_exp, raw_comp, raw_denom = (int(v or 0) for v in cursor.fetchone())
+            raw_coord_closed = (
+                raw_denom > 0
+                and raw_rows == raw_denom
+                and raw_exp == raw_rows
+                and raw_comp == raw_rows
+            )
         if (
             not 1 <= raw_rows <= MAX_PROFILE_ROWS_PER_BATCH
             or raw_symbols != raw_rows
@@ -4984,18 +5034,39 @@ WHERE r.session_date=%s
                         AND req.range_end_session<=%s
                         AND %s BETWEEN req.eligible_start_session AND req.eligible_end_session
                        GROUP BY tr.source_symbol
+                   ), expected_universe AS (
+                       SELECT count(DISTINCT upper(req.source_code))::bigint AS expected_symbols
+                       FROM stock.source_capture_requests req
+                       JOIN stock.source_captures cap ON cap.capture_id=req.capture_id
+                       WHERE cap.provider='BAOSTOCK'
+                         AND cap.range_end_session<=%s
+                         AND req.adjustment_flag='2'
+                         AND req.range_end_session<=%s
+                         AND req.eligible_start_session IS NOT NULL
+                         AND req.eligible_end_session IS NOT NULL
+                         AND req.eligible_start_session<=req.eligible_end_session
+                         AND %s BETWEEN req.eligible_start_session AND req.eligible_end_session
                    )
                    SELECT count(*) FILTER (WHERE matched_reqs > 0)::bigint,
-                          count(*) FILTER (WHERE matched_reqs > 0 AND all_complete)::bigint
+                          count(*) FILTER (WHERE matched_reqs > 0 AND all_complete)::bigint,
+                          (SELECT expected_symbols FROM expected_universe)
                    FROM row_req""",
                 (
                     target_session,
                     max_target_session,
                     target_session,
+                    max_target_session,
+                    max_target_session,
+                    target_session,
                 ),
             )
-            qfq_exp, qfq_comp = (int(v or 0) for v in cursor.fetchone())
-            qfq_coord_closed = qfq_exp == expected_total and qfq_comp == expected_total
+            qfq_exp, qfq_comp, qfq_denom = (int(v or 0) for v in cursor.fetchone())
+            qfq_coord_closed = (
+                qfq_denom > 0
+                and expected_total == qfq_denom
+                and qfq_exp == expected_total
+                and qfq_comp == expected_total
+            )
         raw_coord_closed = False
         if (
             expected_total >= 1
@@ -5025,18 +5096,39 @@ WHERE r.session_date=%s
                         AND req.range_end_session<=%s
                         AND %s BETWEEN req.eligible_start_session AND req.eligible_end_session
                        GROUP BY tr.source_symbol
+                   ), expected_universe AS (
+                       SELECT count(DISTINCT upper(req.source_code))::bigint AS expected_symbols
+                       FROM stock.source_capture_requests req
+                       JOIN stock.source_captures cap ON cap.capture_id=req.capture_id
+                       WHERE cap.provider='BAOSTOCK'
+                         AND cap.range_end_session<=%s
+                         AND req.adjustment_flag='3'
+                         AND req.range_end_session<=%s
+                         AND req.eligible_start_session IS NOT NULL
+                         AND req.eligible_end_session IS NOT NULL
+                         AND req.eligible_start_session<=req.eligible_end_session
+                         AND %s BETWEEN req.eligible_start_session AND req.eligible_end_session
                    )
                    SELECT count(*) FILTER (WHERE matched_reqs > 0)::bigint,
-                          count(*) FILTER (WHERE matched_reqs > 0 AND all_complete)::bigint
+                          count(*) FILTER (WHERE matched_reqs > 0 AND all_complete)::bigint,
+                          (SELECT expected_symbols FROM expected_universe)
                    FROM row_req""",
                 (
                     target_session,
                     max_target_session,
                     target_session,
+                    max_target_session,
+                    max_target_session,
+                    target_session,
                 ),
             )
-            raw_exp, raw_comp = (int(v or 0) for v in cursor.fetchone())
-            raw_coord_closed = raw_exp == expected_total and raw_comp == expected_total
+            raw_exp, raw_comp, raw_denom = (int(v or 0) for v in cursor.fetchone())
+            raw_coord_closed = (
+                raw_denom > 0
+                and expected_total == raw_denom
+                and raw_exp == expected_total
+                and raw_comp == expected_total
+            )
         if (
             expected_total < 1
             or int(raw_symbols) != expected_total

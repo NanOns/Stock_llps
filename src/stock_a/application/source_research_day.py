@@ -840,7 +840,6 @@ def _persist_static_research_day(
     for snapshot in catalog["snapshots"]:
         if (
             snapshot["target_session"] != target_session.isoformat()
-            or snapshot["source_capture_id"] != source_capture_id
             or not snapshot["complete"]
             or snapshot["source_symbol_count"] != data_universe_expected_count
             or snapshot["price_coordinate"] != "FORWARD_ADJUSTED"
@@ -1002,7 +1001,7 @@ def run_source_static_research_day(
             "STATIC_RESEARCH_SCOPE_INVALID", "静态事实初始化范围或数据包编号无效"
         )
     catalog = read_baostock_price_catalog(
-        config, cutoff=research_cutoff, source_capture_id=source_capture_id
+        config, cutoff=research_cutoff, target_session=target_session
     )
     target_versions = [
         item
@@ -1016,10 +1015,14 @@ def run_source_static_research_day(
         catalog.get("status") != "AVAILABLE"
         or set(coordinate_versions) != {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}
         or any(
-            item.get("source_capture_id") != source_capture_id
-            or item.get("coverage_status") != "COMPLETE"
+            item.get("coverage_status") != "COMPLETE"
             or item.get("row_count") != item.get("expected_row_count")
             for item in coordinate_versions.values()
+        )
+        or source_capture_id
+        not in (
+            set(coordinate_versions["FORWARD_ADJUSTED"].get("source_capture_ids") or ())
+            | {coordinate_versions["FORWARD_ADJUSTED"].get("source_capture_id")}
         )
     ):
         raise SourceResearchDayError(

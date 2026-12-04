@@ -3706,6 +3706,9 @@ def read_baostock_price_history_bulk(
     coverage_totals: dict[date, list[int]] = {
         s: [0, 0, 0, 0, 0, 0, 0] for s in target_sessions
     }
+    fetched_rows_by_session: dict[str, int] = {
+        s.isoformat(): 0 for s in target_sessions
+    }
     rows_by_symbol: dict[str, list[dict[str, Any]]] = {sym: [] for sym in symbols}
     total_rows = 0
     coverage_sql = f"""WITH requested AS MATERIALIZED (
@@ -3940,7 +3943,19 @@ def read_baostock_price_history_bulk(
                         dict(zip(names, values, strict=True)), price_coordinate
                     )
                     rows_by_symbol[payload["source_symbol"]].append(payload)
+                    session_value = payload.get("session_date")
+                    session_key = (
+                        session_value.isoformat()
+                        if isinstance(session_value, date)
+                        else str(session_value or "")
+                    )
+                    if session_key in fetched_rows_by_session:
+                        fetched_rows_by_session[session_key] += 1
+                    else:
+                        all_chunks_complete = False
                     total_rows += 1
+    expected_total_rows = sum(acc[3] for acc in coverage_totals.values())
+    rows_consistent = all_chunks_complete and total_rows == expected_total_rows
     coverage: list[dict[str, Any]] = []
     for session in target_sessions:
         (
@@ -3952,12 +3967,19 @@ def read_baostock_price_history_bulk(
             quality_count,
             observed_count,
         ) = coverage_totals[session]
+        fetched_session_rows = fetched_rows_by_session[session.isoformat()]
+        session_rows_consistent = (not all_chunks_complete) or (
+            fetched_session_rows == row_count
+        )
+        if not session_rows_consistent:
+            rows_consistent = False
         complete_rows = (
             unregistered == 0
             and expected == completed
             and row_count == expected
             and symbol_count == row_count
             and quality_count == row_count
+            and session_rows_consistent
         )
         coverage.append(
             {
@@ -3974,17 +3996,19 @@ def read_baostock_price_history_bulk(
                 "coverage_status": "COMPLETE" if complete_rows else "INCOMPLETE",
             }
         )
-    return {
-        "status": "AVAILABLE"
-        if all_chunks_complete
+    bulk_complete = (
+        all_chunks_complete
+        and rows_consistent
         and all(item["coverage_status"] == "COMPLETE" for item in coverage)
-        else "INCOMPLETE",
+    )
+    return {
+        "status": "AVAILABLE" if bulk_complete else "INCOMPLETE",
         "source_capture_id": None,
         "price_coordinate": price_coordinate,
         "target_sessions": [item.isoformat() for item in target_sessions],
         "cutoff": cutoff.isoformat(),
-        "rows_by_symbol": rows_by_symbol if all_chunks_complete else {},
-        "total_rows": total_rows if all_chunks_complete else 0,
+        "rows_by_symbol": rows_by_symbol if bulk_complete else {},
+        "total_rows": total_rows if bulk_complete else 0,
         "coverage": coverage,
         "database_write_attempted": False,
         "source_io_attempted": False,

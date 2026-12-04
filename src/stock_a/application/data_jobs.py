@@ -14889,8 +14889,8 @@ def _execute_shared_production_chain_impl(
                     item
                     for item in profile_catalog.get("snapshots", ())
                     if item.get("target_session") == day_text
-                    and item.get("source_capture_id") == day_ff_cap
                     and item.get("history_session_count") == expected_profile_window
+                    and item.get("price_coordinate") == "FORWARD_ADJUSTED"
                     and item.get("complete") is True
                 ]
                 if len(profile_snapshots) != 1:
@@ -15122,11 +15122,11 @@ def _execute_shared_production_chain_impl(
                 item
                 for item in profile_catalog.get("snapshots", ())
                 if item.get("target_session") == day_text
-                and (ep_cap is None or item.get("source_capture_id") == ep_cap)
                 and (
                     expected_window is None
                     or item.get("history_session_count") == expected_window
                 )
+                and item.get("price_coordinate") == "FORWARD_ADJUSTED"
                 and item.get("complete") is True
             ]
             candidate_scopes = {
@@ -16049,10 +16049,15 @@ def _execute_shared_production_chain_impl(
                                 config, max_target_session=ep_day
                             )
                             cands = {
-                                it.get("profile_revision")
+                                (
+                                    it.get("history_session_count"),
+                                    it.get("history_calendar_id"),
+                                    it.get("history_calendar_revision"),
+                                    it.get("price_coordinate"),
+                                )
                                 for it in cat.get("snapshots", ())
                                 if it.get("target_session") == ep_day.isoformat()
-                                and it.get("source_capture_id") == ep_cap
+                                and it.get("price_coordinate") == "FORWARD_ADJUSTED"
                                 and it.get("complete") is True
                             }
                             if not cands:

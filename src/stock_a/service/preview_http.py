@@ -3950,7 +3950,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     item
                     for item in profile_catalog["snapshots"]
                     if item.get("target_session") == target.isoformat()
-                    and item.get("source_capture_id") == source_capture_id
+                    and item.get("price_coordinate") == "FORWARD_ADJUSTED"
                     and item.get("complete") is True
                 ]
                 if len(exact_profiles) != 1:
