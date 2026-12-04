@@ -1881,21 +1881,22 @@ def write_baostock_index_daily_cache(
     request_started_at: str,
     request_completed_at: str,
     sdk_version: str | None = None,
+    required_fields: Sequence[str] = (
+        "date",
+        "code",
+        "open",
+        "high",
+        "low",
+        "close",
+        "preclose",
+    ),
+    expected_sessions: Sequence[str] | None = None,
 ) -> Path | None:
     if not response_fields or not rows:
         return None
-    returned_dates = {
-        str(row.get("date", "")) for row in rows if isinstance(row, Mapping)
-    }
-    if end_date not in returned_dates:
-        return None
-    root = resolve_active_cache_root(config, create_if_missing=True)
-    if root is None:
-        return None
-    target = _baostock_index_path(
-        root, symbol=symbol, start_date=start_date, end_date=end_date
-    )
     fields_list = [str(f) for f in response_fields]
+    if any(not isinstance(row, Mapping) for row in rows):
+        return None
     raw_rows = [[str(row.get(f, "")) for f in fields_list] for row in rows]
     payload = {
         "cache_schema": _BAOSTOCK_INDEX_SCHEMA,
@@ -1916,6 +1917,22 @@ def write_baostock_index_daily_cache(
         "request_completed_at": request_completed_at,
         "raw_row_values": raw_rows,
     }
+    validated = _validate_baostock_index_payload(
+        payload,
+        symbol=symbol,
+        req_start=start_date,
+        req_end=end_date,
+        required_fields=required_fields,
+        expected_sessions=expected_sessions,
+    )
+    if validated is None:
+        return None
+    root = resolve_active_cache_root(config, create_if_missing=True)
+    if root is None:
+        return None
+    target = _baostock_index_path(
+        root, symbol=symbol, start_date=start_date, end_date=end_date
+    )
     _track_phase("CACHE_WRITE")
     _atomic_write_json_gz(target, payload)
     _track_inc("cache_writes", 1)

@@ -146,8 +146,16 @@ export function mount(root) {
   });
 
   function getValidatedNM() {
-    const n = Number(nInput.value);
-    const m = Number(mInput.value);
+    const nRaw = String(nInput.value ?? "").trim();
+    const mRaw = String(mInput.value ?? "").trim();
+    if (nRaw === "" || mRaw === "") {
+      return {
+        ok: false,
+        error: "请明确填写基础数据 N 与业务数据 M（非负整数）。",
+      };
+    }
+    const n = Number(nRaw);
+    const m = Number(mRaw);
     if (!Number.isInteger(n) || !Number.isInteger(m) || n < 0 || m < 0) {
       return { ok: false, error: "N 与 M 必须为非负整数。" };
     }
@@ -363,12 +371,33 @@ export function mount(root) {
 
   resetPreviewBtn.addEventListener("click", async () => {
     const check = getValidatedNM();
-    const resetN = check.ok && check.n > 0 ? check.n : 80;
-    const resetM = check.ok ? check.m : 5;
     resetHost.innerHTML = "";
     resetStartBtn.disabled = true;
     lastResetPlan = null;
     lastResetParams = null;
+    if (!check.ok) {
+      resetHost.appendChild(
+        createStatusView({
+          kind: "error",
+          inline: true,
+          title: check.error,
+        }),
+      );
+      return;
+    }
+    if (check.n <= 0) {
+      resetHost.appendChild(
+        createStatusView({
+          kind: "error",
+          inline: true,
+          title:
+            "全业务事实重置必须明确填写大于 0 的基础数据范围 N（且当 M > 0 时满足 N > M），不可为 0。",
+        }),
+      );
+      return;
+    }
+    const resetN = check.n;
+    const resetM = check.m;
     resetHost.appendChild(
       createStatusView({
         kind: "loading",

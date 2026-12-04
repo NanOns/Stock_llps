@@ -3265,6 +3265,7 @@ def query_index_daily_range(
     symbols: tuple[str, ...],
     start_date: str,
     end_date: str,
+    expected_sessions: Sequence[str | date] | None = None,
     config: Mapping[str, Any] | None = None,
     transport: object | None = None,
     enforce_quota: bool = False,
@@ -3280,15 +3281,40 @@ def query_index_daily_range(
     for sym in symbols:
         if _SYMBOL_PATTERN.fullmatch(sym) is None:
             raise ContractError(f"INVALID_INDEX_SYMBOL:{sym}")
-    if date.fromisoformat(end_date) < date.fromisoformat(start_date):
+    start_d = date.fromisoformat(start_date)
+    end_d = date.fromisoformat(end_date)
+    if end_d < start_d:
         raise ContractError("INVALID_INDEX_DATE_RANGE")
+    normalized_expected_sessions: tuple[str, ...] | None = None
+    if expected_sessions is not None:
+        parsed_expected: set[str] = set()
+        for item in expected_sessions:
+            if isinstance(item, date):
+                sess_d = item
+                sess_text = item.isoformat()
+            else:
+                sess_text = str(item)
+                try:
+                    sess_d = date.fromisoformat(sess_text)
+                except ValueError as error:
+                    raise ContractError("INVALID_INDEX_EXPECTED_SESSIONS") from error
+                if sess_d.isoformat() != sess_text:
+                    raise ContractError("INVALID_INDEX_EXPECTED_SESSIONS")
+            if not (start_d <= sess_d <= end_d):
+                raise ContractError("INVALID_INDEX_EXPECTED_SESSIONS")
+            parsed_expected.add(sess_text)
+        normalized_expected_sessions = tuple(sorted(parsed_expected))
 
     cached_by_sym: dict[str, dict[str, Any]] = {}
     miss_symbols: list[str] = []
     if not bypass_cache and config is not None:
         for sym in symbols:
             hit = local_cache.read_baostock_index_daily_cache(
-                config, symbol=sym, start_date=start_date, end_date=end_date
+                config,
+                symbol=sym,
+                start_date=start_date,
+                end_date=end_date,
+                expected_sessions=normalized_expected_sessions,
             )
             if hit is not None:
                 cached_by_sym[sym] = hit
@@ -3398,6 +3424,7 @@ def query_index_daily_range(
                         request_started_at=sym_started,
                         request_completed_at=sym_completed,
                         sdk_version=sdk_version,
+                        expected_sessions=normalized_expected_sessions,
                     )
                 rows_by_symbol[sym] = rows
             ordered_rows = {sym: rows_by_symbol[sym] for sym in symbols}
