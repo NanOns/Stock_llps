@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from stock_a.application.research_window import resolve_pg_history_window
 from stock_a.domain import FieldValue, unknown
@@ -57,6 +57,7 @@ def read_source_pool_rps(
     research_cutoff: date,
     source_capture_id: int,
     page_size: int = 5000,
+    prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """按唯一有效QFQ业务事实与逐股坐标可比性读取两个完整横截面端点。"""
     if (
@@ -169,59 +170,93 @@ def read_source_pool_rps(
 
     all_symbols = tuple(sorted(set(endpoint_members[0]) | set(endpoint_members[3])))
     history_rows: dict[tuple[str, date], Mapping[str, Any]] = {}
-    page_offset = 0
-    total_rows = None
-    while True:
-        batch = read_baostock_price_history_batch(
+    session_set = set(sessions)
+    used_prefetch = False
+    if prefetched_histories is not None and all(
+        sym in prefetched_histories for sym in all_symbols
+    ):
+        temp_rows: dict[tuple[str, date], Mapping[str, Any]] = {}
+        ok_pre = True
+        for sym in all_symbols:
+            for row in prefetched_histories[sym]:
+                session_day = row.get("session_date")
+                if session_day not in session_set:
+                    continue
+                key = (sym, session_day)
+                if key in temp_rows:
+                    ok_pre = False
+                    break
+                row_qfq_cap = _resolve_qfq_row_capture_id(row)
+                if (
+                    row.get("qfq_bar_status") == "TARGET_PRESENT"
+                    and row_qfq_cap is None
+                ):
+                    ok_pre = False
+                    break
+                if (
+                    session_day == target_session
+                    and sym in target_page_capture_by_symbol
+                    and target_page_capture_by_symbol[sym] is not None
+                    and row_qfq_cap != target_page_capture_by_symbol[sym]
+                ):
+                    ok_pre = False
+                    break
+                temp_rows[key] = row
+            if not ok_pre:
+                break
+        if ok_pre and all(
+            (sym, target_session) in temp_rows for sym in endpoint_members[0]
+        ):
+            history_rows = temp_rows
+            used_prefetch = True
+    if not used_prefetch:
+        from stock_a.storage.postgres.baostock_price_facts import (
+            read_baostock_price_history_bulk,
+        )
+
+        bulk = read_baostock_price_history_bulk(
             config,
             source_symbols=all_symbols,
             sessions=sessions,
-            source_capture_id=None,
             price_coordinate="FORWARD_ADJUSTED",
             cutoff=research_cutoff,
-            offset=page_offset,
-            limit=page_size,
+            chunk_size=min(500, len(all_symbols)),
+            slim_qfq=True,
         )
-        page = batch.get("page", {})
-        if batch.get("price_coordinate") != "FORWARD_ADJUSTED" or batch.get(
+        if bulk.get("price_coordinate") != "FORWARD_ADJUSTED" or bulk.get(
             "target_sessions"
         ) != [item.isoformat() for item in sessions]:
             raise ValueError("RPS历史批次响应与QFQ capture窗口不一致")
-        if total_rows is None:
-            total_rows = int(page.get("total", -1))
-        elif int(page.get("total", -1)) != total_rows:
-            raise ValueError("RPS历史分页期间行数分母发生变化")
-        for item in batch.get("coverage", ()):
-            if (
-                not isinstance(item, Mapping)
-                or item.get("coverage_status") != "COMPLETE"
-            ):
-                raise ValueError("RPS QFQ历史会话覆盖未完整闭合")
-        for row in batch.get("rows", ()):
-            if not isinstance(row, Mapping):
-                raise ValueError("RPS历史行不是字段映射")
-            symbol = str(row["source_symbol"])
-            session_day = row["session_date"]
-            key = (symbol, session_day)
-            if key in history_rows:
-                raise ValueError("RPS历史行重复")
-            row_qfq_cap = _resolve_qfq_row_capture_id(row)
-            if row.get("qfq_bar_status") == "TARGET_PRESENT" and row_qfq_cap is None:
-                raise ValueError("RPS历史行缺少有效QFQ捕获身份")
-            if (
-                session_day == target_session
-                and symbol in target_page_capture_by_symbol
-                and target_page_capture_by_symbol[symbol] is not None
-                and row_qfq_cap != target_page_capture_by_symbol[symbol]
-            ):
-                raise ValueError("RPS目标日历史行与分页捕获身份不一致")
-            history_rows[key] = row
-        next_offset = page.get("next_offset")
-        if next_offset is None:
-            break
-        page_offset = int(next_offset)
-    if total_rows is None or len(history_rows) != total_rows:
-        raise ValueError("RPS历史行数与PG分页分母不一致")
+        if bulk.get("status") != "AVAILABLE" or any(
+            not isinstance(item, Mapping) or item.get("coverage_status") != "COMPLETE"
+            for item in bulk.get("coverage", ())
+        ):
+            raise ValueError("RPS QFQ历史会话覆盖未完整闭合")
+        for sym, rows in bulk["rows_by_symbol"].items():
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    raise ValueError("RPS历史行不是字段映射")
+                symbol = str(row["source_symbol"])
+                session_day = row["session_date"]
+                key = (symbol, session_day)
+                if key in history_rows:
+                    raise ValueError("RPS历史行重复")
+                row_qfq_cap = _resolve_qfq_row_capture_id(row)
+                if (
+                    row.get("qfq_bar_status") == "TARGET_PRESENT"
+                    and row_qfq_cap is None
+                ):
+                    raise ValueError("RPS历史行缺少有效QFQ捕获身份")
+                if (
+                    session_day == target_session
+                    and symbol in target_page_capture_by_symbol
+                    and target_page_capture_by_symbol[symbol] is not None
+                    and row_qfq_cap != target_page_capture_by_symbol[symbol]
+                ):
+                    raise ValueError("RPS目标日历史行与分页捕获身份不一致")
+                history_rows[key] = row
+        if len(history_rows) != int(bulk.get("total_rows", -1)):
+            raise ValueError("RPS历史行数与PG分页分母不一致")
 
     coords_by_symbol: dict[str, dict[date, str]] = {}
     for symbol in all_symbols:

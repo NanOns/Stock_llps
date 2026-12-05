@@ -194,9 +194,12 @@ def _core_observation_from_pg_price_row(
             amount=unknown("UNIT_AUTHORITY_NOT_VERIFIED"),
             volume=unknown("UNIT_AUTHORITY_NOT_VERIFIED"),
         )
+    row_cap_matched = row.get("source_capture_id") == source_capture_id or (
+        price_coordinate == "FORWARD_ADJUSTED"
+        and row.get("qfq_source_capture_id") == source_capture_id
+    )
     if row.get("session_date") != session or (
-        source_capture_id is not None
-        and row.get("source_capture_id") != source_capture_id
+        source_capture_id is not None and not row_cap_matched
     ):
         raise ResearchEntryError(
             "PG_PRICE_IDENTITY_MISMATCH", "PG来源价格行会话或paired capture错配"

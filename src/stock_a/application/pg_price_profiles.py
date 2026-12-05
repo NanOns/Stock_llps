@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import date, datetime
 from decimal import Decimal
@@ -532,6 +532,132 @@ def _slice_cross_section_bundle(
     return sliced
 
 
+_PROFILE_SLIM_ROW_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "source_symbol",
+        "session_date",
+        "market",
+        "board",
+        "source_capture_id",
+        "price_coordinate",
+        "bar_status",
+        "bar_reason",
+        "price_quality",
+        "price_reason",
+        "amount_quality",
+        "amount_reason",
+        "amount_unit_status",
+        "volume_quality",
+        "volume_reason",
+        "volume_unit_status",
+        "capture_available_at",
+        "observed_started_at",
+        "observed_completed_at",
+        "source_clock_role",
+        "source_time_quality",
+        "qfq_source_capture_id",
+        "qfq_coordinate_id",
+        "qfq_price_coordinate",
+        "qfq_bar_status",
+        "qfq_bar_reason",
+        "qfq_price_quality",
+        "qfq_price_reason",
+        "qfq_open",
+        "qfq_open_quality",
+        "qfq_open_reason",
+        "qfq_high",
+        "qfq_high_quality",
+        "qfq_high_reason",
+        "qfq_low",
+        "qfq_low_quality",
+        "qfq_low_reason",
+        "qfq_close",
+        "qfq_close_quality",
+        "qfq_close_reason",
+        "qfq_preclose",
+        "qfq_preclose_quality",
+        "qfq_preclose_reason",
+        "qfq_amount",
+        "qfq_amount_quality",
+        "qfq_amount_reason",
+        "qfq_volume",
+        "qfq_volume_quality",
+        "qfq_volume_reason",
+        "qfq_tradestatus_quality",
+        "qfq_tradestatus_value",
+        "qfq_tradestatus_reason",
+        "qfq_turn_quality",
+        "qfq_turn_value",
+        "qfq_turn_reason",
+        "qfq_is_st_quality",
+        "qfq_is_st_value",
+        "qfq_is_st_reason",
+        "raw_source_capture_id",
+        "raw_bar_status",
+        "raw_bar_reason",
+        "raw_price_quality",
+        "raw_price_reason",
+        "raw_open",
+        "raw_open_quality",
+        "raw_open_reason",
+        "raw_high",
+        "raw_high_quality",
+        "raw_high_reason",
+        "raw_low",
+        "raw_low_quality",
+        "raw_low_reason",
+        "raw_close",
+        "raw_close_quality",
+        "raw_close_reason",
+        "raw_preclose",
+        "raw_preclose_quality",
+        "raw_preclose_reason",
+        "raw_amount",
+        "raw_amount_quality",
+        "raw_amount_reason",
+        "raw_volume",
+        "raw_volume_quality",
+        "raw_volume_reason",
+        "raw_tradestatus_quality",
+        "raw_tradestatus_value",
+        "raw_tradestatus_reason",
+        "raw_turn_quality",
+        "raw_turn_value",
+        "raw_turn_reason",
+        "raw_is_st_quality",
+        "raw_is_st_value",
+        "raw_is_st_reason",
+        "selected_bar_status",
+        "selected_bar_reason",
+        "selected_price_quality",
+        "selected_price_reason",
+        "selected_open",
+        "selected_open_quality",
+        "selected_open_reason",
+        "selected_high",
+        "selected_high_quality",
+        "selected_high_reason",
+        "selected_low",
+        "selected_low_quality",
+        "selected_low_reason",
+        "selected_close",
+        "selected_close_quality",
+        "selected_close_reason",
+        "selected_preclose",
+        "selected_preclose_quality",
+        "selected_preclose_reason",
+    }
+)
+
+
+def _slim_profile_history_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """裁剪 Core/Profile 未使用的冗余元字段，大幅降低预读内存与跨进程 pickle 体积。"""
+    if len(row) <= len(_PROFILE_SLIM_ROW_KEYS):
+        return dict(row) if not isinstance(row, dict) else row
+    return {k: v for k, v in row.items() if k in _PROFILE_SLIM_ROW_KEYS}
+
+
 def _build_profile_page_from_histories(
     *,
     source_symbols: tuple[str, ...],
@@ -546,7 +672,11 @@ def _build_profile_page_from_histories(
     for symbol in source_symbols:
         raw_rows = histories.get(symbol, ())
         rows = sorted(
-            (item for item in raw_rows if item["session_date"] in session_set),
+            (
+                _slim_profile_history_row(item)
+                for item in raw_rows
+                if item["session_date"] in session_set
+            ),
             key=lambda item: item["session_date"],
         )
         row_dates = {item["session_date"] for item in rows}
@@ -862,7 +992,7 @@ def run_source_symbol_price_profile(
         ]
         sessions_tuple = tuple(session_dates)
         cpu_count = os.cpu_count() or 1
-        compute_workers = min(8, max(1, cpu_count - 2))
+        compute_workers = min(6, max(1, cpu_count - 2))
 
         if len(symbol_pages) <= 2 or (compute_workers <= 1 and compute_pool is None):
             for symbols_page in symbol_pages:
@@ -909,6 +1039,7 @@ def run_source_symbol_price_profile(
                     price_coordinate="FORWARD_ADJUSTED",
                     cutoff=research_cutoff,
                     chunk_size=len(chunk_symbols),
+                    slim_qfq=True,
                 )
                 if bulk.get("status") != "AVAILABLE" or any(
                     item.get("coverage_status") != "COMPLETE"
@@ -931,42 +1062,54 @@ def run_source_symbol_price_profile(
                     for pos in range(0, len(chunk_symbols), page_size)
                 ]
 
-            all_pages: list[dict[str, Any]] = []
-            if prefetched_histories is not None and all(
+            use_prefetched = prefetched_histories is not None and all(
                 sym in prefetched_histories for sym in source_symbols
-            ):
-                for pos in range(0, len(source_symbols), page_size):
-                    page = _build_profile_page_from_histories(
-                        source_symbols=source_symbols[pos : pos + page_size],
-                        histories=prefetched_histories,
-                        sessions=sessions_tuple,
-                    )
-                    source_status_counts.update(page["bar_status_counts"])
-                    all_pages.append(page)
-            else:
-                with ThreadPoolExecutor(max_workers=read_workers) as read_pool:
-                    for chunk_pages in read_pool.map(_fetch_bulk_chunk, bulk_chunks):
-                        for page in chunk_pages:
-                            source_status_counts.update(page["bar_status_counts"])
-                            all_pages.append(page)
+            )
 
+            def _iter_profile_pages():
+                if use_prefetched:
+                    assert prefetched_histories is not None
+                    for pos in range(0, len(source_symbols), page_size):
+                        page = _build_profile_page_from_histories(
+                            source_symbols=source_symbols[pos : pos + page_size],
+                            histories=prefetched_histories,
+                            sessions=sessions_tuple,
+                        )
+                        source_status_counts.update(page["bar_status_counts"])
+                        yield page
+                else:
+                    with ThreadPoolExecutor(max_workers=read_workers) as read_pool:
+                        for chunk_pages in read_pool.map(
+                            _fetch_bulk_chunk, bulk_chunks
+                        ):
+                            for page in chunk_pages:
+                                source_status_counts.update(page["bar_status_counts"])
+                                yield page
+
+            # 有界背压流式提交：限制同时在途页数，避免 53 页全量堆积撑爆主进程 IPC 与内存。
+            max_in_flight = max(4, compute_workers * 2)
             if compute_pool is not None:
-                compute_futures = [
-                    compute_pool.submit(
-                        _profile_page_worker_compute_with_day,
-                        (
-                            page,
-                            target_session,
-                            sessions_tuple,
-                            _slice_cross_section_bundle(cross_section_bundle, page),
-                            source_capture_id,
-                            source_context,
-                        ),
+                in_flight: deque[Any] = deque()
+                for page in _iter_profile_pages():
+                    in_flight.append(
+                        compute_pool.submit(
+                            _profile_page_worker_compute_with_day,
+                            (
+                                page,
+                                target_session,
+                                sessions_tuple,
+                                _slice_cross_section_bundle(cross_section_bundle, page),
+                                source_capture_id,
+                                source_context,
+                            ),
+                        )
                     )
-                    for page in all_pages
-                ]
-                for fut in compute_futures:
-                    page_records, page_failures = fut.result()
+                    while len(in_flight) >= max_in_flight:
+                        page_records, page_failures = in_flight.popleft().result()
+                        consumer_failures += page_failures
+                        records.extend(page_records)
+                while in_flight:
+                    page_records, page_failures = in_flight.popleft().result()
                     consumer_failures += page_failures
                     records.extend(page_records)
             else:
@@ -982,12 +1125,17 @@ def run_source_symbol_price_profile(
                         source_context,
                     ),
                 ) as local_pool:
-                    compute_futures = [
-                        local_pool.submit(_profile_page_worker_compute, page)
-                        for page in all_pages
-                    ]
-                    for fut in compute_futures:
-                        page_records, page_failures = fut.result()
+                    in_flight = deque()
+                    for page in _iter_profile_pages():
+                        in_flight.append(
+                            local_pool.submit(_profile_page_worker_compute, page)
+                        )
+                        while len(in_flight) >= max_in_flight:
+                            page_records, page_failures = in_flight.popleft().result()
+                            consumer_failures += page_failures
+                            records.extend(page_records)
+                    while in_flight:
+                        page_records, page_failures = in_flight.popleft().result()
                         consumer_failures += page_failures
                         records.extend(page_records)
         if (

@@ -12,7 +12,7 @@ from math import sqrt
 import multiprocessing
 import os
 from statistics import median
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from stock_a.domain import FieldValue, unknown
 from stock_a.domain.tri_state import (
@@ -797,26 +797,24 @@ def _seed_preview_init(context: tuple[Any, ...]) -> None:
 
 
 def _seed_preview(candidate: Mapping[str, Any], context: tuple[Any, ...]):
-    target_session, _representative_capture_id, sessions, profile_contract = context
-    target_row = next(
-        (
-            row
-            for row in candidate["history_rows"]
-            if row.get("session_date") == target_session
-        ),
-        None,
+    target_session, _representative_capture_id, sessions, profile_contract, revision = (
+        context
     )
+    rows = candidate["history_rows"]
+    symbol = candidate["source_symbol"]
+    by_date = {row.get("session_date"): row for row in rows}
+    target_row = by_date.get(target_session)
     symbol_qfq_capture_id, symbol_raw_capture_id = _resolve_seed_target_capture_ids(
         target_row
     )
     try:
         preview = research_stock_pg_history_preview(
-            symbol=candidate["source_symbol"],
+            symbol=symbol,
             target_session=target_session.isoformat(),
             source_capture_id=symbol_qfq_capture_id,
             price_coordinate="FORWARD_ADJUSTED",
             session_dates=sessions,
-            history_rows=candidate["history_rows"],
+            history_rows=rows,
             profile_contract=profile_contract,
             selected_profile_fields=frozenset(
                 {"profile.compression", "profile.extension", "profile.ma_structure"}
@@ -835,10 +833,9 @@ def _seed_preview(candidate: Mapping[str, Any], context: tuple[Any, ...]):
             str(preview.get("reason") or "Seed目标日QFQ来源身份无效或不可计算"),
         )
     raw_coordinate_id = (
-        f"RAW_UNADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{symbol_raw_capture_id}:"
-        f"{candidate['source_symbol']}"
+        f"RAW_UNADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{symbol_raw_capture_id}:{symbol}"
         if symbol_raw_capture_id is not None
-        else f"RAW_UNADJUSTED:BAOSTOCK_COORDINATE_UNKNOWN:{candidate['source_symbol']}"
+        else f"RAW_UNADJUSTED:BAOSTOCK_COORDINATE_UNKNOWN:{symbol}"
     )
     target_observation = _core_observation_from_pg_price_row(
         target_row,
@@ -854,6 +851,28 @@ def _seed_preview(candidate: Mapping[str, Any], context: tuple[Any, ...]):
         if target_observation.state == "CONFIRMED_SUSPENSION"
         else None
     )
+    coords_by_session = _resolve_qfq_coordinates(symbol, sessions, by_date)
+    observations = tuple(
+        _core_observation_from_pg_price_row(
+            by_date.get(day),
+            session=day,
+            source_capture_id=symbol_qfq_capture_id if day == target_session else None,
+            price_coordinate="FORWARD_ADJUSTED",
+            coordinate_id=coords_by_session[day],
+        )
+        for day in sessions
+    )
+    previous = None
+    prior_close = None
+    if len(sessions) > 1:
+        prior_calendar = MarketSessionCalendar(
+            preview["window"]["calendar_id"], revision, sessions[:-1]
+        )
+        previous = calculate_core_ma20(
+            observations[:-1], official_calendar=prior_calendar
+        )
+        prior_close = observations[-2].close
+    current_close = observations[-1].close
     return {
         "window": {"calendar_id": preview["window"]["calendar_id"]},
         "target_bar_status": preview["target_bar_status"],
@@ -870,6 +889,7 @@ def _seed_preview(candidate: Mapping[str, Any], context: tuple[Any, ...]):
                 for item in preview["profile_preview"]["components"]
             ]
         },
+        "_seed_cross_inputs": (previous, prior_close, current_close),
     }, None
 
 
@@ -898,6 +918,7 @@ def compute_source_pool_seed(
     cross_section_universe_version: str | None = None,
     cross_section_universe_capture_id: int | None = None,
     universe_result: Mapping[str, Any] | None = None,
+    prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """按现役Core/Profile公式从已存PG原始行计算Seed，供初始化生产使用。"""
     validate_seed_worker_count(worker_count)
@@ -917,6 +938,7 @@ def compute_source_pool_seed(
         target_session=target_session,
         research_cutoff=research_cutoff,
         source_capture_id=source_capture_id,
+        prefetched_histories=prefetched_histories,
     )
     _, sessions, revision = resolve_pg_history_window(
         target_session.isoformat(), history_session_count
@@ -1072,7 +1094,7 @@ def compute_source_pool_seed(
         raise ValueError("画像没有覆盖完整来源池")
     seed_facts = {}
     offset = 0
-    context = (target_session, source_capture_id, sessions, profile_contract)
+    context = (target_session, source_capture_id, sessions, profile_contract, revision)
     bulk_target_symbols = tuple(
         sorted(
             sym
@@ -1081,20 +1103,52 @@ def compute_source_pool_seed(
         )
     )
     bulk_histories: dict[str, list[dict[str, Any]]] | None = None
-    if len(bulk_target_symbols) > 100:
+    session_set_seed = set(sessions)
+    if (
+        prefetched_histories is not None
+        and bulk_target_symbols
+        and all(sym in prefetched_histories for sym in bulk_target_symbols)
+    ):
+        sliced_histories: dict[str, list[dict[str, Any]]] = {}
+        prefetch_ok = True
+        for sym in bulk_target_symbols:
+            sym_rows = [
+                r
+                for r in prefetched_histories[sym]
+                if r.get("session_date") in session_set_seed
+            ]
+            if len(sym_rows) > 1 and any(
+                sym_rows[i]["session_date"] > sym_rows[i + 1]["session_date"]
+                for i in range(len(sym_rows) - 1)
+            ):
+                sym_rows.sort(key=lambda item: item["session_date"])
+            if not any(r.get("session_date") == target_session for r in sym_rows):
+                prefetch_ok = False
+                break
+            sliced_histories[sym] = sym_rows  # type: ignore[assignment]
+        if prefetch_ok:
+            bulk_histories = sliced_histories
+    if bulk_histories is None and len(bulk_target_symbols) > 100:
         bulk_resp = read_baostock_price_history_bulk(
             config,
             source_symbols=bulk_target_symbols,
             sessions=sessions,
             price_coordinate="FORWARD_ADJUSTED",
             cutoff=research_cutoff,
+            slim_qfq=True,
         )
         if bulk_resp.get("status") != "AVAILABLE" or any(
             item.get("coverage_status") != "COMPLETE"
             for item in bulk_resp.get("coverage", ())
         ):
             raise ValueError("Seed QFQ历史请求或行覆盖未闭合")
-        bulk_histories = bulk_resp["rows_by_symbol"]
+        from stock_a.application.pg_price_profiles import _slim_profile_history_row
+
+        bulk_histories = {
+            sym: [_slim_profile_history_row(r) for r in rs]
+            for sym, rs in bulk_resp["rows_by_symbol"].items()
+        }
+        del bulk_resp
     with ExitStack() as stack:
         pool = (
             stack.enter_context(
@@ -1108,6 +1162,7 @@ def compute_source_pool_seed(
             if worker_count > 1
             else None
         )
+        page_limit = 500 if bulk_histories is not None else 100
         while True:
             target_page = read_baostock_price_page(
                 config,
@@ -1116,9 +1171,10 @@ def compute_source_pool_seed(
                 source_capture_id=None,
                 price_coordinate="FORWARD_ADJUSTED",
                 offset=offset,
-                limit=100,
+                limit=page_limit,
                 market="ALL",
                 board="ALL",
+                allow_full_pool_page=(page_limit > 100),
             )
             if (
                 target_page["total_count"] < len(profiles)
@@ -1193,7 +1249,11 @@ def compute_source_pool_seed(
                 for symbol in page_symbols
             ]
             previews = (
-                pool.map(_seed_preview_worker, candidates, chunksize=5)
+                pool.map(
+                    _seed_preview_worker,
+                    candidates,
+                    chunksize=25 if len(candidates) >= 200 else 5,
+                )
                 if pool is not None
                 else (_seed_preview(candidate, context) for candidate in candidates)
             )
@@ -1218,33 +1278,10 @@ def compute_source_pool_seed(
                         "reason": error_code,
                     }
                     continue
-                by_date = {row["session_date"]: row for row in rows}
-                target_row = by_date[target_session]
-                symbol_qfq_capture_id, _ = _resolve_seed_target_capture_ids(target_row)
-                coords_by_session = _resolve_qfq_coordinates(symbol, sessions, by_date)
-                observations = tuple(
-                    _core_observation_from_pg_price_row(
-                        by_date.get(day),
-                        session=day,
-                        source_capture_id=symbol_qfq_capture_id
-                        if day == target_session
-                        else None,
-                        price_coordinate="FORWARD_ADJUSTED",
-                        coordinate_id=coords_by_session[day],
-                    )
-                    for day in sessions
+                target_row = next(
+                    row for row in rows if row.get("session_date") == target_session
                 )
-                previous = None
-                prior_close = None
-                if len(sessions) > 1:
-                    prior_calendar = MarketSessionCalendar(
-                        preview["window"]["calendar_id"], revision, sessions[:-1]
-                    )
-                    previous = calculate_core_ma20(
-                        observations[:-1], official_calendar=prior_calendar
-                    )
-                    prior_close = observations[-2].close
-                current_close = observations[-1].close
+                previous, prior_close, current_close = preview.pop("_seed_cross_inputs")
                 qfq_close_quality = target_row.get("qfq_close_quality")
                 qfq_close_reason = target_row.get("qfq_close_reason")
                 if "qfq_close_quality" not in target_row:
@@ -1388,6 +1425,9 @@ def compute_source_pool_seed(
             offset = target_page["next_offset"]
             if offset is None:
                 break
+    if bulk_histories is not None:
+        bulk_histories.clear()
+        bulk_histories = None
     expected_symbols = (
         set(profiles) if selected_symbols is None else set(profiles) & selected_symbols
     )

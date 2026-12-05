@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import threading
 import hashlib
 import json
@@ -13435,6 +13436,7 @@ def _execute_shared_production_chain_impl(
             date.fromisoformat(day)
             for day in plan.get("module_output_sessions", {}).get("CROSS_SECTION", ())
         )
+        cs_shared_cache: dict[str, Any] = {}
         for day in cross_days:
             day_units = [
                 unit
@@ -13458,6 +13460,7 @@ def _execute_shared_production_chain_impl(
                     source_capture_id=source_capture_id,
                     directory_capture_id=day_dir_capture_id,
                     stock_basic_capture_id=selected_basic_capture_id,
+                    shared_input_cache=cs_shared_cache,
                 )
                 expected_by_table = {
                     "stock.source_cross_section_day_facts": report["row_count"],
@@ -13515,6 +13518,7 @@ def _execute_shared_production_chain_impl(
                         f"全市场横截面({day})未闭合：{str(error)[:300]}",
                     )
                 )
+        cs_shared_cache.clear()
     if "MARKET_BREADTH" in base_modules:
         from stock_a.application.source_market_context import (
             compute_source_market_context,
@@ -14020,6 +14024,7 @@ def _execute_shared_production_chain_impl(
         )
         from stock_a.application.pg_price_profiles import (
             _profile_contract_worker_init,
+            _slim_profile_history_row as _slim_prof_row,
             resolve_date_effective_universe as _resolve_prof_univ,
             resolve_pg_history_window as _resolve_prof_win,
         )
@@ -14075,6 +14080,7 @@ def _execute_shared_production_chain_impl(
                         price_coordinate="FORWARD_ADJUSTED",
                         cutoff=cutoff,
                         chunk_size=len(_syms),
+                        slim_qfq=True,
                     )
                     if _bulk.get("status") != "AVAILABLE" or any(
                         item.get("coverage_status") != "COMPLETE"
@@ -14084,7 +14090,10 @@ def _execute_shared_production_chain_impl(
                         for item in _bulk.get("coverage", ())
                     ):
                         return None
-                    return _bulk["rows_by_symbol"]
+                    return {
+                        sym: [_slim_prof_row(r) for r in rs]
+                        for sym, rs in _bulk["rows_by_symbol"].items()
+                    }
 
                 _merged_histories: dict[str, list[dict[str, Any]]] = {}
                 _prefetch_ok = True
@@ -14098,10 +14107,13 @@ def _execute_shared_production_chain_impl(
                         _merged_histories.update(_part)
                 if _prefetch_ok and len(_merged_histories) == len(_union_symbols):
                     prefetched_profile_histories = _merged_histories
+                else:
+                    _merged_histories.clear()
+                del _merged_histories
         except Exception:  # noqa: BLE001 - 预读失败时安全回退逐日读取，不改变业务语义。
             prefetched_profile_histories = None
 
-        _prof_workers = min(8, max(1, (_os_prof.cpu_count() or 1) - 2))
+        _prof_workers = min(6, max(1, (_os_prof.cpu_count() or 1) - 2))
         if _prof_workers > 1:
             shared_profile_pool = _ProfPoolExecutor(
                 max_workers=_prof_workers,
@@ -14177,7 +14189,11 @@ def _execute_shared_production_chain_impl(
                 )
     finally:
         if shared_profile_pool is not None:
-            shared_profile_pool.shutdown(wait=True)
+            shared_profile_pool.shutdown(wait=True, cancel_futures=True)
+        if prefetched_profile_histories is not None:
+            prefetched_profile_histories.clear()
+            prefetched_profile_histories = None
+        gc.collect()
 
     # Core/Profile 重算会按实际后继窗口失效正式市场宽度。市场宽度首次生产
     # 在前面的 MARKET_BREADTH 段；在同一任务内完成画像后，重产本请求选择的
@@ -14342,6 +14358,7 @@ def _execute_shared_production_chain_impl(
                 "MARKET_PARTICIPATION", ()
             )
         )
+        shared_mp_profile_catalog: dict[str, Any] | None = None
         for day in target_days:
             day_units = [
                 unit
@@ -14364,9 +14381,11 @@ def _execute_shared_production_chain_impl(
                         plan.get("profile_history_session_count") or 1,
                     )
                 )
-                profile_catalog = source_symbol_price_profile_snapshots(
-                    config, max_target_session=day
-                )
+                if shared_mp_profile_catalog is None:
+                    shared_mp_profile_catalog = source_symbol_price_profile_snapshots(
+                        config, max_target_session=max(target_days)
+                    )
+                profile_catalog = shared_mp_profile_catalog
                 day_profile_all = [
                     item
                     for item in profile_catalog.get("snapshots", ())
@@ -14501,6 +14520,116 @@ def _execute_shared_production_chain_impl(
             "d0_profile_history_session_counts_by_session", {}
         )
         d1_history_windows = plan.get("d1_history_session_counts_by_session", {})
+        pending_d0_d1_days = [
+            day_text
+            for day_text in sorted(d0_days | d1_days)
+            if any(
+                unit.get("stage_code") in {"STATIC_RESEARCH", "D0_D1"}
+                and unit.get("target_session") == date.fromisoformat(day_text)
+                and unit.get("status") == "NOT_STARTED"
+                for unit in plan.get("stage_units", ())
+            )
+        ]
+        d0_d1_prefetched_histories: dict[str, list[dict[str, Any]]] | None = None
+        if len(pending_d0_d1_days) >= 2:
+            # 多日 D0/D1 + Seed 共享一次 QFQ 历史并集预读，消除 6 天 × (D1+Seed) 12 轮全池重复扫 PG。
+            try:
+                from concurrent.futures import ThreadPoolExecutor as _D0D1ReadExecutor
+                from stock_a.application.pg_price_profiles import (
+                    _PROFILE_SLIM_ROW_KEYS as _D0D1_BASE_SLIM_KEYS,
+                    resolve_date_effective_universe as _resolve_d0d1_univ,
+                    resolve_pg_history_window as _resolve_d0d1_win,
+                )
+                from stock_a.storage.postgres.baostock_price_facts import (
+                    read_baostock_price_history_bulk as _read_d0d1_bulk,
+                )
+
+                _d0d1_slim_keys = _D0D1_BASE_SLIM_KEYS | {"source_available_at"}
+                _union_d0d1_sessions: set[date] = set()
+                _union_d0d1_symbols: set[str] = set()
+                for _dt in pending_d0_d1_days:
+                    _dd = date.fromisoformat(_dt)
+                    if _dt in d0_days:
+                        _pw = int(
+                            d0_history_windows.get(
+                                _dt,
+                                profile_windows.get(
+                                    _dt, plan.get("profile_history_session_count") or 1
+                                ),
+                            )
+                        )
+                        _, _ps, _ = _resolve_d0d1_win(_dt, _pw)
+                        _union_d0d1_sessions.update(_ps)
+                    if _dt in d1_days:
+                        _dw = int(
+                            d1_history_windows.get(
+                                _dt, plan.get("d1_calculation_session_count") or 2
+                            )
+                        )
+                        _, _ds, _ = _resolve_d0d1_win(_dt, _dw)
+                        _union_d0d1_sessions.update(_ds)
+                    _u = _resolve_d0d1_univ(
+                        config,
+                        session_date=_dd,
+                        directory_capture_id=_day_universe_capture_id(_dd),
+                        research_eligible_only=True,
+                    )
+                    if _u.get("status") != "AVAILABLE":
+                        _u = _resolve_d0d1_univ(
+                            config,
+                            session_date=_dd,
+                            directory_capture_id=None,
+                            research_eligible_only=True,
+                        )
+                    if _u.get("status") != "AVAILABLE":
+                        _union_d0d1_symbols.clear()
+                        break
+                    _union_d0d1_symbols.update(_u.get("members", ()))
+                if _union_d0d1_sessions and _union_d0d1_symbols:
+                    _u_sess = tuple(sorted(_union_d0d1_sessions))
+                    _u_syms = tuple(sorted(_union_d0d1_symbols))
+                    _u_chunks = [
+                        _u_syms[i : i + 500] for i in range(0, len(_u_syms), 500)
+                    ]
+
+                    def _fetch_d0d1_chunk(
+                        _syms: tuple[str, ...],
+                    ) -> dict[str, list[dict[str, Any]]] | None:
+                        _b = _read_d0d1_bulk(
+                            config,
+                            source_symbols=_syms,
+                            sessions=_u_sess,
+                            price_coordinate="FORWARD_ADJUSTED",
+                            cutoff=cutoff,
+                            chunk_size=len(_syms),
+                            slim_qfq=True,
+                        )
+                        if _b.get("status") != "AVAILABLE" or any(
+                            it.get("coverage_status") != "COMPLETE"
+                            for it in _b.get("coverage", ())
+                        ):
+                            return None
+                        return {
+                            sym: [
+                                {k: v for k, v in r.items() if k in _d0d1_slim_keys}
+                                for r in rs
+                            ]
+                            for sym, rs in _b["rows_by_symbol"].items()
+                        }
+
+                    _merged_d0d1: dict[str, list[dict[str, Any]]] = {}
+                    _ok_d0d1 = True
+                    with _D0D1ReadExecutor(max_workers=2) as _rd_pool:
+                        for _part in _rd_pool.map(_fetch_d0d1_chunk, _u_chunks):
+                            if _part is None:
+                                _ok_d0d1 = False
+                                break
+                            _merged_d0d1.update(_part)
+                    if _ok_d0d1 and len(_merged_d0d1) == len(_u_syms):
+                        d0_d1_prefetched_histories = _merged_d0d1
+            except Exception:  # noqa: BLE001 - 预读失败时静默退回逐日读取，不影响正确性
+                d0_d1_prefetched_histories = None
+        prev_day_launch_page: dict[str, Any] | None = None
         for day_text in sorted(d0_days | d1_days):
             day = date.fromisoformat(day_text)
             include_d0 = day_text in d0_days
@@ -14578,6 +14707,8 @@ def _execute_shared_production_chain_impl(
                 )
             )
             begin_callback(job_id=job_id, units=day_units)
+            early_resolved_d0_d1_keys: set[tuple[Any, ...]] = set()
+            day_after_launch_holder: dict[str, Any] = {}
             try:
                 day_cross_section_scope = (
                     plan.get("_cross_section_scope_by_day", {}).get(day_text)
@@ -14586,6 +14717,78 @@ def _execute_shared_production_chain_impl(
                 )
                 if not isinstance(day_cross_section_scope, Mapping):
                     day_cross_section_scope = {}
+
+                def _emit_d0_d1_progress(
+                    _write_result: Mapping[str, Any],
+                    _prep_report: Mapping[str, Any],
+                ) -> None:
+                    _cal_rev = _prep_report.get("calendar", {}).get("calendar_revision")
+                    if not isinstance(_cal_rev, str) or not _cal_rev:
+                        return
+                    for _u in day_units:
+                        if _u["stage_code"] != "D0_D1":
+                            continue
+                        _tbl = _u["business_table"]
+                        _tname = _tbl.rsplit(".", 1)[-1]
+                        if _tname == "source_research_enrollments":
+                            _enr = _write_result.get("research_enrollments", {})
+                            _exp = _enr.get("expected")
+                            _ins = _enr.get("inserted", 0)
+                        else:
+                            _exp = _write_result.get("rows_expected", {}).get(_tname)
+                            _ins = _write_result.get("rows_inserted", {}).get(_tname, 0)
+                        _pver = _write_result.get("producer_versions", {}).get(_tname)
+                        if type(_exp) is not int or type(_ins) is not int:
+                            continue
+                        _act = data_job_pg.read_business_table_count(
+                            config,
+                            business_table=_tbl,
+                            target_session=day,
+                            research_cutoff=cutoff,
+                            source_capture_id=day_source_capture_id,
+                            profile_history_session_count=None,
+                            d1_history_session_count=(
+                                d1_history_count
+                                if _tname
+                                in {
+                                    "source_d1_structure_day_facts",
+                                    "source_d1_material_anchor_day_facts",
+                                }
+                                else None
+                            ),
+                            producer_version=_pver,
+                            calendar_revision=_cal_rev,
+                        )
+                        if _act != _exp:
+                            return
+                        progress_callback(
+                            job_id=job_id,
+                            stage_code=_u["stage_code"],
+                            target_session=day,
+                            business_table=_tbl,
+                            source_capture_id=day_source_capture_id,
+                            profile_history_session_count=None,
+                            d1_history_session_count=(
+                                d1_history_count
+                                if _tname
+                                in {
+                                    "source_d1_structure_day_facts",
+                                    "source_d1_material_anchor_day_facts",
+                                }
+                                else None
+                            ),
+                            expected_rows=_exp,
+                            inserted_rows=_ins,
+                            quality_status=str(_write_result.get("status")),
+                            no_change=_ins == 0,
+                            profile_revision=None,
+                            producer_version=_pver,
+                            calendar_revision=_cal_rev,
+                        )
+                        _uk = unit_key(_u)
+                        resolved_unit_keys.add(_uk)
+                        early_resolved_d0_d1_keys.add(_uk)
+
                 report = run_source_research_day(
                     config,
                     target_session=day,
@@ -14601,7 +14804,17 @@ def _execute_shared_production_chain_impl(
                     include_static=include_d0,
                     worker_count=min(8, max(1, os.cpu_count() or 1)),
                     cross_section_universe_capture_id=_day_universe_capture_id(day),
+                    _prefetched_before_launch_page=prev_day_launch_page,
+                    _after_launch_page_out=day_after_launch_holder
+                    if include_d0
+                    else None,
+                    on_d0_d1_persisted=_emit_d0_d1_progress,
+                    prefetched_histories=d0_d1_prefetched_histories,
                 )
+                if "page" in day_after_launch_holder:
+                    prev_day_launch_page = day_after_launch_holder["page"]
+                else:
+                    prev_day_launch_page = None
                 if report.get("status") != "PERSISTED":
                     raise DataJobError(
                         "SOURCE_RESEARCH_DAY_NOT_PERSISTED",
@@ -14620,7 +14833,10 @@ def _execute_shared_production_chain_impl(
                         "D0/D1持久化回执缺少官方日历修订。",
                         status=409,
                     )
+                source_result = static_result if include_d0 else persistence
                 for unit in day_units:
+                    if unit_key(unit) in early_resolved_d0_d1_keys:
+                        continue
                     table = unit["business_table"]
                     table_name = table.rsplit(".", 1)[-1]
                     if unit["stage_code"] == "STATIC_RESEARCH":
@@ -14760,8 +14976,11 @@ def _execute_shared_production_chain_impl(
                         profile_revision_filter=profile_revision,
                     )
             except Exception as error:  # noqa: BLE001 - 故障按真实单日域披露。
+                remaining_units = [
+                    u for u in day_units if unit_key(u) not in early_resolved_d0_d1_keys
+                ]
                 mark_units_incomplete(
-                    day_units,
+                    remaining_units or day_units,
                     stage_code=None,
                     error=error,
                     message_prefix="D0/D1计算、typed写入或读回未闭合",
@@ -14772,6 +14991,15 @@ def _execute_shared_production_chain_impl(
                         f"D0/D1({day.isoformat()})未闭合：{str(error)[:300]}",
                     )
                 )
+            finally:
+                report = None
+                day_after_launch_holder = {}
+                gc.collect()
+        prev_day_launch_page = None
+        if d0_d1_prefetched_histories is not None:
+            d0_d1_prefetched_histories.clear()
+            d0_d1_prefetched_histories = None
+            gc.collect()
 
     if "MARKET_INDICES_ENV" in base_modules:
         from stock_a.research.market_indices import MARKET_INDEX_CONTRACT_VERSION
@@ -15103,7 +15331,7 @@ def _execute_shared_production_chain_impl(
                     stage_code="FOCUS_FORMAL",
                     target_session=day,
                     business_table=unit["business_table"],
-                    source_capture_id=source_capture_id,
+                    source_capture_id=day_ff_cap,
                     profile_history_session_count=None,
                     d1_history_session_count=None,
                     expected_rows=expected_rows,
@@ -16306,6 +16534,9 @@ def _execute_shared_production_chain_impl(
                         f"R03正式板块({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
+            finally:
+                r03_res = None
+                gc.collect()
 
     if "FOCUS_FORMAL" in research_modules:
         from stock_a.application.source_frozen_rules import (
@@ -16495,6 +16726,11 @@ def _execute_shared_production_chain_impl(
                     research_cutoff=cutoff,
                     source_capture_id=day_cap,
                     snapshot_ids=day_snapshots,
+                    allow_restatement=(
+                        bool(plan.get("allow_revision", False))
+                        or plan.get("operation") == "RECOMPUTE"
+                        or plan.get("job_type") == "RECOMPUTE"
+                    ),
                 )
                 seed_scope = report.get("seed_scope", {})
                 expected_rows = report.get("context_rows_expected")
@@ -17785,6 +18021,7 @@ def _execute_shared_production_chain_impl(
                         in {"FILL_MISSING", "RECOMPUTE", "CLEAR_AND_REGENERATE"}
                     ),
                     cross_capture=True,
+                    allow_revision=bool(plan.get("allow_revision", False)),
                 )
                 for unit in seg_units:
                     target_key = unit["target_session"].isoformat()

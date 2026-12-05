@@ -326,8 +326,9 @@ def build_sector_pulse_cohort_outcomes(
                             unknown_member_count_sum += unknown
                         if status == "OBSERVED" and value is not None:
                             values.append(value)
-                        for reason in reasons:
-                            reason_counts[("OUTCOME", status, reason)] += 1
+                        if status != "OBSERVED":
+                            for reason in reasons:
+                                reason_counts[("OUTCOME", status, reason)] += 1
 
                     for quality_status, codes in grouping_reasons.get(
                         (kind, axis, state), {}

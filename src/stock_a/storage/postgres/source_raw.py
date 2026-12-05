@@ -181,7 +181,7 @@ def _transaction(
                 yield connection, cursor, None
     except RawSourcePgError:
         raise
-    except Exception as error:
+    except psycopg.Error as error:
         if getattr(error, "preserve_transaction_error", False) is True:
             raise
         sqlstate = getattr(error, "sqlstate", None)

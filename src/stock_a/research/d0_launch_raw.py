@@ -143,6 +143,11 @@ def _predicate(
     }
 
 
+_QFQ_CLOSE_REQUIRED_FIELDS = frozenset({"date", "code", "close"})
+_QFQ_OHLC_REQUIRED_FIELDS = frozenset({"date", "code", "open", "high", "low", "close"})
+_UNSET = object()
+
+
 def _window_source_row(
     session: date,
     rows: Mapping[date, Mapping[str, Any] | None],
@@ -150,6 +155,8 @@ def _window_source_row(
     source_symbol: str,
     source_capture_id: int,
     price_coordinate: str,
+    _target_row: Any = _UNSET,
+    _target_qfq_cap: Any = _UNSET,
 ) -> tuple[Mapping[str, Any] | None, str | None]:
     row = rows.get(session)
     if row is None:
@@ -158,9 +165,17 @@ def _window_source_row(
         return row, "RAW_SOURCE_IDENTITY_MISMATCH"
     if price_coordinate != "FORWARD_ADJUSTED":
         return row, "RAW_COORDINATE_MISMATCH"
-    target_session = rows.get("_target_session")
-    target_row = rows.get(target_session) if isinstance(target_session, date) else None
-    target_qfq_cap = _resolve_target_qfq_capture_id(target_row, source_capture_id)
+    if _target_row is _UNSET:
+        target_session = rows.get("_target_session")
+        target_row = (
+            rows.get(target_session) if isinstance(target_session, date) else None
+        )
+    else:
+        target_row = _target_row
+    if _target_qfq_cap is _UNSET:
+        target_qfq_cap = _resolve_target_qfq_capture_id(target_row, source_capture_id)
+    else:
+        target_qfq_cap = _target_qfq_cap
     row_qfq_cap = row.get("qfq_source_capture_id")
     if type(row_qfq_cap) is not int or row_qfq_cap <= 0:
         return row, "QFQ_SOURCE_CAPTURE_MISSING"
@@ -181,17 +196,15 @@ def _window_source_row(
     response_session = row.get("qfq_response_session_date")
     response_source_code = row.get("qfq_response_source_code")
     if (
-        response_session not in (session, session.isoformat())
+        (response_session != session and response_session != session.isoformat())
         or not isinstance(response_source_code, str)
         or response_source_code.upper() != source_symbol
     ):
         return row, "QFQ_RESPONSE_IDENTITY_MISMATCH"
     response_fields = row.get("qfq_response_fields")
-    if not isinstance(response_fields, (list, tuple, set, frozenset)) or not {
-        "date",
-        "code",
-        "close",
-    }.issubset(response_fields):
+    if not isinstance(
+        response_fields, (list, tuple, set, frozenset)
+    ) or not _QFQ_CLOSE_REQUIRED_FIELDS.issubset(response_fields):
         return row, "QFQ_RESPONSE_FIELDS_NOT_CLOSED"
     if row.get("qfq_bar_status") != "TARGET_PRESENT":
         return row, "OFFICIAL_SESSION_BAR_MISSING"
@@ -212,6 +225,8 @@ def _window_close(
     source_symbol: str,
     source_capture_id: int,
     price_coordinate: str,
+    _target_row: Any = _UNSET,
+    _target_qfq_cap: Any = _UNSET,
 ) -> tuple[Mapping[str, Any] | None, dict[str, Fraction] | None, str | None]:
     """只验证严格QFQ收盘字段，供close-only谓词使用。"""
     row, error = _window_source_row(
@@ -220,6 +235,8 @@ def _window_close(
         source_symbol=source_symbol,
         source_capture_id=source_capture_id,
         price_coordinate=price_coordinate,
+        _target_row=_target_row,
+        _target_qfq_cap=_target_qfq_cap,
     )
     if error:
         return row, None, error
@@ -252,6 +269,8 @@ def _window_row(
     source_symbol: str,
     source_capture_id: int,
     price_coordinate: str,
+    _target_row: Any = _UNSET,
+    _target_qfq_cap: Any = _UNSET,
 ) -> tuple[Mapping[str, Any] | None, dict[str, Fraction] | None, str | None]:
     """验证计算CLV等完整OHLC谓词所需的同捕获QFQ价格行。"""
     row, error = _window_source_row(
@@ -260,20 +279,17 @@ def _window_row(
         source_symbol=source_symbol,
         source_capture_id=source_capture_id,
         price_coordinate=price_coordinate,
+        _target_row=_target_row,
+        _target_qfq_cap=_target_qfq_cap,
     )
     if error:
         return row, None, error
     if row is None:
         return None, None, "OFFICIAL_SESSION_ROW_MISSING"
     response_fields = row.get("qfq_response_fields")
-    if not isinstance(response_fields, (list, tuple, set, frozenset)) or not {
-        "date",
-        "code",
-        "open",
-        "high",
-        "low",
-        "close",
-    }.issubset(response_fields):
+    if not isinstance(
+        response_fields, (list, tuple, set, frozenset)
+    ) or not _QFQ_OHLC_REQUIRED_FIELDS.issubset(response_fields):
         return row, None, "QFQ_RESPONSE_FIELDS_NOT_CLOSED"
     if row.get("qfq_price_quality") == "BAD_VALUE":
         return row, None, "RAW_PRICE_QUALITY_BAD"
@@ -461,29 +477,45 @@ def calculate_d0_launch_confirm_raw(
             for key, formula in formulas.items()
         }
     else:
+        target_row_cached = rows.get(target_session)
+        target_qfq_cap_cached = _resolve_target_qfq_capture_id(
+            target_row_cached, source_capture_id
+        )
         checked: dict[
             date,
             tuple[Mapping[str, Any] | None, dict[str, Fraction] | None, str | None],
-        ] = {
-            session: _window_row(
+        ] = {}
+        close_checked: dict[
+            date,
+            tuple[Mapping[str, Any] | None, dict[str, Fraction] | None, str | None],
+        ] = {}
+        for session in sessions:
+            row_res = _window_row(
                 session,
                 rows,
                 source_symbol=source_symbol,
                 source_capture_id=source_capture_id,
                 price_coordinate=price_coordinate,
+                _target_row=target_row_cached,
+                _target_qfq_cap=target_qfq_cap_cached,
             )
-            for session in sessions
-        }
-        close_checked = {
-            session: _window_close(
-                session,
-                rows,
-                source_symbol=source_symbol,
-                source_capture_id=source_capture_id,
-                price_coordinate=price_coordinate,
-            )
-            for session in sessions
-        }
+            checked[session] = row_res
+            if row_res[2] is None and row_res[1] is not None:
+                close_checked[session] = (
+                    row_res[0],
+                    {"close": row_res[1]["close"]},
+                    None,
+                )
+            else:
+                close_checked[session] = _window_close(
+                    session,
+                    rows,
+                    source_symbol=source_symbol,
+                    source_capture_id=source_capture_id,
+                    price_coordinate=price_coordinate,
+                    _target_row=target_row_cached,
+                    _target_qfq_cap=target_qfq_cap_cached,
+                )
         prior = sessions[:20]
         current_session = sessions[-1]
         previous_session = sessions[-2]
@@ -735,26 +767,37 @@ def calculate_d0_recovery_turn_raw(
         raise ValueError("恢复诊断的官方会话窗口无效")
     rows = dict(history_rows_by_session)
     rows["_target_session"] = target_session
-    checked = [
-        _window_row(
+    target_row_cached = rows.get(target_session)
+    target_qfq_cap_cached = _resolve_target_qfq_capture_id(
+        target_row_cached, source_capture_id
+    )
+    checked = []
+    close_checked = []
+    for day in sessions:
+        row_res = _window_row(
             day,
             rows,
             source_symbol=source_symbol,
             source_capture_id=source_capture_id,
             price_coordinate=price_coordinate,
+            _target_row=target_row_cached,
+            _target_qfq_cap=target_qfq_cap_cached,
         )
-        for day in sessions
-    ]
-    close_checked = [
-        _window_close(
-            day,
-            rows,
-            source_symbol=source_symbol,
-            source_capture_id=source_capture_id,
-            price_coordinate=price_coordinate,
-        )
-        for day in sessions
-    ]
+        checked.append(row_res)
+        if row_res[2] is None and row_res[1] is not None:
+            close_checked.append((row_res[0], {"close": row_res[1]["close"]}, None))
+        else:
+            close_checked.append(
+                _window_close(
+                    day,
+                    rows,
+                    source_symbol=source_symbol,
+                    source_capture_id=source_capture_id,
+                    price_coordinate=price_coordinate,
+                    _target_row=target_row_cached,
+                    _target_qfq_cap=target_qfq_cap_cached,
+                )
+            )
 
     def price(index, field):
         if index < -len(checked) or index >= len(checked):

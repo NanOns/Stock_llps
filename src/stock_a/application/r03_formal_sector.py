@@ -85,10 +85,13 @@ def _compute_r03_loo_batch_parallel(
     loo_baselines: Mapping[str, Mapping[str, Any]],
     kind_membership_known_map: Mapping[str, bool],
 ) -> list[tuple[str, Mapping[str, Any]]]:
-    """多核并行计算单日全部 LOO 目标，保持输入顺序与单核 100% 等价。"""
+    """计算单日全部 LOO 目标；已具备 O(1) 增量基线时直接单进程高速执行，免去跨进程 pickle 与子进程内存开销。"""
     n_targets = len(loo_target_list)
+    has_o1_state = bool(loo_baselines) and all(
+        "loo_state_t" in bl for bl in loo_baselines.values()
+    )
     cpu_count = os.cpu_count() or 1
-    workers = min(12, max(1, cpu_count - 2))
+    workers = 1 if has_o1_state else min(6, max(1, cpu_count - 2))
     if workers <= 1 or n_targets < 200:
         out: list[tuple[str, Mapping[str, Any]]] = []
         for target in loo_target_list:

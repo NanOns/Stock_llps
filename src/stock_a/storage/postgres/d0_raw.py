@@ -342,6 +342,14 @@ def _read_target_rows(
     return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
 
 
+_QFQ_CLOSE_FIELDS = frozenset({"date", "code", "close"})
+_QFQ_VALID_PRICE_QUALITIES = frozenset(
+    {"OBSERVED", "UNKNOWN", "NOT_APPLICABLE", "BAD_VALUE"}
+)
+_REQ_EMPTY = (None, None, None, None, None)
+_CAP_EMPTY = (None, None, None, None, None, None, None, None, None)
+
+
 def _read_history_grid(
     cursor: Any,
     *,
@@ -355,11 +363,88 @@ def _read_history_grid(
         raise D0RawPgError(
             "D0_HISTORY_SCOPE_EXCEEDED", "双坐标RAW/QFQ历史读取超过有界上限。"
         )
-    fetched = []
-    chunk_size = max(1, min(100, 1500 // len(sessions)))
-    for start in range(0, len(source_symbols), chunk_size):
+    # 1. 预加载极小元数据表 source_captures（全表仅十余行）与 source_capture_requests(adjustment_flag='2')，
+    # 避免按块循环时 88 次 LEFT JOIN + upper(source_code) 触发全表扫描与排序。
+    cursor.execute(
+        """SELECT capture_id,capture_uuid,provider,range_start_session,
+                  range_end_session,price_coordinates,source_time_quality,
+                  source_clock_role,source_available_at,normalized_count
+           FROM stock.source_captures"""
+    )
+    captures_by_id: dict[int, tuple[Any, ...]] = {}
+    cap_ref_ok_by_id: dict[int, bool] = {}
+    sv_range_end = source_version["range_end_session"]
+    sv_unit_contract = source_version["unit_contract_version"]
+    for cap_row in cursor.fetchall():
+        cid = int(cap_row[0])
+        coords = tuple(cap_row[5] or ())
+        cap_meta = (
+            cap_row[1],
+            cap_row[2],
+            cap_row[3],
+            cap_row[4],
+            coords,
+            cap_row[6],
+            cap_row[7],
+            cap_row[8],
+            cap_row[9],
+        )
+        captures_by_id[cid] = cap_meta
+        cap_ref_ok_by_id[cid] = (
+            cap_row[1] is not None
+            and cap_row[2] == "BAOSTOCK"
+            and cap_row[4] is not None
+            and cap_row[4] <= sv_range_end
+            and "FORWARD_ADJUSTED" in coords
+            and cap_row[7] == "BAOSTOCK_QUERY_CAPTURED_NON_PIT"
+        )
+
+    if len(source_symbols) <= 50:
         cursor.execute(
-            """SELECT p.source_symbol,d.session_date,r.source_capture_id,
+            """SELECT capture_id,upper(source_code),adjustment_flag,
+                      request_status,eligible_start_session,
+                      eligible_end_session,completed_through_session
+               FROM stock.source_capture_requests
+               WHERE adjustment_flag='2'
+                 AND upper(source_code)=ANY(%s::text[])""",
+            (list(source_symbols),),
+        )
+    else:
+        cursor.execute(
+            """SELECT capture_id,upper(source_code),adjustment_flag,
+                      request_status,eligible_start_session,
+                      eligible_end_session,completed_through_session
+               FROM stock.source_capture_requests
+               WHERE adjustment_flag='2'"""
+        )
+    req_by_cap_sym: dict[tuple[int, str], tuple[Any, ...]] = {}
+    duplicate_req_keys: set[tuple[int, str]] = set()
+    for req_row in cursor.fetchall():
+        rkey = (int(req_row[0]), str(req_row[1]))
+        if rkey in req_by_cap_sym:
+            duplicate_req_keys.add(rkey)
+        else:
+            req_by_cap_sym[rkey] = (
+                req_row[2],
+                req_row[3],
+                req_row[4],
+                req_row[5],
+                req_row[6],
+            )
+
+    result: dict[str, dict[date, dict[str, Any] | None]] = {
+        symbol: {session: None for session in sessions} for symbol in source_symbols
+    }
+    session_list = list(sessions)
+    present_rows = 0
+    fields_intern: dict[tuple[str, ...], tuple[str, ...]] = {}
+    bar_statuses = source_raw._BAR_STATUSES
+    qualities = source_raw._QUALITY
+    chunk_size = 500
+    for start in range(0, len(source_symbols), chunk_size):
+        sym_chunk = list(source_symbols[start : start + chunk_size])
+        cursor.execute(
+            """SELECT r.source_symbol,r.session_date,r.source_capture_id,
                       r.raw_source_capture_id,r.qfq_source_capture_id,
                       r.bar_status,r.bar_reason,r.qfq_bar_status,r.qfq_bar_reason,
                       r.raw_open,r.raw_high,r.raw_low,r.raw_close,
@@ -374,11 +459,6 @@ def _read_history_grid(
                       r.qfq_price_quality,r.qfq_price_reason,
                       r.qfq_response_session_date,r.qfq_response_source_code,
                       r.qfq_adjustflag,r.qfq_response_fields,
-                      q.adjustment_flag AS adjustment_flag,
-                      q.request_status AS qfq_request_status,
-                      q.eligible_start_session AS qfq_eligible_start_session,
-                      q.eligible_end_session AS qfq_eligible_end_session,
-                      q.completed_through_session AS qfq_completed_through_session,
                       r.raw_amount,
                       r.raw_amount_quality,r.raw_amount_reason,r.amount_quality,
                       r.amount_reason,r.amount_unit_status,r.raw_volume,
@@ -390,80 +470,111 @@ def _read_history_grid(
                       r.raw_tradestatus_quality,r.raw_tradestatus_reason,r.raw_is_st_value,
                       r.raw_is_st_quality,r.raw_is_st_reason,r.source_code,r.returned_fields,
                       r.unit_contract_version,r.observed_started_at,r.observed_completed_at,
-                      r.source_clock_role,r.source_available_at,c.capture_uuid,c.provider,
-                      c.range_start_session,c.range_end_session,c.price_coordinates,
-                      c.source_time_quality,c.source_clock_role AS registered_clock_role,
-                      c.source_available_at AS capture_available_at,c.normalized_count
-               FROM unnest(%s::text[]) AS p(source_symbol)
-               CROSS JOIN unnest(%s::date[]) AS d(session_date)
-               LEFT JOIN stock.source_raw_daily r
-                 ON r.source_symbol=p.source_symbol AND r.session_date=d.session_date
-                AND r.qfq_source_capture_id IS NOT NULL
-               LEFT JOIN stock.source_capture_requests q
-                 ON q.capture_id=r.qfq_source_capture_id
-                AND upper(q.source_code)=upper(r.source_code) AND q.adjustment_flag='2'
-               LEFT JOIN stock.source_captures c ON c.capture_id=r.qfq_source_capture_id
-               ORDER BY p.source_symbol COLLATE "C",d.session_date""",
-            (
-                list(source_symbols[start : start + chunk_size]),
-                list(sessions),
-            ),
+                      r.source_clock_role,r.source_available_at
+               FROM stock.source_raw_daily r
+               WHERE r.source_symbol=ANY(%s::text[])
+                 AND r.session_date=ANY(%s::date[])
+                 AND r.qfq_source_capture_id IS NOT NULL""",
+            (sym_chunk, session_list),
         )
-        column_names = [column.name for column in cursor.description]
-        fetched.extend(cursor.fetchall())
-    if len(fetched) != cells:
-        raise D0RawPgError(
-            "D0_HISTORY_GRID_INCOMPLETE",
-            "RAW/QFQ历史查询没有返回完整来源代码×会话网格。",
-        )
-    result = {symbol: {} for symbol in source_symbols}
-    present_rows = 0
-    for values in fetched:
-        row = dict(zip(column_names, values, strict=True))
-        symbol = row["source_symbol"]
-        session = row["session_date"]
-        if row["source_capture_id"] is None:
-            result[symbol][session] = None
-            continue
-        present_rows += 1
-        row_coordinates = tuple(row["price_coordinates"] or ())
-        row["reference_quality"] = (
-            row["qfq_source_capture_id"] is not None
-            and row["capture_uuid"] is not None
-            and row["provider"] == "BAOSTOCK"
-            and row["range_end_session"] is not None
-            and row["range_end_session"] <= source_version["range_end_session"]
-            and "FORWARD_ADJUSTED" in set(row_coordinates)
-            and row["unit_contract_version"] == source_version["unit_contract_version"]
-            and row["registered_clock_role"] == "BAOSTOCK_QUERY_CAPTURED_NON_PIT"
-            and row["source_available_at"] is None
-            and row["adjustment_flag"] in (2, "2")
-            and row["qfq_adjustflag"] in (2, "2")
-            and row["qfq_response_session_date"] == session
-            and isinstance(row["qfq_response_source_code"], str)
-            and row["qfq_response_source_code"].upper() == symbol
-            and {"date", "code", "close"}.issubset(
-                set(row["qfq_response_fields"] or ())
+        column_names = tuple(column.name for column in cursor.description)
+        for values in cursor.fetchall():
+            if values[2] is None:
+                continue
+            symbol = values[0]
+            session = values[1]
+            sym_bucket = result.get(symbol)
+            if sym_bucket is None or session not in sym_bucket:
+                continue
+            if sym_bucket[session] is not None:
+                raise D0RawPgError(
+                    "D0_HISTORY_GRID_INCOMPLETE",
+                    "RAW/QFQ历史查询返回重复的来源代码×会话行。",
+                )
+            qfq_cap_id = values[4]
+            src_code = values[65]
+            req_meta = _REQ_EMPTY
+            if qfq_cap_id is not None and isinstance(src_code, str):
+                rkey = (int(qfq_cap_id), src_code.upper())
+                if rkey in duplicate_req_keys:
+                    raise D0RawPgError(
+                        "D0_HISTORY_GRID_INCOMPLETE",
+                        "RAW/QFQ历史查询命中重复来源请求键。",
+                    )
+                req_meta = req_by_cap_sym.get(rkey, _REQ_EMPTY)
+            cap_meta = (
+                captures_by_id.get(int(qfq_cap_id), _CAP_EMPTY)
+                if qfq_cap_id is not None
+                else _CAP_EMPTY
             )
-            and row["qfq_request_status"] in {"COMPLETED", "NO_DATA"}
-            and row["qfq_eligible_start_session"] is not None
-            and row["qfq_eligible_end_session"] is not None
-            and row["qfq_eligible_start_session"]
-            <= session
-            <= row["qfq_eligible_end_session"]
-            and row["bar_status"] in source_raw._BAR_STATUSES
-            and row["price_quality"] in source_raw._QUALITY
-            and row["qfq_price_quality"]
-            in {"OBSERVED", "UNKNOWN", "NOT_APPLICABLE", "BAD_VALUE"}
-        )
-        row["raw_price_coordinate"] = "RAW_UNADJUSTED"
-        row["qfq_price_coordinate"] = "FORWARD_ADJUSTED"
-        row["price_coordinate"] = "FORWARD_ADJUSTED"
-        row["time_role"] = "NON_PIT_RETROSPECTIVE"
-        row["source_symbol"] = symbol
-        row["session_date"] = session
-        row["source_capture_id"] = int(row["source_capture_id"])
-        result[symbol][session] = row
+            cap_ref_ok = (
+                cap_ref_ok_by_id.get(int(qfq_cap_id), False)
+                if qfq_cap_id is not None
+                else False
+            )
+            qfq_resp_fields = values[40]
+            if isinstance(qfq_resp_fields, list):
+                fk = tuple(qfq_resp_fields)
+                qfq_resp_fields = fields_intern.setdefault(fk, fk)
+            ret_fields = values[66]
+            if isinstance(ret_fields, list):
+                rk = tuple(ret_fields)
+                ret_fields = fields_intern.setdefault(rk, rk)
+
+            row = dict(zip(column_names, values, strict=True))
+            row["qfq_response_fields"] = qfq_resp_fields
+            row["returned_fields"] = ret_fields
+            (
+                adj_flag,
+                req_status,
+                elig_start,
+                elig_end,
+                completed_through,
+            ) = req_meta
+            row["adjustment_flag"] = adj_flag
+            row["qfq_request_status"] = req_status
+            row["qfq_eligible_start_session"] = elig_start
+            row["qfq_eligible_end_session"] = elig_end
+            row["qfq_completed_through_session"] = completed_through
+            row["capture_uuid"] = cap_meta[0]
+            row["provider"] = cap_meta[1]
+            row["range_start_session"] = cap_meta[2]
+            row["range_end_session"] = cap_meta[3]
+            row["price_coordinates"] = cap_meta[4]
+            row["source_time_quality"] = cap_meta[5]
+            row["registered_clock_role"] = cap_meta[6]
+            row["capture_available_at"] = cap_meta[7]
+            row["normalized_count"] = cap_meta[8]
+
+            qfq_resp_code = values[38]
+            row["reference_quality"] = (
+                cap_ref_ok
+                and values[67] == sv_unit_contract
+                and values[71] is None
+                and adj_flag in (2, "2")
+                and values[39] in (2, "2")
+                and values[37] == session
+                and isinstance(qfq_resp_code, str)
+                and qfq_resp_code.upper() == symbol
+                and qfq_resp_fields is not None
+                and _QFQ_CLOSE_FIELDS.issubset(qfq_resp_fields)
+                and req_status in {"COMPLETED", "NO_DATA"}
+                and elig_start is not None
+                and elig_end is not None
+                and elig_start <= session <= elig_end
+                and values[5] in bar_statuses
+                and values[15] in qualities
+                and values[35] in _QFQ_VALID_PRICE_QUALITIES
+            )
+            row["raw_price_coordinate"] = "RAW_UNADJUSTED"
+            row["qfq_price_coordinate"] = "FORWARD_ADJUSTED"
+            row["price_coordinate"] = "FORWARD_ADJUSTED"
+            row["time_role"] = "NON_PIT_RETROSPECTIVE"
+            row["source_symbol"] = symbol
+            row["session_date"] = session
+            row["source_capture_id"] = int(values[2])
+            sym_bucket[session] = row
+            present_rows += 1
     return result, present_rows, cells - present_rows
 
 

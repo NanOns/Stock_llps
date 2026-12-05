@@ -1609,9 +1609,11 @@ def run_r04_d2_and_downstream_day(
                             min_needed_session = b_day
                     if st.episode_id and st.episode_id in prior_peaks_by_ep:
                         pk = prior_peaks_by_ep[st.episode_id]
-                        pk_day = getattr(pk, "session", None)
-                        if type(pk_day) is not date and 0 <= pk.ordinal < len(sessions):
-                            pk_day = sessions[pk.ordinal]
+                        pk_day = pk.peak_session
+                        if type(pk_day) is not date and 0 <= pk.peak_ordinal < len(
+                            sessions
+                        ):
+                            pk_day = sessions[pk.peak_ordinal]
                         if type(pk_day) is date and pk_day < min_needed_session:
                             min_needed_session = pk_day
                 for sup in d1_supports_by_symbol.get(sym, ()):
@@ -2225,10 +2227,14 @@ def run_r04_d2_and_downstream_day(
                 ep_id = prior_st.episode_id
                 if ep_id and ep_id in prior_peaks_by_ep:
                     pk = prior_peaks_by_ep[ep_id]
-                    pk_day = getattr(pk, "session", None) or (
-                        sessions[pk.ordinal]
-                        if 0 <= pk.ordinal < len(sessions)
-                        else None
+                    pk_day = (
+                        pk.peak_session
+                        if type(pk.peak_session) is date
+                        else (
+                            sessions[pk.peak_ordinal]
+                            if 0 <= pk.peak_ordinal < len(sessions)
+                            else None
+                        )
                     )
                     if (
                         pk.coordinate_id != coord_id

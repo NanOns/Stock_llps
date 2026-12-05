@@ -192,6 +192,7 @@ def persist_source_t0_early_observations_from_saved(
     research_cutoff: date,
     source_capture_id: int,
     snapshot_ids: Mapping[str, int],
+    allow_restatement: bool = False,
 ) -> dict[str, Any]:
     """只从已存事实生成T0板内观察；不采集或重算Raw、Seed、D0和D1。"""
     if (
@@ -342,13 +343,13 @@ def persist_source_t0_early_observations_from_saved(
         config,
         target_session=previous_session,
         research_cutoff=research_cutoff,
-        source_capture_id=source_capture_id,
+        source_capture_id=None,
         price_coordinate="FORWARD_ADJUSTED",
     )
     previous_capture_id = (
         previous_source.get("source_capture_id")
         if previous_source.get("status") == "AVAILABLE"
-        and previous_source.get("source_capture_id") == source_capture_id
+        and type(previous_source.get("source_capture_id")) is int
         and previous_source.get("price_coordinate") == "FORWARD_ADJUSTED"
         and previous_source.get("time_role") == "NON_PIT_RETROSPECTIVE"
         else None
@@ -647,7 +648,7 @@ def persist_source_t0_early_observations_from_saved(
             )
 
     persistence = persist_source_t0_early_observation_facts(
-        config, rows=observation_rows
+        config, rows=observation_rows, allow_restatement=allow_restatement
     )
     return {
         "status": persistence["status"],

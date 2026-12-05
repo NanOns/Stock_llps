@@ -130,32 +130,33 @@ def _read_rule_day_contexts(
         (*req_params, list(selected), list(selected), *cap_params),
     )
     capture_rows = cursor.fetchall()
-    p_cap_filter = "AND p.source_capture_id=%s" if source_capture_id is not None else ""
+    s_cap_filter = "AND source_capture_id=%s" if source_capture_id is not None else ""
     cursor.execute(
-        f"""SELECT p.target_session,p.source_capture_id,NULL::text AS profile_revision,
+        f"""WITH day_seed_capture AS (
+               SELECT DISTINCT target_session,source_capture_id
+               FROM source_pool_seed_day_facts
+               WHERE target_session=ANY(%s) {s_cap_filter}
+                 AND producer_version=%s
+                 AND price_coordinate='FORWARD_ADJUSTED'
+           )
+           SELECT p.target_session,ds.source_capture_id,NULL::text AS profile_revision,
                   p.history_requested_session_count,
-                  history_calendar_id,history_calendar_revision,history_window_start,
-                  history_window_end,price_coordinate,
-                  min(history_stored_session_count),max(history_stored_session_count),
+                  p.history_calendar_id,p.history_calendar_revision,p.history_window_start,
+                  p.history_window_end,p.price_coordinate,
+                  min(p.history_stored_session_count),max(p.history_stored_session_count),
                   count(*),count(DISTINCT p.source_symbol),
                   NULL::bigint AS cross_section_universe_capture_id,
                   NULL::text AS cross_section_universe_version,
                   NULL::text AS cross_section_contract_version
            FROM source_symbol_price_profiles p
-           WHERE p.target_session=ANY(%s) {p_cap_filter}
+           JOIN day_seed_capture ds ON ds.target_session=p.target_session
+           WHERE p.target_session=ANY(%s)
              AND p.price_coordinate='FORWARD_ADJUSTED'
-             AND EXISTS (
-                 SELECT 1 FROM source_pool_seed_day_facts s
-                 WHERE s.target_session=p.target_session
-                   AND s.source_capture_id=p.source_capture_id
-                   AND s.producer_version=%s
-                   AND s.price_coordinate='FORWARD_ADJUSTED'
-             )
+             AND p.source_capture_id IS NOT NULL
            GROUP BY 1,2,3,4,5,6,7,8,9,14,15,16 ORDER BY 1,2,3""",
-        (list(selected), *cap_params, _SEED_PRODUCER_VERSION),
+        (list(selected), *cap_params, _SEED_PRODUCER_VERSION, list(selected)),
     )
     profile_rows = cursor.fetchall()
-    s_cap_filter = "AND source_capture_id=%s" if source_capture_id is not None else ""
     cursor.execute(
         f"""SELECT target_session,source_capture_id,NULL::text AS profile_revision,history_session_count,
                   history_window_start,history_window_end,calendar_revision,research_mode,

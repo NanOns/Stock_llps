@@ -8,11 +8,14 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, localcontext
 from fractions import Fraction
+from functools import lru_cache
+import heapq
 from statistics import median
 from typing import Any
 
@@ -172,6 +175,22 @@ def _midrank_percentile(values: Sequence[Fraction], own: Fraction) -> Fraction |
     )
 
 
+@lru_cache(maxsize=65536)
+def _wilson_bound_cached(success: int, total: int, z_str: str) -> Decimal:
+    with localcontext() as ctx:
+        ctx.prec = 50
+        z = Decimal(z_str)
+        z2 = z * z
+        n_dec = Decimal(total)
+        p_dec = Decimal(success) / n_dec
+        term = (p_dec * (Decimal(1) - p_dec) / n_dec) + (
+            z2 / (Decimal(4) * n_dec * n_dec)
+        )
+        num = p_dec + (z2 / (Decimal(2) * n_dec)) - z * term.sqrt()
+        den = Decimal(1) + (z2 / n_dec)
+        return num / den
+
+
 def compute_wilson_interval(
     k: int,
     f: int,
@@ -194,22 +213,8 @@ def compute_wilson_interval(
             "meets_threshold": tri(None, "WILSON_EMPTY_DENOMINATOR"),
         }
 
-    def _wilson_bound(success: int, total: int) -> Decimal:
-        with localcontext() as ctx:
-            ctx.prec = 50
-            z = Decimal(z_str)
-            z2 = z * z
-            n_dec = Decimal(total)
-            p_dec = Decimal(success) / n_dec
-            term = (p_dec * (Decimal(1) - p_dec) / n_dec) + (
-                z2 / (Decimal(4) * n_dec * n_dec)
-            )
-            num = p_dec + (z2 / (Decimal(2) * n_dec)) - z * term.sqrt()
-            den = Decimal(1) + (z2 / n_dec)
-            return num / den
-
-    lower = _wilson_bound(k, n)
-    upper = _wilson_bound(k + u, n) if u > 0 else lower
+    lower = _wilson_bound_cached(k, n, z_str)
+    upper = _wilson_bound_cached(k + u, n, z_str) if u > 0 else lower
     point_value = lower if u == 0 else None
     thresh_dec = Decimal(threshold.numerator) / Decimal(threshold.denominator)
 
@@ -477,14 +482,202 @@ def compute_endpoint_board_primitives(
     }
 
 
+def _midrank_percentile_sorted(
+    sorted_values: Sequence[Fraction], own: Fraction
+) -> Fraction | None:
+    """在已排序全集上按中秩计算 0..100 百分位，与 _midrank_percentile 严格等价。"""
+    n = len(sorted_values)
+    if n < 2:
+        return None
+    lo = bisect_left(sorted_values, own)
+    hi = bisect_right(sorted_values, own)
+    return Fraction(50 * (lo + hi - 1), n - 1)
+
+
+def _build_sorted_peer_index(
+    endpoint_boards: Mapping[Any, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """按 board_kind 预排序合格板块的 RS5/RS20 列表，供全量排名与 LOO 增量排名复用。"""
+    peer_counts: dict[str, int] = {}
+    rs5_by_kind: dict[str, list[Fraction]] = {}
+    rs20_by_kind: dict[str, list[Fraction]] = {}
+    for board in endpoint_boards.values():
+        if board["safety"]["state"] != "TRUE":
+            continue
+        bk = board["board_kind"]
+        peer_counts[bk] = peer_counts.get(bk, 0) + 1
+        v5 = board["rs5"]["value"]
+        if v5 is not None:
+            rs5_by_kind.setdefault(bk, []).append(v5)
+        v20 = board["rs20"]["value"]
+        if v20 is not None:
+            rs20_by_kind.setdefault(bk, []).append(v20)
+    index: dict[str, dict[str, Any]] = {}
+    for bk, p_cnt in peer_counts.items():
+        s5 = sorted(rs5_by_kind.get(bk, ()))
+        s20 = sorted(rs20_by_kind.get(bk, ()))
+        index[bk] = {
+            "peer_count": p_cnt,
+            "rs5_sorted": s5,
+            "rs5_floats": [float(v) for v in s5],
+            "rs20_sorted": s20,
+            "rs20_floats": [float(v) for v in s20],
+        }
+    return index
+
+
+def _rank_endpoint_subset_incremental(
+    *,
+    base_prim: Mapping[Any, Mapping[str, Any]],
+    base_rank_index: Mapping[str, Mapping[str, Any]],
+    updated_prim: Mapping[Any, Mapping[str, Any]],
+    target_keys: Iterable[Any],
+) -> dict[Any, dict[str, Any]]:
+    """LOO 增量排名：仅对 target_keys 精确重算百分位，与全量 rank_endpoint_boards 100% 数学恒等。"""
+    rs5_deltas_by_kind: dict[
+        str, list[tuple[Fraction | None, float, Fraction | None, float]]
+    ] = {}
+    rs20_deltas_by_kind: dict[
+        str, list[tuple[Fraction | None, float, Fraction | None, float]]
+    ] = {}
+    peer_delta_by_kind: dict[str, int] = {}
+    rs5_delta_by_kind: dict[str, int] = {}
+    rs20_delta_by_kind: dict[str, int] = {}
+
+    for uk, new_b in updated_prim.items():
+        old_b = base_prim[uk]
+        bk = new_b["board_kind"]
+        old_safe = old_b["safety"]["state"] == "TRUE"
+        new_safe = new_b["safety"]["state"] == "TRUE"
+        if old_safe != new_safe:
+            peer_delta_by_kind[bk] = peer_delta_by_kind.get(bk, 0) + (
+                1 if new_safe else -1
+            )
+        old_v5 = old_b["rs5"]["value"] if old_safe else None
+        new_v5 = new_b["rs5"]["value"] if new_safe else None
+        if old_v5 != new_v5:
+            rs5_deltas_by_kind.setdefault(bk, []).append(
+                (
+                    old_v5,
+                    float(old_v5) if old_v5 is not None else 0.0,
+                    new_v5,
+                    float(new_v5) if new_v5 is not None else 0.0,
+                )
+            )
+            if (old_v5 is not None) != (new_v5 is not None):
+                rs5_delta_by_kind[bk] = rs5_delta_by_kind.get(bk, 0) + (
+                    1 if new_v5 is not None else -1
+                )
+        old_v20 = old_b["rs20"]["value"] if old_safe else None
+        new_v20 = new_b["rs20"]["value"] if new_safe else None
+        if old_v20 != new_v20:
+            rs20_deltas_by_kind.setdefault(bk, []).append(
+                (
+                    old_v20,
+                    float(old_v20) if old_v20 is not None else 0.0,
+                    new_v20,
+                    float(new_v20) if new_v20 is not None else 0.0,
+                )
+            )
+            if (old_v20 is not None) != (new_v20 is not None):
+                rs20_delta_by_kind[bk] = rs20_delta_by_kind.get(bk, 0) + (
+                    1 if new_v20 is not None else -1
+                )
+
+    def _inc_pct(
+        base_sorted: Sequence[Fraction],
+        base_floats: Sequence[float],
+        total_n: int,
+        own: Fraction | None,
+        val_deltas: Sequence[tuple[Fraction | None, float, Fraction | None, float]],
+    ) -> Fraction | None:
+        if own is None or total_n < 2:
+            return None
+        own_f = float(own)
+        flo = bisect_left(base_floats, own_f)
+        fhi = bisect_right(base_floats, own_f)
+        less = flo
+        equal = 0
+        for idx in range(flo, fhi):
+            bv = base_sorted[idx]
+            if bv < own:
+                less += 1
+            elif bv == own:
+                equal += 1
+            else:
+                break
+        for ov, of, nv, nf in val_deltas:
+            if ov is not None:
+                if of < own_f:
+                    less -= 1
+                elif of == own_f:
+                    if ov < own:
+                        less -= 1
+                    elif ov == own:
+                        equal -= 1
+            if nv is not None:
+                if nf < own_f:
+                    less += 1
+                elif nf == own_f:
+                    if nv < own:
+                        less += 1
+                    elif nv == own:
+                        equal += 1
+        return Fraction(50 * (2 * less + equal - 1), total_n - 1)
+
+    ranked: dict[Any, dict[str, Any]] = {}
+    for bkey in target_keys:
+        if bkey in updated_prim:
+            board = updated_prim[bkey]
+        elif bkey in base_prim:
+            board = base_prim[bkey]
+        else:
+            continue
+        copied = dict(board)
+        if board["safety"]["state"] != "TRUE":
+            copied["rs5_pct"] = None
+            copied["rs20_pct"] = None
+            copied["peer_count"] = 0
+            copied["rs5_peer_count"] = 0
+            copied["rs20_peer_count"] = 0
+            ranked[bkey] = copied
+            continue
+        bk = board["board_kind"]
+        b_idx = base_rank_index.get(bk)
+        base_p = int(b_idx["peer_count"]) if b_idx else 0
+        base_s5: Sequence[Fraction] = b_idx["rs5_sorted"] if b_idx else ()
+        base_f5: Sequence[float] = b_idx["rs5_floats"] if b_idx else ()
+        base_s20: Sequence[Fraction] = b_idx["rs20_sorted"] if b_idx else ()
+        base_f20: Sequence[float] = b_idx["rs20_floats"] if b_idx else ()
+        eff_peer = base_p + peer_delta_by_kind.get(bk, 0)
+        eff_n5 = len(base_s5) + rs5_delta_by_kind.get(bk, 0)
+        eff_n20 = len(base_s20) + rs20_delta_by_kind.get(bk, 0)
+        copied["rs5_pct"] = _inc_pct(
+            base_s5,
+            base_f5,
+            eff_n5,
+            board["rs5"]["value"],
+            rs5_deltas_by_kind.get(bk, ()),
+        )
+        copied["rs20_pct"] = _inc_pct(
+            base_s20,
+            base_f20,
+            eff_n20,
+            board["rs20"]["value"],
+            rs20_deltas_by_kind.get(bk, ()),
+        )
+        copied["peer_count"] = eff_peer
+        copied["rs5_peer_count"] = eff_n5
+        copied["rs20_peer_count"] = eff_n20
+        ranked[bkey] = copied
+    return ranked
+
+
 def rank_endpoint_boards(
     endpoint_boards: Mapping[Any, dict[str, Any]],
 ) -> dict[Any, dict[str, Any]]:
     """对同日同类型合格板块全集独立计算 RS5_pct 与 RS20_pct（ALG-21）。"""
-    by_kind: dict[str, list[dict[str, Any]]] = {}
-    for board in endpoint_boards.values():
-        if board["safety"]["state"] == "TRUE":
-            by_kind.setdefault(board["board_kind"], []).append(board)
+    peer_index = _build_sorted_peer_index(endpoint_boards)
 
     ranked: dict[Any, dict[str, Any]] = {}
     for board_key, board in endpoint_boards.items():
@@ -497,22 +690,22 @@ def rank_endpoint_boards(
             copied["rs20_peer_count"] = 0
             ranked[board_key] = copied
             continue
-        peers = by_kind.get(board["board_kind"], [])
-        rs5_peers = [p["rs5"]["value"] for p in peers if p["rs5"]["value"] is not None]
-        rs20_peers = [
-            p["rs20"]["value"] for p in peers if p["rs20"]["value"] is not None
-        ]
+        b_idx = peer_index.get(board["board_kind"])
+        rs5_sorted: Sequence[Fraction] = b_idx["rs5_sorted"] if b_idx else ()
+        rs20_sorted: Sequence[Fraction] = b_idx["rs20_sorted"] if b_idx else ()
         own5 = board["rs5"]["value"]
         own20 = board["rs20"]["value"]
         copied["rs5_pct"] = (
-            _midrank_percentile(rs5_peers, own5) if own5 is not None else None
+            _midrank_percentile_sorted(rs5_sorted, own5) if own5 is not None else None
         )
         copied["rs20_pct"] = (
-            _midrank_percentile(rs20_peers, own20) if own20 is not None else None
+            _midrank_percentile_sorted(rs20_sorted, own20)
+            if own20 is not None
+            else None
         )
-        copied["peer_count"] = len(peers)
-        copied["rs5_peer_count"] = len(rs5_peers)
-        copied["rs20_peer_count"] = len(rs20_peers)
+        copied["peer_count"] = int(b_idx["peer_count"]) if b_idx else 0
+        copied["rs5_peer_count"] = len(rs5_sorted)
+        copied["rs20_peer_count"] = len(rs20_sorted)
         ranked[board_key] = copied
     return ranked
 
@@ -1367,6 +1560,536 @@ def _loo_slot_blocks_target(
     return False
 
 
+def _median_after_drop_sorted(
+    sorted_vals: Sequence[Fraction], drop_val: Fraction | None
+) -> Fraction:
+    """在已排序精确分数序列上 O(1) 计算剔除单个元素后的中位数，与 statistics.median 逐位恒等。"""
+    m = len(sorted_vals)
+    if drop_val is None:
+        mid = m // 2
+        if m % 2 == 1:
+            return sorted_vals[mid]
+        return (sorted_vals[mid - 1] + sorted_vals[mid]) / 2
+    mid = m // 2
+    if m % 2 == 0:
+        if drop_val <= sorted_vals[mid - 1]:
+            return sorted_vals[mid]
+        return sorted_vals[mid - 1]
+    mid_val = sorted_vals[mid]
+    if drop_val < mid_val:
+        return (mid_val + sorted_vals[mid + 1]) / 2
+    if drop_val > mid_val:
+        return (sorted_vals[mid - 1] + mid_val) / 2
+    return (sorted_vals[mid - 1] + sorted_vals[mid + 1]) / 2
+
+
+def _build_endpoint_board_loo_state(board: Mapping[str, Any]) -> dict[str, Any]:
+    """为单日单板块构建 O(1) LOO 增量剔除预计算状态（每板块仅执行一次）。"""
+    norm_members = normalize_member_slots(board["members"])
+    observations = board["observations"]
+    membership_complete = bool(board.get("membership_complete", True))
+    coordinate_ready = bool(board["coordinate_ready"])
+    n = len(norm_members)
+    unmapped_count = 0
+    actual_count = 0
+    suspended_count = 0
+    unknown_quote_count = 0
+    isolated_count = 0
+    seed_k = 0
+    seed_f = 0
+    seed_u = 0
+    ret1_known = 0
+    ret1_pos = 0
+    abv_known = 0
+    abv_true = 0
+    ret5_vals: list[Fraction] = []
+    ret20_vals: list[Fraction] = []
+    amr20_vals: list[Fraction] = []
+    missing_amount_eids: set[str] = set()
+    valid_amount_pairs: list[tuple[Fraction, str]] = []
+    total_valid_amount = Fraction(0)
+    # per_entity[eid] = (q_bucket, r1_kind, r5_val, r20_val, abv_kind, amr_val, seed_bucket, valid_amt_or_none)
+    # q_bucket: 0=actual, 1=suspended, 2=isolated, 3=unknown
+    # r1_kind: 0=none, 1=non_pos, 2=pos
+    # abv_kind: 0=none, 1=false, 2=true
+    # seed_bucket: 0=k, 1=f, 2=u
+    per_entity: dict[str, tuple[Any, ...]] = {}
+
+    for slot in norm_members:
+        eid = slot.entity_id
+        if eid is None:
+            unmapped_count += 1
+            unknown_quote_count += 1
+            seed_u += 1
+            continue
+        obs = observations.get(eid)
+        if obs is None:
+            unknown_quote_count += 1
+            seed_u += 1
+            if membership_complete:
+                missing_amount_eids.add(eid)
+            per_entity[eid] = (3, 0, None, None, 0, None, 2, None)
+            continue
+
+        q_state = obs.get("actual_quote_state")
+        if q_state == "TRUE":
+            actual_count += 1
+            q_bucket = 0
+        elif q_state in {"CONFIRMED_SUSPENSION", "FALSE"}:
+            suspended_count += 1
+            q_bucket = 1
+        elif q_state == "ISOLATED":
+            isolated_count += 1
+            q_bucket = 2
+        else:
+            unknown_quote_count += 1
+            q_bucket = 3
+
+        r1 = _to_fraction(obs.get("ret1"))
+        if r1 is not None:
+            ret1_known += 1
+            if r1 > 0:
+                ret1_pos += 1
+                r1_kind = 2
+            else:
+                r1_kind = 1
+        else:
+            r1_kind = 0
+
+        r5 = _to_fraction(obs.get("ret5"))
+        if r5 is not None:
+            ret5_vals.append(r5)
+        r20 = _to_fraction(obs.get("ret20"))
+        if r20 is not None:
+            ret20_vals.append(r20)
+
+        abv = obs.get("above_ma20")
+        if isinstance(abv, bool):
+            abv_known += 1
+            if abv:
+                abv_true += 1
+                abv_kind = 2
+            else:
+                abv_kind = 1
+        else:
+            abv_kind = 0
+
+        amr = _to_fraction(obs.get("amr20"))
+        if amr is not None:
+            amr20_vals.append(amr)
+
+        s_state = obs.get("seed_state")
+        if s_state == "TRUE":
+            seed_k += 1
+            seed_bucket = 0
+        elif s_state == "FALSE":
+            seed_f += 1
+            seed_bucket = 1
+        else:
+            seed_u += 1
+            seed_bucket = 2
+
+        valid_amt: Fraction | None = None
+        if membership_complete:
+            amt = _to_fraction(obs.get("raw_amount"))
+            if amt is None or amt < 0:
+                missing_amount_eids.add(eid)
+            else:
+                valid_amt = amt
+                total_valid_amount += amt
+                valid_amount_pairs.append((amt, eid))
+
+        per_entity[eid] = (
+            q_bucket,
+            r1_kind,
+            r5,
+            r20,
+            abv_kind,
+            amr,
+            seed_bucket,
+            valid_amt,
+        )
+
+    ret5_vals.sort()
+    ret20_vals.sort()
+    amr20_vals.sort()
+    top4_amounts = tuple(heapq.nlargest(4, valid_amount_pairs, key=lambda x: x[0]))
+    return {
+        "board_id": board["board_id"],
+        "board_kind": board["board_kind"],
+        "membership_complete": membership_complete,
+        "coordinate_ready": coordinate_ready,
+        "n": n,
+        "unmapped_count": unmapped_count,
+        "actual_count": actual_count,
+        "suspended_count": suspended_count,
+        "unknown_quote_count": unknown_quote_count,
+        "isolated_count": isolated_count,
+        "seed_k": seed_k,
+        "seed_f": seed_f,
+        "seed_u": seed_u,
+        "ret1_known": ret1_known,
+        "ret1_pos": ret1_pos,
+        "abv_known": abv_known,
+        "abv_true": abv_true,
+        "ret5_sorted": tuple(ret5_vals),
+        "ret20_sorted": tuple(ret20_vals),
+        "amr20_sorted": tuple(amr20_vals),
+        "missing_amount_eids": frozenset(missing_amount_eids),
+        "total_valid_amount": total_valid_amount,
+        "top4_amounts": top4_amounts,
+        "per_entity": per_entity,
+    }
+
+
+def _compute_endpoint_board_primitives_drop_entity(
+    state: Mapping[str, Any], target_entity_id: str
+) -> dict[str, Any]:
+    """O(1) 增量剔除单只股票后的板块 Native 原语，与 compute_endpoint_board_primitives 逐位恒等。"""
+    entry = state["per_entity"].get(target_entity_id)
+    membership_complete = state["membership_complete"]
+    coordinate_ready = state["coordinate_ready"]
+    n = state["n"]
+    unmapped_count = state["unmapped_count"]
+    actual_count = state["actual_count"]
+    suspended_count = state["suspended_count"]
+    unknown_quote_count = state["unknown_quote_count"]
+    isolated_count = state["isolated_count"]
+    seed_k = state["seed_k"]
+    seed_f = state["seed_f"]
+    seed_u = state["seed_u"]
+    ret1_known = state["ret1_known"]
+    ret1_pos = state["ret1_pos"]
+    abv_known = state["abv_known"]
+    abv_true = state["abv_true"]
+    drop_r5 = None
+    drop_r20 = None
+    drop_amr = None
+    drop_amt: Fraction | None = None
+
+    if entry is not None:
+        (
+            q_bucket,
+            r1_kind,
+            drop_r5,
+            drop_r20,
+            abv_kind,
+            drop_amr,
+            seed_bucket,
+            drop_amt,
+        ) = entry
+        n -= 1
+        if q_bucket == 0:
+            actual_count -= 1
+        elif q_bucket == 1:
+            suspended_count -= 1
+        elif q_bucket == 2:
+            isolated_count -= 1
+        else:
+            unknown_quote_count -= 1
+        if r1_kind == 2:
+            ret1_known -= 1
+            ret1_pos -= 1
+        elif r1_kind == 1:
+            ret1_known -= 1
+        if abv_kind == 2:
+            abv_known -= 1
+            abv_true -= 1
+        elif abv_kind == 1:
+            abv_known -= 1
+        if seed_bucket == 0:
+            seed_k -= 1
+        elif seed_bucket == 1:
+            seed_f -= 1
+        else:
+            seed_u -= 1
+
+    ret5_sorted = state["ret5_sorted"]
+    ret20_sorted = state["ret20_sorted"]
+    amr20_sorted = state["amr20_sorted"]
+    ret5_known = len(ret5_sorted) - (1 if drop_r5 is not None else 0)
+    ret20_known = len(ret20_sorted) - (1 if drop_r20 is not None else 0)
+    amr20_known = len(amr20_sorted) - (1 if drop_amr is not None else 0)
+
+    quote_cov = Fraction(actual_count, n) if n > 0 and membership_complete else None
+    quote_gate = (
+        tri(None, "MEMBERSHIP_INCOMPLETE")
+        if not membership_complete
+        else tri(
+            n >= 5 and actual_count >= 5 and 5 * actual_count >= 4 * n,
+            "QUOTE_COVERAGE_OR_SIZE_UNMET",
+        )
+    )
+    safety = tri_and(
+        quote_gate,
+        tri(coordinate_ready, "COORDINATE_NOT_READY"),
+    )
+
+    def _gate_count(known_cnt: int) -> tuple[bool, str | None]:
+        if n < 5:
+            return False, "MEMBER_COUNT_BELOW_5"
+        if known_cnt < 5:
+            return False, "KNOWN_COUNT_BELOW_5"
+        if 5 * known_cnt < 4 * n:
+            return False, "COVERAGE_BELOW_0_8"
+        return True, None
+
+    if not membership_complete:
+        rs5_ok, rs5_reason = False, "MEMBERSHIP_INCOMPLETE"
+        rs20_ok, rs20_reason = False, "MEMBERSHIP_INCOMPLETE"
+        b_ok, b_reason = False, "MEMBERSHIP_INCOMPLETE"
+        ma_ok, ma_reason = False, "MEMBERSHIP_INCOMPLETE"
+        amr_ok, amr_reason = False, "MEMBERSHIP_INCOMPLETE"
+    else:
+        rs5_ok, rs5_reason = _gate_count(ret5_known)
+        rs20_ok, rs20_reason = _gate_count(ret20_known)
+        b_ok, b_reason = _gate_count(ret1_known)
+        ma_ok = n >= 5 and abv_known >= 5 and 5 * abv_known >= 4 * n
+        ma_reason = None if ma_ok else "MA20_GATE_UNMET"
+        amr_ok, amr_reason = _gate_count(amr20_known)
+
+    rs5_val = _median_after_drop_sorted(ret5_sorted, drop_r5) if rs5_ok else None
+    rs20_val = _median_after_drop_sorted(ret20_sorted, drop_r20) if rs20_ok else None
+    breadth_val = Fraction(ret1_pos, ret1_known) if b_ok else None
+    ma20_val = Fraction(abv_true, abv_known) if ma_ok else None
+    amr20_val = _median_after_drop_sorted(amr20_sorted, drop_amr) if amr_ok else None
+
+    if membership_complete:
+        wilson = compute_wilson_interval(
+            seed_k, seed_f, seed_u, threshold=Fraction(1, 20)
+        )
+        if n == 0:
+            concentration = {
+                "status": "NA",
+                "top1_concentration": None,
+                "top3_concentration": None,
+                "reason": "EMPTY_BOARD",
+            }
+        elif unmapped_count > 0:
+            concentration = {
+                "status": "UNKNOWN",
+                "top1_concentration": None,
+                "top3_concentration": None,
+                "reason": "UNMAPPED_MEMBER_AMOUNT_UNKNOWN",
+            }
+        else:
+            missing_eids = state["missing_amount_eids"]
+            rem_missing = len(missing_eids) - (
+                1 if target_entity_id in missing_eids else 0
+            )
+            if rem_missing > 0:
+                concentration = {
+                    "status": "UNKNOWN",
+                    "top1_concentration": None,
+                    "top3_concentration": None,
+                    "reason": "MEMBER_RAW_AMOUNT_UNKNOWN",
+                }
+            else:
+                new_total = state["total_valid_amount"] - (
+                    drop_amt if drop_amt is not None else Fraction(0)
+                )
+                if new_total <= 0:
+                    concentration = {
+                        "status": "NA",
+                        "top1_concentration": None,
+                        "top3_concentration": None,
+                        "reason": "ZERO_TOTAL_RAW_AMOUNT",
+                    }
+                else:
+                    rem_top = [
+                        amt
+                        for amt, eid in state["top4_amounts"]
+                        if eid != target_entity_id
+                    ]
+                    concentration = {
+                        "status": "OBSERVED",
+                        "top1_concentration": rem_top[0] / new_total,
+                        "top3_concentration": sum(rem_top[:3], Fraction(0)) / new_total,
+                        "reason": None,
+                    }
+    else:
+        wilson = {
+            "n": n,
+            "k": seed_k,
+            "f": seed_f,
+            "u": seed_u,
+            "point_value": None,
+            "lower": None,
+            "upper": None,
+            "meets_threshold": tri(None, "MEMBERSHIP_INCOMPLETE"),
+        }
+        concentration = {
+            "status": "UNKNOWN",
+            "top1_concentration": None,
+            "top3_concentration": None,
+            "reason": "MEMBERSHIP_INCOMPLETE",
+        }
+
+    return {
+        "board_id": state["board_id"],
+        "board_kind": state["board_kind"],
+        "membership_complete": membership_complete,
+        "unmapped_count": unmapped_count,
+        "n": n,
+        "actual_quote_count": actual_count,
+        "suspended_count": suspended_count,
+        "unknown_quote_count": unknown_quote_count,
+        "isolated_count": isolated_count,
+        "quote_coverage": quote_cov,
+        "safety": safety,
+        "safety_reason": _join_reasons(safety),
+        "rs5": {"value": rs5_val, "known": ret5_known, "reason": rs5_reason},
+        "rs5_reason": rs5_reason,
+        "rs20": {"value": rs20_val, "known": ret20_known, "reason": rs20_reason},
+        "rs20_reason": rs20_reason,
+        "breadth": {"value": breadth_val, "known": ret1_known, "reason": b_reason},
+        "breadth_reason": b_reason,
+        "ma20_width": {
+            "value": ma20_val,
+            "known": abv_known,
+            "reason": ma_reason,
+        },
+        "ma20_reason": ma_reason,
+        "amr20_median": {
+            "value": amr20_val,
+            "known": amr20_known,
+            "reason": amr_reason,
+        },
+        "amr20_reason": amr_reason,
+        "seed_k": seed_k,
+        "seed_f": seed_f,
+        "seed_u": seed_u,
+        "seed_wilson": wilson,
+        "concentration": concentration,
+        "concentration_status": concentration["status"],
+        "concentration_reason": concentration["reason"],
+    }
+
+
+def _build_common_delta_loo_state(
+    board_t: Mapping[str, Any],
+    board_u: Mapping[str, Any],
+    *,
+    include_ma20: bool,
+) -> dict[str, Any]:
+    """为固定 (t, u) 板块对预计算共同成员差 O(1) 增量剔除状态。"""
+    norm_t = normalize_member_slots(board_t["members"])
+    norm_u = normalize_member_slots(board_u["members"])
+    obs_t = board_t["observations"]
+    obs_u = board_u["observations"]
+    t_eids = {s.entity_id for s in norm_t if s.entity_id is not None}
+    u_eids = {s.entity_id for s in norm_u if s.entity_id is not None}
+    unmapped_t = sum(1 for s in norm_t if s.entity_id is None)
+    unmapped_u = sum(1 for s in norm_u if s.entity_id is None)
+    common_eids = t_eids & u_eids
+    joined_eids = t_eids - u_eids
+    exited_eids = u_eids - t_eids
+
+    ret1_known = 0
+    ret1_t_pos = 0
+    ret1_u_pos = 0
+    ret1_pair_by_eid: dict[str, tuple[int, int]] = {}
+    abv_known = 0
+    abv_t_true = 0
+    abv_u_true = 0
+    abv_pair_by_eid: dict[str, tuple[int, int]] = {}
+
+    for eid in common_eids:
+        ot = obs_t.get(eid)
+        ou = obs_u.get(eid)
+        if not ot or not ou:
+            continue
+        ft = _to_fraction(ot.get("ret1"))
+        fu = _to_fraction(ou.get("ret1"))
+        if ft is not None and fu is not None:
+            tp = 1 if ft > 0 else 0
+            up = 1 if fu > 0 else 0
+            ret1_known += 1
+            ret1_t_pos += tp
+            ret1_u_pos += up
+            ret1_pair_by_eid[eid] = (tp, up)
+        if include_ma20:
+            vt = ot.get("above_ma20")
+            vu = ou.get("above_ma20")
+            if isinstance(vt, bool) and isinstance(vu, bool):
+                at = 1 if vt else 0
+                au = 1 if vu else 0
+                abv_known += 1
+                abv_t_true += at
+                abv_u_true += au
+                abv_pair_by_eid[eid] = (at, au)
+
+    return {
+        "n_t": len(norm_t),
+        "n_u": len(norm_u),
+        "unmapped_t": unmapped_t,
+        "unmapped_u": unmapped_u,
+        "membership_complete_t": bool(board_t.get("membership_complete", True)),
+        "membership_complete_u": bool(board_u.get("membership_complete", True)),
+        "t_eids": frozenset(t_eids),
+        "u_eids": frozenset(u_eids),
+        "joined_eids": frozenset(joined_eids),
+        "exited_eids": frozenset(exited_eids),
+        "joined_count": len(joined_eids),
+        "exited_count": len(exited_eids),
+        "ret1_known": ret1_known,
+        "ret1_t_pos": ret1_t_pos,
+        "ret1_u_pos": ret1_u_pos,
+        "ret1_pair_by_eid": ret1_pair_by_eid,
+        "abv_known": abv_known,
+        "abv_t_true": abv_t_true,
+        "abv_u_true": abv_u_true,
+        "abv_pair_by_eid": abv_pair_by_eid,
+    }
+
+
+def _common_delta_drop_entity(
+    cstate: Mapping[str, Any] | None,
+    *,
+    target_entity_id: str,
+    field: str,
+    missing_reason: str,
+) -> tuple[Fraction | None, int | None, str, int | None, int | None]:
+    """O(1) 计算剔除单股后的 (delta, common_known_count, membership_delta_status, joined_count, exited_count)。"""
+    if cstate is None:
+        return None, None, "UNKNOWN", None, None
+    if field == "ret1":
+        known = cstate["ret1_known"]
+        t_pos = cstate["ret1_t_pos"]
+        u_pos = cstate["ret1_u_pos"]
+        pair = cstate["ret1_pair_by_eid"].get(target_entity_id)
+    else:
+        known = cstate["abv_known"]
+        t_pos = cstate["abv_t_true"]
+        u_pos = cstate["abv_u_true"]
+        pair = cstate["abv_pair_by_eid"].get(target_entity_id)
+    if pair is not None:
+        known -= 1
+        t_pos -= pair[0]
+        u_pos -= pair[1]
+
+    if (
+        not cstate["membership_complete_t"]
+        or not cstate["membership_complete_u"]
+        or cstate["unmapped_t"] > 0
+        or cstate["unmapped_u"] > 0
+    ):
+        return None, known, "UNKNOWN", None, None
+
+    n_t = cstate["n_t"] - (1 if target_entity_id in cstate["t_eids"] else 0)
+    n_u = cstate["n_u"] - (1 if target_entity_id in cstate["u_eids"] else 0)
+    joined_cnt = cstate["joined_count"] - (
+        1 if target_entity_id in cstate["joined_eids"] else 0
+    )
+    exited_cnt = cstate["exited_count"] - (
+        1 if target_entity_id in cstate["exited_eids"] else 0
+    )
+    if n_t < 5 or n_u < 5 or known < 5 or 5 * known < 4 * max(n_t, n_u):
+        return None, known, "OBSERVED", joined_cnt, exited_cnt
+    delta = Fraction(t_pos, known) - Fraction(u_pos, known)
+    return delta, known, "OBSERVED", joined_cnt, exited_cnt
+
+
 def prepare_sector_loo_baseline(
     *,
     boards_t: Sequence[Mapping[str, Any]],
@@ -1374,7 +2097,7 @@ def prepare_sector_loo_baseline(
     boards_t3: Mapping[Any, Mapping[str, Any]],
     board_kind: str | None = None,
 ) -> dict[str, Any]:
-    """预计算同类型板块的未剔除基线与成员倒排索引，供 LOO 批量等价加速复用。"""
+    """预计算同类型板块的未剔除基线、O(1) LOO 增量状态与成员倒排索引，供 LOO 批量等价加速复用。"""
     scoped_t = [
         b for b in boards_t if board_kind is None or str(b["board_kind"]) == board_kind
     ]
@@ -1398,12 +2121,32 @@ def prepare_sector_loo_baseline(
     base_prim_t3 = {
         k: compute_endpoint_board_primitives(**b) for k, b in t3_by_key.items()
     }
+    base_rank_index_t = _build_sorted_peer_index(base_prim_t)
+    base_rank_index_t3 = _build_sorted_peer_index(base_prim_t3)
 
-    entity_to_t_keys: dict[str, set[tuple[str, str]]] = {}
+    loo_state_t = {k: _build_endpoint_board_loo_state(b) for k, b in t_by_key.items()}
+    loo_state_t3 = {k: _build_endpoint_board_loo_state(b) for k, b in t3_by_key.items()}
+    common_t_t3 = {
+        k: _build_common_delta_loo_state(b, t3_by_key[k], include_ma20=True)
+        for k, b in t_by_key.items()
+        if k in t3_by_key
+    }
+    common_t_t1 = {
+        k: _build_common_delta_loo_state(b, t1_by_key[k], include_ma20=False)
+        for k, b in t_by_key.items()
+        if k in t1_by_key
+    }
+
+    entity_to_t_keys_ordered: dict[str, list[tuple[str, str]]] = {}
     for k, b in t_by_key.items():
+        seen_in_board: set[str] = set()
         for s in b["members"]:
             if s.entity_id is not None:
-                entity_to_t_keys.setdefault(str(s.entity_id), set()).add(k)
+                eid = str(s.entity_id)
+                if eid not in seen_in_board:
+                    seen_in_board.add(eid)
+                    entity_to_t_keys_ordered.setdefault(eid, []).append(k)
+    entity_to_t_keys = {eid: tuple(ks) for eid, ks in entity_to_t_keys_ordered.items()}
 
     entity_to_t1_keys: dict[str, set[tuple[str, str]]] = {}
     for k, b in t1_by_key.items():
@@ -1440,6 +2183,12 @@ def prepare_sector_loo_baseline(
         "t1_norm_members": t1_norm_members,
         "base_prim_t": base_prim_t,
         "base_prim_t3": base_prim_t3,
+        "base_rank_index_t": base_rank_index_t,
+        "base_rank_index_t3": base_rank_index_t3,
+        "loo_state_t": loo_state_t,
+        "loo_state_t3": loo_state_t3,
+        "common_t_t3": common_t_t3,
+        "common_t_t1": common_t_t1,
         "entity_to_t_keys": entity_to_t_keys,
         "entity_to_t1_keys": entity_to_t1_keys,
         "entity_to_t3_keys": entity_to_t3_keys,
@@ -1459,6 +2208,8 @@ def _compute_native_subset_from_ranked(
     t1_norm_members: Mapping[tuple[str, str], tuple[MemberSlot, ...]],
     target_entity_id: str,
     t1_affected_keys: set[tuple[str, str]],
+    common_t_t3: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+    common_t_t1: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """仅对受影响候选板块计算 Native 衍生字段，与全量 compute_sector_native_day 严格等价。"""
     results: list[dict[str, Any]] = []
@@ -1474,76 +2225,119 @@ def _compute_native_subset_from_ranked(
             and nt3["rs5_pct"] is not None
             else None
         )
-        bd3_info = (
-            _common_member_delta(
-                nt["members"],
-                nt["observations"],
-                nt3["members"],
-                nt3["observations"],
-                "ret1",
-                membership_complete_t=bool(nt.get("membership_complete", True)),
-                membership_complete_u=bool(nt3.get("membership_complete", True)),
-            )
-            if nt3 is not None
-            else {
-                "delta": None,
-                "common_known_count": None,
-                "membership_delta_status": "UNKNOWN",
-                "joined_entity_ids": (),
-                "exited_entity_ids": (),
-                "reason": "PRIOR_T3_MISSING",
-            }
-        )
-        md3_info = (
-            _common_member_delta(
-                nt["members"],
-                nt["observations"],
-                nt3["members"],
-                nt3["observations"],
-                "above_ma20",
-                membership_complete_t=bool(nt.get("membership_complete", True)),
-                membership_complete_u=bool(nt3.get("membership_complete", True)),
-            )
-            if nt3 is not None
-            else {
-                "delta": None,
-                "common_known_count": None,
-                "membership_delta_status": "UNKNOWN",
-                "joined_entity_ids": (),
-                "exited_entity_ids": (),
-                "reason": "PRIOR_T3_MISSING",
-            }
-        )
-        if nt1 is not None:
-            if bkey in t1_affected_keys:
-                t1_members = normalize_member_slots(
-                    [s for s in nt1["members"] if s.entity_id != target_entity_id]
+        if common_t_t3 is not None and common_t_t1 is not None:
+            bd3_delta, bd3_known, m_delta_status, joined_count, exited_count = (
+                _common_delta_drop_entity(
+                    common_t_t3.get(bkey) if nt3 is not None else None,
+                    target_entity_id=target_entity_id,
+                    field="ret1",
+                    missing_reason="PRIOR_T3_MISSING",
                 )
-            else:
-                t1_members = t1_norm_members[bkey]
-            bd1_info = _common_member_delta(
-                nt["members"],
-                nt["observations"],
-                t1_members,
-                nt1["observations"],
-                "ret1",
-                membership_complete_t=bool(nt.get("membership_complete", True)),
-                membership_complete_u=bool(nt1.get("membership_complete", True)),
+            )
+            md3_delta, md3_known, _, _, _ = _common_delta_drop_entity(
+                common_t_t3.get(bkey) if nt3 is not None else None,
+                target_entity_id=target_entity_id,
+                field="above_ma20",
+                missing_reason="PRIOR_T3_MISSING",
+            )
+            bd1_delta, bd1_known, _, _, _ = _common_delta_drop_entity(
+                common_t_t1.get(bkey) if nt1 is not None else None,
+                target_entity_id=target_entity_id,
+                field="ret1",
+                missing_reason="PRIOR_T1_MISSING",
             )
         else:
-            bd1_info = {
-                "delta": None,
-                "common_known_count": None,
-                "membership_delta_status": "UNKNOWN",
-                "joined_entity_ids": (),
-                "exited_entity_ids": (),
-                "reason": "PRIOR_T1_MISSING",
-            }
+            bd3_info = (
+                _common_member_delta(
+                    nt["members"],
+                    nt["observations"],
+                    nt3["members"],
+                    nt3["observations"],
+                    "ret1",
+                    membership_complete_t=bool(nt.get("membership_complete", True)),
+                    membership_complete_u=bool(nt3.get("membership_complete", True)),
+                )
+                if nt3 is not None
+                else {
+                    "delta": None,
+                    "common_known_count": None,
+                    "membership_delta_status": "UNKNOWN",
+                    "joined_entity_ids": (),
+                    "exited_entity_ids": (),
+                    "reason": "PRIOR_T3_MISSING",
+                }
+            )
+            md3_info = (
+                _common_member_delta(
+                    nt["members"],
+                    nt["observations"],
+                    nt3["members"],
+                    nt3["observations"],
+                    "above_ma20",
+                    membership_complete_t=bool(nt.get("membership_complete", True)),
+                    membership_complete_u=bool(nt3.get("membership_complete", True)),
+                )
+                if nt3 is not None
+                else {
+                    "delta": None,
+                    "common_known_count": None,
+                    "membership_delta_status": "UNKNOWN",
+                    "joined_entity_ids": (),
+                    "exited_entity_ids": (),
+                    "reason": "PRIOR_T3_MISSING",
+                }
+            )
+            if nt1 is not None:
+                if bkey in t1_affected_keys:
+                    t1_members = normalize_member_slots(
+                        [s for s in nt1["members"] if s.entity_id != target_entity_id]
+                    )
+                else:
+                    t1_members = t1_norm_members[bkey]
+                bd1_info = _common_member_delta(
+                    nt["members"],
+                    nt["observations"],
+                    t1_members,
+                    nt1["observations"],
+                    "ret1",
+                    membership_complete_t=bool(nt.get("membership_complete", True)),
+                    membership_complete_u=bool(nt1.get("membership_complete", True)),
+                )
+            else:
+                bd1_info = {
+                    "delta": None,
+                    "common_known_count": None,
+                    "membership_delta_status": "UNKNOWN",
+                    "joined_entity_ids": (),
+                    "exited_entity_ids": (),
+                    "reason": "PRIOR_T1_MISSING",
+                }
+            bd3_delta = bd3_info["delta"]
+            bd3_known = bd3_info.get("common_known_count")
+            md3_delta = md3_info["delta"]
+            md3_known = md3_info.get("common_known_count")
+            bd1_delta = bd1_info["delta"]
+            bd1_known = bd1_info.get("common_known_count")
+            m_delta_status = (
+                str(bd3_info.get("membership_delta_status", "UNKNOWN"))
+                if nt3 is not None
+                else "UNKNOWN"
+            )
+            joined_count = (
+                len(bd3_info.get("joined_entity_ids", ()))
+                if m_delta_status == "OBSERVED"
+                else None
+            )
+            exited_count = (
+                len(bd3_info.get("exited_entity_ids", ()))
+                if m_delta_status == "OBSERVED"
+                else None
+            )
         raw_qual = evaluate_sector_raw_qualification(
             nt,
             dq5=dq5,
-            breadth_delta3=bd3_info["delta"],
-            ma20_delta3=md3_info["delta"],
+            breadth_delta3=bd3_delta,
+            ma20_delta3=md3_delta,
         )
         lifecycle = advance_sector_maturity_and_health(
             raw_qual,
@@ -1556,44 +2350,29 @@ def _compute_native_subset_from_ranked(
         exhaustion = compute_sector_exhaustion_risk(
             rs20_pct=nt["rs20_pct"],
             dq5=dq5,
-            breadth_delta3=bd3_info["delta"],
+            breadth_delta3=bd3_delta,
         )
         sw_point = _to_fraction(nt["seed_wilson"].get("point_value"))
         sw_lower = _to_fraction(nt["seed_wilson"].get("lower"))
         sw_upper = _to_fraction(nt["seed_wilson"].get("upper"))
         emergence = compute_sector_emergence(
             dq5=dq5,
-            breadth_delta3=bd3_info["delta"],
+            breadth_delta3=bd3_delta,
             seed_wilson_point=sw_point,
             seed_wilson_lower=sw_lower,
             seed_wilson_upper=sw_upper,
-        )
-        m_delta_status = (
-            str(bd3_info.get("membership_delta_status", "UNKNOWN"))
-            if nt3 is not None
-            else "UNKNOWN"
-        )
-        joined_count = (
-            len(bd3_info.get("joined_entity_ids", ()))
-            if m_delta_status == "OBSERVED"
-            else None
-        )
-        exited_count = (
-            len(bd3_info.get("exited_entity_ids", ()))
-            if m_delta_status == "OBSERVED"
-            else None
         )
         results.append(
             {
                 **nt,
                 "rs5_pct_t3": nt3["rs5_pct"] if nt3 is not None else None,
                 "dq5": dq5,
-                "breadth_delta1": bd1_info["delta"],
-                "breadth_delta3": bd3_info["delta"],
-                "ma20_delta3": md3_info["delta"],
-                "breadth_delta1_common_count": bd1_info.get("common_known_count"),
-                "breadth_delta3_common_count": bd3_info.get("common_known_count"),
-                "ma20_delta3_common_count": md3_info.get("common_known_count"),
+                "breadth_delta1": bd1_delta,
+                "breadth_delta3": bd3_delta,
+                "ma20_delta3": md3_delta,
+                "breadth_delta1_common_count": bd1_known,
+                "breadth_delta3_common_count": bd3_known,
+                "ma20_delta3_common_count": md3_known,
                 "joined_count": joined_count,
                 "exited_count": exited_count,
                 "membership_delta_status": m_delta_status,
@@ -1647,31 +2426,60 @@ def compute_sector_loo_and_support(
                 "qualified_candidate_count": 0,
                 "loo_boards": [],
             }
-        member_keys = set(
-            precomputed_baseline["entity_to_t_keys"].get(target_entity_id, ())
+        ordered_member_keys = precomputed_baseline["entity_to_t_keys"].get(
+            target_entity_id, ()
         )
+        member_keys = set(ordered_member_keys)
         if member_keys:
-            prim_t = dict(precomputed_baseline["base_prim_t"])
-            t_by_key = precomputed_baseline["t_by_key"]
-            for k in member_keys:
-                b = t_by_key[k]
-                slots = [s for s in b["members"] if s.entity_id != target_entity_id]
-                prim_t[k] = compute_endpoint_board_primitives(**{**b, "members": slots})
+            base_prim_t = precomputed_baseline["base_prim_t"]
+            loo_state_t = precomputed_baseline.get("loo_state_t")
+            loo_state_t3 = precomputed_baseline.get("loo_state_t3")
+            updated_prim_t: dict[tuple[str, str], dict[str, Any]] = {}
+            if loo_state_t is not None:
+                for k in ordered_member_keys:
+                    updated_prim_t[k] = _compute_endpoint_board_primitives_drop_entity(
+                        loo_state_t[k], target_entity_id
+                    )
+            else:
+                t_by_key = precomputed_baseline["t_by_key"]
+                for k in ordered_member_keys:
+                    b = t_by_key[k]
+                    slots = [s for s in b["members"] if s.entity_id != target_entity_id]
+                    updated_prim_t[k] = compute_endpoint_board_primitives(
+                        **{**b, "members": slots}
+                    )
 
-            prim_t3 = dict(precomputed_baseline["base_prim_t3"])
-            t3_by_key = precomputed_baseline["t3_by_key"]
+            base_prim_t3 = precomputed_baseline["base_prim_t3"]
             t3_affected = precomputed_baseline["entity_to_t3_keys"].get(
                 target_entity_id, ()
             )
-            for k in t3_affected:
-                b = t3_by_key[k]
-                slots = [s for s in b["members"] if s.entity_id != target_entity_id]
-                prim_t3[k] = compute_endpoint_board_primitives(
-                    **{**b, "members": slots}
-                )
+            updated_prim_t3: dict[tuple[str, str], dict[str, Any]] = {}
+            if loo_state_t3 is not None:
+                for k in t3_affected:
+                    updated_prim_t3[k] = _compute_endpoint_board_primitives_drop_entity(
+                        loo_state_t3[k], target_entity_id
+                    )
+            else:
+                t3_by_key = precomputed_baseline["t3_by_key"]
+                for k in t3_affected:
+                    b = t3_by_key[k]
+                    slots = [s for s in b["members"] if s.entity_id != target_entity_id]
+                    updated_prim_t3[k] = compute_endpoint_board_primitives(
+                        **{**b, "members": slots}
+                    )
 
-            ranked_t = rank_endpoint_boards(prim_t)
-            ranked_t3 = rank_endpoint_boards(prim_t3)
+            ranked_t = _rank_endpoint_subset_incremental(
+                base_prim=base_prim_t,
+                base_rank_index=precomputed_baseline["base_rank_index_t"],
+                updated_prim=updated_prim_t,
+                target_keys=ordered_member_keys,
+            )
+            ranked_t3 = _rank_endpoint_subset_incremental(
+                base_prim=base_prim_t3,
+                base_rank_index=precomputed_baseline["base_rank_index_t3"],
+                updated_prim=updated_prim_t3,
+                target_keys=ordered_member_keys,
+            )
             recomputed = _compute_native_subset_from_ranked(
                 member_keys=member_keys,
                 ranked_t=ranked_t,
@@ -1682,6 +2490,8 @@ def compute_sector_loo_and_support(
                 t1_affected_keys=set(
                     precomputed_baseline["entity_to_t1_keys"].get(target_entity_id, ())
                 ),
+                common_t_t3=precomputed_baseline.get("common_t_t3"),
+                common_t_t1=precomputed_baseline.get("common_t_t1"),
             )
             candidates = [
                 {

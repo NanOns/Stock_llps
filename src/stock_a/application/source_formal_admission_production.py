@@ -370,19 +370,16 @@ def _raw_history_for_candidates(
                 config,
                 source_symbols=symbols,
                 sessions=sessions,
-                source_capture_id=source_capture_id,
+                source_capture_id=None,
                 price_coordinate="FORWARD_ADJUSTED",
                 cutoff=research_cutoff,
                 offset=offset,
                 limit=5000,
             )
-            if (
-                batch.get("source_capture_id") != source_capture_id
-                or batch.get("price_coordinate") != "FORWARD_ADJUSTED"
-            ):
+            if batch.get("price_coordinate") != "FORWARD_ADJUSTED":
                 raise SourceFormalAdmissionProductionError(
                     "FORMAL_ADMISSION_QFQ_HISTORY_IDENTITY_INVALID",
-                    "QFQ历史批次没有绑定请求的paired capture。",
+                    "QFQ历史批次没有绑定FORWARD_ADJUSTED价格坐标。",
                 )
             page = batch.get("page", {})
             if total is None:

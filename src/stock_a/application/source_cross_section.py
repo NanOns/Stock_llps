@@ -63,6 +63,7 @@ def persist_source_cross_section_for_session(
     source_capture_id: int,
     directory_capture_id: int | None = None,
     stock_basic_capture_id: int | None = None,
+    shared_input_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """基于单一 paired BaoStock QFQ 捕获与日期有效总体，计算并落库目标日全市场10项横截面因子及10端点。"""
     if target_session > research_cutoff:
@@ -95,12 +96,33 @@ def persist_source_cross_section_for_session(
         if idx >= 0:
             date_by_offset[offset] = calendar_sessions[idx]
 
-    target_universe_info = resolve_date_effective_universe(
-        config,
-        session_date=target_session,
-        directory_capture_id=directory_capture_id,
-        stock_basic_capture_id=stock_basic_capture_id,
-        research_eligible_only=True,
+    def _resolve_universe_cached(
+        sess_date: date,
+        dir_cap: int | None,
+        basic_cap: int | None,
+    ) -> dict[str, Any]:
+        if shared_input_cache is None:
+            return resolve_date_effective_universe(
+                config,
+                session_date=sess_date,
+                directory_capture_id=dir_cap,
+                stock_basic_capture_id=basic_cap,
+                research_eligible_only=True,
+            )
+        u_cache = shared_input_cache.setdefault("universe_by_key", {})
+        u_key = (sess_date, dir_cap, basic_cap)
+        if u_key not in u_cache:
+            u_cache[u_key] = resolve_date_effective_universe(
+                config,
+                session_date=sess_date,
+                directory_capture_id=dir_cap,
+                stock_basic_capture_id=basic_cap,
+                research_eligible_only=True,
+            )
+        return u_cache[u_key]
+
+    target_universe_info = _resolve_universe_cached(
+        target_session, directory_capture_id, stock_basic_capture_id
     )
     if target_universe_info.get("status") != "AVAILABLE":
         raise ValueError(
@@ -120,22 +142,12 @@ def persist_source_cross_section_for_session(
         if offset == 0 or offset not in date_by_offset:
             continue
         ep_date = date_by_offset[offset]
-        ep_info = resolve_date_effective_universe(
-            config,
-            session_date=ep_date,
-            directory_capture_id=directory_capture_id,
-            stock_basic_capture_id=stock_basic_capture_id,
-            research_eligible_only=True,
+        ep_info = _resolve_universe_cached(
+            ep_date, directory_capture_id, stock_basic_capture_id
         )
         if ep_info.get("status") != "AVAILABLE" and directory_capture_id is not None:
             # 跨日增量日更时，历史端点会话（如 t-3）的名录可能归属更早的合法捕获，按该日唯一有效名录回退解析
-            ep_info = resolve_date_effective_universe(
-                config,
-                session_date=ep_date,
-                directory_capture_id=None,
-                stock_basic_capture_id=stock_basic_capture_id,
-                research_eligible_only=True,
-            )
+            ep_info = _resolve_universe_cached(ep_date, None, stock_basic_capture_id)
         if ep_info.get("status") == "AVAILABLE" and ep_info.get("members"):
             universe_info_by_date[ep_date] = ep_info
 
@@ -164,24 +176,9 @@ def persist_source_cross_section_for_session(
     directory_status_by_session: dict[date, dict[str, str]] = {
         sess: {} for sess in price_sessions
     }
-    with _transaction(config, write=False, statement_timeout_ms=30000) as (
-        _,
-        cursor,
-        _,
-    ):
-        cursor.execute(
-            """SELECT session_date, source_symbol, qfq_source_capture_id,
-                      qfq_close, qfq_bar_status, qfq_close_quality,
-                      raw_tradestatus_value, raw_tradestatus_quality,
-                      raw_close, raw_close_quality,
-                      raw_preclose, raw_preclose_quality,
-                      qfq_preclose, qfq_preclose_quality
-               FROM stock.source_raw_daily
-               WHERE session_date = ANY(%s)
-                 AND source_symbol = ANY(%s)""",
-            (price_sessions, sorted(all_symbols)),
-        )
-        for (
+
+    def _ingest_raw_row(row_tuple: tuple[Any, ...]) -> None:
+        (
             sess,
             sym,
             qfq_capture_id,
@@ -196,58 +193,172 @@ def persist_source_cross_section_for_session(
             raw_preclose_qual,
             qfq_preclose,
             qfq_preclose_qual,
-        ) in cursor.fetchall():
-            symbol = str(sym)
-            # QFQ值来自逐坐标来源请求。捕获不同本身不证明换基，也不证明连续；
-            # 下方仅允许同捕获或经无除权/复权因子精确不变式证明同基准的完整窗口参加跨日收益/RPS。
-            # capture id只用于阻断未经证明的拼接，不作为结果事实的业务键。
-            if qfq_capture_id is not None:
-                qfq_capture_by_session[sess][symbol] = int(qfq_capture_id)
-            qfq_row_by_session[sess][symbol] = {
-                "qfq_source_capture_id": int(qfq_capture_id)
-                if qfq_capture_id is not None
-                else None,
-                "raw_close": raw_close,
-                "raw_close_quality": raw_close_qual,
-                "qfq_close": qfq_close,
-                "qfq_close_quality": qfq_quality,
-                "raw_preclose": raw_preclose,
-                "raw_preclose_quality": raw_preclose_qual,
-                "qfq_preclose": qfq_preclose,
-                "qfq_preclose_quality": qfq_preclose_qual,
-            }
-            # C02/R04：严格区分 ACTUAL / CONFIRMED_SUSPENSION / UNKNOWN，保留 RAW tradestatus 证据供冲突检测
-            if raw_ts_qual == "OBSERVED" and raw_ts_val == "0":
-                raw_tradestatus_by_session[sess][symbol] = "SUSPENDED"
-                session_status_by_session[sess][symbol] = "CONFIRMED_SUSPENSION"
-                continue
-            if raw_ts_qual == "OBSERVED" and raw_ts_val == "1":
-                raw_tradestatus_by_session[sess][symbol] = "TRADING"
-                if (
-                    qfq_status == "TARGET_PRESENT"
-                    and qfq_quality == "OBSERVED"
-                    and qfq_close is not None
-                    and Decimal(qfq_close) > 0
-                ):
-                    qfq_close_by_session[sess][symbol] = Decimal(qfq_close)
-                    session_status_by_session[sess][symbol] = "ACTUAL"
-                else:
-                    session_status_by_session[sess][symbol] = "UNKNOWN"
+        ) = row_tuple
+        symbol = str(sym)
+        if symbol not in all_symbols:
+            return
+        # QFQ值来自逐坐标来源请求。捕获不同本身不证明换基，也不证明连续；
+        # 下方仅允许同捕获或经无除权/复权因子精确不变式证明同基准的完整窗口参加跨日收益/RPS。
+        # capture id只用于阻断未经证明的拼接，不作为结果事实的业务键。
+        if qfq_capture_id is not None:
+            qfq_capture_by_session[sess][symbol] = int(qfq_capture_id)
+        qfq_row_by_session[sess][symbol] = {
+            "qfq_source_capture_id": int(qfq_capture_id)
+            if qfq_capture_id is not None
+            else None,
+            "raw_close": raw_close,
+            "raw_close_quality": raw_close_qual,
+            "qfq_close": qfq_close,
+            "qfq_close_quality": qfq_quality,
+            "raw_preclose": raw_preclose,
+            "raw_preclose_quality": raw_preclose_qual,
+            "qfq_preclose": qfq_preclose,
+            "qfq_preclose_quality": qfq_preclose_qual,
+        }
+        # C02/R04：严格区分 ACTUAL / CONFIRMED_SUSPENSION / UNKNOWN，保留 RAW tradestatus 证据供冲突检测
+        if raw_ts_qual == "OBSERVED" and raw_ts_val == "0":
+            raw_tradestatus_by_session[sess][symbol] = "SUSPENDED"
+            session_status_by_session[sess][symbol] = "CONFIRMED_SUSPENSION"
+            return
+        if raw_ts_qual == "OBSERVED" and raw_ts_val == "1":
+            raw_tradestatus_by_session[sess][symbol] = "TRADING"
+            if (
+                qfq_status == "TARGET_PRESENT"
+                and qfq_quality == "OBSERVED"
+                and qfq_close is not None
+                and Decimal(qfq_close) > 0
+            ):
+                qfq_close_by_session[sess][symbol] = Decimal(qfq_close)
+                session_status_by_session[sess][symbol] = "ACTUAL"
             else:
-                # 含 TARGET_MISSING 占位或 raw_tradestatus 未知：暂标 UNKNOWN，允许后续用同会话名录确证停牌补充
                 session_status_by_session[sess][symbol] = "UNKNOWN"
+        else:
+            # 含 TARGET_MISSING 占位或 raw_tradestatus 未知：暂标 UNKNOWN，允许后续用同会话名录确证停牌补充
+            session_status_by_session[sess][symbol] = "UNKNOWN"
 
-        # R04：一次性加载整个窗口全部官方会话的逐日名录交易状态（覆盖 T-2 等非五端点内部会话）
-        cursor.execute(
-            """SELECT DISTINCT ON (session_date, source_symbol)
-                      session_date, source_symbol, trade_status
-               FROM stock.source_baostock_session_directory
-               WHERE session_date = ANY(%s) AND source_symbol = ANY(%s)
-               ORDER BY session_date, source_symbol, source_capture_id DESC""",
-            (price_sessions, sorted(all_symbols)),
+    if shared_input_cache is not None:
+        raw_cache: dict[date, list[tuple[Any, ...]]] = shared_input_cache.setdefault(
+            "raw_rows_by_session", {}
         )
-        for sess, sym, dir_ts in cursor.fetchall():
-            directory_status_by_session[sess][str(sym)] = str(dir_ts)
+        dir_cache: dict[date, dict[str, str]] = shared_input_cache.setdefault(
+            "dir_status_by_session", {}
+        )
+        loaded_syms_cache: dict[date, set[str]] = shared_input_cache.setdefault(
+            "loaded_symbols_by_session", {}
+        )
+        missing_full_sessions = [
+            sess for sess in price_sessions if sess not in loaded_syms_cache
+        ]
+        partial_missing_by_sess: dict[date, list[str]] = {}
+        for sess in price_sessions:
+            if sess in loaded_syms_cache:
+                delta = all_symbols - loaded_syms_cache[sess]
+                if delta:
+                    partial_missing_by_sess[sess] = sorted(delta)
+        if missing_full_sessions or partial_missing_by_sess:
+            sorted_all_syms = sorted(all_symbols)
+            with _transaction(config, write=False, statement_timeout_ms=30000) as (
+                _,
+                cursor,
+                _,
+            ):
+                if missing_full_sessions:
+                    for sess in missing_full_sessions:
+                        raw_cache.setdefault(sess, [])
+                        dir_cache.setdefault(sess, {})
+                        loaded_syms_cache[sess] = set(all_symbols)
+                    cursor.execute(
+                        """SELECT session_date, source_symbol, qfq_source_capture_id,
+                                  qfq_close, qfq_bar_status, qfq_close_quality,
+                                  raw_tradestatus_value, raw_tradestatus_quality,
+                                  raw_close, raw_close_quality,
+                                  raw_preclose, raw_preclose_quality,
+                                  qfq_preclose, qfq_preclose_quality
+                           FROM stock.source_raw_daily
+                           WHERE session_date = ANY(%s)
+                             AND source_symbol = ANY(%s)""",
+                        (missing_full_sessions, sorted_all_syms),
+                    )
+                    for row_tuple in cursor.fetchall():
+                        raw_cache[row_tuple[0]].append(row_tuple)
+                    cursor.execute(
+                        """SELECT DISTINCT ON (session_date, source_symbol)
+                                  session_date, source_symbol, trade_status
+                           FROM stock.source_baostock_session_directory
+                           WHERE session_date = ANY(%s)
+                             AND source_symbol = ANY(%s)
+                           ORDER BY session_date, source_symbol, source_capture_id DESC""",
+                        (missing_full_sessions, sorted_all_syms),
+                    )
+                    for sess, sym, dir_ts in cursor.fetchall():
+                        dir_cache[sess][str(sym)] = str(dir_ts)
+                for sess, delta_syms in partial_missing_by_sess.items():
+                    loaded_syms_cache[sess].update(delta_syms)
+                    cursor.execute(
+                        """SELECT session_date, source_symbol, qfq_source_capture_id,
+                                  qfq_close, qfq_bar_status, qfq_close_quality,
+                                  raw_tradestatus_value, raw_tradestatus_quality,
+                                  raw_close, raw_close_quality,
+                                  raw_preclose, raw_preclose_quality,
+                                  qfq_preclose, qfq_preclose_quality
+                           FROM stock.source_raw_daily
+                           WHERE session_date = %s
+                             AND source_symbol = ANY(%s)""",
+                        (sess, delta_syms),
+                    )
+                    for row_tuple in cursor.fetchall():
+                        raw_cache[sess].append(row_tuple)
+                    cursor.execute(
+                        """SELECT DISTINCT ON (session_date, source_symbol)
+                                  session_date, source_symbol, trade_status
+                           FROM stock.source_baostock_session_directory
+                           WHERE session_date = %s
+                             AND source_symbol = ANY(%s)
+                           ORDER BY session_date, source_symbol, source_capture_id DESC""",
+                        (sess, delta_syms),
+                    )
+                    for _s, sym, dir_ts in cursor.fetchall():
+                        dir_cache[sess][str(sym)] = str(dir_ts)
+        for sess in price_sessions:
+            for row_tuple in raw_cache.get(sess, ()):
+                _ingest_raw_row(row_tuple)
+            sess_dir = dir_cache.get(sess, {})
+            for sym in all_symbols:
+                dir_ts = sess_dir.get(sym)
+                if dir_ts is not None:
+                    directory_status_by_session[sess][sym] = dir_ts
+    else:
+        with _transaction(config, write=False, statement_timeout_ms=30000) as (
+            _,
+            cursor,
+            _,
+        ):
+            cursor.execute(
+                """SELECT session_date, source_symbol, qfq_source_capture_id,
+                          qfq_close, qfq_bar_status, qfq_close_quality,
+                          raw_tradestatus_value, raw_tradestatus_quality,
+                          raw_close, raw_close_quality,
+                          raw_preclose, raw_preclose_quality,
+                          qfq_preclose, qfq_preclose_quality
+                   FROM stock.source_raw_daily
+                   WHERE session_date = ANY(%s)
+                     AND source_symbol = ANY(%s)""",
+                (price_sessions, sorted(all_symbols)),
+            )
+            for row_tuple in cursor.fetchall():
+                _ingest_raw_row(row_tuple)
+
+            # R04：一次性加载整个窗口全部官方会话的逐日名录交易状态（覆盖 T-2 等非五端点内部会话）
+            cursor.execute(
+                """SELECT DISTINCT ON (session_date, source_symbol)
+                          session_date, source_symbol, trade_status
+                   FROM stock.source_baostock_session_directory
+                   WHERE session_date = ANY(%s) AND source_symbol = ANY(%s)
+                   ORDER BY session_date, source_symbol, source_capture_id DESC""",
+                (price_sessions, sorted(all_symbols)),
+            )
+            for sess, sym, dir_ts in cursor.fetchall():
+                directory_status_by_session[sess][str(sym)] = str(dir_ts)
 
     # 同时合并端点已解析名录（兼容未入库的 Mock/单测场景）
     for u_date, u_info in universe_info_by_date.items():

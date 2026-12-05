@@ -796,6 +796,8 @@ def _persist_static_research_day(
     worker_count: int = 1,
     cross_section_universe_version: str | None = None,
     cross_section_universe_capture_id: int | None = None,
+    _prefetched_launch_page: Mapping[str, Any] | None = None,
+    prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """由同一现役Core/Profile、RPS与D0生产者闭合全池静态事实。"""
     _validate_static_history_count(history_session_count)
@@ -897,6 +899,7 @@ def _persist_static_research_day(
         worker_count=worker_count,
         cross_section_universe_version=cross_section_universe_version,
         cross_section_universe_capture_id=cross_section_universe_capture_id,
+        prefetched_histories=prefetched_histories,
     )
     if (
         seed.get("stored_profile_status") != "AVAILABLE"
@@ -909,19 +912,43 @@ def _persist_static_research_day(
         )
     scenarios = {}
     for scenario in ("LAUNCH_CONFIRM", "RECOVERY_TURN"):
-        kwargs = {}
-        if scenario == "RECOVERY_TURN":
-            kwargs["_rps_result"] = seed["rps_read"]
-        page = query_source_d0_raw_launch(
-            config,
-            scenario=scenario,
-            target_session=target_session,
-            research_cutoff=research_cutoff,
-            source_capture_id=source_capture_id,
-            offset=0,
-            limit=MAX_SOURCE_SYMBOLS,
-            **kwargs,
+        can_reuse_launch = (
+            scenario == "LAUNCH_CONFIRM"
+            and isinstance(_prefetched_launch_page, Mapping)
+            and _prefetched_launch_page.get("ok") is True
+            and _prefetched_launch_page.get("scenario") == "LAUNCH_CONFIRM"
+            and _prefetched_launch_page.get("target_session")
+            == target_session.isoformat()
+            and _prefetched_launch_page.get("research_cutoff")
+            == research_cutoff.isoformat()
+            and _prefetched_launch_page.get("source_version", {}).get(
+                "source_capture_id"
+            )
+            == source_capture_id
+            and _prefetched_launch_page.get("selection", {}).get("state") == "ALL"
+            and _prefetched_launch_page.get("selection", {}).get("symbol") is None
+            and _prefetched_launch_page.get("selection", {}).get("offset") == 0
+            and int(_prefetched_launch_page.get("selection", {}).get("limit", 0))
+            >= int(
+                _prefetched_launch_page.get("source_pool", {}).get("source_count", 0)
+            )
         )
+        if can_reuse_launch and _prefetched_launch_page is not None:
+            page = dict(_prefetched_launch_page)
+        else:
+            kwargs = {}
+            if scenario == "RECOVERY_TURN":
+                kwargs["_rps_result"] = seed["rps_read"]
+            page = query_source_d0_raw_launch(
+                config,
+                scenario=scenario,
+                target_session=target_session,
+                research_cutoff=research_cutoff,
+                source_capture_id=source_capture_id,
+                offset=0,
+                limit=MAX_SOURCE_SYMBOLS,
+                **kwargs,
+            )
         source = page.get("source_version", {})
         if (
             (
@@ -1930,27 +1957,43 @@ def prepare_dynamic_ma_backfill_facts(
                 "D1_DYNAMIC_MA_HISTORY_REQUIRED",
                 "未提供PG配置或内存历史行情，无法局部补齐动态MA",
             )
-        history_rows_by_symbol = {symbol: [] for symbol in target_symbols}
-        for start in range(0, len(target_symbols), 100):
-            symbol_batch = target_symbols[start : start + 100]
-            offset = 0
-            while True:
-                page = read_baostock_price_history_batch(
-                    config,
-                    source_symbols=symbol_batch,
-                    sessions=sessions,
-                    source_capture_id=source_capture_id,
-                    price_coordinate="FORWARD_ADJUSTED",
-                    cutoff=research_cutoff,
-                    offset=offset,
-                    limit=5000,
-                )
-                for row in page.get("rows", ()):
-                    history_rows_by_symbol[row["source_symbol"]].append(row)
-                next_offset = page.get("page", {}).get("next_offset")
-                if next_offset is None:
-                    break
-                offset = int(next_offset)
+        from stock_a.storage.postgres.baostock_price_facts import (
+            read_baostock_price_history_bulk,
+        )
+
+        bulk_resp = read_baostock_price_history_bulk(
+            config,
+            source_symbols=target_symbols,
+            sessions=sessions,
+            price_coordinate="FORWARD_ADJUSTED",
+            cutoff=research_cutoff,
+            chunk_size=min(500, len(target_symbols)),
+            slim_qfq=True,
+        )
+        if bulk_resp.get("status") == "AVAILABLE":
+            history_rows_by_symbol = bulk_resp["rows_by_symbol"]
+        else:
+            history_rows_by_symbol = {symbol: [] for symbol in target_symbols}
+            for start in range(0, len(target_symbols), 100):
+                symbol_batch = target_symbols[start : start + 100]
+                offset = 0
+                while True:
+                    page = read_baostock_price_history_batch(
+                        config,
+                        source_symbols=symbol_batch,
+                        sessions=sessions,
+                        source_capture_id=None,
+                        price_coordinate="FORWARD_ADJUSTED",
+                        cutoff=research_cutoff,
+                        offset=offset,
+                        limit=5000,
+                    )
+                    for row in page.get("rows", ()):
+                        history_rows_by_symbol[row["source_symbol"]].append(row)
+                    next_offset = page.get("page", {}).get("next_offset")
+                    if next_offset is None:
+                        break
+                    offset = int(next_offset)
     preview_context = (
         prepare_source_d1_preview_context(sessions)
         if core_previews_by_symbol is None
@@ -1989,6 +2032,8 @@ def prepare_dynamic_ma_backfill_facts(
                 core_previews_by_session=previews,
                 include_impulse=True,
                 dynamic_ma_events_by_symbol={symbol: sym_events},
+                include_generation_evidence=False,
+                dynamic_ma_only=True,
             )
             results_by_symbol[symbol] = tl
             day_outcome = evaluate_dynamic_ma_for_symbol_day(
@@ -2165,6 +2210,9 @@ def prepare_source_research_day(
     include_impulse: bool = True,
     cross_section_universe_version: str | None = None,
     cross_section_universe_capture_id: int | None = None,
+    _prefetched_before_launch_page: Mapping[str, Any] | None = None,
+    _after_launch_page_out: dict[str, Any] | None = None,
+    prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> tuple[ResearchDayFacts, dict[str, Any]]:
     """按选中的研究域独立准备一个交易日；只读Raw，默认永不写PG。"""
     started = time.perf_counter()
@@ -2231,7 +2279,13 @@ def prepare_source_research_day(
             transition="ALL",
             offset=0,
             limit=2 * MAX_SOURCE_SYMBOLS,
+            _prefetched_before_result=_prefetched_before_launch_page,
+            _include_after_launch_result=_after_launch_page_out is not None,
         )
+        if _after_launch_page_out is not None:
+            _after_page = d0.pop("_after_launch_result", None)
+            if isinstance(_after_page, Mapping):
+                _after_launch_page_out["page"] = _after_page
         d0_wall_seconds = time.perf_counter() - d0_started
         d0_rows = _prepare_d0_facts(d0)
 
@@ -2260,6 +2314,7 @@ def prepare_source_research_day(
             include_source_symbol_structure_results=True,
             include_impulse=include_impulse,
             dynamic_ma_events_by_symbol=dynamic_ma_events_by_symbol,
+            prefetched_histories=prefetched_histories,
         )
         d1_wall_seconds = time.perf_counter() - d1_started
         d1 = prepared["d1"]
@@ -2691,6 +2746,10 @@ def run_source_research_day(
     include_static: bool = True,
     cross_section_universe_version: str | None = None,
     cross_section_universe_capture_id: int | None = None,
+    _prefetched_before_launch_page: Mapping[str, Any] | None = None,
+    _after_launch_page_out: dict[str, Any] | None = None,
+    on_d0_d1_persisted: Any = None,
+    prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """执行单日研究；保存域按D0/D1输出日期独立选择。"""
     if (
@@ -2708,6 +2767,8 @@ def run_source_research_day(
     validate_seed_worker_count(worker_count)
     if include_static:
         _validate_static_history_count(history_session_count)
+    launch_page_holder: dict[str, Any] = {}
+    capture_after_launch = include_static or _after_launch_page_out is not None
     facts, report = prepare_source_research_day(
         config,
         target_session=target_session,
@@ -2718,7 +2779,12 @@ def run_source_research_day(
         include_d1=include_d1,
         cross_section_universe_version=cross_section_universe_version,
         cross_section_universe_capture_id=cross_section_universe_capture_id,
+        _prefetched_before_launch_page=_prefetched_before_launch_page,
+        _after_launch_page_out=launch_page_holder if capture_after_launch else None,
+        prefetched_histories=prefetched_histories,
     )
+    if _after_launch_page_out is not None and "page" in launch_page_holder:
+        _after_launch_page_out["page"] = launch_page_holder["page"]
     if persist:
         write_result = persist_source_research_day(
             config,
@@ -2740,6 +2806,8 @@ def run_source_research_day(
                 ),
             )
             report.setdefault("d1", {})["active_anchor_persistence"] = d1_anchor_persist
+        if callable(on_d0_d1_persisted):
+            on_d0_d1_persisted(write_result, report)
         if include_static:
             static_started = time.perf_counter()
             static_result = _persist_static_research_day(
@@ -2757,6 +2825,8 @@ def run_source_research_day(
                 worker_count=worker_count,
                 cross_section_universe_version=cross_section_universe_version,
                 cross_section_universe_capture_id=cross_section_universe_capture_id,
+                _prefetched_launch_page=launch_page_holder.get("page"),
+                prefetched_histories=prefetched_histories,
             )
             static_result["wall_seconds"] = round(
                 time.perf_counter() - static_started, 6

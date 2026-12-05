@@ -335,14 +335,22 @@ def read_fep_source_contexts(
                           mfe_quality,mfe_reason,mae_quality,mae_reason,
                           mdd_quality,mdd_reason,price_coordinate,scope,
                           path_rule_version,calendar_revision
-                   FROM source_forward_path_facts
-                   WHERE target_session=%s AND source_capture_id=%s
-                     AND horizon=ANY(%s)
-                     AND path_rule_version=%s
-                     AND price_coordinate='FORWARD_ADJUSTED'
-                     AND scope='NON_PIT_EXPLORATORY'
-                     AND target_session<=%s AND endpoint_session<=%s
-                   ORDER BY horizon,calendar_revision,source_symbol""",
+                   FROM source_forward_path_facts f
+                   WHERE f.target_session=%s
+                     AND (
+                         f.source_capture_id=%s
+                         OR EXISTS (
+                             SELECT 1 FROM source_captures c
+                             WHERE c.capture_id=f.source_capture_id
+                               AND c.parser_contract='BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'
+                         )
+                     )
+                     AND f.horizon=ANY(%s)
+                     AND f.path_rule_version=%s
+                     AND f.price_coordinate='FORWARD_ADJUSTED'
+                     AND f.scope='NON_PIT_EXPLORATORY'
+                     AND f.target_session<=%s AND f.endpoint_session<=%s
+                   ORDER BY f.horizon,f.calendar_revision,f.source_symbol""",
                 (
                     target,
                     capture,
@@ -1374,18 +1382,24 @@ def _inspect_upstream_fep_keys_in_cursor(
             bucket["true_fact_ids"].add(fid)
             all_true_fact_ids.append(fid)
 
-    # 2. 按 qfq_source_capture_id 核验 QFQ 正式板块研究总体键集合（主板+创业板，含ST/合法停牌/UNKNOWN）
+    # 2. 按 qfq_source_capture_id（含单股除权换基捕获）核验 QFQ 正式板块研究总体键集合（主板+创业板+科创板，含ST/合法停牌/UNKNOWN）
     cursor.execute(
-        """SELECT session_date, qfq_source_capture_id, source_symbol
-           FROM stock.source_raw_daily
-           WHERE session_date=ANY(%s::date[])
-             AND qfq_source_capture_id IS NOT NULL
-             AND board IN ('MAIN_BOARD','GEM','STAR_BOARD')""",
+        """SELECT r.session_date, r.qfq_source_capture_id, r.source_symbol,
+                  (c.parser_contract = 'BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1') AS is_ex_div_rebase
+           FROM stock.source_raw_daily r
+           LEFT JOIN stock.source_captures c ON c.capture_id = r.qfq_source_capture_id
+           WHERE r.session_date=ANY(%s::date[])
+             AND r.qfq_source_capture_id IS NOT NULL
+             AND r.board IN ('MAIN_BOARD','GEM','STAR_BOARD')""",
         (sessions_list,),
     )
     qfq_symbols_by_day_cap: dict[tuple[date, int], set[str]] = {}
-    for s_day, qfq_cap, symbol in cursor.fetchall():
-        qfq_symbols_by_day_cap.setdefault((s_day, int(qfq_cap)), set()).add(str(symbol))
+    rebase_symbols_by_day: dict[date, set[str]] = {}
+    for s_day, qfq_cap, symbol, is_ex_div_rebase in cursor.fetchall():
+        sym_str = str(symbol)
+        qfq_symbols_by_day_cap.setdefault((s_day, int(qfq_cap)), set()).add(sym_str)
+        if is_ex_div_rebase:
+            rebase_symbols_by_day.setdefault(s_day, set()).add(sym_str)
 
     # 3. 核验每个 TRUE 规则事实在 source_research_enrollments 中恰好存在 1 条登记
     enroll_counts_by_fact: dict[int, int] = {}
@@ -1400,24 +1414,42 @@ def _inspect_upstream_fep_keys_in_cursor(
         for fid, cnt in cursor.fetchall():
             enroll_counts_by_fact[int(fid)] = int(cnt)
 
-    # 4. 核验已到期 horizon 的 Forward 键集合与官方端点日及日历兼容链
+    # 4. 核验已到期 horizon 的 Forward 键集合与官方端点日及日历兼容链（合并单股除权补采捕获）
     cursor.execute(
-        """SELECT target_session, source_capture_id, horizon,
-                  source_symbol, endpoint_session, calendar_revision
-           FROM stock.source_forward_path_facts
-           WHERE target_session=ANY(%s::date[])
-             AND horizon=ANY(%s)
-             AND price_coordinate='FORWARD_ADJUSTED'
-             AND scope='NON_PIT_EXPLORATORY'
-             AND path_rule_version=%s
-             AND endpoint_session<=%s""",
+        """SELECT f.target_session, f.source_capture_id, f.horizon,
+                  f.source_symbol, f.endpoint_session, f.calendar_revision,
+                  (c.parser_contract = 'BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1') AS is_ex_div_rebase
+           FROM stock.source_forward_path_facts f
+           LEFT JOIN stock.source_captures c ON c.capture_id = f.source_capture_id
+           WHERE f.target_session=ANY(%s::date[])
+             AND f.horizon=ANY(%s)
+             AND f.price_coordinate='FORWARD_ADJUSTED'
+             AND f.scope='NON_PIT_EXPLORATORY'
+             AND f.path_rule_version=%s
+             AND f.endpoint_session<=%s""",
         (sessions_list, horizons_list, PATH_VERSION, research_cutoff),
     )
     forward_rows_by_key: dict[tuple[date, int, int], list[tuple[str, date, str]]] = {}
-    for t_day, cap_id, h_val, symbol, ep_day, f_cal_rev in cursor.fetchall():
+    rebase_forward_rows_by_day_h: dict[
+        tuple[date, int], list[tuple[str, date, str]]
+    ] = {}
+    for (
+        t_day,
+        cap_id,
+        h_val,
+        symbol,
+        ep_day,
+        f_cal_rev,
+        is_ex_div_rebase,
+    ) in cursor.fetchall():
+        entry = (str(symbol), ep_day, str(f_cal_rev))
         forward_rows_by_key.setdefault((t_day, int(cap_id), int(h_val)), []).append(
-            (str(symbol), ep_day, str(f_cal_rev))
+            entry
         )
+        if is_ex_div_rebase:
+            rebase_forward_rows_by_day_h.setdefault((t_day, int(h_val)), []).append(
+                entry
+            )
 
     upstream_rules: dict[tuple[date, str], list[tuple[int, str, str, str, int]]] = {}
     qfq_mismatch_contexts: list[dict[str, Any]] = []
@@ -1440,7 +1472,9 @@ def _inspect_upstream_fep_keys_in_cursor(
             meta_key, info = next(iter(scopes_map.items()))
             cap_id, _r_ver, _p_rev, c_rev = meta_key
             rule_symbols = info["symbols"]
-            qfq_symbols = qfq_symbols_by_day_cap.get((day, cap_id), set())
+            qfq_symbols = qfq_symbols_by_day_cap.get(
+                (day, cap_id), set()
+            ) | rebase_symbols_by_day.get(day, set())
             if info["duplicate_symbol"] or qfq_symbols != rule_symbols:
                 qfq_mismatch_contexts.append(
                     {
@@ -1468,7 +1502,13 @@ def _inspect_upstream_fep_keys_in_cursor(
                 if not due_by_day_horizon.get((day, h), False):
                     continue
                 expected_ep = endpoint_by_day_horizon.get((day, h))
-                raw_fwd = forward_rows_by_key.get((day, cap_id, h), [])
+                raw_fwd = list(forward_rows_by_key.get((day, cap_id, h), []))
+                rebase_fwd = rebase_forward_rows_by_day_h.get((day, h), [])
+                if rebase_fwd:
+                    existing_fwd_syms = {item[0] for item in raw_fwd}
+                    for item in rebase_fwd:
+                        if item[0] not in existing_fwd_syms:
+                            raw_fwd.append(item)
                 compat_symbols: set[str] = set()
                 fwd_conflict = False
                 for sym, ep_day, f_cal_rev in raw_fwd:

@@ -657,10 +657,13 @@ def persist_source_observation_segments(
     target_sessions: Sequence[date] | None = None,
     replace_known_incomplete_successors: bool = False,
     cross_capture: bool = False,
+    allow_revision: bool = False,
 ) -> dict[str, Any]:
     """从已存来源规则登记离线生成逐会话观察段；一次事务整体提交。"""
     if type(cross_capture) is not bool:
         raise ValueError("cross_capture参数必须为布尔值")
+    if type(allow_revision) is not bool:
+        raise ValueError("allow_revision参数必须为布尔值")
     selected_rules = tuple(rule_ids) if rule_ids is not None else None
     _validate_producer_arguments(
         research_cutoff=research_cutoff,
@@ -795,14 +798,14 @@ def persist_source_observation_segments(
             for key in stale_keys
             if key[0] not in repair_boundaries or key[1] < repair_boundaries[key[0]]
         }
-        if unproved_stale_keys:
+        if unproved_stale_keys and not allow_revision:
             raise ObservationSegmentConflict(
                 "现有观察日事实含无法由已证REENTRY边界解释的额外业务键"
             )
         for key, actual_row in existing_by_key.items():
             expected_row = expected_by_key.get(key)
             if expected_row is not None and actual_row != expected_row:
-                if not (
+                if not allow_revision and not (
                     replace_known_incomplete_successors
                     and _is_replaceable_stale_successor(actual_row, expected_row)
                 ):
@@ -814,8 +817,15 @@ def persist_source_observation_segments(
             for key, actual_row in existing_by_key.items()
             if key in expected_by_key
             and actual_row != expected_by_key[key]
-            and replace_known_incomplete_successors
-            and _is_replaceable_stale_successor(actual_row, expected_by_key[key])
+            and (
+                allow_revision
+                or (
+                    replace_known_incomplete_successors
+                    and _is_replaceable_stale_successor(
+                        actual_row, expected_by_key[key]
+                    )
+                )
+            )
         }
         if replaced_keys:
             cursor.executemany(

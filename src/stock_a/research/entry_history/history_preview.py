@@ -695,6 +695,10 @@ def research_stock_pg_d1_history_previews(
         or (
             row.get("session_date") == sessions[-1]
             and row.get("source_capture_id") != source_capture_id
+            and not (
+                type(row.get("qfq_source_capture_id")) is int
+                and row.get("qfq_source_capture_id") > 0
+            )
         )
         for row in rows
     ):
@@ -704,10 +708,22 @@ def research_stock_pg_d1_history_previews(
         )
 
     rows_by_session = {row["session_date"]: row for row in rows}
-    coordinate_id = (
-        f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{source_capture_id}:{normalized}"
+    target_row_latest = rows_by_session.get(sessions[-1])
+    target_qfq_cap = (
+        target_row_latest.get("qfq_source_capture_id")
+        if isinstance(target_row_latest, Mapping)
+        else None
+    )
+    effective_target_capture_id = (
+        target_qfq_cap
+        if type(target_qfq_cap) is int and target_qfq_cap > 0
+        else source_capture_id
     )
     coords_by_session = _resolve_qfq_coordinates(normalized, sessions, rows_by_session)
+    coordinate_id = coords_by_session.get(
+        sessions[-1],
+        f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{effective_target_capture_id}:{normalized}",
+    )
 
     observations_by_session: dict[date, CoreObservation] = {}
     for day in sessions:
@@ -715,7 +731,9 @@ def research_stock_pg_d1_history_previews(
         observations_by_session[day] = _core_observation_from_pg_price_row(
             row,
             session=day,
-            source_capture_id=source_capture_id if day == sessions[-1] else None,
+            source_capture_id=effective_target_capture_id
+            if day == sessions[-1]
+            else None,
             price_coordinate=price_coordinate,
             coordinate_id=coords_by_session[day],
         )
@@ -861,6 +879,10 @@ def research_stock_pg_history_preview(
             )
             is not None
             and target_row.get("source_capture_id") != source_capture_id
+            and not (
+                type(target_row.get("qfq_source_capture_id")) is int
+                and target_row.get("qfq_source_capture_id") > 0
+            )
         )
     ):
         raise ResearchEntryError(
@@ -895,11 +917,23 @@ def research_stock_pg_history_preview(
     coordinate_id = coords_by_session.get(
         target, f"FORWARD_ADJUSTED:BAOSTOCK_COORDINATE_UNKNOWN:{normalized}"
     )
+    target_qfq_cap_single = (
+        rows_by_session[target].get("qfq_source_capture_id")
+        if target in rows_by_session and isinstance(rows_by_session[target], Mapping)
+        else None
+    )
+    effective_single_capture_id = (
+        target_qfq_cap_single
+        if type(target_qfq_cap_single) is int and target_qfq_cap_single > 0
+        else source_capture_id
+    )
     history = tuple(
         _core_observation_from_pg_price_row(
             rows_by_session.get(session),
             session=session,
-            source_capture_id=source_capture_id if session == target else None,
+            source_capture_id=effective_single_capture_id
+            if session == target
+            else None,
             price_coordinate=price_coordinate,
             coordinate_id=coords_by_session[session],
         )

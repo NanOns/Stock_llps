@@ -3669,6 +3669,113 @@ def read_baostock_price_history_batch(
     }
 
 
+_PRICE_SLIM_QFQ_COLUMNS = (
+    "id",
+    "source_capture_id",
+    "raw_source_capture_id",
+    "qfq_source_capture_id",
+    "qfq_observed_started_at",
+    "qfq_observed_completed_at",
+    "source_symbol",
+    "source_code",
+    "market",
+    "board",
+    "session_date",
+    "bar_status",
+    "bar_reason",
+    "raw_open",
+    "raw_high",
+    "raw_low",
+    "raw_close",
+    "raw_open_quality",
+    "raw_open_reason",
+    "raw_high_quality",
+    "raw_high_reason",
+    "raw_low_quality",
+    "raw_low_reason",
+    "raw_close_quality",
+    "raw_close_reason",
+    "price_quality",
+    "price_reason",
+    "raw_preclose",
+    "raw_preclose_quality",
+    "raw_preclose_reason",
+    "raw_response_session_date",
+    "raw_response_source_code",
+    "raw_adjustflag",
+    "raw_response_fields",
+    "qfq_open",
+    "qfq_high",
+    "qfq_low",
+    "qfq_close",
+    "qfq_open_quality",
+    "qfq_open_reason",
+    "qfq_high_quality",
+    "qfq_high_reason",
+    "qfq_low_quality",
+    "qfq_low_reason",
+    "qfq_close_quality",
+    "qfq_close_reason",
+    "qfq_price_quality",
+    "qfq_price_reason",
+    "qfq_response_session_date",
+    "qfq_response_source_code",
+    "qfq_adjustflag",
+    "qfq_response_fields",
+    "qfq_bar_status",
+    "qfq_bar_reason",
+    "qfq_preclose",
+    "qfq_preclose_quality",
+    "qfq_preclose_reason",
+    "qfq_volume",
+    "qfq_volume_quality",
+    "qfq_volume_reason",
+    "qfq_amount",
+    "qfq_amount_quality",
+    "qfq_amount_reason",
+    "qfq_turn_value",
+    "qfq_turn_quality",
+    "qfq_turn_reason",
+    "qfq_tradestatus_value",
+    "qfq_tradestatus_quality",
+    "qfq_tradestatus_reason",
+    "qfq_is_st_value",
+    "qfq_is_st_quality",
+    "qfq_is_st_reason",
+    "raw_amount",
+    "raw_amount_quality",
+    "raw_amount_reason",
+    "amount_quality",
+    "amount_reason",
+    "amount_unit_status",
+    "raw_volume",
+    "raw_volume_quality",
+    "raw_volume_reason",
+    "volume_quality",
+    "volume_reason",
+    "volume_unit_status",
+    "raw_turn_value",
+    "raw_turn_quality",
+    "raw_turn_reason",
+    "raw_tradestatus_value",
+    "raw_tradestatus_quality",
+    "raw_tradestatus_reason",
+    "raw_is_st_value",
+    "raw_is_st_quality",
+    "raw_is_st_reason",
+    "unit_contract_version",
+)
+_PRICE_SLIM_QFQ_SELECT = (
+    "SELECT "
+    + ",".join(f"d.{col}" for col in _PRICE_SLIM_QFQ_COLUMNS)
+    + " FROM stock.source_raw_daily d"
+    " WHERE d.source_symbol=ANY(%s::text[])"
+    " AND d.session_date=ANY(%s::date[])"
+    " AND d.session_date<=%s"
+    " AND d.qfq_source_capture_id=ANY(%s::bigint[])"
+)
+
+
 def read_baostock_price_history_bulk(
     config: Mapping[str, Any],
     *,
@@ -3677,6 +3784,7 @@ def read_baostock_price_history_bulk(
     price_coordinate: str,
     cutoff: date,
     chunk_size: int = 500,
+    slim_qfq: bool = False,
 ) -> dict[str, Any]:
     """单只读事务一次性校验完整覆盖率并按块拉取全量多证券历史（零重复覆盖率聚合）。"""
     if type(cutoff) is not date:
@@ -3864,6 +3972,7 @@ def read_baostock_price_history_bulk(
                       coalesce(s.qfq_quality_rows,0),coalesce(s.qfq_observed_rows,0)
                FROM eligible e LEFT JOIN stored s USING (session_date)
                ORDER BY e.session_date"""
+    use_slim_qfq = bool(slim_qfq and price_coordinate == QFQ_COORDINATE)
     select_sql = (
         _PRICE_READ_SELECT
         + f" AND {coordinate_capture_alias}.range_end_session<=%s"
@@ -3880,6 +3989,32 @@ def read_baostock_price_history_bulk(
     ):
         _require_price_field_quality_migration(cursor)
         _require_coordinate_capture_migration(cursor)
+        qfq_capture_meta: dict[int, tuple[Any, ...]] = {}
+        valid_qfq_cap_ids: list[int] = []
+        unit_contract_meta: dict[str, tuple[Any, ...]] = {}
+        if use_slim_qfq:
+            cursor.execute(
+                """SELECT capture_id,capture_uuid,provider,range_start_session,
+                          range_end_session,read_started_at,validated_at,
+                          source_time_quality,source_clock_role,source_available_at
+                   FROM stock.source_captures
+                   WHERE provider='BAOSTOCK'
+                     AND range_end_session<=%s
+                     AND price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]""",
+                (cutoff,),
+            )
+            for cap_row in cursor.fetchall():
+                cid = int(cap_row[0])
+                qfq_capture_meta[cid] = cap_row
+                valid_qfq_cap_ids.append(cid)
+            cursor.execute(
+                """SELECT unit_contract_version,close_input_unit,close_to_cny,
+                          amount_input_unit,amount_to_cny,volume_input_unit,
+                          volume_to_shares,turn_input_unit
+                   FROM stock.source_baostock_unit_contracts"""
+            )
+            for u_row in cursor.fetchall():
+                unit_contract_meta[str(u_row[0])] = u_row
         for start in range(0, len(symbols), chunk_size):
             sym_chunk = list(symbols[start : start + chunk_size])
             code_chunk = list(source_codes[start : start + chunk_size])
@@ -3938,33 +4073,106 @@ def read_baostock_price_history_bulk(
                 ):
                     all_chunks_complete = False
             if all_chunks_complete:
-                cursor.execute(
-                    select_sql,
-                    (
-                        cutoff,
-                        cutoff,
-                        price_coordinate,
-                        sym_chunk,
-                        list(target_sessions),
-                    ),
-                )
-                names = [column.name for column in cursor.description]
-                for values in cursor.fetchall():
-                    payload = _price_row_payload(
-                        dict(zip(names, values, strict=True)), price_coordinate
+                if use_slim_qfq:
+                    cursor.execute(
+                        _PRICE_SLIM_QFQ_SELECT,
+                        (
+                            sym_chunk,
+                            list(target_sessions),
+                            cutoff,
+                            valid_qfq_cap_ids,
+                        ),
                     )
-                    rows_by_symbol[payload["source_symbol"]].append(payload)
-                    session_value = payload.get("session_date")
-                    session_key = (
-                        session_value.isoformat()
-                        if isinstance(session_value, date)
-                        else str(session_value or "")
+                    col_names = _PRICE_SLIM_QFQ_COLUMNS
+                    for values in cursor.fetchall():
+                        qfq_cap_id = values[3]
+                        cap_meta = qfq_capture_meta.get(int(qfq_cap_id))
+                        if cap_meta is None:
+                            continue
+                        u_meta = unit_contract_meta.get(str(values[93]))
+                        if u_meta is None:
+                            continue
+                        payload = dict(zip(col_names, values, strict=True))
+                        payload["source_capture_id"] = qfq_cap_id
+                        payload["capture_uuid"] = cap_meta[1]
+                        payload["provider"] = cap_meta[2]
+                        payload["range_start_session"] = cap_meta[3]
+                        payload["range_end_session"] = cap_meta[4]
+                        payload["capture_read_started_at"] = cap_meta[5]
+                        payload["capture_validated_at"] = cap_meta[6]
+                        payload["source_time_quality"] = cap_meta[7]
+                        payload["capture_clock_role"] = cap_meta[8]
+                        payload["source_clock_role"] = cap_meta[8]
+                        payload["capture_available_at"] = cap_meta[9]
+                        payload["source_available_at"] = cap_meta[9]
+                        payload["observed_started_at"] = values[4]
+                        payload["observed_completed_at"] = values[5]
+                        payload["price_coordinate"] = QFQ_COORDINATE
+                        payload["qfq_price_coordinate"] = QFQ_COORDINATE
+                        payload["adjustment_flag"] = "2"
+                        payload["selected_open"] = values[34]
+                        payload["selected_high"] = values[35]
+                        payload["selected_low"] = values[36]
+                        payload["selected_close"] = values[37]
+                        payload["selected_open_quality"] = values[38]
+                        payload["selected_open_reason"] = values[39]
+                        payload["selected_high_quality"] = values[40]
+                        payload["selected_high_reason"] = values[41]
+                        payload["selected_low_quality"] = values[42]
+                        payload["selected_low_reason"] = values[43]
+                        payload["selected_close_quality"] = values[44]
+                        payload["selected_close_reason"] = values[45]
+                        payload["selected_bar_status"] = values[52]
+                        payload["selected_bar_reason"] = values[53]
+                        payload["selected_price_quality"] = values[46]
+                        payload["selected_price_reason"] = values[47]
+                        payload["selected_preclose"] = values[54]
+                        payload["selected_preclose_quality"] = values[55]
+                        payload["selected_preclose_reason"] = values[56]
+                        payload["close_input_unit"] = u_meta[1]
+                        payload["close_to_cny"] = u_meta[2]
+                        payload["amount_input_unit"] = u_meta[3]
+                        payload["amount_to_cny"] = u_meta[4]
+                        payload["volume_input_unit"] = u_meta[5]
+                        payload["volume_to_shares"] = u_meta[6]
+                        payload["turn_input_unit"] = u_meta[7]
+                        payload["time_role"] = "NON_PIT_RETROSPECTIVE"
+                        payload["pit_status"] = "NON_PIT"
+                        rows_by_symbol[values[6]].append(payload)
+                        session_key = values[10].isoformat()
+                        if session_key in fetched_rows_by_session:
+                            fetched_rows_by_session[session_key] += 1
+                        else:
+                            all_chunks_complete = False
+                        total_rows += 1
+                else:
+                    cursor.execute(
+                        select_sql,
+                        (
+                            cutoff,
+                            cutoff,
+                            price_coordinate,
+                            sym_chunk,
+                            list(target_sessions),
+                        ),
                     )
-                    if session_key in fetched_rows_by_session:
-                        fetched_rows_by_session[session_key] += 1
-                    else:
-                        all_chunks_complete = False
-                    total_rows += 1
+                    names = [column.name for column in cursor.description]
+                    for values in cursor.fetchall():
+                        payload = _price_row_payload(
+                            dict(zip(names, values, strict=True)), price_coordinate
+                        )
+                        rows_by_symbol[payload["source_symbol"]].append(payload)
+                        session_value = payload.get("session_date")
+                        session_key = (
+                            session_value.isoformat()
+                            if isinstance(session_value, date)
+                            else str(session_value or "")
+                        )
+                        if session_key in fetched_rows_by_session:
+                            fetched_rows_by_session[session_key] += 1
+                        else:
+                            all_chunks_complete = False
+                        total_rows += 1
     if all_chunks_complete:
         for symbol_rows in rows_by_symbol.values():
             if len(symbol_rows) > 1:

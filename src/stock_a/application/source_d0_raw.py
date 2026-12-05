@@ -252,18 +252,15 @@ def read_source_shape_cohort(config, day, *, research_cutoff, source_capture_id)
             config,
             source_symbols=tuple(sorted(expected)),
             sessions=sessions,
-            source_capture_id=source_capture_id,
+            source_capture_id=None,
             price_coordinate="FORWARD_ADJUSTED",
             cutoff=research_cutoff,
             offset=offset,
             limit=5000,
         )
-        if (
-            page.get("source_capture_id") != source_capture_id
-            or page.get("price_coordinate") != "FORWARD_ADJUSTED"
-        ):
+        if page.get("price_coordinate") != "FORWARD_ADJUSTED":
             raise SourceD0RawError(
-                "D0_SHAPE_POOL_MISMATCH", "诊断形态没有绑定配对QFQ来源捕获。"
+                "D0_SHAPE_POOL_MISMATCH", "诊断形态没有绑定FORWARD_ADJUSTED价格坐标。"
             )
         if expected_rows is None:
             expected_rows = int(page["page"]["total"])
@@ -294,21 +291,32 @@ def read_source_shape_cohort(config, day, *, research_cutoff, source_capture_id)
             )
         by_date = {row["session_date"]: row for row in rows}
         birth = by_date.get(target)
+        birth_qfq_cap = (
+            birth.get("qfq_source_capture_id") if isinstance(birth, Mapping) else None
+        )
         if (
             symbol not in expected
             or symbol in output
             or birth is None
-            or birth.get("source_capture_id") != source["source_capture_id"]
+            or (
+                birth.get("source_capture_id") != source["source_capture_id"]
+                and not (type(birth_qfq_cap) is int and birth_qfq_cap > 0)
+            )
             or birth.get("qfq_price_coordinate") != "FORWARD_ADJUSTED"
         ):
             raise SourceD0RawError(
                 "D0_SHAPE_TARGET_MISMATCH", "诊断形态T0来源捕获不一致。"
             )
+        effective_birth_cap = (
+            birth_qfq_cap
+            if type(birth_qfq_cap) is int and birth_qfq_cap > 0
+            else source["source_capture_id"]
+        )
         args = {
             "sessions": sessions,
             "rows": rows,
             "symbol": symbol,
-            "source_capture_id": source["source_capture_id"],
+            "source_capture_id": effective_birth_cap,
             "price_coordinate": "FORWARD_ADJUSTED",
         }
         shape = observe_prior_shapes(**args)
@@ -1655,6 +1663,8 @@ def query_source_d0_raw_launch(
     _single_symbol_only: bool = False,
     _rps_result: Mapping[str, Any] | None = None,
     _rps_result_error: str | None = None,
+    _prefetched_before_result: Mapping[str, Any] | None = None,
+    _include_after_launch_result: bool = False,
 ) -> dict[str, Any]:
     """读取启动或恢复原始状态，或联结启动相邻官方会话的三态变化。"""
     if _history_symbol is not None and (
@@ -1687,6 +1697,8 @@ def query_source_d0_raw_launch(
             limit=limit,
             transition=transition,
             single_symbol_only=_single_symbol_only,
+            _prefetched_before_result=_prefetched_before_result,
+            _include_after_launch_result=_include_after_launch_result,
         )
     if action != "current":
         raise SourceD0RawError(
@@ -2174,6 +2186,8 @@ def _query_source_d0_raw_launch_changes(
     limit: int,
     transition: str | None,
     single_symbol_only: bool,
+    _prefetched_before_result: Mapping[str, Any] | None = None,
+    _include_after_launch_result: bool = False,
 ) -> dict[str, Any]:
     if scenario != "LAUNCH_CONFIRM":
         raise SourceD0RawError(
@@ -2243,19 +2257,46 @@ def _query_source_d0_raw_launch_changes(
 
     started = time.perf_counter()
     try:
-        before_result = query_source_d0_raw_launch(
-            config,
-            scenario=scenario,
-            target_session=before_session,
-            research_cutoff=research_cutoff,
-            source_capture_id=before_source_capture_id,
-            price_coordinate=price_coordinate,
-            state="ALL",
-            offset=0,
-            limit=_MAX_LIMIT,
-            symbol=symbol if single_symbol_only else None,
-            _history_symbol=symbol,
-            _single_symbol_only=single_symbol_only,
+        can_reuse_before = (
+            isinstance(_prefetched_before_result, Mapping)
+            and not single_symbol_only
+            and symbol is None
+            and _prefetched_before_result.get("ok") is True
+            and _prefetched_before_result.get("scenario") == scenario
+            and _prefetched_before_result.get("target_session")
+            == before_session.isoformat()
+            and _prefetched_before_result.get("research_cutoff")
+            == research_cutoff.isoformat()
+            and _prefetched_before_result.get("price_coordinate") == price_coordinate
+            and _prefetched_before_result.get("source_version", {}).get(
+                "source_capture_id"
+            )
+            == before_source_capture_id
+            and _prefetched_before_result.get("selection", {}).get("state") == "ALL"
+            and _prefetched_before_result.get("selection", {}).get("symbol") is None
+            and _prefetched_before_result.get("selection", {}).get("offset") == 0
+            and int(_prefetched_before_result.get("selection", {}).get("limit", 0))
+            >= int(
+                _prefetched_before_result.get("source_pool", {}).get("source_count", 0)
+            )
+        )
+        before_result = (
+            dict(_prefetched_before_result)
+            if can_reuse_before and _prefetched_before_result is not None
+            else query_source_d0_raw_launch(
+                config,
+                scenario=scenario,
+                target_session=before_session,
+                research_cutoff=research_cutoff,
+                source_capture_id=before_source_capture_id,
+                price_coordinate=price_coordinate,
+                state="ALL",
+                offset=0,
+                limit=_MAX_LIMIT,
+                symbol=symbol if single_symbol_only else None,
+                _history_symbol=symbol,
+                _single_symbol_only=single_symbol_only,
+            )
         )
         after_result = query_source_d0_raw_launch(
             config,
@@ -2425,7 +2466,7 @@ def _query_source_d0_raw_launch_changes(
             "execution": result["execution"],
         }
 
-    return {
+    changes_payload = {
         "ok": True,
         "contract": "STOCK_A_D0_LAUNCH_ADJACENT_TRANSITION_BAOSTOCK_QFQ_R2",
         "producer_version": "STOCK_A_D0_LAUNCH_BAOSTOCK_READER_R5",
@@ -2512,6 +2553,9 @@ def _query_source_d0_raw_launch_changes(
             "total_wall_seconds": time.perf_counter() - started,
         },
     }
+    if _include_after_launch_result:
+        changes_payload["_after_launch_result"] = after_result
+    return changes_payload
 
 
 __all__ = ["SourceD0RawError", "query_source_d0_raw_launch"]

@@ -547,6 +547,81 @@ def _persist_once(
             raise SectorPulsePgError(
                 "SECTOR_PULSE_MIGRATION_MISSING", "0019板块脉冲事实迁移尚未应用"
             )
+        all_catalog_ids = sorted({row[_COLUMNS.index("catalog_id")] for row in rows})
+        active_snapshot_ids = sorted(
+            {
+                int(target_result["by_kind"][kind]["snapshot_id"])
+                for kind in _KINDS
+                if isinstance(target_result.get("by_kind", {}).get(kind), Mapping)
+                and type(target_result["by_kind"][kind].get("snapshot_id")) is int
+            }
+        )
+        cursor.execute(
+            f"SELECT id FROM {_TABLE} WHERE target_session=%s "
+            "AND NOT (catalog_id=ANY(%s::bigint[]))",
+            (target_session, all_catalog_ids),
+        )
+        stale_pulse_ids = [int(row[0]) for row in cursor.fetchall()]
+        if stale_pulse_ids:
+            # 修订切换快照时，按精确外键拓扑清理该日已淘汰旧快照的下游陈旧行，避免同日双快照并存。
+            stale_transition_ids: list[int] = []
+            cursor.execute(
+                "SELECT to_regclass('stock.source_sector_pulse_adjacent_transitions') IS NOT NULL"
+            )
+            has_transitions = cursor.fetchone() == (True,)
+            if has_transitions:
+                cursor.execute(
+                    "SELECT id FROM stock.source_sector_pulse_adjacent_transitions "
+                    "WHERE previous_pulse_id=ANY(%s::bigint[]) "
+                    "OR target_pulse_id=ANY(%s::bigint[])",
+                    (stale_pulse_ids, stale_pulse_ids),
+                )
+                stale_transition_ids = [int(row[0]) for row in cursor.fetchall()]
+            cursor.execute(
+                "SELECT to_regclass('stock.source_t0_early_observation_facts') IS NOT NULL"
+            )
+            if cursor.fetchone() == (True,):
+                if stale_transition_ids:
+                    cursor.execute(
+                        "DELETE FROM stock.source_t0_early_observation_facts "
+                        "WHERE pulse_fact_id=ANY(%s::bigint[]) "
+                        "OR pulse_transition_id=ANY(%s::bigint[])",
+                        (stale_pulse_ids, stale_transition_ids),
+                    )
+                else:
+                    cursor.execute(
+                        "DELETE FROM stock.source_t0_early_observation_facts "
+                        "WHERE pulse_fact_id=ANY(%s::bigint[])",
+                        (stale_pulse_ids,),
+                    )
+            if has_transitions and stale_transition_ids:
+                cursor.execute(
+                    "DELETE FROM stock.source_sector_pulse_adjacent_transitions "
+                    "WHERE id=ANY(%s::bigint[])",
+                    (stale_transition_ids,),
+                )
+            cursor.execute(
+                "SELECT to_regclass('stock.source_sector_pulse_followup_facts') IS NOT NULL"
+            )
+            if cursor.fetchone() == (True,):
+                cursor.execute(
+                    "DELETE FROM stock.source_sector_pulse_followup_facts "
+                    "WHERE pulse_fact_id=ANY(%s::bigint[])",
+                    (stale_pulse_ids,),
+                )
+            cursor.execute(
+                "SELECT to_regclass('stock.source_sector_pulse_cohort_group_facts') IS NOT NULL"
+            )
+            if cursor.fetchone() == (True,) and active_snapshot_ids:
+                cursor.execute(
+                    "DELETE FROM stock.source_sector_pulse_cohort_group_facts "
+                    "WHERE t0_session=%s AND NOT (snapshot_id=ANY(%s::bigint[]))",
+                    (target_session, active_snapshot_ids),
+                )
+            cursor.execute(
+                f"DELETE FROM {_TABLE} WHERE id=ANY(%s::bigint[])",
+                (stale_pulse_ids,),
+            )
         for kind in _KINDS:
             group = [row for row in rows if row[_COLUMNS.index("board_kind")] == kind]
             group = sorted(
@@ -594,7 +669,17 @@ def _persist_once(
                     "SECTOR_PULSE_READBACK_MISMATCH",
                     "同一事务内板块脉冲typed事实读回不匹配",
                 )
-    already_present = all(scope[2] for scope in scopes)
+        cursor.execute(
+            f"SELECT count(*)::bigint FROM {_TABLE} WHERE target_session=%s",
+            (target_session,),
+        )
+        total_day_rows = int(cursor.fetchone()[0])
+        if total_day_rows != len(rows):
+            raise SectorPulsePgError(
+                "SECTOR_PULSE_READBACK_MISMATCH",
+                f"同一事务内目标日PULSE总行数{total_day_rows}不等于本批唯一快照预期{len(rows)}",
+            )
+    already_present = (not stale_pulse_ids) and all(scope[2] for scope in scopes)
     return {
         "status": "IDEMPOTENT_ALREADY_PRESENT"
         if already_present

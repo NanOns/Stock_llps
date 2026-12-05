@@ -12624,11 +12624,28 @@ def read_formal_cohort_event_subrow_keys(
                     _end,
                 ) = progress
                 cursor.execute(
+                    """SELECT count(*)::bigint,
+                              count(DISTINCT source_capture_id)::bigint,
+                              min(source_capture_id)::bigint
+                       FROM stock.source_d0_formal_admission_day_facts
+                       WHERE target_session=%s
+                         AND scenario IN ('LAUNCH_CONFIRM','RECOVERY_TURN')""",
+                    (target_session,),
+                )
+                day_adm_total, day_adm_cap_cnt, day_adm_cap = cursor.fetchone()
+                effective_capture_id = (
+                    int(day_adm_cap)
+                    if int(day_adm_cap_cnt or 0) == 1
+                    and day_adm_cap is not None
+                    and int(day_adm_total or 0) == int(expected_rows)
+                    else capture_id
+                )
+                cursor.execute(
                     """SELECT count(*)::bigint,count(DISTINCT (source_symbol,scenario))::bigint
                        FROM stock.source_d0_formal_admission_day_facts
                        WHERE target_session=%s AND source_capture_id=%s
                          AND scenario IN ('LAUNCH_CONFIRM','RECOVERY_TURN')""",
-                    (target_session, capture_id),
+                    (target_session, effective_capture_id),
                 )
                 total_rows, distinct_rows = cursor.fetchone()
                 if (
@@ -12651,7 +12668,7 @@ def read_formal_cohort_event_subrow_keys(
                        FROM stock.source_d0_formal_admission_day_facts
                        WHERE target_session=%s AND source_capture_id=%s AND scenario=%s
                        ORDER BY source_symbol""",
-                    (target_session, capture_id, scenario),
+                    (target_session, effective_capture_id, scenario),
                 )
                 admission_rows = cursor.fetchall()
                 for (

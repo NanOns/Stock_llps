@@ -697,34 +697,96 @@ def read_retrospective_rotation(
         for members in members_by_board.values()
         for symbol in members
     }
+    from stock_a.sources.baostock.identity import eligible_research_board
+    from stock_a.storage.postgres.baostock_price_facts import (
+        read_baostock_price_history_bulk,
+        read_baostock_price_page,
+    )
+
     observations = {}
     qfq_by_symbol = {}
+    pool_eligible_symbols: list[str] = []
+    seen_pool_symbols: set[str] = set()
     offset = 0
     while True:
-        page = _read_baostock_d1_candidate_page(
+        target_page = read_baostock_price_page(
             config,
             target_session=target_session,
-            research_cutoff=research_cutoff,
-            sessions=sessions,
-            source_capture_id=source_capture_id,
+            cutoff=research_cutoff,
+            source_capture_id=None,
+            price_coordinate="FORWARD_ADJUSTED",
             offset=offset,
-            limit=100,
+            limit=5000,
+            market="ALL",
+            board="ALL",
+            allow_full_pool_page=True,
         )
         if (
-            page["version_status"] != "CLOSED"
-            or page["source_capture_id"] != source_capture_id
-            or page["price_coordinate"] != price_coordinate
-            or page["total_count"] != page["version_expected_row_count"]
+            target_page.get("version_status") != "CLOSED"
+            or target_page.get("partition_closed") is not True
+            or target_page.get("source_capture_id") != source_capture_id
+            or target_page.get("price_coordinate") != price_coordinate
+            or target_page.get("total_count")
+            != target_page.get("version_expected_row_count")
         ):
             raise TdxSectorMembersPgError(
                 "ROTATION_SOURCE_IDENTITY_MISMATCH",
                 "Rotation成员与目标BaoStock QFQ捕获身份或分母不一致",
             )
-        for candidate in page["candidates"]:
-            symbol = candidate["source_symbol"]
-            if symbol not in wanted:
+        for row in target_page.get("rows", ()):
+            sym = row.get("source_symbol")
+            if eligible_research_board(sym) is None:
                 continue
-            rows = candidate["history_rows"]
+            if sym in seen_pool_symbols:
+                raise TdxSectorMembersPgError(
+                    "ROTATION_HISTORY_INVALID", "Rotation目标日来源池代码重复"
+                )
+            seen_pool_symbols.add(sym)
+            if sym in wanted:
+                pool_eligible_symbols.append(sym)
+        raw_page_count = int(
+            target_page.get("page_count", len(target_page.get("rows", ())))
+        )
+        if target_page["next_offset"] is None:
+            if offset + raw_page_count != target_page["total_count"]:
+                raise TdxSectorMembersPgError(
+                    "ROTATION_SOURCE_PARTITION_MISMATCH", "Rotation来源池分页没有闭合"
+                )
+            break
+        if target_page["next_offset"] != offset + raw_page_count:
+            raise TdxSectorMembersPgError(
+                "ROTATION_PAGE_INVALID", "Rotation来源池分页游标不连续"
+            )
+        offset = target_page["next_offset"]
+
+    if pool_eligible_symbols:
+        bulk_history = read_baostock_price_history_bulk(
+            config,
+            source_symbols=pool_eligible_symbols,
+            sessions=sessions,
+            price_coordinate="FORWARD_ADJUSTED",
+            cutoff=research_cutoff,
+            chunk_size=min(500, len(pool_eligible_symbols)),
+            slim_qfq=True,
+        )
+        if (
+            bulk_history.get("price_coordinate") != "FORWARD_ADJUSTED"
+            or bulk_history.get("target_sessions")
+            != [session.isoformat() for session in sessions]
+            or bulk_history.get("status") != "AVAILABLE"
+            or any(
+                not isinstance(item, Mapping)
+                or item.get("coverage_status") != "COMPLETE"
+                for item in bulk_history.get("coverage", ())
+            )
+        ):
+            raise TdxSectorMembersPgError(
+                "ROTATION_HISTORY_INVALID",
+                "Rotation批量QFQ历史窗口覆盖未完整闭合",
+            )
+        rows_by_symbol = bulk_history["rows_by_symbol"]
+        for symbol in pool_eligible_symbols:
+            rows = rows_by_symbol[symbol]
             qfq_rows = {row["session_date"]: row for row in rows}
             if (
                 len(qfq_rows) != len(rows)
@@ -735,32 +797,27 @@ def read_retrospective_rotation(
                     "ROTATION_HISTORY_INVALID", "Rotation QFQ来源历史重复或目标行缺失"
                 )
             qfq_by_symbol[symbol] = qfq_rows
+            target_row = qfq_rows[target_session]
+            target_qfq_cap = target_row.get("qfq_source_capture_id")
+            effective_target_cap = (
+                target_qfq_cap
+                if type(target_qfq_cap) is int and target_qfq_cap > 0
+                else source_capture_id
+            )
             observations[symbol] = tuple(
                 _core_observation_from_pg_price_row(
                     qfq_rows.get(day),
                     session=day,
-                    source_capture_id=source_capture_id
+                    source_capture_id=effective_target_cap
                     if day == target_session
                     else None,
                     price_coordinate=price_coordinate,
                     coordinate_id=(
-                        f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{source_capture_id}:{symbol}"
+                        f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{effective_target_cap}:{symbol}"
                     ),
                 )
                 for day in sessions
             )
-        raw_page_count = int(page.get("page_count", len(page["candidates"])))
-        if page["next_offset"] is None:
-            if offset + raw_page_count != page["total_count"]:
-                raise TdxSectorMembersPgError(
-                    "ROTATION_SOURCE_PARTITION_MISMATCH", "Rotation来源池分页没有闭合"
-                )
-            break
-        if page["next_offset"] != offset + raw_page_count:
-            raise TdxSectorMembersPgError(
-                "ROTATION_PAGE_INVALID", "Rotation来源池分页游标不连续"
-            )
-        offset = page["next_offset"]
 
     def quote(symbol, i):
         history = observations.get(symbol)

@@ -2240,8 +2240,8 @@ def read_source_launch_watch_page(
     SELECT r.source_symbol, r.market
     FROM source_raw_daily r CROSS JOIN params p
     WHERE r.session_date=p.target_session
-      AND r.qfq_source_capture_id=p.source_capture_id
-      AND r.qfq_source_capture_id=p.target_capture_id
+      AND r.qfq_source_capture_id IS NOT NULL
+      AND r.qfq_price_quality IS NOT NULL
       AND r.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
 ), d0_scope_candidates AS MATERIALIZED (
     SELECT d.producer_version, d.algorithm_contract, d.session_contract,
@@ -3140,7 +3140,9 @@ def read_source_launch_watch_board_rps_comparisons(
     SELECT r.source_symbol
     FROM source_raw_daily r CROSS JOIN params p
     WHERE r.session_date=p.target_session
-      AND r.qfq_source_capture_id=p.source_capture_id
+      AND r.qfq_source_capture_id IS NOT NULL
+      AND r.qfq_price_quality IS NOT NULL
+      AND r.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
 ), source_count AS (
     SELECT count(*)::numeric AS expected_source_count FROM source_scope
 ), seed AS MATERIALIZED (
@@ -3309,18 +3311,20 @@ ORDER BY selected.snapshot_id,selected.board_kind,
             and int(denominator) > 0
         )
         valid_count = int(valid or 0)
+        ranked_present = higher is not None and tied is not None and int(tied) >= 1
+        available = has_value and ranked_present and valid_count > 0
         result[key][metric] = {
-            "status": "AVAILABLE" if has_value and valid_count > 0 else "UNKNOWN",
+            "status": "AVAILABLE" if available else "UNKNOWN",
             "numerator": numerator if has_value else None,
             "denominator": denominator if has_value else None,
             "quality": quality or "UNKNOWN",
             "reason": reason,
-            "higher_member_count": int(higher or 0) if has_value else None,
-            "tied_member_count": int(tied or 0) if has_value else None,
+            "higher_member_count": int(higher) if available else None,
+            "tied_member_count": int(tied) if available else None,
             "valid_member_count": valid_count,
-            "rank_with_ties": int(higher or 0) + 1 if has_value else None,
-            "rank_first": int(higher or 0) + 1 if has_value else None,
-            "rank_last": int(higher or 0) + int(tied or 0) if has_value else None,
+            "rank_with_ties": int(higher) + 1 if available else None,
+            "rank_first": int(higher) + 1 if available else None,
+            "rank_last": int(higher) + int(tied) if available else None,
             "source_pool_member_count": int(source_pool_member_count or 0),
             "unknown_member_count": max(
                 0, int(source_pool_member_count or 0) - valid_count

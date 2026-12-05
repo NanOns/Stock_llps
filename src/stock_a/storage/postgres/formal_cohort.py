@@ -1296,16 +1296,33 @@ def read_formal_cohort_observation_manifest(
             if admission_progress is not None:
                 candidate_capture = int(admission_progress[0])
                 cursor.execute(
+                    """SELECT count(*)::bigint,
+                              count(DISTINCT source_capture_id)::bigint,
+                              min(source_capture_id)::bigint
+                       FROM stock.source_d0_formal_admission_day_facts
+                       WHERE target_session=%s
+                         AND scenario IN ('LAUNCH_CONFIRM','RECOVERY_TURN')""",
+                    (target_session,),
+                )
+                day_adm_count, day_adm_cap_cnt, day_adm_cap = cursor.fetchone()
+                effective_adm_cap = (
+                    int(day_adm_cap)
+                    if int(day_adm_cap_cnt or 0) == 1
+                    and day_adm_cap is not None
+                    and int(day_adm_count or 0) == int(admission_progress[1])
+                    else candidate_capture
+                )
+                cursor.execute(
                     """SELECT count(*) FROM stock.source_d0_formal_admission_day_facts
                        WHERE target_session=%s AND source_capture_id=%s
                          AND scenario IN ('LAUNCH_CONFIRM','RECOVERY_TURN')""",
-                    (target_session, candidate_capture),
+                    (target_session, effective_adm_cap),
                 )
                 admission_complete = int(cursor.fetchone()[0] or 0) == int(
                     admission_progress[1]
                 )
                 if admission_complete:
-                    admission_capture_id = candidate_capture
+                    admission_capture_id = effective_adm_cap
                     cursor.execute(
                         """SELECT source_symbol,scenario,raw_state,admission_status,
                                   admission_reason,event_id,linked_anchor_id,
@@ -1314,7 +1331,7 @@ def read_formal_cohort_observation_manifest(
                            FROM stock.source_d0_formal_admission_day_facts
                            WHERE target_session=%s AND source_capture_id=%s
                            ORDER BY source_symbol,scenario,event_id""",
-                        (target_session, candidate_capture),
+                        (target_session, effective_adm_cap),
                     )
                     admission_rows = cursor.fetchall()
             if not admission_complete:

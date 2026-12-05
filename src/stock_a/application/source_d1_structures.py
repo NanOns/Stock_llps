@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from datetime import date
 from fractions import Fraction
@@ -360,6 +360,7 @@ def _match_all_dynamic_ma_events(
     coordinate_id: str,
     source_capture_id: int | None = None,
     allowed_refs: set[str],
+    expected_ma_value: Any = None,
 ) -> list[tuple[Event, str]]:
     """匹配当日全部真实获准的动态MA事件（保留同类型多事件，按event_id排序去重）。"""
     from stock_a.research.admission import FrozenLine
@@ -491,6 +492,12 @@ def _match_all_dynamic_ma_events(
                 raw_val = exact_number(num) / exact_number(den)
             else:
                 raw_val = exact_number(raw_val)
+            # 后验前复权(QFQ)因后续除权修订历史价格时，下游表(formal_admission/d2_episodes)
+            # 尚未重算的旧记录仍保留除权前出生值；跳过坐标已过期的旧Mapping事件，待下游重算后回填。
+            if expected_ma_value is not None and raw_val != exact_number(
+                expected_ma_value
+            ):
+                continue
             seen_event_ids.add(event_id)
             if ev_ref_key is not None:
                 seen_evidence_keys.add(ev_ref_key)
@@ -771,6 +778,8 @@ def _generate_day(
     prior_range_results: Mapping[str, dict[str, Any]] | None = None,
     prior_range_states: Mapping[str, FieldValue] | None = None,
     prior_range_anchors: Mapping[str, Anchor | None] | None = None,
+    include_generation_evidence: bool = True,
+    dynamic_ma_only: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, Anchor]]:
     day = sessions[target_index]
     target_obs = observations[target_index]
@@ -783,39 +792,40 @@ def _generate_day(
         f"{source_capture_id}:{symbol}:{sessions[0].isoformat()}:{day.isoformat()}"
     )
     source_ref = f"source_raw_daily:{source_capture_id}:{symbol}"
-    statuses = _window_statuses(observations, target_index)
-    pivot5 = _actual_bars_window(
-        observations, bars, target_index, 5, exclude_current=False
-    )
-    prior20 = _actual_bars_window(
-        observations, bars, target_index, 20, exclude_current=True
-    )
-    immediate_prior = _actual_bars_window(
-        observations, bars, target_index, 1, exclude_current=True
-    )
     core_fields = core_previous or {}
-    range_inputs = {
-        "atr_previous": core_fields.get(
-            "core.atr20", unknown("PREVIOUS_CORE_UNAVAILABLE")
-        ),
-        "slope_previous": core_fields.get(
-            "core.ma_slope20_atr", unknown("PREVIOUS_CORE_UNAVAILABLE")
-        ),
-    }
     actual = _actual_field(target_obs)
     today_is_actual = actual.quality == "OBSERVED" and actual.value is True
-    prev_obs = observations[target_index - 1] if target_index > 0 else None
-    prev_actual_same_coord = (
-        prev_obs is None
-        or prev_obs.state != "ACTUAL"
-        or (target_coord_valid and prev_obs.coordinate_id == target_coord)
-    )
     previous_values = prior_range_results or {}
     previous_states = prior_range_states or {}
     previous_anchors = prior_range_anchors or {}
     results: dict[str, dict[str, Any]] = {}
     anchor_models: dict[str, Anchor] = {}
-    for kind in STRUCTURE_TYPES:
+    if not dynamic_ma_only:
+        statuses = _window_statuses(observations, target_index)
+        pivot5 = _actual_bars_window(
+            observations, bars, target_index, 5, exclude_current=False
+        )
+        prior20 = _actual_bars_window(
+            observations, bars, target_index, 20, exclude_current=True
+        )
+        immediate_prior = _actual_bars_window(
+            observations, bars, target_index, 1, exclude_current=True
+        )
+        range_inputs = {
+            "atr_previous": core_fields.get(
+                "core.atr20", unknown("PREVIOUS_CORE_UNAVAILABLE")
+            ),
+            "slope_previous": core_fields.get(
+                "core.ma_slope20_atr", unknown("PREVIOUS_CORE_UNAVAILABLE")
+            ),
+        }
+        prev_obs = observations[target_index - 1] if target_index > 0 else None
+        prev_actual_same_coord = (
+            prev_obs is None
+            or prev_obs.state != "ACTUAL"
+            or (target_coord_valid and prev_obs.coordinate_id == target_coord)
+        )
+    for kind in () if dynamic_ma_only else STRUCTURE_TYPES:
         coord_block_reason: str | None = None
         if today_is_actual:
             if not target_coord_valid:
@@ -845,13 +855,17 @@ def _generate_day(
                 "state": "UNKNOWN",
                 "reason": coord_block_reason,
                 "anchor": None,
-                "generation_evidence": _generation_evidence(
-                    kind=kind,
-                    index=target_index,
-                    sessions=sessions,
-                    bars=bars,
-                    row_map=row_map,
-                    core_previous=core_previous,
+                "generation_evidence": (
+                    _generation_evidence(
+                        kind=kind,
+                        index=target_index,
+                        sessions=sessions,
+                        bars=bars,
+                        row_map=row_map,
+                        core_previous=core_previous,
+                    )
+                    if include_generation_evidence
+                    else None
                 ),
             }
             continue
@@ -868,13 +882,17 @@ def _generate_day(
                     else "GAP_STATUS_OR_ENDPOINT_UNKNOWN"
                 ),
                 "anchor": None,
-                "generation_evidence": _generation_evidence(
-                    kind=kind,
-                    index=target_index,
-                    sessions=sessions,
-                    bars=bars,
-                    row_map=row_map,
-                    core_previous=core_previous,
+                "generation_evidence": (
+                    _generation_evidence(
+                        kind=kind,
+                        index=target_index,
+                        sessions=sessions,
+                        bars=bars,
+                        row_map=row_map,
+                        core_previous=core_previous,
+                    )
+                    if include_generation_evidence
+                    else None
                 ),
             }
             continue
@@ -930,20 +948,25 @@ def _generate_day(
         results[kind] = {
             **{key: item for key, item in classified.items() if key != "carry_anchor"},
             "anchor": _anchor_payload(anchor, sessions) if anchor else None,
-            "generation_evidence": _generation_evidence(
-                kind=kind,
-                index=target_index,
-                sessions=sessions,
-                bars=bars,
-                row_map=row_map,
-                core_previous=core_previous,
+            "generation_evidence": (
+                _generation_evidence(
+                    kind=kind,
+                    index=target_index,
+                    sessions=sessions,
+                    bars=bars,
+                    row_map=row_map,
+                    core_previous=core_previous,
+                )
+                if include_generation_evidence
+                else None
             ),
         }
-    if (
+    enable_extended = (
         include_impulse
         or rel_market_1 is not None
         or dynamic_ma_events_by_symbol is not None
-    ):
+    )
+    if enable_extended and not dynamic_ma_only:
         today_fields = core_today or {}
         entity_id = f"SOURCE_SYMBOL_ONLY:{symbol}"
         atr20_prev = core_fields.get("core.atr20", unknown("PREVIOUS_CORE_UNAVAILABLE"))
@@ -991,13 +1014,17 @@ def _generate_day(
                     if key != "carry_anchor"
                 },
                 "anchor": _anchor_payload(anchor, sessions) if anchor else None,
-                "generation_evidence": {
-                    "target_session": day.isoformat(),
-                    "atr20_previous": _render_field(atr20_prev),
-                    "clv": _render_field(clv_today),
-                    "amount_ratio20": _render_field(amount_ratio_today),
-                    "rel_market_1": _render_field(rel_m1),
-                },
+                "generation_evidence": (
+                    {
+                        "target_session": day.isoformat(),
+                        "atr20_previous": _render_field(atr20_prev),
+                        "clv": _render_field(clv_today),
+                        "amount_ratio20": _render_field(amount_ratio_today),
+                        "rel_market_1": _render_field(rel_m1),
+                    }
+                    if include_generation_evidence
+                    else None
+                ),
             }
 
         prior_high20_today = today_fields.get(
@@ -1021,12 +1048,16 @@ def _generate_day(
                     else "BREAKOUT_COORDINATE_NOT_COMPARABLE"
                 ),
                 "anchor": None,
-                "generation_evidence": {
-                    "target_session": day.isoformat(),
-                    "prior_high20": _render_field(prior_high20_today),
-                    "atr_today": _render_field(atr20_today),
-                    "clv": _render_field(clv_today),
-                },
+                "generation_evidence": (
+                    {
+                        "target_session": day.isoformat(),
+                        "prior_high20": _render_field(prior_high20_today),
+                        "atr_today": _render_field(atr20_today),
+                        "clv": _render_field(clv_today),
+                    }
+                    if include_generation_evidence
+                    else None
+                ),
             }
         else:
             bp_value = generate(
@@ -1061,14 +1092,21 @@ def _generate_day(
                     if key != "carry_anchor"
                 },
                 "anchor": _anchor_payload(bp_anchor, sessions) if bp_anchor else None,
-                "generation_evidence": {
-                    "target_session": day.isoformat(),
-                    "prior_high20": _render_field(prior_high20_today),
-                    "atr_today": _render_field(atr20_today),
-                    "clv": _render_field(clv_today),
-                },
+                "generation_evidence": (
+                    {
+                        "target_session": day.isoformat(),
+                        "prior_high20": _render_field(prior_high20_today),
+                        "atr_today": _render_field(atr20_today),
+                        "clv": _render_field(clv_today),
+                    }
+                    if include_generation_evidence
+                    else None
+                ),
             }
 
+    if enable_extended or dynamic_ma_only:
+        today_fields = core_today or {}
+        entity_id = f"SOURCE_SYMBOL_ONLY:{symbol}"
         target_official_ordinal = (
             official_ordinals[target_index]
             if official_ordinals is not None and target_index < len(official_ordinals)
@@ -1099,6 +1137,9 @@ def _generate_day(
                 if type(qfq_capture_id) is int
                 else source_capture_id,
                 allowed_refs=allowed_refs,
+                expected_ma_value=(
+                    ma_val.value if ma_val.quality == "OBSERVED" else None
+                ),
             )
             if (
                 dynamic_ma_events_by_symbol is not None
@@ -1110,12 +1151,16 @@ def _generate_day(
                     "reason": "NO_REGISTERED_MA_SOURCE_EVENT",
                     "anchor": None,
                     "anchors": [],
-                    "generation_evidence": {
-                        "target_session": day.isoformat(),
-                        input_key: _render_field(ma_val),
-                        "source_event_id": None,
-                        "source_ref": None,
-                    },
+                    "generation_evidence": (
+                        {
+                            "target_session": day.isoformat(),
+                            input_key: _render_field(ma_val),
+                            "source_event_id": None,
+                            "source_ref": None,
+                        }
+                        if include_generation_evidence
+                        else None
+                    ),
                 }
                 continue
             eval_pairs: list[tuple[Event | None, str | None]] = (
@@ -1170,12 +1215,18 @@ def _generate_day(
                 },
                 "anchor": generated_payloads[0] if generated_payloads else None,
                 "anchors": generated_payloads,
-                "generation_evidence": {
-                    "target_session": day.isoformat(),
-                    input_key: _render_field(ma_val),
-                    "source_event_id": first_event.event_id if first_event else None,
-                    "source_ref": first_ref,
-                },
+                "generation_evidence": (
+                    {
+                        "target_session": day.isoformat(),
+                        input_key: _render_field(ma_val),
+                        "source_event_id": first_event.event_id
+                        if first_event
+                        else None,
+                        "source_ref": first_ref,
+                    }
+                    if include_generation_evidence
+                    else None
+                ),
             }
     return (
         results,
@@ -1257,6 +1308,7 @@ def evaluate_dynamic_ma_for_symbol_day(
             if type(qfq_capture_id) is int
             else source_capture_id,
             allowed_refs=allowed_refs,
+            expected_ma_value=(ma_val.value if ma_val.quality == "OBSERVED" else None),
         )
         if not matched_list and today_is_actual:
             results[kind] = {
@@ -1459,6 +1511,7 @@ def _pool_candidate_result(
     rel_market_1: FieldValue | None = None,
     include_impulse: bool = False,
     dynamic_ma_events_by_symbol: Mapping[str, Sequence[Event]] | None = None,
+    include_generation_evidence: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], int, int, int]:
     symbol = candidate["source_symbol"]
     history_inputs_reused = history_inputs is not None
@@ -1673,6 +1726,7 @@ def _pool_candidate_result(
         prior_range_results=prior_range_results,
         prior_range_states=prior_range_states,
         prior_range_anchors=prior_range_anchors,
+        include_generation_evidence=include_generation_evidence,
     )
     # A prior UNKNOWN cannot prove a new range event; a known current FALSE remains FALSE.
     for kind in _RANGE_TYPES:
@@ -1978,6 +2032,7 @@ def _read_baostock_d1_candidate_page(
     source_symbol: str | None = None,
     offset: int,
     limit: int = 100,
+    prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     if source_symbol is not None:
         symbol = source_symbol.strip().upper()
@@ -2088,30 +2143,56 @@ def _read_baostock_d1_candidate_page(
             "candidates": [],
             "rows": [],
         }
-    bulk_history = read_baostock_price_history_bulk(
-        config,
-        source_symbols=symbols,
-        sessions=sessions,
-        price_coordinate="FORWARD_ADJUSTED",
-        cutoff=research_cutoff,
-        chunk_size=len(symbols),
-    )
-    if bulk_history.get("price_coordinate") != "FORWARD_ADJUSTED" or bulk_history.get(
-        "target_sessions"
-    ) != [session.isoformat() for session in sessions]:
-        raise PgResearchBindingError(
-            "D1_STRUCTURE_HISTORY_IDENTITY_MISMATCH",
-            "批量历史响应与QFQ capture窗口不一致。",
-        )
-    if bulk_history.get("status") != "AVAILABLE" or any(
-        not isinstance(item, Mapping) or item.get("coverage_status") != "COMPLETE"
-        for item in bulk_history.get("coverage", ())
+    rows_by_symbol: Mapping[str, Sequence[Mapping[str, Any]]] | None = None
+    if prefetched_histories is not None and all(
+        sym in prefetched_histories for sym in symbols
     ):
-        raise PgResearchBindingError(
-            "D1_STRUCTURE_HISTORY_COVERAGE_INCOMPLETE",
-            "D1 QFQ历史会话行或来源请求未完整闭合。",
+        session_set = set(sessions)
+        sliced: dict[str, list[Mapping[str, Any]]] = {}
+        ok_prefetch = True
+        for sym in symbols:
+            sym_rows = sorted(
+                (
+                    r
+                    for r in prefetched_histories[sym]
+                    if r.get("session_date") in session_set
+                ),
+                key=lambda item: item["session_date"],
+            )
+            if not any(r.get("session_date") == target_session for r in sym_rows):
+                ok_prefetch = False
+                break
+            sliced[sym] = sym_rows
+        if ok_prefetch:
+            rows_by_symbol = sliced
+    if rows_by_symbol is None:
+        bulk_history = read_baostock_price_history_bulk(
+            config,
+            source_symbols=symbols,
+            sessions=sessions,
+            price_coordinate="FORWARD_ADJUSTED",
+            cutoff=research_cutoff,
+            chunk_size=min(500, len(symbols)),
+            slim_qfq=True,
         )
-    rows_by_symbol = bulk_history["rows_by_symbol"]
+        if bulk_history.get(
+            "price_coordinate"
+        ) != "FORWARD_ADJUSTED" or bulk_history.get("target_sessions") != [
+            session.isoformat() for session in sessions
+        ]:
+            raise PgResearchBindingError(
+                "D1_STRUCTURE_HISTORY_IDENTITY_MISMATCH",
+                "批量历史响应与QFQ capture窗口不一致。",
+            )
+        if bulk_history.get("status") != "AVAILABLE" or any(
+            not isinstance(item, Mapping) or item.get("coverage_status") != "COMPLETE"
+            for item in bulk_history.get("coverage", ())
+        ):
+            raise PgResearchBindingError(
+                "D1_STRUCTURE_HISTORY_COVERAGE_INCOMPLETE",
+                "D1 QFQ历史会话行或来源请求未完整闭合。",
+            )
+        rows_by_symbol = bulk_history["rows_by_symbol"]
     candidates = [
         {
             "source_symbol": row["source_symbol"],
@@ -2154,9 +2235,8 @@ def _d1_page_worker_init(
     include_impulse: bool,
     include_source_symbol_d1_details: bool,
     structure_symbol: str | None,
-    dynamic_ma_events_by_symbol: Mapping[str, Sequence[Event]] | None,
-    rel_market_1_by_session_symbol: Mapping[date, Mapping[str, FieldValue]],
 ) -> None:
+    """子进程初始化：仅接收轻量只读元数据，不广播全市场大字典。"""
     _D1_WORKER_CTX.clear()
     _D1_WORKER_CTX.update(
         {
@@ -2171,13 +2251,39 @@ def _d1_page_worker_init(
             "include_impulse": include_impulse,
             "include_source_symbol_d1_details": include_source_symbol_d1_details,
             "structure_symbol": structure_symbol,
-            "dynamic_ma_events_by_symbol": dynamic_ma_events_by_symbol,
-            "rel_market_1_by_session_symbol": rel_market_1_by_session_symbol,
             "structure_preview_context": (
                 prepare_source_d1_preview_context(days) if structure_changes else None
             ),
         }
     )
+
+
+def _slice_d1_page_inputs(
+    candidates: Sequence[Mapping[str, Any]],
+    dynamic_ma_events_by_symbol: Mapping[str, Sequence[Event]] | None,
+    rel_market_1_by_session_symbol: Mapping[date, Mapping[str, FieldValue]],
+) -> tuple[
+    dict[str, Sequence[Event]] | None,
+    dict[date, dict[str, FieldValue]],
+]:
+    """仅切片当前页股票所需的动态均线与横截面字段，避免向每个 worker 广播全市场大字典。"""
+    page_symbols = {item["source_symbol"] for item in candidates}
+    page_dynamic_ma: dict[str, Sequence[Event]] | None = (
+        {
+            sym: dynamic_ma_events_by_symbol[sym]
+            for sym in page_symbols
+            if sym in dynamic_ma_events_by_symbol
+        }
+        if dynamic_ma_events_by_symbol is not None
+        else None
+    )
+    page_rel_market_1: dict[date, dict[str, FieldValue]] = {}
+    if rel_market_1_by_session_symbol:
+        for q_day, day_map in rel_market_1_by_session_symbol.items():
+            sliced = {sym: day_map[sym] for sym in page_symbols if sym in day_map}
+            if sliced:
+                page_rel_market_1[q_day] = sliced
+    return page_dynamic_ma, page_rel_market_1
 
 
 def _compute_d1_candidates_batch(
@@ -2235,6 +2341,7 @@ def _compute_d1_candidates_batch(
             if include_impulse
             else None
         )
+        need_gen_evidence = sym == structure_symbol
         result, decoded_count, core_count, range_check_count = _pool_candidate_result(
             candidate=candidate,
             sessions=days,
@@ -2247,6 +2354,7 @@ def _compute_d1_candidates_batch(
             rel_market_1=target_rel_m1,
             include_impulse=include_impulse,
             dynamic_ma_events_by_symbol=dynamic_ma_events_by_symbol,
+            include_generation_evidence=need_gen_evidence,
         )
         row = next(
             item
@@ -2279,6 +2387,7 @@ def _compute_d1_candidates_batch(
                 rel_market_1_by_session=sym_rel_by_day,
                 include_impulse=include_impulse,
                 dynamic_ma_events_by_symbol=dynamic_ma_events_by_symbol,
+                include_generation_evidence=need_gen_evidence,
             )
             candidate_changes = _structure_timeline_changes(
                 timeline=timeline,
@@ -2324,8 +2433,13 @@ def _compute_d1_candidates_batch(
 
 def _d1_page_worker_compute(
     candidates: Sequence[Mapping[str, Any]],
+    page_dynamic_ma_events: Mapping[str, Sequence[Event]] | None = None,
+    page_rel_market_1: Mapping[date, Mapping[str, FieldValue]] | None = None,
 ) -> list[dict[str, Any]]:
-    return _compute_d1_candidates_batch(candidates, _D1_WORKER_CTX)
+    ctx = dict(_D1_WORKER_CTX)
+    ctx["dynamic_ma_events_by_symbol"] = page_dynamic_ma_events
+    ctx["rel_market_1_by_session_symbol"] = page_rel_market_1 or {}
+    return _compute_d1_candidates_batch(candidates, ctx)
 
 
 def discover_source_d1_structures(
@@ -2351,6 +2465,7 @@ def discover_source_d1_structures(
     dynamic_ma_events_by_symbol: Mapping[str, Sequence[Event]] | None = None,
     cross_section_universe_version: str | None = None,
     cross_section_universe_capture_id: int | None = None,
+    prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """一遍完整扫描目标日Raw池，统计五种D1结构并按事件分页。"""
     started_wall = time.perf_counter()
@@ -2579,172 +2694,12 @@ def discover_source_d1_structures(
         "structure_preview_context": structure_preview_context,
     }
 
-    computed_pages: list[list[dict[str, Any]]] = []
-    compute_pool: ProcessPoolExecutor | None = None
-    compute_futures: list[Any] = []
-    try:
-        while True:
-            page = _read_baostock_d1_candidate_page(
-                config,
-                target_session=target_session,
-                research_cutoff=research_cutoff,
-                sessions=days,
-                source_capture_id=source_capture_id,
-                offset=source_offset,
-                limit=500,
-            )
-            candidates = page["candidates"]
-            target_rows = page["rows"]
-            for candidate in candidates:
-                symbol = candidate["source_symbol"]
-                rows = candidate["history_rows"]
-                dates = [row["session_date"] for row in rows]
-                target_matches = [
-                    row for row in rows if row["session_date"] == target_session
-                ]
-                if (
-                    symbol in seen_symbols
-                    or (last_symbol is not None and symbol <= last_symbol)
-                    or dates != sorted(set(dates))
-                    or any(day not in days or day > target_session for day in dates)
-                    or len(target_matches) != 1
-                    or any(
-                        row.get("source_symbol") != symbol
-                        or row.get("qfq_price_coordinate") != "FORWARD_ADJUSTED"
-                        for row in rows
-                    )
-                ):
-                    raise PgResearchBindingError(
-                        "D1_STRUCTURE_RAW_HISTORY_INVALID",
-                        "来源历史重复、缺唯一目标行或跨代码、来源包、截止日",
-                    )
-                seen_symbols.add(symbol)
-                last_symbol = symbol
+    def _consume_computed_page(page_items: Sequence[Mapping[str, Any]]) -> None:
+        nonlocal history_decode_passes, history_rows_decoded
+        nonlocal structure_core_preview_count, core_calculations, generation_calls
+        nonlocal filtered_anchor_count, structure_timeline_candidate_count
+        nonlocal selected_symbol_anchor_changes, selected_detail
 
-            if source_context is None:
-                source_context = read_source_version_context(
-                    config,
-                    target_session=target_session,
-                    source_capture_id=None,
-                    research_cutoff=research_cutoff,
-                    price_coordinate=price_coordinate,
-                    target_raw_rows=target_rows,
-                    expected_raw_row_count=page["version_row_count"],
-                )
-                source_context_read_count += 1
-                source_pool_total = source_context.get("research_expected_row_count")
-            context = source_context
-            page_capture = page.get("source_capture_id")
-            if (
-                page["version_status"] != "CLOSED"
-                or not page["partition_closed"]
-                or page["total_count"] != page["version_row_count"]
-                or page["target_session"] != target_session.isoformat()
-                or type(page_capture) is not int
-                or page_capture <= 0
-                or page["price_coordinate"] != price_coordinate
-                or source_context.get("status") != "AVAILABLE"
-                or context.get("coordinate_row_count") != page["version_row_count"]
-                or page["version_expected_row_count"]
-                != context.get("capture_expected_row_count")
-                or any(
-                    type(
-                        (
-                            row.get("qfq_source_capture_id")
-                            if price_coordinate == "FORWARD_ADJUSTED"
-                            else row.get("raw_source_capture_id")
-                        )
-                        or row.get("source_capture_id")
-                    )
-                    is not int
-                    or (
-                        (
-                            row.get("qfq_source_capture_id")
-                            if price_coordinate == "FORWARD_ADJUSTED"
-                            else row.get("raw_source_capture_id")
-                        )
-                        or row.get("source_capture_id")
-                    )
-                    <= 0
-                    or row.get("qfq_price_coordinate") != "FORWARD_ADJUSTED"
-                    for row in target_rows
-                )
-            ):
-                raise PgResearchBindingError(
-                    "D1_STRUCTURE_SOURCE_POOL_NOT_CLOSED",
-                    "Raw分页、目标日捕获或来源版本未闭合："
-                    f"target={target_session.isoformat()} capture={source_capture_id} "
-                    f"page_capture={page.get('source_capture_id')!r} "
-                    f"page_status={page.get('version_status')!r} "
-                    f"partition_closed={page.get('partition_closed')!r} "
-                    f"page_rows={page.get('version_row_count')!r}/"
-                    f"{page.get('version_expected_row_count')!r} "
-                    f"coordinate_context={context.get('coordinate_row_count')!r}/"
-                    f"{context.get('capture_expected_row_count')!r} "
-                    f"source_status={context.get('status')!r}",
-                )
-
-            use_pool = (
-                d1_compute_workers > 1
-                and page["total_count"] > 200
-                and len(candidates) > 0
-            )
-            if use_pool:
-                if compute_pool is None:
-                    compute_pool = ProcessPoolExecutor(
-                        max_workers=d1_compute_workers,
-                        initializer=_d1_page_worker_init,
-                        initargs=(
-                            days,
-                            target_session,
-                            previous_session,
-                            target_index,
-                            source_capture_id,
-                            calendar_id,
-                            target_calendar_revision,
-                            structure_changes,
-                            include_impulse,
-                            include_source_symbol_d1_details,
-                            structure_symbol,
-                            dynamic_ma_events_by_symbol,
-                            rel_market_1_by_session_symbol,
-                        ),
-                    )
-                compute_futures.append(
-                    compute_pool.submit(_d1_page_worker_compute, candidates)
-                )
-            elif candidates:
-                computed_pages.append(
-                    _compute_d1_candidates_batch(candidates, local_worker_ctx)
-                )
-
-            source_page_count += 1
-            raw_page_count = int(page.get("page_count", len(candidates)))
-            expected_next = source_offset + raw_page_count
-            if page["next_offset"] is None:
-                if expected_next != page["total_count"]:
-                    raise PgResearchBindingError(
-                        "D1_STRUCTURE_PAGE_INCOMPLETE", "完整来源池扫描分页提前结束"
-                    )
-                break
-            if (
-                raw_page_count <= 0
-                or page["next_offset"] != expected_next
-                or page["next_offset"] >= page["total_count"]
-            ):
-                raise PgResearchBindingError(
-                    "D1_STRUCTURE_PAGE_INVALID", "来源池扫描分页游标不连续"
-                )
-            source_offset = page["next_offset"]
-
-        if compute_futures:
-            for fut in compute_futures:
-                computed_pages.append(fut.result())
-    finally:
-        if compute_pool is not None:
-            compute_pool.shutdown(wait=True)
-
-    for page_items in computed_pages:
         for item in page_items:
             sym = item["source_symbol"]
             result = item["result"]
@@ -2893,6 +2848,181 @@ def discover_source_d1_structures(
                     )
             if sym == structure_symbol:
                 selected_detail = detail
+
+    compute_pool: ProcessPoolExecutor | None = None
+    compute_futures: deque[Any] = deque()
+    try:
+        while True:
+            page = _read_baostock_d1_candidate_page(
+                config,
+                target_session=target_session,
+                research_cutoff=research_cutoff,
+                sessions=days,
+                source_capture_id=source_capture_id,
+                offset=source_offset,
+                limit=500,
+                prefetched_histories=prefetched_histories,
+            )
+            candidates = page["candidates"]
+            target_rows = page["rows"]
+            for candidate in candidates:
+                symbol = candidate["source_symbol"]
+                rows = candidate["history_rows"]
+                dates = [row["session_date"] for row in rows]
+                target_matches = [
+                    row for row in rows if row["session_date"] == target_session
+                ]
+                if (
+                    symbol in seen_symbols
+                    or (last_symbol is not None and symbol <= last_symbol)
+                    or dates != sorted(set(dates))
+                    or any(day not in days or day > target_session for day in dates)
+                    or len(target_matches) != 1
+                    or any(
+                        row.get("source_symbol") != symbol
+                        or row.get("qfq_price_coordinate") != "FORWARD_ADJUSTED"
+                        for row in rows
+                    )
+                ):
+                    raise PgResearchBindingError(
+                        "D1_STRUCTURE_RAW_HISTORY_INVALID",
+                        "来源历史重复、缺唯一目标行或跨代码、来源包、截止日",
+                    )
+                seen_symbols.add(symbol)
+                last_symbol = symbol
+
+            if source_context is None:
+                source_context = read_source_version_context(
+                    config,
+                    target_session=target_session,
+                    source_capture_id=None,
+                    research_cutoff=research_cutoff,
+                    price_coordinate=price_coordinate,
+                    target_raw_rows=target_rows,
+                    expected_raw_row_count=page["version_row_count"],
+                )
+                source_context_read_count += 1
+                source_pool_total = source_context.get("research_expected_row_count")
+            context = source_context
+            page_capture = page.get("source_capture_id")
+            if (
+                page["version_status"] != "CLOSED"
+                or not page["partition_closed"]
+                or page["total_count"] != page["version_row_count"]
+                or page["target_session"] != target_session.isoformat()
+                or type(page_capture) is not int
+                or page_capture <= 0
+                or page["price_coordinate"] != price_coordinate
+                or source_context.get("status") != "AVAILABLE"
+                or context.get("coordinate_row_count") != page["version_row_count"]
+                or page["version_expected_row_count"]
+                != context.get("capture_expected_row_count")
+                or any(
+                    type(
+                        (
+                            row.get("qfq_source_capture_id")
+                            if price_coordinate == "FORWARD_ADJUSTED"
+                            else row.get("raw_source_capture_id")
+                        )
+                        or row.get("source_capture_id")
+                    )
+                    is not int
+                    or (
+                        (
+                            row.get("qfq_source_capture_id")
+                            if price_coordinate == "FORWARD_ADJUSTED"
+                            else row.get("raw_source_capture_id")
+                        )
+                        or row.get("source_capture_id")
+                    )
+                    <= 0
+                    or row.get("qfq_price_coordinate") != "FORWARD_ADJUSTED"
+                    for row in target_rows
+                )
+            ):
+                raise PgResearchBindingError(
+                    "D1_STRUCTURE_SOURCE_POOL_NOT_CLOSED",
+                    "Raw分页、目标日捕获或来源版本未闭合："
+                    f"target={target_session.isoformat()} capture={source_capture_id} "
+                    f"page_capture={page.get('source_capture_id')!r} "
+                    f"page_status={page.get('version_status')!r} "
+                    f"partition_closed={page.get('partition_closed')!r} "
+                    f"page_rows={page.get('version_row_count')!r}/"
+                    f"{page.get('version_expected_row_count')!r} "
+                    f"coordinate_context={context.get('coordinate_row_count')!r}/"
+                    f"{context.get('capture_expected_row_count')!r} "
+                    f"source_status={context.get('status')!r}",
+                )
+
+            use_pool = (
+                d1_compute_workers > 1
+                and page["total_count"] > 200
+                and len(candidates) > 0
+            )
+            if use_pool:
+                if compute_pool is None:
+                    compute_pool = ProcessPoolExecutor(
+                        max_workers=d1_compute_workers,
+                        initializer=_d1_page_worker_init,
+                        initargs=(
+                            days,
+                            target_session,
+                            previous_session,
+                            target_index,
+                            source_capture_id,
+                            calendar_id,
+                            target_calendar_revision,
+                            structure_changes,
+                            include_impulse,
+                            include_source_symbol_d1_details,
+                            structure_symbol,
+                        ),
+                    )
+                page_dynamic_ma, page_rel_market_1 = _slice_d1_page_inputs(
+                    candidates,
+                    dynamic_ma_events_by_symbol,
+                    rel_market_1_by_session_symbol,
+                )
+                compute_futures.append(
+                    compute_pool.submit(
+                        _d1_page_worker_compute,
+                        candidates,
+                        page_dynamic_ma,
+                        page_rel_market_1,
+                    )
+                )
+                # 有界背压：按提交页顺序及时消费并释放，避免全池页堆积撑爆 IPC 与内存。
+                while len(compute_futures) >= d1_compute_workers:
+                    _consume_computed_page(compute_futures.popleft().result())
+            elif candidates:
+                _consume_computed_page(
+                    _compute_d1_candidates_batch(candidates, local_worker_ctx)
+                )
+
+            source_page_count += 1
+            raw_page_count = int(page.get("page_count", len(candidates)))
+            expected_next = source_offset + raw_page_count
+            if page["next_offset"] is None:
+                if expected_next != page["total_count"]:
+                    raise PgResearchBindingError(
+                        "D1_STRUCTURE_PAGE_INCOMPLETE", "完整来源池扫描分页提前结束"
+                    )
+                break
+            if (
+                raw_page_count <= 0
+                or page["next_offset"] != expected_next
+                or page["next_offset"] >= page["total_count"]
+            ):
+                raise PgResearchBindingError(
+                    "D1_STRUCTURE_PAGE_INVALID", "来源池扫描分页游标不连续"
+                )
+            source_offset = page["next_offset"]
+
+        while compute_futures:
+            _consume_computed_page(compute_futures.popleft().result())
+    finally:
+        if compute_pool is not None:
+            compute_pool.shutdown(wait=True, cancel_futures=True)
 
     if (
         source_context is None
@@ -3247,6 +3377,8 @@ def evaluate_source_d1_structure_timeline(
     rel_market_1_by_session: Mapping[date, FieldValue] | None = None,
     include_impulse: bool = False,
     dynamic_ma_events_by_symbol: Mapping[str, Sequence[Event]] | None = None,
+    include_generation_evidence: bool = True,
+    dynamic_ma_only: bool = False,
 ) -> dict[str, Any]:
     """为单一来源代码沿已存会话生成锚并逐日观察后继，不回写PG。"""
     normalized = symbol.strip().upper()
@@ -3268,7 +3400,11 @@ def evaluate_source_d1_structure_timeline(
         or rel_market_1_by_session is not None
         or dynamic_ma_events_by_symbol is not None
     )
-    active_structure_types = ALL_STRUCTURE_TYPES if enable_impulse else STRUCTURE_TYPES
+    active_structure_types = (
+        ("DYNAMIC_MA5", "DYNAMIC_MA20")
+        if dynamic_ma_only
+        else (ALL_STRUCTURE_TYPES if enable_impulse else STRUCTURE_TYPES)
+    )
     official_ordinals = _official_session_ordinals(sessions)
     range_state = {
         kind: unknown("RANGE_PRIOR_STATE_LEFT_CENSORED") for kind in _RANGE_TYPES
@@ -3292,36 +3428,50 @@ def evaluate_source_d1_structure_timeline(
         return _field_from_rendered(item, name)
 
     for index, day in enumerate(sessions):
-        previous_core = (
-            core_previews_by_session.get(sessions[index - 1]) if index > 0 else None
-        )
-        previous_fields = (
-            {
-                "core.atr20": core_field(sessions[index - 1], "core.atr20"),
-                "core.ma_slope20_atr": core_field(
-                    sessions[index - 1], "core.ma_slope20_atr"
-                ),
-            }
-            if previous_core is not None
-            else None
-        )
-        today_fields = (
-            {
-                "core.clv": core_field(day, "core.clv"),
-                "core.amount_ratio20": core_field(day, "core.amount_ratio20"),
-                "core.prior_high20": core_field(day, "core.prior_high20"),
-                "core.atr20": core_field(day, "core.atr20"),
+        if dynamic_ma_only:
+            previous_fields = None
+            today_fields = {
                 "core.ma5": core_field(day, "core.ma5"),
                 "core.ma20": core_field(day, "core.ma20"),
             }
-            if enable_impulse
-            else None
-        )
-        day_rel_market_1 = (
-            rel_market_1_by_session.get(day, unknown("CROSS_REL_MARKET_1_UNAVAILABLE"))
-            if isinstance(rel_market_1_by_session, Mapping)
-            else (unknown("CROSS_REL_MARKET_1_UNAVAILABLE") if enable_impulse else None)
-        )
+            day_rel_market_1 = None
+        else:
+            previous_core = (
+                core_previews_by_session.get(sessions[index - 1]) if index > 0 else None
+            )
+            previous_fields = (
+                {
+                    "core.atr20": core_field(sessions[index - 1], "core.atr20"),
+                    "core.ma_slope20_atr": core_field(
+                        sessions[index - 1], "core.ma_slope20_atr"
+                    ),
+                }
+                if previous_core is not None
+                else None
+            )
+            today_fields = (
+                {
+                    "core.clv": core_field(day, "core.clv"),
+                    "core.amount_ratio20": core_field(day, "core.amount_ratio20"),
+                    "core.prior_high20": core_field(day, "core.prior_high20"),
+                    "core.atr20": core_field(day, "core.atr20"),
+                    "core.ma5": core_field(day, "core.ma5"),
+                    "core.ma20": core_field(day, "core.ma20"),
+                }
+                if enable_impulse
+                else None
+            )
+            day_rel_market_1 = (
+                rel_market_1_by_session.get(
+                    day, unknown("CROSS_REL_MARKET_1_UNAVAILABLE")
+                )
+                if isinstance(rel_market_1_by_session, Mapping)
+                else (
+                    unknown("CROSS_REL_MARKET_1_UNAVAILABLE")
+                    if enable_impulse
+                    else None
+                )
+            )
         results, _, anchor_models = _generate_day(
             symbol=normalized,
             target_index=index,
@@ -3340,6 +3490,8 @@ def evaluate_source_d1_structure_timeline(
             official_ordinals=official_ordinals,
             prior_range_states=range_state,
             prior_range_anchors=range_anchor,
+            include_generation_evidence=include_generation_evidence,
+            dynamic_ma_only=dynamic_ma_only,
         )
         new_anchors: list[Anchor] = []
         for kind, outcome in results.items():
@@ -3677,6 +3829,7 @@ def discover_source_d1_prior_support_reference(
     rel_market_1_by_session: Mapping[date, FieldValue] | None = None,
     include_impulse: bool = False,
     dynamic_ma_events_by_symbol: Mapping[str, Sequence[Event]] | None = None,
+    include_generation_evidence: bool = True,
 ) -> dict[str, Any]:
     """按单股历史生成截至窗口末会话已可见的来源支撑参考。"""
     days = tuple(sessions)

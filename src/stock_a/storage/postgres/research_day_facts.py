@@ -1173,32 +1173,30 @@ def _persist_source_research_day_once(
                 anchor_predicate,
                 anchor_params,
             )
-            if existing_anchor and (
-                len(existing_anchor) != len(anchor_rows)
-                or any(
-                    not _row_matches(expected, actual)
-                    for expected, actual in zip(
-                        anchor_rows, existing_anchor, strict=True
-                    )
-                )
-            ):
-                raise ResearchDayPgError(
-                    "RESEARCH_DAY_CONTENT_CONFLICT",
-                    "相同D1材料锚业务键已有不同或不完整事实",
-                )
-            # 合法零锚点（anchor_rows 为空且 existing_anchor 也为空）不代表跨表缺失，绝不误判为 PARTIAL_SCOPE
-            if anchor_rows or existing_anchor:
-                existing_present.append(bool(existing_anchor))
-            existing_scopes.append(len(existing_anchor) == len(anchor_rows))
+            anchor_matches = len(existing_anchor) == len(anchor_rows) and all(
+                _row_matches(expected, actual)
+                for expected, actual in zip(anchor_rows, existing_anchor, strict=True)
+            )
+            existing_scopes.append(anchor_matches)
             expected_rows["source_d1_material_anchor_day_facts"] = len(anchor_rows)
-            if not existing_anchor:
-                inserted["source_d1_material_anchor_day_facts"] = _insert_rows(
-                    cursor,
-                    anchor_table,
-                    _ANCHOR_COLUMNS,
-                    _ANCHOR_KEY,
-                    anchor_rows,
-                )
+            if not anchor_matches:
+                # 修订重算或捕获更新时，在同一串行化事务内先清理该日旧锚点再写入新锚点，
+                # 防止消失的旧锚点残留为脏行，随后由事务内全量读回严格核验。
+                if existing_anchor:
+                    cursor.execute(
+                        f"DELETE FROM {anchor_table} WHERE {anchor_predicate}",
+                        anchor_params,
+                    )
+                if anchor_rows:
+                    inserted["source_d1_material_anchor_day_facts"] = _insert_rows(
+                        cursor,
+                        anchor_table,
+                        _ANCHOR_COLUMNS,
+                        _ANCHOR_KEY,
+                        anchor_rows,
+                    )
+                else:
+                    inserted["source_d1_material_anchor_day_facts"] = 0
             actual_d1 = _select_rows(
                 cursor,
                 "source_d1_structure_day_facts",
