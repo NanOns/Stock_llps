@@ -87,6 +87,92 @@ _ACTIVE_TRACKER: ContextVar[SourceCacheRunTracker | None] = ContextVar(
     "stock_a_source_cache_tracker", default=None
 )
 
+_DIR_SYMBOL_INDEX_LOCK = threading.Lock()
+_DIR_SYMBOL_INDEX: dict[str, dict[str, Any]] = {}
+
+
+def _symbol_token_from_cache_filename(filename: str) -> str | None:
+    if not filename.endswith(".json.gz"):
+        return None
+    parts = filename[:-8].split("_")
+    if len(parts) < 4:
+        return None
+    return f"{parts[0]}_{parts[1]}"
+
+
+def _list_cached_symbol_files(
+    base_dir: Path,
+    sym_tok: str,
+    *,
+    obs_suffix: str | None = None,
+) -> list[Path]:
+    """按证券代码前缀从目录内存索引读取候选缓存文件，目录 mtime 变化时自动刷新。"""
+    try:
+        st = base_dir.stat()
+    except OSError:
+        return []
+    dir_key = str(base_dir.resolve())
+    mtime_ns = int(getattr(st, "st_mtime_ns", 0))
+    with _DIR_SYMBOL_INDEX_LOCK:
+        cached = _DIR_SYMBOL_INDEX.get(dir_key)
+        if cached is not None and cached.get("mtime_ns") == mtime_ns:
+            paths = list(cached["by_symbol"].get(sym_tok, ()))
+        else:
+            paths = None
+    if paths is None:
+        by_symbol: dict[str, list[Path]] = {}
+        try:
+            with os.scandir(base_dir) as it:
+                for entry in it:
+                    if not entry.is_file():
+                        continue
+                    tok = _symbol_token_from_cache_filename(entry.name)
+                    if tok is None:
+                        continue
+                    by_symbol.setdefault(tok, []).append(Path(entry.path))
+        except OSError:
+            return []
+        try:
+            latest_mtime_ns = int(getattr(base_dir.stat(), "st_mtime_ns", mtime_ns))
+        except OSError:
+            latest_mtime_ns = mtime_ns
+        with _DIR_SYMBOL_INDEX_LOCK:
+            _DIR_SYMBOL_INDEX[dir_key] = {
+                "mtime_ns": latest_mtime_ns,
+                "by_symbol": by_symbol,
+            }
+            paths = list(by_symbol.get(sym_tok, ()))
+    if obs_suffix is not None:
+        return [fp for fp in paths if fp.name.endswith(obs_suffix)]
+    return paths
+
+
+def _register_cached_symbol_file(target: Path) -> None:
+    """本进程写入缓存文件后增量注册至目录内存索引，避免连续写入触发整目录重扫。"""
+    tok = _symbol_token_from_cache_filename(target.name)
+    if tok is None:
+        return
+    base_dir = target.parent
+    try:
+        dir_key = str(base_dir.resolve())
+        mtime_ns = int(getattr(base_dir.stat(), "st_mtime_ns", 0))
+    except OSError:
+        return
+    with _DIR_SYMBOL_INDEX_LOCK:
+        cached = _DIR_SYMBOL_INDEX.get(dir_key)
+        if cached is None:
+            return
+        bucket = cached["by_symbol"].setdefault(tok, [])
+        if target not in bucket:
+            bucket.append(target)
+        cached["mtime_ns"] = mtime_ns
+
+
+def clear_local_cache_dir_index() -> None:
+    """清空本地缓存目录内存索引（供测试或外部清理后重置）。"""
+    with _DIR_SYMBOL_INDEX_LOCK:
+        _DIR_SYMBOL_INDEX.clear()
+
 
 @contextmanager
 def bind_source_cache_tracker(
@@ -1007,14 +1093,14 @@ def _scan_valid_baostock_daily_segments(
     target_set = set(target_dates)
     req_s = target_dates[0]
     req_e = target_dates[-1]
-    pattern = (
-        f"{sym_tok}_*_obs{observation_context}.json.gz"
+    obs_suffix = (
+        f"_obs{observation_context}.json.gz"
         if adjustflag == "2" and not allow_older_qfq_obs
-        else f"{sym_tok}_*.json.gz"
+        else None
     )
     candidates: list[tuple[str, int, date, date, Path]] = []
-    for fp in base_dir.glob(pattern):
-        if not fp.is_file() or not fp.name.endswith(".json.gz"):
+    for fp in _list_cached_symbol_files(base_dir, sym_tok, obs_suffix=obs_suffix):
+        if not fp.name.endswith(".json.gz") or not fp.is_file():
             continue
         stem = fp.name[:-8]
         parts = stem.split("_")
@@ -1164,15 +1250,11 @@ def read_baostock_daily_cache(
     base_dir = _baostock_daily_dir(root, adjustflag)
     if base_dir.is_dir():
         sym_tok = _safe_symbol_token(symbol)
-        pattern = (
-            f"{sym_tok}_*_obs{obs_ctx}.json.gz"
-            if adjustflag == "2"
-            else f"{sym_tok}_*.json.gz"
-        )
+        obs_suffix = f"_obs{obs_ctx}.json.gz" if adjustflag == "2" else None
         req_s = _validate_iso_date(start_date)
         req_e = _validate_iso_date(end_date)
         candidates: list[tuple[int, Path]] = []
-        for fp in base_dir.glob(pattern):
+        for fp in _list_cached_symbol_files(base_dir, sym_tok, obs_suffix=obs_suffix):
             if fp == exact_path or not fp.is_file():
                 continue
             stem = fp.name[:-8]  # strip .json.gz
@@ -1402,6 +1484,7 @@ def write_baostock_daily_cache(
         return None
     _track_phase("CACHE_WRITE")
     _atomic_write_json_gz(target, payload)
+    _register_cached_symbol_file(target)
     _track_inc("cache_writes", 1)
     return target
 
@@ -1553,6 +1636,7 @@ def write_baostock_stock_basic_cache(
     }
     _track_phase("CACHE_WRITE")
     _atomic_write_json_gz(target, payload)
+    _register_cached_symbol_file(target)
     _track_inc("cache_writes", 1)
     return target
 
@@ -1672,6 +1756,7 @@ def write_baostock_all_stock_cache(
     }
     _track_phase("CACHE_WRITE")
     _atomic_write_json_gz(target, payload)
+    _register_cached_symbol_file(target)
     _track_inc("cache_writes", 1)
     return target
 
@@ -1832,7 +1917,7 @@ def read_baostock_index_daily_cache(
         req_s = _validate_iso_date(start_date)
         req_e = _validate_iso_date(end_date)
         candidates: list[tuple[int, Path]] = []
-        for fp in base_dir.glob(f"{sym_tok}_*.json.gz"):
+        for fp in _list_cached_symbol_files(base_dir, sym_tok):
             if fp == exact_path or not fp.is_file():
                 continue
             parts = fp.name[:-8].split("_")
@@ -1935,6 +2020,7 @@ def write_baostock_index_daily_cache(
     )
     _track_phase("CACHE_WRITE")
     _atomic_write_json_gz(target, payload)
+    _register_cached_symbol_file(target)
     _track_inc("cache_writes", 1)
     return target
 

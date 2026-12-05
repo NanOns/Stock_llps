@@ -329,6 +329,12 @@ def _close_sdk_socket(*, injected_transport: bool) -> None:
     if injected_transport:
         return
     try:
+        from stock_a.sources.baostock import session_pool
+
+        session_pool.invalidate_persistent_session()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         context = importlib.import_module("baostock.common.context")
         sock = getattr(context, "default_socket", None)
         if sock is not None:
@@ -538,20 +544,34 @@ def _query_daily_rows_impl(
     }
 
     try:
-        # BaoStock 0.9.3通过标准socket建立连接；默认超时会赋给登录时创建的socket。
+        # BaoStock 通过标准socket建立连接；真实在线模式复用进程长连接，Mock transport 保持原逐次登录登出语义。
         socket.setdefaulttimeout(float(timeout_seconds))
         login_attempted = True
-        _clear_anonymous_api_key(injected_transport=transport is not None)
-        with redirect_stdout(output_capture), redirect_stderr(output_capture):
-            login_result = _invoke_sdk_call(
-                request_sdk_call, sdk.login, quota_counted=False
+        if transport is None:
+            from stock_a.sources.baostock import session_pool
+
+            login_code, login_message, _, endpoint = (
+                session_pool.ensure_persistent_login(
+                    sdk,
+                    sdk_version=sdk_version,
+                    timeout_seconds=float(timeout_seconds),
+                    invoke_login=lambda fn: _invoke_sdk_call(
+                        request_sdk_call, fn, quota_counted=False
+                    ),
+                )
             )
-        endpoint = _endpoint_snapshot(
-            timeout_seconds=float(timeout_seconds),
-            injected_transport=transport is not None,
-        )
-        login_code = _code(login_result)
-        login_message = _error_message(login_result)
+        else:
+            _clear_anonymous_api_key(injected_transport=True)
+            with redirect_stdout(output_capture), redirect_stderr(output_capture):
+                login_result = _invoke_sdk_call(
+                    request_sdk_call, sdk.login, quota_counted=False
+                )
+            endpoint = _endpoint_snapshot(
+                timeout_seconds=float(timeout_seconds),
+                injected_transport=True,
+            )
+            login_code = _code(login_result)
+            login_message = _error_message(login_result)
         if login_code != "0":
             status = "LOGIN_FAILED"
             reason = login_message or "BaoStock登录未成功"
@@ -577,6 +597,13 @@ def _query_daily_rows_impl(
             ):
                 response_fields = tuple(fields)
             if query_code != "0":
+                if transport is None:
+                    from stock_a.sources.baostock import session_pool
+
+                    if session_pool.is_transient_session_error(
+                        query_code, query_message
+                    ):
+                        session_pool.invalidate_persistent_session()
                 status = "QUERY_FAILED"
                 reason = query_message or "BaoStock查询未成功"
             elif len(response_fields) != len(set(response_fields)) or not set(
@@ -612,15 +639,23 @@ def _query_daily_rows_impl(
                     status = "PROTOCOL_INVALID"
                     reason = "BaoStock单日响应包含重复日期行"
     except (socket.timeout, TimeoutError) as error:
+        if transport is None:
+            from stock_a.sources.baostock import session_pool
+
+            session_pool.invalidate_persistent_session()
         status = "NETWORK_TIMEOUT"
         reason = "BaoStock网络socket达到有限超时；未重试"
         error_type = type(error).__name__
     except Exception as error:  # SDK可能抛出协议或socket异常。
+        if transport is None:
+            from stock_a.sources.baostock import session_pool
+
+            session_pool.invalidate_persistent_session()
         status = "NETWORK_OR_PROTOCOL_ERROR"
         reason = _message(error) or "BaoStock客户端发生网络或协议异常"
         error_type = type(error).__name__
     finally:
-        if login_code == "0":
+        if login_code == "0" and transport is not None:
             logout_attempted = True
             try:
                 with redirect_stdout(output_capture), redirect_stderr(output_capture):
@@ -639,8 +674,12 @@ def _query_daily_rows_impl(
                     status = "LOGOUT_FAILED"
                     reason = "BaoStock登出异常；查询结果按来源清理失败披露"
                 error_type = error_type or type(error).__name__
-        if login_attempted:
-            _close_sdk_socket(injected_transport=transport is not None)
+        elif login_code == "0" and transport is None:
+            logout_attempted = False
+            logout_code = "0"
+            logout_message = "reused"
+        if login_attempted and transport is not None:
+            _close_sdk_socket(injected_transport=True)
         socket.setdefaulttimeout(previous_timeout)
 
     completed_at = _timestamp()
@@ -1961,7 +2000,8 @@ def query_daily_range_rows(
         calls = int(res.get("query_calls") or 0)
         total_query_calls += calls
         if res.get("login_attempted") is True:
-            total_login_calls += 1
+            raw_lc = res.get("login_calls")
+            total_login_calls += raw_lc if type(raw_lc) is int and raw_lc >= 0 else 1
             any_login_attempted = True
         if res.get("logout_attempted") is True:
             total_logout_calls += 1
@@ -2030,6 +2070,7 @@ def query_daily_range_rows(
                     target_session_count=_cnt,
                     transport=transport,
                     request_sdk_call=request_sdk_call,
+                    config=config,
                 )
             ),
         )
@@ -2216,6 +2257,7 @@ def query_daily_range_rows(
                         target_session_count=target_session_count,
                         transport=transport,
                         request_sdk_call=request_sdk_call,
+                        config=config,
                     )
                 ),
             )
@@ -2350,6 +2392,7 @@ def _query_daily_range_rows_impl(
     target_session_count: int | None = None,
     transport: object | None = None,
     request_sdk_call: Callable[..., Any] | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """按显式范围和坐标查询，并将校验后的响应交给规范化层。"""
     adjustflag = _validate_adjustflag(adjustflag)
@@ -2502,6 +2545,7 @@ def _query_daily_range_rows_impl(
     previous_timeout = socket.getdefaulttimeout()
     output_capture = io.StringIO()
     login_attempted = False
+    login_calls = 0
     login_code = None
     login_message = None
     logout_attempted = False
@@ -2510,6 +2554,7 @@ def _query_daily_range_rows_impl(
     rows_by_symbol: dict[str, Any] = {}
     verified_captures: dict[str, list[dict[str, str]]] = {}
     query_calls = 0
+    failed_calls_total = 0
     status = "RESPONSE_RECEIVED"
     reason = f"BaoStock{_price_coordinate(adjustflag)}日线范围查询完成"
     error_type = None
@@ -2520,197 +2565,333 @@ def _query_daily_range_rows_impl(
         "connected_peer_ip": None,
         "connected_peer_port": None,
     }
-    try:
-        socket.setdefaulttimeout(float(timeout_seconds))
+    parallel_workers = 1
+    use_real_sdk = False
+    if transport is None:
+        from stock_a.sources.baostock import session_pool
+
+        use_real_sdk = session_pool.is_real_baostock_module(sdk)
+        if use_real_sdk and len(symbols) > 1:
+            parallel_workers = session_pool.resolve_baostock_parallel_workers(config)
+
+    if use_real_sdk and parallel_workers > 1 and len(symbols) > 1:
+        from concurrent.futures import as_completed
+        from stock_a.sources.baostock import session_pool
+
+        verify_lock = getattr(request_sdk_call, "_verify_lock_alive", None)
+        account_ext = getattr(request_sdk_call, "_account_external_calls", None)
+        if callable(verify_lock):
+            verify_lock()
+        chunks = session_pool.partition_items_round_robin(symbols, parallel_workers)
+        pool = session_pool.get_baostock_worker_pool(parallel_workers)
         login_attempted = True
-        _clear_anonymous_api_key(injected_transport=transport is not None)
-        with redirect_stdout(output_capture), redirect_stderr(output_capture):
-            login = _invoke_sdk_call(request_sdk_call, sdk.login, quota_counted=False)
-            login_code = _code(login)
-            login_message = _error_message(login)
-        endpoint = _endpoint_snapshot(
-            timeout_seconds=float(timeout_seconds),
-            injected_transport=transport is not None,
-        )
-        if login_code != "0":
-            status = "LOGIN_FAILED"
-            reason = "BaoStock登录失败；未发起日线查询"
-        else:
-            for symbol in symbols:
-                query_started = _timestamp()
-                source_code = f"{symbol[:2].lower()}.{symbol[3:]}"
+        login_code = "0"
+        login_message = "reused"
+        logout_attempted = False
+        logout_code = "0"
+        logout_message = "reused"
+        futures = {
+            pool.submit(
+                session_pool.worker_fetch_daily_range_chunk,
+                symbols=chunk,
+                start_date=start_date,
+                end_date=end_date,
+                adjustflag=adjustflag,
+                timeout_seconds=float(timeout_seconds),
+                max_rows_per_symbol=max_rows_per_symbol,
+            ): chunk
+            for chunk in chunks
+        }
+        try:
+            for fut in as_completed(futures):
+                chunk = futures[fut]
+                if callable(verify_lock):
+                    verify_lock()
                 try:
-                    result = _invoke_sdk_call(
-                        request_sdk_call,
-                        lambda: sdk.query_history_k_data_plus(
-                            source_code,
-                            _QUERY_FIELDS,
-                            start_date=start_date,
-                            end_date=end_date,
-                            frequency="d",
-                            adjustflag=adjustflag,
+                    part = fut.result()
+                except Exception as error:  # noqa: BLE001
+                    part_calls = len(chunk)
+                    query_calls += part_calls
+                    failed_calls_total += part_calls
+                    if callable(account_ext):
+                        account_ext(part_calls, part_calls, 1)
+                    if status == "RESPONSE_RECEIVED":
+                        status = "QUERY_FAILED"
+                        error_type = type(error).__name__
+                        reason = "BaoStock多进程日线拉取异常；异常文本已省略"
+                    continue
+                p_calls = int(part.get("query_calls") or 0)
+                p_failed = int(part.get("failed_calls") or 0)
+                p_sess_fail = int(part.get("session_failures") or 0)
+                query_calls += p_calls
+                failed_calls_total += p_failed
+                login_calls += int(part.get("login_calls") or 0)
+                if callable(account_ext):
+                    account_ext(p_calls, p_failed, p_sess_fail)
+                part_ep = part.get("endpoint")
+                if isinstance(part_ep, Mapping) and part_ep.get("connected_peer_ip"):
+                    endpoint = dict(part_ep)
+                part_responses = part.get("responses")
+                if isinstance(part_responses, Mapping):
+                    for sym, sym_resp in part_responses.items():
+                        rows_by_symbol[str(sym)] = sym_resp
+                part_status = str(part.get("status") or "QUERY_FAILED")
+                if part_status != "RESPONSE_RECEIVED" and status == "RESPONSE_RECEIVED":
+                    status = part_status
+                    error_type = part.get("error_type")
+                    reason = str(part.get("reason") or reason)
+                    if part.get("login_error_code") not in (None, "0"):
+                        login_code = part.get("login_error_code")
+                        login_message = part.get("login_error_message")
+        except Exception:
+            for pending_fut in futures:
+                pending_fut.cancel()
+            raise
+    else:
+        try:
+            socket.setdefaulttimeout(float(timeout_seconds))
+            login_attempted = True
+            if transport is None:
+                from stock_a.sources.baostock import session_pool
+
+                login_code, login_message, newly_logged_in, endpoint = (
+                    session_pool.ensure_persistent_login(
+                        sdk,
+                        sdk_version=sdk_version,
+                        timeout_seconds=float(timeout_seconds),
+                        invoke_login=lambda fn: _invoke_sdk_call(
+                            request_sdk_call, fn, quota_counted=False
                         ),
-                        quota_counted=True,
                     )
-                    query_calls += 1
-                    fields = tuple(
-                        str(value) for value in (getattr(result, "fields", None) or ())
+                )
+                if newly_logged_in:
+                    login_calls += 1
+            else:
+                _clear_anonymous_api_key(injected_transport=True)
+                with redirect_stdout(output_capture), redirect_stderr(output_capture):
+                    login = _invoke_sdk_call(
+                        request_sdk_call, sdk.login, quota_counted=False
                     )
-                    code = _code(result)
-                    message = _error_message(result)
-                    normalized_rows: list[dict[str, str]] = []
-                    raw_row_values: list[list[str]] = []
-                    complete = code == "0"
-                    local_error = None
-                    if complete and (
-                        len(fields) != len(set(fields))
-                        or not set(_QUERY_FIELDS.split(",")).issubset(fields)
-                    ):
-                        complete = False
-                        local_error = "RESPONSE_FIELDS_INVALID"
-                    if code == "0":
-                        seen_dates: set[str] = set()
-                        try:
-                            while result.next():
-                                if len(raw_row_values) >= max_rows_per_symbol:
-                                    complete = False
-                                    local_error = local_error or "ROW_BUDGET_EXHAUSTED"
-                                    break
-                                try:
-                                    values = result.get_row_data()
-                                except Exception as error:
-                                    complete = False
-                                    local_error = local_error or (
-                                        "ROW_READ_FAILED:" + type(error).__name__
-                                    )
-                                    break
-                                if isinstance(values, (list, tuple)):
-                                    raw_values = [str(value) for value in values]
-                                else:
-                                    raw_values = [str(values)]
-                                if not isinstance(values, (list, tuple)):
-                                    raw_row_values.append(raw_values)
-                                    complete = False
-                                    local_error = local_error or "ROW_NOT_SEQUENCE"
-                                    continue
-                                range_violation = False
-                                for date_index, field_name in enumerate(fields):
-                                    if field_name != "date" or date_index >= len(
-                                        raw_values
-                                    ):
-                                        continue
+                    login_code = _code(login)
+                    login_message = _error_message(login)
+                login_calls = 1
+                endpoint = _endpoint_snapshot(
+                    timeout_seconds=float(timeout_seconds),
+                    injected_transport=True,
+                )
+            if login_code != "0":
+                status = "LOGIN_FAILED"
+                reason = "BaoStock登录失败；未发起日线查询"
+            else:
+                for symbol in symbols:
+                    query_started = _timestamp()
+                    source_code = f"{symbol[:2].lower()}.{symbol[3:]}"
+                    try:
+                        result = _invoke_sdk_call(
+                            request_sdk_call,
+                            lambda: sdk.query_history_k_data_plus(
+                                source_code,
+                                _QUERY_FIELDS,
+                                start_date=start_date,
+                                end_date=end_date,
+                                frequency="d",
+                                adjustflag=adjustflag,
+                            ),
+                            quota_counted=True,
+                        )
+                        query_calls += 1
+                        fields = tuple(
+                            str(value)
+                            for value in (getattr(result, "fields", None) or ())
+                        )
+                        code = _code(result)
+                        message = _error_message(result)
+                        normalized_rows: list[dict[str, str]] = []
+                        raw_row_values: list[list[str]] = []
+                        complete = code == "0"
+                        local_error = None
+                        if complete and (
+                            len(fields) != len(set(fields))
+                            or not set(_QUERY_FIELDS.split(",")).issubset(fields)
+                        ):
+                            complete = False
+                            local_error = "RESPONSE_FIELDS_INVALID"
+                        if code == "0":
+                            seen_dates: set[str] = set()
+                            try:
+                                while result.next():
+                                    if len(raw_row_values) >= max_rows_per_symbol:
+                                        complete = False
+                                        local_error = (
+                                            local_error or "ROW_BUDGET_EXHAUSTED"
+                                        )
+                                        break
                                     try:
-                                        raw_session = date.fromisoformat(
-                                            raw_values[date_index]
+                                        values = result.get_row_data()
+                                    except Exception as error:
+                                        complete = False
+                                        local_error = local_error or (
+                                            "ROW_READ_FAILED:" + type(error).__name__
+                                        )
+                                        break
+                                    if isinstance(values, (list, tuple)):
+                                        raw_values = [str(value) for value in values]
+                                    else:
+                                        raw_values = [str(values)]
+                                    if not isinstance(values, (list, tuple)):
+                                        raw_row_values.append(raw_values)
+                                        complete = False
+                                        local_error = local_error or "ROW_NOT_SEQUENCE"
+                                        continue
+                                    range_violation = False
+                                    for date_index, field_name in enumerate(fields):
+                                        if field_name != "date" or date_index >= len(
+                                            raw_values
+                                        ):
+                                            continue
+                                        try:
+                                            raw_session = date.fromisoformat(
+                                                raw_values[date_index]
+                                            )
+                                        except ValueError:
+                                            continue
+                                        if (
+                                            raw_session < start_day
+                                            or raw_session > end_day
+                                        ):
+                                            range_violation = True
+                                            break
+                                    if range_violation:
+                                        complete = False
+                                        local_error = "SOURCE_RANGE_VIOLATION"
+                                        break
+                                    raw_row_values.append(raw_values)
+                                    if len(raw_values) != len(fields):
+                                        complete = False
+                                        local_error = (
+                                            local_error or "ROW_SCHEMA_LENGTH_MISMATCH"
+                                        )
+                                        continue
+                                    if len(fields) != len(set(fields)):
+                                        continue
+                                    row = dict(zip(fields, raw_values, strict=True))
+                                    row_date = row.get("date", "")
+                                    try:
+                                        parsed_row_date = date.fromisoformat(row_date)
+                                        valid_date = (
+                                            parsed_row_date.isoformat() == row_date
+                                            and start_day <= parsed_row_date <= end_day
                                         )
                                     except ValueError:
+                                        valid_date = False
+                                    if (
+                                        row.get("code", "").lower() != source_code
+                                        or not valid_date
+                                        or row.get("adjustflag") != adjustflag
+                                    ):
+                                        complete = False
+                                        local_error = local_error or (
+                                            "RESPONSE_ROW_KEY_OR_COORDINATE_MISMATCH"
+                                        )
                                         continue
-                                    if raw_session < start_day or raw_session > end_day:
-                                        range_violation = True
-                                        break
-                                if range_violation:
-                                    complete = False
-                                    local_error = "SOURCE_RANGE_VIOLATION"
-                                    break
-                                raw_row_values.append(raw_values)
-                                if len(raw_values) != len(fields):
-                                    complete = False
-                                    local_error = (
-                                        local_error or "ROW_SCHEMA_LENGTH_MISMATCH"
-                                    )
-                                    continue
-                                if len(fields) != len(set(fields)):
-                                    continue
-                                row = dict(zip(fields, raw_values, strict=True))
-                                row_date = row.get("date", "")
-                                try:
-                                    parsed_row_date = date.fromisoformat(row_date)
-                                    valid_date = (
-                                        parsed_row_date.isoformat() == row_date
-                                        and start_day <= parsed_row_date <= end_day
-                                    )
-                                except ValueError:
-                                    valid_date = False
-                                if (
-                                    row.get("code", "").lower() != source_code
-                                    or not valid_date
-                                    or row.get("adjustflag") != adjustflag
-                                ):
-                                    complete = False
-                                    local_error = local_error or (
-                                        "RESPONSE_ROW_KEY_OR_COORDINATE_MISMATCH"
-                                    )
-                                    continue
-                                if row_date in seen_dates:
-                                    complete = False
-                                    local_error = (
-                                        local_error or "DUPLICATE_RESPONSE_SESSION"
-                                    )
-                                    continue
-                                seen_dates.add(row_date)
-                                normalized_rows.append(row)
-                        except Exception as error:
-                            complete = False
-                            local_error = local_error or (
-                                "RESPONSE_ITERATION_FAILED:" + type(error).__name__
-                            )
+                                    if row_date in seen_dates:
+                                        complete = False
+                                        local_error = (
+                                            local_error or "DUPLICATE_RESPONSE_SESSION"
+                                        )
+                                        continue
+                                    seen_dates.add(row_date)
+                                    normalized_rows.append(row)
+                            except Exception as error:
+                                complete = False
+                                local_error = local_error or (
+                                    "RESPONSE_ITERATION_FAILED:" + type(error).__name__
+                                )
+                                if transport is None:
+                                    from stock_a.sources.baostock import session_pool
 
-                    if not complete:
-                        normalized_rows = []
-                    symbol_response = {
-                        "status": "RESPONSE_RECEIVED" if complete else "QUERY_FAILED",
-                        "query_error_code": code,
-                        "query_error_message": message,
-                        "response_fields": list(fields),
-                        "raw_response_fields": list(fields),
-                        "rows_seen": len(raw_row_values),
-                        "rows": normalized_rows,
-                        "raw_row_values": raw_row_values,
-                        "complete": complete,
-                        "adjustflag": adjustflag,
-                        "coordinate": _price_coordinate(adjustflag),
-                        "request_started_at": query_started,
-                        "request_completed_at": _timestamp(),
-                        "capture_clock_role": "CAPTURED_AT_THIS_QUERY_NOT_HISTORICAL_FIRST_AVAILABLE",
-                        "local_error": local_error,
-                    }
-                    rows_by_symbol[symbol] = symbol_response
-                    if not complete:
+                                    session_pool.invalidate_persistent_session()
+
+                        if not complete:
+                            normalized_rows = []
+                            if transport is None:
+                                from stock_a.sources.baostock import session_pool
+
+                                if session_pool.is_transient_session_error(
+                                    code, message
+                                ):
+                                    session_pool.invalidate_persistent_session()
+                        symbol_response = {
+                            "status": (
+                                "RESPONSE_RECEIVED" if complete else "QUERY_FAILED"
+                            ),
+                            "query_error_code": code,
+                            "query_error_message": message,
+                            "response_fields": list(fields),
+                            "raw_response_fields": list(fields),
+                            "rows_seen": len(raw_row_values),
+                            "rows": normalized_rows,
+                            "raw_row_values": raw_row_values,
+                            "complete": complete,
+                            "adjustflag": adjustflag,
+                            "coordinate": _price_coordinate(adjustflag),
+                            "request_started_at": query_started,
+                            "request_completed_at": _timestamp(),
+                            "capture_clock_role": "CAPTURED_AT_THIS_QUERY_NOT_HISTORICAL_FIRST_AVAILABLE",
+                            "local_error": local_error,
+                        }
+                        rows_by_symbol[symbol] = symbol_response
+                        if not complete:
+                            status = "QUERY_FAILED"
+                            reason = "BaoStock日线响应字段、行键、重复日或范围校验失败"
+                            break
+                    except Exception as error:
+                        if transport is None:
+                            from stock_a.sources.baostock import session_pool
+
+                            session_pool.invalidate_persistent_session()
                         status = "QUERY_FAILED"
-                        reason = "BaoStock日线响应字段、行键、重复日或范围校验失败"
+                        error_type = type(error).__name__
+                        reason = "BaoStock日线查询异常；异常文本已省略"
                         break
+        except Exception as error:
+            if transport is None:
+                from stock_a.sources.baostock import session_pool
+
+                session_pool.invalidate_persistent_session()
+            status = "SOURCE_UNAVAILABLE"
+            error_type = type(error).__name__
+            reason = "BaoStock日线来源未能完成登录或响应；异常文本已省略"
+        finally:
+            if login_code == "0" and transport is not None:
+                logout_attempted = True
+                try:
+                    with (
+                        redirect_stdout(output_capture),
+                        redirect_stderr(output_capture),
+                    ):
+                        logout = _invoke_sdk_call(
+                            request_sdk_call, sdk.logout, quota_counted=False
+                        )
+                    logout_code = _code(logout)
+                    logout_message = _error_message(logout)
+                    if logout_code != "0" and status == "RESPONSE_RECEIVED":
+                        status = "LOGOUT_FAILED"
+                        reason = "BaoStock日线读取完成但登出返回失败"
                 except Exception as error:
-                    status = "QUERY_FAILED"
-                    error_type = type(error).__name__
-                    reason = "BaoStock日线查询异常；异常文本已省略"
-                    break
-    except Exception as error:
-        status = "SOURCE_UNAVAILABLE"
-        error_type = type(error).__name__
-        reason = "BaoStock日线来源未能完成登录或响应；异常文本已省略"
-    finally:
-        if login_code == "0":
-            logout_attempted = True
-            try:
-                with redirect_stdout(output_capture), redirect_stderr(output_capture):
-                    logout = _invoke_sdk_call(
-                        request_sdk_call, sdk.logout, quota_counted=False
-                    )
-                logout_code = _code(logout)
-                logout_message = _error_message(logout)
-                if logout_code != "0" and status == "RESPONSE_RECEIVED":
-                    status = "LOGOUT_FAILED"
-                    reason = "BaoStock日线读取完成但登出返回失败"
-            except Exception as error:
-                logout_code = "EXCEPTION"
-                error_type = error_type or type(error).__name__
-                if status == "RESPONSE_RECEIVED":
-                    status = "LOGOUT_FAILED"
-                    reason = "BaoStock日线读取完成但登出异常；异常文本已省略"
-        if login_attempted:
-            _close_sdk_socket(injected_transport=transport is not None)
-        socket.setdefaulttimeout(previous_timeout)
-    # 只有登录、全部请求/逐行读取和logout都成功后才签发；
+                    logout_code = "EXCEPTION"
+                    error_type = error_type or type(error).__name__
+                    if status == "RESPONSE_RECEIVED":
+                        status = "LOGOUT_FAILED"
+                        reason = "BaoStock日线读取完成但登出异常；异常文本已省略"
+            elif login_code == "0" and transport is None:
+                logout_attempted = False
+                logout_code = "0"
+                logout_message = "reused"
+            if login_attempted and transport is not None:
+                _close_sdk_socket(injected_transport=True)
+            socket.setdefaulttimeout(previous_timeout)
+    # 只有登录、全部请求/逐行读取和会话状态正常后才签发；
     # 一个证券的重复、越界或错代码行会使该证券整个响应不获签发。
     if status == "RESPONSE_RECEIVED" and login_code == logout_code == "0":
         for symbol, response in rows_by_symbol.items():
@@ -2781,12 +2962,14 @@ def _query_daily_range_rows_impl(
         "coordinate": _price_coordinate(adjustflag),
         "max_rows_per_symbol": max_rows_per_symbol,
         "login_attempted": login_attempted,
+        "login_calls": login_calls,
         "login_error_code": login_code,
         "login_error_message": login_message,
         "logout_attempted": logout_attempted,
         "logout_error_code": logout_code,
         "logout_error_message": logout_message,
         "query_calls": query_calls,
+        "failed_calls": failed_calls_total,
         "retry_count": 0,
         "responses": rows_by_symbol,
         "verified_source_captures": verified_captures,
@@ -2843,15 +3026,36 @@ def _run_with_baostock_guard(
             "lock_lost": False,
         }
 
-        def request_sdk_call(
-            call: Callable[[], Any], *, quota_counted: bool = False
-        ) -> Any:
+        def _verify_lock_and_track() -> None:
             try:
                 verify_lock_alive()
             except BaoStockQuotaError as error:
                 if error.code == "BAOSTOCK_SERIAL_LOCK_LOST":
                     request_counts["lock_lost"] = True
                 raise
+
+        def _account_external_calls(
+            actual: int, failed: int = 0, session_failures: int = 0
+        ) -> None:
+            if actual > 0:
+                if request_counts["actual_calls"] + actual > planned_calls:
+                    request_counts["actual_calls"] = max(
+                        request_counts["actual_calls"], planned_calls
+                    )
+                    raise BaoStockQuotaError(
+                        "BAOSTOCK_REQUEST_COUNT_EXCEEDS_PREALLOCATION",
+                        "BaoStock多进程实际查询数将超过事前核准数量，已停止",
+                    )
+                request_counts["actual_calls"] += int(actual)
+            if failed > 0:
+                request_counts["failed_calls"] += int(failed)
+            if session_failures > 0:
+                request_counts["session_failures"] += int(session_failures)
+
+        def request_sdk_call(
+            call: Callable[[], Any], *, quota_counted: bool = False
+        ) -> Any:
+            _verify_lock_and_track()
             if quota_counted:
                 if request_counts["actual_calls"] >= planned_calls:
                     raise BaoStockQuotaError(
@@ -2868,6 +3072,9 @@ def _run_with_baostock_guard(
                 else:
                     request_counts["session_failures"] += 1
                 raise
+
+        request_sdk_call._verify_lock_alive = _verify_lock_and_track  # type: ignore[attr-defined]
+        request_sdk_call._account_external_calls = _account_external_calls  # type: ignore[attr-defined]
 
         try:
             verify_lock_alive()
@@ -3036,18 +3243,43 @@ def query_stock_basic_catalog(
         sdk, sdk_version = _load_sdk(transport)
         if transport is None and sdk_version != _PINNED_SDK_VERSION:
             raise ContractError(f"UNSUPPORTED_BAOSTOCK_SDK:{sdk_version}")
-        _set_sdk_socket_timeout(
-            float(timeout_seconds), injected_transport=transport is not None
-        )
-        login_res = _invoke_sdk_call(request_sdk_call, sdk.login, quota_counted=False)
-        if _code(login_res) != "0":
-            return {
-                "status": "LOGIN_FAILED",
-                "complete": False,
-                "query_calls": 0,
-                "rows": [],
-                "reason": _error_message(login_res),
-            }
+        use_real_sdk = False
+        if transport is None:
+            from stock_a.sources.baostock import session_pool
+
+            use_real_sdk = session_pool.is_real_baostock_module(sdk)
+        if use_real_sdk:
+            from stock_a.sources.baostock import session_pool
+
+            login_code, login_msg, _, _ = session_pool.ensure_persistent_login(
+                sdk,
+                sdk_version=sdk_version,
+                timeout_seconds=float(timeout_seconds),
+                invoke_login=lambda fn: _invoke_sdk_call(
+                    request_sdk_call, fn, quota_counted=False
+                ),
+            )
+            if login_code != "0":
+                return {
+                    "status": "LOGIN_FAILED",
+                    "complete": False,
+                    "query_calls": 0,
+                    "rows": [],
+                    "reason": login_msg,
+                }
+        else:
+            _set_sdk_socket_timeout(float(timeout_seconds), injected_transport=True)
+            login_res = _invoke_sdk_call(
+                request_sdk_call, sdk.login, quota_counted=False
+            )
+            if _code(login_res) != "0":
+                return {
+                    "status": "LOGIN_FAILED",
+                    "complete": False,
+                    "query_calls": 0,
+                    "rows": [],
+                    "reason": _error_message(login_res),
+                }
         try:
             rs = _invoke_sdk_call(
                 request_sdk_call,
@@ -3055,6 +3287,13 @@ def query_stock_basic_catalog(
                 quota_counted=True,
             )
             if _code(rs) != "0":
+                if transport is None:
+                    from stock_a.sources.baostock import session_pool
+
+                    if session_pool.is_transient_session_error(
+                        _code(rs), _error_message(rs)
+                    ):
+                        session_pool.invalidate_persistent_session()
                 return {
                     "status": "QUERY_FAILED",
                     "complete": False,
@@ -3101,11 +3340,18 @@ def query_stock_basic_catalog(
                 "sdk_version": sdk_version,
                 "reason": err_reason,
             }
+        except Exception:
+            if transport is None:
+                from stock_a.sources.baostock import session_pool
+
+                session_pool.invalidate_persistent_session()
+            raise
         finally:
-            try:
-                _invoke_sdk_call(request_sdk_call, sdk.logout, quota_counted=False)
-            except Exception:  # noqa: BLE001
-                pass
+            if not use_real_sdk:
+                try:
+                    _invoke_sdk_call(request_sdk_call, sdk.logout, quota_counted=False)
+                except Exception:  # noqa: BLE001
+                    pass
 
     return _run_with_baostock_guard(
         config=config,
@@ -3186,23 +3432,152 @@ def query_session_directory_rows(
         sdk, sdk_version = _load_sdk(transport)
         if transport is None and sdk_version != _PINNED_SDK_VERSION:
             raise ContractError(f"UNSUPPORTED_BAOSTOCK_SDK:{sdk_version}")
-        _set_sdk_socket_timeout(
-            float(timeout_seconds), injected_transport=transport is not None
-        )
-        login_res = _invoke_sdk_call(request_sdk_call, sdk.login, quota_counted=False)
-        if _code(login_res) != "0":
-            return {
-                "status": "LOGIN_FAILED",
-                "complete": False,
-                "query_calls": 0,
-                "rows_by_session": {d: cached_by_day[d]["rows"] for d in cached_by_day},
-                "reason": _error_message(login_res),
-            }
         rows_by_session: dict[str, list[dict[str, str]]] = {
             d: cached_by_day[d]["rows"] for d in cached_by_day
         }
+        parallel_workers = 1
+        use_real_sdk = False
+        if transport is None:
+            from stock_a.sources.baostock import session_pool
+
+            use_real_sdk = session_pool.is_real_baostock_module(sdk)
+            if use_real_sdk and len(miss_dates) > 1:
+                parallel_workers = session_pool.resolve_baostock_parallel_workers(
+                    config
+                )
+        if use_real_sdk and parallel_workers > 1 and len(miss_dates) > 1:
+            from concurrent.futures import as_completed
+            from stock_a.sources.baostock import session_pool
+
+            verify_lock = getattr(request_sdk_call, "_verify_lock_alive", None)
+            account_ext = getattr(request_sdk_call, "_account_external_calls", None)
+            if callable(verify_lock):
+                verify_lock()
+            chunks = session_pool.partition_items_round_robin(
+                tuple(miss_dates), parallel_workers
+            )
+            pool = session_pool.get_baostock_worker_pool(parallel_workers)
+            futures = {
+                pool.submit(
+                    session_pool.worker_fetch_session_directory_chunk,
+                    session_dates=chunk,
+                    timeout_seconds=float(timeout_seconds),
+                    max_rows_per_day=max_rows_per_day,
+                ): chunk
+                for chunk in chunks
+            }
+            calls = 0
+            failed_status: str | None = None
+            failed_reason: str | None = None
+            try:
+                for fut in as_completed(futures):
+                    chunk = futures[fut]
+                    if callable(verify_lock):
+                        verify_lock()
+                    try:
+                        part = fut.result()
+                    except Exception as error:  # noqa: BLE001
+                        calls += len(chunk)
+                        if callable(account_ext):
+                            account_ext(len(chunk), len(chunk), 1)
+                        if failed_status is None:
+                            failed_status = "QUERY_FAILED"
+                            failed_reason = type(error).__name__
+                        continue
+                    p_calls = int(part.get("query_calls") or 0)
+                    p_failed = int(part.get("failed_calls") or 0)
+                    p_sess_fail = int(part.get("session_failures") or 0)
+                    calls += p_calls
+                    if callable(account_ext):
+                        account_ext(p_calls, p_failed, p_sess_fail)
+                    for day_text, item in (part.get("sessions") or {}).items():
+                        rows = item["rows"]
+                        valid_rows = rows_valid is None or rows_valid(day_text, rows)
+                        if config is not None and valid_rows:
+                            local_cache.write_baostock_all_stock_cache(
+                                config,
+                                session_date=day_text,
+                                response_fields=item["fields"],
+                                rows=rows,
+                                request_started_at=item["request_started_at"],
+                                request_completed_at=item["request_completed_at"],
+                                sdk_version=sdk_version,
+                            )
+                        rows_by_session[day_text] = rows
+                        if on_session_received is not None and valid_rows:
+                            on_session_received(day_text, False)
+                    if (
+                        part.get("status") != "RESPONSE_RECEIVED"
+                        and failed_status is None
+                    ):
+                        failed_status = str(part.get("status") or "QUERY_FAILED")
+                        failed_reason = str(part.get("reason") or "")
+            except Exception:
+                for pending_fut in futures:
+                    pending_fut.cancel()
+                raise
+            if failed_status is not None or any(
+                d not in rows_by_session for d in session_dates
+            ):
+                return {
+                    "status": failed_status or "RESPONSE_INCOMPLETE",
+                    "complete": False,
+                    "query_calls": calls,
+                    "rows_by_session": rows_by_session,
+                    "reason": failed_reason,
+                }
+            ordered_rows = {d: rows_by_session[d] for d in session_dates}
+            return {
+                "status": "RESPONSE_RECEIVED",
+                "complete": True,
+                "query_calls": calls,
+                "request_started_at": started_at,
+                "request_completed_at": _timestamp(),
+                "rows_by_session": ordered_rows,
+                "reason": None,
+                "cache_hits": len(cached_by_day),
+                "cache_misses": len(miss_dates),
+            }
+
+        use_real_sdk = False
+        if transport is None:
+            from stock_a.sources.baostock import session_pool
+
+            use_real_sdk = session_pool.is_real_baostock_module(sdk)
+        if use_real_sdk:
+            from stock_a.sources.baostock import session_pool
+
+            login_code, login_msg, _, _ = session_pool.ensure_persistent_login(
+                sdk,
+                sdk_version=sdk_version,
+                timeout_seconds=float(timeout_seconds),
+                invoke_login=lambda fn: _invoke_sdk_call(
+                    request_sdk_call, fn, quota_counted=False
+                ),
+            )
+            if login_code != "0":
+                return {
+                    "status": "LOGIN_FAILED",
+                    "complete": False,
+                    "query_calls": 0,
+                    "rows_by_session": rows_by_session,
+                    "reason": login_msg,
+                }
+        else:
+            _set_sdk_socket_timeout(float(timeout_seconds), injected_transport=True)
+            login_res = _invoke_sdk_call(
+                request_sdk_call, sdk.login, quota_counted=False
+            )
+            if _code(login_res) != "0":
+                return {
+                    "status": "LOGIN_FAILED",
+                    "complete": False,
+                    "query_calls": 0,
+                    "rows_by_session": rows_by_session,
+                    "reason": _error_message(login_res),
+                }
         calls = 0
-        page_receive_failed = False
+        close_broken_socket = False
         try:
             # 登录会创建新连接，分页读取必须使用登录后的连接超时。
             _set_sdk_socket_timeout(
@@ -3224,12 +3599,31 @@ def query_session_directory_rows(
                 )
                 calls += 1
                 if _code(rs) != "0":
+                    err_msg = _error_message(rs)
+                    err_low = str(err_msg or "").lower()
+                    close_broken_socket = any(
+                        token in err_low
+                        for token in (
+                            "网络接收错误",
+                            "网络",
+                            "timeout",
+                            "timed out",
+                            "connection",
+                            "reset",
+                            "broken pipe",
+                            "eof",
+                        )
+                    )
+                    if close_broken_socket and transport is None:
+                        from stock_a.sources.baostock import session_pool
+
+                        session_pool.invalidate_persistent_session()
                     return {
                         "status": "QUERY_FAILED",
                         "complete": False,
                         "query_calls": calls,
                         "rows_by_session": rows_by_session,
-                        "reason": _error_message(rs),
+                        "reason": err_msg,
                     }
                 fields, rows, complete, err_reason = _collect_sdk_rows(
                     rs,
@@ -3238,7 +3632,11 @@ def query_session_directory_rows(
                     sdk_page_size=sdk_page_size,
                 )
                 if not complete:
-                    page_receive_failed = err_reason == "SDK_NEXT_PAGE_NOT_RECEIVED"
+                    close_broken_socket = err_reason == "SDK_NEXT_PAGE_NOT_RECEIVED"
+                    if close_broken_socket and transport is None:
+                        from stock_a.sources.baostock import session_pool
+
+                        session_pool.invalidate_persistent_session()
                     return {
                         "status": "RESPONSE_INCOMPLETE",
                         "complete": False,
@@ -3273,11 +3671,21 @@ def query_session_directory_rows(
                 "cache_hits": len(cached_by_day),
                 "cache_misses": len(miss_dates),
             }
+        except Exception:
+            if transport is None:
+                from stock_a.sources.baostock import session_pool
+
+                session_pool.invalidate_persistent_session()
+            raise
         finally:
-            if page_receive_failed and transport is None:
-                # 分页响应未读完时，退出请求可能与残留响应串帧，直接断开坏连接。
-                _close_sdk_socket(injected_transport=False)
-            else:
+            if close_broken_socket and transport is None:
+                if use_real_sdk:
+                    from stock_a.sources.baostock import session_pool
+
+                    session_pool.invalidate_persistent_session()
+                else:
+                    _close_sdk_socket(injected_transport=False)
+            elif not use_real_sdk:
                 try:
                     _invoke_sdk_call(request_sdk_call, sdk.logout, quota_counted=False)
                 except Exception:  # noqa: BLE001
@@ -3383,23 +3791,153 @@ def query_index_daily_range(
         sdk, sdk_version = _load_sdk(transport)
         if transport is None and sdk_version != _PINNED_SDK_VERSION:
             raise ContractError(f"UNSUPPORTED_BAOSTOCK_SDK:{sdk_version}")
-        _set_sdk_socket_timeout(
-            float(timeout_seconds), injected_transport=transport is not None
-        )
-        login_res = _invoke_sdk_call(request_sdk_call, sdk.login, quota_counted=False)
-        if _code(login_res) != "0":
-            return {
-                "status": "LOGIN_FAILED",
-                "complete": False,
-                "query_calls": 0,
-                "rows_by_symbol": {
-                    sym: cached_by_sym[sym]["rows"] for sym in cached_by_sym
-                },
-                "reason": _error_message(login_res),
-            }
         rows_by_symbol: dict[str, list[dict[str, str]]] = {
             sym: cached_by_sym[sym]["rows"] for sym in cached_by_sym
         }
+        parallel_workers = 1
+        use_real_sdk = False
+        if transport is None:
+            from stock_a.sources.baostock import session_pool
+
+            use_real_sdk = session_pool.is_real_baostock_module(sdk)
+            if use_real_sdk and len(miss_symbols) > 1:
+                parallel_workers = session_pool.resolve_baostock_parallel_workers(
+                    config
+                )
+        if use_real_sdk and parallel_workers > 1 and len(miss_symbols) > 1:
+            from concurrent.futures import as_completed
+            from stock_a.sources.baostock import session_pool
+
+            verify_lock = getattr(request_sdk_call, "_verify_lock_alive", None)
+            account_ext = getattr(request_sdk_call, "_account_external_calls", None)
+            if callable(verify_lock):
+                verify_lock()
+            chunks = session_pool.partition_items_round_robin(
+                tuple(miss_symbols), parallel_workers
+            )
+            pool = session_pool.get_baostock_worker_pool(parallel_workers)
+            futures = {
+                pool.submit(
+                    session_pool.worker_fetch_index_daily_chunk,
+                    symbols=chunk,
+                    start_date=start_date,
+                    end_date=end_date,
+                    timeout_seconds=float(timeout_seconds),
+                    max_rows_per_symbol=max_rows_per_symbol,
+                ): chunk
+                for chunk in chunks
+            }
+            calls = 0
+            failed_status: str | None = None
+            failed_reason: str | None = None
+            try:
+                for fut in as_completed(futures):
+                    chunk = futures[fut]
+                    if callable(verify_lock):
+                        verify_lock()
+                    try:
+                        part = fut.result()
+                    except Exception as error:  # noqa: BLE001
+                        calls += len(chunk)
+                        if callable(account_ext):
+                            account_ext(len(chunk), len(chunk), 1)
+                        if failed_status is None:
+                            failed_status = "QUERY_FAILED"
+                            failed_reason = type(error).__name__
+                        continue
+                    p_calls = int(part.get("query_calls") or 0)
+                    p_failed = int(part.get("failed_calls") or 0)
+                    p_sess_fail = int(part.get("session_failures") or 0)
+                    calls += p_calls
+                    if callable(account_ext):
+                        account_ext(p_calls, p_failed, p_sess_fail)
+                    for sym, item in (part.get("by_symbol") or {}).items():
+                        rows = item["rows"]
+                        if config is not None:
+                            local_cache.write_baostock_index_daily_cache(
+                                config,
+                                symbol=sym,
+                                start_date=start_date,
+                                end_date=end_date,
+                                query_fields=_INDEX_DAILY_FIELDS,
+                                response_fields=item["fields"],
+                                rows=rows,
+                                request_started_at=item["request_started_at"],
+                                request_completed_at=item["request_completed_at"],
+                                sdk_version=sdk_version,
+                                expected_sessions=normalized_expected_sessions,
+                            )
+                        rows_by_symbol[sym] = rows
+                    if (
+                        part.get("status") != "RESPONSE_RECEIVED"
+                        and failed_status is None
+                    ):
+                        failed_status = str(part.get("status") or "QUERY_FAILED")
+                        failed_reason = str(part.get("reason") or "")
+            except Exception:
+                for pending_fut in futures:
+                    pending_fut.cancel()
+                raise
+            if failed_status is not None or any(
+                sym not in rows_by_symbol for sym in symbols
+            ):
+                return {
+                    "status": failed_status or "RESPONSE_INCOMPLETE",
+                    "complete": False,
+                    "query_calls": calls,
+                    "rows_by_symbol": rows_by_symbol,
+                    "reason": failed_reason,
+                }
+            ordered_rows = {sym: rows_by_symbol[sym] for sym in symbols}
+            return {
+                "status": "RESPONSE_RECEIVED",
+                "complete": True,
+                "query_calls": calls,
+                "request_started_at": started_at,
+                "request_completed_at": _timestamp(),
+                "rows_by_symbol": ordered_rows,
+                "reason": None,
+                "cache_hits": len(cached_by_sym),
+                "cache_misses": len(miss_symbols),
+            }
+
+        use_real_sdk = False
+        if transport is None:
+            from stock_a.sources.baostock import session_pool
+
+            use_real_sdk = session_pool.is_real_baostock_module(sdk)
+        if use_real_sdk:
+            from stock_a.sources.baostock import session_pool
+
+            login_code, login_msg, _, _ = session_pool.ensure_persistent_login(
+                sdk,
+                sdk_version=sdk_version,
+                timeout_seconds=float(timeout_seconds),
+                invoke_login=lambda fn: _invoke_sdk_call(
+                    request_sdk_call, fn, quota_counted=False
+                ),
+            )
+            if login_code != "0":
+                return {
+                    "status": "LOGIN_FAILED",
+                    "complete": False,
+                    "query_calls": 0,
+                    "rows_by_symbol": rows_by_symbol,
+                    "reason": login_msg,
+                }
+        else:
+            _set_sdk_socket_timeout(float(timeout_seconds), injected_transport=True)
+            login_res = _invoke_sdk_call(
+                request_sdk_call, sdk.login, quota_counted=False
+            )
+            if _code(login_res) != "0":
+                return {
+                    "status": "LOGIN_FAILED",
+                    "complete": False,
+                    "query_calls": 0,
+                    "rows_by_symbol": rows_by_symbol,
+                    "reason": _error_message(login_res),
+                }
         calls = 0
         try:
             for sym in miss_symbols:
@@ -3419,6 +3957,13 @@ def query_index_daily_range(
                 )
                 calls += 1
                 if _code(rs) != "0":
+                    if transport is None:
+                        from stock_a.sources.baostock import session_pool
+
+                        if session_pool.is_transient_session_error(
+                            _code(rs), _error_message(rs)
+                        ):
+                            session_pool.invalidate_persistent_session()
                     return {
                         "status": "QUERY_FAILED",
                         "complete": False,
@@ -3475,11 +4020,18 @@ def query_index_daily_range(
                 "cache_hits": len(cached_by_sym),
                 "cache_misses": len(miss_symbols),
             }
+        except Exception:
+            if transport is None:
+                from stock_a.sources.baostock import session_pool
+
+                session_pool.invalidate_persistent_session()
+            raise
         finally:
-            try:
-                _invoke_sdk_call(request_sdk_call, sdk.logout, quota_counted=False)
-            except Exception:  # noqa: BLE001
-                pass
+            if not use_real_sdk:
+                try:
+                    _invoke_sdk_call(request_sdk_call, sdk.logout, quota_counted=False)
+                except Exception:  # noqa: BLE001
+                    pass
 
     return _run_with_baostock_guard(
         config=config,

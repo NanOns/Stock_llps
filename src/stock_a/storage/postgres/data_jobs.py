@@ -765,316 +765,240 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
         cursor,
         _scope,
     ):
+        cursor.execute("SET LOCAL work_mem = '64MB'")
+        cursor.execute("SET LOCAL enable_mergejoin = off")
         cursor.execute(
-            """WITH valid_captures AS (
-                   SELECT c.capture_id,
-                          (c.price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[])
-                              AS has_raw,
-                          (c.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[])
-                              AS has_qfq
-                     FROM stock.source_captures c
-                    WHERE c.provider='BAOSTOCK' AND c.range_end_session<=%s
-               ), req_base AS (
-                   SELECT r.capture_id,
-                          r.adjustment_flag,
-                          upper(r.source_code) AS upper_source_code,
-                          r.eligible_start_session,
-                          r.eligible_end_session,
-                          (
-                              r.request_status IN ('COMPLETED','NO_DATA')
-                              AND (r.request_status='NO_DATA'
-                                   OR r.completed_through_session>=r.range_end_session)
-                          ) AS req_ok,
-                          r.response_row_count
-                     FROM stock.source_capture_requests r
-                     JOIN valid_captures vc ON vc.capture_id=r.capture_id
-                    WHERE r.range_end_session<=%s
-                      AND (
-                          (r.adjustment_flag='3' AND vc.has_raw)
-                          OR (r.adjustment_flag='2' AND vc.has_qfq)
-                      )
-               ), req_raw AS (
-                   SELECT capture_id,
-                          upper_source_code,
-                          range_agg(
-                              daterange(
-                                  eligible_start_session,
-                                  eligible_end_session,
-                                  '[]'
-                              )
-                          ) FILTER (
-                              WHERE eligible_start_session IS NOT NULL
-                                AND eligible_end_session IS NOT NULL
-                                AND eligible_start_session<=eligible_end_session
-                          ) AS all_span,
-                          range_agg(
-                              daterange(
-                                  eligible_start_session,
-                                  eligible_end_session,
-                                  '[]'
-                              )
-                          ) FILTER (
-                              WHERE eligible_start_session IS NOT NULL
-                                AND eligible_end_session IS NOT NULL
-                                AND eligible_start_session<=eligible_end_session
-                                AND req_ok
-                          ) AS ok_span,
-                          range_agg(
-                              daterange(
-                                  eligible_start_session,
-                                  eligible_end_session,
-                                  '[]'
-                              )
-                          ) FILTER (
-                              WHERE eligible_start_session IS NOT NULL
-                                AND eligible_end_session IS NOT NULL
-                                AND eligible_start_session<=eligible_end_session
-                                AND NOT coalesce(req_ok,FALSE)
-                          ) AS bad_span,
-                          coalesce(sum(response_row_count),0)::bigint
-                              AS response_row_count
-                     FROM req_base
-                    WHERE adjustment_flag='3'
-                    GROUP BY capture_id,upper_source_code
-               ), req_qfq AS (
-                   SELECT capture_id,
-                          upper_source_code,
-                          range_agg(
-                              daterange(
-                                  eligible_start_session,
-                                  eligible_end_session,
-                                  '[]'
-                              )
-                          ) FILTER (
-                              WHERE eligible_start_session IS NOT NULL
-                                AND eligible_end_session IS NOT NULL
-                                AND eligible_start_session<=eligible_end_session
-                          ) AS all_span,
-                          range_agg(
-                              daterange(
-                                  eligible_start_session,
-                                  eligible_end_session,
-                                  '[]'
-                              )
-                          ) FILTER (
-                              WHERE eligible_start_session IS NOT NULL
-                                AND eligible_end_session IS NOT NULL
-                                AND eligible_start_session<=eligible_end_session
-                                AND req_ok
-                          ) AS ok_span,
-                          range_agg(
-                              daterange(
-                                  eligible_start_session,
-                                  eligible_end_session,
-                                  '[]'
-                              )
-                          ) FILTER (
-                              WHERE eligible_start_session IS NOT NULL
-                                AND eligible_end_session IS NOT NULL
-                                AND eligible_start_session<=eligible_end_session
-                                AND NOT coalesce(req_ok,FALSE)
-                          ) AS bad_span,
-                          coalesce(sum(response_row_count),0)::bigint
-                              AS response_row_count
-                     FROM req_base
-                    WHERE adjustment_flag='2'
-                    GROUP BY capture_id,upper_source_code
-               ), daily_agg AS (
-                   SELECT d.session_date,
-                          CASE WHEN cr.capture_id IS NOT NULL
-                               THEN d.raw_source_capture_id END AS raw_capture_id,
-                          CASE WHEN cq.capture_id IS NOT NULL
-                               THEN d.qfq_source_capture_id END AS qfq_capture_id,
-                          count(*) FILTER (WHERE cr.capture_id IS NOT NULL)::bigint
-                              AS raw_rows,
-                          count(*) FILTER (
-                              WHERE cr.capture_id IS NOT NULL
-                                AND d.price_quality IS NOT NULL
-                          )::bigint AS raw_qual,
-                          count(*) FILTER (
-                              WHERE cr.capture_id IS NOT NULL
-                                AND d.price_quality='OBSERVED'
-                          )::bigint AS raw_obs,
-                          bool_and(
-                              rr.ok_span IS NOT NULL
-                              AND rr.ok_span @> d.session_date
-                              AND (
-                                  rr.bad_span IS NULL
-                                  OR NOT (rr.bad_span @> d.session_date)
-                              )
+            """SELECT d.session_date,
+                      CASE WHEN cr.capture_id IS NOT NULL
+                           THEN d.raw_source_capture_id END AS raw_capture_id,
+                      CASE WHEN cq.capture_id IS NOT NULL
+                           THEN d.qfq_source_capture_id END AS qfq_capture_id,
+                      count(*) FILTER (WHERE cr.capture_id IS NOT NULL)::bigint
+                          AS raw_rows,
+                      count(*) FILTER (
+                          WHERE cr.capture_id IS NOT NULL
+                            AND d.price_quality IS NOT NULL
+                      )::bigint AS raw_qual,
+                      count(*) FILTER (
+                          WHERE cr.capture_id IS NOT NULL
+                            AND d.price_quality='OBSERVED'
+                      )::bigint AS raw_obs,
+                      bool_and(
+                          rr.capture_id IS NOT NULL
+                          AND rr.request_status IN ('COMPLETED','NO_DATA')
+                          AND (
+                              rr.request_status='NO_DATA'
+                              OR rr.completed_through_session>=rr.range_end_session
+                          )
+                          AND rr.eligible_start_session IS NOT NULL
+                          AND rr.eligible_end_session IS NOT NULL
+                          AND d.session_date BETWEEN rr.eligible_start_session
+                                                 AND rr.eligible_end_session
+                      ) FILTER (
+                          WHERE cr.capture_id IS NOT NULL
+                      ) AS raw_req_ok,
+                      coalesce(
+                          sum(
+                              CASE WHEN rr.eligible_start_session IS NOT NULL
+                                    AND rr.eligible_end_session IS NOT NULL
+                                    AND d.session_date
+                                        BETWEEN rr.eligible_start_session
+                                            AND rr.eligible_end_session
+                                   THEN rr.response_row_count
+                                   ELSE 0 END
                           ) FILTER (
                               WHERE cr.capture_id IS NOT NULL
-                          ) AS raw_req_ok,
-                          coalesce(
-                              sum(
-                                  CASE WHEN rr.all_span IS NOT NULL
-                                        AND rr.all_span @> d.session_date
-                                       THEN rr.response_row_count
-                                       ELSE 0 END
-                              ) FILTER (
-                                  WHERE cr.capture_id IS NOT NULL
-                              ),
-                              0
-                          )::bigint AS raw_resp_rows,
-                          count(*) FILTER (WHERE cq.capture_id IS NOT NULL)::bigint
-                              AS qfq_rows,
-                          count(*) FILTER (
-                              WHERE cq.capture_id IS NOT NULL
-                                AND d.qfq_price_quality IS NOT NULL
-                          )::bigint AS qfq_qual,
-                          count(*) FILTER (
-                              WHERE cq.capture_id IS NOT NULL
-                                AND d.qfq_price_quality='OBSERVED'
-                          )::bigint AS qfq_obs,
-                          bool_and(
-                              rq.ok_span IS NOT NULL
-                              AND rq.ok_span @> d.session_date
-                              AND (
-                                  rq.bad_span IS NULL
-                                  OR NOT (rq.bad_span @> d.session_date)
-                              )
+                          ),
+                          0
+                      )::bigint AS raw_resp_rows,
+                      count(*) FILTER (WHERE cq.capture_id IS NOT NULL)::bigint
+                          AS qfq_rows,
+                      count(*) FILTER (
+                          WHERE cq.capture_id IS NOT NULL
+                            AND d.qfq_price_quality IS NOT NULL
+                      )::bigint AS qfq_qual,
+                      count(*) FILTER (
+                          WHERE cq.capture_id IS NOT NULL
+                            AND d.qfq_price_quality='OBSERVED'
+                      )::bigint AS qfq_obs,
+                      bool_and(
+                          rq.capture_id IS NOT NULL
+                          AND rq.request_status IN ('COMPLETED','NO_DATA')
+                          AND (
+                              rq.request_status='NO_DATA'
+                              OR rq.completed_through_session>=rq.range_end_session
+                          )
+                          AND rq.eligible_start_session IS NOT NULL
+                          AND rq.eligible_end_session IS NOT NULL
+                          AND d.session_date BETWEEN rq.eligible_start_session
+                                                 AND rq.eligible_end_session
+                      ) FILTER (
+                          WHERE cq.capture_id IS NOT NULL
+                      ) AS qfq_req_ok,
+                      coalesce(
+                          sum(
+                              CASE WHEN rq.eligible_start_session IS NOT NULL
+                                    AND rq.eligible_end_session IS NOT NULL
+                                    AND d.session_date
+                                        BETWEEN rq.eligible_start_session
+                                            AND rq.eligible_end_session
+                                   THEN rq.response_row_count
+                                   ELSE 0 END
                           ) FILTER (
                               WHERE cq.capture_id IS NOT NULL
-                          ) AS qfq_req_ok,
-                          coalesce(
-                              sum(
-                                  CASE WHEN rq.all_span IS NOT NULL
-                                        AND rq.all_span @> d.session_date
-                                       THEN rq.response_row_count
-                                       ELSE 0 END
-                              ) FILTER (
-                                  WHERE cq.capture_id IS NOT NULL
-                              ),
-                              0
-                          )::bigint AS qfq_resp_rows
-                     FROM stock.source_raw_daily d
-                     LEFT JOIN valid_captures cr
-                       ON cr.capture_id=d.raw_source_capture_id AND cr.has_raw
-                     LEFT JOIN valid_captures cq
-                       ON cq.capture_id=d.qfq_source_capture_id AND cq.has_qfq
-                     LEFT JOIN req_raw rr
-                       ON rr.capture_id=d.raw_source_capture_id
-                      AND rr.upper_source_code=upper(d.source_code)
-                     LEFT JOIN req_qfq rq
-                       ON rq.capture_id=d.qfq_source_capture_id
-                      AND rq.upper_source_code=upper(d.source_code)
-                    WHERE d.session_date<=%s
-                      AND (cr.capture_id IS NOT NULL OR cq.capture_id IS NOT NULL)
-                    GROUP BY d.session_date,
-                             CASE WHEN cr.capture_id IS NOT NULL
-                                  THEN d.raw_source_capture_id END,
-                             CASE WHEN cq.capture_id IS NOT NULL
-                                  THEN d.qfq_source_capture_id END
-               ), coord_buckets AS (
-                   SELECT session_date,
-                          'RAW_UNADJUSTED'::text AS coordinate,
-                          raw_capture_id AS capture_id,
-                          raw_rows AS row_count,
-                          raw_qual AS quality_row_count,
-                          raw_obs AS observed_value_row_count,
-                          raw_req_ok AS req_ok,
-                          raw_resp_rows AS capture_request_response_row_count
-                     FROM daily_agg
-                    WHERE raw_rows>0
-                   UNION ALL
-                   SELECT session_date,
-                          'FORWARD_ADJUSTED'::text AS coordinate,
-                          qfq_capture_id AS capture_id,
-                          qfq_rows AS row_count,
-                          qfq_qual AS quality_row_count,
-                          qfq_obs AS observed_value_row_count,
-                          qfq_req_ok AS req_ok,
-                          qfq_resp_rows AS capture_request_response_row_count
-                     FROM daily_agg
-                    WHERE qfq_rows>0
-               ), fact_counts AS (
-                   SELECT b.session_date,b.coordinate,
-                          array_agg(DISTINCT b.capture_id ORDER BY b.capture_id)
-                              AS source_capture_ids,
-                          (array_agg(b.capture_id ORDER BY b.row_count DESC, b.capture_id ASC))[1]
-                              AS primary_capture_id,
-                          count(DISTINCT b.capture_id)::bigint AS capture_count,
-                          sum(b.row_count)::bigint AS row_count,
-                          sum(b.row_count)::bigint AS symbol_count,
-                          sum(b.quality_row_count)::bigint AS quality_row_count,
-                          sum(b.observed_value_row_count)::bigint
-                              AS observed_value_row_count,
-                          coalesce(bool_and(b.req_ok),FALSE) AS requests_complete,
-                          coalesce(sum(b.capture_request_response_row_count),0)::bigint
-                              AS capture_request_response_row_count
-                     FROM coord_buckets b
-                    GROUP BY b.session_date,b.coordinate
-               ), single_cap_intervals AS (
-                   SELECT capture_id,
-                          adjustment_flag,
-                          lower(span_range) AS start_s,
-                          (upper(span_range) - 1) AS end_s,
-                          count(*)::bigint AS code_cnt
-                     FROM (
-                         SELECT capture_id,
-                                adjustment_flag,
-                                upper_source_code,
-                                unnest(
-                                    range_agg(
-                                        daterange(
-                                            eligible_start_session,
-                                            eligible_end_session,
-                                            '[]'
-                                        )
-                                    )
-                                ) AS span_range
-                           FROM req_base
-                          WHERE eligible_start_session IS NOT NULL
-                            AND eligible_end_session IS NOT NULL
-                            AND eligible_start_session<=eligible_end_session
-                          GROUP BY capture_id,adjustment_flag,upper_source_code
-                     ) merged
-                    GROUP BY capture_id,adjustment_flag,
-                             lower(span_range),(upper(span_range) - 1)
-               ), expected_single AS (
-                   SELECT f.session_date,f.coordinate,
-                          coalesce(sum(ic.code_cnt),0)::bigint
-                              AS expected_symbol_count
-                     FROM fact_counts f
-                     JOIN single_cap_intervals ic
-                       ON f.capture_count=1
-                      AND ic.capture_id=f.source_capture_ids[1]
-                      AND ic.adjustment_flag=CASE f.coordinate
-                          WHEN 'RAW_UNADJUSTED' THEN '3' ELSE '2' END
-                      AND f.session_date BETWEEN ic.start_s AND ic.end_s
-                    GROUP BY f.session_date,f.coordinate
-               ), expected_multi AS (
-                   SELECT f.session_date,f.coordinate,
-                          count(DISTINCT r.upper_source_code)::bigint
-                              AS expected_symbol_count
-                     FROM fact_counts f
-                     JOIN req_base r
-                       ON f.capture_count>1
-                      AND r.capture_id=ANY(f.source_capture_ids)
-                      AND r.adjustment_flag=CASE f.coordinate
-                          WHEN 'RAW_UNADJUSTED' THEN '3' ELSE '2' END
-                      AND f.session_date BETWEEN r.eligible_start_session
-                                             AND r.eligible_end_session
-                    GROUP BY f.session_date,f.coordinate
-               ), expected AS (
-                   SELECT session_date,coordinate,expected_symbol_count
-                     FROM expected_single
-                   UNION ALL
-                   SELECT session_date,coordinate,expected_symbol_count
-                     FROM expected_multi
-               )
-                SELECT f.session_date,f.coordinate,f.source_capture_ids,
-                       f.primary_capture_id,
-                       f.capture_count,f.requests_complete,
-                       coalesce(e.expected_symbol_count,0),
-                       f.capture_request_response_row_count,f.row_count,
-                       f.symbol_count,f.quality_row_count,f.observed_value_row_count
-                  FROM fact_counts f
-                  LEFT JOIN expected e USING (session_date,coordinate)
-                 ORDER BY f.session_date,f.coordinate""",
-            (cutoff, cutoff, cutoff),
+                          ),
+                          0
+                      )::bigint AS qfq_resp_rows
+                 FROM stock.source_raw_daily d
+                 LEFT JOIN stock.source_captures cr
+                   ON cr.capture_id=d.raw_source_capture_id
+                  AND cr.provider='BAOSTOCK'
+                  AND cr.range_end_session<=%s
+                  AND cr.price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[]
+                 LEFT JOIN stock.source_captures cq
+                   ON cq.capture_id=d.qfq_source_capture_id
+                  AND cq.provider='BAOSTOCK'
+                  AND cq.range_end_session<=%s
+                  AND cq.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]
+                 LEFT JOIN stock.source_capture_requests rr
+                   ON rr.capture_id=d.raw_source_capture_id
+                  AND rr.adjustment_flag='3'
+                  AND rr.source_code=d.source_code
+                  AND rr.range_end_session<=%s
+                 LEFT JOIN stock.source_capture_requests rq
+                   ON rq.capture_id=d.qfq_source_capture_id
+                  AND rq.adjustment_flag='2'
+                  AND rq.source_code=d.source_code
+                  AND rq.range_end_session<=%s
+                WHERE d.session_date<=%s
+                  AND (cr.capture_id IS NOT NULL OR cq.capture_id IS NOT NULL)
+                GROUP BY 1,2,3""",
+            (cutoff, cutoff, cutoff, cutoff, cutoff),
         )
-        coverage_rows = cursor.fetchall()
+        daily_bucket_rows = cursor.fetchall()
+        cursor.execute(
+            """SELECT r.capture_id,r.adjustment_flag,r.source_code,
+                      r.eligible_start_session,r.eligible_end_session
+                 FROM stock.source_capture_requests r
+                 JOIN stock.source_captures c ON c.capture_id=r.capture_id
+                WHERE c.provider='BAOSTOCK'
+                  AND c.range_end_session<=%s
+                  AND r.range_end_session<=%s
+                  AND r.eligible_start_session IS NOT NULL
+                  AND r.eligible_end_session IS NOT NULL
+                  AND r.eligible_start_session<=r.eligible_end_session
+                  AND (
+                      (r.adjustment_flag='3'
+                       AND c.price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[])
+                      OR (r.adjustment_flag='2'
+                          AND c.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[])
+                  )""",
+            (cutoff, cutoff),
+        )
+        request_span_rows = cursor.fetchall()
+
+        bucket_map: dict[tuple[date, str], dict[str, Any]] = {}
+        for (
+            sess,
+            raw_cid,
+            qfq_cid,
+            raw_rows,
+            raw_qual,
+            raw_obs,
+            raw_req_ok,
+            raw_resp,
+            qfq_rows,
+            qfq_qual,
+            qfq_obs,
+            qfq_req_ok,
+            qfq_resp,
+        ) in daily_bucket_rows:
+            for coord, cid, rc, qc, oc, ok, resp in (
+                (
+                    "RAW_UNADJUSTED",
+                    raw_cid,
+                    raw_rows,
+                    raw_qual,
+                    raw_obs,
+                    raw_req_ok,
+                    raw_resp,
+                ),
+                (
+                    "FORWARD_ADJUSTED",
+                    qfq_cid,
+                    qfq_rows,
+                    qfq_qual,
+                    qfq_obs,
+                    qfq_req_ok,
+                    qfq_resp,
+                ),
+            ):
+                if not rc or cid is None:
+                    continue
+                entry = bucket_map.setdefault(
+                    (sess, coord),
+                    {
+                        "cap_rows": {},
+                        "row_count": 0,
+                        "quality_row_count": 0,
+                        "observed_value_row_count": 0,
+                        "requests_complete": True,
+                        "resp_rows": 0,
+                    },
+                )
+                cid_int = int(cid)
+                entry["cap_rows"][cid_int] = entry["cap_rows"].get(cid_int, 0) + int(rc)
+                entry["row_count"] += int(rc)
+                entry["quality_row_count"] += int(qc)
+                entry["observed_value_row_count"] += int(oc)
+                entry["requests_complete"] = entry["requests_complete"] and bool(ok)
+                entry["resp_rows"] += int(resp)
+
+        spans_by_cap_flag: dict[tuple[int, str], list[tuple[str, date, date]]] = {}
+        intervals_by_cap_flag: dict[tuple[int, str], dict[tuple[date, date], int]] = {}
+        for cid, flag, code, start_s, end_s in request_span_rows:
+            key = (int(cid), str(flag))
+            spans_by_cap_flag.setdefault(key, []).append((str(code), start_s, end_s))
+            iv = intervals_by_cap_flag.setdefault(key, {})
+            iv[(start_s, end_s)] = iv.get((start_s, end_s), 0) + 1
+
+        coverage_rows: list[tuple[Any, ...]] = []
+        for (sess, coord), entry in sorted(bucket_map.items()):
+            cap_rows = entry["cap_rows"]
+            capture_ids = sorted(cap_rows)
+            primary_cid = min(capture_ids, key=lambda c: (-cap_rows[c], c))
+            flag = "3" if coord == "RAW_UNADJUSTED" else "2"
+            if len(capture_ids) == 1:
+                expected_cnt = sum(
+                    cnt
+                    for (s_start, s_end), cnt in intervals_by_cap_flag.get(
+                        (capture_ids[0], flag), {}
+                    ).items()
+                    if s_start <= sess <= s_end
+                )
+            else:
+                expected_codes: set[str] = set()
+                for cid in capture_ids:
+                    for code, s_start, s_end in spans_by_cap_flag.get((cid, flag), ()):
+                        if s_start <= sess <= s_end:
+                            expected_codes.add(code)
+                expected_cnt = len(expected_codes)
+            coverage_rows.append(
+                (
+                    sess,
+                    coord,
+                    capture_ids,
+                    primary_cid,
+                    len(capture_ids),
+                    bool(entry["requests_complete"]),
+                    int(expected_cnt),
+                    int(entry["resp_rows"]),
+                    int(entry["row_count"]),
+                    int(entry["row_count"]),
+                    int(entry["quality_row_count"]),
+                    int(entry["observed_value_row_count"]),
+                )
+            )
         cursor.execute(
             """SELECT target_session,source_capture_id,
                       history_requested_session_count,count(*)::bigint

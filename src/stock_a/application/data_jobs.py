@@ -9259,7 +9259,7 @@ def _prepare_reset_source_inputs(
         eligible_sessions_by_symbol[symbol] = eligible
         board_by_symbol[symbol] = board_identity[1]
         basic_names.append({"code": symbol.lower(), "code_name": display_name.strip()})
-        if sessions[-1] >= ipo_date and (out_date is None or sessions[-1] <= out_date):
+        if sessions[-1] in eligible:
             active_universe_at_target.add(symbol)
     if not universe:
         raise DataJobError(
@@ -10074,7 +10074,7 @@ def _baostock_universe_from_identity(
         window = tuple(
             day
             for day in sessions
-            if day >= ipo_date and (out_date is None or day <= out_date)
+            if day >= ipo_date and (out_date is None or day < out_date)
         )
         if not window:
             continue
@@ -11154,17 +11154,43 @@ def _execute_baostock_universe_stage(
             on_session_received=on_directory_received,
         )
         received_rows.update(dir_res.get("rows_by_session", {}))
-        failed_day, _, reason = str(dir_res.get("reason") or "").partition(":")
-        if (
-            attempt == retry_limit
-            or dir_res.get("status") != "RESPONSE_INCOMPLETE"
-            or reason != "SDK_NEXT_PAGE_NOT_RECEIVED"
-            or failed_day not in pending_days
-            or failed_day in received_rows
+        status = dir_res.get("status")
+        reason_text = str(dir_res.get("reason") or "")
+        failed_day, _, reason = reason_text.partition(":")
+        retryable_incomplete = (
+            status == "RESPONSE_INCOMPLETE"
+            and reason == "SDK_NEXT_PAGE_NOT_RECEIVED"
+            and failed_day in pending_days
+            and failed_day not in received_rows
+        )
+        retryable_network_query = (
+            status == "QUERY_FAILED"
+            and any(
+                token in reason_text.lower()
+                for token in (
+                    "网络接收错误",
+                    "网络",
+                    "timeout",
+                    "timed out",
+                    "connection",
+                    "reset",
+                    "broken pipe",
+                    "eof",
+                )
+            )
+            and len(received_rows) < len(pending_days)
+        )
+        if attempt == retry_limit or not (
+            retryable_incomplete or retryable_network_query
         ):
             break
+        retry_day = (
+            failed_day
+            if retryable_incomplete
+            else next((d for d in pending_days if d not in received_rows), None)
+        )
         publish_directory_progress(
-            retry_attempt=attempt + 1, retry_limit=retry_limit, retry_session=failed_day
+            retry_attempt=attempt + 1, retry_limit=retry_limit, retry_session=retry_day
         )
         if retry_backoff:
             sleep(retry_backoff)
@@ -11833,14 +11859,13 @@ def _execute_baostock_source_stage(
     if roster.get("status") not in {"AVAILABLE", "EMPTY"} and not (
         roster.get("status") == "INCOMPLETE"
         and roster.get("registration_complete") is False
-        and not roster.get("symbols")
     ):
         raise DataJobError(
             "BAOSTOCK_CAPTURE_ROSTER_UNAVAILABLE",
             "无法读取paired capture证券×坐标断点，拒绝重取成功请求。",
             status=409,
         )
-    if roster.get("status") == "AVAILABLE":
+    if roster.get("status") in {"AVAILABLE", "INCOMPLETE"}:
         if (
             roster.get("range_start_session") != sessions[0].isoformat()
             or roster.get("range_end_session") != sessions[-1].isoformat()
