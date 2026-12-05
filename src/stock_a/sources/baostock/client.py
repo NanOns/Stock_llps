@@ -3202,6 +3202,7 @@ def query_session_directory_rows(
             d: cached_by_day[d]["rows"] for d in cached_by_day
         }
         calls = 0
+        page_receive_failed = False
         try:
             # 登录会创建新连接，分页读取必须使用登录后的连接超时。
             _set_sdk_socket_timeout(
@@ -3237,6 +3238,7 @@ def query_session_directory_rows(
                     sdk_page_size=sdk_page_size,
                 )
                 if not complete:
+                    page_receive_failed = err_reason == "SDK_NEXT_PAGE_NOT_RECEIVED"
                     return {
                         "status": "RESPONSE_INCOMPLETE",
                         "complete": False,
@@ -3272,10 +3274,14 @@ def query_session_directory_rows(
                 "cache_misses": len(miss_dates),
             }
         finally:
-            try:
-                _invoke_sdk_call(request_sdk_call, sdk.logout, quota_counted=False)
-            except Exception:  # noqa: BLE001
-                pass
+            if page_receive_failed and transport is None:
+                # 分页响应未读完时，退出请求可能与残留响应串帧，直接断开坏连接。
+                _close_sdk_socket(injected_transport=False)
+            else:
+                try:
+                    _invoke_sdk_call(request_sdk_call, sdk.logout, quota_counted=False)
+                except Exception:  # noqa: BLE001
+                    pass
 
     return _run_with_baostock_guard(
         config=config,

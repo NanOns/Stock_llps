@@ -11123,33 +11123,65 @@ def _execute_baostock_universe_stage(
     def on_directory_received(day: str, from_cache: bool) -> None:
         key = "cache_hit_sessions" if from_cache else "downloaded_sessions"
         publish_directory_progress(
-            **{key: directory_progress[key] + 1}, last_session=day
+            **{key: directory_progress[key] + 1},
+            last_session=day,
+            retry_session=(
+                None
+                if day == directory_progress.get("retry_session")
+                else directory_progress.get("retry_session")
+            ),
         )
 
+    from time import sleep
+
+    budget = config["source_policy"]["baostock_primary"]["request_budget"]
+    retry_limit = budget["max_retry_attempts"]
+    retry_backoff = float(budget["retry_backoff_seconds"])
+    pending_days = tuple(d.isoformat() for d in pending_dir_sessions)
+    received_rows: dict[str, Any] = {}
     publish_directory_progress()
-    dir_res = query_session_directory_rows(
-        session_dates=tuple(d.isoformat() for d in pending_dir_sessions),
-        config=config,
-        transport=transport,
-        enforce_quota=True,
-        bypass_cache=(plan.get("operation") == "RECOMPUTE"),
-        rows_valid=_directory_cache_rows_valid,
-        on_session_received=on_directory_received,
-    )
+    for attempt in range(retry_limit + 1):
+        dir_res = query_session_directory_rows(
+            session_dates=tuple(
+                day for day in pending_days if day not in received_rows
+            ),
+            config=config,
+            transport=transport,
+            enforce_quota=True,
+            timeout_seconds=float(budget["query_timeout_seconds"]),
+            bypass_cache=(plan.get("operation") == "RECOMPUTE"),
+            rows_valid=_directory_cache_rows_valid,
+            on_session_received=on_directory_received,
+        )
+        received_rows.update(dir_res.get("rows_by_session", {}))
+        failed_day, _, reason = str(dir_res.get("reason") or "").partition(":")
+        if (
+            attempt == retry_limit
+            or dir_res.get("status") != "RESPONSE_INCOMPLETE"
+            or reason != "SDK_NEXT_PAGE_NOT_RECEIVED"
+            or failed_day not in pending_days
+            or failed_day in received_rows
+        ):
+            break
+        publish_directory_progress(
+            retry_attempt=attempt + 1, retry_limit=retry_limit, retry_session=failed_day
+        )
+        if retry_backoff:
+            sleep(retry_backoff)
     if not dir_res.get("complete") or dir_res.get("status") != "RESPONSE_RECEIVED":
         raise DataJobError(
             "BAOSTOCK_SESSION_DIRECTORY_FETCH_FAILED",
-            f"BaoStock逐日名录采集未完成: {dir_res.get('status')} ({dir_res.get('reason')})",
+            f"BaoStock逐日名录采集未完成: {dir_res.get('status')} ({dir_res.get('reason')})；"
+            f"已取得 {len(received_rows)}/{len(pending_days)} 日，已重连重试 {attempt} 次。",
             status=502,
         )
     expected_directory_members = _validate_session_directory_response(
-        dir_res.get("rows_by_session"), requested_sessions=pending_dir_sessions
+        received_rows, requested_sessions=pending_dir_sessions
     )
-    publish_directory_progress(step="VERIFY", last_session=None)
+    publish_directory_progress(step="VERIFY", last_session=None, retry_session=None)
     total_dir_rows = 0
-    rows_by_day = dir_res.get("rows_by_session", {})
     for verified_count, sess in enumerate(pending_dir_sessions, start=1):
-        day_rows = rows_by_day.get(sess.isoformat(), ())
+        day_rows = received_rows[sess.isoformat()]
         write_res = persist_baostock_session_directory(
             config,
             source_capture_id=capture_id,

@@ -371,7 +371,10 @@ function describeDirectoryProgress(live) {
   }
   const { downloaded_sessions: downloaded, cache_hit_sessions: cached } =
     progress;
-  return `读取逐日名录 · 已取得 ${formatInt(downloaded + cached)} / ${total} 个交易日（下载 ${formatInt(downloaded)}，缓存 ${formatInt(cached)}）${last}`;
+  const retry = progress.retry_session
+    ? ` · ${progress.retry_session} 分页接收失败，重连重试 ${progress.retry_attempt}/${progress.retry_limit}`
+    : "";
+  return `读取逐日名录 · 已取得 ${formatInt(downloaded + cached)} / ${total} 个交易日（下载 ${formatInt(downloaded)}，缓存 ${formatInt(cached)}）${last}${retry}`;
 }
 
 export function mountJobProgressPanel(container, { mode }) {
