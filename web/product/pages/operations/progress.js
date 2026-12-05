@@ -359,6 +359,21 @@ function buildStageCard(st, { expandedGroups, onToggleGroup }) {
   return card;
 }
 
+function describeDirectoryProgress(live) {
+  const progress = live?.directory_progress;
+  if (live?.stage_code !== "SOURCE_BAOSTOCK_UNIVERSE" || !progress) return "";
+  const total = formatInt(progress.total_sessions);
+  const last = progress.last_session
+    ? ` · 最近完成 ${progress.last_session}`
+    : "";
+  if (progress.step === "VERIFY") {
+    return `写入并核验 PostgreSQL · 已核验 ${formatInt(progress.verified_sessions)} / ${total} 个交易日${last}`;
+  }
+  const { downloaded_sessions: downloaded, cache_hit_sessions: cached } =
+    progress;
+  return `读取逐日名录 · 已取得 ${formatInt(downloaded + cached)} / ${total} 个交易日（下载 ${formatInt(downloaded)}，缓存 ${formatInt(cached)}）${last}`;
+}
+
 export function mountJobProgressPanel(container, { mode }) {
   let destroyed = false;
   let timer = null;
@@ -367,6 +382,8 @@ export function mountJobProgressPanel(container, { mode }) {
   let backoffMs = 2000;
   let stageFilter = "all"; // all | active
   let lastData = null;
+  let lastRefreshAt = null;
+  let lastRefreshError = null;
   const expandedGroups = new Set();
 
   container.innerHTML = "";
@@ -397,21 +414,24 @@ export function mountJobProgressPanel(container, { mode }) {
   panel.append(head, body);
   container.appendChild(panel);
 
-  function renderJob(data, error = null) {
-    lastData = data;
+  function renderJob(data, error = lastRefreshError) {
     body.innerHTML = "";
     if (error) {
       body.appendChild(
         createStatusView({
           kind: "error",
           inline: true,
-          title: "状态读取失败，若已有后台任务则可能仍在运行",
-          detail: error.message,
+          title: lastRefreshAt
+            ? "状态刷新失败，以下为上次结果"
+            : "状态读取失败",
+          detail: lastRefreshAt
+            ? `最后刷新 ${lastRefreshAt.toLocaleTimeString("zh-CN")} · ${error.message}`
+            : error.message,
           actionLabel: "重试",
           onAction: () => pollOnce(),
         }),
       );
-      return;
+      if (!data) return;
     }
 
     const job = data?.job || null;
@@ -434,7 +454,10 @@ export function mountJobProgressPanel(container, { mode }) {
           kind: "unknown",
           inline: true,
           title: `当前有另一模式任务运行中（${JOB_MODE_LABELS[running.mode] || running.mode}${runningId ? ` #${runningId}` : ""}）`,
-          detail: "系统保持单一有效业务写入任务，待该任务结束后再启动新任务。",
+          detail:
+            describeDirectoryProgress(running.live_progress) ||
+            running.live_progress?.stage_label ||
+            "待该任务结束后再启动新任务。",
         }),
       );
     }
@@ -479,7 +502,7 @@ export function mountJobProgressPanel(container, { mode }) {
 
     const meta = document.createElement("span");
     meta.className = "text-sm text-secondary mono";
-    meta.textContent = `任务 #${String(jobId).slice(0, 8)} · 目标日: ${job.target_session || "—"} · 当前阶段: ${stageText} · 完成单元 ${formatInt(completedUnits)} / ${formatInt(plannedUnits)} (${pct}%) · 耗时 ${formatDurationMs(durationMs)}`;
+    meta.textContent = `任务 #${String(jobId).slice(0, 8)} · 目标日: ${job.target_session || "—"} · 已完成任务单元 ${formatInt(completedUnits)} / ${formatInt(plannedUnits)} · 耗时 ${formatDurationMs(durationMs)}`;
 
     summary.append(tag, meta);
     body.appendChild(summary);
@@ -504,10 +527,11 @@ export function mountJobProgressPanel(container, { mode }) {
       const liveBox = document.createElement("div");
       liveBox.className = "ops-live-banner text-sm";
       const liveParts = [];
-      if (live.stage_label || live.stage_code) {
-        liveParts.push(`当前执行：${live.stage_label || live.stage_code}`);
-      }
-      if (live.session_range || live.current_session) {
+      liveParts.push(`当前执行：${stageText}`);
+      const directoryText = describeDirectoryProgress(live);
+      if (directoryText) {
+        liveParts.push(directoryText);
+      } else if (live.session_range || live.current_session) {
         liveParts.push(`交易日：${live.session_range || live.current_session}`);
       }
       if (
@@ -534,6 +558,18 @@ export function mountJobProgressPanel(container, { mode }) {
       if (live.detail || live.message) {
         liveParts.push(String(live.detail || live.message));
       }
+      const lastActivity = Math.max(
+        Date.parse(live.updated_at) || 0,
+        Date.parse(job.updated_at) || 0,
+      );
+      if (lastActivity) {
+        const activityTime = new Date(lastActivity).toLocaleTimeString("zh-CN");
+        liveParts.push(
+          (lastRefreshAt?.getTime() ?? lastActivity) - lastActivity >= 120000
+            ? `自 ${activityTime} 起暂无新进展`
+            : `最近活动 ${activityTime}`,
+        );
+      }
       if (
         live.baostock_quota &&
         typeof live.baostock_quota.used_calls === "number"
@@ -543,7 +579,7 @@ export function mountJobProgressPanel(container, { mode }) {
         );
       }
       liveBox.textContent = liveParts.join(" ｜ ") || "任务正在后台执行中…";
-      body.appendChild(liveBox);
+      body.insertBefore(liveBox, barWrap);
     }
 
     // 失败时直接展示醒目错误信息
@@ -556,7 +592,9 @@ export function mountJobProgressPanel(container, { mode }) {
 
     // 分阶段进度卡片网格（双栏自适应 + 同族规则聚合 + 状态筛选）
     const rawStages = Array.isArray(job.stage_summary) ? job.stage_summary : [];
-    const stages = aggregateStages(rawStages);
+    const stages = aggregateStages(rawStages).sort(
+      (a, b) => Number(b.running > 0) - Number(a.running > 0),
+    );
     if (stages.length > 0) {
       const counts = {
         done: 0,
@@ -679,6 +717,9 @@ export function mountJobProgressPanel(container, { mode }) {
       });
       if (destroyed) return;
       backoffMs = 2000;
+      lastRefreshAt = new Date();
+      lastRefreshError = null;
+      lastData = data;
       renderJob(data);
 
       const running = data?.running_job;
@@ -694,7 +735,8 @@ export function mountJobProgressPanel(container, { mode }) {
       }
     } catch (err) {
       if (err?.name === "AbortError" || destroyed) return;
-      renderJob(null, err);
+      lastRefreshError = err;
+      renderJob(lastData);
       backoffMs = Math.min(10000, backoffMs * 2);
       if (prevRunningId && !document.hidden) {
         timer = setTimeout(pollOnce, backoffMs);

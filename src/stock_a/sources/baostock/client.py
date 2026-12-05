@@ -2956,6 +2956,7 @@ def _collect_sdk_rows(
     *,
     max_rows: int,
     required_fields: tuple[str, ...] = (),
+    sdk_page_size: int | None = None,
 ) -> tuple[list[str], list[dict[str, str]], bool, str | None]:
     """严格校验字段完整性、迭代错误、行宽匹配及截断检测，不静默补空或吞截断。"""
     raw_fields = list(getattr(result_set, "fields", ()) or ())
@@ -2978,6 +2979,13 @@ def _collect_sdk_rows(
         if err_code not in (None, "0"):
             return (fields, rows, False, f"SDK_ITERATION_ERROR:{err_code}")
         if not has_next:
+            # SDK 接收下一页失败时可能返回 False 并保留上一页及成功码。
+            if (
+                sdk_page_size is not None
+                and len(result_set.data) == sdk_page_size
+                and result_set.cur_row_num >= sdk_page_size
+            ):
+                return (fields, rows, False, "SDK_NEXT_PAGE_NOT_RECEIVED")
             return (fields, rows, True, None)
         raw_row = result_set.get_row_data()
         if not isinstance(raw_row, (list, tuple)) or len(raw_row) != len(fields):
@@ -2990,6 +2998,12 @@ def _collect_sdk_rows(
     err_code = _code(result_set)
     if err_code not in (None, "0"):
         return (fields, rows, False, f"SDK_ITERATION_ERROR:{err_code}")
+    if (
+        sdk_page_size is not None
+        and len(result_set.data) == sdk_page_size
+        and result_set.cur_row_num >= sdk_page_size
+    ):
+        return (fields, rows, False, "SDK_NEXT_PAGE_NOT_RECEIVED")
     return (fields, rows, True, None)
 
 
@@ -3113,6 +3127,7 @@ def query_session_directory_rows(
     max_rows_per_day: int = 20000,
     bypass_cache: bool = False,
     rows_valid: Callable[[str, Any], bool] | None = None,
+    on_session_received: Callable[[str, bool], None] | None = None,
 ) -> dict[str, Any]:
     """逐日采集 BaoStock 在市证券名录（query_all_stock），先逐日查本地合法缓存，仅MISS联网。"""
     from stock_a.sources import local_cache
@@ -3138,6 +3153,8 @@ def query_session_directory_rows(
             )
             if hit is not None:
                 cached_by_day[day_text] = hit
+                if on_session_received is not None:
+                    on_session_received(day_text, True)
             else:
                 miss_dates.append(day_text)
     else:
@@ -3186,6 +3203,17 @@ def query_session_directory_rows(
         }
         calls = 0
         try:
+            # 登录会创建新连接，分页读取必须使用登录后的连接超时。
+            _set_sdk_socket_timeout(
+                float(timeout_seconds), injected_transport=transport is not None
+            )
+            sdk_page_size = (
+                importlib.import_module(
+                    "baostock.common.contants"
+                ).BAOSTOCK_PER_PAGE_COUNT
+                if transport is None
+                else None
+            )
             for day_text in miss_dates:
                 day_started = _timestamp()
                 rs = _invoke_sdk_call(
@@ -3206,6 +3234,7 @@ def query_session_directory_rows(
                     rs,
                     max_rows=max_rows_per_day,
                     required_fields=("code", "tradeStatus", "code_name"),
+                    sdk_page_size=sdk_page_size,
                 )
                 if not complete:
                     return {
@@ -3216,9 +3245,8 @@ def query_session_directory_rows(
                         "reason": f"{day_text}:{err_reason}",
                     }
                 day_completed = _timestamp()
-                if config is not None and (
-                    rows_valid is None or rows_valid(day_text, rows)
-                ):
+                valid_rows = rows_valid is None or rows_valid(day_text, rows)
+                if config is not None and valid_rows:
                     local_cache.write_baostock_all_stock_cache(
                         config,
                         session_date=day_text,
@@ -3229,6 +3257,8 @@ def query_session_directory_rows(
                         sdk_version=sdk_version,
                     )
                 rows_by_session[day_text] = rows
+                if on_session_received is not None and valid_rows:
+                    on_session_received(day_text, False)
             ordered_rows = {d: rows_by_session[d] for d in session_dates}
             return {
                 "status": "RESPONSE_RECEIVED",

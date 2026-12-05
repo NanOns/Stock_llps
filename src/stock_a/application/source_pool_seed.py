@@ -919,6 +919,7 @@ def compute_source_pool_seed(
     cross_section_universe_capture_id: int | None = None,
     universe_result: Mapping[str, Any] | None = None,
     prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    prefetched_history_sessions: frozenset[date] = frozenset(),
 ) -> dict[str, Any]:
     """按现役Core/Profile公式从已存PG原始行计算Seed，供初始化生产使用。"""
     validate_seed_worker_count(worker_count)
@@ -939,6 +940,7 @@ def compute_source_pool_seed(
         research_cutoff=research_cutoff,
         source_capture_id=source_capture_id,
         prefetched_histories=prefetched_histories,
+        prefetched_history_sessions=prefetched_history_sessions,
     )
     _, sessions, revision = resolve_pg_history_window(
         target_session.isoformat(), history_session_count

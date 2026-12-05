@@ -8280,6 +8280,7 @@ class DataJobCoordinator:
                         else (sessions[0] if sessions else None)
                     ),
                     "active_unit_count": len(units),
+                    "directory_progress": None,
                 },
             )
         data_job_pg.mark_progress_running_batch(self.config, job_id=job_id, units=units)
@@ -11104,6 +11105,28 @@ def _execute_baostock_universe_stage(
             }
         )
     )
+    live_callback = plan.get("_live_progress_callback")
+    directory_progress = {
+        "step": "RECEIVE",
+        "total_sessions": len(pending_dir_sessions),
+        "downloaded_sessions": 0,
+        "cache_hit_sessions": 0,
+        "verified_sessions": 0,
+        "last_session": None,
+    }
+
+    def publish_directory_progress(**patch: Any) -> None:
+        directory_progress.update(patch)
+        if callable(live_callback):
+            live_callback({"directory_progress": dict(directory_progress)})
+
+    def on_directory_received(day: str, from_cache: bool) -> None:
+        key = "cache_hit_sessions" if from_cache else "downloaded_sessions"
+        publish_directory_progress(
+            **{key: directory_progress[key] + 1}, last_session=day
+        )
+
+    publish_directory_progress()
     dir_res = query_session_directory_rows(
         session_dates=tuple(d.isoformat() for d in pending_dir_sessions),
         config=config,
@@ -11111,6 +11134,7 @@ def _execute_baostock_universe_stage(
         enforce_quota=True,
         bypass_cache=(plan.get("operation") == "RECOMPUTE"),
         rows_valid=_directory_cache_rows_valid,
+        on_session_received=on_directory_received,
     )
     if not dir_res.get("complete") or dir_res.get("status") != "RESPONSE_RECEIVED":
         raise DataJobError(
@@ -11121,9 +11145,10 @@ def _execute_baostock_universe_stage(
     expected_directory_members = _validate_session_directory_response(
         dir_res.get("rows_by_session"), requested_sessions=pending_dir_sessions
     )
+    publish_directory_progress(step="VERIFY", last_session=None)
     total_dir_rows = 0
     rows_by_day = dir_res.get("rows_by_session", {})
-    for sess in pending_dir_sessions:
+    for verified_count, sess in enumerate(pending_dir_sessions, start=1):
         day_rows = rows_by_day.get(sess.isoformat(), ())
         write_res = persist_baostock_session_directory(
             config,
@@ -11185,6 +11210,9 @@ def _execute_baostock_universe_stage(
             no_change=(write_res.get("status") == "NO_CHANGE"),
             producer_version="BAOSTOCK_SESSION_DIRECTORY_R1",
             calendar_revision=plan.get("calendar_revision") or "",
+        )
+        publish_directory_progress(
+            verified_sessions=verified_count, last_session=sess.isoformat()
         )
     return {
         "status": "COMPLETED",
@@ -13506,6 +13534,7 @@ def _execute_shared_production_chain_impl(
                         upstream_module="CROSS_SECTION",
                     )
             except Exception as error:  # noqa: BLE001
+                cs_shared_cache.clear()
                 mark_units_incomplete(
                     day_units,
                     stage_code="CROSS_SECTION",
@@ -14531,6 +14560,7 @@ def _execute_shared_production_chain_impl(
             )
         ]
         d0_d1_prefetched_histories: dict[str, list[dict[str, Any]]] | None = None
+        d0_d1_prefetched_sessions: frozenset[date] = frozenset()
         if len(pending_d0_d1_days) >= 2:
             # 多日 D0/D1 + Seed 共享一次 QFQ 历史并集预读，消除 6 天 × (D1+Seed) 12 轮全池重复扫 PG。
             try:
@@ -14587,6 +14617,8 @@ def _execute_shared_production_chain_impl(
                     _union_d0d1_symbols.update(_u.get("members", ()))
                 if _union_d0d1_sessions and _union_d0d1_symbols:
                     _u_sess = tuple(sorted(_union_d0d1_sessions))
+                    _u_session_keys = [day.isoformat() for day in _u_sess]
+                    _u_session_set = set(_u_session_keys)
                     _u_syms = tuple(sorted(_union_d0d1_symbols))
                     _u_chunks = [
                         _u_syms[i : i + 500] for i in range(0, len(_u_syms), 500)
@@ -14604,9 +14636,19 @@ def _execute_shared_production_chain_impl(
                             chunk_size=len(_syms),
                             slim_qfq=True,
                         )
-                        if _b.get("status") != "AVAILABLE" or any(
-                            it.get("coverage_status") != "COMPLETE"
-                            for it in _b.get("coverage", ())
+                        coverage = _b.get("coverage", ())
+                        if (
+                            _b.get("status") != "AVAILABLE"
+                            or _b.get("price_coordinate") != "FORWARD_ADJUSTED"
+                            or _b.get("target_sessions") != _u_session_keys
+                            or len(coverage) != len(_u_session_keys)
+                            or {it.get("session_date") for it in coverage}
+                            != _u_session_set
+                            or any(
+                                it.get("coverage_status") != "COMPLETE"
+                                for it in coverage
+                            )
+                            or _b["rows_by_symbol"].keys() != set(_syms)
                         ):
                             return None
                         return {
@@ -14625,8 +14667,9 @@ def _execute_shared_production_chain_impl(
                                 _ok_d0d1 = False
                                 break
                             _merged_d0d1.update(_part)
-                    if _ok_d0d1 and len(_merged_d0d1) == len(_u_syms):
+                    if _ok_d0d1:
                         d0_d1_prefetched_histories = _merged_d0d1
+                        d0_d1_prefetched_sessions = frozenset(_u_sess)
             except Exception:  # noqa: BLE001 - 预读失败时静默退回逐日读取，不影响正确性
                 d0_d1_prefetched_histories = None
         prev_day_launch_page: dict[str, Any] | None = None
@@ -14810,6 +14853,7 @@ def _execute_shared_production_chain_impl(
                     else None,
                     on_d0_d1_persisted=_emit_d0_d1_progress,
                     prefetched_histories=d0_d1_prefetched_histories,
+                    prefetched_history_sessions=d0_d1_prefetched_sessions,
                 )
                 if "page" in day_after_launch_holder:
                     prev_day_launch_page = day_after_launch_holder["page"]

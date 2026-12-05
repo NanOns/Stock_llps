@@ -798,6 +798,7 @@ def _persist_static_research_day(
     cross_section_universe_capture_id: int | None = None,
     _prefetched_launch_page: Mapping[str, Any] | None = None,
     prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    prefetched_history_sessions: frozenset[date] = frozenset(),
 ) -> dict[str, Any]:
     """由同一现役Core/Profile、RPS与D0生产者闭合全池静态事实。"""
     _validate_static_history_count(history_session_count)
@@ -900,6 +901,7 @@ def _persist_static_research_day(
         cross_section_universe_version=cross_section_universe_version,
         cross_section_universe_capture_id=cross_section_universe_capture_id,
         prefetched_histories=prefetched_histories,
+        prefetched_history_sessions=prefetched_history_sessions,
     )
     if (
         seed.get("stored_profile_status") != "AVAILABLE"
@@ -2750,6 +2752,7 @@ def run_source_research_day(
     _after_launch_page_out: dict[str, Any] | None = None,
     on_d0_d1_persisted: Any = None,
     prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    prefetched_history_sessions: frozenset[date] = frozenset(),
 ) -> dict[str, Any]:
     """执行单日研究；保存域按D0/D1输出日期独立选择。"""
     if (
@@ -2827,6 +2830,7 @@ def run_source_research_day(
                 cross_section_universe_capture_id=cross_section_universe_capture_id,
                 _prefetched_launch_page=launch_page_holder.get("page"),
                 prefetched_histories=prefetched_histories,
+                prefetched_history_sessions=prefetched_history_sessions,
             )
             static_result["wall_seconds"] = round(
                 time.perf_counter() - static_started, 6

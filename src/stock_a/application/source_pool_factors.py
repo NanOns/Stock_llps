@@ -58,6 +58,7 @@ def read_source_pool_rps(
     source_capture_id: int,
     page_size: int = 5000,
     prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    prefetched_history_sessions: frozenset[date] = frozenset(),
 ) -> dict[str, Any]:
     """按唯一有效QFQ业务事实与逐股坐标可比性读取两个完整横截面端点。"""
     if (
@@ -172,8 +173,10 @@ def read_source_pool_rps(
     history_rows: dict[tuple[str, date], Mapping[str, Any]] = {}
     session_set = set(sessions)
     used_prefetch = False
-    if prefetched_histories is not None and all(
-        sym in prefetched_histories for sym in all_symbols
+    if (
+        prefetched_histories is not None
+        and session_set <= prefetched_history_sessions
+        and all(sym in prefetched_histories for sym in all_symbols)
     ):
         temp_rows: dict[tuple[str, date], Mapping[str, Any]] = {}
         ok_pre = True
