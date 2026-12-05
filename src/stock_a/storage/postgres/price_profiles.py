@@ -51,7 +51,7 @@ def _resolve_config_root(config: Mapping[str, Any] | None) -> Path:
 MAX_PROFILE_ROWS_PER_BATCH = 10000
 MAX_PROFILE_OBSERVATION_REVISIONS = 16
 MAX_PROFILE_OBSERVATION_QUALITY_ROWS = 800
-INSERT_CHUNK_SIZE = 50
+INSERT_CHUNK_SIZE = 300
 _CORE_COLUMN_NAMES = (
     "ma5",
     "ma10",
@@ -654,19 +654,23 @@ def insert_profile_records_in_transaction(
     records: Sequence[Mapping[str, Any]],
     *,
     allowed_enums: Mapping[str, frozenset[str]] | None = None,
+    already_normalized: bool = False,
 ) -> list[str]:
     """按显式来源版本与业务键批量插入画像行。"""
     if not isinstance(records, (tuple, list)) or not records:
         raise PriceProfilePgError("PROFILE_BATCH_EMPTY", "价格画像批次不能为空")
     validate_profile_batch_size(len(records))
-    resolved_enums = (
-        allowed_enums
-        if allowed_enums is not None
-        else _allowed_profile_enum_values(str(_resolve_config_root(None)))
-    )
-    prepared = [
-        _normalize_record(item, allowed_enums=resolved_enums) for item in records
-    ]
+    if already_normalized:
+        prepared = list(records)
+    else:
+        resolved_enums = (
+            allowed_enums
+            if allowed_enums is not None
+            else _allowed_profile_enum_values(str(_resolve_config_root(None)))
+        )
+        prepared = [
+            _normalize_record(item, allowed_enums=resolved_enums) for item in records
+        ]
     symbols = [item["source_symbol"] for item in prepared]
     if len(set(symbols)) != len(symbols):
         raise PriceProfilePgError(
@@ -808,7 +812,10 @@ WHERE target_session=%s AND source_symbol=ANY(%s::text[])""",
             )
         if changed_or_new_records:
             inserted = insert_profile_records_in_transaction(
-                cursor, changed_or_new_records, allowed_enums=allowed_enums
+                cursor,
+                changed_or_new_records,
+                allowed_enums=allowed_enums,
+                already_normalized=True,
             )
         else:
             inserted = []

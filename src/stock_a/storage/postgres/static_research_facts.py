@@ -470,12 +470,15 @@ def persist_static_d0_reference_scenario(
                     for expected, actual in zip(rows, existing, strict=True)
                 )
                 if not matches:
-                    if existing:
-                        cursor.execute(
-                            f"DELETE FROM {_D0_TABLE} WHERE {scoped}", scoped_params
-                        )
-                    inserted[_D0_TABLE] = _insert_rows(
-                        cursor, _D0_TABLE, _D0_COLUMNS, _D0_KEY, rows
+                    inserted[_D0_TABLE] = _upsert_and_prune_static_rows(
+                        cursor,
+                        table=_D0_TABLE,
+                        columns=_D0_COLUMNS,
+                        key=_D0_KEY,
+                        rows=rows,
+                        predicate=scoped,
+                        params=scoped_params,
+                        existing=existing,
                     )
                 cursor.execute(
                     f"SELECT {', '.join(_D0_COLUMNS)} FROM {_D0_TABLE} "
@@ -803,6 +806,76 @@ def persist_static_research_day(
     raise AssertionError("不可达的静态研究事务重试状态")
 
 
+def _upsert_and_prune_static_rows(
+    cursor: Any,
+    *,
+    table: str,
+    columns: Sequence[str],
+    key: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    predicate: str,
+    params: Sequence[Any],
+    existing: Sequence[Sequence[Any]],
+) -> int:
+    """原地差分UPSERT静态事实行以保留父表id，并仅清理已消失业务键的孤儿外键引用。"""
+    key_positions = tuple(columns.index(name) for name in key)
+    existing_by_key = {
+        tuple(actual[index] for index in key_positions): actual for actual in existing
+    }
+    expected_by_key = {
+        tuple(expected[index] for index in key_positions): expected for expected in rows
+    }
+    obsolete_keys = [k for k in existing_by_key if k not in expected_by_key]
+    if obsolete_keys:
+        key_cols_sql = ", ".join(key)
+        cursor.execute(
+            f"SELECT id, {key_cols_sql} FROM {table} WHERE {predicate}",
+            params,
+        )
+        obsolete_key_set = set(obsolete_keys)
+        obsolete_ids = [
+            int(row[0])
+            for row in cursor.fetchall()
+            if tuple(row[1:]) in obsolete_key_set
+        ]
+        if obsolete_ids:
+            short_table = table.rsplit(".", 1)[-1]
+            if short_table == "source_d0_scenario_day_facts":
+                cursor.execute(
+                    "DELETE FROM stock.source_d0_formal_admission_day_facts "
+                    "WHERE raw_fact_id = ANY(%s::bigint[])",
+                    (obsolete_ids,),
+                )
+            elif short_table == "source_pool_seed_day_facts":
+                cursor.execute(
+                    "DELETE FROM stock.source_d0_formal_admission_day_facts "
+                    "WHERE seed_fact_id = ANY(%s::bigint[])",
+                    (obsolete_ids,),
+                )
+                cursor.execute(
+                    "DELETE FROM stock.source_t0_early_observation_facts "
+                    "WHERE seed_fact_id = ANY(%s::bigint[])",
+                    (obsolete_ids,),
+                )
+                cursor.execute(
+                    "DELETE FROM stock.source_rps_pulse_t0_change_facts "
+                    "WHERE previous_seed_fact_id = ANY(%s::bigint[])",
+                    (obsolete_ids,),
+                )
+            cursor.execute(
+                f"DELETE FROM {table} WHERE id = ANY(%s::bigint[])",
+                (obsolete_ids,),
+            )
+    changed_rows = [
+        expected
+        for k, expected in expected_by_key.items()
+        if k not in existing_by_key or not _row_matches(expected, existing_by_key[k])
+    ]
+    if not changed_rows:
+        return 0
+    return _insert_rows(cursor, table, columns, key, changed_rows)
+
+
 def _persist_once(config, scenarios, groups, profile_revision=None) -> dict[str, Any]:
     inserted: dict[str, int] = {}
     scopes = []
@@ -842,7 +915,7 @@ def _persist_once(config, scenarios, groups, profile_revision=None) -> dict[str,
                     predicate,
                     params,
                     matches,
-                    bool(existing),
+                    existing,
                 )
             )
         if not all(item[6] for item in scopes):
@@ -854,14 +927,19 @@ def _persist_once(config, scenarios, groups, profile_revision=None) -> dict[str,
                 predicate,
                 params,
                 matches,
-                has_existing,
+                existing_rows,
             ) in scopes:
                 if matches:
                     continue
-                if has_existing:
-                    cursor.execute(f"DELETE FROM {table} WHERE {predicate}", params)
-                inserted[table.rsplit(".", 1)[-1]] = _insert_rows(
-                    cursor, table, columns, key, rows
+                inserted[table.rsplit(".", 1)[-1]] = _upsert_and_prune_static_rows(
+                    cursor,
+                    table=table,
+                    columns=columns,
+                    key=key,
+                    rows=rows,
+                    predicate=predicate,
+                    params=params,
+                    existing=existing_rows,
                 )
         for table, columns, key, rows, predicate, params, _, _ in scopes:
             cursor.execute(

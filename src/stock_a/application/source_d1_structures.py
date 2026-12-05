@@ -45,6 +45,7 @@ from stock_a.research.structure import (
 )
 from stock_a.storage.postgres.baostock_price_facts import (
     read_baostock_price_history_batch,
+    read_baostock_price_history_bulk,
     read_baostock_price_page,
 )
 
@@ -2003,7 +2004,7 @@ def _read_baostock_d1_candidate_page(
             config,
             target_session=target_session,
             research_cutoff=research_cutoff,
-            source_capture_id=source_capture_id,
+            source_capture_id=None,
             price_coordinate="FORWARD_ADJUSTED",
             target_raw_rows=(target_row,),
         )
@@ -2038,15 +2039,18 @@ def _read_baostock_d1_candidate_page(
         config,
         target_session=target_session,
         cutoff=research_cutoff,
-        source_capture_id=source_capture_id,
+        source_capture_id=None,
         price_coordinate="FORWARD_ADJUSTED",
         offset=offset,
         limit=limit,
         market="ALL",
         board="ALL",
+        allow_full_pool_page=(limit > 100),
     )
+    resolved_page_capture = target_page.get("source_capture_id")
     if (
-        target_page.get("source_capture_id") != source_capture_id
+        type(resolved_page_capture) is not int
+        or resolved_page_capture <= 0
         or target_page.get("price_coordinate") != "FORWARD_ADJUSTED"
         or target_page.get("version_status") != "CLOSED"
         or target_page.get("partition_closed") is not True
@@ -2084,62 +2088,30 @@ def _read_baostock_d1_candidate_page(
             "candidates": [],
             "rows": [],
         }
-    rows_by_symbol: dict[str, list[Mapping[str, Any]]] = {
-        symbol: [] for symbol in symbols
-    }
-    offset_history = 0
-    history_total: int | None = None
-    while True:
-        history_page = read_baostock_price_history_batch(
-            config,
-            source_symbols=symbols,
-            sessions=sessions,
-            source_capture_id=None,
-            price_coordinate="FORWARD_ADJUSTED",
-            cutoff=research_cutoff,
-            offset=offset_history,
-            limit=5000,
-            include_coverage=(offset_history == 0),
+    bulk_history = read_baostock_price_history_bulk(
+        config,
+        source_symbols=symbols,
+        sessions=sessions,
+        price_coordinate="FORWARD_ADJUSTED",
+        cutoff=research_cutoff,
+        chunk_size=len(symbols),
+    )
+    if bulk_history.get("price_coordinate") != "FORWARD_ADJUSTED" or bulk_history.get(
+        "target_sessions"
+    ) != [session.isoformat() for session in sessions]:
+        raise PgResearchBindingError(
+            "D1_STRUCTURE_HISTORY_IDENTITY_MISMATCH",
+            "批量历史响应与QFQ capture窗口不一致。",
         )
-        page_info = history_page.get("page", {})
-        if history_page.get(
-            "price_coordinate"
-        ) != "FORWARD_ADJUSTED" or history_page.get("target_sessions") != [
-            session.isoformat() for session in sessions
-        ]:
-            raise PgResearchBindingError(
-                "D1_STRUCTURE_HISTORY_IDENTITY_MISMATCH",
-                "批量历史响应与QFQ capture窗口不一致。",
-            )
-        if history_total is None:
-            history_total = int(page_info.get("total", -1))
-        elif int(page_info.get("total", -1)) != history_total:
-            raise PgResearchBindingError(
-                "D1_STRUCTURE_HISTORY_DENOMINATOR_CHANGED",
-                "D1 QFQ历史分页分母发生变化。",
-            )
-        if any(
-            not isinstance(item, Mapping) or item.get("coverage_status") != "COMPLETE"
-            for item in history_page.get("coverage", ())
-        ):
-            raise PgResearchBindingError(
-                "D1_STRUCTURE_HISTORY_COVERAGE_INCOMPLETE",
-                "D1 QFQ历史会话行或来源请求未完整闭合。",
-            )
-        for row in history_page.get("rows", ()):
-            rows_by_symbol[row["source_symbol"]].append(row)
-        next_offset = page_info.get("next_offset")
-        if next_offset is None:
-            break
-        offset_history = int(next_offset)
-    if (
-        history_total is None
-        or sum(len(rows) for rows in rows_by_symbol.values()) != history_total
+    if bulk_history.get("status") != "AVAILABLE" or any(
+        not isinstance(item, Mapping) or item.get("coverage_status") != "COMPLETE"
+        for item in bulk_history.get("coverage", ())
     ):
         raise PgResearchBindingError(
-            "D1_STRUCTURE_HISTORY_PAGE_INCOMPLETE",
-            "D1 QFQ历史行没有闭合到分页总分母。",
+            "D1_STRUCTURE_HISTORY_COVERAGE_INCOMPLETE",
+            "D1 QFQ历史会话行或来源请求未完整闭合。",
         )
+    rows_by_symbol = bulk_history["rows_by_symbol"]
     candidates = [
         {
             "source_symbol": row["source_symbol"],
@@ -2152,7 +2124,7 @@ def _read_baostock_d1_candidate_page(
     return {
         "status": "AVAILABLE",
         "target_session": target_session.isoformat(),
-        "source_capture_id": source_capture_id,
+        "source_capture_id": resolved_page_capture,
         "price_coordinate": "FORWARD_ADJUSTED",
         "version_status": target_page["version_status"],
         "partition_closed": target_page["partition_closed"],
@@ -2619,7 +2591,7 @@ def discover_source_d1_structures(
                 sessions=days,
                 source_capture_id=source_capture_id,
                 offset=source_offset,
-                limit=100,
+                limit=500,
             )
             candidates = page["candidates"]
             target_rows = page["rows"]
@@ -2653,7 +2625,7 @@ def discover_source_d1_structures(
                 source_context = read_source_version_context(
                     config,
                     target_session=target_session,
-                    source_capture_id=source_capture_id,
+                    source_capture_id=None,
                     research_cutoff=research_cutoff,
                     price_coordinate=price_coordinate,
                     target_raw_rows=target_rows,
@@ -2662,19 +2634,21 @@ def discover_source_d1_structures(
                 source_context_read_count += 1
                 source_pool_total = source_context.get("research_expected_row_count")
             context = source_context
+            page_capture = page.get("source_capture_id")
             if (
                 page["version_status"] != "CLOSED"
                 or not page["partition_closed"]
                 or page["total_count"] != page["version_row_count"]
                 or page["target_session"] != target_session.isoformat()
-                or page["source_capture_id"] != source_capture_id
+                or type(page_capture) is not int
+                or page_capture <= 0
                 or page["price_coordinate"] != price_coordinate
                 or source_context.get("status") != "AVAILABLE"
                 or context.get("coordinate_row_count") != page["version_row_count"]
                 or page["version_expected_row_count"]
                 != context.get("capture_expected_row_count")
                 or any(
-                    (
+                    type(
                         (
                             row.get("qfq_source_capture_id")
                             if price_coordinate == "FORWARD_ADJUSTED"
@@ -2682,7 +2656,16 @@ def discover_source_d1_structures(
                         )
                         or row.get("source_capture_id")
                     )
-                    != source_context.get("source_capture_id")
+                    is not int
+                    or (
+                        (
+                            row.get("qfq_source_capture_id")
+                            if price_coordinate == "FORWARD_ADJUSTED"
+                            else row.get("raw_source_capture_id")
+                        )
+                        or row.get("source_capture_id")
+                    )
+                    <= 0
                     or row.get("qfq_price_coordinate") != "FORWARD_ADJUSTED"
                     for row in target_rows
                 )

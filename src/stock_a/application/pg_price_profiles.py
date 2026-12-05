@@ -511,6 +511,27 @@ def _profile_page_worker_compute_with_day(
     )
 
 
+def _slice_cross_section_bundle(
+    bundle: Mapping[str, Any] | None, page: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """按当前分页证券集合切片横截面因子，避免跨进程重复序列化全市场5000+股。"""
+    if bundle is None:
+        return None
+    by_entity = bundle.get("by_entity")
+    if not isinstance(by_entity, Mapping):
+        return dict(bundle)
+    page_symbols = {
+        item["source_symbol"]
+        for item in page.get("candidates", ())
+        if isinstance(item, Mapping) and "source_symbol" in item
+    }
+    sliced = dict(bundle)
+    sliced["by_entity"] = {
+        sym: by_entity[sym] for sym in page_symbols if sym in by_entity
+    }
+    return sliced
+
+
 def _build_profile_page_from_histories(
     *,
     source_symbols: tuple[str, ...],
@@ -520,9 +541,14 @@ def _build_profile_page_from_histories(
     """将批量读取的历史行字典切片为与 _read_baostock_profile_page 完全同构的单页结构。"""
     candidates = []
     target_session = sessions[-1]
+    session_set = set(sessions)
     target_status_counts: Counter[str] = Counter()
     for symbol in source_symbols:
-        rows = sorted(histories.get(symbol, ()), key=lambda item: item["session_date"])
+        raw_rows = histories.get(symbol, ())
+        rows = sorted(
+            (item for item in raw_rows if item["session_date"] in session_set),
+            key=lambda item: item["session_date"],
+        )
         row_dates = {item["session_date"] for item in rows}
         target_row = next(
             (item for item in rows if item["session_date"] == target_session), None
@@ -708,6 +734,7 @@ def run_source_symbol_price_profile(
     cross_section_universe_version: str | None = None,
     cross_section_universe_capture_id: int | None = None,
     compute_pool: ProcessPoolExecutor | None = None,
+    prefetched_histories: Mapping[str, Sequence[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """按精确Raw包和捕获读取价格，复用Core43/Profile11并保存typed画像。"""
     if scope != SOURCE_SYMBOL_PROFILE_SCOPE:
@@ -905,11 +932,23 @@ def run_source_symbol_price_profile(
                 ]
 
             all_pages: list[dict[str, Any]] = []
-            with ThreadPoolExecutor(max_workers=read_workers) as read_pool:
-                for chunk_pages in read_pool.map(_fetch_bulk_chunk, bulk_chunks):
-                    for page in chunk_pages:
-                        source_status_counts.update(page["bar_status_counts"])
-                        all_pages.append(page)
+            if prefetched_histories is not None and all(
+                sym in prefetched_histories for sym in source_symbols
+            ):
+                for pos in range(0, len(source_symbols), page_size):
+                    page = _build_profile_page_from_histories(
+                        source_symbols=source_symbols[pos : pos + page_size],
+                        histories=prefetched_histories,
+                        sessions=sessions_tuple,
+                    )
+                    source_status_counts.update(page["bar_status_counts"])
+                    all_pages.append(page)
+            else:
+                with ThreadPoolExecutor(max_workers=read_workers) as read_pool:
+                    for chunk_pages in read_pool.map(_fetch_bulk_chunk, bulk_chunks):
+                        for page in chunk_pages:
+                            source_status_counts.update(page["bar_status_counts"])
+                            all_pages.append(page)
 
             if compute_pool is not None:
                 compute_futures = [
@@ -919,7 +958,7 @@ def run_source_symbol_price_profile(
                             page,
                             target_session,
                             sessions_tuple,
-                            cross_section_bundle,
+                            _slice_cross_section_bundle(cross_section_bundle, page),
                             source_capture_id,
                             source_context,
                         ),

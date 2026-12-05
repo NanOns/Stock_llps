@@ -14011,12 +14011,95 @@ def _execute_shared_production_chain_impl(
         )
     ]
     shared_profile_pool = None
+    prefetched_profile_histories: dict[str, list[dict[str, Any]]] | None = None
     if len(pending_profile_days) >= 2:
         import os as _os_prof
-        from concurrent.futures import ProcessPoolExecutor as _ProfPoolExecutor
+        from concurrent.futures import (
+            ProcessPoolExecutor as _ProfPoolExecutor,
+            ThreadPoolExecutor as _ProfReadExecutor,
+        )
         from stock_a.application.pg_price_profiles import (
             _profile_contract_worker_init,
+            resolve_date_effective_universe as _resolve_prof_univ,
+            resolve_pg_history_window as _resolve_prof_win,
         )
+        from stock_a.storage.postgres.baostock_price_facts import (
+            read_baostock_price_history_bulk as _read_prof_bulk,
+        )
+
+        # 多日 CORE_PROFILE 共用一次历史并集预读，消除逐日重复扫 PG（如 8 天 600 次会话缩至 82 次并集）。
+        try:
+            union_sessions_set: set[date] = set()
+            union_symbols_set: set[str] = set()
+            for _pday_text in pending_profile_days:
+                _pday = date.fromisoformat(_pday_text)
+                _pwin = int(
+                    profile_windows.get(
+                        _pday_text, plan.get("profile_history_session_count") or 1
+                    )
+                )
+                _, _psessions, _ = _resolve_prof_win(_pday_text, _pwin)
+                union_sessions_set.update(_psessions)
+                _puniv = _resolve_prof_univ(
+                    config,
+                    session_date=_pday,
+                    directory_capture_id=_day_universe_capture_id(_pday),
+                    research_eligible_only=False,
+                )
+                if _puniv.get("status") != "AVAILABLE":
+                    _puniv = _resolve_prof_univ(
+                        config,
+                        session_date=_pday,
+                        directory_capture_id=None,
+                        research_eligible_only=False,
+                    )
+                if _puniv.get("status") != "AVAILABLE":
+                    union_symbols_set.clear()
+                    break
+                union_symbols_set.update(_puniv.get("members", ()))
+            if union_sessions_set and union_symbols_set:
+                _union_sessions = tuple(sorted(union_sessions_set))
+                _union_symbols = tuple(sorted(union_symbols_set))
+                _union_chunks = [
+                    _union_symbols[i : i + 500]
+                    for i in range(0, len(_union_symbols), 500)
+                ]
+
+                def _prefetch_prof_chunk(
+                    _syms: tuple[str, ...],
+                ) -> dict[str, list[dict[str, Any]]] | None:
+                    _bulk = _read_prof_bulk(
+                        config,
+                        source_symbols=_syms,
+                        sessions=_union_sessions,
+                        price_coordinate="FORWARD_ADJUSTED",
+                        cutoff=cutoff,
+                        chunk_size=len(_syms),
+                    )
+                    if _bulk.get("status") != "AVAILABLE" or any(
+                        item.get("coverage_status") != "COMPLETE"
+                        or item.get("row_count") != item.get("expected_symbol_count")
+                        or item.get("completed_request_count")
+                        != item.get("expected_symbol_count")
+                        for item in _bulk.get("coverage", ())
+                    ):
+                        return None
+                    return _bulk["rows_by_symbol"]
+
+                _merged_histories: dict[str, list[dict[str, Any]]] = {}
+                _prefetch_ok = True
+                with _ProfReadExecutor(
+                    max_workers=min(2, max(1, len(_union_chunks)))
+                ) as _rpool:
+                    for _part in _rpool.map(_prefetch_prof_chunk, _union_chunks):
+                        if _part is None:
+                            _prefetch_ok = False
+                            break
+                        _merged_histories.update(_part)
+                if _prefetch_ok and len(_merged_histories) == len(_union_symbols):
+                    prefetched_profile_histories = _merged_histories
+        except Exception:  # noqa: BLE001 - 预读失败时安全回退逐日读取，不改变业务语义。
+            prefetched_profile_histories = None
 
         _prof_workers = min(8, max(1, (_os_prof.cpu_count() or 1) - 2))
         if _prof_workers > 1:
@@ -14064,6 +14147,7 @@ def _execute_shared_production_chain_impl(
                 profile_contract=profile_contract,
                 cross_section_universe_capture_id=_day_universe_capture_id(day),
                 compute_pool=shared_profile_pool,
+                prefetched_histories=prefetched_profile_histories,
             )
             profile_revision = profile.get("profile_revision")
             if isinstance(profile_revision, str) and profile_revision:
