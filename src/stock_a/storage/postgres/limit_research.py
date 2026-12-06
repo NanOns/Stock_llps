@@ -16,7 +16,10 @@ from stock_a.contracts.loader import (
 )
 
 from stock_a.domain.formal_cohort_registration import classify_code_level_stock_identity
-from stock_a.domain.formal_forward_benchmarks import evaluate_delisting_terminal_return
+from stock_a.domain.formal_forward_benchmarks import (
+    evaluate_delisting_terminal_return,
+    is_valid_frozen_benchmark_members,
+)
 from stock_a.research.core import CoreObservation, _prior_activity_ratio
 from stock_a.research.entry_history.support import (
     _field_from_pg_raw,
@@ -101,11 +104,102 @@ def invalidate_limit_day_dependencies(
         )
 
 
+def invalidate_limit_discovery(cursor: Any, *, changes: Set[tuple[date, str]]) -> None:
+    """按股票和官方前序会话标记需要重新核对的发现证据。"""
+    if not changes:
+        return
+    from stock_a.research.entry_context.sessions import _load_calendar
+
+    days, symbols = map(list, zip(*sorted(changes), strict=True))
+    cursor.execute(
+        """
+        SELECT DISTINCT e.t0_session, k.day
+        FROM unnest(%s::date[], %s::text[]) AS k(day, symbol)
+        JOIN stock.limit_research_event e ON e.source_symbol = k.symbol
+          AND e.currently_confirmed AND k.day >= e.listing_start AND k.day < e.t0_session
+          AND k.day BETWEEN e.profile_window_start AND e.profile_window_end
+        """,
+        (days, symbols),
+    )
+    by_birth: dict[date, set[date]] = {}
+    for t0, changed_day in cursor.fetchall():
+        by_birth.setdefault(t0, set()).add(changed_day)
+    pending = []
+    for t0, changed_days in by_birth.items():
+        _, _, _, sessions = _load_calendar(t0)
+        index = sessions.index(t0)
+        if changed_days.intersection(
+            sessions[max(0, index - ACTIVE_SESSION_COUNT) : index]
+        ):
+            pending.append(t0)
+    if pending:
+        cursor.execute(
+            """
+            UPDATE stock.limit_research_coverage_day SET needs_refresh = TRUE
+            WHERE trade_date = ANY(%s::date[]) AND NOT needs_refresh
+            """,
+            (pending,),
+        )
+
+
+def invalidate_limit_industry(
+    cursor: Any,
+    *,
+    session: date,
+    symbols: Sequence[str] | None = None,
+    horizon: int | None = None,
+) -> None:
+    """正式行业引用或冻结篮子变更时只撤下行业比较。"""
+    if symbols is not None and not symbols:
+        return
+    cursor.execute(
+        """
+        WITH revised AS (
+            UPDATE stock.limit_research_outcome o
+               SET sector_return = NULL, sector_excess = NULL, sector_quality = 'NOT_COMPUTED',
+                   invalidated_at = CURRENT_TIMESTAMP
+              FROM stock.limit_research_event e
+             WHERE o.limit_event_id = e.limit_event_id AND e.t0_session = %s
+               AND (%s::text[] IS NULL OR e.source_symbol = ANY(%s::text[]))
+               AND (%s::smallint IS NULL OR o.horizon = %s)
+               AND o.sector_quality <> 'NOT_COMPUTED'
+            RETURNING o.due_session
+        )
+        UPDATE stock.limit_tracking_day d SET needs_refresh = TRUE
+        WHERE d.trade_date IN (SELECT due_session FROM revised)
+        """,
+        (session, symbols, symbols, horizon, horizon),
+    )
+
+
 def invalidate_limit_identity_revisions(
     cursor: Any, *, periods: Sequence[tuple[str, date | None]]
 ) -> None:
     """撤下实际使用发生变化的证券身份事实的专题结果。"""
     symbols, starts = map(list, zip(*periods, strict=True))
+    cursor.execute(
+        """
+        WITH revised AS (
+            UPDATE stock.limit_research_outcome o
+               SET sector_return = NULL, sector_excess = NULL, sector_quality = 'NOT_COMPUTED',
+                   invalidated_at = CURRENT_TIMESTAMP
+              FROM stock.limit_research_event e
+             WHERE o.limit_event_id = e.limit_event_id
+               AND EXISTS (
+                   SELECT 1 FROM stock.formal_forward_benchmark_members m
+                   JOIN unnest(%s::text[], %s::date[]) AS k(symbol, changed_from)
+                     ON k.symbol = m.source_symbol
+                   WHERE m.t0_session = e.t0_session AND m.benchmark_kind = 'PRIMARY_INDUSTRY'
+                     AND m.benchmark_ref_id = o.sector_benchmark_ref
+                     AND (k.changed_from IS NULL OR k.changed_from <= o.due_session)
+               )
+            RETURNING o.due_session
+        )
+        UPDATE stock.limit_tracking_day d SET needs_refresh = TRUE
+        WHERE d.trade_date IN (SELECT due_session FROM revised)
+        """,
+        (symbols, starts),
+    )
     cursor.execute(
         """
         WITH changes AS (
@@ -154,8 +248,44 @@ def invalidate_limit_price_revisions(
     *,
     changed: Sequence[tuple[str, date]],
     raw_changed: Sequence[tuple[str, date]],
+    activity_changed: Sequence[tuple[str, date]],
 ) -> None:
     """在来源事务内撤下受影响的价格指标，保留独立基准和续板证据。"""
+    if activity_changed:
+        symbols, days = map(list, zip(*activity_changed, strict=True))
+        # 原20笔的最早日以内才会改变原分母。窗口因减员向前扩展时由出生生产者重取。
+        cursor.execute(
+            """
+            UPDATE stock.limit_research_coverage_day d SET needs_refresh = TRUE
+            WHERE EXISTS (
+                SELECT 1 FROM stock.limit_research_event e
+                JOIN unnest(%s::text[], %s::date[]) AS k(symbol, day)
+                  ON k.symbol = e.source_symbol AND k.day >= e.listing_start
+                 AND (k.day = e.t0_session OR k.day BETWEEN e.profile_window_start AND e.profile_window_end)
+                WHERE e.t0_session = d.trade_date AND e.currently_confirmed
+            )
+            """,
+            (symbols, days),
+        )
+    if raw_changed:
+        raw_days = sorted({day for _, day in raw_changed})
+        cursor.execute(
+            """
+            WITH affected AS (
+                UPDATE stock.limit_research_coverage_day SET needs_refresh = TRUE
+                WHERE trade_date = ANY(%s::date[])
+                RETURNING trade_date
+            )
+            UPDATE stock.limit_tracking_day t SET needs_refresh = TRUE
+            WHERE EXISTS (
+                SELECT 1 FROM affected d WHERE d.trade_date BETWEEN t.window_start AND t.trade_date
+            )
+            """,
+            (raw_days,),
+        )
+
+    if not changed:
+        return
     symbols, days = zip(*changed, strict=True)
     params = (list(symbols), list(days))
     cursor.execute(
@@ -166,6 +296,7 @@ def invalidate_limit_price_revisions(
             JOIN unnest(%s::text[], %s::date[]) AS k(source_symbol, trade_date)
               ON k.source_symbol = e.source_symbol
              AND k.trade_date BETWEEN e.profile_window_start AND e.profile_window_end
+             AND e.currently_confirmed
             WHERE e.t0_session = d.trade_date
         )
         """,
@@ -244,22 +375,6 @@ def invalidate_limit_price_revisions(
         """,
         params,
     )
-    if raw_changed:
-        raw_days = sorted({day for _, day in raw_changed})
-        cursor.execute(
-            """
-            WITH affected AS (
-                UPDATE stock.limit_research_coverage_day SET needs_refresh = TRUE
-                WHERE trade_date = ANY(%s::date[])
-                RETURNING trade_date
-            )
-            UPDATE stock.limit_tracking_day t SET needs_refresh = TRUE
-            WHERE EXISTS (
-                SELECT 1 FROM affected d WHERE d.trade_date BETWEEN t.window_start AND t.trade_date
-            )
-            """,
-            (raw_days,),
-        )
 
 
 _BIRTH_COVERAGE_KEYS_COMPLETE = """
@@ -717,54 +832,81 @@ def _read_fixed_industry_returns(
     due: date,
     cutoff: date,
     stock_basic_capture_id: int,
+    saved_industry: Sequence[tuple[str, date, str, Decimal, Decimal]],
 ) -> dict[tuple[str, date], tuple[str, Decimal | None]]:
     """冻结篮子及权重只读，当前同经济坐标的合法端点独立计算。"""
     cursor.execute(
         """
         WITH assignment AS (
-            SELECT o.source_symbol, b.t0_session, MIN(b.benchmark_ref_id) AS benchmark_ref_id
+            SELECT o.source_symbol, b.t0_session, MIN(b.benchmark_ref_id) AS benchmark_ref_id,
+                   MIN(b.basket_member_count) AS member_count
             FROM stock.formal_forward_benchmarks b
             JOIN stock.formal_research_observations o
               ON b.target_key = 'OBS:' || o.id::text AND b.t0_session = o.t0_session
+            JOIN stock.limit_research_event e
+              ON e.source_symbol = o.source_symbol AND e.t0_session = o.t0_session
+             AND e.currently_confirmed AND e.listing_start <= o.t0_session
             WHERE b.benchmark_kind = 'PRIMARY_INDUSTRY' AND o.entity_type = 'STOCK'
+              AND o.entity_id = e.source_symbol
               AND o.source_symbol = ANY(%s::text[]) AND b.t0_session = ANY(%s::date[])
             GROUP BY o.source_symbol, b.t0_session
-            HAVING COUNT(DISTINCT b.benchmark_ref_id) = 1
+            HAVING COUNT(DISTINCT ROW(b.benchmark_ref_id, b.basket_member_count)) = 1
+               AND MIN(b.basket_member_count) > 0
         )
-        SELECT a.source_symbol, a.t0_session, a.benchmark_ref_id, m.source_symbol, m.id,
-               m.weight_numerator, m.weight_denominator,
-               m.t0_p0_quality = 'OBSERVED' AND m.coordinate_quality = 'OBSERVED'
-                 AND proof.source_symbol IS NOT NULL AS qualified
+        SELECT a.source_symbol, a.t0_session, a.benchmark_ref_id, a.member_count,
+               m.source_symbol, m.member_entity_id, m.weight_numerator, m.weight_denominator,
+               (m.t0_p0_quality = 'OBSERVED' AND m.t0_p0_numerator > 0
+                 AND m.coordinate_quality = 'OBSERVED'
+                 AND frozen.capture_id IS NOT NULL AND proof.source_symbol IS NOT NULL) AS qualified
         FROM assignment a
         LEFT JOIN stock.formal_forward_benchmark_members m
           ON m.t0_session = a.t0_session AND m.benchmark_ref_id = a.benchmark_ref_id
          AND m.benchmark_kind = 'PRIMARY_INDUSTRY'
+        LEFT JOIN stock.source_captures frozen ON frozen.capture_id = m.price_source_capture_id
+         AND frozen.provider = 'BAOSTOCK' AND frozen.range_end_session <= %s
         LEFT JOIN stock.source_baostock_stock_basic proof
           ON proof.source_capture_id = %s AND proof.source_symbol = m.source_symbol
          AND proof.field_quality = 'OBSERVED' AND proof.security_type = 'STOCK'
          AND proof.ipo_date <= m.t0_session AND (proof.out_date IS NULL OR proof.out_date > %s)
+         AND m.member_entity_id = proof.source_symbol
+         AND EXISTS (
+             SELECT 1 FROM stock.source_captures c
+             WHERE c.capture_id = proof.source_capture_id AND c.provider = 'BAOSTOCK'
+               AND c.range_end_session <= %s
+         )
         """,
-        (list(symbols), list(birth_days), stock_basic_capture_id, due),
+        (list(symbols), list(birth_days), cutoff, stock_basic_capture_id, due, cutoff),
     )
-    baskets: dict[tuple[date, str], dict[str | None, tuple[Any, ...] | None]] = {}
+    baskets: dict[tuple[date, str], dict[str, tuple[str, Fraction | None, bool]]] = {}
+    counts: dict[tuple[date, str], set[int]] = {}
+    duplicate_baskets: set[tuple[date, str]] = set()
     assignments = {}
     for (
         symbol,
         t0,
         ref,
+        count,
         member,
-        member_id,
-        numerator,
-        denominator,
+        entity,
+        num,
+        den,
         qualified,
     ) in cursor.fetchall():
+        key = (t0, ref)
         assignments[symbol, t0] = ref
-        members = baskets.setdefault((t0, ref), {})
-        entry = (member_id, numerator, denominator, qualified)
-        if member not in members:
-            members[member] = entry
-        elif members[member] != entry:
-            members[member] = None
+        counts.setdefault(key, set()).add(count)
+        members = baskets.setdefault(key, {})
+        if member is None:
+            continue
+        weight = (
+            Fraction(num) / Fraction(den)
+            if num is not None and den and den > 0
+            else None
+        )
+        entry = (entity, weight, qualified)
+        if member in members and members[member] != entry:
+            duplicate_baskets.add(key)
+        members[member] = entry
     if not assignments:
         return {}
     earliest = min(birth_days)
@@ -781,25 +923,37 @@ def _read_fixed_industry_returns(
         sessions=tuple(day for day in sessions if earliest <= day <= due),
         cutoff=cutoff,
     )
+    saved_by_basket: dict[tuple[date, str], set[Decimal]] = {}
+    for symbol, t0, ref, numerator, denominator in saved_industry:
+        if assignments.get((symbol, t0)) == ref:
+            saved_by_basket.setdefault((t0, ref), set()).add(numerator / denominator)
     results = {}
-    for (t0, ref), members in baskets.items():
+    for key, members in baskets.items():
+        t0, _ = key
+        if key in duplicate_baskets or counts[key] != {len(members)}:
+            continue
+        if not is_valid_frozen_benchmark_members(
+            "PRIMARY_INDUSTRY",
+            entity_ids=[entity for entity, _, _ in members.values()],
+            weights=[weight for _, weight, _ in members.values()],
+        ):
+            continue
         weighted = []
-        for member, proof in members.items():
-            if member is None or proof is None:
-                break
-            _, numerator, denominator, qualified = proof
-            if not qualified or numerator <= 0 or denominator <= 0:
+        for member, (_, weight, qualified) in members.items():
+            if not qualified or weight is None:
                 break
             value, _ = _observed_return(
                 prices.get(member, {}), member, t0, due, sessions=sessions
             )
             if value is None:
                 break
-            weighted.append((value, numerator / denominator))
-        if weighted and len(weighted) == len(members):
-            results[t0, ref] = sum(value * weight for value, weight in weighted) / sum(
-                weight for _, weight in weighted
-            )
+            weighted.append(Fraction(value) * weight)
+        if len(weighted) == len(members):
+            saved_values = saved_by_basket.get(key, set())
+            if len(saved_values) == 1:
+                results[key] = next(iter(saved_values))
+            elif not saved_values:
+                results[key] = _decimal_fraction(sum(weighted, Fraction(0)))
     return {
         (symbol, t0): (ref, results.get((t0, ref)))
         for (symbol, t0), ref in assignments.items()
@@ -938,14 +1092,18 @@ def persist_limit_outcomes(
         index_points = dict(cursor.fetchall())
         cursor.execute(
             """
-            SELECT o.source_symbol, b.t0_session, MIN(b.benchmark_ref_id),
-                   MIN(b.benchmark_return_num), MIN(b.benchmark_return_den)
+            SELECT DISTINCT o.source_symbol, b.t0_session, b.benchmark_ref_id,
+                   b.benchmark_return_num, b.benchmark_return_den
             FROM stock.formal_forward_benchmarks b
             JOIN stock.formal_research_observations o
               ON b.target_key = 'OBS:' || o.id::text AND o.t0_session = b.t0_session
+            JOIN unnest(%s::date[], %s::smallint[]) AS matching(birth, horizon)
+              ON matching.birth = b.t0_session
             WHERE o.entity_type = 'STOCK' AND o.source_symbol = ANY(%s::text[])
               AND b.t0_session = ANY(%s::date[]) AND b.endpoint_session = %s
               AND b.benchmark_kind = 'PRIMARY_INDUSTRY' AND b.outcome_quality = 'OBSERVED'
+              AND b.estimated_member_count = 0 AND b.horizon = matching.horizon
+              AND o.entity_id = o.source_symbol
               AND b.basket_member_count > 0 AND b.evaluable_member_count = b.basket_member_count
               AND b.benchmark_return_num IS NOT NULL AND b.benchmark_return_den > 0
               AND NOT EXISTS (
@@ -957,24 +1115,20 @@ def persist_limit_outcomes(
                   WHERE member.t0_session = b.t0_session
                     AND member.benchmark_kind = b.benchmark_kind
                     AND member.benchmark_ref_id = b.benchmark_ref_id
-                    AND GREATEST(member.updated_at, quote.qfq_observed_completed_at) > b.updated_at
+                    AND GREATEST(member.updated_at, quote.qfq_observed_completed_at,
+                                 quote.raw_observed_completed_at) > b.updated_at
               )
-              AND NOT EXISTS (
-                  SELECT 1 FROM stock.limit_research_event e
-                  JOIN stock.limit_research_outcome prior USING (limit_event_id)
-                  WHERE e.source_symbol = o.source_symbol AND e.t0_session = b.t0_session
-                    AND prior.due_session = b.endpoint_session
-                    AND prior.sector_quality = 'NOT_COMPUTED'
-              )
-            GROUP BY o.source_symbol, b.t0_session
-            HAVING COUNT(DISTINCT ROW(b.benchmark_ref_id, b.benchmark_return_num, b.benchmark_return_den)) = 1
             """,
-            (sorted({row[1] for row in events}), sorted(birth_days), due, cutoff),
+            (
+                list(birth_days),
+                list(birth_days.values()),
+                sorted({row[1] for row in events}),
+                sorted(birth_days),
+                due,
+                cutoff,
+            ),
         )
-        sector_comparisons = {
-            (symbol, t0): (ref, numerator / denominator)
-            for symbol, t0, ref, numerator, denominator in cursor.fetchall()
-        }
+        saved_industry = cursor.fetchall()
         cursor.execute(
             """
             SELECT o.source_symbol, o.t0_session, f.terminal_value_numerator, f.terminal_value_denominator,
@@ -1041,8 +1195,8 @@ def persist_limit_outcomes(
             for key, values in terminal_candidates.items()
             if len(values) == 1
         }
-        if stock_basic_capture_id is not None:
-            for key, comparison in _read_fixed_industry_returns(
+        sector_comparisons = (
+            _read_fixed_industry_returns(
                 cursor,
                 symbols=sorted({row[1] for row in events}),
                 birth_days=sorted(birth_days),
@@ -1050,9 +1204,11 @@ def persist_limit_outcomes(
                 due=due,
                 cutoff=cutoff,
                 stock_basic_capture_id=stock_basic_capture_id,
-            ).items():
-                if key not in sector_comparisons:
-                    sector_comparisons[key] = comparison
+                saved_industry=saved_industry,
+            )
+            if stock_basic_capture_id is not None
+            else {}
+        )
 
         inserts = []
         for event_id, symbol, t0, capture, current, state in events:
@@ -2032,7 +2188,8 @@ def persist_limit_birth_from_source(
                 FROM stock.limit_research_event e
                 JOIN stock.formal_research_observations o ON o.source_symbol = e.source_symbol
                 WHERE e.t0_session = %s AND e.currently_confirmed
-                  AND o.entity_type = 'STOCK' AND o.t0_session = ANY(%s::date[])
+                  AND o.entity_type = 'STOCK' AND o.entity_id = e.source_symbol
+                  AND o.t0_session = ANY(%s::date[])
                   AND o.t0_session >= e.listing_start
                   AND o.enrollment_kind IN ('ENTRY', 'REENTRY')
                   AND o.rule_id = ANY(%s::text[])
@@ -2057,6 +2214,7 @@ def persist_limit_birth_from_source(
                           SELECT 1 FROM stock.formal_cohort_evaluations f
                           WHERE f.source_symbol = e.source_symbol AND f.target_session = day.session
                             AND f.rule_id = wanted.rule_id AND f.entity_type = 'STOCK'
+                            AND f.entity_id = e.source_symbol
                             AND f.universe_status = 'ELIGIBLE' AND f.state = 'FALSE'
                             AND GREATEST(f.created_at, f.updated_at)
                                 < (e.t0_session::timestamp AT TIME ZONE 'Asia/Shanghai')
@@ -2530,27 +2688,31 @@ def read_limit_event(
             (saved_before, saved_before, event_id, as_of, saved_before, saved_before),
         )
         observations = rows()
+        expected_due = {
+            horizon: sessions[t0_index + horizon]
+            for horizon in OUTCOME_HORIZONS
+            if t0_index + horizon < len(sessions)
+        }
         cursor.execute(
             """
-            SELECT * FROM stock.limit_research_outcome
-            WHERE limit_event_id = %s AND due_session <= %s
-              AND (%s::timestamptz IS NULL OR GREATEST(computed_at, invalidated_at) < %s)
-            ORDER BY horizon
+            SELECT o.* FROM stock.limit_research_outcome o
+            JOIN unnest(%s::smallint[], %s::date[]) AS k(horizon, due)
+              ON o.horizon = k.horizon AND o.due_session = k.due
+            WHERE o.limit_event_id = %s AND k.due <= %s
+            ORDER BY o.horizon
             """,
-            (event_id, as_of, saved_before, saved_before),
+            (list(expected_due), list(expected_due.values()), event_id, as_of),
         )
-        outcomes = {row["horizon"]: row for row in rows()}
+        outcomes = {}
         unavailable_horizons: set[int] = set()
-        if saved_before is not None:
-            cursor.execute(
-                """
-                SELECT horizon FROM stock.limit_research_outcome
-                WHERE limit_event_id = %s AND due_session <= %s
-                  AND GREATEST(computed_at, invalidated_at) >= %s
-                """,
-                (event_id, as_of, saved_before),
+        for row in rows():
+            last_changed = max(
+                row["computed_at"], row["invalidated_at"] or row["computed_at"]
             )
-            unavailable_horizons = {row[0] for row in cursor.fetchall()}
+            if saved_before is not None and last_changed >= saved_before:
+                unavailable_horizons.add(row["horizon"])
+            else:
+                outcomes[row["horizon"]] = row
         cursor.execute(
             f"""
             SELECT a.*, ({_T0_NEW_DISPUTE}) AS reopened_by_dispute
@@ -2648,7 +2810,7 @@ def read_limit_event(
             index = t0_index + term
             outcomes[term] = {
                 "horizon": term,
-                "due_session": sessions[index] if index < len(sessions) else None,
+                "due_session": expected_due.get(term),
                 "status": "NOT_DUE"
                 if index > as_of_index
                 else "HISTORY_UNAVAILABLE"
@@ -2709,7 +2871,6 @@ def read_limit_history(
     end: date,
     as_of: date,
     sessions: Sequence[date],
-    mature_birth_through: date | None,
     horizon: int,
     group_by: str,
     view: str = "RETROSPECTIVE",
@@ -2719,6 +2880,13 @@ def read_limit_history(
 ) -> dict[str, Any]:
     """仅聚合现存期限行，同时独立统计已到期却缺行的样本。"""
     window = tuple(day for day in sessions if start <= day <= end)
+    due_by_birth = {
+        birth: due
+        for index, birth in enumerate(sessions)
+        if start <= birth <= end
+        and index + horizon < len(sessions)
+        and (due := sessions[index + horizon]) <= as_of
+    }
     group_column = {
         "board": "e.board_at_t0",
         "all": "'ALL'::text",
@@ -2819,11 +2987,12 @@ def read_limit_history(
             WITH bounds AS (
                 SELECT %s::date AS as_of, %s::timestamptz AS saved_before, %s::date[] AS sessions
             ),
+            expected AS (SELECT * FROM unnest(%s::date[], %s::date[]) AS k(birth, due)),
             base AS (
                 SELECT {group_column} AS group_key,
                        e.limit_event_id, e.source_symbol, e.listing_start, e.t0_session,
                        e.pre_position20, e.pre_position20_quality,
-                       COALESCE(e.t0_session <= %s, FALSE) AS due,
+                       k.due IS NOT NULL AS due,
                        o.limit_event_id AS generated_id, o.endpoint_kind, e.early_discovery_quality,
                        o.endpoint_quality, o.mfe_quality, o.mae_quality, o.mdd_quality,
                        CASE WHEN 'NOT_COMPUTED' IN (o.endpoint_quality, o.market_quality)
@@ -2840,9 +3009,10 @@ def read_limit_history(
                 CROSS JOIN bounds
                 JOIN stock.limit_research_coverage_day c
                   ON c.trade_date = e.t0_session AND NOT c.needs_refresh
+                LEFT JOIN expected k ON k.birth = e.t0_session
                 LEFT JOIN stock.limit_research_outcome o
                   ON o.limit_event_id = e.limit_event_id AND o.horizon = %s
-                 AND o.due_session <= %s
+                 AND o.due_session = k.due
                  AND (%s::timestamptz IS NULL OR GREATEST(o.computed_at, o.invalidated_at) < %s)
                 {group_join}
                 WHERE e.currently_confirmed AND e.t0_session = ANY(%s::date[])
@@ -2854,9 +3024,9 @@ def read_limit_history(
         as_of,
         saved_before,
         list(sessions),
-        mature_birth_through,
+        list(due_by_birth),
+        list(due_by_birth.values()),
         horizon,
-        as_of,
         saved_before,
         saved_before,
         list(window),
@@ -2983,6 +3153,7 @@ def read_limit_history(
         cursor.execute(
             """
             WITH bounds AS (SELECT %s::timestamptz AS saved_before),
+            expected AS (SELECT * FROM unnest(%s::date[], %s::date[]) AS k(birth, due)),
             candidates AS (
                 SELECT DISTINCT o.id, o.t0_session, o.source_symbol
                 FROM stock.formal_research_observations o
@@ -3014,8 +3185,9 @@ def read_limit_history(
                        CASE WHEN COUNT(DISTINCT f.target_return_numerator / f.target_return_denominator) = 1
                             THEN MIN(f.target_return_numerator / f.target_return_denominator) END AS actual_return
                 FROM candidates c CROSS JOIN bounds
+                LEFT JOIN expected k ON k.birth = c.t0_session
                 LEFT JOIN stock.formal_forward_target_outcomes f
-                  ON f.observation_id = c.id AND f.horizon = %s AND f.endpoint_session <= %s
+                  ON f.observation_id = c.id AND f.horizon = %s AND f.endpoint_session = k.due
                  AND f.outcome_quality = 'OBSERVED' AND f.target_return_denominator > 0
                  AND f.quote_age_sessions IS NULL AND f.terminal_value_quality = 'NOT_APPLICABLE'
                  AND (bounds.saved_before IS NULL OR GREATEST(f.created_at, f.updated_at) < bounds.saved_before)
@@ -3024,7 +3196,13 @@ def read_limit_history(
             SELECT COUNT(*), COUNT(actual_return), AVG(actual_return)
             FROM security_days
             """,
-            (saved_before, list(window), horizon, as_of),
+            (
+                saved_before,
+                list(due_by_birth),
+                list(due_by_birth.values()),
+                list(window),
+                horizon,
+            ),
         )
         control_total, control_n, control_mean = cursor.fetchone()
         comparison.update(

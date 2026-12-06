@@ -5087,16 +5087,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "LIMIT_HISTORY_QUERY_INVALID",
                         "历史观察日须为官方交易会话。",
                     )
-                index = sessions.index(as_of)
                 result = read_limit_history(
                     self.preview_server.state.config,
                     start=start,
                     end=end,
                     as_of=as_of,
                     sessions=sessions,
-                    mature_birth_through=sessions[index - horizon]
-                    if index >= horizon
-                    else None,
                     horizon=horizon,
                     group_by=group_by,
                     view=view,

@@ -6417,6 +6417,61 @@ def _cleanup_preview_date(value: Any) -> date:
     )
 
 
+def _invalidate_limit_before_formal_cleanup(
+    cursor: Any,
+    *,
+    session: date,
+    observation_ids: Sequence[int] | None = None,
+    evaluation_ids: Sequence[int] | None = None,
+    all_industry: bool = True,
+    benchmark_only: bool = False,
+) -> None:
+    from .formal_cohort import (
+        FORMAL_STOCK_RULES,
+        invalidate_limit_from_cohort_changes,
+    )
+
+    discovery_rows = []
+    industry_symbols = []
+    if not benchmark_only:
+        cursor.execute(
+            """
+            SELECT DISTINCT t0_session, source_symbol, rule_id, enrollment_kind
+            FROM stock.formal_research_observations
+            WHERE t0_session = %s AND entity_type = 'STOCK'
+              AND source_symbol IS NOT NULL AND entity_id = source_symbol
+              AND (%s::bigint[] IS NULL OR id = ANY(%s::bigint[]))
+            """,
+            (session, observation_ids, observation_ids),
+        )
+        removed = cursor.fetchall()
+        discovery_rows = [
+            (day, symbol, rule)
+            for day, symbol, rule, kind in removed
+            if kind in {"ENTRY", "REENTRY"}
+        ]
+        industry_symbols = sorted({row[1] for row in removed})
+        cursor.execute(
+            """
+            SELECT DISTINCT target_session, source_symbol, rule_id
+            FROM stock.formal_cohort_evaluations
+            WHERE target_session = %s AND entity_type = 'STOCK'
+              AND source_symbol IS NOT NULL AND entity_id = source_symbol
+              AND universe_status = 'ELIGIBLE' AND state = 'FALSE'
+              AND rule_id = ANY(%s::text[])
+              AND (%s::bigint[] IS NULL OR id = ANY(%s::bigint[]))
+            """,
+            (session, list(FORMAL_STOCK_RULES), evaluation_ids, evaluation_ids),
+        )
+        discovery_rows.extend(cursor.fetchall())
+    invalidate_limit_from_cohort_changes(
+        cursor,
+        discovery_rows=discovery_rows,
+        industry_session=session,
+        industry_symbols=None if all_industry else industry_symbols,
+    )
+
+
 def clear_derived_module(
     config: Mapping[str, Any],
     module_code: str,
@@ -6551,6 +6606,13 @@ def clear_derived_module(
                 observation_ids = list(dependent_ids.get("observation_ids", ()))
                 evaluation_ids = list(dependent_ids.get("evaluation_ids", ()))
                 target_keys = [f"OBS:{item}" for item in observation_ids]
+                _invalidate_limit_before_formal_cleanup(
+                    cursor,
+                    session=target_session,
+                    observation_ids=observation_ids,
+                    evaluation_ids=evaluation_ids,
+                    all_industry=not scoped_cohort_clear,
+                )
                 for table, query, params in (
                     (
                         "stock.formal_structure_first_events",
@@ -6659,6 +6721,11 @@ def clear_derived_module(
             elif module_code == "FORMAL_BENCHMARK_M5":
                 dependent_ids = version.get("dependent_ids", {})
                 observation_ids = list(dependent_ids.get("observation_ids", ()))
+                _invalidate_limit_before_formal_cleanup(
+                    cursor,
+                    session=target_session,
+                    benchmark_only=True,
+                )
                 for table, query, params in (
                     (
                         "stock.formal_m5_control_outcomes",
@@ -7400,6 +7467,7 @@ def clear_derived_module(
             )
             r05_t0_sessions = [row[0] for row in cursor.fetchall()]
             for t0_session in r05_t0_sessions:
+                _invalidate_limit_before_formal_cleanup(cursor, session=t0_session)
                 for table, query in (
                     (
                         "stock.formal_structure_first_events",
@@ -8289,6 +8357,7 @@ def clear_derived_module(
                 )
 
             for target_session in reversed(r05_invalidated_sessions):
+                _invalidate_limit_before_formal_cleanup(cursor, session=target_session)
                 cursor.execute(
                     """SELECT id FROM stock.formal_cohort_evaluations
                        WHERE target_session=%s ORDER BY id""",
@@ -15859,6 +15928,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 )
 
             for t0_session in t0_changed:
+                _invalidate_limit_before_formal_cleanup(cursor, session=t0_session)
                 observation_ids = observation_ids_by_t0.get(t0_session, [])
                 if observation_ids:
                     for table, query in (

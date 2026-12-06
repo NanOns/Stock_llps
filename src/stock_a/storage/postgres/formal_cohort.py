@@ -514,6 +514,33 @@ def read_formal_cohort_rule_completion_statuses(
         )
 
 
+def invalidate_limit_from_cohort_changes(
+    cursor: Any,
+    *,
+    discovery_rows: Sequence[tuple[date, str, str]],
+    industry_session: date | None = None,
+    industry_symbols: Sequence[str] | None = None,
+) -> None:
+    """衔接已部署专题，使用上游实际变更的股票与日期。"""
+    cursor.execute("SELECT to_regclass('stock.limit_research_outcome') IS NOT NULL")
+    if not cursor.fetchone()[0]:
+        return
+    from .limit_research import invalidate_limit_discovery, invalidate_limit_industry
+
+    invalidate_limit_discovery(
+        cursor,
+        changes={
+            (day, symbol)
+            for day, symbol, rule in discovery_rows
+            if rule in FORMAL_STOCK_RULES
+        },
+    )
+    if industry_session is not None:
+        invalidate_limit_industry(
+            cursor, session=industry_session, symbols=industry_symbols
+        )
+
+
 def persist_formal_cohort_day(
     config: Mapping[str, Any],
     *,
@@ -621,10 +648,27 @@ def persist_formal_cohort_day(
             other_universe_sets[0] if other_universe_consistent else None
         )
 
+        discovery_rows: list[tuple[date, str, str]] = []
         compare_eval_fields = (4, 5, 6, 7, 8, 9, 10, 12)
         for key in set(old_eval_by_key) | set(incoming_eval_by_key):
             old_row = old_eval_by_key.get(key)
             new_row = incoming_eval_by_key.get(key)
+            if key[0] in FORMAL_STOCK_RULES and key[1] == "STOCK":
+                old_basis = (
+                    tuple(old_row[i] for i in compare_eval_fields) if old_row else None
+                )
+                new_basis = (
+                    tuple(new_row[i] for i in compare_eval_fields) if new_row else None
+                )
+                if old_basis != new_basis:
+                    discovery_rows.extend(
+                        (target_session, row[4], key[0])
+                        for row in (old_row, new_row)
+                        if row
+                        and row[4] == key[2]
+                        and row[7] == "ELIGIBLE"
+                        and row[8] == "FALSE"
+                    )
             if old_row is None or new_row is None:
                 changed_rules.add(key[0])
                 row = new_row if new_row is not None else old_row
@@ -705,6 +749,28 @@ def persist_formal_cohort_day(
                 obs_keys_that_changed.add(key)
                 changed_rules.add(key[0])
 
+        industry_symbols: set[str] = set()
+        for key in obs_keys_that_changed:
+            if key[1] != "STOCK":
+                continue
+            old_row = old_obs_by_key.get(key)
+            for row in (old_row[1:] if old_row else None, incoming_obs_by_key.get(key)):
+                if row and row[6] == key[2]:
+                    if row[7] in {"ENTRY", "REENTRY"}:
+                        discovery_rows.append((target_session, row[6], key[0]))
+                    industry_symbols.add(row[6])
+        for key in old_obs_by_key.keys() & incoming_obs_by_key.keys():
+            old = old_obs_by_key[key][1:]
+            new = incoming_obs_by_key[key]
+            if (
+                key[1] == "STOCK"
+                and key[0] in FORMAL_STOCK_RULES
+                and new[6] == key[2]
+                and new[7] in {"ENTRY", "REENTRY"}
+                and (old[25] != new[25] or (old[26] is None and new[26] is not None))
+            ):
+                discovery_rows.append((target_session, new[6], key[0]))
+
         changed_obs_ids = {
             int(old_obs_by_key[key][0])
             for key in obs_keys_that_changed
@@ -738,9 +804,23 @@ def persist_formal_cohort_day(
             )
             if descendant_ids:
                 cursor.execute(
-                    "DELETE FROM stock.formal_research_observations WHERE id=ANY(%s::bigint[])",
+                    """DELETE FROM stock.formal_research_observations WHERE id=ANY(%s::bigint[])
+                       RETURNING t0_session, source_symbol, rule_id, entity_type, enrollment_kind""",
                     (sorted(descendant_ids),),
                 )
+                descendant_industry: dict[date, set[str]] = {}
+                for day, symbol, rule, entity_type, kind in cursor.fetchall():
+                    if symbol and entity_type == "STOCK":
+                        if kind in {"ENTRY", "REENTRY"}:
+                            discovery_rows.append((day, symbol, rule))
+                        descendant_industry.setdefault(day, set()).add(symbol)
+                for day, symbols in descendant_industry.items():
+                    invalidate_limit_from_cohort_changes(
+                        cursor,
+                        discovery_rows=(),
+                        industry_session=day,
+                        industry_symbols=sorted(symbols),
+                    )
         eval_id_by_key: dict[tuple[str, str, str], int] = {}
         eval_placeholders = ", ".join(["%s"] * len(_EVAL_COLUMNS))
         eval_cols_sql = ", ".join(_EVAL_COLUMNS)
@@ -749,13 +829,22 @@ def persist_formal_cohort_day(
             for column in _EVAL_COLUMNS
             if column not in {"target_session", "rule_id", "entity_type", "entity_id"}
         )
+        eval_material_cols = [_EVAL_COLUMNS[i] for i in compare_eval_fields]
+        eval_changed_sql = (
+            "ROW("
+            + ", ".join(f"stored.{c}" for c in eval_material_cols)
+            + ") IS DISTINCT FROM ROW("
+            + ", ".join(f"EXCLUDED.{c}" for c in eval_material_cols)
+            + ")"
+        )
         if evaluations:
             for row in evaluations:
                 cursor.execute(
-                    f"""INSERT INTO stock.formal_cohort_evaluations ({eval_cols_sql})
+                    f"""INSERT INTO stock.formal_cohort_evaluations AS stored ({eval_cols_sql})
                         VALUES ({eval_placeholders})
                         ON CONFLICT (target_session,rule_id,entity_type,entity_id)
-                        DO UPDATE SET {eval_updates},updated_at=clock_timestamp()
+                        DO UPDATE SET {eval_updates},updated_at=CASE WHEN {eval_changed_sql}
+                            THEN clock_timestamp() ELSE stored.updated_at END
                         RETURNING id, rule_id, entity_type, entity_id""",
                     row,
                 )
@@ -820,11 +909,24 @@ def persist_formal_cohort_day(
                     "observation_sub_key",
                 }
             )
+            obs_material_cols = [_OBS_COLUMNS[i] for i in (*financial_obs_indexes, 25)]
+            obs_changed_sql = (
+                "ROW("
+                + ", ".join(
+                    f"stock.formal_research_observations.{c}" for c in obs_material_cols
+                )
+                + ") IS DISTINCT FROM ROW("
+                + ", ".join(f"EXCLUDED.{c}" for c in obs_material_cols)
+                + ")"
+            )
             cursor.executemany(
                 f"""INSERT INTO stock.formal_research_observations ({obs_cols_sql})
                     VALUES ({obs_placeholders})
                     ON CONFLICT (t0_session,time_lane,rule_id,entity_type,entity_id,observation_sub_key)
-                    DO UPDATE SET {obs_updates},updated_at=clock_timestamp()""",
+                    DO UPDATE SET {obs_updates},updated_at=CASE WHEN {obs_changed_sql}
+                        OR (stock.formal_research_observations.first_captured_at IS NULL
+                            AND EXCLUDED.first_captured_at IS NOT NULL)
+                        THEN clock_timestamp() ELSE stock.formal_research_observations.updated_at END""",
                 observations,
             )
             obs_count = len(observations)
@@ -1023,6 +1125,18 @@ def persist_formal_cohort_day(
             cursor.execute(
                 "DELETE FROM stock.formal_forward_benchmarks WHERE t0_session=%s",
                 (target_session,),
+            )
+
+        if discovery_rows or basket_inputs_changed or industry_symbols:
+            invalidate_limit_from_cohort_changes(
+                cursor,
+                discovery_rows=discovery_rows,
+                industry_session=target_session
+                if basket_inputs_changed or industry_symbols
+                else None,
+                industry_symbols=None
+                if basket_inputs_changed
+                else sorted(industry_symbols),
             )
 
     return {
