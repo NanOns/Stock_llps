@@ -3610,20 +3610,17 @@ def read_limit_history(
         """,
         "financial": """
             LEFT JOIN LATERAL (
-                SELECT CASE WHEN f.change_kind IN ('TURN_PROFIT', 'TURN_LOSS', 'BREAK_EVEN', 'FROM_BREAK_EVEN', 'TO_BREAK_EVEN', 'UNCHANGED_ZERO')
-                            THEN f.change_kind
-                            WHEN SIGN(f.current_value) = SIGN(f.prior_value)
-                              AND f.current_value <> 0 THEN 'NO_SIGN_TRANSITION' END AS change_kind
+                SELECT CASE WHEN f.change_kind = 'COMPARABLE_DELTA' THEN 'NO_SIGN_TRANSITION'
+                            ELSE f.change_kind END AS change_kind
                 FROM stock.fund_change_fact f
                 WHERE f.source_symbol = e.source_symbol AND f.listing_start = e.listing_start
                   AND f.family = 'PROFIT' AND f.metric_code = 'net_profit'
                   AND f.comparison_kind = 'YOY' AND f.report_end <= e.t0_session
                   AND f.quality = 'OBSERVED'
                   AND f.current_value IS NOT NULL AND f.prior_value IS NOT NULL
-                  AND f.prior_report_end IS NOT NULL AND f.delta_unit IS NOT NULL
+                  AND f.prior_report_end IS NOT NULL AND f.delta_unit = 'CNY'
                   AND bounds.saved_before IS NULL
                   AND f.available_at <= (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
-                  AND (bounds.saved_before IS NULL OR f.available_at < bounds.saved_before)
                   AND EXISTS (
                       SELECT 1 FROM stock.fund_profit_quarter p
                       WHERE p.source_symbol = f.source_symbol AND p.listing_start = f.listing_start

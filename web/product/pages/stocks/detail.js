@@ -30,6 +30,9 @@ import {
 } from "../../core/format.js";
 import {
   coordinateLabel,
+  FINANCIAL_CHANGE_LABELS,
+  FINANCIAL_FAMILY_LABELS,
+  FINANCIAL_METRIC_LABELS,
   reasonLabel,
   riskLabel,
   scenarioDescription,
@@ -38,7 +41,10 @@ import {
   statusTagClass,
   structureLabel,
 } from "../../core/labels.js";
-import { FINANCIAL_CHANGE_LABELS } from "../../core/labels.js";
+import {
+  financialChangeEvidence,
+  formatFinancialValue,
+} from "../../core/financial-display.js";
 import { navigateTo, navigateToSector } from "../../core/router.js";
 import {
   fetchStockFocusHistory,
@@ -1388,47 +1394,6 @@ export function mountStockDetailView(
     view.add(new Option("当时可得", "AS_KNOWN"));
     const host = document.createElement("div");
     detailBody.append(view, host);
-    const metricLabels = {
-      roe_avg: "平均净资产收益率",
-      np_margin: "销售净利率",
-      gp_margin: "销售毛利率",
-      net_profit: "净利润",
-      eps_ttm: "滚动每股收益",
-      main_revenue: "主营业务收入",
-      total_shares: "总股本",
-      liquid_shares: "流通股本",
-      receivable_turnover: "应收账款周转率",
-      receivable_days: "应收账款周转天数",
-      inventory_turnover: "存货周转率",
-      inventory_days: "存货周转天数",
-      current_asset_turnover: "流动资产周转率",
-      asset_turnover: "总资产周转率",
-      yoy_equity: "净资产同比",
-      yoy_assets: "总资产同比",
-      yoy_ni: "净利润同比（来源独立字段）",
-      yoy_eps_basic: "基本每股收益同比",
-      yoy_pni: "归母净利润同比",
-      yoy_net_profit: "净利润同比",
-      current_ratio: "流动比率",
-      quick_ratio: "速动比率",
-      cash_ratio: "现金比率",
-      liability_to_asset: "资产负债率",
-      asset_to_equity: "权益乘数",
-      yoy_liabilities: "负债同比",
-      current_asset_to_asset: "流动资产占总资产比率",
-      noncurrent_asset_to_asset: "非流动资产占总资产比率",
-      tangible_asset: "有形资产比率",
-      ebit_to_interest: "息税前利润与利息之比",
-      cfo_to_revenue: "经营现金流与营业收入之比",
-      cfo_to_profit: "经营现金流与净利润之比",
-      cfo_to_gross_revenue: "经营现金流与营业总收入之比",
-      dupont_roe: "杜邦净资产收益率",
-      parent_ni_to_ni: "归母净利润占净利润比率",
-      ni_to_revenue: "净利润与收入之比",
-      tax_burden: "税负因子",
-      interest_burden: "利息负担因子",
-      ebit_to_revenue: "息税前利润与收入之比",
-    };
     let requestId = 0;
 
     async function load() {
@@ -1487,51 +1452,8 @@ export function mountStockDetailView(
             ],
           }),
         );
-        const families = {
-          PROFIT: "盈利",
-          OPERATION: "营运",
-          GROWTH: "成长",
-          BALANCE: "偿债",
-          CASHFLOW: "现金流",
-          DUPONT: "杜邦",
-        };
         for (const item of result.changes || []) {
-          host.append(
-            createEvidenceBlock({
-              summary: `${families[item.family]} · ${statusLabel(item.change_kind, FINANCIAL_CHANGE_LABELS)}`,
-              rows: [
-                ["报告期", item.report_end],
-                ["可用时钟", item.available_at],
-                [
-                  "指标",
-                  metricLabels[item.metric_code] ||
-                    FINANCIAL_CHANGE_LABELS[item.change_kind] ||
-                    "来源指标",
-                ],
-                [
-                  "当前值",
-                  item.delta_unit === "RATIO"
-                    ? formatPercent(item.current_value)
-                    : item.current_value,
-                ],
-                ["比较基期", item.prior_report_end],
-                ["基期值", item.prior_value],
-                [
-                  "比较类型",
-                  statusLabel(item.comparison_kind, FINANCIAL_CHANGE_LABELS),
-                ],
-                ["差值", item.delta_value],
-                [
-                  item.comparison_kind === "SOURCE_YOY"
-                    ? "来源单位"
-                    : "差值单位",
-                  statusLabel(item.delta_unit, FINANCIAL_CHANGE_LABELS),
-                ],
-                ["相对变动率", formatPercent(item.native_relative_change)],
-                ["口径限制", item.reason],
-              ],
-            }),
-          );
+          host.append(createEvidenceBlock(financialChangeEvidence(item)));
         }
         const metadata = {
           source_symbol: "来源代码",
@@ -1547,7 +1469,7 @@ export function mountStockDetailView(
           if (!reports.length) {
             host.append(
               createEvidenceBlock({
-                summary: `${families[family]} · 暂无该视角可得报告`,
+                summary: `${FINANCIAL_FAMILY_LABELS[family]} · 暂无该视角可得报告`,
                 rows: [["状态", "NOT_COMPUTED"]],
               }),
             );
@@ -1556,18 +1478,21 @@ export function mountStockDetailView(
           for (const report of reports) {
             host.append(
               createEvidenceBlock({
-                summary: `${families[family]} · ${report.report_end}`,
+                summary: `${FINANCIAL_FAMILY_LABELS[family]} · ${report.report_end}`,
                 rows: [
                   ...Object.entries(report)
-                    .filter(([key]) => key in metadata || key in metricLabels)
+                    .filter(
+                      ([key]) =>
+                        key in metadata || key in FINANCIAL_METRIC_LABELS,
+                    )
                     .flatMap(([key, value]) => {
                       if (key in metadata) return [[metadata[key], value]];
-                      const label = metricLabels[key];
+                      const label = FINANCIAL_METRIC_LABELS[key];
                       const contract = result.field_contracts?.[family]?.[key];
                       return [
                         [
-                          `${label}（${contract?.source_field || key} · 原生）`,
-                          value,
+                          `${label}（${contract?.source_field || key}）`,
+                          formatFinancialValue(value, contract?.unit),
                         ],
                         [`${label}可得时钟`, report.field_availability?.[key]],
                         [`${label}口径限制`, contract?.reason],

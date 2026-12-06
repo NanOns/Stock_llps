@@ -739,10 +739,21 @@ def read_catalyst_stock(
                   AND e.accepted_at < %s AND v.accepted_at < %s
             ), (
                 SELECT COUNT(*) FROM stock.fund_change_fact
-                WHERE source_symbol = %s AND listing_start = %s AND available_at < %s
+                WHERE source_symbol = %s AND listing_start = %s
+                  AND report_end <= %s AND available_at < %s
             )
             """,
-            (symbol, listing_start, end, end, end, symbol, listing_start, end),
+            (
+                symbol,
+                listing_start,
+                end,
+                end,
+                end,
+                symbol,
+                listing_start,
+                research_date,
+                end,
+            ),
         )
         event_total, financial_total = cursor.fetchone()
         cursor.execute(
@@ -767,11 +778,12 @@ def read_catalyst_stock(
                    change_kind, prior_report_end, prior_value, current_value,
                    delta_value, native_relative_change, delta_unit, quality, reason
             FROM stock.fund_change_fact
-            WHERE source_symbol = %s AND listing_start = %s AND available_at < %s
+            WHERE source_symbol = %s AND listing_start = %s
+              AND report_end <= %s AND available_at < %s
             ORDER BY available_at DESC, report_end DESC, family, metric_code, comparison_kind
             OFFSET %s LIMIT %s
             """,
-            (symbol, listing_start, end, offset, limit),
+            (symbol, listing_start, research_date, end, offset, limit),
         )
         financial_changes = _records(cursor)
         review = read_stock_review(

@@ -6,6 +6,16 @@ from datetime import date
 from decimal import Decimal
 
 
+# 基期、当前值的符号。None 表示该端符号不限，按顺序匹配。
+PROFIT_TRANSITIONS = (
+    (0, 0, "UNCHANGED_ZERO"),
+    (0, None, "FROM_BREAK_EVEN"),
+    (None, 0, "TO_BREAK_EVEN"),
+    (-1, 1, "TURN_PROFIT"),
+    (1, -1, "TURN_LOSS"),
+)
+
+
 @dataclass(frozen=True)
 class ReportChange:
     difference: Decimal | None
@@ -27,16 +37,16 @@ def compare_reports(
     difference = current - previous
     transition = None
     if profit:
-        if current == 0 and previous == 0:
-            transition = "UNCHANGED_ZERO"
-        elif previous == 0:
-            transition = "FROM_BREAK_EVEN"
-        elif current == 0:
-            transition = "TO_BREAK_EVEN"
-        elif previous < 0 < current:
-            transition = "TURN_PROFIT"
-        elif current < 0 < previous:
-            transition = "TURN_LOSS"
+        before = previous.compare(0)
+        after = current.compare(0)
+        transition = next(
+            (
+                kind
+                for old, new, kind in PROFIT_TRANSITIONS
+                if (old is None or before == old) and (new is None or after == new)
+            ),
+            None,
+        )
     return ReportChange(
         difference,
         difference / previous if previous > 0 else None,

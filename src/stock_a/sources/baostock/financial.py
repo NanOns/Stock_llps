@@ -99,6 +99,9 @@ OPTIONAL_QUARTER_FIELDS = {"GROWTH": frozenset({"YOYNetProfit"})}
 # BaoStock 知识库的公式、回包示例和离线样本共同确认的标度。
 # 这里只登记允许同一来源、上市段和相同报告期配对的字段。
 QUARTER_COMPARISONS = {
+    **dict.fromkeys(("netProfit", "MBRevenue"), "CNY"),
+    "epsTTM": "CNY_PER_SHARE",
+    **dict.fromkeys(("totalShare", "liqaShare"), "SHARES"),
     **dict.fromkeys(
         (
             "roeAvg",
@@ -110,6 +113,7 @@ QUARTER_COMPARISONS = {
             "dupontIntburden",
             "dupontEbittogr",
             "CFOToOR",
+            "CFOToNP",
             "CFOToGr",
             "liabilityToAsset",
             "CAToAsset",
@@ -135,6 +139,8 @@ QUARTER_COMPARISONS = {
 }
 ADJACENT_QUARTER_FIELDS = frozenset(
     {
+        "totalShare",
+        "liqaShare",
         "liabilityToAsset",
         "assetToEquity",
         "CAToAsset",
@@ -150,17 +156,38 @@ SOURCE_YOY_FIELDS = frozenset(
 # 原生字段保留在各 typed 列，显式限制随每项指标消费。
 FIELD_LIMITS = {
     "roeAvg": "归母净利润除以期初期末归母权益均值，回包为小数比例",
-    "netProfit": "金额单位为元，利润范围及累计口径仍需核实",
-    "MBRevenue": "金额单位为元，主营范围和累计口径仍需核实",
+    "netProfit": "BaoStock 报告净利润（元）。利润归属未细分，单季拆分暂无充分期间证据",
+    "MBRevenue": "BaoStock 报告主营业务收入（元）。单季拆分暂无充分期间证据",
+    "gpMargin": "销售毛利率，保留供应商原生标度，差值以原生单位展示",
+    "epsTTM": "滚动每股收益（元/股），同报告期对比两期滚动值",
+    "totalShare": "报告时点总股本（股），相邻比较要求紧邻报告期",
+    "liqaShare": "报告时点流通股本（股），相邻比较要求紧邻报告期",
+    "currentRatio": "流动比率，保留供应商原生标度",
+    "quickRatio": "速动比率，保留供应商原生标度",
+    "cashRatio": "现金比率，保留供应商原生标度",
     "YOYNetProfit": "已核对回包未提供该字段；独立于 YOYNI 和 YOYPNI",
     "tangibleAssetToAsset": "报告末有形资产除以总资产",
     "NRTurnDays": "按报告期累计天数除以对应周转率",
     "INVTurnDays": "按报告期累计天数除以对应周转率",
-    "CFOToNP": "累计经营现金流净额除以净利润，回包为小数比例",
+    "CFOToNP": "累计经营现金流净额除以净利润，回包为小数比例。实际利润分母的符号需另核，现金质量待判断",
     "CFOToGr": "累计经营现金流净额除以营业总收入，回包为小数比例",
     "dupontROE": "归母净利润除以期初期末归母权益均值，回包为小数比例",
 }
 NATIVE_LIMIT = "SDK 未提供可独立核证的单位、分母及会计期间定义"
+
+
+def quarter_field_contract(field: str) -> tuple[str, str]:
+    """返回来源指标的比较单位和口径，供派生与原始报告共用。"""
+    if field in SOURCE_YOY_FIELDS:
+        return "RATIO", "来源同比使用上年同期绝对值作分母"
+    unit = QUARTER_COMPARISONS.get(field, "SOURCE_NATIVE")
+    return unit, FIELD_LIMITS.get(
+        field,
+        NATIVE_LIMIT
+        if unit == "SOURCE_NATIVE"
+        else "按 BaoStock 文档定义比较同源报告值",
+    )
+
 
 VALUATION_FIELDS = ("peTTM", "pbMRQ", "psTTM", "pcfNcfTTM")
 

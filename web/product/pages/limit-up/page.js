@@ -7,7 +7,11 @@ import { adaptDailyTimeline } from "../../charts/chart-adapters.js";
 import { requestRead } from "../../core/api.js";
 import { formatInt, formatPercent, formatRatio } from "../../core/format.js";
 import { statusLabel } from "../../core/labels.js";
-import { FINANCIAL_CHANGE_LABELS } from "../../core/labels.js";
+import {
+  FINANCIAL_CHANGE_LABELS,
+  FINANCIAL_FAMILY_LABELS,
+} from "../../core/labels.js";
+import { financialChangeEvidence } from "../../core/financial-display.js";
 import { navigateTo, navigateToStock } from "../../core/router.js";
 import { appState, subscribe } from "../../core/state.js";
 
@@ -613,14 +617,6 @@ export function mount(root, context = {}) {
       }
       const financial = result.t0_fundamental;
       if (financial) {
-        const families = {
-          PROFIT: "盈利",
-          OPERATION: "营运",
-          GROWTH: "成长",
-          BALANCE: "偿债",
-          CASHFLOW: "现金流",
-          DUPONT: "杜邦",
-        };
         details.append(
           createEvidenceBlock({
             summary: "T0 收盘前可得的基本面",
@@ -637,7 +633,7 @@ export function mount(root, context = {}) {
                 financial.valuation.current?.[metric],
               ]),
               ...Object.entries(financial.reports).map(([family, reports]) => [
-                families[family],
+                FINANCIAL_FAMILY_LABELS[family],
                 reports.length
                   ? `${reports[0].report_end} · ${statusLabel(reports[0].quality)}`
                   : "缺少当时可得报告",
@@ -646,37 +642,7 @@ export function mount(root, context = {}) {
           }),
         );
         for (const item of financial.changes || []) {
-          details.append(
-            createEvidenceBlock({
-              summary: `${families[item.family]} · ${statusLabel(item.change_kind, FINANCIAL_CHANGE_LABELS)}`,
-              rows: [
-                ["报告期", item.report_end],
-                ["指标", item.metric_code],
-                [
-                  "比较类型",
-                  statusLabel(item.comparison_kind, FINANCIAL_CHANGE_LABELS),
-                ],
-                ["比较基期", item.prior_report_end],
-                [
-                  "当前值",
-                  item.delta_unit === "RATIO"
-                    ? formatPercent(item.current_value)
-                    : item.current_value,
-                ],
-                ["基期值", item.prior_value],
-                ["相对变动率", formatPercent(item.native_relative_change)],
-                ["差值", item.delta_value],
-                [
-                  item.comparison_kind === "SOURCE_YOY"
-                    ? "来源单位"
-                    : "差值单位",
-                  statusLabel(item.delta_unit, FINANCIAL_CHANGE_LABELS),
-                ],
-                ["可用时钟", item.available_at],
-                ["口径限制", item.reason],
-              ],
-            }),
-          );
+          details.append(createEvidenceBlock(financialChangeEvidence(item)));
         }
       }
       if (pre?.facts) {
@@ -1098,6 +1064,16 @@ export function mount(root, context = {}) {
           ...(result.group_by === "structure"
             ? [["出生结构样本", "同一 T0 可进入多个结构组，各组独立下钻"]]
             : []),
+          ...(result.group_by === "financial"
+            ? [
+                [
+                  "利润分组口径",
+                  result.view === "AS_SAVED"
+                    ? "历史保存视角下的利润分组无法还原"
+                    : "当前复盘按 T0 收盘可得的最新报告及上年同期净利润分组",
+                ],
+              ]
+            : []),
           ...(result.group_by === "market"
             ? [
                 [
@@ -1141,13 +1117,7 @@ export function mount(root, context = {}) {
               NO_HIT: "规则覆盖齐全且无提前命中",
               RETROSPECTIVE_MATCH: "后验匹配",
               NOT_COMPUTED: "未评价",
-              TURN_PROFIT: "扭亏",
-              TURN_LOSS: "转亏",
-              BREAK_EVEN: "涉及盈亏平衡",
-              NO_SIGN_TRANSITION: "同期可比利润未发生符号切换",
-              FROM_BREAK_EVEN: "从盈亏平衡转变",
-              TO_BREAK_EVEN: "转为盈亏平衡",
-              UNCHANGED_ZERO: "同期利润均为零",
+              ...FINANCIAL_CHANGE_LABELS,
               DEFENSIVE: "防御",
               EXPANSIVE: "扩张",
               IMPROVING: "改善",

@@ -7,16 +7,13 @@ from datetime import date, datetime, time, timedelta, timezone
 from json import dumps
 from typing import TYPE_CHECKING, Any
 
-from stock_a.research.fundamental import valuation_rank
+from stock_a.research.fundamental import PROFIT_TRANSITIONS, valuation_rank
 from stock_a.sources.baostock.financial import (
     ADJACENT_QUARTER_FIELDS,
-    FIELD_LIMITS,
     FINANCIAL_FIELDS,
-    NATIVE_LIMIT,
     QUARTER_COLUMNS as _QUARTER_COLUMNS,
-    QUARTER_COMPARISONS,
-    SOURCE_YOY_FIELDS,
     VALUATION_FIELDS,
+    quarter_field_contract,
 )
 
 from .source_raw import _transaction
@@ -205,9 +202,8 @@ def save_quarter_check(
         native_values = [observation.native_values[field] for field in source_fields]
         first_seen = response.captured_at
         field_clocks = {}
-        changed_fact = published_date is not None or any(
-            value is not None for value in native_values
-        )
+        old_publication = None
+        changed_values = False
         if previous_report is not None:
             old_publication, old_issues, old_clock, old_clocks, *old_values = (
                 previous_report
@@ -216,7 +212,7 @@ def save_quarter_check(
             published_date = published_date or old_publication
             same_publication = observation.published_date == old_publication
             incomplete = {"MISSING_FIELD", "BAD_VALUE", "NOT_RETURNED_BY_SOURCE"}
-            changed_fact = published_date != old_publication or any(
+            changed_values = any(
                 value != old and field_issues.get(field) not in incomplete
                 for field, value, old in zip(
                     source_fields, native_values, old_values, strict=True
@@ -231,7 +227,7 @@ def save_quarter_check(
                     if (
                         same_publication
                         and old_publication is not None
-                        and not changed_fact
+                        and not changed_values
                         and old_issues.get(field) != "PRIOR_RESPONSE_CONFLICT"
                     ):
                         field_issues[field] = "PRIOR_RESPONSE_RETAINED"
@@ -240,11 +236,10 @@ def save_quarter_check(
                         )
                     else:
                         field_issues[field] = "PRIOR_RESPONSE_CONFLICT"
-                elif (
-                    same_publication
-                    and native_values[index] == old
-                    and old_issues.get(field) in {issue, "PRIOR_RESPONSE_RETAINED"}
-                ):
+                elif native_values[index] == old and old_issues.get(field) in {
+                    issue,
+                    "PRIOR_RESPONSE_RETAINED",
+                }:
                     field_clocks[field] = old_clocks.get(field, old_clock.isoformat())
             if published_date is not None and published_date == old_publication:
                 field_clocks["pubDate"] = old_clocks.get(
@@ -298,16 +293,14 @@ def save_quarter_check(
             ),
         )
         if cursor.fetchone() is not None:
-            if (
-                previous_report is None or changed_fact
-            ) and observation.published_date is not None:
+            if published_date is not None and (
+                old_publication is None or changed_values
+            ):
                 if _record_report_change(
                     cursor,
                     (*key, family),
                     response.captured_at,
-                    "DISCLOSED"
-                    if previous_report is None or old_publication is None
-                    else "REVISED",
+                    "DISCLOSED" if old_publication is None else "REVISED",
                 ):
                     change_keys[(*key, family, "REPORT")] = {"REPORT"}
             affected = [report_end, report_end.replace(year=report_end.year + 1)]
@@ -356,14 +349,8 @@ def _fund_change_projection(family: str, *, report: str = "") -> str:
     table = f"stock.fund_{family.lower()}_quarter"
     metrics = []
     for field, column in FINANCIAL_FIELDS[family].items():
-        reason = FIELD_LIMITS.get(field, NATIVE_LIMIT)
         kind = "SOURCE_YOY" if column.startswith("yoy_") else "YOY"
-        unit = QUARTER_COMPARISONS.get(field, "SOURCE_NATIVE")
-        if unit != "SOURCE_NATIVE":
-            reason = FIELD_LIMITS.get(field, "按 BaoStock 文档定义比较同源报告值")
-        if field in SOURCE_YOY_FIELDS:
-            unit = "RATIO"
-            reason = "来源同比使用上年同期绝对值作分母"
+        unit, reason = quarter_field_contract(field)
         modes = (
             (kind, "PRIOR_COMPARABLE") if field in ADJACENT_QUARTER_FIELDS else (kind,)
         )
@@ -394,10 +381,23 @@ def _fund_change_projection(family: str, *, report: str = "") -> str:
         if adjacent_join
         else "q.field_issues"
     )
+    profit_branches = []
+    if family == "PROFIT":
+        for before, after, transition in PROFIT_TRANSITIONS:
+            signs = [
+                f"SIGN(m.{column}) = {sign}"
+                for column, sign in (("prior_value", before), ("current_value", after))
+                if sign is not None
+            ]
+            profit_branches.append(
+                f"WHEN m.source_field = 'netProfit' AND {' AND '.join(signs)} "
+                f"THEN '{transition}'"
+            )
     return f"""
         SELECT p.source_symbol, p.listing_start, p.report_end,
                '{family}'::text AS family, m.metric_code, m.comparison_kind,
                CASE WHEN m.comparison_kind = 'SOURCE_YOY' THEN 'SOURCE_REPORTED_YOY'
+                    {" ".join(profit_branches)}
                     WHEN m.unit <> 'SOURCE_NATIVE' THEN 'COMPARABLE_DELTA'
                     ELSE 'SAME_SOURCE_DELTA' END AS change_kind,
                CASE WHEN m.comparison_kind = 'SOURCE_YOY' THEN clock.current_at
@@ -766,9 +766,11 @@ def read_stock_fundamental(
             family: {
                 column: {
                     "source_field": field,
-                    "reason": FIELD_LIMITS.get(field, NATIVE_LIMIT),
+                    "unit": unit,
+                    "reason": reason,
                 }
                 for field, column in fields.items()
+                for unit, reason in (quarter_field_contract(field),)
             }
             for family, fields in FINANCIAL_FIELDS.items()
         },
