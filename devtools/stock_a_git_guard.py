@@ -855,7 +855,24 @@ def main():
             revision = (
                 local_sha if set(remote_sha) == {"0"} else remote_sha + ".." + local_sha
             )
-            for commit in git("rev-list", revision).decode("ascii").splitlines():
+            revisions = [revision]
+            if root.casefold() == "g:/codex work/stock a_ext" and set(remote_sha) == {
+                "0"
+            }:
+                # 首次推送只复查目标远端尚未公开的提交；完整目标树已在上方检查。
+                remote_url = "https://github.com/NanOns/Stock_llps.git"
+                if len(sys.argv) != 4 or sys.argv[2:] != ["origin", remote_url]:
+                    raise RuntimeError("EXT01推送目标与授权远端不符")
+                published_dev = git(
+                    "ls-remote", "--exit-code", remote_url, "refs/heads/dev"
+                )
+                baseline, ref = published_dev.decode("ascii").split()
+                if ref != "refs/heads/dev" or not re.fullmatch(
+                    r"[0-9a-f]{40}", baseline
+                ):
+                    raise RuntimeError("EXT01无法核实远端已发布的dev基线")
+                revisions.append("^" + baseline)
+            for commit in git("rev-list", *revisions).decode("ascii").splitlines():
                 check_records(
                     tree_records(commit),
                     errors,
