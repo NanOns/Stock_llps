@@ -96,19 +96,69 @@ QUARTER_COLUMNS = {
 OPTIONAL_QUARTER_FIELDS = {"GROWTH": frozenset({"YOYNetProfit"})}
 
 
+# BaoStock 知识库的公式、回包示例和离线样本共同确认的标度。
+# 这里只登记允许同一来源、上市段和相同报告期配对的字段。
+QUARTER_COMPARISONS = {
+    **dict.fromkeys(
+        (
+            "roeAvg",
+            "npMargin",
+            "dupontROE",
+            "dupontPnitoni",
+            "dupontNitogr",
+            "dupontTaxBurden",
+            "dupontIntburden",
+            "dupontEbittogr",
+            "CFOToOR",
+            "CFOToGr",
+            "liabilityToAsset",
+            "CAToAsset",
+            "NCAToAsset",
+            "tangibleAssetToAsset",
+        ),
+        "PERCENTAGE_POINTS",
+    ),
+    **dict.fromkeys(("NRTurnDays", "INVTurnDays"), "DAYS"),
+    **dict.fromkeys(
+        (
+            "NRTurnRatio",
+            "INVTurnRatio",
+            "CATurnRatio",
+            "AssetTurnRatio",
+            "assetToEquity",
+            "ebitToInterest",
+            "dupontAssetStoEquity",
+            "dupontAssetTurn",
+        ),
+        "MULTIPLE",
+    ),
+}
+ADJACENT_QUARTER_FIELDS = frozenset(
+    {
+        "liabilityToAsset",
+        "assetToEquity",
+        "CAToAsset",
+        "NCAToAsset",
+        "tangibleAssetToAsset",
+    }
+)
+SOURCE_YOY_FIELDS = frozenset(
+    {"YOYEquity", "YOYAsset", "YOYNI", "YOYEPSBasic", "YOYPNI", "YOYLiability"}
+)
+
 # SDK 0.9.3 只解包服务端字段，未承诺单位、分母或会计期间。
 # 原生字段保留在各 typed 列，显式限制随每项指标消费。
 FIELD_LIMITS = {
-    "roeAvg": "平均权益分母、统计期间及比例标度未证",
-    "netProfit": "币种单位、累计或单季、合并范围及利润归属未证",
-    "MBRevenue": "币种单位、累计或单季、收入范围及报表口径未证",
+    "roeAvg": "归母净利润除以期初期末归母权益均值，回包为小数比例",
+    "netProfit": "金额单位为元，利润范围及累计口径仍需核实",
+    "MBRevenue": "金额单位为元，主营范围和累计口径仍需核实",
     "YOYNetProfit": "已核对回包未提供该字段；独立于 YOYNI 和 YOYPNI",
-    "tangibleAssetToAsset": "离线回包确认字段名，比例标度及资产口径未证",
-    "NRTurnDays": "离线样本支持按财年累计期计天，分母及平均余额口径未证",
-    "INVTurnDays": "离线样本支持按财年累计期计天，分母及平均余额口径未证",
-    "CFOToNP": "现金流统计期间、利润分母口径及比例标度未证",
-    "CFOToGr": "现金流统计期间、收入分母口径及比例标度未证",
-    "dupontROE": "杜邦分解期间、权益分母及比例标度未证",
+    "tangibleAssetToAsset": "报告末有形资产除以总资产",
+    "NRTurnDays": "按报告期累计天数除以对应周转率",
+    "INVTurnDays": "按报告期累计天数除以对应周转率",
+    "CFOToNP": "累计经营现金流净额除以净利润，回包为小数比例",
+    "CFOToGr": "累计经营现金流净额除以营业总收入，回包为小数比例",
+    "dupontROE": "归母净利润除以期初期末归母权益均值，回包为小数比例",
 }
 NATIVE_LIMIT = "SDK 未提供可独立核证的单位、分母及会计期间定义"
 

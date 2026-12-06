@@ -1,5 +1,6 @@
 """共享基本面事实的 PostgreSQL 读写。"""
 
+from calendar import monthrange
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta, timezone
@@ -8,10 +9,13 @@ from typing import TYPE_CHECKING, Any
 
 from stock_a.research.fundamental import valuation_rank
 from stock_a.sources.baostock.financial import (
+    ADJACENT_QUARTER_FIELDS,
     FIELD_LIMITS,
     FINANCIAL_FIELDS,
     NATIVE_LIMIT,
     QUARTER_COLUMNS as _QUARTER_COLUMNS,
+    QUARTER_COMPARISONS,
+    SOURCE_YOY_FIELDS,
     VALUATION_FIELDS,
 )
 
@@ -306,7 +310,14 @@ def save_quarter_check(
                     else "REVISED",
                 ):
                     change_keys[(*key, family, "REPORT")] = {"REPORT"}
-            for day in (report_end, report_end.replace(year=report_end.year + 1)):
+            affected = [report_end, report_end.replace(year=report_end.year + 1)]
+            if ADJACENT_QUARTER_FIELDS.intersection(source_fields):
+                year, month = (
+                    report_end.year + report_end.month // 12,
+                    report_end.month % 12 + 3,
+                )
+                affected.append(date(year, month, monthrange(year, month)[1]))
+            for day in affected:
                 change_keys.update(
                     _replace_fund_changes(cursor, (symbol, listing_start, day, family))
                 )
@@ -347,39 +358,79 @@ def _fund_change_projection(family: str, *, report: str = "") -> str:
     for field, column in FINANCIAL_FIELDS[family].items():
         reason = FIELD_LIMITS.get(field, NATIVE_LIMIT)
         kind = "SOURCE_YOY" if column.startswith("yoy_") else "YOY"
-        metrics.append(
-            f"('{field}', '{column}', '{kind}', '{reason}', p.{column}, q.{column})"
+        unit = QUARTER_COMPARISONS.get(field, "SOURCE_NATIVE")
+        if unit != "SOURCE_NATIVE":
+            reason = FIELD_LIMITS.get(field, "按 BaoStock 文档定义比较同源报告值")
+        if field in SOURCE_YOY_FIELDS:
+            unit = "RATIO"
+            reason = "来源同比使用上年同期绝对值作分母"
+        modes = (
+            (kind, "PRIOR_COMPARABLE") if field in ADJACENT_QUARTER_FIELDS else (kind,)
         )
+        for mode in modes:
+            prior = f"a.{column}" if mode == "PRIOR_COMPARABLE" else f"q.{column}"
+            metrics.append(
+                f"('{field}', '{column}', '{mode}', '{unit}', '{reason}', p.{column}, {prior})"
+            )
+    adjacent_join = (
+        f"""LEFT JOIN {table} a ON a.source_symbol = p.source_symbol
+            AND a.listing_start = p.listing_start
+            AND a.report_end = (date_trunc('quarter', p.report_end::timestamp) - INTERVAL '1 day')::date"""
+        if ADJACENT_QUARTER_FIELDS.intersection(FINANCIAL_FIELDS[family])
+        else ""
+    )
+    prior_end = (
+        "CASE WHEN m.comparison_kind = 'PRIOR_COMPARABLE' THEN a.report_end ELSE q.report_end END"
+        if adjacent_join
+        else "q.report_end"
+    )
+    prior_clock = (
+        "CASE WHEN m.comparison_kind = 'PRIOR_COMPARABLE' THEN COALESCE((a.field_clocks ->> m.source_field)::timestamptz, a.value_available_at) ELSE COALESCE((q.field_clocks ->> m.source_field)::timestamptz, q.value_available_at) END"
+        if adjacent_join
+        else "COALESCE((q.field_clocks ->> m.source_field)::timestamptz, q.value_available_at)"
+    )
+    prior_issues = (
+        "CASE WHEN m.comparison_kind = 'PRIOR_COMPARABLE' THEN a.field_issues ELSE q.field_issues END"
+        if adjacent_join
+        else "q.field_issues"
+    )
     return f"""
         SELECT p.source_symbol, p.listing_start, p.report_end,
                '{family}'::text AS family, m.metric_code, m.comparison_kind,
                CASE WHEN m.comparison_kind = 'SOURCE_YOY' THEN 'SOURCE_REPORTED_YOY'
+                    WHEN m.unit <> 'SOURCE_NATIVE' THEN 'COMPARABLE_DELTA'
                     ELSE 'SAME_SOURCE_DELTA' END AS change_kind,
                CASE WHEN m.comparison_kind = 'SOURCE_YOY' THEN clock.current_at
                     ELSE GREATEST(clock.current_at, clock.prior_at) END AS available_at,
-               CASE WHEN m.comparison_kind = 'YOY' THEN q.report_end END AS prior_report_end,
-               CASE WHEN m.comparison_kind = 'YOY' THEN m.prior_value END AS prior_value,
+               CASE WHEN m.comparison_kind <> 'SOURCE_YOY' THEN {prior_end} END AS prior_report_end,
+               CASE WHEN m.comparison_kind <> 'SOURCE_YOY' THEN m.prior_value END AS prior_value,
                m.current_value,
-               CASE WHEN m.comparison_kind = 'YOY' THEN m.current_value - m.prior_value END AS delta_value,
-               NULL::numeric AS native_relative_change,
-               'SOURCE_NATIVE'::text AS delta_unit,
-               'NATIVE_UNIT_UNVERIFIED'::text AS quality,
+               CASE WHEN m.comparison_kind <> 'SOURCE_YOY'
+                    THEN (m.current_value - m.prior_value)
+                         * CASE WHEN m.unit = 'PERCENTAGE_POINTS' THEN 100 ELSE 1 END END AS delta_value,
+               CASE WHEN m.comparison_kind = 'YOY' AND m.unit <> 'SOURCE_NATIVE'
+                         AND m.prior_value > 0
+                    THEN (m.current_value - m.prior_value) / m.prior_value END AS native_relative_change,
+               m.unit AS delta_unit,
+               CASE WHEN m.unit = 'SOURCE_NATIVE' THEN 'NATIVE_UNIT_UNVERIFIED'
+                    ELSE 'OBSERVED' END AS quality,
                m.reason
         FROM {"LATERAL " if report.startswith("(") else ""}{report or table} p
         LEFT JOIN {table} q ON q.source_symbol = p.source_symbol
          AND q.listing_start = p.listing_start
          AND q.report_end = (p.report_end - INTERVAL '1 year')::date
+        {adjacent_join}
         CROSS JOIN LATERAL (VALUES {", ".join(metrics)})
-            m(source_field, metric_code, comparison_kind, reason, current_value, prior_value)
+            m(source_field, metric_code, comparison_kind, unit, reason, current_value, prior_value)
         CROSS JOIN LATERAL (SELECT
             COALESCE((p.field_clocks ->> m.source_field)::timestamptz, p.value_available_at) AS current_at,
-            COALESCE((q.field_clocks ->> m.source_field)::timestamptz, q.value_available_at) AS prior_at
+            {prior_clock} AS prior_at
         ) clock
         WHERE m.current_value IS NOT NULL AND clock.current_at IS NOT NULL
           AND COALESCE(p.field_issues ->> m.source_field, '') <> 'PRIOR_RESPONSE_CONFLICT'
           AND (m.comparison_kind = 'SOURCE_YOY' OR (
               m.prior_value IS NOT NULL AND clock.prior_at IS NOT NULL
-              AND COALESCE(q.field_issues ->> m.source_field, '') <> 'PRIOR_RESPONSE_CONFLICT'
+              AND COALESCE(({prior_issues}) ->> m.source_field, '') <> 'PRIOR_RESPONSE_CONFLICT'
           ))
     """
 
