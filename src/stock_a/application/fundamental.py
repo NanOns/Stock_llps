@@ -304,25 +304,70 @@ def refresh_due_quarters(
     clock = datetime.now(timezone.utc)
     due_by_family = _read_due_quarters(config, candidates, clock=clock)
     pending_count = sum(map(len, due_by_family.values()))
-    pending = (
-        (symbol, listing_start, report_end, family)
-        for symbol, listing_start, report_end in candidates
-        for family, due in due_by_family.items()
-        if (symbol, listing_start, report_end) in due
-    )
+    if not pending_count:
+        return {"status": "NO_CHANGE", "pending": 0}
+    latest_period = max(item[2] for item in candidates)
+    priority_periods = {latest_period}
+    if latest_period.year > 1:
+        priority_periods.add(latest_period.replace(year=latest_period.year - 1))
+    unchecked = datetime.min.replace(tzinfo=timezone.utc)
+
+    def due_items():
+        return (
+            (symbol, listing_start, report_end, family)
+            for symbol, listing_start, report_end in candidates
+            for family, due in due_by_family.items()
+            if (symbol, listing_start, report_end) in due
+        )
 
     def prior_check(item: tuple[str, date, date, str]) -> datetime:
         symbol, listing_start, report_end, family = item
-        return due_by_family[family][
-            symbol, listing_start, report_end
-        ] or datetime.min.replace(tzinfo=timezone.utc)
+        return due_by_family[family][symbol, listing_start, report_end] or unchecked
 
-    # 未尝试键先获得机会，同优先级保持候选报告期顺序。
-    shortlist = nsmallest(2 * request_limit, pending, key=prior_check)
-    if not shortlist:
-        return {"status": "NO_CHANGE", "pending": 0}
-
-    latest_period = max((item[2] for item in candidates), default=None)
+    # 用现有检查记录区分披露优先和最久未检查，两队共享同一网络预算。
+    fast = nsmallest(
+        request_limit * 2,
+        due_items(),
+        key=lambda item: (item[2] not in priority_periods, prior_check(item)),
+    )
+    old = nsmallest(
+        request_limit * 2,
+        due_items(),
+        key=lambda item: (
+            item[2] in priority_periods,
+            prior_check(item),
+            item[2],
+            item[0],
+            item[3],
+        ),
+    )
+    if (
+        request_limit == 1
+        and fast[0][2] in priority_periods
+        and old[0][2] not in priority_periods
+    ):
+        # 只有一格时按真实最近已完成检查轮换，重启和跨日不重置优先级。
+        symbols, starts, ends = map(list, zip(*candidates, strict=True))
+        with _transaction(config, write=False) as (_, cursor, _):
+            cursor.execute(
+                """
+                SELECT checked.report_end
+                FROM stock.fund_quarter_check checked
+                JOIN unnest(%s::text[], %s::date[], %s::date[])
+                    AS wanted(source_symbol, listing_start, report_end)
+                    USING (source_symbol, listing_start, report_end)
+                WHERE checked.checked_at <= %s
+                ORDER BY checked.checked_at DESC, checked.report_end DESC
+                LIMIT 1
+                """,
+                (symbols, starts, ends, clock),
+            )
+            last_checked = cursor.fetchone()
+        if last_checked is not None and last_checked[0] in priority_periods:
+            fast, old = old, fast
+    shortlist = list(
+        dict.fromkeys(item for pair in zip(fast, old, strict=True) for item in pair)
+    )[: request_limit * 2]
     cached = {}
     requests = []
     for item in shortlist:
