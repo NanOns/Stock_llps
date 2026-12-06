@@ -211,7 +211,7 @@ def save_quarter_check(
             old_issues, old_clocks = old_issues or {}, old_clocks or {}
             published_date = published_date or old_publication
             same_publication = observation.published_date == old_publication
-            incomplete = {"MISSING_FIELD", "BAD_VALUE"}
+            incomplete = {"MISSING_FIELD", "BAD_VALUE", "NOT_RETURNED_BY_SOURCE"}
             changed_fact = published_date != old_publication or any(
                 value != old and field_issues.get(field) not in incomplete
                 for field, value, old in zip(

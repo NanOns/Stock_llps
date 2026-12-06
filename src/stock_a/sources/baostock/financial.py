@@ -60,7 +60,7 @@ _FAMILY_FIELDS = {
         {
             "CAToAsset": "current_asset_to_asset",
             "NCAToAsset": "noncurrent_asset_to_asset",
-            "tangibleAsset": "tangible_asset",
+            "tangibleAssetToAsset": "tangible_asset",
             "ebitToInterest": "ebit_to_interest",
             "CFOToOR": "cfo_to_revenue",
             "CFOToNP": "cfo_to_profit",
@@ -91,12 +91,21 @@ QUARTER_COLUMNS = {
     family: tuple(fields.values()) for family, fields in FINANCIAL_FIELDS.items()
 }
 
+# 已保存的 0.9.3 系列回包中，成长族五项源同比均在表头，
+# YOYNetProfit 未出现。保留独立列供实际返回时使用，不与 YOYNI 互填。
+OPTIONAL_QUARTER_FIELDS = {"GROWTH": frozenset({"YOYNetProfit"})}
+
+
 # SDK 0.9.3 只解包服务端字段，未承诺单位、分母或会计期间。
 # 原生字段保留在各 typed 列，显式限制随每项指标消费。
 FIELD_LIMITS = {
     "roeAvg": "平均权益分母、统计期间及比例标度未证",
     "netProfit": "币种单位、累计或单季、合并范围及利润归属未证",
     "MBRevenue": "币种单位、累计或单季、收入范围及报表口径未证",
+    "YOYNetProfit": "已核对回包未提供该字段；独立于 YOYNI 和 YOYPNI",
+    "tangibleAssetToAsset": "离线回包确认字段名，比例标度及资产口径未证",
+    "NRTurnDays": "离线样本支持按财年累计期计天，分母及平均余额口径未证",
+    "INVTurnDays": "离线样本支持按财年累计期计天，分母及平均余额口径未证",
     "CFOToNP": "现金流统计期间、利润分母口径及比例标度未证",
     "CFOToGr": "现金流统计期间、收入分母口径及比例标度未证",
     "dupontROE": "杜邦分解期间、权益分母及比例标度未证",
@@ -166,6 +175,9 @@ def parse_financial_row(
         raise ValueError("财务响应报告期与请求不符")
     _, fields = FINANCIAL_FAMILIES[family]
     values, issues = parse_native_metrics(row, fields)
+    for field in OPTIONAL_QUARTER_FIELDS.get(family, ()):
+        if issues.get(field) == "MISSING_FIELD":
+            issues[field] = "NOT_RETURNED_BY_SOURCE"
     published_date = None
     published = row.get("pubDate")
     if published:

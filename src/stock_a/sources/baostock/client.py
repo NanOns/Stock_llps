@@ -19,6 +19,7 @@ from typing import Any
 from stock_a.domain import ContractError
 from stock_a.sources.baostock.financial import (
     FINANCIAL_FAMILIES,
+    OPTIONAL_QUARTER_FIELDS,
     FinancialObservation,
     daily_query_fields,
     parse_financial_row,
@@ -394,7 +395,9 @@ def query_financial_quarter(
     ).intersection(fields):
         return failed_response("RESPONSE_KEY_OR_FIELDS_INVALID")
     if not result.data:
-        if not set(metric_fields).issubset(fields):
+        if set(metric_fields).difference(
+            OPTIONAL_QUARTER_FIELDS.get(family, ()), fields
+        ):
             return failed_response("EMPTY_RESPONSE_FIELDS_INCOMPLETE")
         return BaoStockQuarterResponse("EMPTY", captured_at, fields=fields)
     (raw_row,) = result.data
