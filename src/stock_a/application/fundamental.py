@@ -119,7 +119,11 @@ def refresh_missing_valuations(
             """,
             (session, list(symbols)),
         )
-        if set(cursor.fetchall()) != expected:
+        actual = dict(cursor.fetchall())
+        if any(
+            symbol not in actual or actual[symbol] < captured_at
+            for symbol, captured_at in expected
+        ):
             raise RuntimeError("估值补缺的独立读回与本批实际响应键不一致")
         cursor.execute(
             """
@@ -127,12 +131,12 @@ def refresh_missing_valuations(
             FROM stock.fund_valuation_retry
             WHERE trade_date = %s AND source_symbol = ANY(%s::text[])
             """,
-            (session, [*found_symbols, *(row[0] for row in retries)]),
+            (session, [row[0] for row in retries]),
         )
         if set(cursor.fetchall()) != set(retries):
             raise RuntimeError("估值补缺的独立读回与本次真实重试键不一致")
     pending = read_missing_valuation_keys(
-        config, sessions=(session,), cutoff=cutoff, limit=1
+        config, sessions=(session,), cutoff=cutoff, limit=1, due_only=False
     )
     return {
         "status": "PARTIAL" if pending else "COMPLETED",
@@ -348,6 +352,7 @@ def refresh_due_quarters(
                         family=family,
                         source_symbol=symbol,
                         report_end=report_end,
+                        captured_at=captured,
                     )
                     cached[item] = BaoStockQuarterResponse(
                         "FOUND", captured, observation
@@ -398,13 +403,23 @@ def refresh_due_quarters(
                     network_failures += 1
             check_days = (
                 active_check_days
-                if response.status == "EMPTY" and report_end == latest_period
+                if report_end == latest_period
+                and (
+                    response.status == "EMPTY"
+                    or (
+                        response.observation is not None
+                        and any(
+                            issue in {"MISSING_FIELD", "BAD_VALUE"}
+                            for issue in response.observation.field_issues.values()
+                        )
+                    )
+                )
                 else regular_check_days
                 if response.status in {"FOUND", "EMPTY"}
                 else 1
             )
             if request_sdk_call is not None:
-                request_sdk_call(lambda: None)
+                request_sdk_call._verify_lock_alive()
             with _transaction(config, write=True) as (_, cursor, _):
                 expected_changes.update(
                     save_quarter_check(

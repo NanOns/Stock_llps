@@ -2455,11 +2455,9 @@ def persist_baostock_price_batch(
                     price_rows_business_changed_by_session.get(session, 0) + 1
                 )
                 business_changed_symbols.add(source_symbol)
-                if existing is not None:
-                    revised_keys.append((source_symbol, session))
+                revised_keys.append((source_symbol, session))
                 if _price_row_raw_changed(existing, merged):
-                    if existing is not None:
-                        revised_raw_keys.append((source_symbol, session))
+                    revised_raw_keys.append((source_symbol, session))
                     raw_business_changed_by_session[session] = (
                         raw_business_changed_by_session.get(session, 0) + 1
                     )
@@ -2680,8 +2678,9 @@ def persist_baostock_price_batch(
             "database_write_attempted": True,
             "source_io_attempted": False,
         }
-        persist_raw_valuations(cursor, records)
-        if revised_keys:
+        if source_raw.has_applied_migration(config, 109):
+            persist_raw_valuations(cursor, records)
+        if revised_keys and source_raw.has_applied_migration(config, 112):
             from .limit_research import invalidate_limit_price_revisions
 
             invalidate_limit_price_revisions(

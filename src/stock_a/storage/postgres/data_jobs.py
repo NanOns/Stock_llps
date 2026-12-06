@@ -5713,6 +5713,7 @@ def _cleanup_preview_in_cursor(
     module_code: str,
     target_sessions: tuple[date, ...],
     cutoff: date,
+    specialty_ready: bool,
     formal_cohort_rule_ids: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     spec, sessions = _cleanup_scope(module_code, target_sessions, cutoff)
@@ -6227,7 +6228,14 @@ def _cleanup_preview_in_cursor(
     )
     affected_sessions = set(sessions)
     limit_observation_days: tuple[date, ...] = ()
-    if module_code in {"PRICE_LIMITS", "LIMIT_UP_LADDER"}:
+    if (
+        module_code
+        in {
+            "PRICE_LIMITS",
+            "LIMIT_UP_LADDER",
+        }
+        and specialty_ready
+    ):
         from stock_a.storage.postgres.limit_research import (
             limit_cleanup_observation_days,
         )
@@ -6382,6 +6390,7 @@ def preview_derived_cleanup(
     ):
         preview = _cleanup_preview_in_cursor(
             cursor,
+            specialty_ready=source_raw.has_applied_migration(config, 112),
             module_code=module_code,
             target_sessions=sessions,
             cutoff=cutoff,
@@ -6437,6 +6446,7 @@ def clear_derived_module(
     ):
         preview = _cleanup_preview_in_cursor(
             cursor,
+            specialty_ready=source_raw.has_applied_migration(config, 112),
             module_code=module_code,
             target_sessions=sessions,
             cutoff=cutoff,
@@ -6810,13 +6820,17 @@ def clear_derived_module(
                 ] += cursor.rowcount
                 cursor.execute(
                     """DELETE FROM stock.source_d1_structure_day_facts
-                       WHERE target_session=%s""",
+                       WHERE target_session=%s
+                       RETURNING source_symbol, structure_type, generation_state, anchor_created_session""",
                     (target_session,),
                 )
-                deleted_rows["stock.source_d1_structure_day_facts"] += cursor.rowcount
+                removed_structures = cursor.fetchall()
+                deleted_rows["stock.source_d1_structure_day_facts"] += len(
+                    removed_structures
+                )
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_d1_structure_day_facts"
-                ] += cursor.rowcount
+                ] += len(removed_structures)
                 cursor.execute(
                     """DELETE FROM stock.source_d1_anchor_day_observations
                        WHERE target_session=%s
@@ -6831,12 +6845,27 @@ def clear_derived_module(
                     "stock.source_d1_anchor_day_observations"
                 ] += len(removed_d1_observations)
                 from stock_a.storage.postgres.limit_research import (
+                    refresh_limit_structure_changes,
                     refresh_limit_structure_dependencies,
                 )
 
-                refresh_limit_structure_dependencies(
-                    cursor, changes=removed_d1_observations, cutoff=cutoff
-                )
+                if source_raw.has_applied_migration(config, 111):
+                    refresh_limit_structure_dependencies(
+                        cursor, changes=removed_d1_observations, cutoff=cutoff
+                    )
+                    removed_platforms = {
+                        symbol
+                        for symbol, kind, state, created in removed_structures
+                        if kind == "BREAKOUT_PLATFORM"
+                        and state == "GENERATED"
+                        and created == target_session
+                    }
+                    if removed_platforms:
+                        refresh_limit_structure_changes(
+                            cursor,
+                            session=target_session,
+                            symbols=sorted(removed_platforms),
+                        )
             elif module_code == "MARKET_PARTICIPATION":
                 cursor.execute(
                     """DELETE FROM stock.source_market_participation_unknown_reasons r
@@ -6953,6 +6982,7 @@ def clear_derived_module(
                     continue
                 d2_cleanup_started = True
                 d2_start = min(sessions)
+                radar_days = set()
                 for tbl, date_col in (
                     ("stock.d0_parent_scenario_detail_facts", "target_session"),
                     ("stock.stock_near_miss_day_facts", "target_session"),
@@ -6967,7 +6997,18 @@ def clear_derived_module(
                         f"DELETE FROM {tbl} WHERE {date_col}>=%s AND {date_col}<=%s RETURNING {date_col}",
                         (d2_start, cutoff),
                     )
-                    record_d2_deletes(tbl, cursor.fetchall())
+                    removed_rows = cursor.fetchall()
+                    record_d2_deletes(tbl, removed_rows)
+                    if tbl in {
+                        "stock.stock_radar_day_events",
+                        "stock.stock_risk_day_facts",
+                    }:
+                        radar_days.update(day for (day,) in removed_rows)
+                if radar_days and source_raw.has_applied_migration(config, 111):
+                    from .limit_research import refresh_limit_radar_changes
+
+                    for day in sorted(radar_days):
+                        refresh_limit_radar_changes(cursor, session=day)
                 cursor.execute(
                     """DELETE FROM stock.d2_episodes e
                        WHERE e.birth_session >= %s AND e.birth_session <= %s
@@ -7143,9 +7184,13 @@ def clear_derived_module(
                     invalidate_limit_day_dependencies,
                 )
 
-                invalidate_limit_day_dependencies(
-                    cursor, session=target_session, cutoff=cutoff, relimit_symbols=None
-                )
+                if source_raw.has_applied_migration(config, 112):
+                    invalidate_limit_day_dependencies(
+                        cursor,
+                        session=target_session,
+                        cutoff=cutoff,
+                        relimit_symbols=None,
+                    )
             elif module_code == "LIMIT_UP_LADDER":
                 cursor.execute(
                     """DELETE FROM stock.source_limit_up_streak_day_facts
@@ -7162,9 +7207,10 @@ def clear_derived_module(
                     invalidate_limit_day_dependencies,
                 )
 
-                invalidate_limit_day_dependencies(
-                    cursor, session=target_session, cutoff=cutoff
-                )
+                if source_raw.has_applied_migration(config, 112):
+                    invalidate_limit_day_dependencies(
+                        cursor, session=target_session, cutoff=cutoff
+                    )
             elif module_code == "CROSS_SECTION":
                 cursor.execute(
                     """DELETE FROM stock.source_cross_section_endpoints
@@ -7284,6 +7330,10 @@ def clear_derived_module(
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_rps_pulse_t0_change_facts"
                 ] += cursor.rowcount
+                if cursor.rowcount and source_raw.has_applied_migration(config, 111):
+                    from .limit_research import refresh_limit_rps_changes
+
+                    refresh_limit_rps_changes(cursor, session=target_session)
             elif module_code == "SECTOR_FOLLOWUP":
                 cursor.execute(
                     """DELETE FROM stock.source_sector_pulse_followup_facts f

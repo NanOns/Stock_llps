@@ -26,11 +26,13 @@ def register_command(commands: Any) -> None:
     actions = command.add_subparsers(dest="action", required=True)
     context = actions.add_parser("context", help="按稳定游标读取涨停样本和主题节点")
     context.add_argument("--upper-limit-event-id", type=int, help="本轮固定样本ID上界")
+    context.add_argument("--through", help="续页使用首个响应的固定分析时钟")
     context.add_argument("--after-session", help="游标的官方交易日")
     context.add_argument("--after-id", type=int, help="游标的样本ID")
     context.add_argument("--upper-theme-id", type=int, help="本轮固定主题ID上界")
     context.add_argument("--after-theme-id", type=int, help="游标的主题ID")
-    context.add_argument("--change-session", help="本轮固定的变化观察交易日")
+    context.add_argument("--change-session", help="本轮固定的变化交易日上界")
+    context.add_argument("--after-change-session", help="上一页末条变化的交易日")
     context.add_argument("--after-change-symbol", help="上一页的规范来源证券代码")
     context.add_argument("--limit", type=int, default=24, help="单页最大样本数")
     stock = actions.add_parser(
@@ -39,9 +41,23 @@ def register_command(commands: Any) -> None:
     stock.add_argument("--symbol", required=True, help="实际来源证券代码")
     stock.add_argument("--market-session", help="已就绪行情交易日，缺少行情锚时可省略")
     stock.add_argument("--research-date", help="研究自然日")
-    candidates = actions.add_parser(
-        "event-candidates", help="按业务键游标读取财务变化候选"
+    stock.add_argument("--limit-event-id", type=int, help="下钻指定的独立涨停样本")
+    stock.add_argument(
+        "--view",
+        choices=("RETROSPECTIVE", "AS_KNOWN"),
+        help="使用当前复盘或历史当时视角",
     )
+    candidates = actions.add_parser(
+        "event-candidates", help="按游标读取财务候选，或查找已登记公开事件"
+    )
+    candidates.add_argument("--kind", choices=("FUNDAMENTAL", "PUBLIC_EVENT"))
+    candidates.add_argument("--source-domain", help="公开事件来源域")
+    candidates.add_argument("--source-native-key", help="公告或原生来源键")
+    candidates.add_argument("--url", help="用于查重的公开原文地址")
+    candidates.add_argument("--subject", help="事实主体")
+    candidates.add_argument("--action", dest="event_action", help="事实动作")
+    candidates.add_argument("--object-text", help="事实对象")
+    candidates.add_argument("--occurred-date", help="事实发生日期")
     candidates.add_argument("--research-date", help="研究自然日")
     candidates.add_argument("--through", help="本轮固定候选时钟上界")
     candidates.add_argument("--after", help="上一页返回的JSON游标")
@@ -58,20 +74,41 @@ def run_research_auto(args: argparse.Namespace) -> int:
     read_parameters = {
         "context": (
             "upper_limit_event_id",
+            "through",
             "after_session",
             "after_id",
             "upper_theme_id",
             "after_theme_id",
             "change_session",
+            "after_change_session",
             "after_change_symbol",
             "limit",
         ),
-        "stock-context": ("symbol", "market_session", "research_date"),
-        "event-candidates": ("research_date", "through", "after", "limit"),
+        "stock-context": (
+            "symbol",
+            "market_session",
+            "research_date",
+            "limit_event_id",
+            "view",
+        ),
+        "event-candidates": (
+            "research_date",
+            "through",
+            "after",
+            "limit",
+            "kind",
+            "source_domain",
+            "source_native_key",
+            "url",
+            "subject",
+            "event_action",
+            "object_text",
+            "occurred_date",
+        ),
     }
     if args.action in read_parameters:
         parameters = {
-            name: getattr(args, name)
+            ("action" if name == "event_action" else name): getattr(args, name)
             for name in read_parameters[args.action]
             if getattr(args, name) is not None
         }

@@ -90,7 +90,8 @@ export function mount(root, routeContext) {
   limitLink.type = "button";
   limitLink.className = "btn btn-sm";
   limitLink.hidden = true;
-  limitLink.onclick = () => navigateTo("limit-up");
+  limitLink.onclick = () =>
+    navigateTo("limit-up", { tradeDate: appState.tradeDate });
   quickLinks.append(limitLink);
 
   header.append(left, quickLinks);

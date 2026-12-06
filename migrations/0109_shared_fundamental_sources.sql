@@ -237,6 +237,10 @@ CREATE TABLE stock.fund_valuation_day (
     pb_mrq numeric,
     ps_ttm numeric,
     pcf_ncf_ttm numeric,
+    pe_ttm_observed_at timestamptz,
+    pb_mrq_observed_at timestamptz,
+    ps_ttm_observed_at timestamptz,
+    pcf_ncf_ttm_observed_at timestamptz,
     captured_at timestamptz NOT NULL,
     field_issues jsonb CHECK (jsonb_typeof(field_issues) = 'object'),
     PRIMARY KEY (source_symbol, trade_date)
@@ -248,6 +252,10 @@ COMMENT ON COLUMN stock.fund_valuation_day.pe_ttm IS '滚动市盈率，倍数�
 COMMENT ON COLUMN stock.fund_valuation_day.pb_mrq IS '最近报告期市净率，倍数，NULL表示无可用值';
 COMMENT ON COLUMN stock.fund_valuation_day.ps_ttm IS '滚动市销率，倍数，NULL表示无可用值';
 COMMENT ON COLUMN stock.fund_valuation_day.pcf_ncf_ttm IS '以现金及现金等价物净增加额为分母的滚动市现率，倍数，NULL表示无可用值';
+COMMENT ON COLUMN stock.fund_valuation_day.pe_ttm_observed_at IS '市盈率当前值或已证空值的真实响应时钟，缺有效响应为NULL';
+COMMENT ON COLUMN stock.fund_valuation_day.pb_mrq_observed_at IS '市净率当前值或已证空值的真实响应时钟，缺有效响应为NULL';
+COMMENT ON COLUMN stock.fund_valuation_day.ps_ttm_observed_at IS '市销率当前值或已证空值的真实响应时钟，缺有效响应为NULL';
+COMMENT ON COLUMN stock.fund_valuation_day.pcf_ncf_ttm_observed_at IS '市现率当前值或已证空值的真实响应时钟，缺有效响应为NULL';
 COMMENT ON COLUMN stock.fund_valuation_day.captured_at IS '采集响应的真实时间';
 COMMENT ON COLUMN stock.fund_valuation_day.field_issues IS '只存字段名到异常原因，NULL表示无异常';
 
@@ -255,7 +263,7 @@ CREATE TABLE stock.fund_valuation_retry (
     source_symbol text NOT NULL,
     trade_date date NOT NULL,
     attempted_at timestamptz NOT NULL,
-    last_result text NOT NULL CHECK (last_result IN ('NO_VALUATION_FIELDS', 'NO_VALID_RESPONSE')),
+    last_result text NOT NULL CHECK (last_result IN ('NO_VALUATION_FIELDS', 'NO_VALID_RESPONSE', 'PARTIAL_FIELDS')),
     PRIMARY KEY (source_symbol, trade_date)
 );
 COMMENT ON TABLE stock.fund_valuation_retry IS '未取得估值响应的证券日最近实际请求状态，取得估值后移除';

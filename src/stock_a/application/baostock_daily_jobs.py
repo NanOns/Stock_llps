@@ -100,6 +100,7 @@ class BaoStockDailyValuation:
     captured_at: datetime
     values: Mapping[str, Decimal | None]
     issues: Mapping[str, str]
+    field_clocks: Mapping[str, datetime]
 
 
 def _read_raw_valuations(
@@ -109,6 +110,7 @@ def _read_raw_valuations(
     """提取已通过价格窗口校验的 RAW3 响应中的独立估值。"""
     merged = response.get("valuation_rows_by_date", {})
     merged_clocks = response.get("valuation_completed_at_by_date", {})
+    merged_field_clocks = response.get("valuation_field_completed_at_by_date", {})
     raw_by_date = {row["date"]: row for row in response["rows"]}
     result = {}
     for session, raw_clock in session_clocks.items():
@@ -120,10 +122,17 @@ def _read_raw_valuations(
             captured_at = (
                 _response_time(merged_clocks[key]) if key in merged else raw_clock
             )
+            clocks = {
+                field: _response_time(merged_field_clocks[key][field])
+                if field in merged_field_clocks.get(key, {})
+                else captured_at
+                for field in VALUATION_FIELDS
+                if field in row
+            }
         except (BaoStockDailyJobError, KeyError):
             continue
         values, issues = parse_native_metrics(row, VALUATION_FIELDS)
-        result[session] = BaoStockDailyValuation(captured_at, values, issues)
+        result[session] = BaoStockDailyValuation(captured_at, values, issues, clocks)
     return result
 
 

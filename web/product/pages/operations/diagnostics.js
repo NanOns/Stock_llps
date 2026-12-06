@@ -146,8 +146,16 @@ export function mount(root) {
             ["最近事件接收时钟", auto.last_event_accepted_at],
             ["最近研究结果接收时钟", auto.last_submission_accepted_at],
             ["研究自然日", auto.last_submission_research_date],
-            ["最近已完整判定的行情日", auto.market_session],
+            ["最近实际行情锚", auto.market_session],
+            ["当前研究自然日", auto.research_date],
             ["待核涨停样本", formatInt(auto.pending_limit_events)],
+            ["最早待核 T0", auto.earliest_pending_t0_session],
+            ...(auto.market_source_gaps || []).map((range) => [
+              `${range.source_domain} · 市场待查`,
+              range.requested_from
+                ? `${range.requested_from} 至 ${range.requested_through} · ${statusLabel(range.coverage_status)}`
+                : statusLabel(range.coverage_status),
+            ]),
             ...auto.coverage.map((range) => [
               range.source_domain,
               `${statusLabel(range.status)} · ${formatInt(range.ranges)} 个范围`,
@@ -182,10 +190,15 @@ export function mount(root) {
             ["已入库 RAW3 键", formatInt(coverage.raw_keys)],
             ["已取得估值响应", formatInt(coverage.valuation_rows)],
             ["已发起请求仍待补的估值键", formatInt(coverage.pending_retries)],
-            ["滚动市盈率", formatInt(coverage.fields?.pe_ttm)],
-            ["市净率", formatInt(coverage.fields?.pb_mrq)],
-            ["滚动市销率", formatInt(coverage.fields?.ps_ttm)],
-            ["滚动市现率", formatInt(coverage.fields?.pcf_ncf_ttm)],
+            ...[
+              ["pe_ttm", "滚动市盈率"],
+              ["pb_mrq", "市净率"],
+              ["ps_ttm", "滚动市销率"],
+              ["pcf_ncf_ttm", "滚动市现率"],
+            ].map(([key, label]) => [
+              `${label}有效值 / 字段响应`,
+              `${formatInt(coverage.fields?.[key])} / ${formatInt(coverage.field_responses?.[key])}`,
+            ]),
           ],
         }),
       );

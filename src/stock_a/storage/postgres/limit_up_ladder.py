@@ -15,7 +15,7 @@ from stock_a.research.limit_up_ladder import (
     summarize_market_limit_up_ladder,
 )
 from stock_a.storage.postgres.price_limits import PRICE_LIMIT_CONTRACT_VERSION
-from stock_a.storage.postgres.source_raw import _transaction
+from stock_a.storage.postgres.source_raw import _transaction, has_applied_migration
 
 
 def persist_limit_up_streaks_for_session(
@@ -237,7 +237,7 @@ def persist_limit_up_streaks_for_session(
             if existing.get(symbol, (None,) * 7)[5:7]
             != expected.get(symbol, (None,) * 7)[5:7]
         ]
-        if changed_streaks:
+        if changed_streaks and has_applied_migration(config, 112):
             cursor.execute(
                 """
                 SELECT 1 FROM stock.limit_research_event

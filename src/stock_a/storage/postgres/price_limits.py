@@ -14,7 +14,7 @@ from stock_a.research.price_limits import (
     PRICE_LIMIT_CONTRACT_VERSION,
     evaluate_daily_price_limit,
 )
-from stock_a.storage.postgres.source_raw import _transaction
+from stock_a.storage.postgres.source_raw import _transaction, has_applied_migration
 
 
 def fraction_payload(value: Fraction | None) -> dict[str, Any] | None:
@@ -362,14 +362,29 @@ def persist_source_price_limits_for_session(
                )""",
             records,
         )
-        if specialty_changed:
+        cursor.execute(
+            """
+            DELETE FROM stock.source_price_limit_day_facts l
+            WHERE l.target_session = %s AND NOT EXISTS (
+                SELECT 1 FROM stock.source_raw_daily r
+                WHERE r.session_date = l.target_session AND r.source_symbol = l.source_symbol
+                  AND r.raw_source_capture_id IS NOT NULL
+            )
+            RETURNING source_symbol
+            """,
+            (target_session,),
+        )
+        removed_symbols = [row[0] for row in cursor.fetchall()]
+        if (specialty_changed or removed_symbols) and has_applied_migration(
+            config, 112
+        ):
             from .limit_research import invalidate_limit_day_dependencies
 
             invalidate_limit_day_dependencies(
                 cursor,
                 session=target_session,
                 cutoff=research_cutoff,
-                relimit_symbols=relimit_symbols,
+                relimit_symbols=[*relimit_symbols, *removed_symbols],
             )
     raw_capture_ids = sorted({int(row[3]) for row in raw_rows})
     return {

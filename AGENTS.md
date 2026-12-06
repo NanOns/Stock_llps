@@ -82,7 +82,7 @@
 - 可修代码/SQL/接口缺陷本轮直修；真实前置缺失仅局部阻断对应依赖（未来会话标 `NOT_DUE/WAIT_FUTURE`），其余独立目标继续；禁因猜测风险停工、新建门禁或重复索要已有权限。
 
 ## A22 Git 白名单、分支授权与禁止 LFS
-- 日常开发分支 `dev`，远端 `origin=https://github.com/NanOns/Stock_llps.git`，授权内正常中文提交并 `git push origin dev`。EXT01 按用户授权仅在独立 `G:/codex work/Stock A_ext` 工作树施工并提交、推送 `dev-ext`，合并另行授权。禁操作/合并/推送 `main`、force push、改远端或建额外长期分支。推送不等于生产切换。
+- 日常开发分支 `dev`，远端 `origin=https://github.com/NanOns/Stock_llps.git`，授权内正常中文提交并 `git push origin dev`。EXT01、EXT02 按用户授权仅在独立 `G:/codex work/Stock A_ext` 工作树施工并提交、推送 `dev-ext`，合并另行授权。禁操作/合并/推送 `main`、force push、改远端或建额外长期分支。推送不等于生产切换。
 - 白名单仅限：`src/`、`web/`、`migrations/`、`resources/`、`config/` 无密生产内容，根 `AGENTS.md / GEMINI.md / PROJECT_SPEC.md / README.md`，`docs/requirements|design|changes/` 正式规范，必要业务依赖/锁定/打包清单，最小 `.gitignore / .gitattributes` 及唯一守卫 `devtools/stock_a_git_guard.py`（其它 `devtools/` 不开放）。测试、fixture、任务卡、`RESULT_*.md`、回执、日志、截图、缓存、快照、安装包、密钥及 IDE 状态严禁入 Git。
 - 保持本地 `pre-commit / pre-push` 守卫有效，守卫不入业务依赖；禁 `git add -f`、`--no-verify` 或关钩子。提交前逐文件查 `git diff --cached`，误暂存仅撤索引不删用户文件。新旧项目全面禁 Git LFS（禁规则、指针、上传及下载依赖，`.gitattributes` 禁 `lfs`），不恢复已删旧仓。
 
@@ -103,7 +103,7 @@
 - 实质预审：按任务和本地副本核目标、合同、源码、依赖及预期，报告开头记 `可执行` / `有非阻断疑问，继续` / `局部阻断` 及依据。记明歧义并按最窄合同口径继续。真实权限或安全拒绝、不可逆风险、核心语义不明、不可替代输入缺失或硬合同冲突才局部停工。禁悄改目标、阈值或数学。
 - 逐项核验：任务目标与测试 ID 逐一交代（`PASS / FAIL / BLOCKED / NOT_RUN`），列场景、独立预期、实际与复核命令/位置；Mock、静态、真实 PG、API、浏览器、来源与 PIT 证据分层标注不冒充。禁全量重建的代码/Mock 任务不因未跑被禁重建判失败，如实注真实数据未验收。
 - 脚本先自检后执行：新增/修改测试脚本优先复用 `preflight_check.py` 完成自检（通读、`py_compile`/`ruff F821`、关键调用签名绑定、现役 PG 列/约束与只读 `EXPLAIN`、五端常量及清理范围，禁双轨合同表），禁边跑耗时测试边修低级错；失败先分类再定点复验分段，接力必核 `runtime/` 残留句柄；耗时测试在 `RESULT` 简记各段耗时与瓶颈，禁无分析重跑长任务或超时判 `PASS`（主 Agent 统管共享 fixture 与 PG 写入）。
-- 唯一交付与本地 Drive 同步：每批写唯一精炼 `RESULT_<批次>.md`（任务名/链接、预审疑问、基线与最终 SHA/分支、改动与未改范围、根因与正常链、逐项测试表、PG 读回与回收、是否独立复核、未验收边界与红线遵守）至 `G:/codex work/Stock A 交付/过程资料/`，再直接复制到 `G:\Google driver sync\Stock_a\` 并校验存在、大小与 SHA-256 一致（线下日常不调在线 Drive API/浏览器、不改云端权限；不可用标 `DELIVERY_PENDING` 请用户处理，禁塞 Git；原生文档未物化请求本地副本或一次性授权）。代码经 `git diff --cached` 与守卫核验后 `git push origin dev`，线下标 `IMPLEMENTED_PENDING_REVIEW`，待线上裁定（`PASS / PASS_SCOPED / PARTIAL / BLOCKED`）并更唯一 `CURRENT`。
+- 唯一交付与本地 Drive 同步：每批写唯一精炼 `RESULT_<批次>.md`（任务名/链接、预审疑问、基线与最终 SHA/分支、改动与未改范围、根因与正常链、逐项测试表、PG 读回与回收、是否独立复核、未验收边界与红线遵守）至 `G:/codex work/Stock A 交付/过程资料/`，再直接复制到 `G:\Google driver sync\Stock_a\` 并校验存在、大小与 SHA-256 一致（线下日常不调在线 Drive API/浏览器、不改云端权限；不可用标 `DELIVERY_PENDING` 请用户处理，禁塞 Git；原生文档未物化请求本地副本或一次性授权）。代码经 `git diff --cached` 与守卫核验后推送 A22 授权分支，日常使用 `git push origin dev`，EXT01、EXT02 使用 `git push origin dev-ext`，线下标 `IMPLEMENTED_PENDING_REVIEW`，待线上裁定（`PASS / PASS_SCOPED / PARTIAL / BLOCKED`）并更唯一 `CURRENT`。
 
 ## A28 研究范围与最小真实数据依赖
 - 来源级日/周/月 K、MA/ATR、趋势、量能、突破、搜索与比较仅依赖合法供应方、来源代码、业务日与独立价格坐标（来源捕获仅作溯源元数据，不作同日多版本并存键）；全市场横截面、严格 PIT、权威上市总体、实体关系及历史板块成员按消费者所需证据独立评价，缺证据仅局部降级并标 `UNKNOWN / NOT_COMPUTED / NON_PIT`，不拿代码池或后验成员冒充历史真实分母。

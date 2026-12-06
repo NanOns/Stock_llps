@@ -400,7 +400,7 @@ export function renderLimitProduction(limit) {
       ],
       ...limit.outcomes.map((term) => [
         `T+${term.horizon} · ${term.birth_session}`,
-        `${statusLabel(term.status)} · 已生成 ${formatInt(term.generated)} / 确认到期 ${formatInt(term.confirmed_due)}`,
+        `${statusLabel(term.status)} · 已生成 ${formatInt(term.generated)} / 确认到期 ${formatInt(term.confirmed_due)} · 指标待补 ${formatInt(term.pending_refresh)}`,
       ]),
     ],
   });

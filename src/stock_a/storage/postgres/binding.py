@@ -540,11 +540,13 @@ _RELATIONS_BY_MIGRATION_COUNT[112] = _RELATIONS_BY_MIGRATION_COUNT[111] | {
     "limit_research_outcome",
 }
 _RELATIONS_BY_MIGRATION_COUNT[113] = _RELATIONS_BY_MIGRATION_COUNT[112] | {
+    "catalyst_expectation_baseline",
     "catalyst_event",
     "catalyst_evidence",
     "catalyst_theme",
     "catalyst_theme_event",
     "catalyst_stock_relation",
+    "catalyst_stock_day",
     "limit_catalyst_assessment",
     "limit_catalyst_link",
     "catalyst_source_coverage",

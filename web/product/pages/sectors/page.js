@@ -453,6 +453,7 @@ export function mount(root, routeContext) {
           summary: "板块成员涨停反馈",
           rows: [
             ["已确认涨停证券", limitFeedback.count],
+            ["所选快照成员数", limitFeedback.member_count],
             ["涨停判定覆盖", statusLabel(limitFeedback.status)],
             ["成员时间质量", statusLabel(limitFeedback.membership_quality)],
           ],
@@ -859,6 +860,24 @@ export function mount(root, routeContext) {
             render: (s) => formatRankScore(s.rps20 ?? s.rps_20),
           },
           {
+            key: "limit_up_feedback",
+            label: "涨停专题",
+            render(row) {
+              if (row.limit_up_feedback !== "CONFIRMED") return "—";
+              const button = document.createElement("button");
+              button.type = "button";
+              button.textContent = "已确认涨停";
+              button.onclick = (event) => {
+                event.stopPropagation();
+                navigateTo("limit-up", {
+                  symbol: row.source_symbol,
+                  tradeDate: mData.trade_date,
+                });
+              };
+              return button;
+            },
+          },
+          {
             key: "scenario",
             label: "正式场景 / 范围",
             render: (s) => {
@@ -1092,6 +1111,7 @@ export function mount(root, routeContext) {
               navigateTo("catalysts", {
                 themeId: theme.theme_id,
                 researchDate,
+                tradeDate: researchDate,
               });
             themeLinks.append(button);
           }

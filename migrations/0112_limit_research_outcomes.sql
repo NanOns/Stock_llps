@@ -29,6 +29,7 @@ CREATE TABLE stock.limit_research_outcome (
     relimit_quality text NOT NULL,
     metric_issues jsonb CHECK (jsonb_typeof(metric_issues) = 'object'),
     computed_at timestamptz NOT NULL,
+    invalidated_at timestamptz,
     PRIMARY KEY (limit_event_id, horizon),
     CHECK (relimit_count IS NULL OR relimit_count = relimit_count_lower_bound),
     CHECK ((quote_age_sessions IS NOT NULL) = (endpoint_kind = 'SUSPENSION_ESTIMATE'))
@@ -65,3 +66,4 @@ COMMENT ON COLUMN stock.limit_research_outcome.ever_relimit IS '曾经再次收�
 COMMENT ON COLUMN stock.limit_research_outcome.relimit_quality IS '再次涨停判定完整性质量';
 COMMENT ON COLUMN stock.limit_research_outcome.metric_issues IS '只存待补指标与具体原因，NULL表示无已知问题';
 COMMENT ON COLUMN stock.limit_research_outcome.computed_at IS '实际离线计算时刻';
+COMMENT ON COLUMN stock.limit_research_outcome.invalidated_at IS '当前结果最后一次局部失效的实际时刻，完整重新评价后为NULL';

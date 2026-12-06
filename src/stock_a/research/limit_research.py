@@ -13,6 +13,7 @@ from stock_a.research.entry_history.support import trade_status_state_from_pg_ro
 from stock_a.research.source_forward_path import (
     exploratory_raw_path,
     _qfq_row_metric_field,
+    _row_qfq_coordinate_id,
 )
 
 
@@ -23,14 +24,14 @@ OUTCOME_HORIZONS = (1, 3, 5, 10, 20, 30)
 
 def pre_limit_profile(
     sessions: Sequence[date], rows: Mapping[date, Mapping[str, Any]]
-) -> tuple[tuple[Fraction | None, ...], Fraction | None, str]:
+) -> tuple[tuple[Fraction | None, ...], Fraction | None, str, Fraction | None]:
     """按T0前最后官方会话为端点计算出生前特征。"""
     if not sessions:
-        return (None, None, None, None), None, "UNKNOWN"
+        return (None, None, None, None), None, "UNKNOWN", None
     last = sessions[-1]
     close, _, _ = _qfq_row_metric_field(rows.get(last), "close")
     if close is None:
-        return (None, None, None, None), None, "UNKNOWN"
+        return (None, None, None, None), None, "UNKNOWN", None
 
     def comparable(start: date) -> bool:
         return start == last or qfq_series_economically_comparable(
@@ -43,20 +44,46 @@ def pre_limit_profile(
             returns.append(None)
             continue
         day = sessions[-size - 1]
-        baseline, _, _ = _qfq_row_metric_field(rows.get(day), "close")
-        returns.append(close / baseline - 1 if baseline and comparable(day) else None)
+        prior = rows.get(day)
+        current = rows[last]
+        baseline, _, _ = _qfq_row_metric_field(prior, "close")
+        symbol = current.get("source_symbol")
+        coordinate = (
+            _row_qfq_coordinate_id(current, symbol=symbol)
+            if isinstance(symbol, str)
+            and prior
+            and prior.get("source_symbol") == symbol
+            else None
+        )
+        same_coordinate = (
+            coordinate is not None
+            and coordinate == _row_qfq_coordinate_id(prior, symbol=symbol)
+        )
+        returns.append(
+            close / baseline - 1
+            if baseline is not None and (same_coordinate or comparable(day))
+            else None
+        )
     if len(sessions) < 20 or not comparable(sessions[-20]):
-        return tuple(returns), None, "UNKNOWN"
+        return tuple(returns), None, "UNKNOWN", None
+    closes = [
+        _qfq_row_metric_field(rows.get(day), "close")[0] for day in sessions[-20:]
+    ]
+    highest_close = (
+        max(value for value in closes if value is not None)
+        if None not in closes
+        else None
+    )
     lows = [_qfq_row_metric_field(rows.get(day), "low")[0] for day in sessions[-20:]]
     highs = [_qfq_row_metric_field(rows.get(day), "high")[0] for day in sessions[-20:]]
     if any(value is None for value in (*lows, *highs)):
-        return tuple(returns), None, "UNKNOWN"
+        return tuple(returns), None, "UNKNOWN", highest_close
     low, high = min(lows), max(highs)
     if low == high:
-        return tuple(returns), None, "NOT_APPLICABLE"
+        return tuple(returns), None, "NOT_APPLICABLE", highest_close
     if not low <= close <= high:
-        return tuple(returns), None, "UNKNOWN"
-    return tuple(returns), (close - low) / (high - low), "NON_PIT"
+        return tuple(returns), None, "UNKNOWN", highest_close
+    return tuple(returns), (close - low) / (high - low), "NON_PIT", highest_close
 
 
 def calculate_limit_outcome(
@@ -101,9 +128,15 @@ def calculate_limit_outcome(
     metrics = path["path_values"] or {}
     mdd = metrics.get("mdd")
     peak_age = None
-    if mdd is not None:
-        closes = [_qfq_row_metric_field(by_day[day], "close")[0] for day in sessions]
+    closes = [_qfq_row_metric_field(by_day.get(day), "close")[0] for day in sessions]
+    peak_reason = "QFQ_CLOSE_UNKNOWN"
+    if all(close is not None for close in closes):
+        peak_reason = "QFQ_CROSS_CAPTURE_CONTINUITY_UNPROVEN"
+    if None not in closes and qfq_series_economically_comparable(
+        by_day, sessions[0], sessions[-1], official_sessions=sessions
+    ):
         peak_age = closes.index(max(closes))
+        peak_reason = None
     flags = [relimit_by_session.get(day, "UNKNOWN") for day in sessions[1:]]
     lower_bound = flags.count("TRUE")
     all_known = all(flag in {"TRUE", "FALSE", "NA"} for flag in flags)
@@ -122,23 +155,27 @@ def calculate_limit_outcome(
         "relimit_count": lower_bound if all_known else None,
         "relimit_count_lower_bound": lower_bound,
         "ever_relimit": "TRUE" if lower_bound else "FALSE" if all_known else "UNKNOWN",
-        "metric_qualities": path["metric_qualities"],
-        "metric_reasons": path["metric_reasons"],
+        "metric_qualities": {
+            **path["metric_qualities"],
+            "peak_age": "OBSERVED" if peak_age is not None else "UNKNOWN",
+        },
+        "metric_reasons": {**path["metric_reasons"], "peak_age": peak_reason},
     }
 
 
 def _suspension_endpoint_estimate(
     sessions: Sequence[date], rows: Mapping[date, Mapping[str, Any]]
 ) -> dict[str, Any] | None:
-    """仅连续有证停牌且最近实际报价与T0同捕获时填独立端点估值。"""
+    """仅连续有证停牌且最近实际报价与T0经济坐标可比时估值。"""
     start = rows.get(sessions[0])
-    capture_id = start.get("qfq_source_capture_id") if start else None
-    if capture_id is None:
+    symbol = start.get("source_symbol") if start else None
+    if not isinstance(symbol, str):
         return None
+    start_coordinate = _row_qfq_coordinate_id(start, symbol=symbol)
     quote_age = 0
     for day in reversed(sessions):
         row = rows.get(day)
-        if row is None or row.get("qfq_source_capture_id") != capture_id:
+        if row is None or row.get("source_symbol") != symbol:
             return None
         trade_status, _ = trade_status_state_from_pg_row(
             row, price_coordinate="FORWARD_ADJUSTED"
@@ -153,7 +190,13 @@ def _suspension_endpoint_estimate(
             t0_close=_qfq_row_metric_field(start, "close")[0],
             last_actual_close=_qfq_row_metric_field(row, "close")[0],
             quote_age_sessions=quote_age,
-            basis_verified=True,
+            basis_verified=(
+                start_coordinate is not None
+                and start_coordinate == _row_qfq_coordinate_id(row, symbol=symbol)
+            )
+            or qfq_series_economically_comparable(
+                rows, sessions[0], day, official_sessions=sessions
+            ),
         )
     return None
 
@@ -336,6 +379,16 @@ def classify_limit_day(
         for symbol, evidence in evidence_by_symbol.items()
         if (roster is None or symbol not in roster)
         and _classify(evidence) == "close_limit_up"
+    )
+    roster_reconciled = roster_reconciled and not (
+        additional
+        or any(
+            symbol not in (roster or ())
+            and evidence.listing_proven
+            and evidence.board in TARGET_BOARDS
+            and evidence.security_type == "STOCK"
+            for symbol, evidence in evidence_by_symbol.items()
+        )
     )
     return LimitDayCoverage(
         directory_status=(

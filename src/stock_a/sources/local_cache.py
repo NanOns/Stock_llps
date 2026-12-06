@@ -966,7 +966,10 @@ def merge_baostock_daily_responses(
     required_fields: Sequence[str],
 ) -> dict[str, Any] | None:
     """安全合并多个已校验的 BaoStock 单证券日线片段；重叠日期值不一致直接拒绝。"""
-    from stock_a.sources.baostock.financial import VALUATION_FIELDS
+    from stock_a.sources.baostock.financial import (
+        VALUATION_FIELDS,
+        parse_native_metrics,
+    )
 
     if not segments:
         return None
@@ -1027,6 +1030,7 @@ def merge_baostock_daily_responses(
     row_completed_at_by_date: dict[str, str] = {}
     valuations_by_date: dict[str, dict[str, str]] = {}
     valuation_clocks: dict[str, str] = {}
+    valuation_field_clocks: dict[str, dict[str, str]] = {}
 
     for seg in segments:
         seg_rows = seg.get("rows")
@@ -1036,10 +1040,12 @@ def merge_baostock_daily_responses(
         seg_row_clocks = seg.get("row_completed_at_by_date")
         seg_valuations = seg.get("valuation_rows_by_date", {})
         seg_valuation_clocks = seg.get("valuation_completed_at_by_date", {})
+        seg_field_clocks = seg.get("valuation_field_completed_at_by_date", {})
         if seg_row_clocks is not None and not isinstance(seg_row_clocks, Mapping):
             return None
-        if not isinstance(seg_valuations, Mapping) or not isinstance(
-            seg_valuation_clocks, Mapping
+        if any(
+            not isinstance(mapping, Mapping)
+            for mapping in (seg_valuations, seg_valuation_clocks, seg_field_clocks)
         ):
             return None
         for row in seg_rows:
@@ -1074,23 +1080,37 @@ def merge_baostock_daily_responses(
                     for field in VALUATION_FIELDS
                     if isinstance(valuation_row.get(field), str)
                 }
-                clock = seg_valuation_clocks.get(row_date_str, row_clock)
-                if valuation and _is_valid_tz_iso(clock):
-                    previous_clock = valuation_clocks.get(row_date_str)
-                    if previous_clock is None or datetime.fromisoformat(
-                        clock
-                    ) > datetime.fromisoformat(previous_clock):
-                        valuations_by_date[row_date_str] = valuation
-                        valuation_clocks[row_date_str] = clock
-                    elif datetime.fromisoformat(clock) == datetime.fromisoformat(
-                        previous_clock
+                per_field = seg_field_clocks.get(row_date_str, {})
+                if not isinstance(per_field, Mapping):
+                    return None
+                for field, value in valuation.items():
+                    clock = per_field.get(
+                        field, seg_valuation_clocks.get(row_date_str, row_clock)
+                    )
+                    if not _is_valid_tz_iso(clock):
+                        continue
+                    values = valuations_by_date.setdefault(row_date_str, {})
+                    clocks = valuation_field_clocks.setdefault(row_date_str, {})
+                    previous = clocks.get(field)
+                    _, incoming_issues = parse_native_metrics({field: value}, (field,))
+                    _, previous_issues = parse_native_metrics(values, (field,))
+                    incoming_bad = incoming_issues.get(field) == "BAD_VALUE"
+                    previous_bad = previous_issues.get(field) == "BAD_VALUE"
+                    if previous is not None and incoming_bad and not previous_bad:
+                        continue
+                    if (
+                        previous is None
+                        or (previous_bad and not incoming_bad)
+                        or datetime.fromisoformat(clock)
+                        > datetime.fromisoformat(previous)
                     ):
-                        previous = valuations_by_date[row_date_str]
-                        valuations_by_date[row_date_str] = {
-                            field: value
-                            for field, value in previous.items()
-                            if valuation.get(field) == value
-                        }
+                        values[field] = value
+                        clocks[field] = clock
+                    elif datetime.fromisoformat(clock) == datetime.fromisoformat(
+                        previous
+                    ):
+                        if values.get(field) != value:
+                            values.pop(field, None)
             norm_values: list[str] = []
             norm_row: dict[str, str] = {}
             for f in common_fields:
@@ -1119,6 +1139,12 @@ def merge_baostock_daily_responses(
     merged_raw_values = [row_values_by_date[d] for d in ordered_dates]
     ordered_row_clocks = {d: row_completed_at_by_date[d] for d in ordered_dates}
     all_completed_clocks = [*completed_clocks, *ordered_row_clocks.values()]
+    for day, values in valuations_by_date.items():
+        if values:
+            valuation_clocks[day] = max(
+                (valuation_field_clocks[day][field] for field in values),
+                key=datetime.fromisoformat,
+            )
     return {
         "status": "RESPONSE_RECEIVED",
         "query_error_code": "0",
@@ -1136,6 +1162,7 @@ def merge_baostock_daily_responses(
         "row_completed_at_by_date": ordered_row_clocks,
         "valuation_rows_by_date": valuations_by_date,
         "valuation_completed_at_by_date": valuation_clocks,
+        "valuation_field_completed_at_by_date": valuation_field_clocks,
         "capture_clock_role": capture_clock_role,
         "local_error": None,
         "sdk_version": sdk_version,

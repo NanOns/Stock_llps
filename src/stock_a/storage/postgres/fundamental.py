@@ -17,10 +17,18 @@ if TYPE_CHECKING:
 
 
 _VALUATION_COLUMNS = ("pe_ttm", "pb_mrq", "ps_ttm", "pcf_ncf_ttm")
+_VALUATION_CLOCKS = tuple(f"{column}_observed_at" for column in _VALUATION_COLUMNS)
+_VALUATION_GAP = """
+    v.source_symbol IS NULL OR EXISTS (
+        SELECT 1 FROM jsonb_each_text(COALESCE(v.field_issues, '{}'::jsonb)) issue
+        WHERE issue.value IN ('MISSING_FIELD', 'BAD_VALUE')
+    )
+"""
 _VALUATION_RAW_SCOPE = """
     raw.session_date <= %s AND capture.range_end_session <= %s
     AND capture.provider = 'BAOSTOCK'
     AND raw.bar_status = 'TARGET_PRESENT' AND raw.raw_response_source_code IS NOT NULL
+    AND raw.raw_tradestatus_quality = 'OBSERVED' AND raw.raw_tradestatus_value = '1'
 """
 _CHINA_TIME = timezone(timedelta(hours=8))
 FundChangeScope = tuple[str, date, date, str, str]
@@ -91,19 +99,23 @@ def read_valuation_coverage(
             f"""
             SELECT COUNT(*), COUNT(v.source_symbol),
                    COUNT(v.pe_ttm), COUNT(v.pb_mrq), COUNT(v.ps_ttm),
-                   COUNT(v.pcf_ncf_ttm), COUNT(retry.source_symbol)
+                   COUNT(v.pcf_ncf_ttm), COUNT(retry.source_symbol),
+                   COUNT(v.pe_ttm_observed_at), COUNT(v.pb_mrq_observed_at),
+                   COUNT(v.ps_ttm_observed_at), COUNT(v.pcf_ncf_ttm_observed_at)
             FROM stock.source_raw_daily AS raw
             JOIN stock.source_captures capture ON capture.capture_id = raw.raw_source_capture_id
             LEFT JOIN stock.fund_valuation_day AS v
               ON v.source_symbol = raw.source_symbol AND v.trade_date = raw.session_date
             LEFT JOIN stock.fund_valuation_retry AS retry
               ON retry.source_symbol = raw.source_symbol AND retry.trade_date = raw.session_date
-             AND v.source_symbol IS NULL
             WHERE raw.session_date = %s AND {_VALUATION_RAW_SCOPE}
             """,
             (session, cutoff, cutoff),
         )
-        raw_count, response_count, *field_counts, pending_retries = cursor.fetchone()
+        raw_count, response_count, *column_counts = cursor.fetchone()
+        field_counts = column_counts[: len(_VALUATION_COLUMNS)]
+        pending_retries = column_counts[len(_VALUATION_COLUMNS)]
+        field_responses = column_counts[len(_VALUATION_COLUMNS) + 1 :]
         cursor.execute(
             """
             SELECT family, last_result, COUNT(*),
@@ -152,6 +164,9 @@ def read_valuation_coverage(
         "valuation_rows": response_count if raw_count else None,
         "pending_retries": pending_retries if raw_count else None,
         "fields": dict(zip(_VALUATION_COLUMNS, field_counts, strict=True))
+        if raw_count
+        else None,
+        "field_responses": dict(zip(_VALUATION_COLUMNS, field_responses, strict=True))
         if raw_count
         else None,
     }
@@ -221,19 +236,46 @@ def save_quarter_check(
             raise ValueError("财务响应与检查业务键不一致")
         table = f"stock.fund_{family.lower()}_quarter"
         cursor.execute(
-            f"SELECT 1 FROM {table} WHERE source_symbol = %s AND listing_start = %s AND report_end = %s",
+            f"""
+            SELECT published_date, field_issues, {", ".join(metrics)} FROM {table}
+            WHERE source_symbol = %s AND listing_start = %s AND report_end = %s
+            """,
             key,
         )
-        had_report = cursor.fetchone() is not None
+        previous_report = cursor.fetchone()
+        had_report = previous_report is not None
         columns = ("published_date", "field_issues", "quality", *metrics)
         assignments = ", ".join(f"{column} = EXCLUDED.{column}" for column in columns)
         old_values = ", ".join(f"previous.{column}" for column in columns)
         new_values = ", ".join(f"EXCLUDED.{column}" for column in columns)
         metric_parameters = ", ".join("%s" for _ in metrics)
-        native_values = tuple(
-            observation.native_values[source_field]
-            for _, source_field in zip(metrics, source_fields, strict=True)
-        )
+        published_date = observation.published_date
+        field_issues = dict(observation.field_issues)
+        native_values = [
+            observation.native_values[source_field] for source_field in source_fields
+        ]
+        if (
+            previous_report is not None
+            and published_date is not None
+            and published_date == previous_report[0]
+            and all(
+                previous_value is None
+                or field_issues.get(source_field) in {"MISSING_FIELD", "BAD_VALUE"}
+                or current_value == previous_value
+                for source_field, current_value, previous_value in zip(
+                    source_fields, native_values, previous_report[2:], strict=True
+                )
+            )
+        ):
+            for index, (source_field, previous_value) in enumerate(
+                zip(source_fields, previous_report[2:], strict=True)
+            ):
+                if previous_value is not None and field_issues.get(source_field) in {
+                    "MISSING_FIELD",
+                    "BAD_VALUE",
+                }:
+                    native_values[index] = previous_value
+                    field_issues[source_field] = "PRIOR_RESPONSE_RETAINED"
         cursor.execute(
             f"""
             INSERT INTO {table} AS previous
@@ -252,9 +294,9 @@ def save_quarter_check(
                 *key,
                 response.captured_at,
                 response.captured_at,
-                observation.published_date,
-                dumps(observation.field_issues) if observation.field_issues else None,
-                "PARTIAL" if observation.field_issues else "NON_PIT",
+                published_date,
+                dumps(field_issues) if field_issues else None,
+                "PARTIAL" if field_issues else "NON_PIT",
                 *native_values,
             ),
         )
@@ -351,8 +393,6 @@ def _refresh_same_quarter_changes(
     metrics = tuple(
         metric for metric in _QUARTER_COLUMNS[family] if not metric.startswith("yoy_")
     )
-    if not metrics:
-        return {}
     next_report_end = report_end.replace(year=report_end.year + 1)
     affected = [report_end, next_report_end]
     expected: dict[FundChangeScope, set[str]] = {
@@ -366,6 +406,8 @@ def _refresh_same_quarter_changes(
         """,
         (symbol, listing_start, family, affected),
     )
+    if not metrics:
+        return expected
     current_values = ", ".join(f"current_report.{metric}" for metric in metrics)
     prior_values = ", ".join(f"prior.{metric}" for metric in metrics)
     table = f"stock.fund_{family.lower()}_quarter"
@@ -389,9 +431,7 @@ def _refresh_same_quarter_changes(
         for metric, current, previous in zip(
             metrics, values[: len(metrics)], values[len(metrics) :], strict=True
         ):
-            comparison = compare_reports(
-                current, previous, profit=metric == "net_profit"
-            )
+            comparison = compare_reports(current, previous)
             if comparison.difference is None:
                 continue
             expected[symbol, listing_start, current_end, family, "YOY"].add(metric)
@@ -402,15 +442,13 @@ def _refresh_same_quarter_changes(
                     current_end,
                     family,
                     metric,
-                    comparison.profit_transition or "SAME_SOURCE_DELTA",
+                    "SAME_SOURCE_DELTA",
                     available_at,
                     prior_end,
                     previous,
                     current,
                     comparison.difference,
-                    comparison.relative_change
-                    if metric in {"net_profit", "main_revenue"}
-                    else None,
+                    None,
                 )
             )
     if changes:
@@ -453,6 +491,156 @@ def verify_fund_change_keys(
     }:
         raise RuntimeError("经营变化独立读回与本批应保存或撤销的业务键不一致")
     return len(actual)
+
+
+def repair_missing_fund_changes(
+    config: Mapping[str, Any], *, through: date, budget: int, inspect_only: bool = False
+) -> dict[str, Any]:
+    """从已存季报恢复缺失派生键，按报告族与上市段独立读回。"""
+    expected: dict[FundChangeScope, set[str]] = {}
+    remaining = budget
+    with _transaction(config, write=not inspect_only) as (_, cursor, _):
+        for family, metrics in _QUARTER_COLUMNS.items():
+            if remaining <= 0:
+                break
+            table = f"stock.fund_{family.lower()}_quarter"
+            pairs = ", ".join(
+                f"('{metric}', current_report.{metric}, prior.{metric})"
+                for metric in metrics
+            )
+            cursor.execute(
+                f"""
+                SELECT current_report.source_symbol, current_report.listing_start,
+                       current_report.report_end, current_report.value_available_at,
+                       {", ".join(f"current_report.{metric}" for metric in metrics)}
+                FROM {table} current_report
+                LEFT JOIN {table} prior
+                  ON prior.source_symbol = current_report.source_symbol
+                 AND prior.listing_start = current_report.listing_start
+                 AND prior.report_end = (current_report.report_end - INTERVAL '1 year')::date
+                WHERE current_report.report_end <= %s
+                  AND current_report.value_available_at IS NOT NULL
+                  AND (EXISTS (
+                      SELECT 1 FROM (
+                          SELECT 'REPORT'::text AS kind, 'REPORT'::text AS code,
+                                 current_report.value_available_at AS available_at,
+                                 NULL::numeric AS current_value, NULL::numeric AS prior_value
+                          UNION ALL
+                          SELECT CASE WHEN LEFT(metric.code, 4) = 'yoy_' THEN 'SOURCE_YOY' ELSE 'YOY' END,
+                                 metric.code,
+                                 CASE WHEN LEFT(metric.code, 4) = 'yoy_'
+                                      THEN current_report.value_available_at
+                                      ELSE GREATEST(current_report.value_available_at, prior.value_available_at)
+                                 END,
+                                 metric.current_value,
+                                 CASE WHEN LEFT(metric.code, 4) <> 'yoy_' THEN metric.prior_value END
+                          FROM (VALUES {pairs}) AS metric(code, current_value, prior_value)
+                          WHERE metric.current_value IS NOT NULL
+                            AND (LEFT(metric.code, 4) = 'yoy_' OR metric.prior_value IS NOT NULL)
+                      ) wanted
+                      WHERE NOT EXISTS (
+                          SELECT 1 FROM stock.fund_change_fact f
+                          WHERE f.source_symbol = current_report.source_symbol
+                            AND f.listing_start = current_report.listing_start
+                            AND f.report_end = current_report.report_end AND f.family = %s
+                            AND f.comparison_kind = wanted.kind AND f.metric_code = wanted.code
+                            AND f.available_at = wanted.available_at
+                            AND f.current_value IS NOT DISTINCT FROM wanted.current_value
+                            AND f.prior_value IS NOT DISTINCT FROM wanted.prior_value
+                            AND f.delta_value IS NOT DISTINCT FROM (wanted.current_value - wanted.prior_value)
+                      )
+                  ) OR EXISTS (
+                      SELECT 1 FROM stock.fund_change_fact f
+                      WHERE f.source_symbol = current_report.source_symbol
+                        AND f.listing_start = current_report.listing_start
+                        AND f.report_end = current_report.report_end AND f.family = %s
+                        AND f.comparison_kind IN ('SOURCE_YOY', 'YOY')
+                        AND NOT EXISTS (
+                            SELECT 1 FROM (VALUES {pairs}) AS metric(code, current_value, prior_value)
+                            WHERE metric.code = f.metric_code AND metric.current_value IS NOT NULL
+                              AND ((f.comparison_kind = 'SOURCE_YOY' AND LEFT(metric.code, 4) = 'yoy_')
+                                OR (f.comparison_kind = 'YOY' AND LEFT(metric.code, 4) <> 'yoy_'
+                                    AND metric.prior_value IS NOT NULL))
+                        )
+                  ))
+                ORDER BY current_report.report_end, current_report.source_symbol, current_report.listing_start
+                LIMIT %s
+                """,
+                (through, family, family, remaining + 1),
+            )
+            pending = cursor.fetchall()
+            if inspect_only:
+                if pending:
+                    return {"pending": True}
+                continue
+            for symbol, listing_start, report_end, available_at, *values in pending[
+                :remaining
+            ]:
+                key = (symbol, listing_start, report_end, family)
+                cursor.execute(
+                    """
+                    INSERT INTO stock.fund_change_fact
+                        (source_symbol, listing_start, report_end, family, available_at,
+                         metric_code, comparison_kind, change_kind, quality, reason)
+                    VALUES (%s, %s, %s, %s, %s, 'REPORT', 'REPORT', 'RECOVERED_REPORT', 'NON_PIT',
+                            '从当前来源事实恢复报告存在证据，原披露或更正状态可能无法还原')
+                    ON CONFLICT (source_symbol, listing_start, report_end, family, metric_code, comparison_kind)
+                    DO UPDATE SET available_at = EXCLUDED.available_at,
+                                  current_value = NULL, prior_value = NULL, delta_value = NULL,
+                                  change_kind = EXCLUDED.change_kind, reason = EXCLUDED.reason
+                    WHERE fund_change_fact.available_at IS DISTINCT FROM EXCLUDED.available_at
+                       OR fund_change_fact.current_value IS NOT NULL
+                       OR fund_change_fact.prior_value IS NOT NULL OR fund_change_fact.delta_value IS NOT NULL
+                    """,
+                    (*key, available_at),
+                )
+                native = [
+                    (metric, value)
+                    for metric, value in zip(metrics, values, strict=True)
+                    if metric.startswith("yoy_") and value is not None
+                ]
+                cursor.execute(
+                    """
+                    DELETE FROM stock.fund_change_fact
+                    WHERE source_symbol = %s AND listing_start = %s AND report_end = %s AND family = %s
+                      AND comparison_kind = 'SOURCE_YOY' AND NOT (metric_code = ANY(%s::text[]))
+                    """,
+                    (*key, [metric for metric, _ in native]),
+                )
+                if native:
+                    cursor.executemany(
+                        """
+                        INSERT INTO stock.fund_change_fact
+                            (source_symbol, listing_start, report_end, family, available_at,
+                             metric_code, comparison_kind, change_kind, current_value, quality, reason)
+                        VALUES (%s, %s, %s, %s, %s, %s, 'SOURCE_YOY', 'SOURCE_REPORTED_YOY', %s,
+                                'NATIVE_UNIT_UNVERIFIED', '供应方原生同比，口径需独立核证')
+                        ON CONFLICT (source_symbol, listing_start, report_end, family, metric_code, comparison_kind)
+                        DO UPDATE SET current_value = EXCLUDED.current_value, available_at = EXCLUDED.available_at,
+                                      prior_value = NULL, delta_value = NULL
+                        """,
+                        [
+                            (*key, available_at, metric, value)
+                            for metric, value in native
+                        ],
+                    )
+                expected[(*key, "REPORT")] = {"REPORT"}
+                expected[(*key, "SOURCE_YOY")] = {metric for metric, _ in native}
+                expected.update(
+                    _refresh_same_quarter_changes(
+                        cursor,
+                        symbol=symbol,
+                        listing_start=listing_start,
+                        report_end=report_end,
+                        family=family,
+                    )
+                )
+            remaining -= min(remaining, len(pending))
+    if inspect_only:
+        return {"pending": False}
+    with _transaction(config, write=False) as (_, cursor, _):
+        verified = verify_fund_change_keys(cursor, expected=expected)
+    return {"verified_rows": verified, "budget_exhausted": remaining == 0}
 
 
 def read_financial_listing_start(
@@ -522,16 +710,27 @@ def read_stock_fundamental(
                 dict(zip(columns, row, strict=True)) for row in cursor.fetchall()
             ]
 
+        visible_values = ", ".join(
+            f"CASE WHEN v.{clock} <= b.cutoff THEN v.{column} END AS {column}"
+            for column, clock in zip(_VALUATION_COLUMNS, _VALUATION_CLOCKS, strict=True)
+        )
+        visible_clocks = ", ".join(
+            f"CASE WHEN v.{clock} <= b.cutoff THEN v.{clock} END AS {clock}"
+            for clock in _VALUATION_CLOCKS
+        )
         cursor.execute(
-            """
-            SELECT trade_date, pe_ttm, pb_mrq, ps_ttm, pcf_ncf_ttm,
-                   captured_at, field_issues
-            FROM stock.fund_valuation_day
-            WHERE source_symbol = %s AND trade_date BETWEEN %s AND %s
-              AND captured_at <= %s
+            f"""
+            SELECT v.trade_date, {visible_values}, {visible_clocks},
+                   CASE WHEN v.captured_at <= b.cutoff THEN v.captured_at END AS captured_at,
+                   CASE WHEN v.captured_at <= b.cutoff THEN v.field_issues END AS field_issues
+            FROM stock.fund_valuation_day v
+            CROSS JOIN (SELECT %s::timestamptz AS cutoff) b
+            WHERE v.source_symbol = %s AND v.trade_date BETWEEN %s AND %s
+              AND (%s::date IS NOT NULL)
+              AND (v.captured_at <= b.cutoff OR LEAST({", ".join(_VALUATION_CLOCKS)}) <= b.cutoff)
             ORDER BY trade_date
             """,
-            (symbol, sample_from, as_of, cutoff),
+            (cutoff, symbol, sample_from, as_of, listing_start),
         )
         columns = [column.name for column in cursor.description]
         series = [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
@@ -592,6 +791,12 @@ def persist_raw_valuations(
             record.source_symbol,
             record.session_date,
             *(valuation.values[field] for field in VALUATION_FIELDS),
+            *(
+                valuation.field_clocks.get(field)
+                if valuation.issues.get(field) not in {"MISSING_FIELD", "BAD_VALUE"}
+                else None
+                for field in VALUATION_FIELDS
+            ),
             valuation.captured_at,
             dumps(dict(valuation.issues)) if valuation.issues else None,
         )
@@ -601,20 +806,42 @@ def persist_raw_valuations(
     ]
     if not rows:
         return
+    newer = {
+        clock: (
+            f"EXCLUDED.{clock} IS NOT NULL AND "
+            f"(current_value.{clock} IS NULL OR EXCLUDED.{clock} > current_value.{clock})"
+        )
+        for clock in _VALUATION_CLOCKS
+    }
+    assignments = ",\n".join(
+        f"{column} = CASE WHEN {newer[clock]} THEN EXCLUDED.{column} ELSE current_value.{column} END"
+        for value, clock in zip(_VALUATION_COLUMNS, _VALUATION_CLOCKS, strict=True)
+        for column in (value, clock)
+    )
+    issues = ",\n".join(
+        f"""('{field}', CASE
+                WHEN ({newer[clock]}) OR (current_value.{clock} IS NULL AND EXCLUDED.captured_at > current_value.captured_at)
+                    THEN EXCLUDED.field_issues ->> '{field}'
+                ELSE current_value.field_issues ->> '{field}' END)"""
+        for field, clock in zip(VALUATION_FIELDS, _VALUATION_CLOCKS, strict=True)
+    )
     cursor.executemany(
-        """
+        f"""
         INSERT INTO stock.fund_valuation_day AS current_value
             (source_symbol, trade_date, pe_ttm, pb_mrq, ps_ttm, pcf_ncf_ttm,
+             {", ".join(_VALUATION_CLOCKS)},
              captured_at, field_issues)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
         ON CONFLICT (source_symbol, trade_date) DO UPDATE SET
-            pe_ttm = EXCLUDED.pe_ttm,
-            pb_mrq = EXCLUDED.pb_mrq,
-            ps_ttm = EXCLUDED.ps_ttm,
-            pcf_ncf_ttm = EXCLUDED.pcf_ncf_ttm,
-            captured_at = EXCLUDED.captured_at,
-            field_issues = EXCLUDED.field_issues
+            {assignments},
+            captured_at = GREATEST(EXCLUDED.captured_at, current_value.captured_at),
+            field_issues = NULLIF((
+                SELECT jsonb_object_agg(field.key, field.reason)
+                FROM (VALUES {issues}) AS field(key, reason)
+                WHERE field.reason IS NOT NULL
+            ), '{{}}'::jsonb)
         WHERE EXCLUDED.captured_at > current_value.captured_at
+           OR {" OR ".join(f"({condition})" for condition in newer.values())}
         """,
         rows,
     )
@@ -623,15 +850,43 @@ def persist_raw_valuations(
         DELETE FROM stock.fund_valuation_retry retry
         USING unnest(%s::text[], %s::date[]) AS key(source_symbol, trade_date)
         WHERE retry.source_symbol = key.source_symbol AND retry.trade_date = key.trade_date
+          AND EXISTS (
+              SELECT 1 FROM stock.fund_valuation_day v
+              WHERE v.source_symbol = key.source_symbol AND v.trade_date = key.trade_date
+                AND NOT EXISTS (
+                    SELECT 1 FROM jsonb_each_text(COALESCE(v.field_issues, '{}'::jsonb)) issue
+                    WHERE issue.value IN ('MISSING_FIELD', 'BAD_VALUE')
+                )
+          )
+        """,
+        ([row[0] for row in rows], [row[1] for row in rows]),
+    )
+    cursor.execute(
+        f"""
+        INSERT INTO stock.fund_valuation_retry AS retry
+            (source_symbol, trade_date, attempted_at, last_result)
+        SELECT v.source_symbol, v.trade_date, v.captured_at, 'PARTIAL_FIELDS'
+        FROM stock.fund_valuation_day v
+        JOIN (SELECT DISTINCT * FROM unnest(%s::text[], %s::date[])) AS key(source_symbol, trade_date)
+          USING (source_symbol, trade_date)
+        WHERE {_VALUATION_GAP}
+        ON CONFLICT (source_symbol, trade_date) DO UPDATE SET
+            attempted_at = EXCLUDED.attempted_at, last_result = EXCLUDED.last_result
+        WHERE EXCLUDED.attempted_at >= retry.attempted_at
         """,
         ([row[0] for row in rows], [row[1] for row in rows]),
     )
 
 
 def read_missing_valuation_keys(
-    config: Mapping[str, Any], *, sessions: Sequence[date], cutoff: date, limit: int
+    config: Mapping[str, Any],
+    *,
+    sessions: Sequence[date],
+    cutoff: date,
+    limit: int,
+    due_only: bool = True,
 ) -> list[tuple[date, str]]:
-    """只计划已存在合法 RAW3 实际 Bar 且尚无估值响应的证券日。"""
+    """只计划已有合法 RAW3 实际 Bar、估值响应或字段仍有缺口的证券日。"""
     if not sessions:
         return []
     with _transaction(config, write=False) as (_, cursor, _):
@@ -642,14 +897,15 @@ def read_missing_valuation_keys(
             JOIN stock.source_captures capture ON capture.capture_id = raw.raw_source_capture_id
             LEFT JOIN stock.fund_valuation_retry retry
               ON retry.trade_date = raw.session_date AND retry.source_symbol = raw.source_symbol
+            LEFT JOIN stock.fund_valuation_day v
+              ON v.trade_date = raw.session_date AND v.source_symbol = raw.source_symbol
             WHERE raw.session_date = ANY(%s::date[]) AND {_VALUATION_RAW_SCOPE}
-              AND NOT EXISTS (
-                  SELECT 1 FROM stock.fund_valuation_day v
-                  WHERE v.trade_date = raw.session_date AND v.source_symbol = raw.source_symbol
-              )
+              AND ({_VALUATION_GAP})
+              AND (NOT %s OR retry.attempted_at IS NULL
+                   OR retry.attempted_at < CURRENT_TIMESTAMP - INTERVAL '1 day')
             ORDER BY retry.attempted_at NULLS FIRST, raw.session_date, raw.source_symbol
             LIMIT %s
             """,
-            (list(sessions), cutoff, cutoff, limit),
+            (list(sessions), cutoff, cutoff, due_only, limit),
         )
         return cursor.fetchall()

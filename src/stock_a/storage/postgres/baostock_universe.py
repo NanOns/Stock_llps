@@ -7,7 +7,7 @@ from datetime import date, datetime, timezone
 import re
 from typing import Any
 
-from stock_a.storage.postgres.source_raw import _transaction
+from stock_a.storage.postgres.source_raw import _transaction, has_applied_migration
 
 
 _SYMBOL_PATTERN = re.compile(r"^(SH|SZ|BJ)\.([0-9]{6})$")
@@ -302,18 +302,35 @@ def persist_baostock_stock_basic(
         )
 
         identity_columns = (0, 1, 3, 4, 5, 6, 7)
-        changed_symbols = [
-            symbol
-            for symbol, values in expected.items()
-            if symbol not in existing
-            or any(
-                values[index] != existing[symbol][index] for index in identity_columns
+        changed_periods = []
+        for symbol, values in expected.items():
+            prior = existing.get(symbol)
+            if prior is None:
+                changed_periods.append((symbol, values[5]))
+                continue
+            differences = {
+                index for index in identity_columns if values[index] != prior[index]
+            }
+            if not differences:
+                continue
+            if differences <= {4, 6} and prior[6] != values[6]:
+                starts = (prior[6], values[6])
+            elif (
+                prior[5] != values[5]
+                and prior[6]
+                and values[5]
+                and prior[6] <= values[5]
+            ):
+                starts = (prior[6],)
+            else:
+                starts = (prior[5], values[5])
+            changed_periods.append(
+                (symbol, min((day for day in starts if day is not None), default=None))
             )
-        ]
-        if changed_symbols:
+        if changed_periods and has_applied_migration(config, 112):
             from .limit_research import invalidate_limit_identity_revisions
 
-            invalidate_limit_identity_revisions(cursor, symbols=changed_symbols)
+            invalidate_limit_identity_revisions(cursor, periods=changed_periods)
 
     return {
         "status": "PERSISTED",
@@ -484,13 +501,18 @@ def persist_baostock_session_directory(
             ],
         )
 
-        cursor.execute(
-            """
-            UPDATE stock.limit_research_coverage_day SET needs_refresh = TRUE
-            WHERE trade_date = %s
-            """,
-            (session_date,),
-        )
+        if has_applied_migration(config, 111):
+            cursor.execute(
+                "UPDATE stock.limit_research_coverage_day SET needs_refresh = TRUE WHERE trade_date = %s",
+                (session_date,),
+            )
+            cursor.execute(
+                """
+                UPDATE stock.limit_tracking_day SET needs_refresh = TRUE
+                WHERE %s BETWEEN window_start AND trade_date
+                """,
+                (session_date,),
+            )
 
     return {
         "status": "PERSISTED",

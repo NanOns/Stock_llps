@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from stock_a.sources.baostock.identity import normalize_baostock_symbol
@@ -121,7 +121,12 @@ def parse_native_metrics(
 
 
 def parse_financial_row(
-    row: Mapping[str, str], *, family: str, source_symbol: str, report_end: date
+    row: Mapping[str, str],
+    *,
+    family: str,
+    source_symbol: str,
+    report_end: date,
+    captured_at: datetime,
 ) -> FinancialObservation:
     source_symbol = normalize_baostock_symbol(source_symbol)
     if (
@@ -138,8 +143,9 @@ def parse_financial_row(
     if published:
         try:
             published_date = date.fromisoformat(published)
-            if published_date < report_end:
-                raise ValueError("披露日早于报告截止")
+            received_day = captured_at.astimezone(timezone(timedelta(hours=8))).date()
+            if not report_end <= published_date <= received_day:
+                raise ValueError("披露日超出报告截止至实际接收日")
         except ValueError:
             published_date = None
             issues["pubDate"] = "BAD_VALUE"

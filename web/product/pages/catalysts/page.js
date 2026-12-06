@@ -44,6 +44,7 @@ function sourceLink(parent, source) {
 }
 
 export function mount(root, context = {}) {
+  let selectedCompany = context.params?.symbol || "";
   let view = context.params?.symbol
     ? "stock"
     : context.params?.themeId
@@ -67,11 +68,11 @@ export function mount(root, context = {}) {
   form.hidden = view !== "stock";
   const symbol = document.createElement("input");
   symbol.setAttribute("aria-label", "来源证券代码");
-  symbol.placeholder = "交易所及证券代码";
+  symbol.placeholder = "输入证券代码筛选";
   symbol.value = context.params?.symbol || "";
   const find = document.createElement("button");
   find.type = "submit";
-  find.textContent = "查看个股";
+  find.textContent = "筛选候选";
   form.append(symbol, find);
   const filters = document.createElement("form");
   const search = document.createElement("input");
@@ -91,12 +92,22 @@ export function mount(root, context = {}) {
   const filterButton = document.createElement("button");
   filterButton.type = "submit";
   filterButton.textContent = "筛选";
-  filters.append(search, verification, filterButton);
+  const historyView = document.createElement("select");
+  historyView.setAttribute("aria-label", "事件历史研究视图");
+  historyView.add(new Option("当时已知", "AS_KNOWN"));
+  historyView.add(new Option("当前复盘", "RETROSPECTIVE"));
+  const material = document.createElement("select");
+  material.setAttribute("aria-label", "主题实质变化");
+  material.add(new Option("全部研究", "0"));
+  material.add(new Option("有实质变化", "1"));
+  filters.append(search, verification, historyView, material, filterButton);
 
   function syncFilters() {
     form.hidden = view !== "stock";
     filters.hidden = view === "stock";
     verification.hidden = view === "themes";
+    material.hidden = view !== "themes";
+    historyView.hidden = view !== "history";
     const label = view === "themes" ? "主题名称" : "事件类别";
     search.placeholder = label;
     search.setAttribute("aria-label", label);
@@ -140,6 +151,7 @@ export function mount(root, context = {}) {
   }
 
   function showEvent(event) {
+    detailController?.abort();
     details.replaceChildren(
       createEvidenceBlock({
         summary: event.title,
@@ -147,6 +159,7 @@ export function mount(root, context = {}) {
         rows: [
           ["事实", event.fact_summary],
           ["研究状态", statusLabel(event.verification_status)],
+          ["事实发生", event.occurred_at || event.occurred_date],
           ["公开时间", event.published_at || event.published_date],
           ["应用首次收到", event.first_seen_at],
           ["应用接受", event.accepted_at],
@@ -163,14 +176,95 @@ export function mount(root, context = {}) {
           ["证据立场", statusLabel(evidence.stance)],
           ["引用说明", evidence.supports_fact],
           ["可核状态", statusLabel(evidence.access_status)],
+          ["原文实际访问", evidence.retrieved_at],
+          ["应用核证时钟", evidence.access_attested_at],
         ],
       });
       sourceLink(block, evidence);
       details.append(block);
     }
+    const feedback = document.createElement("div");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "查看关联证券首次市场观察";
+    const selectedDay = day.value;
+    const selectedView =
+      view === "history" ? historyView.value : "RETROSPECTIVE";
+    button.onclick = () => loadFeedback();
+    feedback.append(button);
+    details.append(feedback);
+
+    async function loadFeedback(offset = 0) {
+      detailController?.abort();
+      detailController = new AbortController();
+      const { signal } = detailController;
+      feedback.replaceChildren(createStatusView({ kind: "loading" }));
+      try {
+        const result = await read(
+          "market-feedback",
+          {
+            event_id: event.catalyst_event_id,
+            research_date: selectedDay,
+            view: selectedView,
+            offset,
+            limit: PAGE_LIMIT,
+          },
+          signal,
+        );
+        if (signal.aborted) return;
+        renderDataTable(feedback, {
+          columns: [
+            { key: "source_symbol", label: "证券" },
+            {
+              key: "relation_kind",
+              label: "关联类别",
+              render: (row) => statusLabel(row.relation_kind),
+            },
+            { key: "session_date", label: "首个可评估会话" },
+            {
+              key: "stock_return",
+              label: "实际涨跌幅",
+              render: (row) => formatPercent(row.stock_return),
+            },
+            {
+              key: "market_excess",
+              label: "相对市场",
+              render: (row) => formatPercent(row.market_excess),
+            },
+            {
+              key: "limit_event_id",
+              label: "涨停专题",
+              render: (row) => (row.limit_event_id ? "已确认涨停" : "—"),
+            },
+          ],
+          rows: result.items,
+          total: result.total,
+          offset,
+          limit: PAGE_LIMIT,
+          onPageChange: loadFeedback,
+          onRowClick(row) {
+            if (row.session_date)
+              navigateToStock(row.source_symbol, {
+                from: "catalysts",
+                tradeDate: row.session_date,
+              });
+          },
+          emptyState: { kind: "empty", title: "该视角暂无可读的证券反馈" },
+        });
+        if (result.timing === "DATE_ONLY") {
+          const note = document.createElement("p");
+          note.textContent =
+            "原文只有公开日期，同日先后缺证，从下一官方会话观察。";
+          feedback.prepend(note);
+        }
+      } catch (error) {
+        if (!signal.aborted)
+          showError(feedback, error, () => loadFeedback(offset));
+      }
+    }
   }
 
-  async function showTheme(themeId) {
+  async function showTheme(themeId, offsets = {}) {
     detailController?.abort();
     detailController = new AbortController();
     const { signal } = detailController;
@@ -178,35 +272,122 @@ export function mount(root, context = {}) {
     try {
       const result = await read(
         "theme",
-        { research_date: day.value, theme_id: themeId },
+        { research_date: day.value, theme_id: themeId, ...offsets },
         signal,
       );
       if (signal.aborted) return;
       const theme = result.theme;
+      function addPager(label, page, parameter) {
+        if (page.total === 0) return;
+        const limit = result.pagination.limit;
+        const nav = document.createElement("div");
+        const caption = document.createElement("span");
+        caption.textContent = `${label} ${page.offset + 1}–${Math.min(page.offset + limit, page.total)} / ${page.total}`;
+        nav.append(caption);
+        for (const [text, target, disabled] of [
+          ["上一页", Math.max(0, page.offset - limit), page.offset === 0],
+          ["下一页", page.offset + limit, page.offset + limit >= page.total],
+        ]) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = text;
+          button.disabled = disabled;
+          button.onclick = () =>
+            showTheme(themeId, { ...offsets, [parameter]: target });
+          nav.append(button);
+        }
+        details.append(nav);
+      }
       details.replaceChildren(
         createEvidenceBlock({
           summary: theme?.name || "主题日报尚未生产",
           open: true,
           rows: [
-            ["研究日", result.research_date],
+            ["查看日期", result.research_date],
+            ["最近实际研究日", theme?.research_date],
+            ["行情锚", theme?.market_session],
             ["研究状态", statusLabel(result.status)],
             ["产业链传导", theme?.mechanism],
             ["判断", theme?.assessment],
             ["竞争解释与反证", theme?.counterpoints],
             [
-              "预期差",
-              theme?.expectation_summary ||
-                statusLabel(theme?.expectation_status),
+              "预期基准状态",
+              statusLabel(theme?.expectation_status, {
+                QUALITATIVE_BASELINE: "定性基准，来源核证状态见原文",
+                NOT_COMPARABLE: "无法证明基准早于对照事实",
+              }),
             ],
+            ["预期差研究", theme?.expectation_summary],
             [
               "下一验证节点",
               theme?.next_check_condition ||
                 theme?.next_check_at ||
                 theme?.next_check_session,
             ],
+            [
+              "节点核查状态",
+              statusLabel(theme?.next_check_status, {
+                NONE: "未设节点",
+                PENDING: "待验证",
+                OCCURRED_PENDING_REVIEW: "已有事实待复核",
+                CONFIRMED: "已有证据证实",
+                REFUTED: "已有证据证伪",
+                EXPIRED: "节点失效",
+              }),
+            ],
           ],
         }),
       );
+      if (result.expectation_evidence) {
+        const source = result.expectation_evidence;
+        const baseline = createEvidenceBlock({
+          summary: "定性预期基准原文",
+          rows: [
+            ["来源", source.source_name],
+            ["公开时间", source.published_at || source.published_date],
+            ["核证状态", statusLabel(source.access_status)],
+          ],
+        });
+        sourceLink(baseline, source);
+        details.append(baseline);
+      }
+      if (result.quantitative_expectation) {
+        const q = result.quantitative_expectation;
+        const baseline = createEvidenceBlock({
+          summary: "量化预期与实际值",
+          rows: [
+            ["证券", q.source_symbol],
+            ["期间", `${q.period_start} 至 ${q.period_end}`],
+            ["原文公开时钟", q.published_at],
+            ["预期范围", `${q.low_value} 至 ${q.high_value} ${q.unit}`],
+            ["实际值", q.actual_value],
+            [
+              "比较结果",
+              statusLabel(q.comparison, {
+                ABOVE: "高于预期",
+                BELOW: "低于预期",
+                IN_RANGE: "在预期范围内",
+              }),
+            ],
+          ],
+        });
+        sourceLink(baseline, q);
+        details.append(baseline);
+      }
+      for (const hypothesis of theme?.hypotheses || []) {
+        details.append(
+          createEvidenceBlock({
+            summary: hypothesis.claim,
+            rows: [
+              ["传导机制", hypothesis.mechanism],
+              ["研究方向", statusLabel(hypothesis.direction)],
+              ["核证状态", statusLabel(hypothesis.status)],
+              ["支持证据编号", hypothesis.supporting_evidence_ids.join("、")],
+              ["反证编号", hypothesis.counter_evidence_ids.join("、")],
+            ],
+          }),
+        );
+      }
       for (const event of result.timeline) {
         const block = createEvidenceBlock({
           summary: event.title,
@@ -233,11 +414,33 @@ export function mount(root, context = {}) {
         }
         details.append(block);
       }
+      addPager("关联事件", result.pagination.timeline, "timeline_offset");
+      if (result.research_history.length) {
+        details.append(
+          createEvidenceBlock({
+            summary: "实际研究时间轴",
+            rows: result.research_history.map((row) => [
+              row.research_date,
+              [
+                statusLabel(row.state),
+                statusLabel(row.change_kind),
+                statusLabel(row.coverage_status),
+                row.market_session && `行情锚 ${row.market_session}`,
+                `接受 ${row.accepted_at}`,
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            ]),
+          }),
+        );
+        addPager("实际研究日报", result.pagination.research, "research_offset");
+      }
       for (const relation of result.stock_relations) {
         const block = createEvidenceBlock({
           summary: `${relation.source_symbol} · ${relation.event_title}`,
           rows: [
             ["关系", statusLabel(relation.relation_kind)],
+            ["关联上市段", relation.listing_start],
             ["方向", statusLabel(relation.direction)],
             ["传导机制", relation.mechanism],
             ["关系核证", statusLabel(relation.confidence)],
@@ -250,19 +453,14 @@ export function mount(root, context = {}) {
         stockButton.type = "button";
         stockButton.textContent = "查看个股";
         stockButton.onclick = () =>
-          navigateToStock(relation.source_symbol, { from: "catalysts" });
+          navigateToStock(relation.source_symbol, {
+            from: "catalysts",
+            tradeDate: theme?.market_session,
+          });
         block.append(stockButton);
         details.append(block);
       }
-      if (result.stock_relations_truncated) {
-        details.append(
-          createStatusView({
-            kind: "empty",
-            inline: true,
-            title: "此处展示最近 100 条个股关联",
-          }),
-        );
-      }
+      addPager("公司关联", result.pagination.stocks, "stock_offset");
       if (theme) {
         for (const board of result.boards) {
           const block = createEvidenceBlock({
@@ -279,18 +477,26 @@ export function mount(root, context = {}) {
           boardButton.onclick = () =>
             navigateToSector(board.board_kind, board.board_native_id, {
               from: "catalysts",
+              tradeDate: theme.market_session,
             });
           block.append(boardButton);
           details.append(block);
         }
+        addPager("板块关联", result.pagination.boards, "board_offset");
         const button = document.createElement("button");
         button.type = "button";
         button.textContent = "查看该主题的涨停聚类";
-        button.onclick = () => navigateTo("limit-up", { themeId });
+        button.onclick = () =>
+          navigateTo("limit-up", {
+            themeId,
+            tradeDate: theme.market_session,
+            researchDate: result.research_date,
+          });
         details.append(button);
       }
     } catch (error) {
-      if (!signal.aborted) showError(details, error, () => showTheme(themeId));
+      if (!signal.aborted)
+        showError(details, error, () => showTheme(themeId, offsets));
     }
   }
 
@@ -302,43 +508,92 @@ export function mount(root, context = {}) {
     const tab = view;
     details.replaceChildren();
     list.replaceChildren(createStatusView({ kind: "loading" }));
-    if (!day.value || (tab === "stock" && !symbol.value.trim())) {
+    if (!day.value) {
       list.replaceChildren(
         createStatusView({
           kind: "empty",
-          title: day.value ? "请输入来源证券代码" : "请选择研究自然日",
+          title: "请选择研究自然日",
         }),
       );
       return;
     }
     try {
-      const kind = tab === "history" ? "discoveries" : tab;
+      const companyCandidates = tab === "stock" && !selectedCompany;
+      const kind = companyCandidates ? "company-candidates" : tab;
       const result = await read(
         kind,
         {
           research_date: day.value,
-          ...(tab === "stock"
-            ? { symbol: symbol.value.trim() }
+          ...(tab === "stock" && !companyCandidates
+            ? { symbol: selectedCompany, offset, limit: PAGE_LIMIT }
             : { offset, limit: PAGE_LIMIT }),
           ...(tab === "themes"
-            ? { query: search.value.trim() || undefined }
+            ? {
+                query: search.value.trim() || undefined,
+                material_only: material.value,
+              }
             : tab !== "stock"
               ? {
                   event_type: search.value.trim() || undefined,
                   verification: verification.value || undefined,
                 }
               : {}),
+          ...(tab === "history" ? { view: historyView.value } : {}),
+          ...(companyCandidates
+            ? { query: symbol.value.trim() || undefined }
+            : {}),
         },
         signal,
       );
       if (signal.aborted) return;
+      if (companyCandidates) {
+        renderDataTable(list, {
+          columns: [
+            { key: "source_symbol", label: "证券" },
+            { key: "listing_start", label: "上市段起点" },
+            { key: "available_at", label: "最近可用时钟" },
+            { key: "event_count", label: "事件关系", numeric: true },
+            { key: "report_count", label: "季度报告", numeric: true },
+          ],
+          rows: result.items,
+          total: result.total,
+          offset,
+          limit: PAGE_LIMIT,
+          onPageChange: load,
+          onRowClick(row) {
+            selectedCompany = row.source_symbol;
+            symbol.value = row.source_symbol;
+            load();
+          },
+          emptyState: { kind: "empty", title: "暂无已证公司或财务候选" },
+        });
+        return;
+      }
       if (tab === "stock") {
         const stockLink = document.createElement("button");
         stockLink.type = "button";
         stockLink.textContent = "打开个股与基本面";
         stockLink.onclick = () =>
-          navigateToStock(result.source_symbol, { from: "catalysts" });
+          navigateToStock(result.source_symbol, {
+            from: "catalysts",
+            tradeDate: result.review?.market_session || result.research_date,
+          });
         list.replaceChildren(stockLink);
+        if (result.review) {
+          const review = result.review;
+          list.append(
+            createEvidenceBlock({
+              summary: "共享公司研究",
+              rows: [
+                ["实际研究日", review.research_date],
+                ["行情锚", review.market_session],
+                ["处置状态", statusLabel(review.review_status)],
+                ["业务与基本面解释", review.summary],
+                ["风险与反证", review.risk_summary],
+              ],
+            }),
+          );
+        }
         if (!result.items.length) {
           list.append(
             createStatusView({
@@ -380,6 +635,27 @@ export function mount(root, context = {}) {
             }),
           );
         }
+        const pager = document.createElement("div");
+        const totals = document.createElement("span");
+        totals.textContent = `事件关系 ${result.event_total} 条 · 财务变化 ${result.financial_total} 条`;
+        pager.append(totals);
+        for (const [label, next, disabled] of [
+          ["上一页", Math.max(0, offset - PAGE_LIMIT), offset === 0],
+          [
+            "下一页",
+            offset + PAGE_LIMIT,
+            offset + PAGE_LIMIT >=
+              Math.max(result.event_total, result.financial_total),
+          ],
+        ]) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = label;
+          button.disabled = disabled;
+          button.onclick = () => load(next);
+          pager.append(button);
+        }
+        list.append(pager);
         return;
       }
       renderDataTable(list, {
@@ -388,12 +664,16 @@ export function mount(root, context = {}) {
             ? [
                 { key: "name", label: "主题" },
                 { key: "state", label: "状态" },
+                { key: "research_date", label: "最近实际研究日" },
                 { key: "change_kind", label: "变化" },
               ]
             : [
                 { key: "title", label: "事件" },
                 { key: "source_domain", label: "来源域" },
                 { key: "verification_status", label: "核证状态" },
+                ...(tab === "history"
+                  ? [{ key: "accepted_at", label: "应用接受时钟" }]
+                  : []),
               ],
         rows: result.items,
         total: result.total,
@@ -421,7 +701,19 @@ export function mount(root, context = {}) {
               ...(result.coverage.length
                 ? result.coverage.map((row) => [
                     `${row.source_domain} · ${row.scope_key}`,
-                    `${row.requested_from} 至 ${row.requested_through} · ${statusLabel(row.coverage_status)}`,
+                    [
+                      `${row.requested_from} 至 ${row.requested_through}`,
+                      statusLabel(row.coverage_status),
+                      row.completed_through &&
+                        `核证覆盖至 ${row.completed_through}`,
+                      row.completed_at && `实际完成 ${row.completed_at}`,
+                      row.query_count != null &&
+                        `实际请求 ${row.query_count} 次 · 结果 ${row.result_count} 条`,
+                      row.query_scope,
+                      row.failure_reason,
+                    ]
+                      .filter(Boolean)
+                      .join(" · "),
                   ])
                 : [["覆盖", "暂无覆盖记录"]]),
             ],
@@ -437,6 +729,7 @@ export function mount(root, context = {}) {
   day.addEventListener("change", refresh);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
+    selectedCompany = "";
     refresh();
   });
   filters.addEventListener("submit", (event) => {
@@ -444,6 +737,8 @@ export function mount(root, context = {}) {
     refresh();
   });
   verification.addEventListener("change", refresh);
+  historyView.addEventListener("change", refresh);
+  material.addEventListener("change", refresh);
   const unsubscribe = subscribe("business-data-updated", refresh);
   load().then(() => {
     if (

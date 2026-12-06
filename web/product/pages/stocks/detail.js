@@ -137,6 +137,7 @@ export function mountStockDetailView(
     button.addEventListener("click", () =>
       navigateTo(route, {
         symbol,
+        tradeDate,
         ...(route === "catalysts" ? { researchDate: tradeDate } : {}),
       }),
     );
@@ -1386,6 +1387,47 @@ export function mountStockDetailView(
     view.add(new Option("当时可得", "AS_KNOWN"));
     const host = document.createElement("div");
     detailBody.append(view, host);
+    const metricLabels = {
+      roe_avg: "平均净资产收益率",
+      np_margin: "销售净利率",
+      gp_margin: "销售毛利率",
+      net_profit: "净利润",
+      eps_ttm: "滚动每股收益",
+      main_revenue: "主营业务收入",
+      total_shares: "总股本",
+      liquid_shares: "流通股本",
+      receivable_turnover: "应收账款周转率",
+      receivable_days: "应收账款周转天数",
+      inventory_turnover: "存货周转率",
+      inventory_days: "存货周转天数",
+      current_asset_turnover: "流动资产周转率",
+      asset_turnover: "总资产周转率",
+      yoy_equity: "净资产同比",
+      yoy_assets: "总资产同比",
+      yoy_ni: "净利润同比（来源独立字段）",
+      yoy_eps_basic: "基本每股收益同比",
+      yoy_pni: "归母净利润同比",
+      yoy_net_profit: "净利润同比",
+      current_ratio: "流动比率",
+      quick_ratio: "速动比率",
+      cash_ratio: "现金比率",
+      liability_to_asset: "资产负债率",
+      asset_to_equity: "权益乘数",
+      yoy_liabilities: "负债同比",
+      current_asset_to_asset: "流动资产占总资产比率",
+      noncurrent_asset_to_asset: "非流动资产占总资产比率",
+      tangible_asset: "有形资产比率",
+      ebit_to_interest: "息税前利润与利息之比",
+      cfo_to_revenue: "经营现金流与营业收入之比",
+      cfo_to_profit: "经营现金流与净利润之比",
+      cfo_to_gross_revenue: "经营现金流与营业总收入之比",
+      dupont_roe: "杜邦净资产收益率",
+      parent_ni_to_ni: "归母净利润占净利润比率",
+      ni_to_revenue: "净利润与收入之比",
+      tax_burden: "税负因子",
+      interest_burden: "利息负担因子",
+      ebit_to_revenue: "息税前利润与收入之比",
+    };
     let requestId = 0;
 
     async function load() {
@@ -1426,7 +1468,11 @@ export function mountStockDetailView(
               ].flatMap(([key, label]) => {
                 const rank = result.valuation.ranks[key];
                 return [
-                  [label, result.valuation.current?.[key]],
+                  [`${label}（倍）`, result.valuation.current?.[key]],
+                  [
+                    `${label}可用时钟`,
+                    result.valuation.current?.[`${key}_observed_at`],
+                  ],
                   [`${label}分位`, formatPercent(rank.percentile)],
                   [
                     `${label}样本`,
@@ -1450,6 +1496,7 @@ export function mountStockDetailView(
         for (const item of result.changes || []) {
           const labels = {
             DISCLOSED: "新披露",
+            RECOVERED_REPORT: "恢复已存报告事实",
             REVISED: "报告修订",
             SOURCE_REPORTED_YOY: "来源同比",
           };
@@ -1459,7 +1506,12 @@ export function mountStockDetailView(
               rows: [
                 ["报告期", item.report_end],
                 ["可用时钟", item.available_at],
-                ["指标", item.metric_code],
+                [
+                  "指标",
+                  metricLabels[item.metric_code] ||
+                    labels[item.change_kind] ||
+                    "来源指标",
+                ],
                 ["原生值", item.current_value],
                 ["同期基期", item.prior_report_end],
                 ["基期原生值", item.prior_value],
@@ -1499,13 +1551,51 @@ export function mountStockDetailView(
                 rows: [
                   ...Object.entries(report)
                     .filter(([key]) => key !== "field_issues")
-                    .map(([key, value]) => [metadata[key] || key, value]),
-                  ...Object.entries(report.field_issues || {}),
+                    .map(([key, value]) => [
+                      metadata[key] ||
+                        `${metricLabels[key] || "来源指标"}（原生口径）`,
+                      value,
+                    ]),
+                  ...Object.entries(report.field_issues || {}).map(
+                    ([key, issue]) => [
+                      metricLabels[key] ||
+                        (key === "pubDate" ? "披露日" : "来源字段"),
+                      statusLabel(issue),
+                    ],
+                  ),
                 ],
               }),
             );
           }
         }
+        if (result.valuation.series.length) {
+          host.append(
+            createEvidenceBlock({
+              summary: "最近估值序列（倍）",
+              rows: result.valuation.series.slice(-20).map((item) => [
+                item.trade_date,
+                [
+                  ["市盈率", item.pe_ttm],
+                  ["市净率", item.pb_mrq],
+                  ["市销率", item.ps_ttm],
+                  ["市现率", item.pcf_ncf_ttm],
+                ]
+                  .map(([label, value]) => `${label} ${value ?? "缺证"}`)
+                  .join(" · "),
+              ]),
+            }),
+          );
+        }
+        const events = document.createElement("button");
+        events.type = "button";
+        events.textContent = "查看该证券的事件时间轴";
+        events.onclick = () =>
+          navigateTo("catalysts", {
+            symbol,
+            tradeDate,
+            researchDate: tradeDate,
+          });
+        host.append(events);
       } catch (error) {
         if (
           destroyed ||

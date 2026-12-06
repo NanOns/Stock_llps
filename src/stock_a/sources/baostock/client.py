@@ -330,52 +330,78 @@ def query_financial_quarter(
         timeout_seconds=timeout_seconds,
         invoke_login=lambda fn: _invoke_sdk_call(request_sdk_call, fn),
     )
+    account_result = getattr(request_sdk_call, "_account_external_calls", None)
     if code != "0":
+        if callable(account_result):
+            account_result(0, session_failures=1)
         return BaoStockQuarterResponse(
             "FAILED",
             datetime.now(timezone.utc),
             error=f"LOGIN_FAILED: {code} {message}",
         )
     method, _ = FINANCIAL_FAMILIES[family]
-    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-        result = _invoke_sdk_call(
-            request_sdk_call,
-            lambda: getattr(sdk, method)(
-                symbol.lower(), report_end.year, report_end.month // 3
-            ),
-            quota_counted=True,
+    try:
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            result = _invoke_sdk_call(
+                request_sdk_call,
+                lambda: getattr(sdk, method)(
+                    symbol.lower(), report_end.year, report_end.month // 3
+                ),
+                quota_counted=True,
+            )
+    except OSError as error:
+        # 护栏已按异常结算实际发送，财务检查仍需记录失败并可续跑。
+        session_pool.invalidate_persistent_session()
+        return BaoStockQuarterResponse(
+            "FAILED",
+            datetime.now(timezone.utc),
+            error=f"QUERY_TRANSPORT_FAILED: {type(error).__name__}",
         )
     captured_at = datetime.now(timezone.utc)
+
+    def failed_response(reason: str) -> BaoStockQuarterResponse:
+        if callable(account_result):
+            account_result(0, failed=1)
+        return BaoStockQuarterResponse("FAILED", captured_at, error=reason)
+
     code = _code(result)
     if code != "0":
         message = _error_message(result) or ""
         if session_pool.is_transient_session_error(code or "", message):
             session_pool.invalidate_persistent_session()
-        return BaoStockQuarterResponse(
-            "FAILED", captured_at, error=f"QUERY_FAILED: {code} {message}"
-        )
+        return failed_response(f"QUERY_FAILED: {code} {message}")
     fields = tuple(result.fields)
-    if not result.next():
-        return BaoStockQuarterResponse("EMPTY", captured_at, fields=fields)
-    raw_values = tuple(result.get_row_data())
-    # 单代码单报告期最多应有一行。第二行证明键冲突，无需翻页。
+    # 固定 SDK 的季频首请求回包包含当前页数据和请求键。空页或单行
+    # 远小于 SDK 的分页阈值；两行即已违反一季一键，不读取后续页。
     if (
-        len(result.data) != 1
-        or len(fields) != len(raw_values)
+        normalize_baostock_symbol(result.code) != symbol
+        or str(result.year) != str(report_end.year)
+        or str(result.quarter) != str(report_end.month // 3)
+        or not isinstance(result.data, list)
+        or len(result.data) > 1
         or len(fields) != len(set(fields))
     ):
-        return BaoStockQuarterResponse(
-            "FAILED", captured_at, error="RESPONSE_KEY_OR_FIELDS_INVALID"
-        )
+        return failed_response("RESPONSE_KEY_OR_FIELDS_INVALID")
+    if not result.data:
+        return BaoStockQuarterResponse("EMPTY", captured_at, fields=fields)
+    (raw_row,) = result.data
+    if (
+        not isinstance(raw_row, list)
+        or len(raw_row) != len(fields)
+        or not all(isinstance(value, str) for value in raw_row)
+    ):
+        return failed_response("RESPONSE_KEY_OR_FIELDS_INVALID")
+    raw_values = tuple(raw_row)
     try:
         observation = parse_financial_row(
             dict(zip(fields, raw_values, strict=True)),
             family=family,
             source_symbol=symbol,
             report_end=report_end,
+            captured_at=captured_at,
         )
     except ValueError as error:
-        return BaoStockQuarterResponse("FAILED", captured_at, error=str(error))
+        return failed_response(str(error))
     return BaoStockQuarterResponse(
         "FOUND", captured_at, observation, fields, raw_values
     )

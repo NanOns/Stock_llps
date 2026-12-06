@@ -12,14 +12,22 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from stock_a.domain import FieldValue
 from stock_a.research.entry import _load_calendar
 from stock_a.research.entry_context.sessions import CORE_MAX_ACTUAL_LOOKBACK
 from stock_a.storage.postgres import data_jobs as data_job_pg
+from stock_a.storage.postgres.source_raw import has_applied_migration
 from stock_a.storage.postgres import business_reset as business_reset_pg
+
+if TYPE_CHECKING:
+    from stock_a.storage.postgres.catalysts import (
+        SourceSearchReceipt,
+        VerifiedExpectation,
+        VerifiedPublicEvidence,
+    )
 
 
 class DataJobError(Exception):
@@ -2802,6 +2810,7 @@ def build_data_job_plan(
     auto_daily_scope: Mapping[str, Any] | None = None,
     fundamental_source_authorized: bool = False,
     valuation_source_authorized: bool = False,
+    specialty_ready: bool = False,
 ) -> dict[str, Any]:
     from datetime import datetime
 
@@ -3889,7 +3898,7 @@ def build_data_job_plan(
             )
     if (
         fundamental_source_authorized
-        and operation in {"FILL_MISSING", "RECOMPUTE"}
+        and operation == "FILL_MISSING"
         and selected_source_modules & {"BAOSTOCK_PRICES", "BAOSTOCK_UNIVERSE"}
         and (
             not use_auto_daily
@@ -3903,6 +3912,14 @@ def build_data_job_plan(
             target_session=target,
             business_table="stock.fund_quarter_check",
         )
+    if (
+        specialty_ready
+        and operation in {"FILL_MISSING", "RECOMPUTE"}
+        and (
+            (use_auto_daily and auto_daily_scope.get("fund_change_pending"))
+            or (not use_auto_daily and profile_history > 0)
+        )
+    ):
         _unit(
             units,
             stage="FUND_CHANGE",
@@ -4039,22 +4056,25 @@ def build_data_job_plan(
             business_table="stock.source_price_limit_day_facts",
             status="NOT_STARTED",
         )
-    for day in module_output_sessions.get("LIMIT_UP_LADDER", ()):
+    planned_ladder_days = module_output_sessions.get("LIMIT_UP_LADDER", ())
+    for day in planned_ladder_days:
         day_obj = date.fromisoformat(day) if isinstance(day, str) else day
-        extension_only_days = (
-            auto_daily_scope.get("limit_research_only_sessions", ())
-            if use_auto_daily and isinstance(auto_daily_scope, Mapping)
-            else ()
-        )
         _unit(
             units,
             stage="LIMIT_UP_LADDER",
             target_session=day_obj,
             business_table="stock.source_limit_up_streak_day_facts",
-            status="ALREADY_COMPLETE"
-            if day_obj.isoformat() in extension_only_days
-            else "NOT_STARTED",
         )
+    limit_output_days = {
+        date.fromisoformat(day) if isinstance(day, str) else day
+        for day in planned_ladder_days
+    }
+    if use_auto_daily:
+        limit_output_days.update(
+            date.fromisoformat(day)
+            for day in auto_daily_scope.get("limit_research_only_sessions", ())
+        )
+    for day_obj in sorted(limit_output_days) if specialty_ready else ():
         for stage, table in _LIMIT_RESEARCH_STAGE_TABLES.items():
             _unit(units, stage=stage, target_session=day_obj, business_table=table)
     for day in module_output_sessions.get("CROSS_SECTION", ()):
@@ -4775,10 +4795,22 @@ class DataJobCoordinator:
         self._thread: threading.Thread | None = None
         self.startup_recovery = data_job_pg.recover_interrupted_jobs(config)
 
-    def submit_research_auto(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def submit_research_auto(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        source_receipts: Mapping[tuple[str, str, str, str, str], SourceSearchReceipt]
+        | None = None,
+        verified_expectations: tuple[VerifiedExpectation, ...] = (),
+        verified_evidence: tuple[VerifiedPublicEvidence, ...] = (),
+    ) -> dict[str, Any]:
         """使用现役协调器的写入窗口接收真实研究提交。"""
         from stock_a.storage.postgres.catalysts import submit_research_facts
 
+        if not has_applied_migration(self.config, 114):
+            raise DataJobError(
+                "EXTENSION_SCHEMA_NOT_APPLIED", "事件研究扩展迁移尚未部署。", status=409
+            )
         if not self.execution_authorized:
             raise DataJobError(
                 "RESEARCH_AUTO_WRITE_NOT_AUTHORIZED",
@@ -4793,7 +4825,14 @@ class DataJobCoordinator:
             if self._thread is not None and self._thread.is_alive():
                 raise DataJobError("DATA_JOB_BUSY", "现有任务正在执行。", status=409)
             try:
-                return submit_research_facts(self.config, payload)
+                return submit_research_facts(
+                    self.config,
+                    payload,
+                    cutoff=self.research_cutoff,
+                    source_receipts=source_receipts,
+                    verified_expectations=verified_expectations,
+                    verified_evidence=verified_evidence,
+                )
             except ValueError as error:
                 raise DataJobError(
                     "RESEARCH_AUTO_PAYLOAD_INVALID", str(error), status=400
@@ -5769,11 +5808,11 @@ class DataJobCoordinator:
                 missing_by_module["FEP_BASELINE"] = set()
 
         limit_research_only_sessions: list[str] = []
-        ladder_done = _mod_done("LIMIT_UP_LADDER")
         limit_candidate_days = tuple(
-            day for day in biz_expected_days if day.isoformat() in ladder_done
+            day for day in biz_expected_days if day in eligible
         )
-        if limit_candidate_days:
+        limit_scope_error = None
+        if limit_candidate_days and has_applied_migration(self.config, 114):
             from stock_a.storage.postgres.limit_research import read_limit_refresh_days
 
             try:
@@ -5784,27 +5823,26 @@ class DataJobCoordinator:
                     sessions=official_sessions,
                 )
             except Exception as error:  # noqa: BLE001
-                maturation_check_error = (
-                    maturation_check_error or f"涨停专题完整性检查异常: {error}"
-                )
+                limit_scope_error = f"涨停专题完整性检查异常: {error}"
             else:
                 pending = {
                     day.isoformat()
-                    for day in missing_births | missing_tracking
-                    if day.isoformat() in ladder_done and day in eligible
+                    for day in (missing_births & set(limit_candidate_days))
+                    | missing_tracking
+                    if day <= target
                 }
                 ladder_pending = set(module_sessions.get("LIMIT_UP_LADDER", ()))
                 limit_research_only_sessions = sorted(pending - ladder_pending)
                 if pending:
-                    module_sessions["LIMIT_UP_LADDER"] = sorted(
-                        ladder_pending | pending
-                    )
                     fully_complete_biz_days -= pending
 
         biz_cov = self._contiguous_coverage(
             eligible, fully_complete_biz_days, anchor_start=biz_anchor, target=target
         )
-        all_pending_biz = sorted({d for days in module_sessions.values() for d in days})
+        all_pending_biz = sorted(
+            {d for days in module_sessions.values() for d in days}
+            | set(limit_research_only_sessions)
+        )
         non_mature_pending_biz = sorted(
             {
                 d
@@ -5839,6 +5877,7 @@ class DataJobCoordinator:
         policy = self.config.get("fundamental_source")
         if (
             self.execution_authorized
+            and has_applied_migration(self.config, 114)
             and isinstance(policy, Mapping)
             and policy.get("network_authorized") is True
             and type(financial_capture) is int
@@ -5856,6 +5895,7 @@ class DataJobCoordinator:
                 financial_plan_error = f"季频财务到期检查异常: {error}"
         if (
             self.execution_authorized
+            and has_applied_migration(self.config, 109)
             and not all_pending_base
             and isinstance(policy, Mapping)
             and policy.get("valuation_network_authorized") is True
@@ -5877,6 +5917,18 @@ class DataJobCoordinator:
                 if pending_valuation:
                     valuation_pending_session = pending_valuation[0][0].isoformat()
 
+        from stock_a.storage.postgres.fundamental import repair_missing_fund_changes
+
+        fund_change_pending = False
+        if has_applied_migration(self.config, 114):
+            try:
+                fund_change_pending = repair_missing_fund_changes(
+                    self.config, through=target, budget=1, inspect_only=True
+                )["pending"]
+            except Exception as error:  # noqa: BLE001
+                financial_plan_error = (
+                    financial_plan_error or f"财务派生缺键检查异常: {error}"
+                )
         if maturation_check_unavailable:
             kind = "MATURATION_CHECK_UNAVAILABLE"
         elif (
@@ -5887,6 +5939,8 @@ class DataJobCoordinator:
             and not missing_index_days
             and not tdx_needed
             and not financial_due
+            and not fund_change_pending
+            and limit_scope_error is None
             and financial_plan_error is None
             and valuation_pending_session is None
         ):
@@ -5922,7 +5976,9 @@ class DataJobCoordinator:
             ),
             "mature_followup_sessions": sorted(mature_followup_sessions),
             "limit_research_only_sessions": limit_research_only_sessions,
+            "limit_scope_error": limit_scope_error,
             "fundamental_due_checks": financial_due,
+            "fund_change_pending": fund_change_pending,
             "fundamental_basic_capture_id": financial_capture,
             "fundamental_plan_error": financial_plan_error,
             "valuation_pending_session": valuation_pending_session,
@@ -6189,12 +6245,15 @@ class DataJobCoordinator:
             sector_pair=sector_pair,
             _forward_path_seed_availability_out=forward_path_seed_availability,
             auto_daily_scope=auto_daily_scope,
+            specialty_ready=has_applied_migration(self.config, 114),
             fundamental_source_authorized=(
-                isinstance(fundamental_policy, Mapping)
+                has_applied_migration(self.config, 114)
+                and isinstance(fundamental_policy, Mapping)
                 and fundamental_policy.get("network_authorized") is True
             ),
             valuation_source_authorized=(
-                isinstance(fundamental_policy, Mapping)
+                has_applied_migration(self.config, 109)
+                and isinstance(fundamental_policy, Mapping)
                 and fundamental_policy.get("valuation_network_authorized") is True
             ),
         )
@@ -11738,6 +11797,11 @@ def _execute_baostock_market_indices_stage(
         config,
         source_capture_id=capture_id,
         rows=normalized_rows,
+        primary_market_symbol=next(
+            item["source_symbol"]
+            for item in index_contract["indices"]
+            if item["enabled"] and item["role"] == "PRIMARY_MARKET"
+        ),
     )
     expected_index_readback = {(sym, day) for sym, day in expected_index_keys}
     actual_index_readback = read_market_index_daily_scope(
@@ -13440,7 +13504,7 @@ def _execute_shared_production_chain_impl(
     financial_units = [
         unit
         for unit in plan.get("stage_units", ())
-        if unit.get("stage_code") in {"FUND_QUARTER", "FUND_CHANGE"}
+        if unit.get("stage_code") == "FUND_QUARTER"
         and unit.get("status") == "NOT_STARTED"
     ]
     if financial_units:
@@ -13467,10 +13531,7 @@ def _execute_shared_production_chain_impl(
             for unit in financial_units:
                 status = fundamental_result["status"]
                 if status in {"COMPLETED", "NO_CHANGE"}:
-                    is_quarter = unit["stage_code"] == "FUND_QUARTER"
-                    verified_rows = fundamental_result.get(
-                        "verified_checks" if is_quarter else "verified_changes", 0
-                    )
+                    verified_rows = fundamental_result.get("verified_checks", 0)
                     data_job_pg.mark_progress_verified(
                         config,
                         job_id=job_id,
@@ -13482,11 +13543,7 @@ def _execute_shared_production_chain_impl(
                         inserted_rows=0,
                         updated_rows=0,
                         quality_status="COMPLETE_BUSINESS_KEY_READBACK",
-                        no_change=status == "NO_CHANGE"
-                        or (
-                            not is_quarter
-                            and not fundamental_result.get("change_scopes")
-                        ),
+                        no_change=status == "NO_CHANGE",
                     )
                 else:
                     data_job_pg.mark_progress_unavailable(
@@ -13507,6 +13564,63 @@ def _execute_shared_production_chain_impl(
                 (
                     str(getattr(error, "code", type(error).__name__)),
                     f"季频财务来源未闭合：{str(error)[:300]}",
+                )
+            )
+    for unit in plan.get("stage_units", ()):
+        if (
+            unit.get("stage_code") != "FUND_CHANGE"
+            or unit.get("status") != "NOT_STARTED"
+        ):
+            continue
+        from stock_a.storage.postgres.fundamental import repair_missing_fund_changes
+
+        begin_callback(job_id=job_id, units=(unit,))
+        try:
+            through = unit["target_session"]
+            result = repair_missing_fund_changes(
+                config,
+                through=through,
+                budget=config["source_policy"]["baostock_primary"]["request_budget"][
+                    "max_api_calls_per_batch"
+                ],
+            )
+            stage_key = {
+                "job_id": job_id,
+                "stage_code": "FUND_CHANGE",
+                "target_session": through,
+                "business_table": unit["business_table"],
+            }
+            if (
+                result["budget_exhausted"]
+                and repair_missing_fund_changes(
+                    config, through=through, budget=1, inspect_only=True
+                )["pending"]
+            ):
+                data_job_pg.mark_progress_unavailable(
+                    config,
+                    **stage_key,
+                    status="INCOMPLETE",
+                    error_code="FUND_CHANGE_PENDING",
+                    error_message="本批恢复预算已用完，已存季报仍有派生键待补。",
+                )
+            else:
+                count = result["verified_rows"]
+                data_job_pg.mark_progress_verified(
+                    config,
+                    **stage_key,
+                    verified_rows=count,
+                    expected_rows=count,
+                    inserted_rows=0,
+                    updated_rows=0,
+                    quality_status="COMPLETE_BUSINESS_KEY_READBACK",
+                    no_change=count == 0,
+                )
+            resolved_unit_keys.add(unit_key(unit))
+        except Exception as error:  # noqa: BLE001
+            incomplete_stage_errors.append(
+                (
+                    str(getattr(error, "code", type(error).__name__)),
+                    f"财务派生事实补缺未闭合：{str(error)[:300]}",
                 )
             )
     valuation_units = [
@@ -13665,13 +13779,37 @@ def _execute_shared_production_chain_impl(
     if isinstance(plan, dict) and source_capture_id is not None:
         plan["_paired_source_capture_id"] = source_capture_id
 
-    if not base_modules and not research_modules:
+    planned_limit_days = {
+        unit["target_session"]
+        for unit in plan.get("stage_units", ())
+        if unit.get("stage_code") in _LIMIT_RESEARCH_STAGE_TABLES
+        and unit.get("status") == "NOT_STARTED"
+    }
+    finish_limit_tracking = None
+    daily_scope = plan.get("daily_scope_summary")
+    limit_scope_error = (
+        daily_scope.get("limit_scope_error")
+        if isinstance(daily_scope, Mapping)
+        else None
+    )
+    if limit_scope_error:
+        incomplete_stage_errors.append(
+            ("LIMIT_RESEARCH_SCOPE_UNAVAILABLE", limit_scope_error)
+        )
+    if isinstance(daily_scope, Mapping) and daily_scope.get("fundamental_plan_error"):
+        incomplete_stage_errors.append(
+            ("FUNDAMENTAL_SCOPE_UNAVAILABLE", daily_scope["fundamental_plan_error"])
+        )
+    if not base_modules and not research_modules and not planned_limit_days:
         if selected_sources - _ALL_SOURCE_MODULES:
             raise DataJobError(
                 "DATA_JOB_SOURCE_MODULE_INVALID",
                 "来源层只能选择BaoStock价格、主资料/名录、参考指数和TDX行业/GN成员关系。",
                 status=409,
             )
+        if incomplete_stage_errors:
+            code, message = incomplete_stage_errors[0]
+            raise DataJobError(code, message, status=409)
         return
     cutoff = date.fromisoformat(plan["research_cutoff"])
     _, _, cal_revision, calendar_sessions = _load_calendar(cutoff)
@@ -13761,11 +13899,14 @@ def _execute_shared_production_chain_impl(
                         f"涨跌停限价({day})未闭合：{str(error)[:300]}",
                     )
                 )
-    if "LIMIT_UP_LADDER" in base_modules:
+    if "LIMIT_UP_LADDER" in base_modules or planned_limit_days:
         from stock_a.research.limit_research import ACTIVE_SESSION_COUNT
         from stock_a.research.limit_up_ladder import LIMIT_UP_LADDER_CONTRACT_VERSION
         from stock_a.storage.postgres.limit_up_ladder import (
             persist_limit_up_streaks_for_session,
+        )
+        from stock_a.storage.postgres.price_limits import (
+            persist_source_price_limits_for_session as persist_warmup_limits,
         )
         from stock_a.storage.postgres.limit_research import (
             mark_limit_tracking_current,
@@ -13795,17 +13936,34 @@ def _execute_shared_production_chain_impl(
         def begin_limit_stage(stage: str, day: date) -> None:
             key = (stage, day)
             unit = limit_units.get(key)
-            if unit is not None and key not in started_limit_units:
+            if unit is None:
+                new_units: list[dict[str, Any]] = []
+                _unit(
+                    new_units,
+                    stage=stage,
+                    target_session=day,
+                    business_table=_LIMIT_RESEARCH_STAGE_TABLES[stage],
+                )
+                (unit,) = new_units
+                data_job_pg.register_dynamic_progress_units(
+                    config, job_id=job_id, units=new_units
+                )
+                plan["stage_units"] = [
+                    row
+                    for row in plan.get("stage_units", ())
+                    if unit_key(row) != unit_key(unit)
+                ] + new_units
+                plan["planned_unit_count"] = len(plan["stage_units"])
+                limit_units[key] = unit
+            if key not in started_limit_units:
                 begin_callback(job_id=job_id, units=(unit,))
                 started_limit_units.add(key)
 
         def record_limit_stage(
             stage: str, day: date, *, rows: int, no_change: bool = False
         ) -> None:
-            unit = limit_units.get((stage, day))
-            if unit is None:
-                return
             begin_limit_stage(stage, day)
+            unit = limit_units[stage, day]
             data_job_pg.mark_progress_verified(
                 config,
                 job_id=job_id,
@@ -13893,23 +14051,33 @@ def _execute_shared_production_chain_impl(
                         f"连板梯队({day})未闭合：{str(error)[:300]}",
                     )
                 )
-        explicit_limit_recompute = plan.get("operation") in {
+        specialty_ready = has_applied_migration(config, 114)
+        explicit_limit_recompute = specialty_ready and plan.get("operation") in {
             "RECOMPUTE",
             "CLEAR_AND_REGENERATE",
         }
-        repair_scope = ladder_days if explicit_limit_recompute else None
-        refresh_births, refresh_tracking = read_limit_refresh_days(
-            config,
-            through=cutoff,
-            candidates=ladder_days,
-            sessions=calendar_sessions,
-            repair_scope=repair_scope,
+        candidate_days = (
+            tuple(sorted(set(ladder_days) | planned_limit_days))
+            if specialty_ready
+            else ()
+        )
+        repair_scope = candidate_days if explicit_limit_recompute else None
+        refresh_births, refresh_tracking = (
+            read_limit_refresh_days(
+                config,
+                through=cutoff,
+                candidates=candidate_days,
+                sessions=calendar_sessions,
+                repair_scope=repair_scope,
+            )
+            if specialty_ready
+            else (set(), set())
         )
         forced_days = (
             set(ladder_days) - failed_ladder_days if explicit_limit_recompute else set()
         )
         refresh_tracking.update(forced_days)
-        output_days = set(ladder_days) | refresh_tracking
+        output_days = set(candidate_days) | refresh_tracking
         session_index = {
             session: index for index, session in enumerate(calendar_sessions)
         }
@@ -13922,9 +14090,9 @@ def _execute_shared_production_chain_impl(
             ]
         } - output_days
         warmup_days = read_limit_birth_warmup_days(
-            config, candidates=tuple(sorted(warmup_candidates))
+            config, candidates=tuple(sorted(warmup_candidates)), cutoff=cutoff
         )
-        birth_days = set(ladder_days) | refresh_births | warmup_days
+        birth_days = set(candidate_days) | refresh_births | warmup_days.keys()
         research_days = birth_days | refresh_tracking
         if research_days:
             scope = _check_baostock_universe_complete(
@@ -13932,8 +14100,44 @@ def _execute_shared_production_chain_impl(
             )
             directory_by_day = scope["directory_capture_ids"]
             failed_birth_days = set(failed_ladder_days)
+            produced_warmup_limits = set()
+            for day, has_limits in sorted(warmup_days.items()):
+                if has_limits:
+                    continue
+                try:
+                    begin_limit_stage("LIMIT_RESEARCH_EVENTS", day)
+                    persist_warmup_limits(
+                        config,
+                        target_session=day,
+                        research_cutoff=cutoff,
+                        stock_basic_capture_id=scope["basic_capture_id"],
+                    )
+                    produced_warmup_limits.add(day)
+                except Exception as error:  # noqa: BLE001
+                    failed_birth_days.add(day)
+                    incomplete_stage_errors.append(
+                        (
+                            str(getattr(error, "code", type(error).__name__)),
+                            f"涨停专题前置限价({day})未闭合：{str(error)[:300]}",
+                        )
+                    )
             for day in sorted(birth_days - failed_birth_days):
                 try:
+                    if day in warmup_days or (
+                        day in output_days
+                        and day in session_index
+                        and any(
+                            0
+                            < session_index[day] - session_index[pre]
+                            <= ACTIVE_SESSION_COUNT
+                            for pre in produced_warmup_limits
+                        )
+                    ):
+                        begin_limit_stage("LIMIT_RESEARCH_EVENTS", day)
+                        persist_limit_up_streaks_for_session(
+                            config, target_session=day, research_cutoff=cutoff
+                        )
+                        refreshed_ladder_days.add(day)
                     existing = read_limit_birth_keys(config, session=day)
                     if (
                         day not in refreshed_ladder_days
@@ -13956,7 +14160,9 @@ def _execute_shared_production_chain_impl(
                         cutoff=cutoff,
                         directory_capture_id=directory_id,
                         stock_basic_capture_id=scope["basic_capture_id"],
-                        directory_reconciled=directory_id is not None,
+                        directory_reconciled=scope["directory_complete_by_day"].get(
+                            day.isoformat(), False
+                        ),
                     )
                     if read_limit_birth_keys(config, session=day) != (
                         coverage.roster_confirmed | coverage.extra_confirmed
@@ -13984,7 +14190,7 @@ def _execute_shared_production_chain_impl(
             _, dependent_tracking = read_limit_refresh_days(
                 config,
                 through=cutoff,
-                candidates=ladder_days,
+                candidates=candidate_days,
                 sessions=calendar_sessions,
                 repair_scope=tuple(sorted(birth_days))
                 if explicit_limit_recompute
@@ -14003,51 +14209,65 @@ def _execute_shared_production_chain_impl(
                     ]
                 }
                 refresh_tracking.difference_update(affected_tracking_days)
-            for day in sorted(refresh_tracking):
-                try:
-                    begin_limit_stage("LIMIT_RESEARCH_DAY", day)
-                    persist_limit_stock_day(
-                        config,
-                        sessions=calendar_sessions,
-                        session=day,
-                        cutoff=cutoff,
-                        stock_basic_capture_id=scope["basic_capture_id"],
-                    )
-                    begin_limit_stage("LIMIT_RESEARCH_OUTCOME", day)
-                    outcome_count = persist_limit_outcomes(
-                        config,
-                        sessions=calendar_sessions,
-                        due=day,
-                        cutoff=cutoff,
-                        stock_basic_capture_id=scope["basic_capture_id"],
-                    )
-                    mark_limit_tracking_current(config, session=day)
-                    record_limit_stage("LIMIT_RESEARCH_DAY", day, rows=1)
-                    record_limit_stage(
-                        "LIMIT_RESEARCH_OUTCOME", day, rows=outcome_count
-                    )
-                except Exception as error:  # noqa: BLE001
-                    incomplete_stage_errors.append(
-                        (
-                            str(getattr(error, "code", type(error).__name__)),
-                            f"涨停专题观察或期限结局({day})未闭合：{str(error)[:300]}",
+
+            def finish_limit_tracking() -> None:
+                for day in sorted(refresh_tracking):
+                    try:
+                        begin_limit_stage("LIMIT_RESEARCH_DAY", day)
+                        persist_limit_stock_day(
+                            config,
+                            sessions=calendar_sessions,
+                            session=day,
+                            cutoff=cutoff,
+                            stock_basic_capture_id=scope["basic_capture_id"],
                         )
+                        mark_limit_tracking_current(config, session=day)
+                        record_limit_stage("LIMIT_RESEARCH_DAY", day, rows=1)
+                    except Exception as error:  # noqa: BLE001
+                        incomplete_stage_errors.append(
+                            (
+                                str(getattr(error, "code", type(error).__name__)),
+                                f"涨停专题观察({day})未闭合：{str(error)[:300]}",
+                            )
+                        )
+                    try:
+                        begin_limit_stage("LIMIT_RESEARCH_OUTCOME", day)
+                        outcome_count = persist_limit_outcomes(
+                            config,
+                            sessions=calendar_sessions,
+                            due=day,
+                            cutoff=cutoff,
+                            stock_basic_capture_id=scope["basic_capture_id"],
+                        )
+                        record_limit_stage(
+                            "LIMIT_RESEARCH_OUTCOME", day, rows=outcome_count
+                        )
+                    except Exception as error:  # noqa: BLE001
+                        incomplete_stage_errors.append(
+                            (
+                                str(getattr(error, "code", type(error).__name__)),
+                                f"涨停专题期限结局({day})未闭合：{str(error)[:300]}",
+                            )
+                        )
+                for day in sorted(
+                    set(candidate_days) - refresh_tracking - failed_birth_days
+                ):
+                    if failed_birth_days and day in affected_tracking_days:
+                        continue
+                    saved = read_limit_stage_coverage(
+                        config, session=day, sessions=calendar_sessions
                     )
-            for day in sorted(set(ladder_days) - refresh_tracking - failed_birth_days):
-                if failed_birth_days and day in affected_tracking_days:
-                    continue
-                saved = read_limit_stage_coverage(
-                    config, session=day, sessions=calendar_sessions
-                )
-                if saved["tracking_status"] == "NOT_COMPUTED":
-                    continue
-                record_limit_stage("LIMIT_RESEARCH_DAY", day, rows=1, no_change=True)
-                record_limit_stage(
-                    "LIMIT_RESEARCH_OUTCOME",
-                    day,
-                    rows=sum(term["generated"] or 0 for term in saved["outcomes"]),
-                    no_change=True,
-                )
+                    if saved["tracking_status"] == "NOT_COMPUTED":
+                        continue
+                    record_limit_stage(
+                        "LIMIT_RESEARCH_DAY", day, rows=1, no_change=True
+                    )
+                    record_limit_stage(
+                        "LIMIT_RESEARCH_OUTCOME",
+                        day,
+                        rows=sum(term["generated"] or 0 for term in saved["outcomes"]),
+                        no_change=True,
+                    )
 
     def _day_universe_capture_id(target_day: date) -> int | None:
         """仅对本次实际新写入目录的会话锁定新目录捕获；历史会话返回 None 按单日唯一有效名录解析。"""
@@ -18381,18 +18601,27 @@ def _execute_shared_production_chain_impl(
 
             else:
                 try:
-                    for due in read_limit_outcome_dates_for_birth(
-                        config, birth=day, cutoff=cutoff
-                    ):
-                        persist_limit_outcomes(
-                            config,
-                            sessions=official_sessions,
-                            due=due,
-                            cutoff=cutoff,
-                            stock_basic_capture_id=plan.get(
-                                "_universe_basic_source_capture_id"
-                            ),
+                    due_days = (
+                        read_limit_outcome_dates_for_birth(
+                            config, birth=day, cutoff=cutoff
                         )
+                        if has_applied_migration(config, 112)
+                        else ()
+                    )
+                    if finish_limit_tracking is not None:
+                        refresh_tracking.update(due_days)
+                    elif due_days:
+                        limit_scope = _check_baostock_universe_complete(
+                            config, sessions=due_days, cutoff=cutoff
+                        )
+                        for due in due_days:
+                            persist_limit_outcomes(
+                                config,
+                                sessions=official_sessions,
+                                due=due,
+                                cutoff=cutoff,
+                                stock_basic_capture_id=limit_scope["basic_capture_id"],
+                            )
                 except Exception as error:  # noqa: BLE001 - 专题对照不修改原 M5 完成状态。
                     incomplete_stage_errors.append(
                         (
@@ -18877,6 +19106,8 @@ def _execute_shared_production_chain_impl(
                         )
                     )
 
+    if finish_limit_tracking is not None:
+        finish_limit_tracking()
     pending_units = []
     for unit in plan.get("stage_units", ()):
         if (

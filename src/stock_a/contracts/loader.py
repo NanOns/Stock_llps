@@ -311,6 +311,8 @@ def load_price_profile_contract(
 
 def load_market_reference_indices_contract(
     configuration_root: Path,
+    *,
+    require_primary: bool = True,
 ) -> dict[str, Any]:
     """加载并严格校验唯一正式市场参考指数目录合同（必须有且仅有1条启用的PRIMARY_MARKET）。"""
     resolved_root = configuration_root.resolve()
@@ -336,7 +338,7 @@ def load_market_reference_indices_contract(
             "INDEX_CONTRACT_INVALID", "市场参考指数目录合同头或单位定义非法"
         )
     indices = document.get("indices")
-    if not isinstance(indices, list) or not indices:
+    if not isinstance(indices, list) or (require_primary and not indices):
         raise PriceProfileContractError("INDEX_CONTRACT_EMPTY", "市场参考指数目录为空")
     seen_official: set[str] = set()
     seen_source: set[str] = set()
@@ -376,12 +378,14 @@ def load_market_reference_indices_contract(
             )
         if role == "PRIMARY_MARKET":
             if not enabled or not source_sym:
+                if not require_primary and not enabled:
+                    continue
                 raise PriceProfileContractError(
                     "PRIMARY_MARKET_INDEX_NOT_ENABLED",
                     "PRIMARY_MARKET 主参考指数必须启用且绑定供应方代码",
                 )
             primary_enabled.append(source_sym)
-    if len(primary_enabled) != 1:
+    if len(primary_enabled) > 1 or (require_primary and not primary_enabled):
         raise PriceProfileContractError(
             "PRIMARY_MARKET_COUNT_INVALID",
             f"PRIMARY_MARKET 主参考指数必须有且仅有1条，当前={len(primary_enabled)}",

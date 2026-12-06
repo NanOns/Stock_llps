@@ -131,7 +131,11 @@ export function mount(root, routeContext) {
     limitTracking.className = "btn btn-sm";
     limitTracking.textContent = "查看涨停专题追踪池";
     limitTracking.addEventListener("click", () =>
-      navigateTo("limit-up", { tab: "tracking", symbol: state.filterSymbol }),
+      navigateTo("limit-up", {
+        tab: "tracking",
+        symbol: state.filterSymbol,
+        tradeDate: appState.tradeDate,
+      }),
     );
     headTools.appendChild(limitTracking);
     if (state.filterSymbol) {

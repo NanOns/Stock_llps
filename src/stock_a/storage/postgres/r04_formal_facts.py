@@ -471,7 +471,10 @@ def _persist_downstream_projections_in_cursor(
     priority_rows: Sequence[Mapping[str, Any]],
     radar_events: Sequence[Mapping[str, Any]],
     near_miss_rows: Sequence[Mapping[str, Any]],
+    specialty_ready: bool,
 ) -> dict[str, Any]:
+    from .limit_research import refresh_limit_radar_changes
+
     cursor.execute(
         "DELETE FROM stock.stock_risk_day_facts WHERE target_session = %s",
         (session_date,),
@@ -622,6 +625,8 @@ def _persist_downstream_projections_in_cursor(
             ),
         )
 
+    if specialty_ready:
+        refresh_limit_radar_changes(cursor, session=session_date)
     return {
         "status": "PERSISTED",
         "session_date": session_date.isoformat(),
@@ -649,6 +654,7 @@ def persist_downstream_projections_day(
     ):
         return _persist_downstream_projections_in_cursor(
             cursor,
+            specialty_ready=source_raw.has_applied_migration(config, 111),
             session_date=session_date,
             risk_rows=risk_rows,
             priority_rows=priority_rows,
@@ -940,6 +946,7 @@ def persist_d2_and_downstream_day_bundle(
         )
         proj_report = _persist_downstream_projections_in_cursor(
             cursor,
+            specialty_ready=source_raw.has_applied_migration(config, 111),
             session_date=session_date,
             risk_rows=risk_rows,
             priority_rows=priority_rows,

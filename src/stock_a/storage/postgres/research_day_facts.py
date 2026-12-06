@@ -1223,6 +1223,30 @@ def _persist_source_research_day_once(
                         "RESEARCH_DAY_TYPED_READBACK_MISMATCH",
                         "D1 typed事实事务内读回不一致，拒绝提交",
                     )
+            if not d1_matches and source_raw.has_applied_migration(config, 111):
+                from .limit_research import refresh_limit_structure_changes
+
+                symbol_index = _D1_COLUMNS.index("source_symbol")
+                type_index = _D1_COLUMNS.index("structure_type")
+                state_index = _D1_COLUMNS.index("generation_state")
+                created_index = _D1_COLUMNS.index("anchor_created_session")
+                platform_sets = [
+                    {
+                        row[symbol_index]
+                        for row in rows
+                        if row[type_index] == "BREAKOUT_PLATFORM"
+                        and row[state_index] == "GENERATED"
+                        and row[created_index] == facts.target_session
+                    }
+                    for rows in (existing_d1, actual_d1)
+                ]
+                changed_platforms = platform_sets[0] ^ platform_sets[1]
+                if changed_platforms:
+                    refresh_limit_structure_changes(
+                        cursor,
+                        session=facts.target_session,
+                        symbols=sorted(changed_platforms),
+                    )
 
         if (
             len(existing_present) > 1
@@ -2732,6 +2756,7 @@ def persist_d1_active_anchors_and_observations_in_cursor(
     scoped_created_session: date | None = None,
     structure_day_updates: Sequence[Mapping[str, Any]] | None = None,
     research_cutoff: date | None = None,
+    specialty_ready: bool = False,
 ) -> dict[str, int]:
     """在既有写事务cursor内幂等持久化D1稳定出生锚与当日支撑观察，并清理不再成立的旧观察与幽灵锚。"""
 
@@ -3157,11 +3182,12 @@ def persist_d1_active_anchors_and_observations_in_cursor(
         if prior_limit_inputs.get((anchor, symbol))
         != current_limit_inputs.get((anchor, symbol))
     ]
-    refresh_limit_structure_dependencies(
-        cursor,
-        changes=tuple(set(changed_limit_inputs + removed_limit_inputs)),
-        cutoff=research_cutoff or target_session,
-    )
+    if specialty_ready:
+        refresh_limit_structure_dependencies(
+            cursor,
+            changes=tuple(set(changed_limit_inputs + removed_limit_inputs)),
+            cutoff=research_cutoff or target_session,
+        )
     return {
         "anchors_upserted": len(anchor_id_by_uid),
         "observations_upserted": obs_inserted,
@@ -3190,6 +3216,7 @@ def persist_d1_active_anchors_and_observations(
     ):
         return persist_d1_active_anchors_and_observations_in_cursor(
             cursor,
+            specialty_ready=source_raw.has_applied_migration(config, 111),
             target_session=target_session,
             active_anchors=active_anchors,
             active_observations=active_observations,

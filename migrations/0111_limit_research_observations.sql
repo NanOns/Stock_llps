@@ -58,7 +58,8 @@ CREATE TABLE stock.limit_stock_day (
     change_kinds text[] NOT NULL CHECK (
         change_kinds <@ ARRAY['NEW_LIMIT', 'RE_LIMIT', 'TOUCH_NOT_CLOSE', 'LIMIT_DOWN',
             'STRUCTURE_BREAK', 'RECOVERY', 'PULLBACK', 'RESTART_CANDIDATE', 'PLATFORM_BREAKOUT',
-            'RPS_IMPROVE', 'RPS_WEAKEN']::text[]
+            'RPS_IMPROVE', 'RPS_WEAKEN', 'RISK_WORSENED', 'RISK_IMPROVED',
+            'PRIMARY_EPISODE_INVALIDATED']::text[]
     ),
     computed_at timestamptz NOT NULL,
     PRIMARY KEY (source_symbol, trade_date),

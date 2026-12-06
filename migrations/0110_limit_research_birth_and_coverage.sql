@@ -119,10 +119,12 @@ CREATE TABLE stock.limit_research_event (
     board_at_t0 text NOT NULL CHECK (board_at_t0 IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')),
     outside_roster boolean NOT NULL,
     currently_confirmed boolean NOT NULL,
+    withdrawn boolean NOT NULL DEFAULT FALSE CHECK (NOT withdrawn OR NOT currently_confirmed),
     raw_source_capture_id bigint NOT NULL REFERENCES stock.source_captures(capture_id),
     raw_limit_price numeric NOT NULL CHECK (raw_limit_price > 0),
     raw_t0_close numeric NOT NULL CHECK (raw_t0_close > 0),
     first_recorded_at timestamptz NOT NULL,
+    evidence_changed_at timestamptz NOT NULL CHECK (evidence_changed_at >= first_recorded_at),
     t0_evidence_quality text NOT NULL,
     identity_quality text NOT NULL,
     identity_reason text,
@@ -136,6 +138,7 @@ CREATE TABLE stock.limit_research_event (
     pre_ret30 numeric,
     pre_position20 numeric CHECK (pre_position20 BETWEEN 0 AND 1),
     pre_position20_quality text NOT NULL DEFAULT 'UNKNOWN',
+    pre_highest_close20 numeric CHECK (pre_highest_close20 > 0),
     t0_amount_ratio20 numeric CHECK (t0_amount_ratio20 >= 0),
     t0_amount_ratio20_quality text NOT NULL DEFAULT 'UNKNOWN',
     profile_window_start date CHECK (profile_window_start < t0_session),
@@ -143,7 +146,7 @@ CREATE TABLE stock.limit_research_event (
     early_discovery_session date CHECK (early_discovery_session < t0_session),
     early_discovery_age smallint CHECK (early_discovery_age BETWEEN 1 AND 30),
     early_discovery_quality text NOT NULL DEFAULT 'NOT_COMPUTED'
-        CHECK (early_discovery_quality IN ('OBSERVED', 'RETROSPECTIVE_MATCH', 'NOT_COMPUTED')),
+        CHECK (early_discovery_quality IN ('OBSERVED', 'NO_HIT', 'RETROSPECTIVE_MATCH', 'NOT_COMPUTED')),
     UNIQUE (source_symbol, t0_session),
     CHECK (profile_window_start <= profile_window_end),
     CHECK ((profile_window_start IS NULL) = (profile_window_end IS NULL)),
@@ -159,10 +162,12 @@ COMMENT ON COLUMN stock.limit_research_event.t0_session IS '样本出生官方�
 COMMENT ON COLUMN stock.limit_research_event.board_at_t0 IS '出生时的目标板别';
 COMMENT ON COLUMN stock.limit_research_event.outside_roster IS '真表示用独立当日证据确证的名录外样本';
 COMMENT ON COLUMN stock.limit_research_event.currently_confirmed IS '本次重核仍能确认该样本，假表示当前缺证但保留此前记录';
+COMMENT ON COLUMN stock.limit_research_event.withdrawn IS '已有合法证据推翻出生资格或涨停判定；与暂时缺证分开';
 COMMENT ON COLUMN stock.limit_research_event.raw_source_capture_id IS '出生原始未复权证据捕获';
 COMMENT ON COLUMN stock.limit_research_event.raw_limit_price IS '正式限价事实的涨停价，元';
 COMMENT ON COLUMN stock.limit_research_event.raw_t0_close IS '原始未复权收盘价，元';
 COMMENT ON COLUMN stock.limit_research_event.first_recorded_at IS '应用首次登记真实时刻';
+COMMENT ON COLUMN stock.limit_research_event.evidence_changed_at IS '当前出生证据最后实质修订时刻，供历史可还原判定及归因复查';
 COMMENT ON COLUMN stock.limit_research_event.t0_evidence_quality IS '出生事实的数据时间和证据质量';
 COMMENT ON COLUMN stock.limit_research_event.identity_quality IS '跨期稳定身份与上市段连续性质量';
 COMMENT ON COLUMN stock.limit_research_event.identity_reason IS '身份降级原因，无原因时NULL';
@@ -176,10 +181,11 @@ COMMENT ON COLUMN stock.limit_research_event.pre_ret20 IS 'T0之前一会话对�
 COMMENT ON COLUMN stock.limit_research_event.pre_ret30 IS 'T0之前一会话对准确前30会话的QFQ收益比例，缺证为NULL';
 COMMENT ON COLUMN stock.limit_research_event.pre_position20 IS 'T0前20会话QFQ真实高低区间中的前收位置，比例，缺证或区间无宽度为NULL';
 COMMENT ON COLUMN stock.limit_research_event.pre_position20_quality IS '位置的独立质量，NON_PIT为合法后验，UNKNOWN为缺证，NOT_APPLICABLE为区间无宽度';
+COMMENT ON COLUMN stock.limit_research_event.pre_highest_close20 IS 'T0前20个官方会话内前复权最高实际收盘价，元，缺任何必要收盘证据为NULL';
 COMMENT ON COLUMN stock.limit_research_event.profile_window_start IS '出生前画像实际检查的首个官方会话，无窗口为NULL';
 COMMENT ON COLUMN stock.limit_research_event.profile_window_end IS '出生前画像实际检查的最后官方会话，无窗口为NULL';
 COMMENT ON COLUMN stock.limit_research_event.early_discovery_session IS '窗口内最早有证的原系统观察日，缺证为NULL';
 COMMENT ON COLUMN stock.limit_research_event.early_discovery_age IS '原系统观察日到T0的官方会话差，缺证为NULL';
-COMMENT ON COLUMN stock.limit_research_event.early_discovery_quality IS '有真实提前保存证据、仅后验匹配或无法评估';
+COMMENT ON COLUMN stock.limit_research_event.early_discovery_quality IS '真实提前命中、规则覆盖齐全且无命中、仅后验匹配或无法评估';
 COMMENT ON COLUMN stock.limit_research_event.t0_amount_ratio20 IS 'RAW3当日原生成交额除以前20个有证实际成交额均值，历史不足或分母非法为NULL';
 COMMENT ON COLUMN stock.limit_research_event.t0_amount_ratio20_quality IS '原生成交额比的观察质量，不代表绝对金额已核证';

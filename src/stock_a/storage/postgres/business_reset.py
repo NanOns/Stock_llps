@@ -34,11 +34,13 @@ _PRESERVED_SYSTEM_TABLES = frozenset(
 )
 _PRESERVED_EXT01_RESEARCH_TABLES = frozenset(
     {
+        "catalyst_expectation_baseline",
         "catalyst_event",
         "catalyst_evidence",
         "catalyst_theme",
         "catalyst_theme_event",
         "catalyst_stock_relation",
+        "catalyst_stock_day",
         "catalyst_source_coverage",
         "catalyst_board_relation",
         "catalyst_theme_day",
