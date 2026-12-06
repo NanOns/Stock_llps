@@ -38,6 +38,7 @@ import {
   statusTagClass,
   structureLabel,
 } from "../../core/labels.js";
+import { FINANCIAL_CHANGE_LABELS } from "../../core/labels.js";
 import { navigateTo, navigateToSector } from "../../core/router.js";
 import {
   fetchStockFocusHistory,
@@ -1495,37 +1496,37 @@ export function mountStockDetailView(
           DUPONT: "杜邦",
         };
         for (const item of result.changes || []) {
-          const labels = {
-            DISCLOSED: "新披露",
-            RECOVERED_REPORT: "恢复已存报告事实",
-            REVISED: "报告修订",
-            SOURCE_REPORTED_YOY: "来源同比",
-          };
           host.append(
             createEvidenceBlock({
-              summary: `${families[item.family]} · ${labels[item.change_kind] || item.change_kind}`,
+              summary: `${families[item.family]} · ${statusLabel(item.change_kind, FINANCIAL_CHANGE_LABELS)}`,
               rows: [
                 ["报告期", item.report_end],
                 ["可用时钟", item.available_at],
                 [
                   "指标",
                   metricLabels[item.metric_code] ||
-                    labels[item.change_kind] ||
+                    FINANCIAL_CHANGE_LABELS[item.change_kind] ||
                     "来源指标",
                 ],
-                ["当前值", item.current_value],
+                [
+                  "当前值",
+                  item.delta_unit === "RATIO"
+                    ? formatPercent(item.current_value)
+                    : item.current_value,
+                ],
                 ["比较基期", item.prior_report_end],
                 ["基期值", item.prior_value],
-                ["比较类型", statusLabel(item.comparison_kind)],
+                [
+                  "比较类型",
+                  statusLabel(item.comparison_kind, FINANCIAL_CHANGE_LABELS),
+                ],
                 ["差值", item.delta_value],
                 [
-                  "差值单位",
-                  {
-                    SOURCE_NATIVE: "原生单位待核",
-                    PERCENTAGE_POINTS: "百分点",
-                  }[item.delta_unit] || item.delta_unit,
+                  item.comparison_kind === "SOURCE_YOY"
+                    ? "来源单位"
+                    : "差值单位",
+                  statusLabel(item.delta_unit, FINANCIAL_CHANGE_LABELS),
                 ],
-                ,
                 ["相对变动率", formatPercent(item.native_relative_change)],
                 ["口径限制", item.reason],
               ],
@@ -1575,7 +1576,7 @@ export function mountStockDetailView(
                   ...Object.entries(report.field_issues || {}).map(
                     ([key, issue]) => [
                       key === "pubDate" ? "披露日" : key,
-                      statusLabel(issue),
+                      statusLabel(issue, FINANCIAL_CHANGE_LABELS),
                     ],
                   ),
                 ],

@@ -290,6 +290,25 @@ export const JOB_MODE_LABELS = {
   MANUAL_DAILY: "数据日更",
 };
 
+export const FINANCIAL_CHANGE_LABELS = {
+  REPORT: "报告",
+  DISCLOSED: "新披露",
+  REVISED: "报告修订",
+  RECOVERED_REPORT: "恢复已存报告事实",
+  YOY: "同报告期同比",
+  SOURCE_YOY: "供应商同比",
+  PRIOR_COMPARABLE: "相邻可比报告期",
+  SOURCE_REPORTED_YOY: "供应商同比",
+  COMPARABLE_DELTA: "可比变动",
+  SAME_SOURCE_DELTA: "同源原生差值",
+  SOURCE_NATIVE: "原生单位待核",
+  PERCENTAGE_POINTS: "百分点",
+  MULTIPLE: "倍",
+  DAYS: "天",
+  RATIO: "比例",
+  NOT_RETURNED_BY_SOURCE: "来源未返回",
+};
+
 export function statusLabel(code, domainMap = null) {
   if (!code) return "—";
   const key = String(code).toUpperCase();

@@ -7,6 +7,7 @@ import { adaptDailyTimeline } from "../../charts/chart-adapters.js";
 import { requestRead } from "../../core/api.js";
 import { formatInt, formatPercent, formatRatio } from "../../core/format.js";
 import { statusLabel } from "../../core/labels.js";
+import { FINANCIAL_CHANGE_LABELS } from "../../core/labels.js";
 import { navigateTo, navigateToStock } from "../../core/router.js";
 import { appState, subscribe } from "../../core/state.js";
 
@@ -647,19 +648,29 @@ export function mount(root, context = {}) {
         for (const item of financial.changes || []) {
           details.append(
             createEvidenceBlock({
-              summary: `${families[item.family]} · ${statusLabel(item.change_kind)}`,
+              summary: `${families[item.family]} · ${statusLabel(item.change_kind, FINANCIAL_CHANGE_LABELS)}`,
               rows: [
                 ["报告期", item.report_end],
                 ["指标", item.metric_code],
-                ["比较类型", statusLabel(item.comparison_kind)],
+                [
+                  "比较类型",
+                  statusLabel(item.comparison_kind, FINANCIAL_CHANGE_LABELS),
+                ],
                 ["比较基期", item.prior_report_end],
+                [
+                  "当前值",
+                  item.delta_unit === "RATIO"
+                    ? formatPercent(item.current_value)
+                    : item.current_value,
+                ],
+                ["基期值", item.prior_value],
+                ["相对变动率", formatPercent(item.native_relative_change)],
                 ["差值", item.delta_value],
                 [
-                  "差值单位",
-                  {
-                    SOURCE_NATIVE: "原生单位待核",
-                    PERCENTAGE_POINTS: "百分点",
-                  }[item.delta_unit] || item.delta_unit,
+                  item.comparison_kind === "SOURCE_YOY"
+                    ? "来源单位"
+                    : "差值单位",
+                  statusLabel(item.delta_unit, FINANCIAL_CHANGE_LABELS),
                 ],
                 ["可用时钟", item.available_at],
                 ["口径限制", item.reason],

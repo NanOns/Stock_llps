@@ -5,6 +5,7 @@ import { createTabBar } from "../../components/tabs.js";
 import { requestRead } from "../../core/api.js";
 import { formatPercent } from "../../core/format.js";
 import { statusLabel } from "../../core/labels.js";
+import { FINANCIAL_CHANGE_LABELS } from "../../core/labels.js";
 import {
   navigateTo,
   navigateToSector,
@@ -617,23 +618,29 @@ export function mount(root, context = {}) {
         for (const item of result.financial_changes || []) {
           list.append(
             createEvidenceBlock({
-              summary: `${item.report_end} · ${statusLabel(item.change_kind)}`,
+              summary: `${item.report_end} · ${statusLabel(item.change_kind, FINANCIAL_CHANGE_LABELS)}`,
               rows: [
                 ["来源族", item.family],
                 ["指标", item.metric_code],
-                ["当前值", item.current_value],
+                [
+                  "当前值",
+                  item.delta_unit === "RATIO"
+                    ? formatPercent(item.current_value)
+                    : item.current_value,
+                ],
                 ["比较基期", item.prior_report_end],
                 ["基期值", item.prior_value],
-                ["比较类型", statusLabel(item.comparison_kind)],
+                [
+                  "比较类型",
+                  statusLabel(item.comparison_kind, FINANCIAL_CHANGE_LABELS),
+                ],
                 ["差值", item.delta_value],
                 [
-                  "差值单位",
-                  {
-                    SOURCE_NATIVE: "原生单位待核",
-                    PERCENTAGE_POINTS: "百分点",
-                  }[item.delta_unit] || item.delta_unit,
+                  item.comparison_kind === "SOURCE_YOY"
+                    ? "来源单位"
+                    : "差值单位",
+                  statusLabel(item.delta_unit, FINANCIAL_CHANGE_LABELS),
                 ],
-                ,
                 ["相对变动率", formatPercent(item.native_relative_change)],
                 ["可用时钟", item.available_at],
                 ["质量与限制", item.reason || statusLabel(item.quality)],
