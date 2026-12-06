@@ -8,72 +8,100 @@ from decimal import Decimal, InvalidOperation
 from stock_a.sources.baostock.identity import normalize_baostock_symbol
 
 
-FINANCIAL_FAMILIES = {
+_FAMILY_FIELDS = {
     "PROFIT": (
         "query_profit_data",
-        (
-            "roeAvg",
-            "npMargin",
-            "gpMargin",
-            "netProfit",
-            "epsTTM",
-            "MBRevenue",
-            "totalShare",
-            "liqaShare",
-        ),
+        {
+            "roeAvg": "roe_avg",
+            "npMargin": "np_margin",
+            "gpMargin": "gp_margin",
+            "netProfit": "net_profit",
+            "epsTTM": "eps_ttm",
+            "MBRevenue": "main_revenue",
+            "totalShare": "total_shares",
+            "liqaShare": "liquid_shares",
+        },
     ),
     "OPERATION": (
         "query_operation_data",
-        (
-            "NRTurnRatio",
-            "NRTurnDays",
-            "INVTurnRatio",
-            "INVTurnDays",
-            "CATurnRatio",
-            "AssetTurnRatio",
-        ),
+        {
+            "NRTurnRatio": "receivable_turnover",
+            "NRTurnDays": "receivable_days",
+            "INVTurnRatio": "inventory_turnover",
+            "INVTurnDays": "inventory_days",
+            "CATurnRatio": "current_asset_turnover",
+            "AssetTurnRatio": "asset_turnover",
+        },
     ),
     "GROWTH": (
         "query_growth_data",
-        ("YOYEquity", "YOYAsset", "YOYNI", "YOYEPSBasic", "YOYPNI", "YOYNetProfit"),
+        {
+            "YOYEquity": "yoy_equity",
+            "YOYAsset": "yoy_assets",
+            "YOYNI": "yoy_ni",
+            "YOYEPSBasic": "yoy_eps_basic",
+            "YOYPNI": "yoy_pni",
+            "YOYNetProfit": "yoy_net_profit",
+        },
     ),
     "BALANCE": (
         "query_balance_data",
-        (
-            "currentRatio",
-            "quickRatio",
-            "cashRatio",
-            "YOYLiability",
-            "liabilityToAsset",
-            "assetToEquity",
-        ),
+        {
+            "currentRatio": "current_ratio",
+            "quickRatio": "quick_ratio",
+            "cashRatio": "cash_ratio",
+            "YOYLiability": "yoy_liabilities",
+            "liabilityToAsset": "liability_to_asset",
+            "assetToEquity": "asset_to_equity",
+        },
     ),
     "CASHFLOW": (
         "query_cash_flow_data",
-        (
-            "CAToAsset",
-            "NCAToAsset",
-            "tangibleAsset",
-            "ebitToInterest",
-            "CFOToOR",
-            "CFOToNP",
-            "CFOToGr",
-        ),
+        {
+            "CAToAsset": "current_asset_to_asset",
+            "NCAToAsset": "noncurrent_asset_to_asset",
+            "tangibleAsset": "tangible_asset",
+            "ebitToInterest": "ebit_to_interest",
+            "CFOToOR": "cfo_to_revenue",
+            "CFOToNP": "cfo_to_profit",
+            "CFOToGr": "cfo_to_gross_revenue",
+        },
     ),
     "DUPONT": (
         "query_dupont_data",
-        (
-            "dupontROE",
-            "dupontAssetStoEquity",
-            "dupontAssetTurn",
-            "dupontPnitoni",
-            "dupontNitogr",
-            "dupontTaxBurden",
-            "dupontIntburden",
-            "dupontEbittogr",
-        ),
+        {
+            "dupontROE": "dupont_roe",
+            "dupontAssetStoEquity": "asset_to_equity",
+            "dupontAssetTurn": "asset_turnover",
+            "dupontPnitoni": "parent_ni_to_ni",
+            "dupontNitogr": "ni_to_revenue",
+            "dupontTaxBurden": "tax_burden",
+            "dupontIntburden": "interest_burden",
+            "dupontEbittogr": "ebit_to_revenue",
+        },
     ),
 }
+
+FINANCIAL_FIELDS = {family: fields for family, (_, fields) in _FAMILY_FIELDS.items()}
+FINANCIAL_FAMILIES = {
+    family: (method, tuple(fields))
+    for family, (method, fields) in _FAMILY_FIELDS.items()
+}
+QUARTER_COLUMNS = {
+    family: tuple(fields.values()) for family, fields in FINANCIAL_FIELDS.items()
+}
+
+# SDK 0.9.3 只解包服务端字段，未承诺单位、分母或会计期间。
+# 原生字段保留在各 typed 列，显式限制随每项指标消费。
+FIELD_LIMITS = {
+    "roeAvg": "平均权益分母、统计期间及比例标度未证",
+    "netProfit": "币种单位、累计或单季、合并范围及利润归属未证",
+    "MBRevenue": "币种单位、累计或单季、收入范围及报表口径未证",
+    "CFOToNP": "现金流统计期间、利润分母口径及比例标度未证",
+    "CFOToGr": "现金流统计期间、收入分母口径及比例标度未证",
+    "dupontROE": "杜邦分解期间、权益分母及比例标度未证",
+}
+NATIVE_LIMIT = "SDK 未提供可独立核证的单位、分母及会计期间定义"
 
 VALUATION_FIELDS = ("peTTM", "pbMRQ", "psTTM", "pcfNcfTTM")
 

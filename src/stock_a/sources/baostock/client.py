@@ -339,7 +339,7 @@ def query_financial_quarter(
             datetime.now(timezone.utc),
             error=f"LOGIN_FAILED: {code} {message}",
         )
-    method, _ = FINANCIAL_FAMILIES[family]
+    method, metric_fields = FINANCIAL_FAMILIES[family]
     try:
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             result = _invoke_sdk_call(
@@ -370,11 +370,18 @@ def query_financial_quarter(
         if session_pool.is_transient_session_error(code or "", message):
             session_pool.invalidate_persistent_session()
         return failed_response(f"QUERY_FAILED: {code} {message}")
-    fields = tuple(result.fields)
+    returned_fields = getattr(result, "fields", None)
+    if not isinstance(returned_fields, (list, tuple)) or not all(
+        isinstance(field, str) and field for field in returned_fields
+    ):
+        return failed_response("RESPONSE_KEY_OR_FIELDS_INVALID")
+    fields = tuple(returned_fields)
     # 固定 SDK 的季频首请求回包包含当前页数据和请求键。空页或单行
     # 远小于 SDK 的分页阈值；两行即已违反一季一键，不读取后续页。
     if (
-        normalize_baostock_symbol(result.code) != symbol
+        getattr(result, "method", None) != method
+        or str(getattr(result, "cur_page_num", None)) != "1"
+        or normalize_baostock_symbol(getattr(result, "code", None)) != symbol
         or str(result.year) != str(report_end.year)
         or str(result.quarter) != str(report_end.month // 3)
         or not isinstance(result.data, list)
@@ -382,7 +389,13 @@ def query_financial_quarter(
         or len(fields) != len(set(fields))
     ):
         return failed_response("RESPONSE_KEY_OR_FIELDS_INVALID")
+    if not {"code", "statDate", "pubDate"}.issubset(fields) or not set(
+        metric_fields
+    ).intersection(fields):
+        return failed_response("RESPONSE_KEY_OR_FIELDS_INVALID")
     if not result.data:
+        if not set(metric_fields).issubset(fields):
+            return failed_response("EMPTY_RESPONSE_FIELDS_INCOMPLETE")
         return BaoStockQuarterResponse("EMPTY", captured_at, fields=fields)
     (raw_row,) = result.data
     if (

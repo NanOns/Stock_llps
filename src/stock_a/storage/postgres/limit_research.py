@@ -3610,7 +3610,7 @@ def read_limit_history(
         """,
         "financial": """
             LEFT JOIN LATERAL (
-                SELECT CASE WHEN f.change_kind IN ('TURN_PROFIT', 'TURN_LOSS', 'BREAK_EVEN')
+                SELECT CASE WHEN f.change_kind IN ('TURN_PROFIT', 'TURN_LOSS', 'BREAK_EVEN', 'FROM_BREAK_EVEN', 'TO_BREAK_EVEN', 'UNCHANGED_ZERO')
                             THEN f.change_kind
                             WHEN SIGN(f.current_value) = SIGN(f.prior_value)
                               AND f.current_value <> 0 THEN 'NO_SIGN_TRANSITION' END AS change_kind
@@ -3628,12 +3628,14 @@ def read_limit_history(
                       SELECT 1 FROM stock.fund_profit_quarter p
                       WHERE p.source_symbol = f.source_symbol AND p.listing_start = f.listing_start
                         AND p.report_end = f.report_end
-                        AND p.value_available_at <= (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
+                        AND COALESCE(p.first_observed_at, p.value_available_at)
+                              <= (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
                         AND NOT EXISTS (
                             SELECT 1 FROM stock.fund_profit_quarter newer
                             WHERE newer.source_symbol = p.source_symbol AND newer.listing_start = p.listing_start
                               AND newer.report_end > p.report_end AND newer.report_end <= e.t0_session
-                              AND newer.value_available_at <= (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
+                              AND COALESCE(newer.first_observed_at, newer.value_available_at)
+                                  <= (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
                         )
                   )
                 ORDER BY f.report_end DESC LIMIT 1

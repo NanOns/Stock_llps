@@ -625,6 +625,16 @@ export function mount(root, context = {}) {
             summary: "T0 收盘前可得的基本面",
             rows: [
               ["可用截止", financial.cutoff],
+              ["历史限制", financial.historical_limitation],
+              ...[
+                ["滚动市盈率", "pe_ttm"],
+                ["市净率", "pb_mrq"],
+                ["滚动市销率", "ps_ttm"],
+                ["现金净增加额市现率", "pcf_ncf_ttm"],
+              ].map(([label, metric]) => [
+                `${label}（倍）`,
+                financial.valuation.current?.[metric],
+              ]),
               ...Object.entries(financial.reports).map(([family, reports]) => [
                 families[family],
                 reports.length
@@ -634,6 +644,29 @@ export function mount(root, context = {}) {
             ],
           }),
         );
+        for (const item of financial.changes || []) {
+          details.append(
+            createEvidenceBlock({
+              summary: `${families[item.family]} · ${statusLabel(item.change_kind)}`,
+              rows: [
+                ["报告期", item.report_end],
+                ["指标", item.metric_code],
+                ["比较类型", statusLabel(item.comparison_kind)],
+                ["比较基期", item.prior_report_end],
+                ["差值", item.delta_value],
+                [
+                  "差值单位",
+                  {
+                    SOURCE_NATIVE: "原生单位待核",
+                    PERCENTAGE_POINTS: "百分点",
+                  }[item.delta_unit] || item.delta_unit,
+                ],
+                ["可用时钟", item.available_at],
+                ["口径限制", item.reason],
+              ],
+            }),
+          );
+        }
       }
       if (pre?.facts) {
         details.append(
@@ -1100,7 +1133,10 @@ export function mount(root, context = {}) {
               TURN_PROFIT: "扭亏",
               TURN_LOSS: "转亏",
               BREAK_EVEN: "涉及盈亏平衡",
-              NO_SIGN_TRANSITION: "同期原生利润未发生符号切换",
+              NO_SIGN_TRANSITION: "同期可比利润未发生符号切换",
+              FROM_BREAK_EVEN: "从盈亏平衡转变",
+              TO_BREAK_EVEN: "转为盈亏平衡",
+              UNCHANGED_ZERO: "同期利润均为零",
               DEFENSIVE: "防御",
               EXPANSIVE: "扩张",
               IMPROVING: "改善",

@@ -27,8 +27,12 @@ def compare_reports(
     difference = current - previous
     transition = None
     if profit:
-        if current == 0 or previous == 0:
-            transition = "BREAK_EVEN"
+        if current == 0 and previous == 0:
+            transition = "UNCHANGED_ZERO"
+        elif previous == 0:
+            transition = "FROM_BREAK_EVEN"
+        elif current == 0:
+            transition = "TO_BREAK_EVEN"
         elif previous < 0 < current:
             transition = "TURN_PROFIT"
         elif current < 0 < previous:

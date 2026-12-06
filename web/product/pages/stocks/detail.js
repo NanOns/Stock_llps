@@ -1456,6 +1456,7 @@ export function mountStockDetailView(
               ["观察日", result.as_of],
               ["研究截止时钟", result.cutoff],
               ["数据状态", statusLabel(result.quality)],
+              ["历史限制", result.historical_limitation],
               [
                 "估值样本上市段",
                 result.listing_start || "缺少可证上市段，历史分位暂不可算",
@@ -1464,7 +1465,7 @@ export function mountStockDetailView(
                 ["pe_ttm", "滚动市盈率"],
                 ["pb_mrq", "市净率"],
                 ["ps_ttm", "滚动市销率"],
-                ["pcf_ncf_ttm", "滚动市现率"],
+                ["pcf_ncf_ttm", "滚动市现率（现金净增加额）"],
               ].flatMap(([key, label]) => {
                 const rank = result.valuation.ranks[key];
                 return [
@@ -1512,14 +1513,20 @@ export function mountStockDetailView(
                     labels[item.change_kind] ||
                     "来源指标",
                 ],
-                ["原生值", item.current_value],
-                ["同期基期", item.prior_report_end],
-                ["基期原生值", item.prior_value],
-                ["原生差值", item.delta_value],
+                ["当前值", item.current_value],
+                ["比较基期", item.prior_report_end],
+                ["基期值", item.prior_value],
+                ["比较类型", statusLabel(item.comparison_kind)],
+                ["差值", item.delta_value],
                 [
-                  "原生值变动率（口径待核）",
-                  formatPercent(item.native_relative_change),
+                  "差值单位",
+                  {
+                    SOURCE_NATIVE: "原生单位待核",
+                    PERCENTAGE_POINTS: "百分点",
+                  }[item.delta_unit] || item.delta_unit,
                 ],
+                ,
+                ["相对变动率", formatPercent(item.native_relative_change)],
                 ["口径限制", item.reason],
               ],
             }),
@@ -1533,6 +1540,7 @@ export function mountStockDetailView(
           captured_at: "采集时钟",
           value_available_at: "可用时钟",
           quality: "数据质量",
+          first_observed_at: "报告首次观察时钟",
         };
         for (const [family, reports] of Object.entries(result.reports)) {
           if (!reports.length) {
@@ -1550,16 +1558,23 @@ export function mountStockDetailView(
                 summary: `${families[family]} · ${report.report_end}`,
                 rows: [
                   ...Object.entries(report)
-                    .filter(([key]) => key !== "field_issues")
-                    .map(([key, value]) => [
-                      metadata[key] ||
-                        `${metricLabels[key] || "来源指标"}（原生口径）`,
-                      value,
-                    ]),
+                    .filter(([key]) => key in metadata || key in metricLabels)
+                    .flatMap(([key, value]) => {
+                      if (key in metadata) return [[metadata[key], value]];
+                      const label = metricLabels[key];
+                      const contract = result.field_contracts?.[family]?.[key];
+                      return [
+                        [
+                          `${label}（${contract?.source_field || key} · 原生）`,
+                          value,
+                        ],
+                        [`${label}可得时钟`, report.field_availability?.[key]],
+                        [`${label}口径限制`, contract?.reason],
+                      ];
+                    }),
                   ...Object.entries(report.field_issues || {}).map(
                     ([key, issue]) => [
-                      metricLabels[key] ||
-                        (key === "pubDate" ? "披露日" : "来源字段"),
+                      key === "pubDate" ? "披露日" : key,
                       statusLabel(issue),
                     ],
                   ),
@@ -1578,7 +1593,7 @@ export function mountStockDetailView(
                   ["市盈率", item.pe_ttm],
                   ["市净率", item.pb_mrq],
                   ["市销率", item.ps_ttm],
-                  ["市现率", item.pcf_ncf_ttm],
+                  ["现金净增加额市现率", item.pcf_ncf_ttm],
                 ]
                   .map(([label, value]) => `${label} ${value ?? "缺证"}`)
                   .join(" · "),

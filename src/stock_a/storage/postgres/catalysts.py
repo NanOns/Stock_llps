@@ -765,7 +765,7 @@ def read_catalyst_stock(
             """
             SELECT family, report_end, available_at, metric_code, comparison_kind,
                    change_kind, prior_report_end, prior_value, current_value,
-                   delta_value, native_relative_change, quality, reason
+                   delta_value, native_relative_change, delta_unit, quality, reason
             FROM stock.fund_change_fact
             WHERE source_symbol = %s AND listing_start = %s AND available_at < %s
             ORDER BY available_at DESC, report_end DESC, family, metric_code, comparison_kind
@@ -1068,7 +1068,13 @@ def read_financial_event_candidates(
             f"""
             SELECT f.* FROM stock.fund_change_fact f
             WHERE f.report_end <= %s AND f.available_at < %s
-              AND f.quality <> 'NATIVE_UNIT_UNVERIFIED'
+              AND (
+                  (f.comparison_kind = 'REPORT' AND f.quality = 'NON_PIT'
+                    AND f.change_kind IN ('DISCLOSED', 'REVISED'))
+                  OR (f.comparison_kind IN ('YOY', 'PRIOR_COMPARABLE') AND f.quality = 'OBSERVED'
+                    AND f.delta_unit IS NOT NULL AND f.prior_value IS NOT NULL AND f.current_value IS NOT NULL
+                    AND f.delta_value IS NOT NULL AND f.delta_value <> 0)
+              )
               AND NOT COALESCE((
                   SELECT r.review_status IN ('REVIEWED', 'NO_FINDING')
                          AND r.analysis_cutoff >= f.available_at

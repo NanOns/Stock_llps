@@ -318,14 +318,14 @@ def refresh_due_quarters(
         ] or datetime.min.replace(tzinfo=timezone.utc)
 
     # 未尝试键先获得机会，同优先级保持候选报告期顺序。
-    planned = nsmallest(request_limit, pending, key=prior_check)
-    if not planned:
+    shortlist = nsmallest(2 * request_limit, pending, key=prior_check)
+    if not shortlist:
         return {"status": "NO_CHANGE", "pending": 0}
 
     latest_period = max((item[2] for item in candidates), default=None)
     cached = {}
     requests = []
-    for item in planned:
+    for item in shortlist:
         symbol, listing_start, report_end, family = item
         path = baostock_quarter_cache_path(
             config,
@@ -362,7 +362,10 @@ def refresh_due_quarters(
                     continue
             except (ValueError, TypeError, KeyError):
                 pass
-        requests.append(item)
+        if len(requests) < request_limit:
+            requests.append(item)
+    selected = cached.keys() | set(requests)
+    planned = [item for item in shortlist if item in selected]
 
     def collect(request_sdk_call: Callable[..., Any] | None) -> dict[str, Any]:
         counts = {"FOUND": 0, "EMPTY": 0, "FAILED": 0}
@@ -403,23 +406,16 @@ def refresh_due_quarters(
                         )
                 elif response.status == "FAILED":
                     network_failures += 1
-            check_days = (
-                active_check_days
-                if report_end == latest_period
-                and (
-                    response.status == "EMPTY"
-                    or (
-                        response.observation is not None
-                        and any(
-                            issue in {"MISSING_FIELD", "BAD_VALUE"}
-                            for issue in response.observation.field_issues.values()
-                        )
-                    )
-                )
-                else regular_check_days
-                if response.status in {"FOUND", "EMPTY"}
-                else 1
+            recoverable_gap = response.observation is not None and any(
+                issue in {"MISSING_FIELD", "BAD_VALUE"}
+                for issue in response.observation.field_issues.values()
             )
+            if response.status == "FAILED":
+                check_days = 1
+            elif report_end == latest_period or recoverable_gap:
+                check_days = active_check_days
+            else:
+                check_days = regular_check_days
             if request_sdk_call is not None:
                 request_sdk_call._verify_lock_alive()
             with _transaction(config, write=True) as (_, cursor, _):
@@ -460,6 +456,7 @@ def refresh_due_quarters(
             "counts": counts,
             "pending": remaining,
             "failed_calls": network_failures,
+            "planned_network_keys": len(requests),
             "cache_hits": len(cached),
             "verified_checks": len(expected_checks),
             "verified_changes": verified_changes,
