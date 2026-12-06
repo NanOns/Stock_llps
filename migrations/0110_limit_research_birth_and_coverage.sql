@@ -22,8 +22,8 @@ CREATE TABLE stock.limit_research_coverage_day (
     close_limit_up integer CHECK (close_limit_up >= 0),
     close_not_limit_up integer CHECK (close_not_limit_up >= 0),
     touched_not_closed integer CHECK (touched_not_closed >= 0),
-    confirmed_outside_roster integer NOT NULL CHECK (confirmed_outside_roster >= 0),
-    confirmed_total integer NOT NULL CHECK (confirmed_total = COALESCE(close_limit_up, 0) + confirmed_outside_roster),
+    confirmed_outside_roster integer CHECK (confirmed_outside_roster >= 0),
+    confirmed_total integer NOT NULL CHECK (confirmed_total >= 0),
     computed_at timestamptz NOT NULL,
     needs_refresh boolean NOT NULL DEFAULT FALSE,
     CHECK ((target_board IS NULL) = (roster_total IS NULL)
@@ -41,6 +41,8 @@ CREATE TABLE stock.limit_research_coverage_day (
        AND (close_not_limit_up IS NULL) = (roster_total IS NULL)
        AND (touched_not_closed IS NULL) = (roster_total IS NULL)),
     CHECK ((roster_total IS NULL) = (directory_status = 'NOT_COMPUTED')),
+    CHECK ((confirmed_outside_roster IS NULL) = (roster_total IS NULL)),
+    CHECK (roster_total IS NULL OR confirmed_total = close_limit_up + confirmed_outside_roster),
     CHECK (assessment_status <> 'COMPLETE' OR
         (directory_status = 'RECONCILED'
          AND unknown_eligibility + unknown_st + missing_raw_or_limit + unknown_limit = 0)),
@@ -72,7 +74,7 @@ COMMENT ON COLUMN stock.limit_research_coverage_day.assessable IS '已得出收�
 COMMENT ON COLUMN stock.limit_research_coverage_day.close_limit_up IS '已确认收盘涨停数，无法枚举名录为NULL';
 COMMENT ON COLUMN stock.limit_research_coverage_day.close_not_limit_up IS '已确认收盘非涨停数，无法枚举名录为NULL';
 COMMENT ON COLUMN stock.limit_research_coverage_day.touched_not_closed IS '非涨停集合内触板未封数，无法枚举名录为NULL';
-COMMENT ON COLUMN stock.limit_research_coverage_day.confirmed_outside_roster IS '名录外由独立证据确认的T0数';
+COMMENT ON COLUMN stock.limit_research_coverage_day.confirmed_outside_roster IS '名录外由独立证据确认的T0数；名录不可枚举时为空';
 COMMENT ON COLUMN stock.limit_research_coverage_day.confirmed_total IS '名录内外去重确认的T0总数';
 COMMENT ON COLUMN stock.limit_research_coverage_day.computed_at IS '此次覆盖离线生产时间';
 COMMENT ON COLUMN stock.limit_research_coverage_day.needs_refresh IS '已发生关联输入更正，真的时候必须重新判定再读取';
@@ -117,7 +119,7 @@ CREATE TABLE stock.limit_research_event (
     source_symbol text NOT NULL,
     t0_session date NOT NULL REFERENCES stock.limit_research_coverage_day(trade_date),
     board_at_t0 text NOT NULL CHECK (board_at_t0 IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')),
-    outside_roster boolean NOT NULL,
+    outside_roster boolean,
     currently_confirmed boolean NOT NULL,
     withdrawn boolean NOT NULL DEFAULT FALSE CHECK (NOT withdrawn OR NOT currently_confirmed),
     raw_source_capture_id bigint NOT NULL REFERENCES stock.source_captures(capture_id),
@@ -160,7 +162,7 @@ COMMENT ON COLUMN stock.limit_research_event.limit_event_id IS '稳定内部数�
 COMMENT ON COLUMN stock.limit_research_event.source_symbol IS '已证当日 BaoStock 来源代码';
 COMMENT ON COLUMN stock.limit_research_event.t0_session IS '样本出生官方交易日';
 COMMENT ON COLUMN stock.limit_research_event.board_at_t0 IS '出生时的目标板别';
-COMMENT ON COLUMN stock.limit_research_event.outside_roster IS '真表示用独立当日证据确证的名录外样本';
+COMMENT ON COLUMN stock.limit_research_event.outside_roster IS '真表示名录外独立确证，假表示名录内，名录不可枚举时为空';
 COMMENT ON COLUMN stock.limit_research_event.currently_confirmed IS '本次重核仍能确认该样本，假表示当前缺证但保留此前记录';
 COMMENT ON COLUMN stock.limit_research_event.withdrawn IS '已有合法证据推翻出生资格或涨停判定；与暂时缺证分开';
 COMMENT ON COLUMN stock.limit_research_event.raw_source_capture_id IS '出生原始未复权证据捕获';

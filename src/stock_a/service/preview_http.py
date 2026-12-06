@@ -5228,6 +5228,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 result = read_limit_birth_day(
                     self.preview_server.state.config,
                     session=target,
+                    cutoff=self.preview_server.state.research_cutoff,
                     research_date=research_date,
                     board=board,
                     symbol=symbol,
@@ -5304,6 +5305,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         self.preview_server.state.config,
                         session=target,
                         sessions=sessions,
+                        cutoff=self.preview_server.state.research_cutoff,
                     )
                 self._send_json(200, {"ok": True, **coverage})
                 return
@@ -7040,6 +7042,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             board_limit_coverage = read_board_limit_feedback_in_cursor(
                                 shared_cur,
                                 session=trade_d,
+                                cutoff=self.preview_server.state.research_cutoff,
                                 snapshot_id=bound_snap_id,
                                 board_kind=b_kind,
                                 board_native_id=board_id_filter,

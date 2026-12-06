@@ -228,7 +228,12 @@ export function mount(root, context = {}) {
               ["已评估", formatInt(coverage.assessable)],
               ["确认非涨停", formatInt(coverage.close_not_limit_up)],
               ["触板未封", formatInt(coverage.touched_not_closed)],
-              ["名录外独立确证", formatInt(coverage.confirmed_outside_roster)],
+              [
+                "名录外独立确证",
+                coverage.confirmed_outside_roster == null
+                  ? "未知（名录不可枚举）"
+                  : formatInt(coverage.confirmed_outside_roster),
+              ],
               ["确认涨停合计", formatInt(coverage.confirmed_total)],
               ...result.boards.map((item) => [
                 BOARDS[item.board],

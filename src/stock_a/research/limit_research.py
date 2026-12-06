@@ -276,8 +276,8 @@ class LimitDayCoverage:
     assessment_status: str
     roster_counts: dict[str, int] | None
     board_counts: dict[str, dict[str, int]] | None
-    roster_confirmed: frozenset[str]
-    extra_confirmed: frozenset[str]
+    confirmed: frozenset[str]
+    extra_confirmed: frozenset[str] | None
 
 
 def _classify(evidence: LimitDayEvidence | None) -> str:
@@ -398,9 +398,7 @@ def classify_limit_day(
             if roster_reconciled
             else "PARTIAL"
         ),
-        assessment_status=("PARTIAL" if additional else "NOT_COMPUTED")
-        if roster is None
-        else (
+        assessment_status=(
             "COMPLETE"
             if roster_reconciled and not any(total[key] for key in _UNCERTAIN_LEAVES)
             else "PARTIAL"
@@ -411,6 +409,6 @@ def classify_limit_day(
             if roster is not None
             else None
         ),
-        roster_confirmed=frozenset(confirmed),
-        extra_confirmed=additional,
+        confirmed=frozenset(confirmed) | additional,
+        extra_confirmed=additional if roster is not None else None,
     )

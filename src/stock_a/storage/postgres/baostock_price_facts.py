@@ -158,6 +158,14 @@ _PRICE_BUSINESS_COLUMNS = tuple(
 _PRICE_RAW_BUSINESS_COLUMNS = tuple(
     column for column in _PRICE_BUSINESS_COLUMNS if not column.startswith("qfq_")
 )
+_LIMIT_BIRTH_RAW_COLUMNS = (
+    "board",
+    "raw_source_capture_id",
+    "raw_close",
+    "raw_close_quality",
+    "raw_is_st_value",
+    "raw_is_st_quality",
+)
 _RAW_PRICE_COLUMNS = (
     "raw_open",
     "raw_high",
@@ -2359,7 +2367,7 @@ def persist_baostock_price_batch(
         raw_business_changed_by_session: dict[date, int] = {}
         business_changed_symbols: set[str] = set()
         revised_keys: list[tuple[str, date]] = []
-        revised_raw_keys: list[tuple[str, date]] = []
+        revised_birth_raw_keys: list[tuple[str, date]] = []
         price_rows_inserted_by_session: dict[date, int] = {}
         price_rows_updated_business_by_session: dict[date, int] = {}
         for key, record in record_by_key.items():
@@ -2456,8 +2464,12 @@ def persist_baostock_price_batch(
                 )
                 business_changed_symbols.add(source_symbol)
                 revised_keys.append((source_symbol, session))
+                if existing is None or any(
+                    not _same_row_value(existing.get(name), merged.get(name))
+                    for name in _LIMIT_BIRTH_RAW_COLUMNS
+                ):
+                    revised_birth_raw_keys.append((source_symbol, session))
                 if _price_row_raw_changed(existing, merged):
-                    revised_raw_keys.append((source_symbol, session))
                     raw_business_changed_by_session[session] = (
                         raw_business_changed_by_session.get(session, 0) + 1
                     )
@@ -2684,7 +2696,7 @@ def persist_baostock_price_batch(
             from .limit_research import invalidate_limit_price_revisions
 
             invalidate_limit_price_revisions(
-                cursor, changed=revised_keys, raw_changed=revised_raw_keys
+                cursor, changed=revised_keys, raw_changed=revised_birth_raw_keys
             )
         if on_persisted_in_tx is not None:
             extra = on_persisted_in_tx(cursor, result)

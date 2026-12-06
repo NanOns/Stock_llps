@@ -394,10 +394,12 @@ export function renderLimitProduction(limit) {
       ["T0 发现状态", statusLabel(limit.birth_status)],
       ["已确认 T0", formatInt(limit.confirmed_t0)],
       ["观察状态", statusLabel(limit.tracking_status)],
+      ["覆盖完整的观察会话", formatInt(limit.observed_sessions)],
       [
         "活动证券 / 身份未决样本",
         `${formatInt(limit.active_stocks)} / ${formatInt(limit.unresolved_events)}`,
       ],
+      ["期限状态", statusLabel(limit.outcome_status)],
       ...limit.outcomes.map((term) => [
         `T+${term.horizon} · ${term.birth_session}`,
         `${statusLabel(term.status)} · 已生成 ${formatInt(term.generated)} / 确认到期 ${formatInt(term.confirmed_due)} · 指标待补 ${formatInt(term.pending_refresh)}`,

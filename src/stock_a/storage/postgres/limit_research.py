@@ -245,32 +245,50 @@ def invalidate_limit_price_revisions(
         params,
     )
     if raw_changed:
+        raw_days = sorted({day for _, day in raw_changed})
         cursor.execute(
-            "UPDATE stock.limit_research_coverage_day SET needs_refresh = TRUE WHERE trade_date = ANY(%s::date[])",
-            (sorted({day for _, day in raw_changed}),),
+            """
+            WITH affected AS (
+                UPDATE stock.limit_research_coverage_day SET needs_refresh = TRUE
+                WHERE trade_date = ANY(%s::date[])
+                RETURNING trade_date
+            )
+            UPDATE stock.limit_tracking_day t SET needs_refresh = TRUE
+            WHERE EXISTS (
+                SELECT 1 FROM affected d WHERE d.trade_date BETWEEN t.window_start AND t.trade_date
+            )
+            """,
+            (raw_days,),
         )
 
 
 _BIRTH_COVERAGE_KEYS_COMPLETE = """
-    d.confirmed_total = (
+    d.assessment_status <> 'NOT_COMPUTED'
+    AND d.confirmed_total = (
         SELECT COUNT(*) FROM stock.limit_research_event e
         WHERE e.t0_session = d.trade_date AND e.currently_confirmed
     )
-    AND d.confirmed_outside_roster = (
+    AND d.confirmed_outside_roster IS NOT DISTINCT FROM CASE WHEN d.roster_total IS NOT NULL THEN (
         SELECT COUNT(*) FROM stock.limit_research_event e
         WHERE e.t0_session = d.trade_date AND e.currently_confirmed AND e.outside_roster
-    )
-    AND NOT EXISTS (
-        SELECT 1 FROM stock.source_price_limit_day_facts l
+    ) END
+    AND EXISTS (
+        WITH legal_cutoff AS (SELECT %s::date AS day), eligible AS (
+        SELECT l.source_symbol, l.source_capture_id, l.upper_limit, raw.raw_close,
+               basic.ipo_date, COALESCE(member.board, basic.board) AS board,
+               CASE WHEN d.roster_total IS NOT NULL THEN member.source_symbol IS NULL END AS outside_roster
+        FROM stock.source_price_limit_day_facts l
+        CROSS JOIN legal_cutoff cutoff
         JOIN stock.source_raw_daily raw ON raw.session_date = l.target_session
           AND raw.source_symbol = l.source_symbol AND raw.raw_source_capture_id = l.source_capture_id
         JOIN stock.source_baostock_stock_basic basic ON basic.source_symbol = l.source_symbol
           AND basic.source_capture_id = d.stock_basic_capture_id
         JOIN stock.source_captures basic_capture ON basic_capture.capture_id = basic.source_capture_id
           AND basic_capture.provider = 'BAOSTOCK'
+          AND basic_capture.range_end_session <= cutoff.day
         JOIN stock.source_captures raw_capture ON raw_capture.capture_id = raw.raw_source_capture_id
           AND raw_capture.provider = 'BAOSTOCK'
-          AND raw_capture.range_end_session <= basic_capture.range_end_session
+          AND raw_capture.range_end_session <= cutoff.day
         LEFT JOIN stock.source_baostock_session_directory member
           ON member.session_date = d.trade_date AND member.source_symbol = l.source_symbol
          AND member.source_capture_id = d.directory_capture_id
@@ -279,34 +297,28 @@ _BIRTH_COVERAGE_KEYS_COMPLETE = """
           AND raw.raw_close_quality = 'OBSERVED' AND raw.raw_close > 0
           AND raw.raw_is_st_quality = 'OBSERVED' AND raw.raw_is_st_value = '0'
           AND basic.field_quality = 'OBSERVED' AND basic.security_type = 'STOCK'
-          AND basic.market IN ('SH', 'SZ') AND basic.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
+          AND basic.market IN ('SH', 'SZ') AND LEFT(l.source_symbol, 3) <> 'BJ.'
+          AND COALESCE(member.board, basic.board) IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
           AND basic.ipo_date <= d.trade_date AND (basic.out_date IS NULL OR basic.out_date > d.trade_date)
-          AND (member.board IS NULL OR member.board = basic.board)
-          AND (raw.board IS NULL OR raw.board = basic.board)
+          AND (basic.board IS NULL OR basic.board = COALESCE(member.board, basic.board))
+          AND (raw.board IS NULL OR raw.board = COALESCE(member.board, basic.board))
+        ), stored AS (
+            SELECT e.* FROM stock.limit_research_event e
+            WHERE e.t0_session = d.trade_date AND e.currently_confirmed
+        )
+        SELECT 1 FROM legal_cutoff cutoff
+        WHERE d.trade_date <= cutoff.day
           AND NOT EXISTS (
-              SELECT 1 FROM stock.limit_research_event e
-              WHERE e.t0_session = d.trade_date AND e.source_symbol = l.source_symbol
-                AND e.currently_confirmed
+              SELECT 1 FROM stock.source_captures c
+              WHERE c.capture_id IN (d.directory_capture_id, d.stock_basic_capture_id)
+                AND (c.provider = 'BAOSTOCK' AND c.range_end_session <= cutoff.day) IS NOT TRUE
           )
-    )
-    AND NOT EXISTS (
-        SELECT 1 FROM stock.limit_research_event e
-        WHERE e.t0_session = d.trade_date AND e.currently_confirmed
-          AND (
-              e.outside_roster = EXISTS (
-                  SELECT 1 FROM stock.source_baostock_session_directory r
-                  WHERE r.session_date = d.trade_date AND r.source_symbol = e.source_symbol
-                    AND d.roster_total IS NOT NULL
-              )
-              OR NOT EXISTS (
-                  SELECT 1 FROM stock.source_price_limit_day_facts l
-                  JOIN stock.source_raw_daily r ON r.session_date = l.target_session
-                    AND r.source_symbol = l.source_symbol AND r.raw_source_capture_id = l.source_capture_id
-                  WHERE l.target_session = d.trade_date AND l.source_symbol = e.source_symbol
-                    AND l.limit_status = 'ASSESSABLE' AND l.close_limit_up = 'TRUE'
-                    AND l.upper_limit = e.raw_limit_price AND r.raw_close = e.raw_t0_close
-                    AND r.raw_is_st_quality = 'OBSERVED' AND r.raw_is_st_value = '0'
-              )
+          AND NOT EXISTS (
+              SELECT 1 FROM eligible l FULL JOIN stored e USING (source_symbol)
+              WHERE l.source_symbol IS NULL OR e.source_symbol IS NULL
+                 OR ROW(l.outside_roster, l.board, l.ipo_date, l.source_capture_id, l.upper_limit, l.raw_close)
+                    IS DISTINCT FROM ROW(e.outside_roster, e.board_at_t0, e.listing_start,
+                                        e.raw_source_capture_id, e.raw_limit_price, e.raw_t0_close)
           )
     )
     AND (
@@ -331,11 +343,60 @@ _BIRTH_COVERAGE_KEYS_COMPLETE = """
     )
 """
 
+_TRACKING_KEYS_COMPLETE = """
+    NOT t.needs_refresh
+    AND t.observed_sessions = (
+        SELECT COUNT(*) FROM stock.limit_research_coverage_day c
+        WHERE c.trade_date BETWEEN t.window_start AND t.trade_date
+          AND c.assessment_status = 'COMPLETE'
+    )
+    AND NOT EXISTS (
+        WITH members AS (
+            SELECT m.* FROM stock.limit_event_observation m WHERE m.trade_date = t.trade_date
+        ), births AS (
+            SELECT e.limit_event_id FROM stock.limit_research_event e
+            WHERE e.currently_confirmed AND e.t0_session BETWEEN t.window_start AND t.trade_date
+        ), expected_stocks AS (
+            SELECT current_symbol,
+                   (ARRAY_AGG(limit_event_id ORDER BY age, limit_event_id DESC))[1] AS latest_id,
+                   COUNT(*) AS member_count
+            FROM members WHERE current_symbol IS NOT NULL GROUP BY current_symbol
+        ), stored_stocks AS (
+            SELECT source_symbol, latest_t0_event_id, active_event_count
+            FROM stock.limit_stock_day WHERE trade_date = t.trade_date
+        )
+        SELECT 1 FROM births b FULL JOIN members m USING (limit_event_id)
+        WHERE b.limit_event_id IS NULL OR m.limit_event_id IS NULL
+        UNION ALL
+        SELECT 1 FROM expected_stocks e FULL JOIN stored_stocks s ON e.current_symbol = s.source_symbol
+        WHERE e.latest_id IS DISTINCT FROM s.latest_t0_event_id
+           OR e.member_count IS DISTINCT FROM s.active_event_count
+        UNION ALL
+        SELECT 1 WHERE t.active_stock_count <> (SELECT COUNT(*) FROM expected_stocks)
+           OR t.unresolved_event_count <> (SELECT COUNT(*) FROM members WHERE current_symbol IS NULL)
+    )
+"""
+
+_TRACKING_BIRTHS_CURRENT = """
+    NOT EXISTS (
+        SELECT 1 FROM stock.limit_research_coverage_day c
+        WHERE c.trade_date BETWEEN t.window_start AND t.trade_date AND c.needs_refresh
+    )
+"""
+
+_OUTCOME_PENDING = """
+    o.invalidated_at IS NOT NULL OR 'NOT_COMPUTED' IN (
+        o.endpoint_quality, o.mfe_quality, o.mae_quality, o.mdd_quality,
+        o.peak_age_quality, o.relimit_quality, o.market_quality, o.sector_quality
+    )
+"""
+
 
 def read_board_limit_feedback_in_cursor(
     cursor: Any,
     *,
     session: date,
+    cutoff: date,
     snapshot_id: int,
     board_kind: str,
     board_native_id: str,
@@ -356,7 +417,7 @@ def read_board_limit_feedback_in_cursor(
         WHERE d.trade_date = %s AND NOT d.needs_refresh AND ({_BIRTH_COVERAGE_KEYS_COMPLETE})
         GROUP BY d.assessment_status
         """,
-        (list(page_symbols), snapshot_id, board_kind, board_native_id, session),
+        (list(page_symbols), snapshot_id, board_kind, board_native_id, session, cutoff),
     )
     return cursor.fetchone()
 
@@ -365,6 +426,7 @@ def read_limit_refresh_days(
     config: Mapping[str, Any],
     *,
     through: date,
+    cutoff: date,
     candidates: Sequence[date],
     sessions: Sequence[date],
     repair_scope: Sequence[date] | None = None,
@@ -387,57 +449,24 @@ def read_limit_refresh_days(
             SELECT wanted.day
             FROM unnest(%s::date[]) AS wanted(day)
             LEFT JOIN stock.limit_research_coverage_day d ON d.trade_date = wanted.day
-            WHERE d.trade_date IS NULL OR NOT ({_BIRTH_COVERAGE_KEYS_COMPLETE})
+            WHERE d.trade_date IS NULL OR d.needs_refresh OR NOT ({_BIRTH_COVERAGE_KEYS_COMPLETE})
             """,
-            (through, restricted, restricted, restricted, list(candidates)),
+            (through, restricted, restricted, restricted, list(candidates), cutoff),
         )
         births = {row[0] for row in cursor.fetchall()}
         cursor.execute(
-            """
-            SELECT d.trade_date FROM stock.limit_tracking_day d
-            WHERE d.needs_refresh AND d.trade_date <= %s
+            f"""
+            SELECT t.trade_date FROM stock.limit_tracking_day t
+            WHERE t.needs_refresh AND t.trade_date <= %s
               AND (%s::date[] IS NULL OR EXISTS (
                     SELECT 1 FROM unnest(%s::date[]) AS changed(day)
-                    WHERE changed.day BETWEEN d.window_start AND d.trade_date
+                    WHERE changed.day BETWEEN t.window_start AND t.trade_date
               ))
             UNION
             SELECT wanted.day
             FROM unnest(%s::date[]) AS wanted(day)
-            LEFT JOIN stock.limit_tracking_day d ON d.trade_date = wanted.day
-            WHERE d.trade_date IS NULL
-              OR EXISTS (
-                  SELECT 1
-                  FROM stock.limit_research_event e
-                  WHERE e.currently_confirmed AND e.t0_session BETWEEN d.window_start AND d.trade_date
-                    AND NOT EXISTS (
-                        SELECT 1 FROM stock.limit_event_observation m
-                        WHERE m.trade_date = d.trade_date AND m.limit_event_id = e.limit_event_id
-                    )
-              )
-              OR EXISTS (
-                  SELECT 1
-                  FROM (
-                      SELECT m.current_symbol,
-                             (ARRAY_AGG(m.limit_event_id ORDER BY m.age, m.limit_event_id DESC))[1] AS latest_id,
-                             COUNT(*) AS member_count
-                      FROM stock.limit_event_observation m
-                      WHERE m.trade_date = d.trade_date AND m.current_symbol IS NOT NULL
-                      GROUP BY m.current_symbol
-                  ) expected
-                  FULL JOIN (
-                      SELECT source_symbol, latest_t0_event_id, active_event_count
-                      FROM stock.limit_stock_day WHERE trade_date = d.trade_date
-                  ) actual ON actual.source_symbol = expected.current_symbol
-                  WHERE expected.latest_id IS DISTINCT FROM actual.latest_t0_event_id
-                     OR expected.member_count IS DISTINCT FROM actual.active_event_count
-              )
-              OR EXISTS (
-                  SELECT 1
-                  FROM stock.limit_event_observation m
-                  JOIN stock.limit_research_event e USING (limit_event_id)
-                  WHERE m.trade_date = d.trade_date
-                    AND (NOT e.currently_confirmed OR e.t0_session NOT BETWEEN d.window_start AND d.trade_date)
-              )
+            LEFT JOIN stock.limit_tracking_day t ON t.trade_date = wanted.day
+            WHERE t.trade_date IS NULL OR NOT ({_TRACKING_KEYS_COMPLETE})
             """,
             (through, restricted, restricted, list(candidates)),
         )
@@ -468,23 +497,20 @@ def read_limit_refresh_days(
         if expected:
             birth_days, horizons, due_days = map(list, zip(*expected, strict=True))
             cursor.execute(
-                """
+                f"""
                 SELECT DISTINCT k.due
                 FROM unnest(%s::date[], %s::smallint[], %s::date[]) AS k(birth, horizon, due)
                 JOIN stock.limit_research_event e
                   ON e.t0_session = k.birth AND e.currently_confirmed
-                JOIN stock.limit_research_coverage_day c
-                  ON c.trade_date = k.birth AND NOT c.needs_refresh
+                JOIN stock.limit_research_coverage_day d
+                  ON d.trade_date = k.birth AND NOT d.needs_refresh
                 LEFT JOIN stock.limit_research_outcome o
                   ON o.limit_event_id = e.limit_event_id AND o.horizon = k.horizon
                  AND o.due_session = k.due
-                WHERE o.limit_event_id IS NULL
-                   OR 'NOT_COMPUTED' IN (
-                       o.endpoint_quality, o.mfe_quality, o.mae_quality, o.mdd_quality,
-                       o.peak_age_quality, o.relimit_quality, o.market_quality, o.sector_quality
-                   )
+                WHERE (o.limit_event_id IS NULL OR ({_OUTCOME_PENDING}))
+                  AND ({_BIRTH_COVERAGE_KEYS_COMPLETE})
                 """,
-                (birth_days, horizons, due_days),
+                (birth_days, horizons, due_days, cutoff),
             )
             tracking.update(row[0] for row in cursor.fetchall())
     return births, tracking
@@ -523,7 +549,7 @@ def read_limit_birth_warmup_days(
             LEFT JOIN stock.limit_research_coverage_day d ON d.trade_date = wanted.day
             WHERE d.trade_date IS NULL OR d.needs_refresh OR NOT ({_BIRTH_COVERAGE_KEYS_COMPLETE})
             """,
-            (list(candidates), cutoff),
+            (list(candidates), cutoff, cutoff),
         )
         return dict(cursor.fetchall())
 
@@ -562,7 +588,7 @@ def _limit_birth_horizons(
 
 
 def read_limit_stage_coverage(
-    config: Mapping[str, Any], *, session: date, sessions: Sequence[date]
+    config: Mapping[str, Any], *, session: date, sessions: Sequence[date], cutoff: date
 ) -> dict[str, Any]:
     """按同一快照报告出生、观察及已到期短键的实际覆盖。"""
     birth_horizons = _limit_birth_horizons(sessions, (session,))[session]
@@ -572,18 +598,14 @@ def read_limit_stage_coverage(
             SELECT d.assessment_status,
                    d.needs_refresh OR NOT ({_BIRTH_COVERAGE_KEYS_COMPLETE}),
                    d.confirmed_total,
-                   t.needs_refresh OR t.active_stock_count <> (
-                       SELECT COUNT(*) FROM stock.limit_stock_day s WHERE s.trade_date = t.trade_date
-                   ) OR t.unresolved_event_count <> (
-                       SELECT COUNT(*) FROM stock.limit_event_observation m
-                       WHERE m.trade_date = t.trade_date AND m.current_symbol IS NULL
-                   ), t.active_stock_count, t.unresolved_event_count,
+                   NOT (({_TRACKING_KEYS_COMPLETE}) AND ({_TRACKING_BIRTHS_CURRENT})),
+                   t.active_stock_count, t.unresolved_event_count,
                    t.observed_sessions
             FROM (SELECT %s::date AS trade_date) wanted
             LEFT JOIN stock.limit_research_coverage_day d USING (trade_date)
             LEFT JOIN stock.limit_tracking_day t USING (trade_date)
             """,
-            (session,),
+            (cutoff, session),
         )
         (
             birth_status,
@@ -598,10 +620,8 @@ def read_limit_stage_coverage(
             f"""
             SELECT k.birth, k.horizon, c.assessment_status, c.needs_refresh,
                    COUNT(e.limit_event_id), COUNT(o.limit_event_id),
-                   COUNT(o.limit_event_id) FILTER (WHERE 'NOT_COMPUTED' IN (
-                       o.endpoint_quality, o.mfe_quality, o.mae_quality, o.mdd_quality,
-                       o.peak_age_quality, o.relimit_quality, o.market_quality, o.sector_quality
-                   ))
+                   COUNT(o.limit_event_id) FILTER (WHERE {_OUTCOME_PENDING}),
+                   COUNT(o.limit_event_id) FILTER (WHERE o.metric_issues IS NOT NULL)
             FROM unnest(%s::date[], %s::smallint[]) AS k(birth, horizon)
             LEFT JOIN LATERAL (
                 SELECT d.assessment_status, d.needs_refresh OR NOT ({_BIRTH_COVERAGE_KEYS_COMPLETE}) AS needs_refresh
@@ -613,7 +633,7 @@ def read_limit_stage_coverage(
             GROUP BY k.birth, k.horizon, c.assessment_status, c.needs_refresh
             ORDER BY k.horizon
             """,
-            (list(birth_horizons), list(birth_horizons.values()), session),
+            (list(birth_horizons), list(birth_horizons.values()), cutoff, session),
         )
         outcomes = [
             {
@@ -621,9 +641,12 @@ def read_limit_stage_coverage(
                 "horizon": horizon,
                 "status": (
                     "NOT_COMPUTED"
-                    if status is None or stale
+                    if status is None or stale or (expected and not generated)
                     else "COMPLETE"
-                    if status == "COMPLETE" and generated == expected and not pending
+                    if status == "COMPLETE"
+                    and generated == expected
+                    and not pending
+                    and not with_issues
                     else "PARTIAL"
                 ),
                 "confirmed_due": expected if status is not None and not stale else None,
@@ -632,22 +655,39 @@ def read_limit_stage_coverage(
                 if status is not None and not stale
                 else None,
             }
-            for birth, horizon, status, stale, expected, generated, pending in cursor.fetchall()
+            for birth, horizon, status, stale, expected, generated, pending, with_issues in cursor.fetchall()
         ]
+    outcome_ready = all(
+        term["status"] != "NOT_COMPUTED"
+        and term["generated"] == term["confirmed_due"]
+        and term["pending_refresh"] == 0
+        for term in outcomes
+    )
     return {
         "birth_status": birth_status
         if birth_status is not None and not birth_stale
         else "NOT_COMPUTED",
-        "confirmed_t0": confirmed if not birth_stale else None,
+        "confirmed_t0": confirmed if birth_stale is False else None,
         "tracking_status": (
             "NOT_COMPUTED"
-            if tracking_stale is None or tracking_stale
+            if tracking_stale is not False
             else "COMPLETE"
             if observed == ACTIVE_SESSION_COUNT + 1 and not unresolved
             else "PARTIAL"
         ),
+        "observed_sessions": observed if tracking_stale is False else None,
         "active_stocks": active if tracking_stale is False else None,
         "unresolved_events": unresolved if tracking_stale is False else None,
+        "outcome_ready": outcome_ready,
+        "outcome_status": (
+            "NOT_DUE"
+            if not outcomes
+            else "NOT_COMPUTED"
+            if all(term["status"] == "NOT_COMPUTED" for term in outcomes)
+            else "COMPLETE"
+            if all(term["status"] == "COMPLETE" for term in outcomes)
+            else "PARTIAL"
+        ),
         "outcomes": outcomes,
     }
 
@@ -1960,10 +2000,7 @@ def persist_limit_birth_from_source(
             roster_reconciled=directory_reconciled,
             evidence_by_symbol=evidence_by_symbol,
         )
-        births = {
-            symbol: birth_candidates[symbol]
-            for symbol in coverage.roster_confirmed | coverage.extra_confirmed
-        }
+        births = {symbol: birth_candidates[symbol] for symbol in coverage.confirmed}
         cursor.execute("SELECT CURRENT_TIMESTAMP")
         (computed_at,) = cursor.fetchone()
         replace_limit_birth_day(
@@ -2232,6 +2269,7 @@ def read_limit_birth_day(
     config: Mapping[str, Any],
     *,
     session: date,
+    cutoff: date,
     board: str | None,
     offset: int,
     limit: int,
@@ -2250,7 +2288,7 @@ def read_limit_birth_day(
             WHERE d.trade_date = %s AND NOT d.needs_refresh
               AND ({_BIRTH_COVERAGE_KEYS_COMPLETE})
             """,
-            (session,),
+            (session, cutoff),
         )
         row = cursor.fetchone()
         if row is None:
@@ -2294,8 +2332,10 @@ def read_limit_birth_day(
                    CASE WHEN a.review_status IS NULL THEN NULL ELSE a.summary END AS review_summary,
                    a.research_date AS review_date
             FROM stock.limit_research_event e {_BIRTH_ACTIVITY_JOIN}
+            JOIN stock.limit_research_coverage_day coverage ON coverage.trade_date = e.t0_session
             LEFT JOIN stock.source_baostock_session_directory d
               ON d.session_date = e.t0_session AND d.source_symbol = e.source_symbol
+             AND d.source_capture_id = coverage.directory_capture_id
             LEFT JOIN LATERAL (
                 SELECT a.review_status, a.summary, a.research_date
                 FROM stock.limit_catalyst_assessment a
@@ -3076,9 +3116,10 @@ def read_limit_tracking(
     """在同一只读事务内读取追踪总数、页和每只股票的独立样本。"""
     with _transaction(config, write=False) as (_, cursor, _):
         cursor.execute(
-            """
+            f"""
             SELECT observed_sessions, active_stock_count, unresolved_event_count, window_start
-            FROM stock.limit_tracking_day WHERE trade_date = %s AND NOT needs_refresh
+            FROM stock.limit_tracking_day t WHERE t.trade_date = %s
+              AND ({_TRACKING_KEYS_COMPLETE}) AND ({_TRACKING_BIRTHS_CURRENT})
             """,
             (session,),
         )
@@ -3194,28 +3235,28 @@ def read_limit_tracking(
 
 
 def read_limit_birth_keys(
-    config: Mapping[str, Any], *, session: date
-) -> frozenset[str] | None:
+    config: Mapping[str, Any], *, session: date, cutoff: date
+) -> tuple[str, frozenset[str]] | None:
     """独立读回事实名录的确认键，区分未生产与合法空集。"""
     with _transaction(config, write=False) as (_, cursor, _):
         cursor.execute(
             f"""
-            SELECT d.confirmed_total, e.source_symbol
+            SELECT d.assessment_status, d.confirmed_total, e.source_symbol
             FROM stock.limit_research_coverage_day d
             LEFT JOIN stock.limit_research_event e
               ON e.t0_session = d.trade_date AND e.currently_confirmed
             WHERE d.trade_date = %s AND NOT d.needs_refresh
               AND ({_BIRTH_COVERAGE_KEYS_COMPLETE})
             """,
-            (session,),
+            (session, cutoff),
         )
         rows = cursor.fetchall()
     if not rows:
         return None
-    keys = frozenset(symbol for _, symbol in rows if symbol is not None)
-    if len(keys) != rows[0][0]:
+    keys = frozenset(symbol for _, _, symbol in rows if symbol is not None)
+    if len(keys) != rows[0][1]:
         raise ValueError("已确认涨停样本与日级覆盖不一致")
-    return keys
+    return rows[0][0], keys
 
 
 def replace_limit_birth_day(
@@ -3231,18 +3272,29 @@ def replace_limit_birth_day(
     computed_at: datetime,
 ) -> None:
     """原子替换本日分类，保住重复样本ID和暂时缺证的历史。"""
-    confirmed = coverage.roster_confirmed | coverage.extra_confirmed
+    confirmed = coverage.confirmed
     if confirmed != births.keys() or confirmed & disproven:
         raise ValueError("涨停确认、出生证据和纠错业务键不一致")
     cursor.execute(
         """
-        SELECT source_symbol FROM stock.limit_research_event
+        SELECT source_symbol, listing_start FROM stock.limit_research_event
         WHERE t0_session = %s AND currently_confirmed
         """,
         (session,),
     )
-    previous_confirmed = {row[0] for row in cursor.fetchall()}
-    if previous_confirmed != confirmed:
+    previous_births = dict(cursor.fetchall())
+    membership_changed = previous_births != {
+        symbol: birth.listing_start for symbol, birth in births.items()
+    }
+    cursor.execute(
+        """
+        SELECT assessment_status = 'COMPLETE' FROM stock.limit_research_coverage_day
+        WHERE trade_date = %s
+        """,
+        (session,),
+    )
+    was_complete = cursor.fetchone() == (True,)
+    if membership_changed or was_complete != (coverage.assessment_status == "COMPLETE"):
         cursor.execute(
             """
             UPDATE stock.limit_tracking_day SET needs_refresh = TRUE
@@ -3283,10 +3335,12 @@ def replace_limit_birth_day(
             coverage.assessment_status,
             source_scope_quality,
             *((coverage.roster_counts or {}).get(key) for key in _ROSTER_COUNTS),
-            len(coverage.extra_confirmed),
+            len(coverage.extra_confirmed)
+            if coverage.extra_confirmed is not None
+            else None,
             len(confirmed),
             computed_at,
-            previous_confirmed != confirmed,
+            membership_changed,
         ),
     )
     cursor.execute(
@@ -3378,7 +3432,9 @@ def replace_limit_birth_day(
                 symbol,
                 session,
                 birth.board,
-                symbol in coverage.extra_confirmed,
+                symbol in coverage.extra_confirmed
+                if coverage.extra_confirmed is not None
+                else None,
                 birth.raw_source_capture_id,
                 birth.raw_limit_price,
                 birth.raw_close,

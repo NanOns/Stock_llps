@@ -5819,6 +5819,7 @@ class DataJobCoordinator:
                 missing_births, missing_tracking = read_limit_refresh_days(
                     self.config,
                     through=target,
+                    cutoff=scope_cutoff,
                     candidates=limit_candidate_days,
                     sessions=official_sessions,
                 )
@@ -13960,7 +13961,12 @@ def _execute_shared_production_chain_impl(
                 started_limit_units.add(key)
 
         def record_limit_stage(
-            stage: str, day: date, *, rows: int, no_change: bool = False
+            stage: str,
+            day: date,
+            *,
+            rows: int,
+            quality: str,
+            no_change: bool = False,
         ) -> None:
             begin_limit_stage(stage, day)
             unit = limit_units[stage, day]
@@ -13974,7 +13980,11 @@ def _execute_shared_production_chain_impl(
                 expected_rows=rows,
                 inserted_rows=0,
                 updated_rows=0,
-                quality_status="COMPLETE_BUSINESS_KEY_READBACK",
+                quality_status=(
+                    "COMPLETE_BUSINESS_KEY_READBACK"
+                    if quality == "COMPLETE"
+                    else quality
+                ),
                 no_change=no_change,
                 calendar_revision=cal_revision,
             )
@@ -14066,6 +14076,7 @@ def _execute_shared_production_chain_impl(
             read_limit_refresh_days(
                 config,
                 through=cutoff,
+                cutoff=cutoff,
                 candidates=candidate_days,
                 sessions=calendar_sessions,
                 repair_scope=repair_scope,
@@ -14138,7 +14149,7 @@ def _execute_shared_production_chain_impl(
                             config, target_session=day, research_cutoff=cutoff
                         )
                         refreshed_ladder_days.add(day)
-                    existing = read_limit_birth_keys(config, session=day)
+                    existing = read_limit_birth_keys(config, session=day, cutoff=cutoff)
                     if (
                         day not in refreshed_ladder_days
                         and day not in forced_days
@@ -14147,7 +14158,8 @@ def _execute_shared_production_chain_impl(
                         record_limit_stage(
                             "LIMIT_RESEARCH_EVENTS",
                             day,
-                            rows=len(existing),
+                            rows=len(existing[1]),
+                            quality=existing[0],
                             no_change=True,
                         )
                         continue
@@ -14164,8 +14176,9 @@ def _execute_shared_production_chain_impl(
                             day.isoformat(), False
                         ),
                     )
-                    if read_limit_birth_keys(config, session=day) != (
-                        coverage.roster_confirmed | coverage.extra_confirmed
+                    if read_limit_birth_keys(config, session=day, cutoff=cutoff) != (
+                        coverage.assessment_status,
+                        coverage.confirmed,
                     ):
                         raise DataJobError(
                             "LIMIT_RESEARCH_BIRTH_READBACK_MISMATCH",
@@ -14175,10 +14188,9 @@ def _execute_shared_production_chain_impl(
                     record_limit_stage(
                         "LIMIT_RESEARCH_EVENTS",
                         day,
-                        rows=len(coverage.roster_confirmed | coverage.extra_confirmed),
+                        rows=len(coverage.confirmed),
+                        quality=coverage.assessment_status,
                     )
-                    if day in output_days:
-                        refresh_tracking.add(day)
                 except Exception as error:  # noqa: BLE001
                     failed_birth_days.add(day)
                     incomplete_stage_errors.append(
@@ -14190,6 +14202,7 @@ def _execute_shared_production_chain_impl(
             _, dependent_tracking = read_limit_refresh_days(
                 config,
                 through=cutoff,
+                cutoff=cutoff,
                 candidates=candidate_days,
                 sessions=calendar_sessions,
                 repair_scope=tuple(sorted(birth_days))
@@ -14211,63 +14224,81 @@ def _execute_shared_production_chain_impl(
                 refresh_tracking.difference_update(affected_tracking_days)
 
             def finish_limit_tracking() -> None:
-                for day in sorted(refresh_tracking):
-                    try:
-                        begin_limit_stage("LIMIT_RESEARCH_DAY", day)
-                        persist_limit_stock_day(
-                            config,
-                            sessions=calendar_sessions,
-                            session=day,
-                            cutoff=cutoff,
-                            stock_basic_capture_id=scope["basic_capture_id"],
-                        )
-                        mark_limit_tracking_current(config, session=day)
-                        record_limit_stage("LIMIT_RESEARCH_DAY", day, rows=1)
-                    except Exception as error:  # noqa: BLE001
-                        incomplete_stage_errors.append(
-                            (
-                                str(getattr(error, "code", type(error).__name__)),
-                                f"涨停专题观察({day})未闭合：{str(error)[:300]}",
-                            )
-                        )
-                    try:
-                        begin_limit_stage("LIMIT_RESEARCH_OUTCOME", day)
-                        outcome_count = persist_limit_outcomes(
-                            config,
-                            sessions=calendar_sessions,
-                            due=day,
-                            cutoff=cutoff,
-                            stock_basic_capture_id=scope["basic_capture_id"],
-                        )
-                        record_limit_stage(
-                            "LIMIT_RESEARCH_OUTCOME", day, rows=outcome_count
-                        )
-                    except Exception as error:  # noqa: BLE001
-                        incomplete_stage_errors.append(
-                            (
-                                str(getattr(error, "code", type(error).__name__)),
-                                f"涨停专题期限结局({day})未闭合：{str(error)[:300]}",
-                            )
-                        )
-                for day in sorted(
-                    set(candidate_days) - refresh_tracking - failed_birth_days
-                ):
-                    if failed_birth_days and day in affected_tracking_days:
-                        continue
+                days = (set(candidate_days) | refresh_tracking) - failed_birth_days
+                if failed_birth_days:
+                    days.difference_update(affected_tracking_days)
+                for day in sorted(days):
+                    rebuild = day in refresh_tracking
+                    failed_stages = set()
+                    if rebuild:
+                        for stage in ("LIMIT_RESEARCH_DAY", "LIMIT_RESEARCH_OUTCOME"):
+                            try:
+                                begin_limit_stage(stage, day)
+                                if stage == "LIMIT_RESEARCH_DAY":
+                                    persist_limit_stock_day(
+                                        config,
+                                        sessions=calendar_sessions,
+                                        session=day,
+                                        cutoff=cutoff,
+                                        stock_basic_capture_id=scope[
+                                            "basic_capture_id"
+                                        ],
+                                    )
+                                    mark_limit_tracking_current(config, session=day)
+                                else:
+                                    persist_limit_outcomes(
+                                        config,
+                                        sessions=calendar_sessions,
+                                        due=day,
+                                        cutoff=cutoff,
+                                        stock_basic_capture_id=scope[
+                                            "basic_capture_id"
+                                        ],
+                                    )
+                            except Exception as error:  # noqa: BLE001
+                                failed_stages.add(stage)
+                                incomplete_stage_errors.append(
+                                    (
+                                        str(
+                                            getattr(error, "code", type(error).__name__)
+                                        ),
+                                        f"涨停专题 {stage}({day})未闭合：{str(error)[:300]}",
+                                    )
+                                )
                     saved = read_limit_stage_coverage(
-                        config, session=day, sessions=calendar_sessions
+                        config, session=day, sessions=calendar_sessions, cutoff=cutoff
                     )
-                    if saved["tracking_status"] == "NOT_COMPUTED":
-                        continue
-                    record_limit_stage(
-                        "LIMIT_RESEARCH_DAY", day, rows=1, no_change=True
-                    )
-                    record_limit_stage(
-                        "LIMIT_RESEARCH_OUTCOME",
-                        day,
-                        rows=sum(term["generated"] or 0 for term in saved["outcomes"]),
-                        no_change=True,
-                    )
+                    for stage, ready, quality, rows in (
+                        (
+                            "LIMIT_RESEARCH_DAY",
+                            saved["tracking_status"] != "NOT_COMPUTED",
+                            saved["tracking_status"],
+                            1,
+                        ),
+                        (
+                            "LIMIT_RESEARCH_OUTCOME",
+                            saved["outcome_ready"],
+                            saved["outcome_status"],
+                            sum(term["generated"] or 0 for term in saved["outcomes"]),
+                        ),
+                    ):
+                        if stage in failed_stages:
+                            continue
+                        if not ready:
+                            incomplete_stage_errors.append(
+                                (
+                                    "LIMIT_RESEARCH_STAGE_READBACK_INCOMPLETE",
+                                    f"涨停专题 {stage}({day})仍有未生产或待补的业务键。",
+                                )
+                            )
+                            continue
+                        record_limit_stage(
+                            stage,
+                            day,
+                            rows=rows,
+                            quality=quality,
+                            no_change=not rebuild,
+                        )
 
     def _day_universe_capture_id(target_day: date) -> int | None:
         """仅对本次实际新写入目录的会话锁定新目录捕获；历史会话返回 None 按单日唯一有效名录解析。"""
