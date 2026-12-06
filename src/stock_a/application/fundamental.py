@@ -4,6 +4,7 @@ from calendar import monthrange
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from heapq import nsmallest
 from typing import Any
 
 from stock_a.sources.baostock.client import (
@@ -302,12 +303,13 @@ def refresh_due_quarters(
     )
     clock = datetime.now(timezone.utc)
     due_by_family = _read_due_quarters(config, candidates, clock=clock)
-    pending = [
+    pending_count = sum(map(len, due_by_family.values()))
+    pending = (
         (symbol, listing_start, report_end, family)
         for symbol, listing_start, report_end in candidates
         for family, due in due_by_family.items()
         if (symbol, listing_start, report_end) in due
-    ]
+    )
 
     def prior_check(item: tuple[str, date, date, str]) -> datetime:
         symbol, listing_start, report_end, family = item
@@ -316,7 +318,7 @@ def refresh_due_quarters(
         ] or datetime.min.replace(tzinfo=timezone.utc)
 
     # 未尝试键先获得机会，同优先级保持候选报告期顺序。
-    planned = sorted(pending, key=prior_check)[:request_limit]
+    planned = nsmallest(request_limit, pending, key=prior_check)
     if not planned:
         return {"status": "NO_CHANGE", "pending": 0}
 
@@ -452,7 +454,7 @@ def refresh_due_quarters(
             verified_changes = verify_fund_change_keys(
                 cursor, expected=expected_changes
             )
-        remaining = len(pending) - len(planned)
+        remaining = pending_count - len(planned)
         return {
             "status": "PARTIAL" if remaining or counts["FAILED"] else "COMPLETED",
             "counts": counts,

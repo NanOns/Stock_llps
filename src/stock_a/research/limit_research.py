@@ -105,6 +105,7 @@ def calculate_limit_outcome(
         target_session=due_session,
         source_capture_id=source_capture_id,
         price_coordinate="FORWARD_ADJUSTED",
+        include_chart_points=False,
     )
     if len(sessions) <= horizon:
         return {"status": "NOT_DUE", "due_session": due_session}

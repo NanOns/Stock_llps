@@ -226,17 +226,19 @@ def read_catalyst_discoveries(
         market_session = _market_anchor(
             cursor, cutoff=min(research_date, market_cutoff), clock=end
         )
-        cursor.execute(
-            f"""
-            SELECT COUNT(*) FROM stock.limit_research_event e
-            JOIN stock.limit_research_coverage_day c ON c.trade_date = e.t0_session
-            WHERE e.currently_confirmed AND NOT c.needs_refresh AND c.computed_at < %s
-              AND e.t0_session <= %s AND e.first_recorded_at < %s
-              AND ({_T0_REVIEW_PENDING})
-            """,
-            (end, min(research_date, market_cutoff), end, end),
-        )
-        (pending_t0_count,) = cursor.fetchone()
+        pending_t0_count = None
+        if market_session is not None:
+            cursor.execute(
+                f"""
+                SELECT COUNT(*) FROM stock.limit_research_event e
+                JOIN stock.limit_research_coverage_day c ON c.trade_date = e.t0_session
+                WHERE e.currently_confirmed AND NOT c.needs_refresh AND c.computed_at < %s
+                  AND e.t0_session <= %s AND e.first_recorded_at < %s
+                  AND ({_T0_REVIEW_PENDING})
+                """,
+                (end, min(research_date, market_cutoff), end, end),
+            )
+            (pending_t0_count,) = cursor.fetchone()
     return {
         "research_date": research_date,
         "view": view,
@@ -245,7 +247,7 @@ def read_catalyst_discoveries(
         "items": items,
         "coverage": coverage,
         "market_session": market_session,
-        "pending_t0_count": pending_t0_count if market_session is not None else None,
+        "pending_t0_count": pending_t0_count,
         "status": "PARTIAL" if total or coverage else "NOT_COMPUTED",
     }
 
@@ -863,40 +865,67 @@ def read_limit_clusters(
         if event_id is not None:
             detail_params = (*params, event_id, role)
             cursor.execute(
-                f"{base} SELECT COUNT(DISTINCT limit_event_id) FROM links WHERE catalyst_event_id = %s AND role = %s",
-                detail_params,
-            )
-            (sample_total,) = cursor.fetchone()
-            cursor.execute(
                 f"""
-                {base}
-                SELECT limit_event_id, source_symbol, t0_session,
-                       jsonb_agg(jsonb_build_object('evidence_id', evidence_id, 'url', url,
-                           'title', evidence_title, 'stance', stance) ORDER BY evidence_id) AS evidence
-                FROM links WHERE catalyst_event_id = %s AND role = %s
-                GROUP BY limit_event_id, source_symbol, t0_session
-                ORDER BY t0_session DESC, source_symbol, limit_event_id
-                OFFSET %s LIMIT %s
+                {base}, selected AS (
+                    SELECT limit_event_id, source_symbol, t0_session, evidence_id, url, evidence_title, stance
+                    FROM links WHERE catalyst_event_id = %s AND role = %s
+                ), samples AS (
+                    SELECT DISTINCT limit_event_id, source_symbol, t0_session FROM selected
+                ), page AS (
+                    SELECT * FROM samples
+                    ORDER BY t0_session DESC, source_symbol, limit_event_id
+                    OFFSET %s LIMIT %s
+                ), evidence AS (
+                    SELECT s.limit_event_id,
+                           jsonb_agg(jsonb_build_object('evidence_id', s.evidence_id, 'url', s.url,
+                               'title', s.evidence_title, 'stance', s.stance)
+                               ORDER BY s.evidence_id) AS items
+                    FROM selected s JOIN page p USING (limit_event_id)
+                    GROUP BY s.limit_event_id
+                ), total AS (
+                    SELECT COUNT(*) AS total FROM samples
+                )
+                SELECT total.total, p.limit_event_id, p.source_symbol, p.t0_session, evidence.items AS evidence
+                FROM total LEFT JOIN page p ON TRUE
+                LEFT JOIN evidence ON evidence.limit_event_id = p.limit_event_id
+                ORDER BY p.t0_session DESC, p.source_symbol, p.limit_event_id
                 """,
                 (*detail_params, offset, limit),
             )
+            records = _records(cursor)
+            sample_total = records[0]["total"]
+            items = [
+                record for record in records if record["limit_event_id"] is not None
+            ]
+            for item in items:
+                item.pop("total")
             return {
                 "target_session": session,
                 "research_date": research_date,
                 "total": sample_total,
-                "items": _records(cursor),
+                "items": items,
             }
-        cursor.execute(f"{base} SELECT COUNT(*) FROM clusters", params)
-        (total,) = cursor.fetchone()
         cursor.execute(
             f"""
-            {base}
-            SELECT * FROM clusters ORDER BY samples DESC, catalyst_event_id, role
-            OFFSET %s LIMIT %s
+            {base}, page AS (
+                SELECT * FROM clusters ORDER BY samples DESC, catalyst_event_id, role
+                OFFSET %s LIMIT %s
+            ), total AS (
+                SELECT COUNT(*) AS total FROM clusters
+            )
+            SELECT total.total, page.*
+            FROM total LEFT JOIN page ON TRUE
+            ORDER BY page.samples DESC, page.catalyst_event_id, page.role
             """,
             (*params, offset, limit),
         )
-        items = _records(cursor)
+        records = _records(cursor)
+        total = records[0]["total"]
+        items = [
+            record for record in records if record["catalyst_event_id"] is not None
+        ]
+        for item in items:
+            item.pop("total")
         cursor.execute(
             """
             SELECT r.catalyst_event_id, t.theme_id, t.name

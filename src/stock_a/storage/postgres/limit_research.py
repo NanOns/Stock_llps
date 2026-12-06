@@ -691,14 +691,22 @@ def _decimal_fraction(value: Fraction | None) -> Decimal | None:
 def _limit_birth_horizons(
     sessions: Sequence[date], due_days: Sequence[date]
 ) -> dict[date, dict[date, int]]:
-    indexes = {session: index for index, session in enumerate(sessions)}
+    if len(due_days) == 1:
+        due = due_days[0]
+        index = bisect_left(sessions, due)
+        if index == len(sessions) or sessions[index] != due:
+            raise KeyError(due)
+        indexes = {due: index}
+    else:
+        indexes = {session: index for index, session in enumerate(sessions)}
     return {
         due: {
-            sessions[indexes[due] - horizon]: horizon
+            sessions[index - horizon]: horizon
             for horizon in OUTCOME_HORIZONS
-            if horizon <= indexes[due]
+            if horizon <= index
         }
         for due in due_days
+        for index in (indexes[due],)
     }
 
 
@@ -853,14 +861,28 @@ def _read_fixed_industry_returns(
             HAVING COUNT(DISTINCT ROW(b.benchmark_ref_id, b.basket_member_count)) = 1
                AND MIN(b.basket_member_count) > 0
         )
-        SELECT a.source_symbol, a.t0_session, a.benchmark_ref_id, a.member_count,
-               m.source_symbol, m.member_entity_id, m.weight_numerator, m.weight_denominator,
+        SELECT source_symbol, t0_session, benchmark_ref_id, member_count FROM assignment
+        """,
+        (list(symbols), list(birth_days)),
+    )
+    assignments = {}
+    counts: dict[tuple[date, str], set[int]] = {}
+    for symbol, t0, ref, count in cursor.fetchall():
+        assignments[symbol, t0] = ref
+        counts.setdefault((t0, ref), set()).add(count)
+    if not assignments:
+        return {}
+    dates, refs = map(list, zip(*counts, strict=True))
+    cursor.execute(
+        """
+        SELECT m.t0_session, m.benchmark_ref_id, m.source_symbol, m.member_entity_id,
+               m.weight_numerator, m.weight_denominator,
                (m.t0_p0_quality = 'OBSERVED' AND m.t0_p0_numerator > 0
                  AND m.coordinate_quality = 'OBSERVED'
                  AND frozen.capture_id IS NOT NULL AND proof.source_symbol IS NOT NULL) AS qualified
-        FROM assignment a
-        LEFT JOIN stock.formal_forward_benchmark_members m
-          ON m.t0_session = a.t0_session AND m.benchmark_ref_id = a.benchmark_ref_id
+        FROM unnest(%s::date[], %s::text[]) AS k(t0_session, benchmark_ref_id)
+        JOIN stock.formal_forward_benchmark_members m
+          ON m.t0_session = k.t0_session AND m.benchmark_ref_id = k.benchmark_ref_id
          AND m.benchmark_kind = 'PRIMARY_INDUSTRY'
         LEFT JOIN stock.source_captures frozen ON frozen.capture_id = m.price_source_capture_id
          AND frozen.provider = 'BAOSTOCK' AND frozen.range_end_session <= %s
@@ -875,29 +897,13 @@ def _read_fixed_industry_returns(
                AND c.range_end_session <= %s
          )
         """,
-        (list(symbols), list(birth_days), cutoff, stock_basic_capture_id, due, cutoff),
+        (dates, refs, cutoff, stock_basic_capture_id, due, cutoff),
     )
     baskets: dict[tuple[date, str], dict[str, tuple[str, Fraction | None, bool]]] = {}
-    counts: dict[tuple[date, str], set[int]] = {}
     duplicate_baskets: set[tuple[date, str]] = set()
-    assignments = {}
-    for (
-        symbol,
-        t0,
-        ref,
-        count,
-        member,
-        entity,
-        num,
-        den,
-        qualified,
-    ) in cursor.fetchall():
+    for t0, ref, member, entity, num, den, qualified in cursor.fetchall():
         key = (t0, ref)
-        assignments[symbol, t0] = ref
-        counts.setdefault(key, set()).add(count)
         members = baskets.setdefault(key, {})
-        if member is None:
-            continue
         weight = (
             Fraction(num) / Fraction(den)
             if num is not None and den and den > 0
@@ -907,9 +913,10 @@ def _read_fixed_industry_returns(
         if member in members and members[member] != entry:
             duplicate_baskets.add(key)
         members[member] = entry
-    if not assignments:
-        return {}
     earliest = min(birth_days)
+    path_sessions = sessions[
+        bisect_left(sessions, earliest) : bisect_left(sessions, due) + 1
+    ]
     prices = _read_observation_prices(
         cursor,
         symbols=sorted(
@@ -920,7 +927,7 @@ def _read_fixed_industry_returns(
                 if member is not None
             }
         ),
-        sessions=tuple(day for day in sessions if earliest <= day <= due),
+        sessions=path_sessions,
         cutoff=cutoff,
     )
     saved_by_basket: dict[tuple[date, str], set[Decimal]] = {}
@@ -928,6 +935,7 @@ def _read_fixed_industry_returns(
         if assignments.get((symbol, t0)) == ref:
             saved_by_basket.setdefault((t0, ref), set()).add(numerator / denominator)
     results = {}
+    returns: dict[tuple[str, date], Decimal | None] = {}
     for key, members in baskets.items():
         t0, _ = key
         if key in duplicate_baskets or counts[key] != {len(members)}:
@@ -938,22 +946,25 @@ def _read_fixed_industry_returns(
             weights=[weight for _, weight, _ in members.values()],
         ):
             continue
-        weighted = []
+        weighted = Fraction(0)
         for member, (_, weight, qualified) in members.items():
             if not qualified or weight is None:
                 break
-            value, _ = _observed_return(
-                prices.get(member, {}), member, t0, due, sessions=sessions
-            )
+            return_key = (member, t0)
+            if return_key not in returns:
+                returns[return_key], _ = _observed_return(
+                    prices.get(member, {}), member, t0, due, sessions=path_sessions
+                )
+            value = returns[return_key]
             if value is None:
                 break
-            weighted.append(Fraction(value) * weight)
-        if len(weighted) == len(members):
+            weighted += Fraction(value) * weight
+        else:
             saved_values = saved_by_basket.get(key, set())
             if len(saved_values) == 1:
                 results[key] = next(iter(saved_values))
             elif not saved_values:
-                results[key] = _decimal_fraction(sum(weighted, Fraction(0)))
+                results[key] = _decimal_fraction(weighted)
     return {
         (symbol, t0): (ref, results.get((t0, ref)))
         for (symbol, t0), ref in assignments.items()
@@ -1028,18 +1039,17 @@ def persist_limit_outcomes(
         )
         start = min(birth_days)
         cursor.execute(
-            """
-            SELECT r.* FROM stock.source_raw_daily r
+            f"""
+            SELECT {_OBSERVATION_QUOTE_COLUMNS} FROM stock.source_raw_daily r
             JOIN stock.source_captures c ON c.capture_id = r.qfq_source_capture_id
             WHERE r.source_symbol = ANY(%s::text[]) AND r.session_date BETWEEN %s AND %s
               AND c.provider = 'BAOSTOCK' AND c.range_end_session <= %s
-            ORDER BY r.source_symbol, r.session_date
             """,
             (scope, start, due, cutoff),
         )
         columns = [col.name for col in cursor.description]
         prices: dict[str, list[dict[str, Any]]] = {}
-        for row in cursor.fetchall():
+        for row in cursor:
             price = dict(zip(columns, row, strict=True))
             prices.setdefault(price["source_symbol"], []).append(price)
         cursor.execute(
@@ -1092,38 +1102,46 @@ def persist_limit_outcomes(
         index_points = dict(cursor.fetchall())
         cursor.execute(
             """
-            SELECT DISTINCT o.source_symbol, b.t0_session, b.benchmark_ref_id,
-                   b.benchmark_return_num, b.benchmark_return_den
-            FROM stock.formal_forward_benchmarks b
-            JOIN stock.formal_research_observations o
-              ON b.target_key = 'OBS:' || o.id::text AND o.t0_session = b.t0_session
-            JOIN unnest(%s::date[], %s::smallint[]) AS matching(birth, horizon)
-              ON matching.birth = b.t0_session
-            WHERE o.entity_type = 'STOCK' AND o.source_symbol = ANY(%s::text[])
-              AND b.t0_session = ANY(%s::date[]) AND b.endpoint_session = %s
-              AND b.benchmark_kind = 'PRIMARY_INDUSTRY' AND b.outcome_quality = 'OBSERVED'
-              AND b.estimated_member_count = 0 AND b.horizon = matching.horizon
-              AND o.entity_id = o.source_symbol
-              AND b.basket_member_count > 0 AND b.evaluable_member_count = b.basket_member_count
-              AND b.benchmark_return_num IS NOT NULL AND b.benchmark_return_den > 0
-              AND NOT EXISTS (
-                  SELECT 1 FROM stock.formal_forward_benchmark_members member
-                  JOIN stock.source_raw_daily quote ON quote.source_symbol = member.source_symbol
-                   AND quote.session_date BETWEEN member.t0_session AND b.endpoint_session
-                  JOIN stock.source_captures capture ON capture.capture_id = quote.qfq_source_capture_id
-                   AND capture.provider = 'BAOSTOCK' AND capture.range_end_session <= %s
-                  WHERE member.t0_session = b.t0_session
-                    AND member.benchmark_kind = b.benchmark_kind
-                    AND member.benchmark_ref_id = b.benchmark_ref_id
-                    AND GREATEST(member.updated_at, quote.qfq_observed_completed_at,
-                                 quote.raw_observed_completed_at) > b.updated_at
-              )
+            WITH candidates AS (
+                SELECT o.source_symbol, b.t0_session, b.benchmark_ref_id,
+                       b.benchmark_return_num, b.benchmark_return_den, b.updated_at
+                FROM stock.formal_forward_benchmarks b
+                JOIN stock.formal_research_observations o
+                  ON b.target_key = 'OBS:' || o.id::text AND o.t0_session = b.t0_session
+                JOIN unnest(%s::date[], %s::smallint[]) AS matching(birth, horizon)
+                  ON matching.birth = b.t0_session AND b.horizon = matching.horizon
+                WHERE o.entity_type = 'STOCK' AND o.source_symbol = ANY(%s::text[])
+                  AND b.endpoint_session = %s
+                  AND b.benchmark_kind = 'PRIMARY_INDUSTRY' AND b.outcome_quality = 'OBSERVED'
+                  AND b.estimated_member_count = 0 AND o.entity_id = o.source_symbol
+                  AND b.basket_member_count > 0 AND b.evaluable_member_count = b.basket_member_count
+                  AND b.benchmark_return_num IS NOT NULL AND b.benchmark_return_den > 0
+            ), basket_keys AS (
+                SELECT DISTINCT t0_session, benchmark_ref_id FROM candidates
+            ), latest_inputs AS (
+                SELECT k.t0_session, k.benchmark_ref_id,
+                       MAX(GREATEST(member.updated_at, quote.qfq_observed_completed_at,
+                                    quote.raw_observed_completed_at)) AS changed_at
+                FROM basket_keys k
+                JOIN stock.formal_forward_benchmark_members member
+                  ON member.t0_session = k.t0_session AND member.benchmark_ref_id = k.benchmark_ref_id
+                 AND member.benchmark_kind = 'PRIMARY_INDUSTRY'
+                JOIN stock.source_raw_daily quote ON quote.source_symbol = member.source_symbol
+                 AND quote.session_date BETWEEN k.t0_session AND %s
+                JOIN stock.source_captures capture ON capture.capture_id = quote.qfq_source_capture_id
+                 AND capture.provider = 'BAOSTOCK' AND capture.range_end_session <= %s
+                GROUP BY k.t0_session, k.benchmark_ref_id
+            )
+            SELECT DISTINCT c.source_symbol, c.t0_session, c.benchmark_ref_id,
+                   c.benchmark_return_num, c.benchmark_return_den
+            FROM candidates c LEFT JOIN latest_inputs i USING (t0_session, benchmark_ref_id)
+            WHERE (i.changed_at > c.updated_at) IS NOT TRUE
             """,
             (
                 list(birth_days),
                 list(birth_days.values()),
                 sorted({row[1] for row in events}),
-                sorted(birth_days),
+                due,
                 due,
                 cutoff,
             ),
@@ -1310,7 +1328,7 @@ def persist_limit_outcomes(
                     "NON_PIT" if sector_return is not None else "UNKNOWN",
                 )
             )
-        cursor.executemany(
+        cursor.execute(
             """
             INSERT INTO stock.limit_research_outcome AS prior
                 (limit_event_id, horizon, due_session, end_return, endpoint_kind,
@@ -1320,8 +1338,13 @@ def persist_limit_outcomes(
                  metric_issues, market_return, market_excess, market_benchmark_symbol,
                  market_quality, sector_benchmark_ref, sector_return, sector_excess,
                  sector_quality, computed_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+            SELECT fields.*, CURRENT_TIMESTAMP
+            FROM unnest(%s::bigint[], %s::smallint[], %s::date[], %s::numeric[], %s::text[],
+                        %s::text[], %s::smallint[], %s::text[], %s::numeric[], %s::numeric[],
+                        %s::numeric[], %s::smallint[], %s::text[], %s::text[], %s::text[], %s::text[],
+                        %s::integer[], %s::integer[], %s::text[], %s::text[], %s::jsonb[],
+                        %s::numeric[], %s::numeric[], %s::text[], %s::text[], %s::text[],
+                        %s::numeric[], %s::numeric[], %s::text[]) AS fields
             ON CONFLICT (limit_event_id, horizon) DO UPDATE SET
                 due_session = EXCLUDED.due_session, end_return = EXCLUDED.end_return,
                 endpoint_kind = EXCLUDED.endpoint_kind, endpoint_quality = EXCLUDED.endpoint_quality,
@@ -1356,7 +1379,7 @@ def persist_limit_outcomes(
                 EXCLUDED.sector_return, EXCLUDED.sector_excess, EXCLUDED.sector_quality
             )
             """,
-            inserts,
+            tuple(map(list, zip(*inserts, strict=True))),
         )
 
     with _transaction(config, write=False) as (_, cursor, _):
@@ -1426,12 +1449,29 @@ def _observed_return(
     return _decimal_fraction(current_close / base_close - 1), "NON_PIT"
 
 
+_OBSERVATION_QUOTE_COLUMNS = """
+    r.source_symbol, r.source_code, r.session_date, r.source_capture_id, r.qfq_source_capture_id,
+    r.qfq_observed_completed_at, r.qfq_response_session_date, r.qfq_response_source_code,
+    r.qfq_adjustflag, r.qfq_bar_status, r.qfq_bar_reason,
+    r.qfq_tradestatus_value, r.qfq_tradestatus_quality, r.qfq_tradestatus_reason,
+    r.qfq_price_quality, r.qfq_price_reason,
+    r.qfq_open, r.qfq_open_quality, r.qfq_open_reason,
+    r.qfq_high, r.qfq_high_quality, r.qfq_high_reason,
+    r.qfq_low, r.qfq_low_quality, r.qfq_low_reason,
+    r.qfq_close, r.qfq_close_quality, r.qfq_close_reason,
+    r.qfq_preclose, r.qfq_preclose_quality, r.raw_close, r.raw_close_quality,
+    r.raw_preclose, r.raw_preclose_quality, r.price_quality
+"""
+
+
 def _read_observation_prices(
     cursor: Any, *, symbols: Sequence[str], sessions: Sequence[date], cutoff: date
 ) -> dict[str, dict[date, dict[str, Any]]]:
+    if not symbols or not sessions:
+        return {}
     cursor.execute(
-        """
-        SELECT r.* FROM stock.source_raw_daily r
+        f"""
+        SELECT {_OBSERVATION_QUOTE_COLUMNS} FROM stock.source_raw_daily r
         JOIN stock.source_captures c ON c.capture_id = r.qfq_source_capture_id
         WHERE r.source_symbol = ANY(%s::text[]) AND r.session_date = ANY(%s::date[])
           AND c.provider = 'BAOSTOCK' AND c.range_end_session <= %s
@@ -1440,7 +1480,7 @@ def _read_observation_prices(
     )
     columns = [column.name for column in cursor.description]
     prices: dict[str, dict[date, dict[str, Any]]] = {}
-    for row in cursor.fetchall():
+    for row in cursor:
         record = dict(zip(columns, row, strict=True))
         prices.setdefault(record["source_symbol"], {})[record["session_date"]] = record
     return prices
@@ -2156,39 +2196,54 @@ def _write_limit_stock_day(
             """,
             (session, window[0], len(active), len(unresolved), list(window)),
         )
+        active_symbols = sorted(active)
         cursor.execute(
-            "DELETE FROM stock.limit_stock_day WHERE trade_date = %s", (session,)
-        )
-        cursor.execute(
-            "DELETE FROM stock.limit_event_observation WHERE trade_date = %s",
-            (session,),
+            """
+            DELETE FROM stock.limit_stock_day
+            WHERE trade_date = %s AND NOT (source_symbol = ANY(%s::text[]))
+            """,
+            (session, active_symbols),
         )
         memberships = {
             (item.birth.event_id, item.current_symbol, item.age, item.identity_state)
-            for item in [
-                *unresolved,
-                *(item for group in active.values() for item in group),
-            ]
+            for group in (unresolved, *active.values())
+            for item in group
         }
-        if memberships:
-            cursor.executemany(
-                """
-                INSERT INTO stock.limit_event_observation
-                    (limit_event_id, trade_date, current_symbol, age, identity_state)
-                VALUES (%s, %s, %s, %s, %s)
-                """,
-                [
-                    (event_id, session, symbol, age, identity_state)
-                    for event_id, symbol, age, identity_state in memberships
-                ],
+        event_ids, current_symbols, ages, states = (
+            tuple(map(list, zip(*memberships, strict=True)))
+            if memberships
+            else ([], [], [], [])
+        )
+        cursor.execute(
+            """
+            WITH incoming AS (
+                SELECT * FROM unnest(%s::bigint[], %s::text[], %s::smallint[], %s::text[])
+                    AS k(event_id, symbol, age, state)
+            ), obsolete AS (
+                DELETE FROM stock.limit_event_observation o
+                WHERE o.trade_date = %s AND NOT EXISTS (
+                    SELECT 1 FROM incoming k WHERE k.event_id = o.limit_event_id
+                )
             )
+            INSERT INTO stock.limit_event_observation AS prior
+                (limit_event_id, trade_date, current_symbol, age, identity_state)
+            SELECT event_id, %s, symbol, age, state FROM incoming
+            ON CONFLICT (limit_event_id, trade_date) DO UPDATE
+               SET current_symbol = EXCLUDED.current_symbol, age = EXCLUDED.age,
+                   identity_state = EXCLUDED.identity_state,
+                   restart_anchor_id = NULL, restart_pullback_session = NULL
+            WHERE ROW(prior.current_symbol, prior.age, prior.identity_state)
+               IS DISTINCT FROM ROW(EXCLUDED.current_symbol, EXCLUDED.age, EXCLUDED.identity_state)
+            """,
+            (event_ids, current_symbols, ages, states, session, session),
+        )
         if not active:
             return memberships, set()
         needed_days = (
             (previous, *window) if previous and previous not in window else window
         )
         prices = _read_observation_prices(
-            cursor, symbols=sorted(active), sessions=needed_days, cutoff=cutoff
+            cursor, symbols=active_symbols, sessions=needed_days, cutoff=cutoff
         )
         cursor.execute(
             """
@@ -2202,7 +2257,7 @@ def _write_limit_stock_day(
                 AND capture.provider = 'BAOSTOCK' AND capture.range_end_session <= %s
             WHERE limits.target_session = %s AND limits.source_symbol = ANY(%s::text[])
             """,
-            (cutoff, session, sorted(active)),
+            (cutoff, session, active_symbols),
         )
         limits = {
             symbol: (up, down, touch) for symbol, up, down, touch in cursor.fetchall()
@@ -2250,19 +2305,54 @@ def _write_limit_stock_day(
                     up,
                     down,
                     touched,
-                    changes,
+                    ",".join(changes),
                 )
             )
-        cursor.executemany(
+        cursor.execute(
             """
-            INSERT INTO stock.limit_stock_day
+            INSERT INTO stock.limit_stock_day AS prior
                 (source_symbol, trade_date, previous_session, latest_t0_event_id, earliest_active_t0_session,
                  latest_t0_session, active_event_count, age_latest, age_oldest, day_return,
                  day_return_quality, latest_t0_return, latest_t0_return_quality,
                  close_limit_up, close_limit_down, touched_limit_up, change_kinds, computed_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+            SELECT symbol, day, previous, latest_id, first_t0, latest_t0, total, latest_age, oldest_age,
+                   daily, daily_quality, cumulative, cumulative_quality, up, down, touch,
+                   string_to_array(changes, ','), CURRENT_TIMESTAMP
+            FROM unnest(%s::text[], %s::date[], %s::date[], %s::bigint[], %s::date[],
+                        %s::date[], %s::integer[], %s::smallint[], %s::smallint[], %s::numeric[],
+                        %s::text[], %s::numeric[], %s::text[], %s::text[], %s::text[], %s::text[], %s::text[])
+                AS k(symbol, day, previous, latest_id, first_t0, latest_t0, total, latest_age, oldest_age,
+                     daily, daily_quality, cumulative, cumulative_quality, up, down, touch, changes)
+            ON CONFLICT (source_symbol, trade_date) DO UPDATE
+               SET previous_session = EXCLUDED.previous_session, latest_t0_event_id = EXCLUDED.latest_t0_event_id,
+                   earliest_active_t0_session = EXCLUDED.earliest_active_t0_session,
+                   latest_t0_session = EXCLUDED.latest_t0_session, active_event_count = EXCLUDED.active_event_count,
+                   age_latest = EXCLUDED.age_latest, age_oldest = EXCLUDED.age_oldest,
+                   day_return = EXCLUDED.day_return, day_return_quality = EXCLUDED.day_return_quality,
+                   latest_t0_return = EXCLUDED.latest_t0_return,
+                   latest_t0_return_quality = EXCLUDED.latest_t0_return_quality,
+                   close_limit_up = EXCLUDED.close_limit_up, close_limit_down = EXCLUDED.close_limit_down,
+                   touched_limit_up = EXCLUDED.touched_limit_up,
+                   change_kinds = EXCLUDED.change_kinds || ARRAY(
+                       SELECT kind FROM unnest(prior.change_kinds) AS old(kind)
+                       WHERE kind NOT IN ('NEW_LIMIT', 'RE_LIMIT', 'TOUCH_NOT_CLOSE', 'LIMIT_DOWN')
+                   ), computed_at = CURRENT_TIMESTAMP
+            WHERE ROW(prior.previous_session, prior.latest_t0_event_id, prior.earliest_active_t0_session,
+                      prior.latest_t0_session, prior.active_event_count, prior.age_latest, prior.age_oldest,
+                      prior.day_return, prior.day_return_quality, prior.latest_t0_return,
+                      prior.latest_t0_return_quality, prior.close_limit_up, prior.close_limit_down,
+                      prior.touched_limit_up) IS DISTINCT FROM
+                  ROW(EXCLUDED.previous_session, EXCLUDED.latest_t0_event_id, EXCLUDED.earliest_active_t0_session,
+                      EXCLUDED.latest_t0_session, EXCLUDED.active_event_count, EXCLUDED.age_latest, EXCLUDED.age_oldest,
+                      EXCLUDED.day_return, EXCLUDED.day_return_quality, EXCLUDED.latest_t0_return,
+                      EXCLUDED.latest_t0_return_quality, EXCLUDED.close_limit_up, EXCLUDED.close_limit_down,
+                      EXCLUDED.touched_limit_up)
+               OR NOT (EXCLUDED.change_kinds <@ prior.change_kinds
+                   AND ARRAY(SELECT kind FROM unnest(prior.change_kinds) AS old(kind)
+                             WHERE kind IN ('NEW_LIMIT', 'RE_LIMIT', 'TOUCH_NOT_CLOSE', 'LIMIT_DOWN'))
+                        <@ EXCLUDED.change_kinds)
             """,
-            rows,
+            tuple(map(list, zip(*rows, strict=True))),
         )
 
         refresh_limit_structure_changes(cursor, session=session)
@@ -2605,17 +2695,17 @@ def persist_limit_birth_from_source(
                     ),
                 )
                 discovery_rows.append((day, ages.get(day), quality, session, symbol))
-            cursor.executemany(
+            cursor.execute(
                 """
                 UPDATE stock.limit_research_event e
                 SET early_discovery_session = v.day, early_discovery_age = v.age, early_discovery_quality = v.quality
-                FROM (VALUES (%s::date, %s::smallint, %s::text, %s::date, %s::text))
+                FROM unnest(%s::date[], %s::smallint[], %s::text[], %s::date[], %s::text[])
                     AS v(day, age, quality, t0, symbol)
                 WHERE e.t0_session = v.t0 AND e.source_symbol = v.symbol
                   AND ROW(e.early_discovery_session, e.early_discovery_age, e.early_discovery_quality)
                       IS DISTINCT FROM ROW(v.day, v.age, v.quality)
                 """,
-                discovery_rows,
+                tuple(map(list, zip(*discovery_rows, strict=True))),
             )
             if cursor.rowcount:
                 cursor.execute(
@@ -2624,18 +2714,17 @@ def persist_limit_birth_from_source(
                 )
         if births and pre_window:
             cursor.execute(
-                """
-                SELECT r.* FROM stock.source_raw_daily r
+                f"""
+                SELECT {_OBSERVATION_QUOTE_COLUMNS} FROM stock.source_raw_daily r
                 JOIN stock.source_captures c ON c.capture_id = r.qfq_source_capture_id
                 WHERE r.source_symbol = ANY(%s::text[]) AND r.session_date = ANY(%s::date[])
                   AND c.provider = 'BAOSTOCK' AND c.range_end_session <= %s
-                ORDER BY r.source_symbol, r.session_date
                 """,
                 (sorted(births), list(pre_window), cutoff),
             )
             columns = [column.name for column in cursor.description]
             history: dict[str, dict[date, dict[str, Any]]] = {}
-            for raw in cursor.fetchall():
+            for raw in cursor:
                 row = dict(zip(columns, raw, strict=True))
                 symbol = row["source_symbol"]
                 listing_start = births[symbol].listing_start
@@ -2751,7 +2840,7 @@ def persist_limit_birth_from_source(
                         symbol,
                     )
                 )
-            cursor.executemany(
+            cursor.execute(
                 """
                 UPDATE stock.limit_research_event e
                 SET pre_ret5 = v.ret5, pre_ret10 = v.ret10, pre_ret20 = v.ret20, pre_ret30 = v.ret30,
@@ -2759,9 +2848,9 @@ def persist_limit_birth_from_source(
                     pre_highest_close20 = v.highest_close, t0_amount_ratio20 = v.amount_ratio,
                     t0_amount_ratio20_quality = v.amount_quality,
                     profile_window_start = v.window_start, profile_window_end = v.window_end
-                FROM (VALUES (%s::numeric, %s::numeric, %s::numeric, %s::numeric,
-                              %s::numeric, %s::text, %s::numeric, %s::numeric, %s::text,
-                              %s::date, %s::date, %s::date, %s::text))
+                FROM unnest(%s::numeric[], %s::numeric[], %s::numeric[], %s::numeric[],
+                            %s::numeric[], %s::text[], %s::numeric[], %s::numeric[], %s::text[],
+                            %s::date[], %s::date[], %s::date[], %s::text[])
                     AS v(ret5, ret10, ret20, ret30, position, position_quality, highest_close,
                          amount_ratio, amount_quality, window_start, window_end, t0, symbol)
                 WHERE e.t0_session = v.t0 AND e.source_symbol = v.symbol
@@ -2773,7 +2862,7 @@ def persist_limit_birth_from_source(
                                            v.position, v.position_quality, v.highest_close,
                                            v.amount_ratio, v.amount_quality, v.window_start, v.window_end)
                 """,
-                profiles,
+                tuple(map(list, zip(*profiles, strict=True))),
             )
             if cursor.rowcount:
                 cursor.execute(
@@ -3657,25 +3746,29 @@ def read_limit_history(
     with _transaction(config, write=False) as (_, cursor, _):
         if sample_group is not None:
             cursor.execute(
-                f"{base_sql} SELECT COUNT(*) FROM base WHERE group_key = %s",
-                (*params, sample_group),
-            )
-            (total,) = cursor.fetchone()
-            cursor.execute(
                 f"""
-                {base_sql}
-                SELECT * FROM base WHERE group_key = %s
-                ORDER BY t0_session DESC, limit_event_id DESC OFFSET %s LIMIT %s
+                {base_sql}, matching AS (
+                    SELECT * FROM base WHERE group_key = %s
+                ), page AS (
+                    SELECT * FROM matching ORDER BY t0_session DESC, limit_event_id DESC
+                    OFFSET %s LIMIT %s
+                ), result_count AS (
+                    SELECT COUNT(*) AS total FROM matching
+                )
+                SELECT result_count.total, page.* FROM result_count LEFT JOIN page ON TRUE
+                ORDER BY page.t0_session DESC, page.limit_event_id DESC
                 """,
                 (*params, sample_group, offset, limit),
             )
             columns = [column.name for column in cursor.description]
-            return {
-                "total": total,
-                "items": [
-                    dict(zip(columns, row, strict=True)) for row in cursor.fetchall()
-                ],
-            }
+            records = [dict(zip(columns, row, strict=True)) for row in cursor]
+            total = records[0]["total"]
+            items = [
+                record for record in records if record["limit_event_id"] is not None
+            ]
+            for item in items:
+                item.pop("total")
+            return {"total": total, "items": items}
         cursor.execute(
             f"""
             {base_sql}, per_day AS (

@@ -56,20 +56,19 @@ def valuation_rank(
     as_of: date,
 ) -> ValuationRank:
     """计算同一估值指标的正值样本分位，保留实际覆盖区间。"""
-    positive = [
-        (day, value) for day, value in samples if day <= as_of and value and value > 0
-    ]
-    count = len(positive)
-    if count == 0:
-        return ValuationRank(None, 0, None, None)
-    percentile = None
-    if current is not None and current > 0:
-        less = sum(value < current for _, value in positive)
-        equal = sum(value == current for _, value in positive)
-        percentile = Decimal(2 * less + equal) / (2 * count)
-    return ValuationRank(
-        percentile,
-        count,
-        min(day for day, _ in positive),
-        max(day for day, _ in positive),
+    count = less = equal = 0
+    first = last = None
+    comparable = current is not None and current > 0
+    for day, value in samples:
+        if day > as_of or value is None or value <= 0:
+            continue
+        count += 1
+        first = day if first is None else min(first, day)
+        last = day if last is None else max(last, day)
+        if comparable:
+            less += value < current
+            equal += value == current
+    percentile = (
+        Decimal(2 * less + equal) / (2 * count) if comparable and count else None
     )
+    return ValuationRank(percentile, count, first, last)

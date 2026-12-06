@@ -872,7 +872,9 @@ def persist_raw_valuations(
         WHERE {_VALUATION_GAP}
         ON CONFLICT (source_symbol, trade_date) DO UPDATE SET
             attempted_at = EXCLUDED.attempted_at, last_result = EXCLUDED.last_result
-        WHERE EXCLUDED.attempted_at >= retry.attempted_at
+        WHERE EXCLUDED.attempted_at > retry.attempted_at
+           OR (EXCLUDED.attempted_at = retry.attempted_at
+               AND EXCLUDED.last_result IS DISTINCT FROM retry.last_result)
         """,
         ([row[0] for row in rows], [row[1] for row in rows]),
     )
