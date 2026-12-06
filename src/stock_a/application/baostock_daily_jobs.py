@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from math import isfinite
 from time import perf_counter, sleep
 from typing import Any
@@ -18,6 +19,7 @@ from stock_a.sources.baostock.daily import (
     BaoUnitContract,
     normalize_daily_row,
 )
+from stock_a.sources.baostock.financial import VALUATION_FIELDS, parse_native_metrics
 from stock_a.sources.baostock.identity import normalize_baostock_symbol
 from stock_a.storage.postgres import baostock as postgres_baostock
 
@@ -90,6 +92,39 @@ class BaoStockPriceWindowRecord:
     qfq_captured_at: datetime | None
     coverage_status: str
     time_role: str = "NON_PIT_RETROSPECTIVE"
+    valuation: BaoStockDailyValuation | None = None
+
+
+@dataclass(frozen=True)
+class BaoStockDailyValuation:
+    captured_at: datetime
+    values: Mapping[str, Decimal | None]
+    issues: Mapping[str, str]
+
+
+def _read_raw_valuations(
+    response: Mapping[str, Any],
+    session_clocks: Mapping[date, datetime],
+) -> dict[date, BaoStockDailyValuation]:
+    """提取已通过价格窗口校验的 RAW3 响应中的独立估值。"""
+    merged = response.get("valuation_rows_by_date", {})
+    merged_clocks = response.get("valuation_completed_at_by_date", {})
+    raw_by_date = {row["date"]: row for row in response["rows"]}
+    result = {}
+    for session, raw_clock in session_clocks.items():
+        key = session.isoformat()
+        row = merged.get(key, raw_by_date[key])
+        if not any(field in row for field in VALUATION_FIELDS):
+            continue
+        try:
+            captured_at = (
+                _response_time(merged_clocks[key]) if key in merged else raw_clock
+            )
+        except (BaoStockDailyJobError, KeyError):
+            continue
+        values, issues = parse_native_metrics(row, VALUATION_FIELDS)
+        result[session] = BaoStockDailyValuation(captured_at, values, issues)
+    return result
 
 
 def _readback_record_matches(
@@ -677,6 +712,7 @@ def fetch_baostock_price_window(
             "elapsed_seconds": perf_counter() - started,
         }
 
+    raw_valuations: dict[str, dict[date, BaoStockDailyValuation]] = {}
     coordinate_rows: dict[str, dict[str, dict[date, BaoDailyObservation]]] = {
         coordinate: {} for _, coordinate in coordinate_specs
     }
@@ -1092,6 +1128,10 @@ def fetch_baostock_price_window(
                         continue
 
                     coordinate_rows[coordinate][symbol] = symbol_rows
+                    if adjustflag == "3":
+                        raw_valuations[symbol] = _read_raw_valuations(
+                            symbol_response, session_clocks
+                        )
                     coordinate_capture_times[coordinate][symbol] = captured_at
                     coordinate_session_capture_times[coordinate][symbol] = (
                         session_clocks
@@ -1216,6 +1256,7 @@ def fetch_baostock_price_window(
                     raw_captured_at=raw_captured_at,
                     qfq_captured_at=qfq_captured_at,
                     coverage_status=coverage_status,
+                    valuation=raw_valuations.get(symbol, {}).get(session),
                 )
             )
 

@@ -79,4 +79,7 @@ def _parser() -> argparse.ArgumentParser:
     register_diagnostics(commands)
     register_source(commands)
     register_analysis(commands)
+    from stock_a.application.cli_commands.research_auto import register_command
+
+    register_command(commands)
     return parser

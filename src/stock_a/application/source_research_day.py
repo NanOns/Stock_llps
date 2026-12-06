@@ -2803,6 +2803,7 @@ def run_source_research_day(
             d1_anchor_persist = persist_d1_active_anchors_and_observations(
                 config,
                 target_session=target_session,
+                research_cutoff=research_cutoff,
                 active_anchors=report.get("d1", {}).get("active_anchors", ()),
                 active_observations=report.get("d1", {}).get(
                     "active_anchor_observations", ()

@@ -2731,8 +2731,22 @@ def persist_d1_active_anchors_and_observations_in_cursor(
     scoped_structure_types: Sequence[str] | None = None,
     scoped_created_session: date | None = None,
     structure_day_updates: Sequence[Mapping[str, Any]] | None = None,
+    research_cutoff: date | None = None,
 ) -> dict[str, int]:
     """在既有写事务cursor内幂等持久化D1稳定出生锚与当日支撑观察，并清理不再成立的旧观察与幽灵锚。"""
+
+    def read_limit_structure_inputs() -> dict[tuple[int, str], tuple[Any, ...]]:
+        cursor.execute(
+            """
+            SELECT anchor_id, source_symbol, state, quality, comparability_status, is_active
+            FROM stock.source_d1_anchor_day_observations WHERE target_session = %s
+            """,
+            (target_session,),
+        )
+        return {(row[0], row[1]): tuple(row[2:]) for row in cursor.fetchall()}
+
+    prior_limit_inputs = read_limit_structure_inputs()
+    removed_limit_inputs = []
     existing_anchor_meta: dict[str, tuple[int, date, Any, Any, Any, Any]] = {}
     if active_anchors:
         uids = sorted({str(anc.anchor_uid) for anc in active_anchors})
@@ -2853,9 +2867,11 @@ def persist_d1_active_anchors_and_observations_in_cursor(
             DELETE FROM stock.source_d1_anchor_day_observations
             WHERE anchor_id = ANY(%s::bigint[])
               AND target_session > %s
+            RETURNING target_session, source_symbol, anchor_id
             """,
             (changed_birth_anchor_ids, target_session),
         )
+        removed_limit_inputs = cursor.fetchall()
 
     missing_uids = sorted(
         {
@@ -3132,6 +3148,20 @@ def persist_d1_active_anchors_and_observations_in_cursor(
                     f"动态MA结构日事实更新匹配行数异常({cursor.rowcount}!=1): {param[12]}/{param[13]}/{param[14]}",
                 )
             structure_facts_updated += int(cursor.rowcount)
+    from .limit_research import refresh_limit_structure_dependencies
+
+    current_limit_inputs = read_limit_structure_inputs()
+    changed_limit_inputs = [
+        (target_session, symbol, anchor)
+        for anchor, symbol in prior_limit_inputs.keys() | current_limit_inputs.keys()
+        if prior_limit_inputs.get((anchor, symbol))
+        != current_limit_inputs.get((anchor, symbol))
+    ]
+    refresh_limit_structure_dependencies(
+        cursor,
+        changes=tuple(set(changed_limit_inputs + removed_limit_inputs)),
+        cutoff=research_cutoff or target_session,
+    )
     return {
         "anchors_upserted": len(anchor_id_by_uid),
         "observations_upserted": obs_inserted,
@@ -3150,6 +3180,7 @@ def persist_d1_active_anchors_and_observations(
     scoped_structure_types: Sequence[str] | None = None,
     scoped_created_session: date | None = None,
     structure_day_updates: Sequence[Mapping[str, Any]] | None = None,
+    research_cutoff: date | None = None,
 ) -> dict[str, int]:
     """在独立事务中持久化D1稳定出生锚、当日全量支撑观察及同日结构事实同步（供动态MA局部补齐调用）。"""
     with source_raw._transaction(config, write=True, statement_timeout_ms=120000) as (
@@ -3167,6 +3198,7 @@ def persist_d1_active_anchors_and_observations(
             scoped_structure_types=scoped_structure_types,
             scoped_created_session=scoped_created_session,
             structure_day_updates=structure_day_updates,
+            research_cutoff=research_cutoff,
         )
 
 

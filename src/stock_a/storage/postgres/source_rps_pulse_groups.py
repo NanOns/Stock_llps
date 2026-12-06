@@ -1462,6 +1462,9 @@ def persist_source_rps_pulse_t0_change_facts(
         expected_sorted = sorted(expected_rows, key=lambda row: row[0])
         if readback != expected_sorted:
             raise ValueError("RPS×PULSE关系事实异事务前同事务读回不一致，事务回滚")
+        from .limit_research import refresh_limit_rps_changes
+
+        refresh_limit_rps_changes(cursor, session=target_session)
 
     return {
         "status": "PERSISTED",

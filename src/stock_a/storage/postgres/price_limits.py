@@ -164,6 +164,17 @@ def persist_source_price_limits_for_session(
             )
         ipo_date_by_symbol = {str(sym): ipo for sym, ipo in cursor.fetchall()}
 
+        cursor.execute(
+            """
+            SELECT source_symbol, close_limit_up, limit_status, close_limit_down,
+                   touched_limit_up, one_word_limit_up, upper_limit, quality
+            FROM stock.source_price_limit_day_facts WHERE target_session = %s
+            """,
+            (target_session,),
+        )
+        prior_specialty_inputs = {row[0]: tuple(row[1:]) for row in cursor.fetchall()}
+        specialty_changed = False
+        relimit_symbols = []
         records = []
         status_counts: dict[str, int] = {
             "ASSESSABLE": 0,
@@ -229,6 +240,20 @@ def persist_source_price_limits_for_session(
             status_counts[fact["limit_status"]] = (
                 status_counts.get(fact["limit_status"], 0) + 1
             )
+            prior = prior_specialty_inputs.get(fact["source_symbol"])
+            current = (
+                fact["close_limit_up"],
+                fact["limit_status"],
+                fact["close_limit_down"],
+                fact["touched_limit_up"],
+                fact["one_word_limit_up"],
+                fact["upper_limit"],
+                fact["quality"],
+            )
+            if prior != current:
+                specialty_changed = True
+                if (prior[0] if prior is not None else "UNKNOWN") != current[0]:
+                    relimit_symbols.append(fact["source_symbol"])
             records.append(
                 (
                     target_session,
@@ -337,6 +362,15 @@ def persist_source_price_limits_for_session(
                )""",
             records,
         )
+        if specialty_changed:
+            from .limit_research import invalidate_limit_day_dependencies
+
+            invalidate_limit_day_dependencies(
+                cursor,
+                session=target_session,
+                cutoff=research_cutoff,
+                relimit_symbols=relimit_symbols,
+            )
     raw_capture_ids = sorted({int(row[3]) for row in raw_rows})
     return {
         "status": "PERSISTED",

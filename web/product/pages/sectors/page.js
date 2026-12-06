@@ -31,7 +31,12 @@ import {
   statusLabel,
   statusTagClass,
 } from "../../core/labels.js";
-import { navigateToSector, navigateToStock } from "../../core/router.js";
+import {
+  navigateTo,
+  navigateToSector,
+  navigateToStock,
+} from "../../core/router.js";
+import { requestRead } from "../../core/api.js";
 import { appState, getPageState, rememberPageState } from "../../core/state.js";
 import {
   fetchSectorDirectory,
@@ -156,7 +161,9 @@ export function mount(root, routeContext) {
   summaryHeader.append(summaryTitle, summaryBadges);
   const summaryMetrics = document.createElement("div");
   summaryMetrics.className = "panel-body";
-  summaryPanel.append(summaryHeader, summaryMetrics);
+  const themeLinks = document.createElement("div");
+  themeLinks.className = "panel-tools";
+  summaryPanel.append(summaryHeader, summaryMetrics, themeLinks);
 
   // 中部历史图表
   const chartPanel = document.createElement("div");
@@ -253,7 +260,9 @@ export function mount(root, routeContext) {
         `${state.selectedDetailRow.board_kind}:${state.selectedDetailRow.board_id}`
         ? state.selectedDetailRow
         : null;
-    const displayRows = pinnedRow ? [pinnedRow, ...state.dirItems] : state.dirItems;
+    const displayRows = pinnedRow
+      ? [pinnedRow, ...state.dirItems]
+      : state.dirItems;
 
     renderDataTable(leftBody, {
       loading,
@@ -437,6 +446,19 @@ export function mount(root, routeContext) {
       strip.appendChild(card);
     }
     summaryMetrics.appendChild(strip);
+    const limitFeedback = state.membersData?.members?.limit_up_feedback;
+    if (limitFeedback) {
+      summaryMetrics.append(
+        createEvidenceBlock({
+          summary: "板块成员涨停反馈",
+          rows: [
+            ["已确认涨停证券", limitFeedback.count],
+            ["涨停判定覆盖", statusLabel(limitFeedback.status)],
+            ["成员时间质量", statusLabel(limitFeedback.membership_quality)],
+          ],
+        }),
+      );
+    }
 
     // 板块风险判定与外部健康因素拆解（2 列直观卡片）
     const makeFactorRow = (name, desc, badgeText, badgeClass = "tag") => {
@@ -531,11 +553,7 @@ export function mount(root, routeContext) {
       makeFactorRow(
         "1. 是否已处高位（RS20 位次 ≥ 80）",
         `当前 20 日强度同类位次：${rs20Val !== null ? formatRankScore(rs20Val) : "缺失"}（达到 80 即进入高位警戒区）`,
-        rs20Val === null
-          ? "数据缺失"
-          : rs20Val >= 80
-            ? "已处高位"
-            : "未达高位",
+        rs20Val === null ? "数据缺失" : rs20Val >= 80 ? "已处高位" : "未达高位",
         rs20Val === null
           ? "tag tag-warn"
           : rs20Val >= 80
@@ -609,7 +627,9 @@ export function mount(root, routeContext) {
 
     const extConcl = document.createElement("div");
     extConcl.className = "explain-conclusion";
-    const extraReason = b.reason_code ? `（补充原因：${reasonLabel(b.reason_code)}）` : "";
+    const extraReason = b.reason_code
+      ? `（补充原因：${reasonLabel(b.reason_code)}）`
+      : "";
     extConcl.textContent = `${sectorMaturityDescription(maturity)}${extraReason}`;
 
     const extFactors = document.createElement("div");
@@ -625,7 +645,9 @@ export function mount(root, routeContext) {
       makeFactorRow(
         "领涨集中度（是否只靠龙头硬撑）",
         concText,
-        statusLabel(b.concentration_status || (top3 !== null ? "AVAILABLE" : "UNKNOWN")),
+        statusLabel(
+          b.concentration_status || (top3 !== null ? "AVAILABLE" : "UNKNOWN"),
+        ),
         statusTagClass(b.concentration_status || ""),
       ),
     );
@@ -1046,6 +1068,37 @@ export function mount(root, routeContext) {
     const gen = appState.dateGeneration;
 
     if (!onlyMembers) {
+      const researchDate = appState.tradeDate;
+      themeLinks.replaceChildren();
+      requestRead("/api/product/catalysts/board", {
+        params: {
+          research_date: researchDate,
+          board_kind: b.board_kind,
+          board_native_id: b.board_id,
+        },
+        signal,
+        cache: false,
+      })
+        .then((result) => {
+          if (destroyed || signal.aborted || gen !== appState.dateGeneration)
+            return;
+          for (const theme of result.items) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "btn btn-sm";
+            button.textContent = theme.name;
+            button.title = theme.mechanism;
+            button.onclick = () =>
+              navigateTo("catalysts", {
+                themeId: theme.theme_id,
+                researchDate,
+              });
+            themeLinks.append(button);
+          }
+        })
+        .catch(() => {
+          // 关联研究缺失不影响板块本身的行情与成员视图。
+        });
       state.selectedDetailRow = null;
       state.rotationData = null;
       state.pulseData = null;
@@ -1146,6 +1199,8 @@ export function mount(root, routeContext) {
     if (hydratedDetail) {
       renderSelectedSummary();
       renderDirectoryTable(false, null, { scrollSelected: true });
+    } else if (!onlyMembers && settled[0].status === "fulfilled") {
+      renderSelectedSummary();
     }
     renderDetailTab();
   }

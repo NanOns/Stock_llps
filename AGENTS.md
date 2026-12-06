@@ -1,6 +1,6 @@
 # Stock A AGENTS.md：共同开发、数据安全与交付规范 R14
 
-合同：`STOCK-A-AGENT-RULES/R14`。适用唯一工作区 `G:/codex work/Stock A`，对 Codex、Antigravity 及获准开发工具共同生效。本文件是共同边界与最低执行纪律；`GEMINI.md` 为 Antigravity 工作法，不改变本文件、业务合同或授权。常驻规则须精炼且完整加载（Antigravity 单文件上限 24,000 B、共享 20,000 token 预算）；修改业务前按需抽取 [PROJECT_SPEC.md](PROJECT_SPEC.md)、[产品需求.md](docs/requirements/产品需求.md)、[算法合同与升级规则.md](docs/design/算法合同与升级规则.md) 与 [工程与存储规范.md](docs/design/工程与存储规范.md)，禁止凭记忆编码。
+合同：`STOCK-A-AGENT-RULES/R14`。适用 Stock A 及 A22 授权工作树，对 Codex、Antigravity 与获准开发工具共同生效。`GEMINI.md` 不改变规则或授权。完整加载常驻规则（Antigravity 单文件上限 24,000 B、共享 20,000 token）；修改业务前按需读取 [PROJECT_SPEC.md](PROJECT_SPEC.md)、[产品需求.md](docs/requirements/产品需求.md)、[算法合同与升级规则.md](docs/design/算法合同与升级规则.md) 与 [工程与存储规范.md](docs/design/工程与存储规范.md)，禁止凭记忆编码。
 
 ## A01 项目身份
 - 个人 Windows 本地 A 股盘后研究软件，非商业平台、自动交易或分布式系统。优先级：金融数值、时间语义与数据安全 → 正常用户路径与真实闭环 → 原功能保护与必要回归 → 效率与 Token → 文档形式。
@@ -23,7 +23,7 @@
 
 ## A05 来源分工与双价格坐标
 - BaoStock 为股票 OHLC 唯一正式主源：`adjustflag=3` 未复权用于真实交易价、涨跌停制度、原始量额/换手；`adjustflag=2` 前复权用于跨日连续收益、MA/ATR、趋势、突破回踩及日周月结构。双坐标独立采集保存，禁混用、合并或由复权价反推原始成交额；后验前复权标 `NON_PIT`。
-- TDX 仅提供行业/GN 概念目录与成员；本地 `D:/new_tdx` 及配置源根永久只读（含子进程、链接、解压、缓存、日志），仅按明确授权读取行业/GN 成员。禁恢复 TDX 股票价格回退、公告解析、自研复权及新闻/资讯/题材映射。旧 `source-phase0` 或本地 TDX 缺失不阻断普通 BaoStock 任务。
+- TDX 仅提供行业/GN 概念目录与成员；本地 `D:/new_tdx` 及配置源根永久只读（含子进程、链接、解压、缓存、日志），仅按明确授权读取行业/GN 成员。禁恢复 TDX 股票价格回退、公告解析、自研复权及旧新闻/题材映射。R3 授权共享 BaoStock 财务与估值、公开事件证据及受控 Auto 的静态实现，真实采集与调度仍按 A07 授权。旧 `source-phase0` 或本地 TDX 缺失不阻断普通 BaoStock 任务。
 - 来源能力按字段与消费者判定，登录/包名/HTTP 成功或代码池不等于数据可用。请求须绑定正式配置护栏，区分事前预算预扣与实际发送/失败结算，核实整任务总预算及锁连接存活（失联即停）。TDX 源包 SHA 仅留接收校验入口，禁向下游传 SHA，不伪造 BaoStock 包摘要。
 
 ## A06 动态市场、证券身份与研究范围
@@ -82,7 +82,7 @@
 - 可修代码/SQL/接口缺陷本轮直修；真实前置缺失仅局部阻断对应依赖（未来会话标 `NOT_DUE/WAIT_FUTURE`），其余独立目标继续；禁因猜测风险停工、新建门禁或重复索要已有权限。
 
 ## A22 Git 白名单、分支授权与禁止 LFS
-- 唯一开发分支 `dev`，远端 `origin=https://github.com/NanOns/Stock_llps.git`，授权内正常中文提交并 `git push origin dev`；禁操作/合并/推送 `main`、force push、改远端或建额外长期分支。推送不等于生产切换。
+- 日常开发分支 `dev`，远端 `origin=https://github.com/NanOns/Stock_llps.git`，授权内正常中文提交并 `git push origin dev`。EXT01 按用户授权仅在独立 `G:/codex work/Stock A_ext` 工作树施工并提交、推送 `dev-ext`，合并另行授权。禁操作/合并/推送 `main`、force push、改远端或建额外长期分支。推送不等于生产切换。
 - 白名单仅限：`src/`、`web/`、`migrations/`、`resources/`、`config/` 无密生产内容，根 `AGENTS.md / GEMINI.md / PROJECT_SPEC.md / README.md`，`docs/requirements|design|changes/` 正式规范，必要业务依赖/锁定/打包清单，最小 `.gitignore / .gitattributes` 及唯一守卫 `devtools/stock_a_git_guard.py`（其它 `devtools/` 不开放）。测试、fixture、任务卡、`RESULT_*.md`、回执、日志、截图、缓存、快照、安装包、密钥及 IDE 状态严禁入 Git。
 - 保持本地 `pre-commit / pre-push` 守卫有效，守卫不入业务依赖；禁 `git add -f`、`--no-verify` 或关钩子。提交前逐文件查 `git diff --cached`，误暂存仅撤索引不删用户文件。新旧项目全面禁 Git LFS（禁规则、指针、上传及下载依赖，`.gitattributes` 禁 `lfs`），不恢复已删旧仓。
 
@@ -99,8 +99,8 @@
 - 复杂任务最多拆 5 个并行工作包，主执行者统一接口与合并验证，保持唯一 PG 写者。核心算法、跨模块编排与 PG 结构变更做实质计划核查与必要独立复核（须从任务/合同/源码独立推导；无独立条件时明示“仅完成开发者自审”，禁伪造外审），局部小修轻量自审。
 
 ## A27 线上线下协作、预审、多工具接力与交付
-- 协作与接力：线上 ChatGPT 独立审计、发卡与最终裁定；线下 Codex 主开发、Antigravity 可同工作区接力或独立复核，共享 `dev`、唯一 PG 与任务内授权，线下不自批下一批。开工仅核 `dev` 与当前状态，同批不重复刷远端或旧报告。跨工具接力先确认原执行者停写，盘点未提交改动、已测结果与断点续推，保留有效成果，不重跑无影响测试、不重下/重建、不另起工作区/库/Runner。
-- 实质预审：按指定任务与本地同步副本核对目标、合同、现役代码、依赖与预期，报告开头记 `可执行` / `有非阻断疑问，继续` / `局部阻断` 及依据。歧义、建议或未来依赖写疑问说明并按最窄合同口径继续；仅真实权限/安全拒绝、不可逆风险、核心语义不明、缺不可替代输入或硬合同冲突才局部暂停对应项，其余独立目标继续。禁悄改目标、阈值或数学。
+- 协作与接力：线上 ChatGPT 负责审计、发卡与裁定。线下 Codex 开发、Antigravity 可在同工作区接力或复核，按任务使用授权分支与唯一 PG，不自批下一批。开工核分支和当前状态，同批不重查远端或旧报告。接力先确认原执行者停写，再盘点改动、验证与断点；保留有效成果，不重复测试、采集、重建或另起工作区/库/Runner。
+- 实质预审：按任务和本地副本核目标、合同、源码、依赖及预期，报告开头记 `可执行` / `有非阻断疑问，继续` / `局部阻断` 及依据。记明歧义并按最窄合同口径继续。真实权限或安全拒绝、不可逆风险、核心语义不明、不可替代输入缺失或硬合同冲突才局部停工。禁悄改目标、阈值或数学。
 - 逐项核验：任务目标与测试 ID 逐一交代（`PASS / FAIL / BLOCKED / NOT_RUN`），列场景、独立预期、实际与复核命令/位置；Mock、静态、真实 PG、API、浏览器、来源与 PIT 证据分层标注不冒充。禁全量重建的代码/Mock 任务不因未跑被禁重建判失败，如实注真实数据未验收。
 - 脚本先自检后执行：新增/修改测试脚本优先复用 `preflight_check.py` 完成自检（通读、`py_compile`/`ruff F821`、关键调用签名绑定、现役 PG 列/约束与只读 `EXPLAIN`、五端常量及清理范围，禁双轨合同表），禁边跑耗时测试边修低级错；失败先分类再定点复验分段，接力必核 `runtime/` 残留句柄；耗时测试在 `RESULT` 简记各段耗时与瓶颈，禁无分析重跑长任务或超时判 `PASS`（主 Agent 统管共享 fixture 与 PG 写入）。
 - 唯一交付与本地 Drive 同步：每批写唯一精炼 `RESULT_<批次>.md`（任务名/链接、预审疑问、基线与最终 SHA/分支、改动与未改范围、根因与正常链、逐项测试表、PG 读回与回收、是否独立复核、未验收边界与红线遵守）至 `G:/codex work/Stock A 交付/过程资料/`，再直接复制到 `G:\Google driver sync\Stock_a\` 并校验存在、大小与 SHA-256 一致（线下日常不调在线 Drive API/浏览器、不改云端权限；不可用标 `DELIVERY_PENDING` 请用户处理，禁塞 Git；原生文档未物化请求本地副本或一次性授权）。代码经 `git diff --cached` 与守卫核验后 `git push origin dev`，线下标 `IMPLEMENTED_PENDING_REVIEW`，待线上裁定（`PASS / PASS_SCOPED / PARTIAL / BLOCKED`）并更唯一 `CURRENT`。

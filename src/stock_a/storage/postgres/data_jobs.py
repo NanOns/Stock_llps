@@ -6226,6 +6226,16 @@ def _cleanup_preview_in_cursor(
         spec.get("cleanup_tables", (spec["child_table"], spec["parent_table"]))
     )
     affected_sessions = set(sessions)
+    limit_observation_days: tuple[date, ...] = ()
+    if module_code in {"PRICE_LIMITS", "LIMIT_UP_LADDER"}:
+        from stock_a.storage.postgres.limit_research import (
+            limit_cleanup_observation_days,
+        )
+
+        limit_observation_days = limit_cleanup_observation_days(
+            cursor, sessions=sessions, cutoff=cutoff
+        )
+        affected_sessions.update(limit_observation_days)
     for version in versions:
         affected_sessions.update(
             session
@@ -6281,6 +6291,15 @@ def _cleanup_preview_in_cursor(
             for blocker in blockers
         ],
     ]
+    if limit_observation_days:
+        dependency_rows.append(
+            {
+                "table": "stock.limit_tracking_day",
+                "relation": "依赖清理会话的涨停专题观察转为待补",
+                "rows": len(limit_observation_days),
+                "handled": True,
+            }
+        )
     versions_for_key = []
     for version in versions:
         serialized_version = {
@@ -6800,15 +6819,24 @@ def clear_derived_module(
                 ] += cursor.rowcount
                 cursor.execute(
                     """DELETE FROM stock.source_d1_anchor_day_observations
-                       WHERE target_session=%s""",
+                       WHERE target_session=%s
+                       RETURNING target_session, source_symbol, anchor_id""",
                     (target_session,),
                 )
-                deleted_rows["stock.source_d1_anchor_day_observations"] += (
-                    cursor.rowcount
+                removed_d1_observations = cursor.fetchall()
+                deleted_rows["stock.source_d1_anchor_day_observations"] += len(
+                    removed_d1_observations
                 )
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_d1_anchor_day_observations"
-                ] += cursor.rowcount
+                ] += len(removed_d1_observations)
+                from stock_a.storage.postgres.limit_research import (
+                    refresh_limit_structure_dependencies,
+                )
+
+                refresh_limit_structure_dependencies(
+                    cursor, changes=removed_d1_observations, cutoff=cutoff
+                )
             elif module_code == "MARKET_PARTICIPATION":
                 cursor.execute(
                     """DELETE FROM stock.source_market_participation_unknown_reasons r
@@ -7111,6 +7139,13 @@ def clear_derived_module(
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_price_limit_day_facts"
                 ] += cursor.rowcount
+                from stock_a.storage.postgres.limit_research import (
+                    invalidate_limit_day_dependencies,
+                )
+
+                invalidate_limit_day_dependencies(
+                    cursor, session=target_session, cutoff=cutoff, relimit_symbols=None
+                )
             elif module_code == "LIMIT_UP_LADDER":
                 cursor.execute(
                     """DELETE FROM stock.source_limit_up_streak_day_facts
@@ -7123,6 +7158,13 @@ def clear_derived_module(
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_limit_up_streak_day_facts"
                 ] += cursor.rowcount
+                from stock_a.storage.postgres.limit_research import (
+                    invalidate_limit_day_dependencies,
+                )
+
+                invalidate_limit_day_dependencies(
+                    cursor, session=target_session, cutoff=cutoff
+                )
             elif module_code == "CROSS_SECTION":
                 cursor.execute(
                     """DELETE FROM stock.source_cross_section_endpoints

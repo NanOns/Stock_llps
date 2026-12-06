@@ -231,6 +231,28 @@ def persist_limit_up_streaks_for_session(
                    reason = EXCLUDED.reason""",
             records,
         )
+        changed_streaks = [
+            symbol
+            for symbol in existing.keys() | expected.keys()
+            if existing.get(symbol, (None,) * 7)[5:7]
+            != expected.get(symbol, (None,) * 7)[5:7]
+        ]
+        if changed_streaks:
+            cursor.execute(
+                """
+                SELECT 1 FROM stock.limit_research_event
+                WHERE t0_session = %s AND currently_confirmed
+                  AND source_symbol = ANY(%s::text[])
+                LIMIT 1
+                """,
+                (target_session, changed_streaks),
+            )
+            if cursor.fetchone() is not None:
+                from .limit_research import invalidate_limit_day_dependencies
+
+                invalidate_limit_day_dependencies(
+                    cursor, session=target_session, cutoff=research_cutoff
+                )
 
     return {
         "status": "PERSISTED",

@@ -120,6 +120,12 @@ _MIGRATION_FILES = (
     "0106_r04_d0_admission_raw_fact_id_idx.sql",
     "0107_star_board_d1_structure_scope.sql",
     "0108_rps_pulse_t0_change_fk_idx.sql",
+    "0109_shared_fundamental_sources.sql",
+    "0110_limit_research_birth_and_coverage.sql",
+    "0111_limit_research_observations.sql",
+    "0112_limit_research_outcomes.sql",
+    "0113_catalyst_facts_and_links.sql",
+    "0114_fundamental_changes.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -209,6 +215,7 @@ _TASK_SCOPE_MIGRATIONS = {
     "R04_D0_ADMISSION_FK_INDEX_AND_P0_CLOSURE_20261202": frozenset({106}),
     "T17_STAR_BOARD_RESEARCH_SCOPE_20261202": frozenset({107}),
     "T18_RPS_PULSE_T0_CHANGE_FK_IDX_20261203": frozenset({108}),
+    "EXT01_20261205": frozenset(range(109, 115)),
 }
 _BASE_TABLES = {
     "installation_identity",
@@ -508,6 +515,45 @@ _RELATIONS_BY_MIGRATION_COUNT[105] = _RELATIONS_BY_MIGRATION_COUNT[104] - {
 _RELATIONS_BY_MIGRATION_COUNT[106] = _RELATIONS_BY_MIGRATION_COUNT[105]
 _RELATIONS_BY_MIGRATION_COUNT[107] = _RELATIONS_BY_MIGRATION_COUNT[106]
 _RELATIONS_BY_MIGRATION_COUNT[108] = _RELATIONS_BY_MIGRATION_COUNT[107]
+_RELATIONS_BY_MIGRATION_COUNT[109] = _RELATIONS_BY_MIGRATION_COUNT[108] | {
+    "fund_profit_quarter",
+    "fund_operation_quarter",
+    "fund_growth_quarter",
+    "fund_balance_quarter",
+    "fund_cashflow_quarter",
+    "fund_dupont_quarter",
+    "fund_quarter_check",
+    "fund_valuation_day",
+    "fund_valuation_retry",
+}
+_RELATIONS_BY_MIGRATION_COUNT[110] = _RELATIONS_BY_MIGRATION_COUNT[109] | {
+    "limit_research_coverage_day",
+    "limit_research_coverage_board_day",
+    "limit_research_event",
+}
+_RELATIONS_BY_MIGRATION_COUNT[111] = _RELATIONS_BY_MIGRATION_COUNT[110] | {
+    "limit_tracking_day",
+    "limit_event_observation",
+    "limit_stock_day",
+}
+_RELATIONS_BY_MIGRATION_COUNT[112] = _RELATIONS_BY_MIGRATION_COUNT[111] | {
+    "limit_research_outcome",
+}
+_RELATIONS_BY_MIGRATION_COUNT[113] = _RELATIONS_BY_MIGRATION_COUNT[112] | {
+    "catalyst_event",
+    "catalyst_evidence",
+    "catalyst_theme",
+    "catalyst_theme_event",
+    "catalyst_stock_relation",
+    "limit_catalyst_assessment",
+    "limit_catalyst_link",
+    "catalyst_source_coverage",
+    "catalyst_board_relation",
+    "catalyst_theme_day",
+}
+_RELATIONS_BY_MIGRATION_COUNT[114] = _RELATIONS_BY_MIGRATION_COUNT[113] | {
+    "fund_change_fact",
+}
 
 
 class BindingRefused(Exception):

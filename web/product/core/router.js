@@ -15,6 +15,8 @@ export const VALID_ROUTES = new Set([
   "sectors",
   "stocks",
   "focus",
+  "catalysts",
+  "limit-up",
   "daily",
   "initialize",
   "diagnostics",

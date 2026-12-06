@@ -633,6 +633,32 @@ def persist_market_index_daily_bars(
                 ),
             )
             inserted += 1
+            endpoint = (
+                item["official_code"],
+                item["bar_status"],
+                item["close_points"],
+                item["price_quality"],
+            )
+            if (
+                existing is None
+                or (existing[1], existing[2], existing[6], existing[11]) != endpoint
+            ):
+                cursor.execute(
+                    """
+                    WITH revised AS (
+                        UPDATE stock.limit_research_outcome o
+                           SET market_return = NULL, market_excess = NULL, market_quality = 'NOT_COMPUTED'
+                          FROM stock.limit_research_event e
+                         WHERE o.limit_event_id = e.limit_event_id
+                           AND o.market_benchmark_symbol = %s
+                           AND (e.t0_session = %s OR o.due_session = %s)
+                        RETURNING o.due_session
+                    )
+                    UPDATE stock.limit_tracking_day d SET needs_refresh = TRUE
+                    WHERE d.trade_date IN (SELECT due_session FROM revised)
+                    """,
+                    (item["source_symbol"], item["session_date"], item["session_date"]),
+                )
     return {
         "status": "NO_CHANGE" if inserted == 0 else "PERSISTED",
         "source_capture_id": source_capture_id,

@@ -19,6 +19,7 @@ from stock_a.sources.baostock.identity import (
 )
 
 from . import source_raw
+from .fundamental import persist_raw_valuations
 from .typed import _finite_decimal
 
 
@@ -2357,6 +2358,8 @@ def persist_baostock_price_batch(
         price_rows_business_changed_by_session: dict[date, int] = {}
         raw_business_changed_by_session: dict[date, int] = {}
         business_changed_symbols: set[str] = set()
+        revised_keys: list[tuple[str, date]] = []
+        revised_raw_keys: list[tuple[str, date]] = []
         price_rows_inserted_by_session: dict[date, int] = {}
         price_rows_updated_business_by_session: dict[date, int] = {}
         for key, record in record_by_key.items():
@@ -2452,7 +2455,11 @@ def persist_baostock_price_batch(
                     price_rows_business_changed_by_session.get(session, 0) + 1
                 )
                 business_changed_symbols.add(source_symbol)
+                if existing is not None:
+                    revised_keys.append((source_symbol, session))
                 if _price_row_raw_changed(existing, merged):
+                    if existing is not None:
+                        revised_raw_keys.append((source_symbol, session))
                     raw_business_changed_by_session[session] = (
                         raw_business_changed_by_session.get(session, 0) + 1
                     )
@@ -2673,6 +2680,13 @@ def persist_baostock_price_batch(
             "database_write_attempted": True,
             "source_io_attempted": False,
         }
+        persist_raw_valuations(cursor, records)
+        if revised_keys:
+            from .limit_research import invalidate_limit_price_revisions
+
+            invalidate_limit_price_revisions(
+                cursor, changed=revised_keys, raw_changed=revised_raw_keys
+            )
         if on_persisted_in_tx is not None:
             extra = on_persisted_in_tx(cursor, result)
             if isinstance(extra, Mapping):

@@ -29,7 +29,11 @@ import {
   statusLabel,
   statusTagClass,
 } from "../../core/labels.js";
-import { navigateToSector, navigateToStock } from "../../core/router.js";
+import {
+  navigateTo,
+  navigateToSector,
+  navigateToStock,
+} from "../../core/router.js";
 import { appState } from "../../core/state.js";
 import {
   fetchExplorationCohortKeys,
@@ -122,6 +126,14 @@ export function mount(root, routeContext) {
     leftHead.innerHTML = `<h3 class="panel-title">正式 Focus 跟踪（共 ${formatInt(data.total)} 条${filterTitle}）</h3>`;
     const headTools = document.createElement("div");
     headTools.className = "panel-tools";
+    const limitTracking = document.createElement("button");
+    limitTracking.type = "button";
+    limitTracking.className = "btn btn-sm";
+    limitTracking.textContent = "查看涨停专题追踪池";
+    limitTracking.addEventListener("click", () =>
+      navigateTo("limit-up", { tab: "tracking", symbol: state.filterSymbol }),
+    );
+    headTools.appendChild(limitTracking);
     if (state.filterSymbol) {
       const clearBtn = document.createElement("button");
       clearBtn.type = "button";

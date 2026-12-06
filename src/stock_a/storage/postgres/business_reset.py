@@ -32,6 +32,40 @@ _PRESERVED_SYSTEM_TABLES = frozenset(
         "source_baostock_unit_contracts",
     }
 )
+_PRESERVED_EXT01_RESEARCH_TABLES = frozenset(
+    {
+        "catalyst_event",
+        "catalyst_evidence",
+        "catalyst_theme",
+        "catalyst_theme_event",
+        "catalyst_stock_relation",
+        "catalyst_source_coverage",
+        "catalyst_board_relation",
+        "catalyst_theme_day",
+    }
+)
+_EXT01_RESET_TABLES_BY_VERSION = {
+    109: {
+        "fund_profit_quarter",
+        "fund_operation_quarter",
+        "fund_growth_quarter",
+        "fund_balance_quarter",
+        "fund_cashflow_quarter",
+        "fund_dupont_quarter",
+        "fund_quarter_check",
+        "fund_valuation_day",
+        "fund_valuation_retry",
+    },
+    110: {
+        "limit_research_coverage_day",
+        "limit_research_coverage_board_day",
+        "limit_research_event",
+    },
+    111: {"limit_tracking_day", "limit_event_observation", "limit_stock_day"},
+    112: {"limit_research_outcome"},
+    113: {"limit_catalyst_assessment", "limit_catalyst_link"},
+    114: {"fund_change_fact"},
+}
 _BASE_BUSINESS_FACT_TABLES = frozenset(
     {
         "baostock_daily_api_quota_ledger",
@@ -137,10 +171,17 @@ def _business_fact_tables(config: Mapping[str, Any]) -> frozenset[str]:
             "RESET_MIGRATION_VERSION_UNAVAILABLE",
             "重置前必须绑定有效的PG迁移版本；不能猜测旧或新表清单。",
         )
-    return (
+    base = (
         _BASE_BUSINESS_FACT_TABLES | _SOURCE_SWITCH_RETIRED_TABLES
         if migration_version < 55
         else _BASE_BUSINESS_FACT_TABLES
+    )
+    return base.union(
+        *(
+            tables
+            for version, tables in _EXT01_RESET_TABLES_BY_VERSION.items()
+            if migration_version >= version
+        )
     )
 
 
@@ -157,7 +198,12 @@ def _table_inventory(
            ORDER BY c.relname"""
     )
     actual = {str(row[0]) for row in cursor.fetchall()}
-    unknown = actual - _PRESERVED_SYSTEM_TABLES - business_tables
+    unknown = (
+        actual
+        - _PRESERVED_SYSTEM_TABLES
+        - _PRESERVED_EXT01_RESEARCH_TABLES
+        - business_tables
+    )
     missing = business_tables - actual
     missing_system = _PRESERVED_SYSTEM_TABLES - actual
     if unknown:

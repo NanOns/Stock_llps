@@ -236,8 +236,8 @@ def persist_baostock_stock_basic(
             )
             for item in normalized
         }
+        existing = {row[0]: tuple(row[1:]) for row in existing_rows}
         if existing_rows:
-            existing = {row[0]: tuple(row[1:]) for row in existing_rows}
             if existing == expected:
                 cursor.executemany(
                     """UPDATE stock.source_baostock_stock_basic
@@ -300,6 +300,20 @@ def persist_baostock_stock_basic(
                 for item in normalized
             ],
         )
+
+        identity_columns = (0, 1, 3, 4, 5, 6, 7)
+        changed_symbols = [
+            symbol
+            for symbol, values in expected.items()
+            if symbol not in existing
+            or any(
+                values[index] != existing[symbol][index] for index in identity_columns
+            )
+        ]
+        if changed_symbols:
+            from .limit_research import invalidate_limit_identity_revisions
+
+            invalidate_limit_identity_revisions(cursor, symbols=changed_symbols)
 
     return {
         "status": "PERSISTED",
@@ -468,6 +482,14 @@ def persist_baostock_session_directory(
                 )
                 for item in normalized
             ],
+        )
+
+        cursor.execute(
+            """
+            UPDATE stock.limit_research_coverage_day SET needs_refresh = TRUE
+            WHERE trade_date = %s
+            """,
+            (session_date,),
         )
 
     return {

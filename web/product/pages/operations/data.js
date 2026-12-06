@@ -68,3 +68,21 @@ export async function fetchSourceCacheStatus({ signal = null } = {}) {
     signal,
   });
 }
+
+export function fetchValuationCoverage({ targetSession, signal = null }) {
+  return requestRead("/api/product/data-jobs/valuation-coverage", {
+    params: { target_session: targetSession },
+    priority: "normal",
+    domain: "operations",
+    cache: false,
+    signal,
+  });
+}
+
+export function fetchResearchAutoStatus({ signal }) {
+  return requestRead("/api/product/research-auto/status", {
+    domain: "operations",
+    cache: false,
+    signal,
+  });
+}

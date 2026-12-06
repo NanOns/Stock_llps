@@ -707,17 +707,24 @@ def check_records(
                     path = "config/" + entry["path"]
                     if (
                         path_error(path)
-                        or entry["role"]
-                        not in {
-                            "BUSINESS_RUNTIME_CONFIGURATION",
-                            "BUSINESS_PIPELINE_DESIGN_CONTRACT",
-                            "BUSINESS_PIPELINE_DESIGN_CONTRACT_MODULE",
-                            "BUSINESS_PARAMETER_CONTRACT",
-                            "BUSINESS_SOURCE_CONTRACT",
-                            "BUSINESS_CONFIGURATION_SCHEMA",
-                            "PRICE_PROFILE_SEMANTICS_CONTRACT",
-                            "PRICE_PROFILE_SEMANTICS_MODULE",
-                        }
+                        or (
+                            entry["role"]
+                            not in {
+                                "BUSINESS_RUNTIME_CONFIGURATION",
+                                "BUSINESS_PIPELINE_DESIGN_CONTRACT",
+                                "BUSINESS_PIPELINE_DESIGN_CONTRACT_MODULE",
+                                "BUSINESS_PARAMETER_CONTRACT",
+                                "BUSINESS_SOURCE_CONTRACT",
+                                "BUSINESS_CONFIGURATION_SCHEMA",
+                                "PRICE_PROFILE_SEMANTICS_CONTRACT",
+                                "PRICE_PROFILE_SEMANTICS_MODULE",
+                            }
+                            and not (
+                                path == "config/research-auto/antigravity.template.json"
+                                and entry["role"] == "RESEARCH_AUTO_TEMPLATE"
+                                and entry.get("contract") == "STOCK-A-RESEARCH-AUTO/R1"
+                            )
+                        )
                         or not entry.get("contract")
                         or not entry.get("consumer")
                     ):
@@ -815,9 +822,13 @@ def main():
     root = (
         git("rev-parse", "--show-toplevel").decode("utf-8").strip().replace("\\", "/")
     )
-    if root.casefold() != "g:/codex work/stock a":
-        raise RuntimeError("Stock A准入只适用于批准的唯一工作空间")
     mode = sys.argv[1] if len(sys.argv) > 1 else "index"
+    if root.casefold() == "g:/codex work/stock a_ext":
+        branch = git("branch", "--show-current").decode("utf-8").strip()
+        if branch != "dev-ext":
+            raise RuntimeError("EXT01工作树仅允许dev-ext分支")
+    elif root.casefold() != "g:/codex work/stock a":
+        raise RuntimeError("Stock A准入只适用于批准的唯一工作空间")
     if mode == "business-check":
         if len(sys.argv) != 4 or sys.argv[2] != "--root":
             raise RuntimeError("business-check必须提供--root目录")
@@ -830,6 +841,10 @@ def main():
             if len(fields) != 4:
                 raise RuntimeError("Git推送引用格式无效")
             local_ref, local_sha, remote_ref, remote_sha = fields
+            if root.casefold() == "g:/codex work/stock a_ext" and (
+                local_ref != "refs/heads/dev-ext" or remote_ref != "refs/heads/dev-ext"
+            ):
+                raise RuntimeError("EXT01工作树仅允许推送dev-ext")
             if set(local_sha) == {"0"}:
                 continue
             check_records(

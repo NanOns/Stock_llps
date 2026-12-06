@@ -41,6 +41,7 @@ import {
 import { navigateTo, navigateToSector } from "../../core/router.js";
 import {
   fetchStockFocusHistory,
+  fetchStockFundamental,
   fetchStockIdentity,
   fetchStockLooSupport,
   fetchStockPeriods,
@@ -124,6 +125,22 @@ export function mountStockDetailView(
       onSelectSibling?.(siblings[curIdx + 1]),
     );
     navBox.append(prevBtn, nextBtn);
+  }
+  for (const [route, label] of [
+    ["catalysts", "事件催化"],
+    ["limit-up", "当日涨停样本"],
+  ]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-sm";
+    button.textContent = label;
+    button.addEventListener("click", () =>
+      navigateTo(route, {
+        symbol,
+        ...(route === "catalysts" ? { researchDate: tradeDate } : {}),
+      }),
+    );
+    navBox.append(button);
   }
   topBar.append(leftBox, navBox);
 
@@ -282,7 +299,7 @@ export function mountStockDetailView(
   );
   explainPanel.append(explainHeader, explainBody);
 
-  // 4. 底部 6 标签深度分析区
+  // 底部深度分析区
   const detailPanel = document.createElement("div");
   detailPanel.className = "panel";
   const detailHeader = document.createElement("div");
@@ -294,6 +311,7 @@ export function mountStockDetailView(
       { id: "relative", label: "相对地位与LOO" },
       { id: "admission", label: "入选与未入选解释" },
       { id: "history", label: "历史跟踪" },
+      { id: "fundamental", label: "基本面与估值" },
       { id: "evidence", label: "数据证据" },
     ],
     activeId: "structure",
@@ -599,7 +617,8 @@ export function mountStockDetailView(
           kind: "not_computed",
           inline: true,
           title: "该日期暂无正式风险与场景判定拆解",
-          detail: "仅已完成正式研究计算的业务日与正式研究范围内证券展示完整拆解。",
+          detail:
+            "仅已完成正式研究计算的业务日与正式研究范围内证券展示完整拆解。",
         }),
       );
       return;
@@ -777,7 +796,11 @@ export function mountStockDetailView(
       buildFactorItem(
         "接下来重点看什么",
         scInfo.watch,
-        scCode === "CORE_EARLY" ? "预备观察" : scCode === "NONE" ? "未命中" : "标准形态",
+        scCode === "CORE_EARLY"
+          ? "预备观察"
+          : scCode === "NONE"
+            ? "未命中"
+            : "标准形态",
         scCode === "CORE_EARLY"
           ? "tag tag-warn"
           : scCode === "NONE"
@@ -785,7 +808,9 @@ export function mountStockDetailView(
             : "tag tag-accent",
       ),
     );
-    const d1Cnt = Number(row.d1_structures?.length ?? row.d1_structure_count ?? 0);
+    const d1Cnt = Number(
+      row.d1_structures?.length ?? row.d1_structure_count ?? 0,
+    );
     scFactors.appendChild(
       buildFactorItem(
         "K线结构参考线（D1）",
@@ -799,7 +824,9 @@ export function mountStockDetailView(
     // 卡片 3：主要变化、原因与未入选完整明细
     const chCard = document.createElement("div");
     chCard.className = "explain-card";
-    const prioSt = String(row.priority_status || row.status || "UNKNOWN").toUpperCase();
+    const prioSt = String(
+      row.priority_status || row.status || "UNKNOWN",
+    ).toUpperCase();
 
     const chHead = document.createElement("div");
     chHead.className = "explain-card-head";
@@ -935,6 +962,11 @@ export function mountStockDetailView(
     const row = extractStockRow();
     const tab = viewState.detailTab;
 
+    if (tab === "fundamental") {
+      renderFundamentalTab();
+      return;
+    }
+
     if (tab === "structure") {
       const qfqPts = viewState.qfqTimeline?.points || [];
       const latest = qfqPts[qfqPts.length - 1] || {};
@@ -977,8 +1009,9 @@ export function mountStockDetailView(
       const rawPts =
         viewState.rawTimeline?.points || viewState.rawQuote?.points || [];
       const targetRaw =
-        rawPts.find((p) => String(p?.session_date || "") === String(tradeDate)) ||
-        null;
+        rawPts.find(
+          (p) => String(p?.session_date || "") === String(tradeDate),
+        ) || null;
       const bar = targetRaw?.raw_ohlc || {};
       const act = targetRaw?.raw_activity || bar;
       const rawVol = act.volume ?? act.raw_volume ?? act.vol ?? bar.volume;
@@ -1018,7 +1051,9 @@ export function mountStockDetailView(
             ],
             [
               "20日额比",
-              formatRatio(row?.amount_ratio20 ?? targetRaw?.core_amount_ratio20),
+              formatRatio(
+                row?.amount_ratio20 ?? targetRaw?.core_amount_ratio20,
+              ),
             ],
             ["前20日均额", prior20Text],
           ],
@@ -1141,9 +1176,7 @@ export function mountStockDetailView(
             ([, v]) => String(v?.state || "").toUpperCase() === "TRUE",
           );
           if (matched.length > 0) {
-            return matched
-              .map(([k]) => `${scenarioLabel(k)}：符合`)
-              .join("；");
+            return matched.map(([k]) => `${scenarioLabel(k)}：符合`).join("；");
           }
           const baseState = row.d0?.after_state;
           if (baseState) {
@@ -1162,7 +1195,10 @@ export function mountStockDetailView(
         return statusLabel("NOT_COMPUTED");
       })();
       const exclText = (() => {
-        if (Array.isArray(row.exclusion_reasons) && row.exclusion_reasons.length > 0) {
+        if (
+          Array.isArray(row.exclusion_reasons) &&
+          row.exclusion_reasons.length > 0
+        ) {
           return row.exclusion_reasons.map((r) => reasonLabel(r)).join("；");
         }
         if (row.exclusion_reason) return reasonLabel(row.exclusion_reason);
@@ -1341,6 +1377,158 @@ export function mountStockDetailView(
         ],
       }),
     );
+  }
+
+  function renderFundamentalTab() {
+    const view = document.createElement("select");
+    view.setAttribute("aria-label", "财务研究视角");
+    view.add(new Option("当前复盘", "RETROSPECTIVE"));
+    view.add(new Option("当时可得", "AS_KNOWN"));
+    const host = document.createElement("div");
+    detailBody.append(view, host);
+    let requestId = 0;
+
+    async function load() {
+      const id = ++requestId;
+      const { signal } = activeCtrl;
+      host.replaceChildren(
+        createStatusView({
+          kind: "loading",
+          inline: true,
+          title: "读取财务与估值…",
+        }),
+      );
+      try {
+        const result = await fetchStockFundamental({
+          tradeDate,
+          symbol,
+          view: view.value,
+          signal,
+        });
+        if (destroyed || !host.isConnected || id !== requestId) return;
+        host.replaceChildren(
+          createEvidenceBlock({
+            summary: "日频估值与历史分位",
+            open: true,
+            rows: [
+              ["观察日", result.as_of],
+              ["研究截止时钟", result.cutoff],
+              ["数据状态", statusLabel(result.quality)],
+              [
+                "估值样本上市段",
+                result.listing_start || "缺少可证上市段，历史分位暂不可算",
+              ],
+              ...[
+                ["pe_ttm", "滚动市盈率"],
+                ["pb_mrq", "市净率"],
+                ["ps_ttm", "滚动市销率"],
+                ["pcf_ncf_ttm", "滚动市现率"],
+              ].flatMap(([key, label]) => {
+                const rank = result.valuation.ranks[key];
+                return [
+                  [label, result.valuation.current?.[key]],
+                  [`${label}分位`, formatPercent(rank.percentile)],
+                  [
+                    `${label}样本`,
+                    rank.count
+                      ? `${rank.count} 个 · ${rank.first_session} 至 ${rank.last_session}`
+                      : "无有效样本",
+                  ],
+                ];
+              }),
+            ],
+          }),
+        );
+        const families = {
+          PROFIT: "盈利",
+          OPERATION: "营运",
+          GROWTH: "成长",
+          BALANCE: "偿债",
+          CASHFLOW: "现金流",
+          DUPONT: "杜邦",
+        };
+        for (const item of result.changes || []) {
+          const labels = {
+            DISCLOSED: "新披露",
+            REVISED: "报告修订",
+            SOURCE_REPORTED_YOY: "来源同比",
+          };
+          host.append(
+            createEvidenceBlock({
+              summary: `${families[item.family]} · ${labels[item.change_kind] || item.change_kind}`,
+              rows: [
+                ["报告期", item.report_end],
+                ["可用时钟", item.available_at],
+                ["指标", item.metric_code],
+                ["原生值", item.current_value],
+                ["同期基期", item.prior_report_end],
+                ["基期原生值", item.prior_value],
+                ["原生差值", item.delta_value],
+                [
+                  "原生值变动率（口径待核）",
+                  formatPercent(item.native_relative_change),
+                ],
+                ["口径限制", item.reason],
+              ],
+            }),
+          );
+        }
+        const metadata = {
+          source_symbol: "来源代码",
+          listing_start: "上市段起日",
+          report_end: "报告截止日",
+          published_date: "披露日",
+          captured_at: "采集时钟",
+          value_available_at: "可用时钟",
+          quality: "数据质量",
+        };
+        for (const [family, reports] of Object.entries(result.reports)) {
+          if (!reports.length) {
+            host.append(
+              createEvidenceBlock({
+                summary: `${families[family]} · 暂无该视角可得报告`,
+                rows: [["状态", "NOT_COMPUTED"]],
+              }),
+            );
+            continue;
+          }
+          for (const report of reports) {
+            host.append(
+              createEvidenceBlock({
+                summary: `${families[family]} · ${report.report_end}`,
+                rows: [
+                  ...Object.entries(report)
+                    .filter(([key]) => key !== "field_issues")
+                    .map(([key, value]) => [metadata[key] || key, value]),
+                  ...Object.entries(report.field_issues || {}),
+                ],
+              }),
+            );
+          }
+        }
+      } catch (error) {
+        if (
+          destroyed ||
+          !host.isConnected ||
+          id !== requestId ||
+          signal.aborted
+        )
+          return;
+        host.replaceChildren(
+          createStatusView({
+            kind: "error",
+            inline: true,
+            title: "基本面读取失败",
+            detail: error.message,
+            actionLabel: "重试",
+            onAction: load,
+          }),
+        );
+      }
+    }
+
+    view.addEventListener("change", load);
+    load();
   }
 
   let chartSeq = 0;
