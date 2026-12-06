@@ -14351,6 +14351,31 @@ def mark_progress_verified(
             (business_table, source_capture_id, job_id),
         )
 
+        if business_table in {
+            "stock.r03_sector_native_day_facts",
+            "stock.r03_sector_rotation_board_day_facts",
+        }:
+            from .limit_research import refresh_limit_board_dependencies
+
+            refresh_limit_board_dependencies(cursor, session=target_session)
+
+        if business_table in {
+            "stock.source_d1_structure_day_facts",
+            "stock.source_symbol_price_profiles",
+            "stock.d2_primary_episode_day_facts",
+        }:
+            from .limit_research import refresh_limit_birth_label_dependencies
+
+            refresh_limit_birth_label_dependencies(cursor, session=target_session)
+
+        if business_table in {
+            "stock.stock_risk_day_facts",
+            "stock.stock_radar_day_events",
+        }:
+            from .limit_research import refresh_limit_radar_dependencies
+
+            refresh_limit_radar_dependencies(cursor, session=target_session)
+
 
 def mark_progress_cleared(
     config: Mapping[str, Any],
@@ -14685,6 +14710,31 @@ def mark_progress_cleared(
                WHERE j.job_id=%s AND j.status='RUNNING'""",
             (job_id,),
         )
+
+        if business_table in {
+            "stock.r03_sector_native_day_facts",
+            "stock.r03_sector_rotation_board_day_facts",
+        }:
+            from .limit_research import refresh_limit_board_dependencies
+
+            refresh_limit_board_dependencies(cursor, session=target_session)
+
+        if business_table in {
+            "stock.source_d1_structure_day_facts",
+            "stock.source_symbol_price_profiles",
+            "stock.d2_primary_episode_day_facts",
+        }:
+            from .limit_research import refresh_limit_birth_label_dependencies
+
+            refresh_limit_birth_label_dependencies(cursor, session=target_session)
+
+        if business_table in {
+            "stock.stock_risk_day_facts",
+            "stock.stock_radar_day_events",
+        }:
+            from .limit_research import refresh_limit_radar_dependencies
+
+            refresh_limit_radar_dependencies(cursor, session=target_session)
 
 
 def mark_business_reset_progress(

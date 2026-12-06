@@ -17,7 +17,88 @@ const ENDPOINT_LABELS = {
   SUSPENSION_ESTIMATE: "已证停牌估值",
 };
 const PAGE_SIZE = 50;
+function dailyContextRows(facts) {
+  const metric = (value, quality) =>
+    value == null ? statusLabel(quality || "NOT_COMPUTED") : String(value);
+  return [
+    [
+      "QFQ 趋势 / 扩张",
+      `${metric(facts?.trend, facts?.trend_quality)} / ${metric(facts?.extension, facts?.extension_quality)}`,
+    ],
+    [
+      "QFQ MA20 / ATR20",
+      `${metric(facts?.ma20, facts?.ma20_quality)} / ${metric(facts?.atr20, facts?.atr20_quality)}`,
+    ],
+    [
+      "RAW 成交量 / 成交额 / 换手",
+      [facts?.raw_volume, facts?.raw_amount, facts?.raw_turnover]
+        .map((v) => metric(v))
+        .join(" / "),
+    ],
+    [
+      "RPS5 / RPS20",
+      `${metric(facts?.rps5, facts?.rps5_quality)} / ${metric(facts?.rps20, facts?.rps20_quality)}`,
+    ],
+    [
+      "RPS5 / RPS20 变化",
+      `${statusLabel(facts?.rps5_change_state || "NOT_COMPUTED")} / ${statusLabel(facts?.rps20_change_state || "NOT_COMPUTED")}`,
+    ],
+    [
+      "D1 活跃锚",
+      facts?.anchor_states?.join("、") ||
+        statusLabel(facts?.anchor_quality || "NOT_COMPUTED"),
+    ],
+    [
+      "主 Episode 风险",
+      [
+        metric(facts?.risk_level, facts?.risk_quality),
+        facts?.selected_episode_id,
+        ...(facts?.confirmed_reasons || []),
+        ...(facts?.possible_reasons || []),
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    ],
+    [
+      "前一会话风险证据",
+      statusLabel(facts?.previous_risk_quality || "NOT_COMPUTED"),
+    ],
+  ];
+}
+
+function boardCoverageLabel(value) {
+  return value == null
+    ? "缺少可比变化证据"
+    : value
+      ? "已证变化"
+      : "可比且无变化";
+}
+
+function looLabel(loo) {
+  if (!loo) return "缺少已完成的剔除自身证据";
+  return [loo.board_id, statusLabel(loo.status), loo.reason]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function birthLabelRows(event) {
+  const tri = (value) =>
+    statusLabel(value == null ? "UNKNOWN" : value ? "TRUE" : "FALSE");
+  return [
+    ["出生 D1 平台突破", tri(event.birth_platform_breakout)],
+    ["出生趋势中加速", tri(event.birth_trend_acceleration)],
+    [
+      "出生 D2 场景",
+      event.birth_d2_scenario ||
+        statusLabel(event.birth_d2_status || "UNKNOWN"),
+    ],
+    ["出生广义板块共振", tri(event.birth_board_resonance)],
+    ["出生标签保存时间", event.birth_labels_recorded_at],
+  ];
+}
+
 const CHANGES = {
+  BOARD_CHANGE: "关联板块变化",
   NEW_LIMIT: "当日新涨停",
   RE_LIMIT: "活动期内再次涨停",
   TOUCH_NOT_CLOSE: "触板未封",
@@ -98,7 +179,9 @@ export function mount(root, context = {}) {
     ["streak", "按梯队证据"],
     ["one_word", "按一字涨停"],
     ["early", "按提前发现证据"],
-    ["catalyst", "按截至观察日已保存的归因等级"],
+    ["catalyst", "催化归因（依研究视角）"],
+    ["structure", "出生结构标签（分组可重叠）"],
+    ["board_resonance", "出生板块共振"],
     ["financial", "按 T0 收盘已可得的利润变化"],
     ["market", "按 T0 当日市场环境"],
     ["risk", "按 T0 前一官方会话风险"],
@@ -281,6 +364,22 @@ export function mount(root, context = {}) {
             key: "t0_one_word",
             label: "一字涨停",
             render: (row) => statusLabel(row.t0_one_word),
+          },
+          {
+            key: "birth_platform_breakout",
+            label: "出生形态",
+            render(row) {
+              const label = document.createElement("span");
+              const tags = [
+                row.birth_platform_breakout && "平台突破",
+                row.birth_trend_acceleration && "趋势中加速",
+                row.birth_d2_scenario,
+                row.birth_board_resonance && "板块共振",
+              ].filter(Boolean);
+              label.textContent = tags.join("、") || "暂无已证标签";
+              label.title = "复盘出生标签，点击样本查看独立证据";
+              return label;
+            },
           },
           {
             key: "t0_evidence_quality",
@@ -486,6 +585,12 @@ export function mount(root, context = {}) {
           }),
         );
       }
+      details.append(
+        createEvidenceBlock({
+          summary: "出生形态（当前复盘）",
+          rows: birthLabelRows(result.event),
+        }),
+      );
       const pre = result.pre_t0_inputs;
       if (pre?.industry_support) {
         const industry = pre.industry_support;
@@ -603,15 +708,45 @@ export function mount(root, context = {}) {
               [
                 `T+${row.age}`,
                 statusLabel(row.identity_state),
-                row.day_return == null
-                  ? statusLabel(row.day_return_quality || "UNKNOWN")
-                  : formatPercent(row.day_return),
-                ...(row.change_kinds || []).map(
+                `单日 ${
+                  row.day_return == null
+                    ? statusLabel(row.day_return_quality || "UNKNOWN")
+                    : formatPercent(row.day_return)
+                }`,
+                `该 T0 累计 ${
+                  row.return_since_t0 == null
+                    ? statusLabel(row.return_since_t0_quality)
+                    : formatPercent(row.return_since_t0)
+                }`,
+                ...(row.event_change_kinds || []).map(
                   (kind) => CHANGES[kind] || statusLabel(kind),
+                ),
+                ...(row.shared_change_kinds || []).map(
+                  (kind) => `股票观察 ${CHANGES[kind] || statusLabel(kind)}`,
                 ),
               ].join(" · "),
             ]),
           }),
+          ...result.observations
+            .filter((row) => row.daily_context)
+            .map((row) =>
+              createEvidenceBlock({
+                summary: `${row.trade_date} 画像与风险`,
+                rows: [
+                  ...dailyContextRows(row.daily_context),
+                  ["行业变化", boardCoverageLabel(row.industry_changed)],
+                  ["概念变化", boardCoverageLabel(row.concept_changed)],
+                  ["行业独立支持", looLabel(row.board_context?.loo.INDUSTRY)],
+                  ["概念独立支持", looLabel(row.board_context?.loo.CONCEPT)],
+                  ...(row.board_context?.changes || []).map((change) => [
+                    change.board_id,
+                    [change.native_direction, change.rotation_state]
+                      .filter(Boolean)
+                      .join(" · "),
+                  ]),
+                ],
+              }),
+            ),
         );
       }
       const restartProofs = result.observations.filter(
@@ -893,6 +1028,12 @@ export function mount(root, context = {}) {
               : `${formatPercent(comparison.non_limit_cohort_return_mean)} · 有效 ${formatInt(comparison.non_limit_cohort_return_n)}`,
           ],
           [
+            "非涨停对照覆盖",
+            comparison.non_limit_cohort_status === "NOT_APPLICABLE"
+              ? "该期限不适用"
+              : `${statusLabel(comparison.non_limit_cohort_status)} · 到期 ${comparison.non_limit_cohort_mature} · 缺端点 ${comparison.non_limit_cohort_mature_missing} · 未到期 ${comparison.non_limit_cohort_not_due} · 有效日 ${comparison.non_limit_cohort_return_sessions} · 覆盖日 ${comparison.non_limit_cohort_covered_sessions}`,
+          ],
+          [
             "同期正式 Cohort 样本证券日",
             formatInt(comparison.cohort_stock_days),
           ],
@@ -900,6 +1041,19 @@ export function mount(root, context = {}) {
             "同期正式 Cohort 证券 / 会话",
             `${formatInt(comparison.cohort_stocks)} / ${formatInt(comparison.cohort_sessions)}`,
           ],
+          ...(result.group_by === "catalyst"
+            ? [
+                [
+                  "归因时间口径",
+                  result.view === "AS_SAVED"
+                    ? "T0 收盘前已保存且证据可得"
+                    : "截至观察日的后验归因",
+                ],
+              ]
+            : []),
+          ...(result.group_by === "structure"
+            ? [["出生结构样本", "同一 T0 可进入多个结构组，各组独立下钻"]]
+            : []),
           ...(result.group_by === "market"
             ? [
                 [
@@ -983,7 +1137,10 @@ export function mount(root, context = {}) {
               "实际收盘收益四分位区间",
               `${formatPercent(item.end_return_p25)} 至 ${formatPercent(item.end_return_p75)}`,
             ],
-            ["T0日等权收益均值", formatPercent(item.equal_day_return_mean)],
+            [
+              "T0日等权收益均值",
+              `${formatPercent(item.equal_day_return_mean)} · 有效日 ${item.equal_day_return_n}`,
+            ],
             ["正收益比例", formatPercent(item.positive_end_return_rate)],
             ["再次涨停比例", formatPercent(item.ever_relimit_rate)],
             [
@@ -1014,9 +1171,15 @@ export function mount(root, context = {}) {
               ["mdd", "最大收盘回撤"],
               ["market_excess", "市场超额收益"],
               ["sector_excess", "板块超额收益"],
+              ["peak_age", "达峰日龄"],
+              ["relimit_count", "再次涨停精确次数"],
+              ["ever_relimit_value", "再次涨停判定"],
             ].map(([key, label]) => [
               label,
-              `均值 ${formatPercent(item[`${key}_mean`])} · 有效 ${item[`${key}_n`]} · 缺证 ${item[`${key}_unknown`]} · 待补 ${item[`${key}_pending_refresh`]}`,
+              (() => {
+                const c = item.metric_coverage[key];
+                return `到期 ${c.mature} · 已生成 ${c.generated} · 有效 ${c.n} · 缺证 ${c.unknown} · 待补 ${c.pending_refresh} · 缺行 ${c.missing} · 历史不可还原 ${c.history_unavailable} · 未到期 ${c.not_due}`;
+              })(),
             ]),
           ],
         }),
@@ -1188,7 +1351,59 @@ export function mount(root, context = {}) {
         detailRequest?.abort();
         detailChart?.destroy();
         detailChart = null;
+        const boards = item.board_context;
+        const boardEvidence = createEvidenceBlock({
+          summary: "行业与概念变化及独立支持",
+          rows: [
+            ...["INDUSTRY", "CONCEPT"].flatMap((kind) => {
+              const name = kind === "INDUSTRY" ? "行业" : "概念";
+              const changes =
+                boards?.changes.filter(
+                  (change) => change.board_kind === kind,
+                ) || [];
+              const loo = boards?.loo[kind];
+              return [
+                [
+                  name,
+                  changes.length
+                    ? changes
+                        .map((change) =>
+                          [
+                            change.board_id,
+                            change.native_direction === "UP"
+                              ? "成熟度上升"
+                              : change.native_direction === "DOWN"
+                                ? "成熟度下降"
+                                : null,
+                            change.rotation_state,
+                          ]
+                            .filter(Boolean)
+                            .join(" "),
+                        )
+                        .join("、")
+                    : boardCoverageLabel(
+                        kind === "INDUSTRY"
+                          ? item.industry_changed
+                          : item.concept_changed,
+                      ),
+                ],
+                [`${name}独立支持`, looLabel(loo)],
+              ];
+            }),
+          ],
+        });
+        for (const change of boards?.changes || []) {
+          const link = document.createElement("a");
+          link.href = `#/sectors?${new URLSearchParams({ boardKind: change.board_kind, boardId: change.board_id, tradeDate: item.trade_date })}`;
+          link.textContent = `查看板块 ${change.board_id}`;
+          boardEvidence.append(link);
+        }
         details.replaceChildren(
+          boardEvidence,
+          createEvidenceBlock({
+            summary: "当日画像与风险",
+            rows: dailyContextRows(item.daily_context),
+          }),
           ...item.events.map((event) =>
             createEvidenceBlock({
               summary: `${event.birth_symbol} · T0 ${event.t0_session}`,

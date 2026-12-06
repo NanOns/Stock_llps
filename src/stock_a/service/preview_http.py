@@ -5065,6 +5065,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "all",
                         "board",
                         "streak",
+                        "structure",
+                        "board_resonance",
                         "one_word",
                         "early",
                         "catalyst",
@@ -5135,6 +5137,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     )
                 change = values.get("change")
                 if change is not None and change not in {
+                    "BOARD_CHANGE",
                     "NEW_LIMIT",
                     "RE_LIMIT",
                     "TOUCH_NOT_CLOSE",

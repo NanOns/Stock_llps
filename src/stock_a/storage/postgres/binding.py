@@ -126,6 +126,7 @@ _MIGRATION_FILES = (
     "0112_limit_research_outcomes.sql",
     "0113_catalyst_facts_and_links.sql",
     "0114_fundamental_changes.sql",
+    "0115_limit_research_board_changes.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -555,6 +556,9 @@ _RELATIONS_BY_MIGRATION_COUNT[113] = _RELATIONS_BY_MIGRATION_COUNT[112] | {
 }
 _RELATIONS_BY_MIGRATION_COUNT[114] = _RELATIONS_BY_MIGRATION_COUNT[113] | {
     "fund_change_fact",
+}
+_RELATIONS_BY_MIGRATION_COUNT[115] = _RELATIONS_BY_MIGRATION_COUNT[114] | {
+    "limit_stock_board_change",
 }
 
 

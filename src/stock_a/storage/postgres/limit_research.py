@@ -1414,6 +1414,8 @@ def _observed_return(
     current_coordinate = _row_qfq_coordinate_id(current, symbol=symbol)
     if base_close is None or current_close is None:
         return None, "UNKNOWN"
+    if start == end:
+        return Decimal(0), "NON_PIT"
     if not (
         (base_coordinate is not None and base_coordinate == current_coordinate)
         or qfq_series_economically_comparable(
@@ -1444,18 +1446,345 @@ def _read_observation_prices(
     return prices
 
 
+def refresh_limit_birth_labels(
+    cursor: Any, *, session: date, previous: date | None
+) -> None:
+    """按T0与前一会话的已完成原事实批量补出生标签。"""
+    cursor.execute(
+        """
+        WITH bounds AS (SELECT %s::date AS day, %s::date AS previous),
+        progress AS (
+            SELECT DISTINCT ON (p.target_session, p.business_table)
+                   p.target_session, p.business_table, p.status, p.source_capture_id
+            FROM stock.data_job_progress p CROSS JOIN bounds b
+            WHERE p.target_session IN (b.day, b.previous)
+              AND p.business_table IN ('stock.source_d1_structure_day_facts',
+                  'stock.source_symbol_price_profiles', 'stock.d2_primary_episode_day_facts')
+            ORDER BY p.target_session, p.business_table, p.updated_at DESC, p.job_id DESC
+        ), completed AS (
+            SELECT * FROM progress WHERE status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+        ), labels AS (
+            SELECT e.limit_event_id,
+                   CASE WHEN d.generation_state = 'GENERATED' THEN d.anchor_created_session = b.day
+                        WHEN d.generation_state = 'NOT_GENERATED' THEN FALSE END AS platform,
+                   CASE WHEN p.profile_qualities[array_position(p.profile_field_ids, 'profile.trend')] = 'OBSERVED'
+                        THEN p.profile_statuses[array_position(p.profile_field_ids, 'profile.trend')]
+                             IN ('UPTREND', 'UPTREND_STRONG') END AS acceleration,
+                   episode.scenario, d2.primary_status
+            FROM bounds b
+            JOIN stock.limit_research_event e ON e.t0_session = b.day AND e.currently_confirmed
+            LEFT JOIN completed dp ON dp.target_session = b.day
+              AND dp.business_table = 'stock.source_d1_structure_day_facts'
+            LEFT JOIN stock.source_d1_structure_day_facts d ON d.target_session = dp.target_session
+              AND d.source_symbol = e.source_symbol AND d.structure_type = 'BREAKOUT_PLATFORM'
+              AND d.target_capture_id = dp.source_capture_id AND e.listing_start <= d.history_window_start
+            LEFT JOIN completed pp ON pp.target_session = b.previous
+              AND pp.business_table = 'stock.source_symbol_price_profiles'
+            LEFT JOIN stock.source_raw_daily raw ON raw.session_date = pp.target_session
+              AND raw.source_symbol = e.source_symbol AND raw.session_date >= e.listing_start
+            LEFT JOIN stock.source_symbol_price_profiles p ON p.source_raw_id = raw.id
+              AND p.source_symbol = raw.source_symbol AND p.target_session = raw.session_date
+              AND p.source_capture_id = raw.qfq_source_capture_id
+              AND p.price_coordinate = 'FORWARD_ADJUSTED'
+            LEFT JOIN completed d2p ON d2p.target_session = b.day
+              AND d2p.business_table = 'stock.d2_primary_episode_day_facts'
+            LEFT JOIN stock.d2_primary_episode_day_facts d2 ON d2.session_date = d2p.target_session
+              AND d2.entity_type = 'STOCK' AND d2.entity_id = e.source_symbol AND e.listing_start IS NOT NULL
+            LEFT JOIN stock.d2_episodes episode ON episode.episode_id = d2.primary_episode_id
+              AND episode.birth_session >= e.listing_start
+        )
+        UPDATE stock.limit_research_event e
+           SET birth_platform_breakout = l.platform, birth_trend_acceleration = l.acceleration,
+               birth_d2_scenario = l.scenario,
+               birth_d2_status = CASE WHEN l.primary_status = 'SELECTED' AND l.scenario IS NULL
+                                      THEN 'UNKNOWN' ELSE l.primary_status END,
+               birth_labels_recorded_at = CURRENT_TIMESTAMP
+        FROM labels l WHERE e.limit_event_id = l.limit_event_id
+          AND ROW(e.birth_platform_breakout, e.birth_trend_acceleration, e.birth_d2_scenario, e.birth_d2_status)
+              IS DISTINCT FROM ROW(l.platform, l.acceleration, l.scenario,
+                  CASE WHEN l.primary_status = 'SELECTED' AND l.scenario IS NULL
+                       THEN 'UNKNOWN' ELSE l.primary_status END)
+        """,
+        (session, previous),
+    )
+
+
+def refresh_limit_birth_label_dependencies(cursor: Any, *, session: date) -> None:
+    """模块补缺影响当日出生和下一会话使用的前态。"""
+    from stock_a.research.entry_context.sessions import _load_calendar
+
+    _, _, _, sessions = _load_calendar(session)
+    index = sessions.index(session)
+    refresh_limit_birth_labels(
+        cursor, session=session, previous=sessions[index - 1] if index else None
+    )
+    if index + 1 < len(sessions):
+        refresh_limit_birth_labels(
+            cursor, session=sessions[index + 1], previous=session
+        )
+
+
+def refresh_limit_board_changes(
+    cursor: Any, *, session: date, previous: date | None
+) -> None:
+    """按完成记录和同快照成员批量替换证券日的板块变化。"""
+    cursor.execute(
+        """
+        WITH bounds AS (SELECT %s::date AS day, %s::date AS previous),
+        progress AS (
+            SELECT DISTINCT ON (p.target_session, p.business_table)
+                   p.target_session, p.business_table, p.status,
+                   p.industry_snapshot_id, p.concept_snapshot_id
+            FROM stock.data_job_progress p CROSS JOIN bounds b
+            WHERE p.target_session IN (b.day, b.previous)
+              AND p.business_table IN (
+                  'stock.r03_sector_native_day_facts',
+                  'stock.r03_sector_rotation_board_day_facts'
+              )
+            ORDER BY p.target_session, p.business_table, p.updated_at DESC, p.job_id DESC
+        ), completed AS (
+            SELECT * FROM progress WHERE status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+        ), symbols AS (
+            SELECT s.source_symbol FROM bounds b JOIN stock.limit_stock_day s ON s.trade_date = b.day
+            UNION
+            SELECT e.source_symbol FROM bounds b
+            JOIN stock.limit_research_event e ON e.t0_session = b.day AND e.currently_confirmed
+        ), members AS (
+            SELECT m.source_symbol, c.id, c.snapshot_id, c.board_kind, c.board_native_id AS board_id
+            FROM bounds b
+            JOIN completed p ON p.target_session = b.day
+              AND p.business_table = 'stock.r03_sector_native_day_facts'
+            JOIN stock.tdx_sector_catalog c ON (
+                (c.board_kind = 'INDUSTRY' AND c.snapshot_id = p.industry_snapshot_id)
+                OR (c.board_kind = 'CONCEPT' AND c.snapshot_id = p.concept_snapshot_id)
+            )
+            JOIN stock.tdx_sector_members m ON m.catalog_id = c.id
+            JOIN symbols s ON s.source_symbol = m.source_symbol
+        ), relevant_boards AS (
+            SELECT DISTINCT id, snapshot_id, board_kind, board_id FROM members
+        ), board_states AS (
+            SELECT c.id, b.previous,
+                   CASE WHEN n.display_quality = 'OBSERVED'
+                        AND prior.display_quality IN ('OBSERVED', 'FIRST_OBSERVED')
+                        AND n.prev_trade_date = b.previous AND n.session_gap = 1
+                        AND n.membership_complete AND prior.membership_complete
+                        THEN SIGN(levels.current_level - levels.previous_level) END AS native_step,
+                   CASE WHEN r.prev_trade_date = b.previous AND r.session_gap = 1
+                         AND previous_r.rotation_state <> 'UNKNOWN' AND r.rotation_state <> 'UNKNOWN'
+                        THEN r.rotation_state END AS rotation_current,
+                   previous_r.rotation_state AS rotation_previous
+            FROM bounds b
+            JOIN completed q ON q.target_session = b.previous
+              AND q.business_table = 'stock.r03_sector_native_day_facts'
+            CROSS JOIN relevant_boards c
+            JOIN stock.tdx_sector_catalog old_c ON old_c.board_kind = c.board_kind
+              AND old_c.board_native_id = c.board_id
+              AND old_c.snapshot_id = CASE c.board_kind
+                    WHEN 'INDUSTRY' THEN q.industry_snapshot_id ELSE q.concept_snapshot_id END
+            LEFT JOIN stock.r03_sector_native_day_facts n ON n.trade_date = b.day
+              AND n.board_kind = c.board_kind AND n.board_id = c.board_id
+            LEFT JOIN stock.r03_sector_native_day_facts prior ON prior.trade_date = b.previous
+              AND prior.board_kind = c.board_kind AND prior.board_id = c.board_id
+            CROSS JOIN LATERAL (
+                SELECT array_position(ARRAY['NONE', 'PREWATCH', 'WARM', 'CONFIRMED'], n.display_maturity) AS current_level,
+                       array_position(ARRAY['NONE', 'PREWATCH', 'WARM', 'CONFIRMED'], prior.display_maturity) AS previous_level
+            ) levels
+            LEFT JOIN completed rp ON rp.target_session = b.day
+              AND rp.business_table = 'stock.r03_sector_rotation_board_day_facts'
+              AND c.snapshot_id = CASE c.board_kind WHEN 'INDUSTRY' THEN rp.industry_snapshot_id ELSE rp.concept_snapshot_id END
+            LEFT JOIN completed rq ON rq.target_session = b.previous AND rq.business_table = rp.business_table
+              AND old_c.snapshot_id = CASE c.board_kind WHEN 'INDUSTRY' THEN rq.industry_snapshot_id ELSE rq.concept_snapshot_id END
+            LEFT JOIN stock.r03_sector_rotation_board_day_facts r ON r.trade_date = rp.target_session
+              AND r.board_kind = c.board_kind AND r.board_id = c.board_id
+            LEFT JOIN stock.r03_sector_rotation_board_day_facts previous_r ON previous_r.trade_date = rq.target_session
+              AND previous_r.board_kind = c.board_kind AND previous_r.board_id = c.board_id
+            WHERE c.id = old_c.id OR NOT EXISTS (
+                SELECT 1
+                FROM (SELECT source_symbol FROM stock.tdx_sector_members WHERE catalog_id = c.id) current_members
+                FULL JOIN (SELECT source_symbol FROM stock.tdx_sector_members WHERE catalog_id = old_c.id) prior_members
+                  USING (source_symbol)
+                WHERE current_members.source_symbol IS NULL OR prior_members.source_symbol IS NULL
+            )
+        ), observations AS (
+            SELECT m.*, s.previous,
+                   CASE s.native_step WHEN 1 THEN 'UP' WHEN -1 THEN 'DOWN' END AS native_direction,
+                   CASE WHEN s.rotation_current <> s.rotation_previous
+                        AND s.rotation_current IN ('PULSE', 'IN', 'ACCEPTED', 'EXPANDING',
+                                                   'REACCELERATING', 'OUT', 'FAILED', 'REJECTED')
+                        THEN s.rotation_current END AS rotation_state,
+                   s.native_step IS NOT NULL AND s.rotation_current IS NOT NULL AS comparable
+            FROM members m LEFT JOIN board_states s USING (id)
+        ), summary AS (
+            SELECT source_symbol,
+                   CASE WHEN BOOL_OR(native_direction IS NOT NULL OR rotation_state IS NOT NULL)
+                                  FILTER (WHERE board_kind = 'INDUSTRY') THEN TRUE
+                        WHEN BOOL_AND(comparable) FILTER (WHERE board_kind = 'INDUSTRY') THEN FALSE END AS industry_changed,
+                   CASE WHEN BOOL_OR(native_direction IS NOT NULL OR rotation_state IS NOT NULL)
+                                  FILTER (WHERE board_kind = 'CONCEPT') THEN TRUE
+                        WHEN BOOL_AND(comparable) FILTER (WHERE board_kind = 'CONCEPT') THEN FALSE END AS concept_changed,
+                   CASE WHEN BOOL_OR(native_direction = 'UP' OR rotation_state IN
+                                  ('PULSE', 'IN', 'ACCEPTED', 'EXPANDING', 'REACCELERATING')) THEN TRUE
+                        WHEN COUNT(DISTINCT board_kind) = 2 AND BOOL_AND(comparable) THEN FALSE END AS resonance
+            FROM observations GROUP BY source_symbol
+        ), saved_birth AS (
+            UPDATE stock.limit_research_event e
+               SET birth_board_resonance = s.resonance, birth_labels_recorded_at = CURRENT_TIMESTAMP
+            FROM bounds b CROSS JOIN symbols sym
+            LEFT JOIN summary s ON s.source_symbol = sym.source_symbol
+            WHERE e.t0_session = b.day AND e.source_symbol = sym.source_symbol AND e.currently_confirmed
+              AND e.birth_board_resonance IS DISTINCT FROM s.resonance
+        ), wanted AS (
+            SELECT s.trade_date, o.source_symbol, o.board_kind, o.board_id, o.snapshot_id,
+                   o.previous, o.native_direction, o.rotation_state
+            FROM bounds b JOIN stock.limit_stock_day s ON s.trade_date = b.day
+            JOIN observations o ON o.source_symbol = s.source_symbol
+            WHERE o.native_direction IS NOT NULL OR o.rotation_state IS NOT NULL
+        ), removed AS (
+            DELETE FROM stock.limit_stock_board_change old USING bounds
+            WHERE old.trade_date = bounds.day AND NOT EXISTS (
+                SELECT 1 FROM wanted w WHERE w.source_symbol = old.source_symbol
+                  AND w.board_kind = old.board_kind AND w.board_id = old.board_id
+            )
+            RETURNING old.source_symbol
+        ), saved AS (
+            INSERT INTO stock.limit_stock_board_change AS old
+              (trade_date, source_symbol, board_kind, board_id, snapshot_id,
+               previous_session, native_direction, rotation_state)
+            SELECT * FROM wanted
+            ON CONFLICT (trade_date, source_symbol, board_kind, board_id) DO UPDATE
+              SET snapshot_id = EXCLUDED.snapshot_id, previous_session = EXCLUDED.previous_session,
+                  native_direction = EXCLUDED.native_direction, rotation_state = EXCLUDED.rotation_state
+            WHERE ROW(old.snapshot_id, old.previous_session, old.native_direction, old.rotation_state)
+                  IS DISTINCT FROM ROW(EXCLUDED.snapshot_id, EXCLUDED.previous_session,
+                                       EXCLUDED.native_direction, EXCLUDED.rotation_state)
+            RETURNING old.source_symbol
+        ), flags AS (
+            SELECT s.source_symbol, q.industry_changed, q.concept_changed,
+                   CASE WHEN q.industry_changed IS TRUE OR q.concept_changed IS TRUE
+                        THEN array_append(array_remove(s.change_kinds, 'BOARD_CHANGE'), 'BOARD_CHANGE')
+                        ELSE array_remove(s.change_kinds, 'BOARD_CHANGE') END AS kinds
+            FROM bounds b JOIN stock.limit_stock_day s ON s.trade_date = b.day
+            LEFT JOIN summary q ON q.source_symbol = s.source_symbol
+        )
+        UPDATE stock.limit_stock_day s
+           SET change_kinds = f.kinds, industry_changed = f.industry_changed,
+               concept_changed = f.concept_changed, computed_at = CURRENT_TIMESTAMP
+        FROM bounds b, flags f WHERE s.trade_date = b.day AND s.source_symbol = f.source_symbol
+          AND (ROW(s.industry_changed, s.concept_changed)
+                   IS DISTINCT FROM ROW(f.industry_changed, f.concept_changed)
+               OR NOT (s.change_kinds <@ f.kinds AND f.kinds <@ s.change_kinds)
+               OR EXISTS (SELECT 1 FROM removed d WHERE d.source_symbol = s.source_symbol)
+               OR EXISTS (SELECT 1 FROM saved i WHERE i.source_symbol = s.source_symbol))
+        """,
+        (session, previous),
+    )
+
+
+def refresh_limit_board_dependencies(cursor: Any, *, session: date) -> None:
+    """只更新本日和以前态引用本日的下一官方会话。"""
+    from stock_a.research.entry_context.sessions import _load_calendar
+
+    _, _, _, sessions = _load_calendar(session)
+    index = sessions.index(session)
+    refresh_limit_board_changes(
+        cursor, session=session, previous=sessions[index - 1] if index else None
+    )
+    if index + 1 < len(sessions):
+        refresh_limit_board_changes(
+            cursor, session=sessions[index + 1], previous=session
+        )
+
+
+def read_limit_board_context(
+    cursor: Any, *, symbols: Sequence[str], sessions: Sequence[date]
+) -> dict[tuple[date, str], dict[str, Any]]:
+    """批量读取所需观察键的板块变化与独立LOO，缺事实按类别保留未知。"""
+    if not symbols or not sessions:
+        return {}
+    cursor.execute(
+        """
+        WITH progress AS (
+            SELECT DISTINCT ON (target_session) target_session, status
+            FROM stock.data_job_progress
+            WHERE business_table = 'stock.r03_sector_loo_support_facts'
+              AND target_session = ANY(%s::date[])
+            ORDER BY target_session, updated_at DESC, job_id DESC
+        )
+        SELECT l.trade_date, l.target_entity_id, l.board_kind,
+               l.support_status, l.reason_code, l.algorithm_support_board_id
+        FROM progress p
+        JOIN stock.r03_sector_loo_support_facts l ON l.trade_date = p.target_session
+        WHERE p.status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+          AND l.target_entity_id = ANY(%s::text[])
+          AND l.candidate_count = (
+              SELECT COUNT(*) FROM stock.r03_sector_loo_candidate_facts c WHERE c.loo_fact_id = l.id
+          )
+          AND (l.support_status <> 'SELECTED' OR EXISTS (
+              SELECT 1 FROM stock.r03_sector_loo_candidate_facts c
+              WHERE c.loo_fact_id = l.id AND c.is_selected_support
+                AND c.board_id = l.algorithm_support_board_id
+          ))
+        """,
+        (list(sessions), list(symbols)),
+    )
+    result = {}
+    for day, symbol, kind, status, reason, board_id in cursor.fetchall():
+        context = result.setdefault((day, symbol), {"changes": [], "loo": {}})
+        context["loo"][kind] = {
+            "status": status,
+            "reason": reason,
+            "board_id": board_id,
+        }
+    cursor.execute(
+        """
+        SELECT * FROM stock.limit_stock_board_change
+        WHERE trade_date = ANY(%s::date[]) AND source_symbol = ANY(%s::text[])
+        ORDER BY trade_date, source_symbol, board_kind, board_id
+        """,
+        (list(sessions), list(symbols)),
+    )
+    columns = [column.name for column in cursor.description]
+    for row in cursor.fetchall():
+        change = dict(zip(columns, row, strict=True))
+        key = (change["trade_date"], change["source_symbol"])
+        result.setdefault(key, {"changes": [], "loo": {}})["changes"].append(change)
+    return result
+
+
 def refresh_limit_radar_changes(cursor: Any, *, session: date) -> None:
     """读取现役 Radar 的真实风险变化及主跟踪段失效，替换本日对应标签。"""
     cursor.execute(
         """
-        WITH changes AS (
+        WITH needed AS (
+            SELECT DISTINCT previous_session AS day FROM stock.limit_stock_day WHERE trade_date = %s
+            UNION SELECT %s::date
+        ), progress AS (
+            SELECT DISTINCT ON (p.target_session, p.business_table) p.target_session, p.business_table,
+                   p.status, p.expected_rows, p.verified_rows
+            FROM stock.data_job_progress p JOIN needed n ON n.day = p.target_session
+            WHERE p.business_table IN ('stock.stock_risk_day_facts', 'stock.stock_radar_day_events')
+            ORDER BY p.target_session, p.business_table, p.updated_at DESC, p.job_id DESC
+        ), completed AS (
+            SELECT * FROM progress WHERE status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+              AND expected_rows = verified_rows
+        ), changes AS (
             SELECT r.source_symbol,
                    CASE WHEN r.event_type = 'INVALIDATED'
                         THEN 'PRIMARY_EPISODE_INVALIDATED' ELSE r.event_type END AS kind
             FROM stock.stock_radar_day_events r
             JOIN stock.stock_risk_day_facts f USING (source_symbol, target_session)
+            JOIN completed radar ON radar.target_session = r.target_session
+              AND radar.business_table = 'stock.stock_radar_day_events'
+            JOIN completed risk ON risk.target_session = r.target_session
+              AND risk.business_table = 'stock.stock_risk_day_facts'
+            JOIN stock.limit_stock_day s ON s.trade_date = r.target_session AND s.source_symbol = r.source_symbol
+            LEFT JOIN completed before ON before.target_session = s.previous_session
+              AND before.business_table = 'stock.stock_risk_day_facts'
+            LEFT JOIN stock.stock_risk_day_facts prior ON prior.source_symbol = r.source_symbol
+              AND prior.target_session = before.target_session
             WHERE r.target_session = %s AND (
-                r.event_type IN ('RISK_WORSENED', 'RISK_IMPROVED')
+                (r.event_type IN ('RISK_WORSENED', 'RISK_IMPROVED')
+                 AND f.risk_quality = 'OBSERVED' AND prior.risk_quality = 'OBSERVED')
                 OR (r.event_type = 'INVALIDATED' AND r.episode_id = f.selected_episode_id
                     AND f.invalidated_value IS TRUE AND f.invalidated_quality = 'OBSERVED')
             )
@@ -1474,8 +1803,26 @@ def refresh_limit_radar_changes(cursor: Any, *, session: date) -> None:
         FROM replacement WHERE s.trade_date = %s AND s.source_symbol = replacement.source_symbol
           AND s.change_kinds IS DISTINCT FROM replacement.change_kinds
         """,
-        (session, session, session),
+        (session, session, session, session, session),
     )
+
+
+def refresh_limit_radar_dependencies(cursor: Any, *, session: date) -> None:
+    """更新同日及已有结果中实际引用该风险前态的观察日。"""
+    cursor.execute(
+        """
+        SELECT trade_date FROM stock.limit_stock_day
+        WHERE trade_date = (
+            SELECT trade_date FROM stock.limit_stock_day WHERE trade_date > %s
+            ORDER BY trade_date LIMIT 1
+        ) AND previous_session = %s
+        LIMIT 1
+        """,
+        (session, session),
+    )
+    affected = {session, *(row[0] for row in cursor.fetchall())}
+    for day in sorted(affected):
+        refresh_limit_radar_changes(cursor, session=day)
 
 
 def refresh_limit_rps_changes(cursor: Any, *, session: date) -> None:
@@ -1519,9 +1866,14 @@ def refresh_limit_structure_changes(
     cursor: Any, *, session: date, symbols: Sequence[str] | None = None
 ) -> None:
     """从相邻可比D1同锚观察提取已证变化，替换当日结构标签。"""
+    from stock_a.research.entry_context.sessions import _load_calendar
+
+    _, _, _, sessions = _load_calendar(session)
+    index = sessions.index(session)
+    window = sessions[max(0, index - ACTIVE_SESSION_COUNT) : index + 1]
     cursor.execute(
         """
-        WITH scope AS (SELECT %s::date AS day, %s::text[] AS symbols),
+        WITH scope AS (SELECT %s::date AS day, %s::text[] AS symbols, %s::date[] AS sessions),
         transitions AS (
             SELECT s.source_symbol, cur.anchor_id,
                    cur.is_active,
@@ -1544,42 +1896,42 @@ def refresh_limit_structure_changes(
               AND cur.comparability_status = 'COMPARABLE'
               AND prior.comparability_status = 'COMPARABLE'
               AND cur.quality = 'OBSERVED' AND prior.quality = 'OBSERVED'
-        ), member_proofs AS (
-            SELECT m.limit_event_id, m.current_symbol, proof.anchor_id, proof.pullback_session
-            FROM stock.limit_event_observation m
+        ), recovery_paths AS (
+            -- 每个恢复锚只检查一遍官方会话，最近断点以前的回踩全部失效。
+            SELECT t.source_symbol, t.anchor_id, anchor.created_session, path.pullback_session
+            FROM transitions t
+            JOIN stock.source_d1_anchors anchor ON anchor.id = t.anchor_id
+              AND anchor.source_symbol = t.source_symbol
             CROSS JOIN scope
-            JOIN stock.limit_research_event e USING (limit_event_id)
-            LEFT JOIN LATERAL (
-                SELECT t.anchor_id, pull.target_session AS pullback_session
-                FROM transitions t
-                JOIN stock.source_d1_anchor_day_observations pull
-                  ON pull.anchor_id = t.anchor_id AND pull.state = 'RETESTING'
-                JOIN stock.limit_event_observation at_pull
-                  ON at_pull.limit_event_id = m.limit_event_id AND at_pull.trade_date = pull.target_session
-                 AND at_pull.current_symbol = m.current_symbol AND at_pull.identity_state = 'CONTINUOUS'
-                WHERE t.source_symbol = m.current_symbol AND t.kind = 'RECOVERY' AND t.is_active
-                  AND m.identity_state = 'CONTINUOUS'
-                  AND pull.quality = 'OBSERVED' AND pull.comparability_status = 'COMPARABLE'
-                  AND pull.target_session > e.t0_session AND pull.target_session < m.trade_date
-                  AND (
-                      SELECT COUNT(DISTINCT path_member.age)
-                      FROM stock.limit_event_observation path_member
-                      JOIN stock.limit_tracking_day tracking ON tracking.trade_date = path_member.trade_date
-                      JOIN stock.source_d1_anchor_day_observations path
-                        ON path.anchor_id = t.anchor_id AND path.target_session = path_member.trade_date
-                      WHERE path_member.limit_event_id = m.limit_event_id
-                        AND path_member.trade_date BETWEEN pull.target_session AND m.trade_date
-                        AND path_member.age BETWEEN at_pull.age AND m.age
-                        AND path_member.current_symbol = m.current_symbol
-                        AND path_member.identity_state = 'CONTINUOUS'
-                        AND (NOT tracking.needs_refresh OR tracking.trade_date = m.trade_date)
-                        AND path.quality = 'OBSERVED' AND path.comparability_status = 'COMPARABLE'
-                        AND path.state <> 'BROKEN' AND path.is_active
-                  ) = m.age - at_pull.age + 1
-                ORDER BY pull.target_session DESC, t.anchor_id LIMIT 1
-            ) proof ON TRUE
-            WHERE m.trade_date = scope.day
-              AND (scope.symbols IS NULL OR m.current_symbol = ANY(scope.symbols))
+            CROSS JOIN LATERAL (
+                SELECT MAX(calendar.day) FILTER (
+                           WHERE observation.state = 'RETESTING' AND calendar.day < scope.day
+                       ) AS pullback_session,
+                       MAX(calendar.day) FILTER (WHERE observation.anchor_id IS NULL) AS last_gap
+                FROM unnest(scope.sessions) AS calendar(day)
+                LEFT JOIN stock.source_d1_anchor_day_observations observation
+                  ON observation.anchor_id = t.anchor_id
+                 AND observation.target_session = calendar.day
+                 AND observation.source_symbol = t.source_symbol
+                 AND observation.quality = 'OBSERVED'
+                 AND observation.comparability_status = 'COMPARABLE'
+                 AND observation.state <> 'BROKEN' AND observation.is_active
+            ) path
+            WHERE t.kind = 'RECOVERY' AND t.is_active AND path.pullback_session IS NOT NULL
+              AND (path.last_gap IS NULL OR path.last_gap < path.pullback_session)
+        ), member_proofs AS (
+            SELECT DISTINCT ON (m.limit_event_id)
+                   m.limit_event_id, m.current_symbol, p.anchor_id, p.pullback_session
+            FROM scope
+            JOIN stock.limit_research_event e ON e.t0_session = ANY(scope.sessions)
+            JOIN stock.limit_event_observation m ON m.limit_event_id = e.limit_event_id
+              AND m.trade_date = scope.day
+            LEFT JOIN recovery_paths p ON p.source_symbol = m.current_symbol
+              AND m.identity_state = 'CONTINUOUS' AND e.source_symbol = m.current_symbol
+              AND e.listing_start <= e.t0_session AND p.created_session >= e.listing_start
+              AND e.t0_session < p.pullback_session
+            WHERE scope.symbols IS NULL OR m.current_symbol = ANY(scope.symbols)
+            ORDER BY m.limit_event_id, p.pullback_session DESC NULLS LAST, p.anchor_id
         ), saved_proofs AS (
             UPDATE stock.limit_event_observation m
                SET restart_anchor_id = p.anchor_id, restart_pullback_session = p.pullback_session
@@ -1604,17 +1956,24 @@ def refresh_limit_structure_changes(
                     AND d.structure_type = 'BREAKOUT_PLATFORM'
                     AND d.generation_state = 'GENERATED' AND d.anchor_created_session = s.trade_date
               )
+        ), grouped_changes AS (
+            SELECT source_symbol, ARRAY_AGG(kind ORDER BY kind) AS kinds
+            FROM changes GROUP BY source_symbol
+        ), changed_proof_symbols AS (
+            SELECT DISTINCT current_symbol FROM saved_proofs
         ), replacement AS (
-        SELECT s.source_symbol, ARRAY(
-            SELECT unnest(s.change_kinds) EXCEPT
-            SELECT unnest(ARRAY[
-                'STRUCTURE_BREAK', 'RECOVERY', 'PULLBACK', 'RESTART_CANDIDATE', 'PLATFORM_BREAKOUT'
-            ])
-        ) || ARRAY(SELECT kind FROM changes WHERE source_symbol = s.source_symbol ORDER BY kind) AS change_kinds
-        FROM scope
-        JOIN stock.limit_stock_day s ON s.trade_date = scope.day
-        WHERE s.trade_date = scope.day
-          AND (scope.symbols IS NULL OR s.source_symbol = ANY(scope.symbols))
+            SELECT s.source_symbol, ARRAY(
+                SELECT kind FROM unnest(s.change_kinds) AS current(kind)
+                WHERE kind NOT IN (
+                    'STRUCTURE_BREAK', 'RECOVERY', 'PULLBACK', 'RESTART_CANDIDATE', 'PLATFORM_BREAKOUT'
+                )
+            ) || COALESCE(c.kinds, ARRAY[]::text[]) AS change_kinds,
+                proof.current_symbol IS NOT NULL AS proof_changed
+            FROM scope
+            JOIN stock.limit_stock_day s ON s.trade_date = scope.day
+            LEFT JOIN grouped_changes c USING (source_symbol)
+            LEFT JOIN changed_proof_symbols proof ON proof.current_symbol = s.source_symbol
+            WHERE scope.symbols IS NULL OR s.source_symbol = ANY(scope.symbols)
         )
         UPDATE stock.limit_stock_day s
         SET change_kinds = r.change_kinds, computed_at = CURRENT_TIMESTAMP
@@ -1622,10 +1981,10 @@ def refresh_limit_structure_changes(
         WHERE s.trade_date = scope.day AND s.source_symbol = r.source_symbol
           AND (
               NOT (s.change_kinds <@ r.change_kinds AND r.change_kinds <@ s.change_kinds)
-              OR EXISTS (SELECT 1 FROM saved_proofs p WHERE p.current_symbol = s.source_symbol)
+              OR r.proof_changed
           )
         """,
-        (session, list(symbols) if symbols is not None else None),
+        (session, list(symbols) if symbols is not None else None, list(window)),
     )
 
 
@@ -1868,8 +2227,8 @@ def _write_limit_stock_day(
             up, down, touched = limits.get(symbol, ("UNKNOWN", "UNKNOWN", "UNKNOWN"))
             changes = []
             if latest.age == 0:
-                changes.append("RE_LIMIT" if first.age > 0 else "NEW_LIMIT")
-            elif up == "TRUE":
+                changes.append("NEW_LIMIT")
+            if first.age > 0 and (latest.age == 0 or up == "TRUE"):
                 changes.append("RE_LIMIT")
             if up == "FALSE" and touched == "TRUE":
                 changes.append("TOUCH_NOT_CLOSE")
@@ -1909,6 +2268,7 @@ def _write_limit_stock_day(
         refresh_limit_structure_changes(cursor, session=session)
         refresh_limit_rps_changes(cursor, session=session)
         refresh_limit_radar_changes(cursor, session=session)
+        refresh_limit_board_changes(cursor, session=session, previous=previous)
         return memberships, {
             (symbol, events[-1].birth.event_id, len(events))
             for symbol, events in active.items()
@@ -2420,6 +2780,9 @@ def persist_limit_birth_from_source(
                     "UPDATE stock.limit_research_coverage_day SET computed_at = %s WHERE trade_date = %s",
                     (computed_at, session),
                 )
+        previous = sessions[index - 1] if index else None
+        refresh_limit_birth_labels(cursor, session=session, previous=previous)
+        refresh_limit_board_changes(cursor, session=session, previous=previous)
     return coverage
 
 
@@ -2517,6 +2880,107 @@ def read_limit_birth_day(
         "boards": boards,
         "total": total,
         "items": items,
+    }
+
+
+def read_limit_daily_context(
+    cursor: Any, *, keys: Sequence[tuple[date, str]], cutoff: date
+) -> dict[tuple[date, str], dict[str, Any]]:
+    """读取页内或单T0的同日正式事实，分别显示各模块质量。"""
+    if not keys:
+        return {}
+    days, symbols = map(list, zip(*keys, strict=True))
+    cursor.execute(
+        """
+        WITH keys AS (
+            SELECT DISTINCT * FROM unnest(%s::date[], %s::text[]) AS k(day, symbol)
+        ), previous AS (
+            SELECT k.day, k.symbol, s.previous_session
+            FROM keys k JOIN stock.limit_stock_day s ON s.trade_date = k.day AND s.source_symbol = k.symbol
+            WHERE s.previous_session IS NOT NULL
+        ), progress AS (
+            SELECT DISTINCT ON (p.target_session, p.business_table)
+                   p.target_session, p.business_table, p.status, p.expected_rows, p.verified_rows
+            FROM stock.data_job_progress p
+            WHERE (p.target_session IN (SELECT day FROM keys)
+                   OR (p.business_table = 'stock.stock_risk_day_facts'
+                       AND p.target_session IN (SELECT previous_session FROM previous)))
+              AND p.business_table IN ('stock.source_symbol_price_profiles',
+                  'stock.source_cross_section_day_facts', 'stock.stock_risk_day_facts',
+                  'stock.source_d1_structure_day_facts', 'stock.source_rps_pulse_t0_change_facts')
+            ORDER BY p.target_session, p.business_table, p.updated_at DESC, p.job_id DESC
+        ), completed AS (
+            SELECT * FROM progress WHERE status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+              AND expected_rows = verified_rows
+        )
+        SELECT k.day AS trade_date, k.symbol AS source_symbol,
+               p.ma20, p.ma20_quality, p.atr20, p.atr20_quality,
+               p.profile_statuses[array_position(p.profile_field_ids, 'profile.trend')] AS trend,
+               p.profile_qualities[array_position(p.profile_field_ids, 'profile.trend')] AS trend_quality,
+               p.profile_statuses[array_position(p.profile_field_ids, 'profile.extension')] AS extension,
+               p.profile_qualities[array_position(p.profile_field_ids, 'profile.extension')] AS extension_quality,
+               CASE WHEN rc.provider = 'BAOSTOCK' AND raw.raw_amount_quality = 'RAW_SOURCE_VALUE_OBSERVED'
+                    THEN raw.raw_amount END AS raw_amount,
+               CASE WHEN rc.provider = 'BAOSTOCK' AND raw.raw_volume_quality = 'RAW_SOURCE_VALUE_OBSERVED'
+                    THEN raw.raw_volume END AS raw_volume,
+               CASE WHEN rc.provider = 'BAOSTOCK' AND raw.raw_turn_quality = 'OBSERVED'
+                    THEN raw.raw_turn_value END AS raw_turnover,
+               x.rps5, x.rps5_quality, x.rps20, x.rps20_quality,
+               pulse.rps5_change_state, pulse.rps20_change_state,
+               r.risk_level, CASE WHEN risk.target_session IS NULL THEN 'NOT_COMPUTED'
+                                  ELSE COALESCE(r.risk_quality, 'UNKNOWN') END AS risk_quality,
+               CASE WHEN before.target_session IS NULL THEN 'NOT_COMPUTED'
+                    ELSE COALESCE(prior_risk.risk_quality, 'UNKNOWN') END AS previous_risk_quality,
+               r.confirmed_reasons, r.possible_reasons,
+               r.selected_episode_id,
+               CASE WHEN d1.target_session IS NULL THEN 'NOT_COMPUTED'
+                    WHEN anchors.states IS NULL THEN 'UNKNOWN' ELSE 'OBSERVED' END AS anchor_quality,
+               anchors.states AS anchor_states
+        FROM keys k
+        LEFT JOIN stock.source_raw_daily raw ON raw.session_date = k.day AND raw.source_symbol = k.symbol
+        LEFT JOIN stock.source_captures rc ON rc.capture_id = raw.raw_source_capture_id AND rc.range_end_session <= %s
+        LEFT JOIN stock.source_captures qc ON qc.capture_id = raw.qfq_source_capture_id
+          AND qc.range_end_session <= %s AND qc.provider = 'BAOSTOCK'
+        LEFT JOIN completed cp ON cp.target_session = k.day
+          AND cp.business_table = 'stock.source_symbol_price_profiles'
+        LEFT JOIN stock.source_symbol_price_profiles p ON p.source_raw_id = raw.id
+          AND p.target_session = cp.target_session AND p.source_symbol = k.symbol
+          AND p.source_capture_id = qc.capture_id AND p.price_coordinate = 'FORWARD_ADJUSTED'
+        LEFT JOIN completed cx ON cx.target_session = k.day
+          AND cx.business_table = 'stock.source_cross_section_day_facts'
+        LEFT JOIN stock.source_cross_section_day_facts x ON x.target_session = cx.target_session
+          AND x.source_symbol = k.symbol AND x.price_capture_id = qc.capture_id
+        LEFT JOIN completed xp ON xp.target_session = k.day
+          AND xp.business_table = 'stock.source_rps_pulse_t0_change_facts'
+        LEFT JOIN previous prev ON prev.day = k.day AND prev.symbol = k.symbol
+        LEFT JOIN stock.source_rps_pulse_t0_change_facts pulse ON pulse.target_session = xp.target_session
+          AND pulse.source_symbol = k.symbol AND pulse.previous_session = prev.previous_session
+        LEFT JOIN completed risk ON risk.target_session = k.day
+          AND risk.business_table = 'stock.stock_risk_day_facts'
+        LEFT JOIN stock.stock_risk_day_facts r ON r.target_session = risk.target_session
+          AND r.source_symbol = k.symbol AND r.coordinate_id IN (
+              'BAOSTOCK_QFQ:' || qc.capture_id::text,
+              'FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:' || qc.capture_id::text || ':' || k.symbol
+          )
+        LEFT JOIN completed before ON before.target_session = prev.previous_session
+          AND before.business_table = 'stock.stock_risk_day_facts'
+        LEFT JOIN stock.stock_risk_day_facts prior_risk ON prior_risk.target_session = before.target_session
+          AND prior_risk.source_symbol = k.symbol
+        LEFT JOIN completed d1 ON d1.target_session = k.day
+          AND d1.business_table = 'stock.source_d1_structure_day_facts'
+        LEFT JOIN LATERAL (
+            SELECT ARRAY_AGG(DISTINCT a.state ORDER BY a.state) AS states
+            FROM stock.source_d1_anchor_day_observations a
+            WHERE a.target_session = d1.target_session AND a.source_symbol = k.symbol
+              AND a.comparability_status = 'COMPARABLE' AND a.quality = 'OBSERVED' AND a.is_active
+        ) anchors ON TRUE
+        """,
+        (days, symbols, cutoff, cutoff),
+    )
+    columns = [column.name for column in cursor.description]
+    return {
+        (row[0], row[1]): dict(zip(columns, row, strict=True))
+        for row in cursor.fetchall()
     }
 
 
@@ -2632,6 +3096,10 @@ def read_limit_event(
             status = "HISTORY_UNAVAILABLE" if cursor.fetchone() else "NOT_COMPUTED"
             return {"status": status, "event": None}
         event = events[0]
+        if saved_before is not None:
+            for field in tuple(event):
+                if field.startswith("birth_"):
+                    event[field] = None
         if event["t0_session"] not in sessions:
             return {
                 "status": "NOT_COMPUTED",
@@ -2674,8 +3142,20 @@ def read_limit_event(
         )
         cursor.execute(
             """
-            SELECT m.*, s.day_return, s.day_return_quality, s.close_limit_up,
-                   s.close_limit_down, s.change_kinds
+            SELECT m.limit_event_id, m.trade_date, m.current_symbol, m.age, m.identity_state,
+                   CASE WHEN s.trade_date IS NOT NULL THEN m.restart_anchor_id END AS restart_anchor_id,
+                   CASE WHEN s.trade_date IS NOT NULL THEN m.restart_pullback_session END AS restart_pullback_session,
+                   s.day_return, s.day_return_quality, s.close_limit_up,
+                   s.close_limit_down, s.change_kinds, s.industry_changed, s.concept_changed,
+                   EXISTS (
+                       SELECT 1 FROM stock.limit_research_event birth
+                       JOIN stock.limit_research_coverage_day coverage
+                         ON coverage.trade_date = birth.t0_session AND NOT coverage.needs_refresh
+                       WHERE birth.t0_session = m.trade_date AND birth.source_symbol = m.current_symbol
+                         AND birth.currently_confirmed
+                         AND (%s::timestamptz IS NULL OR
+                             GREATEST(birth.evidence_changed_at, coverage.computed_at) < %s)
+                   ) AS confirmed_new_t0
             FROM stock.limit_event_observation m
             JOIN stock.limit_tracking_day d USING (trade_date)
             LEFT JOIN stock.limit_stock_day s
@@ -2685,7 +3165,16 @@ def read_limit_event(
               AND (%s::timestamptz IS NULL OR d.computed_at < %s)
             ORDER BY m.trade_date
             """,
-            (saved_before, saved_before, event_id, as_of, saved_before, saved_before),
+            (
+                saved_before,
+                saved_before,
+                saved_before,
+                saved_before,
+                event_id,
+                as_of,
+                saved_before,
+                saved_before,
+            ),
         )
         observations = rows()
         expected_due = {
@@ -2767,7 +3256,7 @@ def read_limit_event(
             for obs in observations
             if obs["trade_date"] in visible
             and obs["current_symbol"] == event["source_symbol"]
-            and obs["identity_state"] == "CONTINUOUS"
+            and obs["identity_state"] in {"AT_BIRTH", "CONTINUOUS"}
         )
         symbol = event["source_symbol"]
         price_rows = _read_observation_prices(
@@ -2780,6 +3269,56 @@ def read_limit_event(
                 if row["qfq_observed_completed_at"] is not None
                 and row["qfq_observed_completed_at"] < saved_before
             }
+        observed_keys = [
+            (obs["trade_date"], symbol)
+            for obs in observations
+            if obs["trade_date"] in visible
+            and obs["identity_state"] in {"AT_BIRTH", "CONTINUOUS"}
+            and obs["current_symbol"] == symbol
+        ]
+        daily_context = (
+            read_limit_daily_context(cursor, keys=observed_keys, cutoff=cutoff or as_of)
+            if saved_before is None
+            else {}
+        )
+        board_context = (
+            read_limit_board_context(
+                cursor, symbols=[symbol], sessions=[day for day, _ in observed_keys]
+            )
+            if saved_before is None
+            else {}
+        )
+    for obs in observations:
+        day = obs["trade_date"]
+        value, quality = (None, "UNKNOWN")
+        if (
+            day in visible
+            and obs["identity_state"] in {"AT_BIRTH", "CONTINUOUS"}
+            and obs["current_symbol"] == symbol
+        ):
+            value, quality = _observed_return(
+                price_rows, symbol, event["t0_session"], day, sessions=visible
+            )
+            if value is None and saved_before is not None:
+                quality = "HISTORY_UNAVAILABLE"
+        key = (day, obs["current_symbol"])
+        obs["daily_context"] = daily_context.get(key)
+        obs["board_context"] = board_context.get(key)
+        obs["return_since_t0"] = value
+        obs["return_since_t0_quality"] = quality
+        obs["shared_change_kinds"] = [
+            kind
+            for kind in (obs.pop("change_kinds") or [])
+            if kind not in {"RESTART_CANDIDATE", "NEW_LIMIT", "RE_LIMIT"}
+        ]
+        obs["event_change_kinds"] = []
+        if obs["restart_anchor_id"] is not None:
+            obs["event_change_kinds"].append("RESTART_CANDIDATE")
+        if obs["identity_state"] in {"AT_BIRTH", "CONTINUOUS"}:
+            if obs["confirmed_new_t0"]:
+                obs["event_change_kinds"].append("NEW_LIMIT")
+            if day > event["t0_session"] and obs["close_limit_up"] == "TRUE":
+                obs["event_change_kinds"].append("RE_LIMIT")
     candles = []
     for day in visible:
         price = price_rows.get(day)
@@ -2887,6 +3426,9 @@ def read_limit_history(
         and index + horizon < len(sessions)
         and (due := sessions[index + horizon]) <= as_of
     }
+    from .catalysts import _T0_NEW_DISPUTE
+    from .formal_cohort import FORMAL_STOCK_RULES
+
     group_column = {
         "board": "e.board_at_t0",
         "all": "'ALL'::text",
@@ -2902,8 +3444,26 @@ def read_limit_history(
         "market": "COALESCE(environment.raw_label, 'UNKNOWN')",
         "risk": "COALESCE(prior_risk.risk_level, 'UNKNOWN')",
         "industry": "COALESCE(o.sector_benchmark_ref, 'UNKNOWN')",
+        "structure": "COALESCE(labels.kind, 'UNKNOWN')",
+        "board_resonance": """CASE WHEN bounds.saved_before IS NOT NULL THEN 'UNKNOWN'
+                                  WHEN e.birth_board_resonance THEN 'BOARD_RESONANCE'
+                                  WHEN e.birth_board_resonance IS FALSE THEN 'NO_BOARD_RESONANCE'
+                                  ELSE 'UNKNOWN' END""",
     }[group_by]
     group_join = {
+        "structure": """
+            LEFT JOIN LATERAL (
+                SELECT DISTINCT kind
+                FROM (VALUES
+                    ('PLATFORM_BREAKOUT', e.birth_platform_breakout),
+                    ('TREND_ACCELERATION', e.birth_trend_acceleration),
+                    (e.birth_d2_scenario, e.birth_d2_status = 'SELECTED'),
+                    ('NO_BIRTH_STRUCTURE', e.birth_platform_breakout IS FALSE
+                        AND e.birth_trend_acceleration IS FALSE AND e.birth_d2_status = 'NOT_APPLICABLE')
+                ) AS label(kind, present)
+                WHERE bounds.saved_before IS NULL AND present AND kind IS NOT NULL
+            ) labels ON TRUE
+        """,
         "risk": """
             LEFT JOIN stock.stock_risk_day_facts prior_risk
               ON prior_risk.source_symbol = e.source_symbol
@@ -2918,13 +3478,40 @@ def read_limit_history(
              AND environment.raw_status = 'KNOWN' AND environment.breadth_source_kind = 'FORMAL_UNIVERSE'
              AND bounds.saved_before IS NULL
         """,
-        "catalyst": """
+        "catalyst": f"""
             LEFT JOIN LATERAL (
-                SELECT a.attribution_grade
+                SELECT CASE WHEN NOT ({_T0_NEW_DISPUTE.replace("bounds.review_before", "review_clock.review_before")}) THEN a.attribution_grade END AS attribution_grade
                 FROM stock.limit_catalyst_assessment a
+                CROSS JOIN LATERAL (
+                    SELECT CASE WHEN bounds.saved_before IS NULL
+                                THEN (bounds.as_of + 1)::timestamp AT TIME ZONE 'Asia/Shanghai'
+                                ELSE (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
+                           END AS review_before
+                ) review_clock
                 WHERE a.limit_event_id = e.limit_event_id AND a.research_date <= bounds.as_of
                   AND a.analysis_cutoff >= e.evidence_changed_at
-                  AND a.accepted_at < (bounds.as_of + 1)::timestamp AT TIME ZONE 'Asia/Shanghai'
+                  AND a.analysis_cutoff <= review_clock.review_before
+                  AND a.accepted_at <= review_clock.review_before
+                  AND a.review_status IN ('REVIEWED', 'SHARED_REVIEW', 'NO_FINDING')
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM stock.limit_catalyst_link link
+                      JOIN stock.catalyst_event event USING (catalyst_event_id)
+                      JOIN stock.catalyst_evidence evidence USING (catalyst_event_id, evidence_id)
+                      WHERE link.limit_event_id = a.limit_event_id
+                        AND link.research_date = a.research_date
+                        AND (
+                            GREATEST(event.accepted_at, evidence.accepted_at, event.verification_at)
+                              > review_clock.review_before
+                            OR (bounds.saved_before IS NOT NULL AND link.role = 'SUPPORT' AND (
+                                evidence.access_status <> 'ACCESSED'
+                                OR evidence.access_attested_at IS NULL
+                                OR evidence.access_attested_at > review_clock.review_before
+                                OR evidence.published_at IS NULL
+                                OR evidence.published_at > review_clock.review_before
+                            ))
+                        )
+                  )
                   AND (
                       bounds.saved_before IS NULL OR
                       a.accepted_at <= (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
@@ -2935,18 +3522,24 @@ def read_limit_history(
         "financial": """
             LEFT JOIN LATERAL (
                 SELECT CASE WHEN f.change_kind IN ('TURN_PROFIT', 'TURN_LOSS', 'BREAK_EVEN')
-                            THEN f.change_kind ELSE 'NO_SIGN_TRANSITION' END AS change_kind
+                            THEN f.change_kind
+                            WHEN SIGN(f.current_value) = SIGN(f.prior_value)
+                              AND f.current_value <> 0 THEN 'NO_SIGN_TRANSITION' END AS change_kind
                 FROM stock.fund_change_fact f
                 WHERE f.source_symbol = e.source_symbol AND f.listing_start = e.listing_start
                   AND f.family = 'PROFIT' AND f.metric_code = 'net_profit'
                   AND f.comparison_kind = 'YOY' AND f.report_end <= e.t0_session
-                  AND f.quality <> 'NATIVE_UNIT_UNVERIFIED'
+                  AND f.quality = 'OBSERVED'
+                  AND f.current_value IS NOT NULL AND f.prior_value IS NOT NULL
+                  AND f.prior_report_end IS NOT NULL AND f.delta_unit IS NOT NULL
+                  AND bounds.saved_before IS NULL
                   AND f.available_at <= (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
                   AND (bounds.saved_before IS NULL OR f.available_at < bounds.saved_before)
                   AND EXISTS (
                       SELECT 1 FROM stock.fund_profit_quarter p
                       WHERE p.source_symbol = f.source_symbol AND p.listing_start = f.listing_start
                         AND p.report_end = f.report_end
+                        AND p.value_available_at <= (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
                         AND NOT EXISTS (
                             SELECT 1 FROM stock.fund_profit_quarter newer
                             WHERE newer.source_symbol = p.source_symbol AND newer.listing_start = p.listing_start
@@ -2958,7 +3551,18 @@ def read_limit_history(
             ) financial ON TRUE
         """,
     }.get(group_by, "")
-    metric_columns = (
+    metric_qualities = {
+        "end_return": "endpoint_quality",
+        "mfe": "mfe_quality",
+        "mae": "mae_quality",
+        "mdd": "mdd_quality",
+        "market_excess": "market_excess_quality",
+        "sector_excess": "sector_excess_quality",
+        "peak_age": "peak_age_quality",
+        "relimit_count": "relimit_quality",
+        "ever_relimit_value": "relimit_quality",
+    }
+    distribution_metrics = (
         "end_return",
         "mfe",
         "mae",
@@ -2967,14 +3571,20 @@ def read_limit_history(
         "sector_excess",
     )
     aggregations = ", ".join(
-        f"""COUNT({metric}) AS {metric}_n,
-            AVG({metric}) AS {metric}_mean,
-            percentile_cont(0.5) WITHIN GROUP (ORDER BY {metric}) AS {metric}_median,
-            percentile_cont(0.25) WITHIN GROUP (ORDER BY {metric}) AS {metric}_p25,
-            percentile_cont(0.75) WITHIN GROUP (ORDER BY {metric}) AS {metric}_p75,
-            COUNT(*) FILTER (WHERE {"endpoint" if metric == "end_return" else metric}_quality = 'NOT_COMPUTED')
-                AS {metric}_pending_refresh"""
-        for metric in metric_columns
+        [
+            f"""COUNT({metric}) AS {metric}_n,
+                COUNT(*) FILTER (WHERE {metric} IS NULL AND {quality} = 'NOT_COMPUTED')
+                    AS {metric}_pending_refresh"""
+            for metric, quality in metric_qualities.items()
+        ]
+        + [
+            f"""AVG({metric}) AS {metric}_mean,
+                percentile_cont(0.5) WITHIN GROUP (ORDER BY {metric}) AS {metric}_median,
+                percentile_cont(0.25) WITHIN GROUP (ORDER BY {metric}) AS {metric}_p25,
+                percentile_cont(0.75) WITHIN GROUP (ORDER BY {metric}) AS {metric}_p75"""
+            for metric in distribution_metrics
+        ]
+        + ["AVG(peak_age) AS peak_age_mean", "AVG(relimit_count) AS relimit_count_mean"]
     )
     saved_before = (
         datetime.combine(
@@ -2985,7 +3595,8 @@ def read_limit_history(
     )
     base_sql = f"""
             WITH bounds AS (
-                SELECT %s::date AS as_of, %s::timestamptz AS saved_before, %s::date[] AS sessions
+                SELECT %s::date AS as_of, %s::timestamptz AS saved_before, %s::date[] AS sessions,
+                       %s::smallint AS horizon
             ),
             expected AS (SELECT * FROM unnest(%s::date[], %s::date[]) AS k(birth, due)),
             base AS (
@@ -2994,6 +3605,13 @@ def read_limit_history(
                        e.pre_position20, e.pre_position20_quality,
                        k.due IS NOT NULL AS due,
                        o.limit_event_id AS generated_id, o.endpoint_kind, e.early_discovery_quality,
+                       (bounds.saved_before IS NOT NULL AND k.due IS NOT NULL AND o.limit_event_id IS NULL
+                        AND EXISTS (
+                            SELECT 1 FROM stock.limit_research_outcome hidden
+                            WHERE hidden.limit_event_id = e.limit_event_id AND hidden.horizon = bounds.horizon
+                              AND hidden.due_session = k.due
+                              AND GREATEST(hidden.computed_at, hidden.invalidated_at) >= bounds.saved_before
+                        )) AS history_unavailable,
                        o.endpoint_quality, o.mfe_quality, o.mae_quality, o.mdd_quality,
                        CASE WHEN 'NOT_COMPUTED' IN (o.endpoint_quality, o.market_quality)
                             THEN 'NOT_COMPUTED' ELSE o.market_quality END AS market_excess_quality,
@@ -3002,7 +3620,8 @@ def read_limit_history(
                        CASE WHEN o.endpoint_kind = 'ACTUAL_CLOSE'
                             THEN o.end_return END AS end_return,
                        o.mfe, o.mae, o.mdd, o.market_excess, o.sector_excess,
-                       o.ever_relimit, o.relimit_count, o.relimit_count_lower_bound, o.relimit_quality, o.peak_age,
+                       o.ever_relimit, o.relimit_count, o.relimit_count_lower_bound, o.relimit_quality, o.peak_age, o.peak_age_quality,
+                       CASE o.ever_relimit WHEN 'TRUE' THEN 1 WHEN 'FALSE' THEN 0 END AS ever_relimit_value,
                        CASE WHEN o.endpoint_kind = 'VERIFIED_TERMINAL_VALUE' THEN o.end_return END AS terminal_return,
                        CASE WHEN o.endpoint_kind = 'SUSPENSION_ESTIMATE' THEN o.end_return END AS estimated_return
                 FROM stock.limit_research_event e
@@ -3011,7 +3630,7 @@ def read_limit_history(
                   ON c.trade_date = e.t0_session AND NOT c.needs_refresh
                 LEFT JOIN expected k ON k.birth = e.t0_session
                 LEFT JOIN stock.limit_research_outcome o
-                  ON o.limit_event_id = e.limit_event_id AND o.horizon = %s
+                  ON o.limit_event_id = e.limit_event_id AND o.horizon = bounds.horizon
                  AND o.due_session = k.due
                  AND (%s::timestamptz IS NULL OR GREATEST(o.computed_at, o.invalidated_at) < %s)
                 {group_join}
@@ -3024,9 +3643,9 @@ def read_limit_history(
         as_of,
         saved_before,
         list(sessions),
+        horizon,
         list(due_by_birth),
         list(due_by_birth.values()),
-        horizon,
         saved_before,
         saved_before,
         list(window),
@@ -3063,7 +3682,7 @@ def read_limit_history(
                 SELECT group_key, t0_session, AVG(end_return) AS return_mean
                 FROM base GROUP BY group_key, t0_session
             ), daily AS (
-                SELECT group_key, AVG(return_mean) AS equal_day_return_mean
+                SELECT group_key, AVG(return_mean) AS equal_day_return_mean, COUNT(return_mean) AS equal_day_return_n
                 FROM per_day GROUP BY group_key
             )
             SELECT b.group_key, COUNT(*) AS samples,
@@ -3077,7 +3696,8 @@ def read_limit_history(
                    COUNT(*) FILTER (WHERE early_discovery_quality = 'NOT_COMPUTED') AS early_uncomputed,
                    COUNT(*) FILTER (WHERE due) AS mature,
                    COUNT(generated_id) AS generated,
-                   COUNT(*) FILTER (WHERE due AND generated_id IS NULL) AS uncomputed,
+                   COUNT(*) FILTER (WHERE due AND generated_id IS NULL AND NOT history_unavailable) AS uncomputed,
+                   COUNT(*) FILTER (WHERE history_unavailable) AS history_unavailable,
                    COUNT(*) FILTER (WHERE due IS NOT TRUE) AS not_due,
                    COUNT(*) FILTER (WHERE endpoint_kind = 'SUSPENSION_ESTIMATE') AS estimated,
                    COUNT(*) FILTER (WHERE endpoint_kind = 'VERIFIED_TERMINAL_VALUE') AS terminal,
@@ -3089,14 +3709,12 @@ def read_limit_history(
                    COUNT(*) FILTER (WHERE ever_relimit = 'UNKNOWN'
                                      AND relimit_quality <> 'NOT_COMPUTED') AS ever_relimit_unknown,
                    COUNT(*) FILTER (WHERE relimit_quality = 'NOT_COMPUTED') AS relimit_needs_refresh,
-                   COUNT(relimit_count) AS relimit_count_n, AVG(relimit_count) AS relimit_count_mean,
                    COUNT(relimit_count_lower_bound) FILTER (WHERE relimit_quality IN ('OBSERVED', 'PARTIAL')) AS relimit_lower_bound_n,
                    AVG(relimit_count_lower_bound) FILTER (WHERE relimit_quality IN ('OBSERVED', 'PARTIAL')) AS relimit_lower_bound_mean,
-                   COUNT(peak_age) AS peak_age_n, AVG(peak_age) AS peak_age_mean,
-                   d.equal_day_return_mean,
+                   d.equal_day_return_mean, d.equal_day_return_n,
                    {aggregations}
             FROM base b JOIN daily d USING (group_key)
-            GROUP BY b.group_key, d.equal_day_return_mean ORDER BY b.group_key
+            GROUP BY b.group_key, d.equal_day_return_mean, d.equal_day_return_n ORDER BY b.group_key
             """,
             params,
         )
@@ -3130,34 +3748,62 @@ def read_limit_history(
         comparison = dict(zip(columns, cursor.fetchone(), strict=True))
         cursor.execute(
             """
-            SELECT COUNT(DISTINCT (o.t0_session, o.source_symbol)),
-                   COUNT(DISTINCT o.source_symbol), COUNT(DISTINCT o.t0_session)
-            FROM stock.formal_research_observations o
-            WHERE o.t0_session BETWEEN %s AND %s
-              AND o.entity_type = 'STOCK' AND o.source_symbol IS NOT NULL
-              AND o.enrollment_kind IN ('ENTRY', 'REENTRY')
-              AND (%s::timestamptz IS NULL OR (
-                    o.time_lane = 'L' AND o.source_available_at IS NOT NULL
-                    AND o.first_captured_at IS NOT NULL
-                    AND GREATEST(o.created_at, o.updated_at, o.source_available_at, o.first_captured_at) < %s
-              ))
-            """,
-            (start, end, saved_before, saved_before),
-        )
-        cohort_days, cohort_stocks, cohort_sessions = cursor.fetchone()
-        comparison.update(
-            cohort_stock_days=cohort_days or None,
-            cohort_stocks=cohort_stocks or None,
-            cohort_sessions=cohort_sessions or None,
-        )
-        cursor.execute(
-            """
-            WITH bounds AS (SELECT %s::timestamptz AS saved_before),
+            WITH bounds AS (
+                SELECT %s::timestamptz AS saved_before, %s::date[] AS sessions,
+                       %s::text[] AS cohort_stages, %s::smallint AS horizon
+            ),
             expected AS (SELECT * FROM unnest(%s::date[], %s::date[]) AS k(birth, due)),
-            candidates AS (
-                SELECT DISTINCT o.id, o.t0_session, o.source_symbol
+            progress AS (
+                SELECT DISTINCT ON (p.target_session, p.stage_code, p.business_table)
+                       p.target_session, p.stage_code, p.business_table, p.status,
+                       p.expected_rows, p.verified_rows, p.completed_at
+                FROM stock.data_job_progress p CROSS JOIN bounds
+                WHERE p.target_session = ANY(bounds.sessions)
+                  AND (p.stage_code = ANY(bounds.cohort_stages) OR p.stage_code = 'FORMAL_BENCHMARK_M5')
+                  AND p.business_table IN ('stock.formal_research_observations',
+                                           'stock.formal_cohort_evaluations',
+                                           'stock.formal_cohort_event_subrows',
+                                           'stock.formal_forward_target_outcomes')
+                  AND NOT (p.status IN ('NOT_STARTED', 'NO_CHANGE')
+                           AND p.completed_at IS NULL AND p.expected_rows IS NULL)
+                ORDER BY p.target_session, p.stage_code, p.business_table, p.updated_at DESC, p.job_id DESC
+            ), completed AS (
+                SELECT p.* FROM progress p CROSS JOIN bounds
+                WHERE p.status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+                  AND p.expected_rows = p.verified_rows AND p.completed_at IS NOT NULL
+                  AND (bounds.saved_before IS NULL OR p.completed_at < bounds.saved_before)
+            ), cohort_rules AS (
+                SELECT p.target_session, p.stage_code FROM completed p CROSS JOIN bounds
+                WHERE p.stage_code = ANY(bounds.cohort_stages)
+                  AND p.business_table IN ('stock.formal_research_observations',
+                                           'stock.formal_cohort_evaluations',
+                                           'stock.formal_cohort_event_subrows')
+                GROUP BY p.target_session, p.stage_code HAVING COUNT(*) = 3
+            ), covered AS (
+                SELECT d.trade_date FROM stock.limit_research_coverage_day d CROSS JOIN bounds
+                JOIN (
+                    SELECT target_session, COUNT(*) AS rules FROM cohort_rules GROUP BY target_session
+                ) p ON p.target_session = d.trade_date AND p.rules = cardinality(bounds.cohort_stages)
+                WHERE d.trade_date = ANY(bounds.sessions) AND NOT d.needs_refresh
+                  AND d.assessment_status = 'COMPLETE'
+                  AND (bounds.saved_before IS NULL OR d.computed_at < bounds.saved_before)
+            ), cohort_observations AS (
+                SELECT o.id, o.t0_session, o.source_symbol
                 FROM stock.formal_research_observations o
                 CROSS JOIN bounds
+                JOIN cohort_rules rule ON rule.target_session = o.t0_session
+                  AND rule.stage_code = 'FORMAL_COHORT:' || o.rule_id
+                WHERE o.t0_session = ANY(bounds.sessions) AND o.entity_type = 'STOCK'
+                  AND o.enrollment_kind IN ('ENTRY', 'REENTRY') AND o.source_symbol IS NOT NULL
+                  AND (bounds.saved_before IS NULL OR (
+                      o.time_lane = 'L' AND o.source_available_at IS NOT NULL
+                      AND o.first_captured_at IS NOT NULL
+                      AND GREATEST(o.created_at, o.updated_at, o.source_available_at, o.first_captured_at)
+                            < bounds.saved_before
+                  ))
+            ), candidates AS (
+                SELECT o.id, o.t0_session, o.source_symbol
+                FROM cohort_observations o CROSS JOIN bounds
                 JOIN stock.limit_research_coverage_day d ON d.trade_date = o.t0_session AND NOT d.needs_refresh
                 JOIN stock.source_price_limit_day_facts l
                   ON l.target_session = o.t0_session AND l.source_symbol = o.source_symbol
@@ -3170,57 +3816,86 @@ def read_limit_history(
                 JOIN stock.source_baostock_session_directory dir
                   ON dir.session_date = l.target_session AND dir.source_symbol = l.source_symbol
                  AND dir.source_capture_id = d.directory_capture_id
-                WHERE o.t0_session = ANY(%s::date[]) AND o.entity_type = 'STOCK'
-                  AND o.enrollment_kind IN ('ENTRY', 'REENTRY')
-                  AND (bounds.saved_before IS NULL OR (
-                      d.computed_at < bounds.saved_before
-                      AND raw.raw_observed_completed_at < bounds.saved_before
-                      AND o.time_lane = 'L' AND o.source_available_at IS NOT NULL
-                      AND o.first_captured_at IS NOT NULL
-                      AND GREATEST(o.created_at, o.updated_at, o.source_available_at, o.first_captured_at)
-                            < bounds.saved_before
-                  ))
+                WHERE bounds.horizon <> 30 AND (bounds.saved_before IS NULL OR (
+                    d.computed_at < bounds.saved_before AND raw.raw_observed_completed_at < bounds.saved_before
+                ))
             ), security_days AS (
-                SELECT c.t0_session, c.source_symbol,
+                SELECT c.t0_session, c.source_symbol, k.due IS NOT NULL AS due,
                        CASE WHEN COUNT(DISTINCT f.target_return_numerator / f.target_return_denominator) = 1
                             THEN MIN(f.target_return_numerator / f.target_return_denominator) END AS actual_return
                 FROM candidates c CROSS JOIN bounds
                 LEFT JOIN expected k ON k.birth = c.t0_session
+                LEFT JOIN completed p ON p.target_session = c.t0_session
+                  AND p.stage_code = 'FORMAL_BENCHMARK_M5' AND p.business_table = 'stock.formal_forward_target_outcomes'
                 LEFT JOIN stock.formal_forward_target_outcomes f
-                  ON f.observation_id = c.id AND f.horizon = %s AND f.endpoint_session = k.due
+                  ON p.target_session IS NOT NULL AND f.observation_id = c.id AND f.horizon = bounds.horizon AND f.endpoint_session = k.due
                  AND f.outcome_quality = 'OBSERVED' AND f.target_return_denominator > 0
                  AND f.quote_age_sessions IS NULL AND f.terminal_value_quality = 'NOT_APPLICABLE'
                  AND (bounds.saved_before IS NULL OR GREATEST(f.created_at, f.updated_at) < bounds.saved_before)
-                GROUP BY c.t0_session, c.source_symbol
+                GROUP BY c.t0_session, c.source_symbol, k.due
             )
-            SELECT COUNT(*), COUNT(actual_return), AVG(actual_return)
+            SELECT COUNT(*) FILTER (WHERE due), COUNT(*) FILTER (WHERE NOT due),
+                   COUNT(actual_return), COUNT(DISTINCT t0_session) FILTER (WHERE actual_return IS NOT NULL),
+                   AVG(actual_return), (SELECT COUNT(*) FROM covered),
+                   (SELECT COUNT(DISTINCT (t0_session, source_symbol)) FROM cohort_observations),
+                   (SELECT COUNT(DISTINCT source_symbol) FROM cohort_observations),
+                   (SELECT COUNT(DISTINCT t0_session) FROM cohort_observations)
             FROM security_days
             """,
             (
                 saved_before,
+                list(window),
+                [f"FORMAL_COHORT:{rule}" for rule in FORMAL_STOCK_RULES],
+                horizon,
                 list(due_by_birth),
                 list(due_by_birth.values()),
-                list(window),
-                horizon,
             ),
         )
-        control_total, control_n, control_mean = cursor.fetchone()
+        (
+            control_due,
+            control_not_due,
+            control_n,
+            control_days,
+            control_mean,
+            control_covered,
+            cohort_days,
+            cohort_stocks,
+            cohort_sessions,
+        ) = cursor.fetchone()
         comparison.update(
-            non_limit_cohort_candidates=control_total,
+            cohort_stock_days=cohort_days if cohort_days or control_covered else None,
+            cohort_stocks=cohort_stocks if cohort_stocks or control_covered else None,
+            cohort_sessions=cohort_sessions
+            if cohort_sessions or control_covered
+            else None,
+            non_limit_cohort_candidates=control_due + control_not_due,
+            non_limit_cohort_mature=control_due,
+            non_limit_cohort_not_due=control_not_due,
+            non_limit_cohort_mature_missing=control_due - control_n,
+            non_limit_cohort_return_sessions=control_days,
+            non_limit_cohort_covered_sessions=control_covered,
             non_limit_cohort_return_n=control_n,
             non_limit_cohort_return_mean=control_mean,
             non_limit_cohort_status=(
                 "NOT_APPLICABLE"
                 if horizon == 30
-                else "AVAILABLE"
+                else (
+                    "AVAILABLE"
+                    if control_n == control_due and control_covered == len(window)
+                    else "PARTIAL"
+                )
                 if control_n
-                else "UNKNOWN"
-                if control_total
                 else "NOT_COMPUTED"
+                if control_due
+                else "NOT_DUE"
+                if control_not_due
+                else "EMPTY"
+                if window and control_covered == len(window)
+                else "UNKNOWN"
             ),
         )
     for item in items:
-        for metric in metric_columns:
+        for metric in metric_qualities:
             item[f"{metric}_unknown"] = (
                 item["generated"]
                 - item[f"{metric}_n"]
@@ -3229,6 +3904,23 @@ def read_limit_history(
         item["end_return_unknown"] -= (
             item["estimated_return_n"] + item["terminal_return_n"]
         )
+        item["metric_coverage"] = {
+            metric: {
+                "mature": item["mature"],
+                "generated": item["generated"],
+                "n": item[f"{metric}_n"],
+                "unknown": item[f"{metric}_unknown"],
+                "pending_refresh": item[f"{metric}_pending_refresh"],
+                "missing": item["uncomputed"],
+                "history_unavailable": item["history_unavailable"],
+                "not_due": item["not_due"],
+                "estimated": item["estimated_return_n"]
+                if metric == "end_return"
+                else 0,
+                "terminal": item["terminal_return_n"] if metric == "end_return" else 0,
+            }
+            for metric in metric_qualities
+        }
         for name, numerator, denominator in (
             ("early_discovery_rate", item["early_observed"], item["early_evaluable"]),
             ("early_coverage_rate", item["early_evaluable"], item["samples"]),
@@ -3260,7 +3952,9 @@ def read_limit_history(
         "group_quality": (
             "HISTORY_UNAVAILABLE" if saved_before is not None else "NON_PIT"
         )
-        if group_by in {"market", "risk"}
+        if group_by in {"market", "risk", "financial", "structure", "board_resonance"}
+        else ("T0_SAVED" if saved_before is not None else "NON_PIT")
+        if group_by == "catalyst"
         else None,
         "view": view,
         "saved_before": saved_before,
@@ -3398,8 +4092,20 @@ def read_limit_tracking(
                 )
             )
             members.setdefault(member_symbol, []).append(member)
+        daily_context = read_limit_daily_context(
+            cursor,
+            keys=[(session, item["source_symbol"]) for item in items],
+            cutoff=cutoff,
+        )
+        board_context = read_limit_board_context(
+            cursor,
+            symbols=[item["source_symbol"] for item in items],
+            sessions=[session],
+        )
         for item in items:
             item["events"] = members.get(item["source_symbol"], [])
+            item["board_context"] = board_context.get((session, item["source_symbol"]))
+            item["daily_context"] = daily_context.get((session, item["source_symbol"]))
     return {
         "target_session": session,
         "status": "COMPLETE"
