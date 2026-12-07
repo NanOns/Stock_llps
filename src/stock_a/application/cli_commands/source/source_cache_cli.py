@@ -22,10 +22,24 @@ def _run_source_cache(args: argparse.Namespace) -> int:
         _emit({"ok": True, "action": "status", "source_cache": settings})
         return _EXIT_OK
     if action == "reorganize":
+        if not bool(getattr(args, "dry_run", False)):
+            _emit(
+                {
+                    "ok": False,
+                    "code": "SOURCE_CACHE_CLI_WRITE_RESTRICTED",
+                    "message": (
+                        "为确保与运行中数据任务严格互斥，实际缓存归位已统一收口至服务 Coordinator"
+                        "（请通过正式页面「数据质量与诊断」或 /api/product/data-jobs/source-cache/reorganize 执行）；"
+                        "CLI 仅保留 status 与 --dry-run 只读检查。"
+                    ),
+                },
+                error=True,
+            )
+            return _EXIT_UNAVAILABLE
         try:
             result = local_cache.reorganize_baostock_daily_cache_buckets(
                 config,
-                dry_run=bool(getattr(args, "dry_run", False)),
+                dry_run=True,
             )
         except local_cache.SourceCacheError as error:
             _emit(
@@ -47,6 +61,20 @@ def _run_source_cache(args: argparse.Namespace) -> int:
                 error=True,
             )
             return _EXIT_ARGUMENT
+        if not bool(getattr(args, "dry_run", False)):
+            _emit(
+                {
+                    "ok": False,
+                    "code": "SOURCE_CACHE_CLI_WRITE_RESTRICTED",
+                    "message": (
+                        "为确保与运行中数据任务严格互斥，实际缓存清理已统一收口至服务 Coordinator"
+                        "（请通过正式页面「数据质量与诊断」或 /api/product/data-jobs/source-cache/prune 执行）；"
+                        "CLI 仅保留 status 与 --dry-run 只读检查。"
+                    ),
+                },
+                error=True,
+            )
+            return _EXIT_UNAVAILABLE
         try:
             result = local_cache.prune_baostock_daily_cache(
                 config,
@@ -54,7 +82,7 @@ def _run_source_cache(args: argparse.Namespace) -> int:
                 prune_covered_raw3=not bool(
                     getattr(args, "no_prune_covered_raw3", False)
                 ),
-                dry_run=bool(getattr(args, "dry_run", False)),
+                dry_run=True,
             )
         except local_cache.SourceCacheError as error:
             _emit(

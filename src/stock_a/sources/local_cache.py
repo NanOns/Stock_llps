@@ -2436,7 +2436,6 @@ def _parse_daily_cache_filename(
 
 
 _CACHE_MAINTENANCE_LOCK = threading.Lock()
-_CACHE_MAINTENANCE_LOCK_FILENAME = ".stock_a_cache_maintenance.lock"
 
 
 def _symbol_from_token(sym_tok: str) -> str:
@@ -2533,7 +2532,8 @@ def _source_cache_maintenance_guard(
     dry_run: bool,
     operation_label: str,
 ) -> Iterator[None]:
-    """统一保护 CLI 与页面缓存维护操作，防止与运行中数据任务或并发维护冲突。"""
+    """保护来源缓存维护操作，防止与运行中数据任务或进程内并发维护冲突。"""
+    del root
     if dry_run:
         yield
         return
@@ -2557,38 +2557,9 @@ def _source_cache_maintenance_guard(
             "SOURCE_CACHE_MAINTENANCE_BUSY",
             f"已有进行中的来源缓存维护操作，拒绝并发{operation_label}。",
         )
-    lock_file = root / _CACHE_MAINTENANCE_LOCK_FILENAME
-    lock_created = False
     try:
-        try:
-            fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            try:
-                os.write(
-                    fd,
-                    f"pid={os.getpid()} at={datetime.now(timezone.utc).isoformat()}\n".encode(
-                        "utf-8"
-                    ),
-                )
-            finally:
-                os.close(fd)
-            lock_created = True
-        except FileExistsError as exc:
-            raise SourceCacheError(
-                "SOURCE_CACHE_MAINTENANCE_BUSY",
-                f"检测到缓存目录维护锁文件（{lock_file.name}），已有其他进程正在执行缓存维护。",
-            ) from exc
-        except OSError as exc:
-            raise SourceCacheError(
-                "SOURCE_CACHE_MAINTENANCE_LOCK_FAILED",
-                f"无法创建缓存维护锁文件，已拒绝{operation_label}：{exc}",
-            ) from exc
         yield
     finally:
-        if lock_created:
-            try:
-                lock_file.unlink()
-            except OSError:
-                pass
         _CACHE_MAINTENANCE_LOCK.release()
 
 

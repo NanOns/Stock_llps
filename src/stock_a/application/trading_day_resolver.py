@@ -34,6 +34,7 @@ DEFAULT_PROBE_TIMEOUT_SECONDS = 8.0
 
 _PROBE_CACHE_LOCK = threading.Lock()
 _PROBE_CACHE: dict[str, dict[str, Any]] = {}
+_RISK_CONTROL_BLOCK_STATE: dict[str, Any] | None = None
 _BAOSTOCK_PROBE_EXEC_LOCK = threading.Lock()
 _RESOLVED_PROBE_SYMBOL_LOCK = threading.Lock()
 _RESOLVED_PROBE_SYMBOL_CACHE: tuple[str, str] | None = None
@@ -124,9 +125,68 @@ def current_shanghai_datetime() -> datetime:
 
 
 def clear_baostock_probe_cache() -> None:
-    """清空进程内个股探测缓存（供测试或显式刷新使用）。"""
+    """清空进程内个股探测缓存与风控暂停记录（供测试或显式刷新使用）。"""
+    global _RISK_CONTROL_BLOCK_STATE
     with _PROBE_CACHE_LOCK:
         _PROBE_CACHE.clear()
+        _RISK_CONTROL_BLOCK_STATE = None
+
+
+def record_baostock_risk_control_block(
+    *,
+    now_shanghai: datetime | None = None,
+    probe_symbol: str | None = None,
+    probe_symbol_name: str | None = None,
+    error_message: str | None = None,
+    ttl_seconds: float | None = None,
+) -> dict[str, Any]:
+    """统一记录进程内 BaoStock 10001011 风控黑名单暂停态（正式生产与代表股探测共用同一口径）。"""
+    global _RISK_CONTROL_BLOCK_STATE
+    now_dt = now_shanghai or current_shanghai_datetime()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=SHANGHAI_TZ)
+    else:
+        now_dt = now_dt.astimezone(SHANGHAI_TZ)
+    today_iso = now_dt.date().isoformat()
+    now_mono = time.monotonic()
+    ttl = (
+        max(300.0, float(ttl_seconds))
+        if ttl_seconds is not None
+        else max(300.0, float(DEFAULT_PROBE_RISK_CONTROL_TTL_SECONDS))
+    )
+    msg = (
+        str(error_message).strip()
+        if isinstance(error_message, str) and error_message.strip()
+        else "BaoStock 触发风控黑名单限制（10001011），已立即长停保护；请勿短时间重复请求，建议间隔数小时或次日再试。"
+    )
+    payload = {
+        "status": "BLOCKED_RISK_CONTROL",
+        "probe_symbol": (
+            probe_symbol.upper()
+            if isinstance(probe_symbol, str) and probe_symbol.strip()
+            else None
+        ),
+        "probe_symbol_name": probe_symbol_name or DEFAULT_PROBE_SYMBOL_NAME,
+        "probed_session": None,
+        "raw_latest_session": None,
+        "qfq_latest_session": None,
+        "error_code": "BAOSTOCK_IP_BLACKLIST_10001011",
+        "error_message": msg,
+        "probed_at": now_dt.isoformat(),
+        "cached": False,
+    }
+    with _PROBE_CACHE_LOCK:
+        _RISK_CONTROL_BLOCK_STATE = {
+            "date_iso": today_iso,
+            "expires_at": now_mono + ttl,
+            "payload": dict(payload),
+        }
+        if payload["probe_symbol"]:
+            _PROBE_CACHE[f"{payload['probe_symbol']}::{today_iso}"] = {
+                "expires_at": now_mono + ttl,
+                "payload": dict(payload),
+            }
+    return payload
 
 
 def _load_sessions_through(target: date) -> tuple[date, ...]:
@@ -434,6 +494,18 @@ def probe_baostock_latest_available_session(
 
     if not force_refresh and sdk_probe_fn is None:
         with _PROBE_CACHE_LOCK:
+            if (
+                _RISK_CONTROL_BLOCK_STATE is not None
+                and _RISK_CONTROL_BLOCK_STATE.get("date_iso") == today.isoformat()
+                and now_mono < float(_RISK_CONTROL_BLOCK_STATE.get("expires_at", 0.0))
+            ):
+                result = dict(_RISK_CONTROL_BLOCK_STATE["payload"])
+                result["probe_symbol"] = result.get("probe_symbol") or resolved_sym
+                result["probe_symbol_name"] = (
+                    result.get("probe_symbol_name") or resolved_name
+                )
+                result["cached"] = True
+                return result
             cached = _PROBE_CACHE.get(cache_key)
             if cached is not None and now_mono < float(cached.get("expires_at", 0.0)):
                 result = dict(cached["payload"])
@@ -488,11 +560,15 @@ def probe_baostock_latest_available_session(
             "probed_at": probed_at_iso,
             "cached": False,
         }
-        ttl = (
-            max(300.0, float(DEFAULT_PROBE_RISK_CONTROL_TTL_SECONDS))
-            if is_blacklist
-            else max(10.0, float(fail_ttl_seconds))
-        )
+        if is_blacklist:
+            payload = record_baostock_risk_control_block(
+                now_shanghai=clock["now_shanghai"],
+                probe_symbol=resolved_sym,
+                probe_symbol_name=resolved_name,
+                error_message="BaoStock 触发风控黑名单限制（10001011），已立即长停保护；请勿短时间重复请求，建议间隔数小时或次日再试。",
+            )
+            return payload
+        ttl = max(10.0, float(fail_ttl_seconds))
         if sdk_probe_fn is None:
             with _PROBE_CACHE_LOCK:
                 _PROBE_CACHE[cache_key] = {
@@ -607,6 +683,27 @@ def get_probe_cache_snapshot(
         with _RESOLVED_PROBE_SYMBOL_LOCK:
             if _RESOLVED_PROBE_SYMBOL_CACHE is not None:
                 resolved_sym = _RESOLVED_PROBE_SYMBOL_CACHE[0]
+    today_iso = now_dt.date().isoformat()
+    now_mono = time.monotonic()
+    with _PROBE_CACHE_LOCK:
+        if (
+            _RISK_CONTROL_BLOCK_STATE is not None
+            and _RISK_CONTROL_BLOCK_STATE.get("date_iso") == today_iso
+        ):
+            rc_expires = float(_RISK_CONTROL_BLOCK_STATE.get("expires_at", 0.0))
+            rc_payload = _RISK_CONTROL_BLOCK_STATE.get("payload") or {}
+            if now_mono < rc_expires:
+                return {
+                    "state": "HIT",
+                    "probe_symbol": rc_payload.get("probe_symbol") or resolved_sym,
+                    "status": "BLOCKED_RISK_CONTROL",
+                    "probed_session": None,
+                    "probed_at": rc_payload.get("probed_at"),
+                    "error_code": rc_payload.get("error_code")
+                    or "BAOSTOCK_IP_BLACKLIST_10001011",
+                    "remaining_seconds": max(0.0, rc_expires - now_mono),
+                    "payload": dict(rc_payload),
+                }
     if resolved_sym is None:
         return {
             "state": "NONE",
@@ -617,8 +714,7 @@ def get_probe_cache_snapshot(
             "error_code": None,
             "remaining_seconds": 0.0,
         }
-    cache_key = f"{resolved_sym}::{now_dt.date().isoformat()}"
-    now_mono = time.monotonic()
+    cache_key = f"{resolved_sym}::{today_iso}"
     with _PROBE_CACHE_LOCK:
         cached = _PROBE_CACHE.get(cache_key)
         if cached is None:
@@ -857,19 +953,19 @@ def resolve_effective_daily_session(
             "effective_session_iso": clock_session.isoformat(),
             "clock_session_iso": clock_session.isoformat(),
             "probe_session_iso": None,
-            "resolution_source": "CLOCK_1830_ESTIMATE",
+            "resolution_source": "NO_PROBE_SYMBOL_BLOCKED",
             "source_ready_verified": False,
-            "auto_download_blocked": False,
+            "auto_download_blocked": True,
             "waiting_for_source_ready": False,
-            "blocked_reason": None,
+            "blocked_reason": "PROBE_SYMBOL_UNRESOLVED",
             "ready_time_threshold": BAOSTOCK_READY_TIME_TEXT,
             "intraday_cutoff_adjusted": clock_session
             < clock["calendar_latest_session"],
             "probe": probe_info,
             "reason": (
-                f"尚未初始化主资料表，无法动态解析代表股代码；"
-                f"当前仅按 {BAOSTOCK_READY_TIME_TEXT} 时钟估计口径显示 {clock_session.isoformat()}"
-                "（不作为 BaoStock 来源就绪证明）。"
+                f"尚未初始化主资料表或未解析到代表股代码，缺少 BaoStock 双坐标真实来源就绪证据；"
+                f"{BAOSTOCK_READY_TIME_TEXT} 时钟估计（{clock_session.isoformat()}）"
+                "不构成来源就绪证明，已阻断自动下载。"
             ),
         }
 

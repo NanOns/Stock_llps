@@ -237,7 +237,7 @@ def register_commands(commands):
     )
     source_cache = commands.add_parser(
         "source-cache",
-        help="查看、二级分桶归位或清理本机共享原始来源缓存",
+        help="只读查看本机共享原始来源缓存状态及 --dry-run 预览（实际维护统一走服务 Coordinator）",
     )
     cache_actions = source_cache.add_subparsers(
         dest="source_cache_action", parser_class=ChineseParser, required=True
@@ -245,7 +245,7 @@ def register_commands(commands):
     cache_actions.add_parser("status", help="只读查看当前本地原始来源缓存配置与状态")
     cache_reorg = cache_actions.add_parser(
         "reorganize",
-        help="将历史平铺在 raw3/ 与 qfq2/ 根目录的日线缓存同盘原子归位至二级分桶子目录",
+        help="只读预览平铺日线缓存的二级分桶归位统计（CLI 须传 --dry-run；实际归位请走服务页面/Coordinator）",
     )
     cache_reorg.add_argument(
         "--dry-run",
@@ -254,7 +254,7 @@ def register_commands(commands):
     )
     cache_prune = cache_actions.add_parser(
         "prune",
-        help="清理过期 QFQ2 观察日缓存与被更大区间完全覆盖的冗余 RAW3 切片",
+        help="只读预览过期 QFQ2 观察日与冗余 RAW3 切片清理统计（CLI 须传 --dry-run；实际清理请走服务页面/Coordinator）",
     )
     cache_prune.add_argument(
         "--keep-recent-qfq-obs-count",
