@@ -902,6 +902,19 @@ def _seed_preview_worker(candidate: Mapping[str, Any]):
         return None, (error.code, str(error))
 
 
+def _seed_preview_batch_worker(
+    args: tuple[Sequence[Mapping[str, Any]], tuple[Any, ...]],
+) -> list[tuple[Any, Any]]:
+    candidates_chunk, ctx = args
+    out: list[tuple[Any, Any]] = []
+    for candidate in candidates_chunk:
+        try:
+            out.append(_seed_preview(candidate, ctx))
+        except ResearchEntryError as error:
+            out.append((None, (error.code, str(error))))
+    return out
+
+
 def compute_source_pool_seed(
     config: Mapping[str, Any],
     *,
@@ -920,6 +933,7 @@ def compute_source_pool_seed(
     universe_result: Mapping[str, Any] | None = None,
     prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     prefetched_history_sessions: frozenset[date] = frozenset(),
+    shared_compute_pool: ProcessPoolExecutor | None = None,
 ) -> dict[str, Any]:
     """按现役Core/Profile公式从已存PG原始行计算Seed，供初始化生产使用。"""
     validate_seed_worker_count(worker_count)
@@ -1152,17 +1166,22 @@ def compute_source_pool_seed(
         }
         del bulk_resp
     with ExitStack() as stack:
+        using_shared_pool = shared_compute_pool is not None and worker_count > 1
         pool = (
-            stack.enter_context(
-                ProcessPoolExecutor(
-                    max_workers=worker_count,
-                    mp_context=multiprocessing.get_context("spawn"),
-                    initializer=_seed_preview_init,
-                    initargs=(context,),
+            shared_compute_pool
+            if using_shared_pool
+            else (
+                stack.enter_context(
+                    ProcessPoolExecutor(
+                        max_workers=worker_count,
+                        mp_context=multiprocessing.get_context("spawn"),
+                        initializer=_seed_preview_init,
+                        initargs=(context,),
+                    )
                 )
+                if worker_count > 1
+                else None
             )
-            if worker_count > 1
-            else None
         )
         page_limit = 500 if bulk_histories is not None else 100
         while True:
@@ -1250,15 +1269,27 @@ def compute_source_pool_seed(
                 }
                 for symbol in page_symbols
             ]
-            previews = (
-                pool.map(
+            if pool is not None and using_shared_pool:
+                chunk_len = max(1, (len(candidates) + worker_count - 1) // worker_count)
+                chunks = [
+                    (candidates[i : i + chunk_len], context)
+                    for i in range(0, len(candidates), chunk_len)
+                ]
+                previews = [
+                    item
+                    for part in pool.map(_seed_preview_batch_worker, chunks)
+                    for item in part
+                ]
+            elif pool is not None:
+                previews = pool.map(
                     _seed_preview_worker,
                     candidates,
                     chunksize=25 if len(candidates) >= 200 else 5,
                 )
-                if pool is not None
-                else (_seed_preview(candidate, context) for candidate in candidates)
-            )
+            else:
+                previews = (
+                    _seed_preview(candidate, context) for candidate in candidates
+                )
             for candidate, (preview, error_code) in zip(
                 candidates, previews, strict=True
             ):

@@ -1980,10 +1980,19 @@ def run_r04_d2_and_downstream_day(
         sym_raw_history = pb_raw_by_sym_session.get(sym, {})
 
         def _parse_qfq_coord_capture(coord_text: str | None) -> int | None:
-            if isinstance(coord_text, str) and coord_text.startswith("BAOSTOCK_QFQ:"):
+            if not isinstance(coord_text, str):
+                return None
+            if coord_text.startswith("BAOSTOCK_QFQ:"):
                 raw_id = coord_text.split(":", 1)[1].strip()
                 if raw_id.isdigit():
                     return int(raw_id)
+                return None
+            if coord_text.startswith("FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:"):
+                parts = coord_text.split(":")
+                if len(parts) >= 3 and parts[2].isdigit():
+                    if len(parts) >= 4 and parts[3] and parts[3] != sym:
+                        return None
+                    return int(parts[2])
             return None
 
         def _session_comparable_without_rebase(
@@ -1991,9 +2000,14 @@ def run_r04_d2_and_downstream_day(
         ) -> bool:
             """证明原点价格数值仍在同一未换基经济坐标内，可直接与今日 QFQ 比较。
 
-            必须同时满足：
+            必须满足：
             1) 原点行在当前 PG 的 qfq_source_capture_id 与旧冻结坐标记录的捕获一致（未被换基覆盖）；
-            2) [origin_day, target_session] 全程无除权断口（raw_preclose == prev_raw_close）且 QFQ 连续可比。
+            2) 满足以下任一严格条件：
+               - 同捕获全程一致：origin_cap == qfq_cap，且 [origin_day, target_session] 内全部实际交易日
+                 均属于同一 qfq_source_capture_id 且通过 qfq_series_economically_comparable（供应方已在
+                 该次前复权捕获中统一完成除权调整，原点冻结值与今日价天生同坐标）；
+               - 跨捕获无除权：[origin_day, target_session] 全程无除权断口（raw_preclose == prev_raw_close）
+                 且 QFQ 连续可比。
             """
             if type(origin_day) is not date or origin_day > target_session:
                 return False
@@ -2010,6 +2024,34 @@ def run_r04_d2_and_downstream_day(
                 return qfq_cap is not None and rq.get("qfq_close_quality") == "OBSERVED"
             if not sym_raw_history:
                 return False
+            if (
+                qfq_cap is not None
+                and origin_cap == qfq_cap
+                and qfq_series_economically_comparable(
+                    sym_raw_history,
+                    origin_day,
+                    target_session,
+                    official_sessions=coord_proof_sessions,
+                )
+            ):
+                same_cap = True
+                for d_chk in coord_proof_sessions:
+                    if d_chk < origin_day or d_chk > target_session:
+                        continue
+                    r_chk = sym_raw_history.get(d_chk)
+                    if not isinstance(r_chk, Mapping):
+                        same_cap = False
+                        break
+                    st_chk, _ = trade_status_state_from_pg_row(
+                        r_chk, price_coordinate="FORWARD_ADJUSTED"
+                    )
+                    if st_chk == "CONFIRMED_SUSPENSION":
+                        continue
+                    if r_chk.get("qfq_source_capture_id") != origin_cap:
+                        same_cap = False
+                        break
+                if same_cap:
+                    return True
             return qfq_series_comparable_without_rebase(
                 sym_raw_history,
                 origin_day,
@@ -2145,10 +2187,14 @@ def run_r04_d2_and_downstream_day(
             else:
                 breach_fv = unknown(sup.get("reason") or "SUPPORT_STATE_UNKNOWN")
             sup_coord = sup.get("coordinate_id") or coord_id
-            if sup_coord != coord_id and _session_comparable_without_rebase(
-                sup.get("created_session"), sup_coord
-            ):
-                sup_coord = coord_id
+            if sup_coord != coord_id:
+                if _session_comparable_without_rebase(
+                    sup.get("created_session"), sup_coord
+                ):
+                    sup_coord = coord_id
+                else:
+                    breach_fv = unknown("SUPPORT_COORDINATE_REBASED_OR_UNPROVEN")
+                    sup_coord = coord_id
             linked_breaches[uid] = _mk_fact(
                 breach_fv,
                 entity_id=sym,

@@ -2431,12 +2431,30 @@ def _compute_d1_candidates_batch(
     return batch_out
 
 
+_D1_PREVIEW_CTX_CACHE: dict[tuple[date, ...], Any] = {}
+
+
 def _d1_page_worker_compute(
     candidates: Sequence[Mapping[str, Any]],
     page_dynamic_ma_events: Mapping[str, Sequence[Event]] | None = None,
     page_rel_market_1: Mapping[date, Mapping[str, FieldValue]] | None = None,
+    day_ctx: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    ctx = dict(_D1_WORKER_CTX)
+    if day_ctx is not None:
+        ctx = dict(day_ctx)
+        if ctx.get("structure_changes"):
+            days_key = ctx["days"]
+            preview_ctx = _D1_PREVIEW_CTX_CACHE.get(days_key)
+            if preview_ctx is None:
+                if len(_D1_PREVIEW_CTX_CACHE) > 8:
+                    _D1_PREVIEW_CTX_CACHE.clear()
+                preview_ctx = prepare_source_d1_preview_context(days_key)
+                _D1_PREVIEW_CTX_CACHE[days_key] = preview_ctx
+            ctx["structure_preview_context"] = preview_ctx
+        else:
+            ctx["structure_preview_context"] = None
+    else:
+        ctx = dict(_D1_WORKER_CTX)
     ctx["dynamic_ma_events_by_symbol"] = page_dynamic_ma_events
     ctx["rel_market_1_by_session_symbol"] = page_rel_market_1 or {}
     return _compute_d1_candidates_batch(candidates, ctx)
@@ -2466,6 +2484,8 @@ def discover_source_d1_structures(
     cross_section_universe_version: str | None = None,
     cross_section_universe_capture_id: int | None = None,
     prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    prefetched_rel_market_1: Mapping[date, Mapping[str, Any]] | None = None,
+    shared_compute_pool: ProcessPoolExecutor | None = None,
 ) -> dict[str, Any]:
     """一遍完整扫描目标日Raw池，统计五种D1结构并按事件分页。"""
     started_wall = time.perf_counter()
@@ -2555,38 +2575,24 @@ def discover_source_d1_structures(
     rel_market_1_by_session_symbol: dict[date, dict[str, FieldValue]] = {}
     target_cross_section_scope: dict[str, Any] | None = None
     if include_impulse:
-        from stock_a.storage.postgres.cross_section import read_cross_section_day_bundle
-        from stock_a.storage.postgres import source_raw as _source_raw_pg
+        from stock_a.storage.postgres.cross_section import (
+            read_cross_section_rel_market_1_bulk,
+        )
 
         query_days = days if structure_changes else (target_session,)
-        existing_cs_days: set[date] = {target_session}
-        if len(query_days) > 1:
-            with _source_raw_pg._transaction(
-                config, write=False, statement_timeout_ms=15000
-            ) as (_cs_conn, _cs_cur, _):
-                _cs_cur.execute(
-                    """
-                    SELECT DISTINCT target_session
-                    FROM stock.source_cross_section_day_facts
-                    WHERE target_session = ANY(%s::date[])
-                    """,
-                    (list(query_days),),
-                )
-                existing_cs_days.update(r[0] for r in _cs_cur.fetchall())
+        cs_bulk: Mapping[date, Mapping[str, Any]]
+        if prefetched_rel_market_1 is not None:
+            cs_bulk = prefetched_rel_market_1
+        else:
+            cs_bulk = read_cross_section_rel_market_1_bulk(
+                config,
+                sessions=query_days,
+            )
         for q_day in query_days:
-            if q_day not in existing_cs_days:
+            bundle = cs_bulk.get(q_day)
+            if bundle is None:
                 continue
             is_target_scope = q_day == target_session
-            _, _, q_calendar_revision = resolve_pg_history_window(q_day.isoformat(), 1)
-            bundle = read_cross_section_day_bundle(
-                config,
-                target_session=q_day,
-                price_capture_id=source_capture_id,
-                universe_capture_id=(
-                    cross_section_universe_capture_id if is_target_scope else None
-                ),
-                calendar_revision=q_calendar_revision,
-            )
             if bundle.get("reason") == "CROSS_SECTION_SCOPE_AMBIGUOUS":
                 raise PgResearchBindingError(
                     "D1_CROSS_SECTION_SCOPE_AMBIGUOUS",
@@ -2609,12 +2615,17 @@ def discover_source_d1_structures(
                     "reason": bundle.get("reason"),
                 }
             if bundle.get("status") == "AVAILABLE":
-                rel_market_1_by_session_symbol[q_day] = {
-                    sym: flds.get(
-                        "cross.rel_market_1", unknown("CROSS_REL_MARKET_1_UNAVAILABLE")
-                    )
-                    for sym, flds in bundle.get("by_entity", {}).items()
-                }
+                day_rel = bundle.get("rel_market_1_by_symbol")
+                if isinstance(day_rel, Mapping):
+                    rel_market_1_by_session_symbol[q_day] = dict(day_rel)
+                else:
+                    rel_market_1_by_session_symbol[q_day] = {
+                        sym: flds.get(
+                            "cross.rel_market_1",
+                            unknown("CROSS_REL_MARKET_1_UNAVAILABLE"),
+                        )
+                        for sym, flds in bundle.get("by_entity", {}).items()
+                    }
     counts = {
         kind: {"GENERATED": 0, "NOT_GENERATED": 0, "UNKNOWN": 0}
         for kind in active_structure_types
@@ -2849,7 +2860,25 @@ def discover_source_d1_structures(
             if sym == structure_symbol:
                 selected_detail = detail
 
-    compute_pool: ProcessPoolExecutor | None = None
+    compute_pool: ProcessPoolExecutor | None = shared_compute_pool
+    owns_compute_pool = shared_compute_pool is None
+    shared_day_ctx = (
+        {
+            "days": days,
+            "target_session": target_session,
+            "previous_session": previous_session,
+            "target_index": target_index,
+            "source_capture_id": source_capture_id,
+            "calendar_id": calendar_id,
+            "target_calendar_revision": target_calendar_revision,
+            "structure_changes": structure_changes,
+            "include_impulse": include_impulse,
+            "include_source_symbol_d1_details": include_source_symbol_d1_details,
+            "structure_symbol": structure_symbol,
+        }
+        if not owns_compute_pool
+        else None
+    )
     compute_futures: deque[Any] = deque()
     try:
         while True:
@@ -2989,6 +3018,7 @@ def discover_source_d1_structures(
                         candidates,
                         page_dynamic_ma,
                         page_rel_market_1,
+                        shared_day_ctx,
                     )
                 )
                 # 有界背压：按提交页顺序及时消费并释放，避免全池页堆积撑爆 IPC 与内存。
@@ -3021,7 +3051,7 @@ def discover_source_d1_structures(
         while compute_futures:
             _consume_computed_page(compute_futures.popleft().result())
     finally:
-        if compute_pool is not None:
+        if compute_pool is not None and owns_compute_pool:
             compute_pool.shutdown(wait=True, cancel_futures=True)
 
     if (

@@ -165,7 +165,7 @@ def persist_market_participation(
 
     try:
         with source_raw._transaction(
-            config, write=True, statement_timeout_ms=30000
+            config, write=True, statement_timeout_ms=90000
         ) as (_, cursor, _):
             source_capture_id = day.get("source_capture_id")
             target_session = day.get("target_session")

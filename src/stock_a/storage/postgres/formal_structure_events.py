@@ -30,7 +30,7 @@ def read_formal_structure_inputs(
     rule_identity: str,
 ) -> dict[str, Any]:
     """一次一致只读快照读取指定 T0 观察及其精确 episode/anchor/Radar 证据。"""
-    with _transaction(config, write=False, statement_timeout_ms=30000) as (
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -206,7 +206,7 @@ def read_formal_rotation_inputs(
     """只读读取正式Rotation原数字身份及其T0/后继逐日状态。"""
     if not rotation_episode_ids:
         return {"episodes": [], "states": []}
-    with _transaction(config, write=False, statement_timeout_ms=30000) as (
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -245,7 +245,7 @@ def persist_formal_structure_first_events(
     """按原观察与期限唯一键原子替换派生结果，保留既有稳定行身份。"""
     if not rows and not delete_keys:
         return {"upserted_rows": 0, "deleted_rows": 0}
-    with _transaction(config, write=True, statement_timeout_ms=30000) as (
+    with _transaction(config, write=True, statement_timeout_ms=90000) as (
         _,
         cursor,
         _,
@@ -305,7 +305,7 @@ def read_formal_structure_complete_rows(
         "REENTRY",
         "FIRST_OBSERVED_LEFT_CENSORED",
     )
-    with _transaction(config, write=False, statement_timeout_ms=15000) as (
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -422,7 +422,7 @@ def read_formal_structure_first_event_rows(
     config: Mapping[str, Any], *, t0_session: date, observation_id: int | None
 ) -> list[dict[str, Any]]:
     """只读读取指定 T0 的结构首事件结果。"""
-    with _transaction(config, write=False, statement_timeout_ms=15000) as (
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,

@@ -54,7 +54,7 @@ def write_r03_native_day_facts(
     updated = 0
     skipped = 0
     deleted = 0
-    with source_raw._transaction(config, write=True, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _conn,
         cur,
         _,
@@ -626,7 +626,7 @@ def write_r03_rotation_day(
     board_days_inserted = 0
     board_days_updated = 0
     board_days_skipped = 0
-    with source_raw._transaction(config, write=True, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _conn,
         cur,
         _,
@@ -1435,7 +1435,7 @@ def write_r03_overlap_results(
 
     c_ins = c_upd = c_skip = 0
     b_ins = b_upd = b_skip = 0
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _conn,
         cur,
         _,
@@ -1904,7 +1904,7 @@ def write_r03_loo_day_batch(
 ) -> dict[str, int]:
     """在单事务中批量原子写入当日全部 LOO 目标支持事实及候选明细，消除 N+1 逐行 SQL。"""
     inserted = updated = skipped = 0
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _conn,
         cur,
         _,
@@ -2421,7 +2421,7 @@ def write_r03_loo_support_fact(
     allow_revision: bool = False,
 ) -> dict[str, int]:
     """幂等写入单股 LOO 算法支持板块结果及全部候选板块重算证据。"""
-    with source_raw._transaction(config, write=True, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _conn,
         cur,
         _,
@@ -2747,7 +2747,7 @@ def write_r03_formal_market_breadth(
         den,
         val,
     )
-    with source_raw._transaction(config, write=True, statement_timeout_ms=10000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _conn,
         cur,
         _,
@@ -2967,7 +2967,7 @@ def cleanup_r03_scope_day(
 ) -> dict[str, int]:
     """按精确日期有界清理 R03 正式事实，不触碰其他日期或来源层，默认不误删独立市场宽度。"""
     deleted: dict[str, int] = {}
-    with source_raw._transaction(config, write=True, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _conn,
         cur,
         _,
@@ -3065,7 +3065,7 @@ def invalidate_r03_from_date(
 ) -> dict[str, int]:
     """上游输入在 from_trade_date 修订后，级联失效 from_trade_date 及全部后继 R03 事实，保留更早日期、独立市场宽度与真实 Raw。"""
     deleted: dict[str, int] = {}
-    with source_raw._transaction(config, write=True, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _conn,
         cur,
         _,

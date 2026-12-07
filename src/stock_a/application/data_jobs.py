@@ -2800,10 +2800,12 @@ def build_data_job_plan(
         if profile_history is None:
             biz_span = int(request.get("business_output_session_count") or 1)
             stored_raw_count = int(raw_coverage.get("stored_session_count") or 0)
+            # 闭合月趋势需覆盖至少 4 个完整自然闭合月 + 当前月，推荐 120 个官方会话（不低于 CORE_MAX_ACTUAL_LOOKBACK）
+            recommended_profile_lookback = max(CORE_MAX_ACTUAL_LOOKBACK, 120)
             if raw_history_count > 0:
                 available_base = max(raw_history_count, stored_raw_count)
                 usable_for_earliest = max(1, available_base - max(0, biz_span - 1))
-                profile_history = min(CORE_MAX_ACTUAL_LOOKBACK, usable_for_earliest)
+                profile_history = min(recommended_profile_lookback, usable_for_earliest)
             else:
                 stored_profile = raw_coverage.get(
                     "current_profile_history_session_count"
@@ -2812,7 +2814,7 @@ def build_data_job_plan(
                 profile_history = (
                     min(stored_profile, usable_for_earliest)
                     if type(stored_profile) is int and stored_profile > 0
-                    else min(CORE_MAX_ACTUAL_LOOKBACK, usable_for_earliest)
+                    else min(recommended_profile_lookback, usable_for_earliest)
                 )
         profile_history = _positive_integer(
             profile_history, "profile_history_session_count"
@@ -5749,9 +5751,60 @@ class DataJobCoordinator:
             "module_sessions": module_sessions,
         }
 
+    def _capabilities_cache_fingerprint(self) -> tuple[Any, ...]:
+        """用单次极速索引聚合生成 capabilities() 的完整失效键（任意来源/任务/进度/M5 写入即刻失效）。"""
+        from stock_a.storage.postgres import source_raw
+
+        daily_cutoff = self._effective_daily_cutoff()
+        with source_raw._transaction(
+            self.config, write=False, statement_timeout_ms=15000
+        ) as (_conn, cursor, _scope):
+            cursor.execute(
+                """SELECT
+                       (SELECT count(*)::bigint FROM stock.source_captures),
+                       (SELECT coalesce(max(capture_id), 0)::bigint FROM stock.source_captures),
+                       (SELECT max(validated_at) FROM stock.source_captures),
+                       (SELECT coalesce(sum(requested_symbol_count), 0)::bigint FROM stock.source_captures),
+                       (SELECT count(*)::bigint FROM stock.source_capture_requests),
+                       (SELECT max(updated_at) FROM stock.source_capture_requests),
+                       (SELECT count(*)::bigint FROM stock.tdx_sector_source_snapshots),
+                       (SELECT coalesce(max(snapshot_id), 0)::bigint FROM stock.tdx_sector_source_snapshots),
+                       (SELECT count(*)::bigint FROM stock.data_jobs),
+                       (SELECT max(updated_at) FROM stock.data_jobs),
+                       (SELECT count(*)::bigint FROM stock.data_job_progress),
+                       (SELECT max(updated_at) FROM stock.data_job_progress),
+                       (SELECT coalesce(max(id), 0)::bigint FROM stock.formal_forward_benchmarks),
+                       (SELECT coalesce(max(id), 0)::bigint FROM stock.formal_m5_control_outcomes),
+                       (SELECT coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint
+                        FROM pg_stat_user_tables
+                        WHERE schemaname='stock'
+                          AND relname IN ('formal_forward_benchmarks','formal_m5_control_outcomes'))"""
+            )
+            row = cursor.fetchone() or ()
+        return (
+            self.research_cutoff.isoformat(),
+            daily_cutoff.isoformat(),
+            bool(self.execution_authorized),
+            *row,
+        )
+
     def capabilities(self) -> dict[str, Any]:
-        with data_job_pg.readonly_watermark_cache():
-            return self._capabilities_impl()
+        import copy as _cap_copy
+
+        if not hasattr(self, "_capabilities_lock"):
+            self._capabilities_lock = threading.Lock()
+            self._capabilities_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        with self._capabilities_lock:
+            fp = self._capabilities_cache_fingerprint()
+            cached = self._capabilities_cache.get(fp)
+            if cached is not None:
+                return _cap_copy.deepcopy(cached)
+            with data_job_pg.readonly_watermark_cache():
+                result = self._capabilities_impl()
+            if len(self._capabilities_cache) >= 4:
+                self._capabilities_cache.clear()
+            self._capabilities_cache[fp] = result
+            return _cap_copy.deepcopy(result)
 
     def _capabilities_impl(self) -> dict[str, Any]:
         coverage = self._coverage()
@@ -7676,6 +7729,16 @@ class DataJobCoordinator:
             "not_started": 0,
         }
         by_stage: dict[str, dict[str, Any]] = {}
+        stage_sessions: dict[str, dict[str, dict[str, Any]]] = {}
+        done_statuses = {
+            "COMPLETED",
+            "ALREADY_COMPLETE",
+            "CLEARED",
+            "NO_CHANGE",
+            "NOT_DUE",
+            "SKIPPED_BY_USER",
+            "SKIPPED_NOT_IMPLEMENTED",
+        }
         for row in progress_rows:
             st = str(row.get("status") or "NOT_STARTED")
             if st in {"COMPLETED", "ALREADY_COMPLETE", "CLEARED"}:
@@ -7776,11 +7839,200 @@ class DataJobCoordinator:
                     group["first_session"] = sess_iso
                 if group["last_session"] is None or sess_iso > group["last_session"]:
                     group["last_session"] = sess_iso
+                s_map = stage_sessions.setdefault(stage_code, {})
+                s_entry = s_map.get(sess_iso)
+                if s_entry is None:
+                    s_entry = {
+                        "total": 0,
+                        "done": 0,
+                        "running": 0,
+                        "failed": 0,
+                        "incomplete": 0,
+                        "started_at": None,
+                        "completed_at": None,
+                        "error": None,
+                    }
+                    s_map[sess_iso] = s_entry
+                s_entry["total"] += 1
+                if st in done_statuses:
+                    s_entry["done"] += 1
+                elif st == "RUNNING":
+                    s_entry["running"] += 1
+                elif st == "FAILED":
+                    s_entry["failed"] += 1
+                elif st in {"INCOMPLETE", "BLOCKED", "NOT_COMPUTED", "INTERRUPTED"}:
+                    s_entry["incomplete"] += 1
+                r_started = row.get("started_at")
+                if isinstance(r_started, datetime) and (
+                    s_entry["started_at"] is None or r_started < s_entry["started_at"]
+                ):
+                    s_entry["started_at"] = r_started
+                r_completed = row.get("completed_at")
+                if isinstance(r_completed, datetime) and (
+                    s_entry["completed_at"] is None
+                    or r_completed > s_entry["completed_at"]
+                ):
+                    s_entry["completed_at"] = r_completed
+                if s_entry["error"] is None and (
+                    row.get("error_code") or row.get("error_message")
+                ):
+                    ec = str(row.get("error_code") or "").strip()
+                    em = str(row.get("error_message") or "").strip()
+                    s_entry["error"] = f"[{ec}] {em}" if ec and em else (em or ec)
+
+        for sc, group in by_stage.items():
+            s_map = stage_sessions.get(sc, {})
+            total_s = len(s_map)
+            completed_s = 0
+            running_s: list[str] = []
+            failed_s: list[str] = []
+            incomplete_s: list[str] = []
+            cur_started: datetime | None = None
+            last_done_sess: str | None = None
+            last_done_at: datetime | None = None
+            durations: list[float] = []
+            first_err: str | None = None
+            for s_iso in sorted(s_map):
+                se = s_map[s_iso]
+                if se["failed"] > 0:
+                    failed_s.append(s_iso)
+                    if first_err is None and se["error"]:
+                        first_err = f"{s_iso}: {se['error']}"
+                elif se["running"] > 0:
+                    running_s.append(s_iso)
+                    if se["started_at"] is not None and (
+                        cur_started is None or se["started_at"] < cur_started
+                    ):
+                        cur_started = se["started_at"]
+                elif se["incomplete"] > 0:
+                    incomplete_s.append(s_iso)
+                    if first_err is None and se["error"]:
+                        first_err = f"{s_iso}: {se['error']}"
+                elif se["total"] > 0 and se["done"] >= se["total"]:
+                    completed_s += 1
+                    c_at = se["completed_at"]
+                    s_at = se["started_at"]
+                    if c_at is not None and (
+                        last_done_at is None or c_at > last_done_at
+                    ):
+                        last_done_at = c_at
+                        last_done_sess = s_iso
+                    if c_at is not None and s_at is not None:
+                        dur = (c_at - s_at).total_seconds()
+                        if 0.05 <= dur <= 1800.0:
+                            durations.append(dur)
+            avg_sec: float | None = None
+            eta_sec: float | None = None
+            if durations:
+                durations.sort()
+                mid = len(durations) // 2
+                avg_sec = round(
+                    durations[mid]
+                    if len(durations) % 2 == 1
+                    else (durations[mid - 1] + durations[mid]) / 2.0,
+                    1,
+                )
+                remaining_s = max(0, total_s - completed_s)
+                if remaining_s > 0:
+                    eta_sec = round(remaining_s * avg_sec, 1)
+            group["total_sessions"] = total_s
+            group["completed_sessions"] = completed_s
+            group["running_sessions"] = running_s
+            group["failed_sessions"] = failed_s
+            group["incomplete_sessions"] = incomplete_s
+            group["current_session"] = running_s[0] if running_s else None
+            group["current_started_at"] = (
+                cur_started.isoformat() if cur_started is not None else None
+            )
+            group["last_completed_session"] = last_done_sess
+            group["last_completed_at"] = (
+                last_done_at.isoformat() if last_done_at is not None else None
+            )
+            group["avg_session_seconds"] = avg_sec
+            group["eta_seconds"] = eta_sec
+            group["first_error"] = first_err
         stage_summary = sorted(
             by_stage.values(),
             key=lambda item: (item["stage_order"], item["stage_code"]),
         )
         return counts, stage_summary
+
+    @staticmethod
+    def _recent_activity(
+        progress_rows: Sequence[Mapping[str, Any]], *, limit: int = 8
+    ) -> list[dict[str, Any]]:
+        by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in progress_rows:
+            st = str(row.get("status") or "")
+            if st not in {
+                "COMPLETED",
+                "NO_CHANGE",
+                "ALREADY_COMPLETE",
+                "FAILED",
+                "INCOMPLETE",
+            }:
+                continue
+            c_at = row.get("completed_at") or row.get("updated_at")
+            if not isinstance(c_at, datetime):
+                continue
+            stage_code = str(row.get("stage_code") or "")
+            base_stage = stage_code.split(":", 1)[0]
+            label = _STAGE_LABELS.get(stage_code) or (
+                f"{_STAGE_LABELS.get(base_stage, base_stage)}（{stage_code.split(':', 1)[1]}）"
+                if ":" in stage_code
+                else stage_code
+            )
+            sess = row.get("target_session")
+            sess_iso = (
+                sess.isoformat()
+                if isinstance(sess, date)
+                else (str(sess) if sess else "—")
+            )
+            key = (stage_code, sess_iso)
+            item = by_key.get(key)
+            s_at = row.get("started_at")
+            if item is None:
+                by_key[key] = {
+                    "stage_code": stage_code,
+                    "stage_label": label,
+                    "target_session": sess_iso,
+                    "status": st,
+                    "started_at": s_at if isinstance(s_at, datetime) else None,
+                    "completed_at": c_at,
+                    "unit_count": 1,
+                }
+            else:
+                item["unit_count"] += 1
+                if c_at > item["completed_at"]:
+                    item["completed_at"] = c_at
+                if isinstance(s_at, datetime) and (
+                    item["started_at"] is None or s_at < item["started_at"]
+                ):
+                    item["started_at"] = s_at
+                if st in {"FAILED", "INCOMPLETE"}:
+                    item["status"] = st
+        events = sorted(by_key.values(), key=lambda x: x["completed_at"], reverse=True)[
+            :limit
+        ]
+        out: list[dict[str, Any]] = []
+        for ev in events:
+            dur = None
+            if ev["started_at"] is not None:
+                d = (ev["completed_at"] - ev["started_at"]).total_seconds()
+                if 0 <= d <= 3600:
+                    dur = round(d, 1)
+            out.append(
+                {
+                    "stage_code": ev["stage_code"],
+                    "stage_label": ev["stage_label"],
+                    "target_session": ev["target_session"],
+                    "status": ev["status"],
+                    "completed_at": ev["completed_at"].isoformat(),
+                    "duration_seconds": dur,
+                    "unit_count": ev["unit_count"],
+                }
+            )
+        return out
 
     def read_job(
         self,
@@ -7802,6 +8054,7 @@ class DataJobCoordinator:
         unit_counts, stage_summary = self._summarize_progress(all_rows)
         task["unit_counts"] = unit_counts
         task["stage_summary"] = stage_summary
+        task["recent_activity"] = self._recent_activity(all_rows, limit=8)
         if task.get("status") == "RUNNING":
             live = self._get_live_progress(task["job_id"])
             if live is not None:
@@ -8065,6 +8318,53 @@ class DataJobCoordinator:
                         "reused": True,
                         "completed_from_verified_progress": True,
                     }
+                # 断点续跑（含未完成的 RECOMPUTE）：将本任务已核验落盘的完成状态同步回内存 plan，
+                # 避免执行器把本轮已重算变绿的阶段/日期再从头重跑一遍。
+                if persisted_progress and plan.get("stage_units"):
+                    persisted_closed_map: dict[tuple[str, date, str], str] = {}
+                    for p_unit in persisted_progress:
+                        if not isinstance(p_unit, Mapping):
+                            continue
+                        p_status = p_unit.get("status")
+                        if p_status in closed_statuses and (
+                            p_status
+                            in {"NOT_DUE", "SKIPPED_BY_USER", "SKIPPED_NOT_IMPLEMENTED"}
+                            or p_unit.get("verified_at") is not None
+                        ):
+                            p_sess = p_unit.get("target_session")
+                            if isinstance(p_sess, str):
+                                p_sess = date.fromisoformat(p_sess)
+                            if isinstance(p_sess, date):
+                                persisted_closed_map[
+                                    (
+                                        str(p_unit.get("stage_code") or ""),
+                                        p_sess,
+                                        str(p_unit.get("business_table") or ""),
+                                    )
+                                ] = str(p_status)
+                    if persisted_closed_map:
+                        synced_units = []
+                        for unit in plan.get("stage_units", ()):
+                            if isinstance(unit, Mapping):
+                                u_sess = unit.get("target_session")
+                                if isinstance(u_sess, str):
+                                    u_sess = date.fromisoformat(u_sess)
+                                u_key = (
+                                    str(unit.get("stage_code") or ""),
+                                    u_sess,
+                                    str(unit.get("business_table") or ""),
+                                )
+                                closed_st = persisted_closed_map.get(u_key)
+                                if (
+                                    closed_st is not None
+                                    and unit.get("status") == "NOT_STARTED"
+                                ):
+                                    updated_unit = dict(unit)
+                                    updated_unit["status"] = closed_st
+                                    synced_units.append(updated_unit)
+                                    continue
+                            synced_units.append(unit)
+                        plan = {**plan, "stage_units": synced_units}
             self._thread = threading.Thread(
                 target=self._execute_job,
                 args=(result["job_id"], plan),
@@ -12747,7 +13047,7 @@ def _execute_shared_production_chain_impl(
                 else None
             )
         )
-        with _sr_inv._transaction(config, write=True, statement_timeout_ms=10000) as (
+        with _sr_inv._transaction(config, write=True, statement_timeout_ms=60000) as (
             _c,
             _cur,
             _,
@@ -14152,8 +14452,8 @@ def _execute_shared_production_chain_impl(
                 _union_sessions = tuple(sorted(union_sessions_set))
                 _union_symbols = tuple(sorted(union_symbols_set))
                 _union_chunks = [
-                    _union_symbols[i : i + 500]
-                    for i in range(0, len(_union_symbols), 500)
+                    _union_symbols[i : i + 250]
+                    for i in range(0, len(_union_symbols), 250)
                 ]
 
                 def _prefetch_prof_chunk(
@@ -14678,7 +14978,7 @@ def _execute_shared_production_chain_impl(
                     _u_session_set = set(_u_session_keys)
                     _u_syms = tuple(sorted(_union_d0d1_symbols))
                     _u_chunks = [
-                        _u_syms[i : i + 500] for i in range(0, len(_u_syms), 500)
+                        _u_syms[i : i + 250] for i in range(0, len(_u_syms), 250)
                     ]
 
                     def _fetch_d0d1_chunk(
@@ -14727,8 +15027,56 @@ def _execute_shared_production_chain_impl(
                     if _ok_d0d1:
                         d0_d1_prefetched_histories = _merged_d0d1
                         d0_d1_prefetched_sessions = frozenset(_u_sess)
-            except Exception:  # noqa: BLE001 - 预读失败时静默退回逐日读取，不影响正确性
+            except Exception as _prefetch_err:  # noqa: BLE001 - 预读失败时退回逐日读取，不影响正确性
+                import logging as _logging
+
                 d0_d1_prefetched_histories = None
+                _logging.getLogger(__name__).warning(
+                    "D0_D1 多日历史预读失败，退回逐日读取: %s", _prefetch_err
+                )
+        d0_d1_prefetched_rel_market_1: dict[date, dict[str, Any]] | None = None
+        if pending_d0_d1_days and d1_days:
+            try:
+                from stock_a.application.pg_price_profiles import (
+                    resolve_pg_history_window as _resolve_d1_cs_win,
+                )
+                from stock_a.storage.postgres.cross_section import (
+                    read_cross_section_rel_market_1_bulk as _read_cs_rel1_bulk,
+                )
+
+                _union_cs_sessions: set[date] = set()
+                for _dt in pending_d0_d1_days:
+                    if _dt in d1_days:
+                        _dw = int(
+                            d1_history_windows.get(
+                                _dt, plan.get("d1_calculation_session_count") or 2
+                            )
+                        )
+                        _, _ds, _ = _resolve_d1_cs_win(_dt, _dw)
+                        _union_cs_sessions.update(_ds)
+                if _union_cs_sessions:
+                    d0_d1_prefetched_rel_market_1 = _read_cs_rel1_bulk(
+                        config,
+                        sessions=tuple(sorted(_union_cs_sessions)),
+                    )
+            except Exception as _cs_err:  # noqa: BLE001 - 预读失败时退回单日批量读取
+                import logging as _logging
+
+                d0_d1_prefetched_rel_market_1 = None
+                _logging.getLogger(__name__).warning(
+                    "D0_D1 横截面 rel_market_1 批量预读失败，退回单日读取: %s",
+                    _cs_err,
+                )
+        _d0_d1_worker_count = min(8, max(1, (os.cpu_count() or 1) - 2))
+        _d0_d1_shared_pool = None
+        if len(pending_d0_d1_days) >= 2 and _d0_d1_worker_count > 1:
+            from concurrent.futures import ProcessPoolExecutor as _D0D1ProcPool
+            import multiprocessing as _mp
+
+            _d0_d1_shared_pool = _D0D1ProcPool(
+                max_workers=_d0_d1_worker_count,
+                mp_context=_mp.get_context("spawn"),
+            )
         prev_day_launch_page: dict[str, Any] | None = None
         for day_text in sorted(d0_days | d1_days):
             day = date.fromisoformat(day_text)
@@ -14889,11 +15237,26 @@ def _execute_shared_production_chain_impl(
                         resolved_unit_keys.add(_uk)
                         early_resolved_d0_d1_keys.add(_uk)
 
+                before_day_capture_id: int | None = None
+                if include_d0 and isinstance(ep_by_day_d0, Mapping):
+                    from stock_a.application.source_d0_raw import (
+                        _official_calendar as _d0_cal,
+                    )
+
+                    _cal_sessions = _d0_cal(day)["sessions"]
+                    if day in _cal_sessions:
+                        _d_idx = _cal_sessions.index(day)
+                        if _d_idx > 0:
+                            _prev_iso = _cal_sessions[_d_idx - 1].isoformat()
+                            if _prev_iso in ep_by_day_d0:
+                                before_day_capture_id = int(ep_by_day_d0[_prev_iso])
+
                 report = run_source_research_day(
                     config,
                     target_session=day,
                     research_cutoff=cutoff,
                     source_capture_id=day_source_capture_id,
+                    before_source_capture_id=before_day_capture_id,
                     d1_history_session_count=d1_history_count,
                     persist=True,
                     history_session_count=(
@@ -14911,6 +15274,8 @@ def _execute_shared_production_chain_impl(
                     on_d0_d1_persisted=_emit_d0_d1_progress,
                     prefetched_histories=d0_d1_prefetched_histories,
                     prefetched_history_sessions=d0_d1_prefetched_sessions,
+                    prefetched_rel_market_1=d0_d1_prefetched_rel_market_1,
+                    shared_compute_pool=_d0_d1_shared_pool,
                 )
                 if "page" in day_after_launch_holder:
                     prev_day_launch_page = day_after_launch_holder["page"]
@@ -15097,6 +15462,12 @@ def _execute_shared_production_chain_impl(
                 day_after_launch_holder = {}
                 gc.collect()
         prev_day_launch_page = None
+        if _d0_d1_shared_pool is not None:
+            _d0_d1_shared_pool.shutdown(wait=True, cancel_futures=True)
+            _d0_d1_shared_pool = None
+        if d0_d1_prefetched_rel_market_1 is not None:
+            d0_d1_prefetched_rel_market_1.clear()
+            d0_d1_prefetched_rel_market_1 = None
         if d0_d1_prefetched_histories is not None:
             d0_d1_prefetched_histories.clear()
             d0_d1_prefetched_histories = None
@@ -15691,7 +16062,10 @@ def _execute_shared_production_chain_impl(
                 target_session=day,
                 business_table=day_units[0]["business_table"],
             )
-            if isinstance(previous_progress, Mapping):
+            if (
+                isinstance(previous_progress, Mapping)
+                and plan.get("operation") != "RECOMPUTE"
+            ):
                 try:
                     from stock_a.application.pg_research import (
                         read_source_version_context,
@@ -15736,6 +16110,7 @@ def _execute_shared_production_chain_impl(
                     )
                     if (
                         pulse_readback.get("status") == "AVAILABLE"
+                        and pulse_readback.get("source_capture_id") == day_cap
                         and all(value > 0 for value in expected_by_kind.values())
                         and actual_rows == expected_rows
                     ):
@@ -17022,7 +17397,7 @@ def _execute_shared_production_chain_impl(
 
     if "FORWARD_PATH" in research_modules:
         from stock_a.application.source_research_day import (
-            persist_source_t1_forward_from_saved,
+            persist_source_forward_horizons_from_saved,
         )
         from stock_a.storage.postgres.research_facts import PATH_VERSION
 
@@ -17047,19 +17422,16 @@ def _execute_shared_production_chain_impl(
                     for h in (1, 3, 5, 10, 20)
                     if idx + h < len(cal_sessions) and cal_sessions[idx + h] <= cutoff
                 ]
-                total_inserted = 0
-                expected_fp_rows = 0
                 day_cap = _day_qfq_capture(day_text)
-                for h in due_horizons:
-                    res = persist_source_t1_forward_from_saved(
-                        config,
-                        target_session=day,
-                        research_cutoff=cutoff,
-                        source_capture_id=day_cap,
-                        horizon=h,
-                    )
-                    total_inserted += int(res.get("inserted_paths", 0) or 0)
-                    expected_fp_rows += int(res.get("expected_paths", 0) or 0)
+                batch_res = persist_source_forward_horizons_from_saved(
+                    config,
+                    target_session=day,
+                    research_cutoff=cutoff,
+                    source_capture_id=day_cap,
+                    horizons=due_horizons,
+                )
+                total_inserted = int(batch_res.get("inserted_paths", 0) or 0)
+                expected_fp_rows = int(batch_res.get("expected_paths", 0) or 0)
                 for unit in day_units:
                     actual_rows = data_job_pg.read_business_table_count(
                         config,
@@ -18203,8 +18575,8 @@ def _execute_shared_production_chain_impl(
             and unit.get("status") == "NOT_STARTED"
         ]
         if rps_units:
-            begin_callback(job_id=job_id, units=rps_units)
             for unit in rps_units:
+                begin_callback(job_id=job_id, units=[unit])
                 day = unit["target_session"]
                 day_text = day.isoformat()
                 day_cap = _day_qfq_capture(day_text)

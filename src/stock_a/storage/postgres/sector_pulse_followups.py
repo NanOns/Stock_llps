@@ -800,7 +800,7 @@ def persist_source_sector_pulse_followups(
     for row in rows:
         grouped.setdefault((row[4], row[2]), []).append(row)
     scopes, already = [], []
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _identity,

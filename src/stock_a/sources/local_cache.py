@@ -212,6 +212,45 @@ def current_observation_date_str(config: Mapping[str, Any] | None = None) -> str
     return datetime.now(_SHANGHAI_TZ).date().isoformat()
 
 
+def _equivalent_qfq_observation_contexts(
+    obs_ctx: str,
+    *,
+    explicit: bool,
+    now_shanghai: datetime | None = None,
+) -> tuple[str, ...]:
+    """返回前复权缓存可安全复用的等价观察日列表。
+
+    仅在未显式指定 observation_context 时，允许休市日（周六/周日）及交易日 18:00 复权因子入库前
+    复用同一无复权变更窗口内的前一日缓存，避免跨午夜 00:00 触发无效全量重下。
+    """
+    if explicit or not _DATE_RE.fullmatch(obs_ctx):
+        return (obs_ctx,)
+    try:
+        obs_date = date.fromisoformat(obs_ctx)
+    except ValueError:
+        return (obs_ctx,)
+    now_dt = now_shanghai or datetime.now(_SHANGHAI_TZ)
+    weekday = obs_date.weekday()
+    extras: list[str] = []
+    if weekday == 5:  # 周六：可复用周五
+        extras.append((obs_date - timedelta(days=1)).isoformat())
+    elif weekday == 6:  # 周日：可复用周六、周五
+        extras.append((obs_date - timedelta(days=1)).isoformat())
+        extras.append((obs_date - timedelta(days=2)).isoformat())
+    elif now_dt.date() == obs_date and now_dt.hour < 18:
+        if weekday == 0:  # 周一 18:00 前：可复用周日、周六、周五
+            extras.extend(
+                [
+                    (obs_date - timedelta(days=1)).isoformat(),
+                    (obs_date - timedelta(days=2)).isoformat(),
+                    (obs_date - timedelta(days=3)).isoformat(),
+                ]
+            )
+        else:  # 周二至周五 18:00 前：可复用前一日
+            extras.append((obs_date - timedelta(days=1)).isoformat())
+    return (obs_ctx, *extras)
+
+
 def _normalize_win_path_str(raw: str) -> str:
     return raw.strip().replace("\\", "/")
 
@@ -838,6 +877,8 @@ def _validate_baostock_daily_payload(
     sliced_rows: list[dict[str, str]] = []
     sliced_row_clocks: dict[str, str] = {}
     default_completed_at = str(payload["request_completed_at"])
+    skipped_unadjusted_in_qfq = 0
+    matched_qfq_rows = 0
     for item in raw_rows:
         if (
             not isinstance(item, list)
@@ -851,13 +892,23 @@ def _validate_baostock_daily_payload(
             parsed_d = _validate_iso_date(row_date)
         except SourceCacheError:
             return None
+        row_adj = row.get("adjustflag")
         if (
             row.get("code", "").lower() != expected_source_code
-            or row.get("adjustflag") != adjustflag
             or not (c_start_d <= parsed_d <= c_end_d)
             or row_date in seen_dates
         ):
             return None
+        if row_adj != adjustflag:
+            # BaoStock 上游偶发在 adjustflag=2 响应中对个别日（如新股上市首日）漏算前复权并原样返回 adjustflag=3：
+            # 严禁混入未复权价，仅丢弃该异常行（由下游按 TARGET_MISSING 诚实记缺）；若整响应全为 3 则仍整文件拒收。
+            if adjustflag == "2" and row_adj == "3":
+                seen_dates.add(row_date)
+                skipped_unadjusted_in_qfq += 1
+                continue
+            return None
+        if adjustflag == "2":
+            matched_qfq_rows += 1
         seen_dates.add(row_date)
         if r_start_d <= parsed_d <= r_end_d:
             sliced_raw_values.append(list(item))
@@ -866,6 +917,8 @@ def _validate_baostock_daily_payload(
                 sliced_row_clocks[row_date] = str(raw_row_clocks[row_date])
             else:
                 sliced_row_clocks[row_date] = default_completed_at
+    if skipped_unadjusted_in_qfq > 0 and matched_qfq_rows == 0:
+        return None
     if raw_row_clocks is not None and not set(raw_row_clocks.keys()).issubset(
         seen_dates
     ):
@@ -1008,10 +1061,12 @@ def merge_baostock_daily_responses(
                 parsed_d = _validate_iso_date(str(row_date))
             except SourceCacheError:
                 return None
-            if (
-                str(row.get("code", "")).lower() != expected_source_code
-                or str(row.get("adjustflag", "")) != adjustflag
-            ):
+            row_adj = str(row.get("adjustflag", ""))
+            if str(row.get("code", "")).lower() != expected_source_code:
+                return None
+            if row_adj != adjustflag:
+                if adjustflag == "2" and row_adj == "3":
+                    continue
                 return None
             if not (req_s <= parsed_d <= req_e):
                 continue
@@ -1213,114 +1268,129 @@ def read_baostock_daily_cache(
     if root is None:
         return None
     _track_phase("CACHE_READ")
+    explicit_obs = observation_context is not None or (
+        isinstance(config, Mapping)
+        and isinstance(config.get("_source_cache_observation_context"), str)
+        and bool(config.get("_source_cache_observation_context", "").strip())
+    )
     obs_ctx = (
         observation_context or current_observation_date_str(config)
         if adjustflag == "2"
         else None
     )
-    exact_path = _baostock_daily_path(
-        root,
-        symbol=symbol,
-        start_date=start_date,
-        end_date=end_date,
-        adjustflag=adjustflag,
-        observation_context=obs_ctx,
+    obs_candidates: tuple[str | None, ...] = (
+        _equivalent_qfq_observation_contexts(obs_ctx, explicit=explicit_obs)
+        if adjustflag == "2" and obs_ctx is not None
+        else (None,)
     )
     saw_corrupt = False
-    if exact_path.is_file():
-        payload = _read_json_gz(exact_path)
-        if payload is not None:
-            validated = _validate_baostock_daily_payload(
-                payload,
-                symbol=symbol,
-                req_start=start_date,
-                req_end=end_date,
-                adjustflag=adjustflag,
-                required_fields=required_fields,
-                observation_context=obs_ctx,
-            )
-            if validated is not None and (
-                response_valid is None or response_valid(validated)
-            ):
-                _track_inc("cache_hits", 1)
-                return validated
-        saw_corrupt = True
-
-    # 覆盖窗口安全切片：RAW 允许覆盖窗口切片；QFQ 仅允许同一 observation_context 覆盖窗口切片
     base_dir = _baostock_daily_dir(root, adjustflag)
-    if base_dir.is_dir():
-        sym_tok = _safe_symbol_token(symbol)
-        obs_suffix = f"_obs{obs_ctx}.json.gz" if adjustflag == "2" else None
-        req_s = _validate_iso_date(start_date)
-        req_e = _validate_iso_date(end_date)
-        candidates: list[tuple[int, Path]] = []
-        for fp in _list_cached_symbol_files(base_dir, sym_tok, obs_suffix=obs_suffix):
-            if fp == exact_path or not fp.is_file():
-                continue
-            stem = fp.name[:-8]  # strip .json.gz
-            parts = stem.split("_")
-            # SH_600000_YYYY-MM-DD_YYYY-MM-DD[_obs...]
-            if len(parts) < 4:
-                continue
-            try:
-                cs = _validate_iso_date(parts[2])
-                ce = _validate_iso_date(parts[3])
-            except SourceCacheError:
-                continue
-            if cs <= req_s and ce >= req_e:
-                candidates.append(((ce - cs).days, fp))
-        for _span, fp in sorted(candidates, key=lambda item: item[0]):
-            payload = _read_json_gz(fp)
-            if payload is None:
-                saw_corrupt = True
-                continue
-            validated = _validate_baostock_daily_payload(
-                payload,
-                symbol=symbol,
-                req_start=start_date,
-                req_end=end_date,
-                adjustflag=adjustflag,
-                required_fields=required_fields,
-                observation_context=obs_ctx,
-            )
-            if validated is not None and (
-                response_valid is None or response_valid(validated)
-            ):
-                _track_inc("cache_hits", 1)
-                return validated
+    for candidate_obs in obs_candidates:
+        exact_path = _baostock_daily_path(
+            root,
+            symbol=symbol,
+            start_date=start_date,
+            end_date=end_date,
+            adjustflag=adjustflag,
+            observation_context=candidate_obs,
+        )
+        if exact_path.is_file():
+            payload = _read_json_gz(exact_path)
+            if payload is not None:
+                validated = _validate_baostock_daily_payload(
+                    payload,
+                    symbol=symbol,
+                    req_start=start_date,
+                    req_end=end_date,
+                    adjustflag=adjustflag,
+                    required_fields=required_fields,
+                    observation_context=candidate_obs,
+                )
+                if validated is not None and (
+                    response_valid is None or response_valid(validated)
+                ):
+                    _track_inc("cache_hits", 1)
+                    return validated
             saw_corrupt = True
 
-        # 多段无缝拼接命中：RAW3 跨全部合法片段；QFQ2 严格仅限同一 observation_context
-        target_dates = _resolve_target_dates(start_date, end_date, required_sessions)
-        if len(target_dates) >= 2:
-            valid_segments, seg_corrupt = _scan_valid_baostock_daily_segments(
-                root,
-                symbol=symbol,
-                adjustflag=adjustflag,
-                required_fields=required_fields,
-                target_dates=target_dates,
-                observation_context=obs_ctx,
-                allow_older_qfq_obs=False,
-            )
-            saw_corrupt = saw_corrupt or seg_corrupt
-            if len(valid_segments) >= 2:
-                chosen, uncovered = _greedy_select_covering_segments(
-                    valid_segments, target_dates
+        # 覆盖窗口安全切片：RAW 允许覆盖窗口切片；QFQ 仅允许同一 observation_context 覆盖窗口切片
+        if base_dir.is_dir():
+            sym_tok = _safe_symbol_token(symbol)
+            obs_suffix = f"_obs{candidate_obs}.json.gz" if adjustflag == "2" else None
+            req_s = _validate_iso_date(start_date)
+            req_e = _validate_iso_date(end_date)
+            candidates: list[tuple[int, Path]] = []
+            for fp in _list_cached_symbol_files(
+                base_dir, sym_tok, obs_suffix=obs_suffix
+            ):
+                if fp == exact_path or not fp.is_file():
+                    continue
+                stem = fp.name[:-8]  # strip .json.gz
+                parts = stem.split("_")
+                # SH_600000_YYYY-MM-DD_YYYY-MM-DD[_obs...]
+                if len(parts) < 4:
+                    continue
+                try:
+                    cs = _validate_iso_date(parts[2])
+                    ce = _validate_iso_date(parts[3])
+                except SourceCacheError:
+                    continue
+                if cs <= req_s and ce >= req_e:
+                    candidates.append(((ce - cs).days, fp))
+            for _span, fp in sorted(candidates, key=lambda item: item[0]):
+                payload = _read_json_gz(fp)
+                if payload is None:
+                    saw_corrupt = True
+                    continue
+                validated = _validate_baostock_daily_payload(
+                    payload,
+                    symbol=symbol,
+                    req_start=start_date,
+                    req_end=end_date,
+                    adjustflag=adjustflag,
+                    required_fields=required_fields,
+                    observation_context=candidate_obs,
                 )
-                if not uncovered and chosen:
-                    merged = merge_baostock_daily_responses(
-                        [item["response"] for item in chosen],
-                        symbol=symbol,
-                        req_start=start_date,
-                        req_end=end_date,
-                        adjustflag=adjustflag,
-                        required_fields=required_fields,
+                if validated is not None and (
+                    response_valid is None or response_valid(validated)
+                ):
+                    _track_inc("cache_hits", 1)
+                    return validated
+                saw_corrupt = True
+
+            # 多段无缝拼接命中：RAW3 跨全部合法片段；QFQ2 严格仅限同一 observation_context
+            target_dates = _resolve_target_dates(
+                start_date, end_date, required_sessions
+            )
+            if len(target_dates) >= 2:
+                valid_segments, seg_corrupt = _scan_valid_baostock_daily_segments(
+                    root,
+                    symbol=symbol,
+                    adjustflag=adjustflag,
+                    required_fields=required_fields,
+                    target_dates=target_dates,
+                    observation_context=candidate_obs,
+                    allow_older_qfq_obs=False,
+                )
+                saw_corrupt = saw_corrupt or seg_corrupt
+                if len(valid_segments) >= 2:
+                    chosen, uncovered = _greedy_select_covering_segments(
+                        valid_segments, target_dates
                     )
-                    if merged is not None and (
-                        response_valid is None or response_valid(merged)
-                    ):
-                        _track_inc("cache_hits", 1)
-                        return merged
+                    if not uncovered and chosen:
+                        merged = merge_baostock_daily_responses(
+                            [item["response"] for item in chosen],
+                            symbol=symbol,
+                            req_start=start_date,
+                            req_end=end_date,
+                            adjustflag=adjustflag,
+                            required_fields=required_fields,
+                        )
+                        if merged is not None and (
+                            response_valid is None or response_valid(merged)
+                        ):
+                            _track_inc("cache_hits", 1)
+                            return merged
 
     if saw_corrupt:
         _track_inc("cache_corrupt", 1)
@@ -1526,71 +1596,78 @@ def read_baostock_stock_basic_cache(
     if root is None:
         return None
     _track_phase("CACHE_READ")
-    obs_ctx = observation_context or current_observation_date_str(config)
-    path = _baostock_basic_path(
-        root, target_symbol=target_symbol, observation_context=obs_ctx
+    explicit_obs = observation_context is not None or (
+        isinstance(config, Mapping)
+        and isinstance(config.get("_source_cache_observation_context"), str)
+        and bool(config.get("_source_cache_observation_context", "").strip())
     )
-    if not path.is_file():
-        _track_inc("cache_misses", 1)
-        return None
-    payload = _read_json_gz(path)
-    if (
-        payload is None
-        or payload.get("cache_schema") != _BAOSTOCK_BASIC_SCHEMA
-        or payload.get("source") != "BAOSTOCK"
-        or payload.get("api") != "query_stock_basic"
-        or payload.get("target_symbol") != target_symbol
-        or payload.get("observation_context") != obs_ctx
-        or payload.get("complete") is not True
-        or payload.get("query_error_code") != "0"
-        or not _is_valid_tz_iso(payload.get("request_started_at"))
-        or not _is_valid_tz_iso(payload.get("request_completed_at"))
-    ):
-        _track_inc("cache_corrupt", 1)
-        _track_inc("cache_misses", 1)
-        return None
-    fields = payload.get("response_fields")
-    raw_rows = payload.get("raw_row_values")
-    if (
-        not isinstance(fields, list)
-        or not fields
-        or len(fields) != len(set(fields))
-        or any(not isinstance(f, str) for f in fields)
-        or not set(required_fields).issubset(fields)
-        or not isinstance(raw_rows, list)
-        or not raw_rows
-    ):
-        _track_inc("cache_corrupt", 1)
-        _track_inc("cache_misses", 1)
-        return None
-    rows: list[dict[str, str]] = []
-    for item in raw_rows:
+    obs_ctx = observation_context or current_observation_date_str(config)
+    obs_candidates = _equivalent_qfq_observation_contexts(
+        obs_ctx, explicit=explicit_obs
+    )
+    for candidate_obs in obs_candidates:
+        path = _baostock_basic_path(
+            root, target_symbol=target_symbol, observation_context=candidate_obs
+        )
+        if not path.is_file():
+            continue
+        payload = _read_json_gz(path)
         if (
-            not isinstance(item, list)
-            or len(item) != len(fields)
-            or any(not isinstance(cell, str) for cell in item)
+            payload is None
+            or payload.get("cache_schema") != _BAOSTOCK_BASIC_SCHEMA
+            or payload.get("source") != "BAOSTOCK"
+            or payload.get("api") != "query_stock_basic"
+            or payload.get("target_symbol") != target_symbol
+            or payload.get("observation_context") != candidate_obs
+            or payload.get("complete") is not True
+            or payload.get("query_error_code") != "0"
+            or not _is_valid_tz_iso(payload.get("request_started_at"))
+            or not _is_valid_tz_iso(payload.get("request_completed_at"))
         ):
             _track_inc("cache_corrupt", 1)
-            _track_inc("cache_misses", 1)
-            return None
-        rows.append(dict(zip(fields, item, strict=True)))
-    if rows_valid is not None and not rows_valid(rows):
-        _track_inc("cache_corrupt", 1)
-        _track_inc("cache_misses", 1)
-        return None
-    _track_inc("cache_hits", 1)
-    return {
-        "status": "RESPONSE_RECEIVED",
-        "complete": True,
-        "query_calls": 0,
-        "request_started_at": str(payload["request_started_at"]),
-        "request_completed_at": str(payload["request_completed_at"]),
-        "response_fields": list(fields),
-        "rows": rows,
-        "sdk_version": payload.get("sdk_version"),
-        "reason": None,
-        "from_local_cache": True,
-    }
+            continue
+        fields = payload.get("response_fields")
+        raw_rows = payload.get("raw_row_values")
+        if (
+            not isinstance(fields, list)
+            or not fields
+            or len(fields) != len(set(fields))
+            or any(not isinstance(f, str) for f in fields)
+            or not set(required_fields).issubset(fields)
+            or not isinstance(raw_rows, list)
+            or not raw_rows
+        ):
+            _track_inc("cache_corrupt", 1)
+            continue
+        rows: list[dict[str, str]] = []
+        corrupt_row = False
+        for item in raw_rows:
+            if (
+                not isinstance(item, list)
+                or len(item) != len(fields)
+                or any(not isinstance(cell, str) for cell in item)
+            ):
+                corrupt_row = True
+                break
+            rows.append(dict(zip(fields, item, strict=True)))
+        if corrupt_row or (rows_valid is not None and not rows_valid(rows)):
+            _track_inc("cache_corrupt", 1)
+            continue
+        _track_inc("cache_hits", 1)
+        return {
+            "status": "RESPONSE_RECEIVED",
+            "complete": True,
+            "query_calls": 0,
+            "request_started_at": str(payload["request_started_at"]),
+            "request_completed_at": str(payload["request_completed_at"]),
+            "response_fields": list(fields),
+            "rows": rows,
+            "sdk_version": payload.get("sdk_version"),
+            "reason": None,
+            "from_local_cache": True,
+        }
+    _track_inc("cache_misses", 1)
+    return None
 
 
 def write_baostock_stock_basic_cache(

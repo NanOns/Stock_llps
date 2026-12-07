@@ -575,7 +575,7 @@ def persist_formal_cohort_day(
     ]
     if len(set(observation_keys)) != len(observation_keys):
         raise ValueError("正式Cohort观察输入包含重复业务键")
-    with _transaction(config, write=True, statement_timeout_ms=30000) as (
+    with _transaction(config, write=True, statement_timeout_ms=90000) as (
         _,
         cursor,
         _,
@@ -750,17 +750,20 @@ def persist_formal_cohort_day(
             if column not in {"target_session", "rule_id", "entity_type", "entity_id"}
         )
         if evaluations:
-            for row in evaluations:
-                cursor.execute(
-                    f"""INSERT INTO stock.formal_cohort_evaluations ({eval_cols_sql})
-                        VALUES ({eval_placeholders})
-                        ON CONFLICT (target_session,rule_id,entity_type,entity_id)
-                        DO UPDATE SET {eval_updates},updated_at=clock_timestamp()
-                        RETURNING id, rule_id, entity_type, entity_id""",
-                    row,
-                )
-                eid, r_id, e_type, e_id = cursor.fetchone()
-                eval_id_by_key[(r_id, e_type, e_id)] = int(eid)
+            eval_upsert_sql = f"""INSERT INTO stock.formal_cohort_evaluations ({eval_cols_sql})
+                VALUES ({eval_placeholders})
+                ON CONFLICT (target_session,rule_id,entity_type,entity_id)
+                DO UPDATE SET {eval_updates},updated_at=clock_timestamp()"""
+            for start in range(0, len(evaluations), 5000):
+                cursor.executemany(eval_upsert_sql, evaluations[start : start + 5000])
+            cursor.execute(
+                """SELECT id, rule_id, entity_type, entity_id
+                   FROM stock.formal_cohort_evaluations
+                   WHERE target_session=%s AND rule_id=ANY(%s::text[])""",
+                (target_session, list(rules)),
+            )
+            for eid, r_id, e_type, e_id in cursor.fetchall():
+                eval_id_by_key[(str(r_id), str(e_type), str(e_id))] = int(eid)
 
         subrow_count = 0
         subrow_keys: list[tuple[str, str, str]] = []
@@ -1107,7 +1110,7 @@ def read_formal_cohort_observation_manifest(
             current["status"] = "INCOMPLETE"
         current["reason_codes"] = sorted(set(current["reason_codes"]) | {reason})
 
-    with _transaction(config, write=False, statement_timeout_ms=30000) as (
+    with _transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _scope,
@@ -1776,14 +1779,14 @@ def read_formal_cohort_observation_manifest(
                           observation_sub_key,enrollment_kind,episode_id,event_id,
                           linked_anchor_id,source_symbol
                    FROM stock.formal_research_observations
-                   WHERE t0_session<%s AND time_lane=%s AND rule_id=ANY(%s::text[])
+                   WHERE t0_session<%s AND time_lane=%s
                    ORDER BY rule_id,entity_type,entity_id,observation_sub_key,t0_session DESC
                ), roots AS (
                    SELECT DISTINCT ON (rule_id,entity_type,entity_id,observation_sub_key)
                           id,t0_session,time_lane,rule_id,entity_type,entity_id,
                           observation_sub_key
                    FROM stock.formal_research_observations
-                   WHERE t0_session<%s AND time_lane=%s AND rule_id=ANY(%s::text[])
+                   WHERE t0_session<%s AND time_lane=%s
                      AND enrollment_kind IN ('ENTRY','REENTRY','FIRST_OBSERVED_LEFT_CENSORED')
                    ORDER BY rule_id,entity_type,entity_id,observation_sub_key,t0_session DESC
                )
@@ -1796,10 +1799,8 @@ def read_formal_cohort_observation_manifest(
             (
                 target_session,
                 time_lane,
-                list(rules),
                 target_session,
                 time_lane,
-                list(rules),
             ),
         )
         prior_by_key: dict[tuple[str, str, str, str], PriorEnrollment] = {}
@@ -1919,6 +1920,13 @@ def read_formal_cohort_observation_manifest(
                 (missing_episode_ids,),
             )
             d2_meta_by_id.update({str(row[0]): tuple(row) for row in cursor.fetchall()})
+
+        d2_meta_by_event_sym: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
+        for _meta in d2_meta_by_id.values():
+            if _meta[2] is not None:
+                d2_meta_by_event_sym.setdefault(
+                    (str(_meta[2]), str(_meta[1]).split(":", 1)[-1]), []
+                ).append(_meta)
 
         scenario_to_rule = {
             "LAUNCH_CONFIRM": "STOCK_D0_LAUNCH_CONFIRM",
@@ -2424,10 +2432,12 @@ def read_formal_cohort_observation_manifest(
                         event_id = str(detail[8]) if detail[8] is not None else None
                         episode_matches = [
                             meta
-                            for meta in d2_meta_by_id.values()
-                            if meta[2] == event_id
-                            and str(meta[1]).split(":", 1)[-1] == symbol
-                            and str(meta[3]) == parent_episode_id
+                            for meta in (
+                                d2_meta_by_event_sym.get((str(event_id), symbol), ())
+                                if event_id is not None
+                                else ()
+                            )
+                            if str(meta[3]) == parent_episode_id
                         ]
                         child_episode = (
                             episode_matches[0] if len(episode_matches) == 1 else None
@@ -2515,10 +2525,8 @@ def read_formal_cohort_observation_manifest(
                             continue
                         matches = [
                             meta
-                            for meta in d2_meta_by_id.values()
-                            if str(meta[2]) == event_id
-                            and str(meta[1]).split(":", 1)[-1] == symbol
-                            and (admission[10] is None or meta[3] == admission[10])
+                            for meta in d2_meta_by_event_sym.get((event_id, symbol), ())
+                            if admission[10] is None or meta[3] == admission[10]
                         ]
                         episode = matches[0] if len(matches) == 1 else None
                         episode_id = str(episode[0]) if episode is not None else None

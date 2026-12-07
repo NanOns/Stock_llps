@@ -1260,14 +1260,20 @@ def _read_existing_frozen_target_refs(
     candidates_by_key: dict[
         tuple[str, str], dict[str, tuple[int | None, int | None]]
     ] = {}
+    valid_cache: dict[tuple[str, str, int | None, int | None], bool] = {}
     for target_key, kind, ref_id, cov_num, cov_den in cursor.fetchall():
         kind_str = str(kind)
         ref_str = str(ref_id)
-        members = frozen_members.get((kind_str, ref_str), ())
-        cov_ratio = _to_fraction(cov_num, cov_den) if kind_str == "MARKET" else None
-        if not _is_valid_frozen_benchmark_members(
-            kind_str, members, coverage_ratio=cov_ratio
-        ):
+        cache_k = (kind_str, ref_str, cov_num, cov_den)
+        is_valid = valid_cache.get(cache_k)
+        if is_valid is None:
+            members = frozen_members.get((kind_str, ref_str), ())
+            cov_ratio = _to_fraction(cov_num, cov_den) if kind_str == "MARKET" else None
+            is_valid = _is_valid_frozen_benchmark_members(
+                kind_str, members, coverage_ratio=cov_ratio
+            )
+            valid_cache[cache_k] = is_valid
+        if not is_valid:
             continue
         key = (str(target_key), kind_str)
         existing_cov = candidates_by_key.setdefault(key, {}).get(ref_str)
@@ -1339,7 +1345,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
     window_sessions = tuple(sessions[t0_idx : t0_idx + max_due + 1])
     all_path_sessions = tuple(sessions[t0_idx + 1 : t0_idx + max_due + 1])
 
-    with _transaction(config, write=False, statement_timeout_ms=30000) as (
+    with _transaction(config, write=False, statement_timeout_ms=90000) as (
         _,
         cursor,
         _,
@@ -1561,12 +1567,26 @@ def produce_formal_benchmarks_and_m5_for_t0(
         basic_rows: list[tuple[Any, ...]] = []
         if all_source_symbols:
             cursor.execute(
-                """SELECT source_symbol, listing_status, out_date, field_quality, pit_status
-                   FROM stock.source_baostock_stock_basic
-                   WHERE source_symbol=ANY(%s)
-                     AND captured_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-                   ORDER BY source_symbol, source_capture_id""",
-                (sorted(all_source_symbols), research_cutoff),
+                """SELECT b.source_symbol, b.listing_status, b.out_date,
+                          b.field_quality, b.pit_status
+                   FROM stock.source_baostock_stock_basic b
+                   LEFT JOIN stock.source_captures c ON c.capture_id = b.source_capture_id
+                   WHERE b.source_symbol=ANY(%s)
+                     AND (
+                         b.captured_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+                         OR (
+                             COALESCE(c.target_session, c.range_end_session) IS NOT NULL
+                             AND COALESCE(c.target_session, c.range_end_session) <= %s
+                             AND (b.out_date IS NULL OR b.out_date <= %s)
+                         )
+                     )
+                   ORDER BY b.source_symbol, b.source_capture_id""",
+                (
+                    sorted(all_source_symbols),
+                    research_cutoff,
+                    research_cutoff,
+                    research_cutoff,
+                ),
             )
             basic_rows = cursor.fetchall()
         later_capture_ids: set[int] = set()
@@ -1856,7 +1876,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
     for cap_id, session, symbol, board, status in directory_rows:
         if type(cap_id) is not int or cap_id <= 0 or not symbol:
             continue
-        directory_by_capture.setdefault(cap_id, {})[str(symbol)] = str(board)
+        if session == t0_session:
+            directory_by_capture.setdefault(cap_id, {})[str(symbol)] = str(board)
         trade_status_by_symbol_session.setdefault((str(symbol), session), set()).add(
             str(status)
         )
@@ -2198,7 +2219,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
     }
 
     def tdx_group(board_kind: str, board_id: str, prefix: str, *, pit_flag: bool):
-        key = (pit_flag, board_kind, board_id)
+        key = (pit_flag, board_kind, board_id, prefix)
         if key not in tdx_member_cache:
             tdx_member_cache[key] = _members_for_tdx_board(
                 board_kind=board_kind,
@@ -2329,7 +2350,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     if members or key not in groups_to_freeze:
                         groups_to_freeze[key] = (members, reasons)
 
-    with _transaction(config, write=True, statement_timeout_ms=30000) as (
+    with _transaction(config, write=True, statement_timeout_ms=90000) as (
         _,
         cursor,
         _,
@@ -3099,6 +3120,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
         target_rows: list[tuple[Any, ...]] = []
         m5_outcome_rows: list[tuple[Any, ...]] = []
         basket_cache: dict[tuple[str, str, int], dict[str, Any]] = {}
+        valid_members_cache: dict[tuple[str, str, int | None, int | None], bool] = {}
 
         for obs in obs_rows:
             obs_id = int(obs[0])
@@ -3293,12 +3315,38 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         # 共享成员存在不得覆盖单观察自身资格失败或市场首次门槛拒绝。
                         freeze_reasons = list(spec_reasons)
                         effective_members: list[dict[str, Any]] = []
-                    elif group_members and _is_valid_frozen_benchmark_members(
-                        kind, group_members, coverage_ratio=effective_cov_ratio
-                    ):
-                        # 观察自身资格合法且已有合法冻结成员集：后继到期仅用冻结成员/P0/权重结算。
-                        freeze_reasons = []
-                        effective_members = group_members
+                    elif group_members:
+                        vm_key = (kind, ref_id, coverage_num, coverage_den)
+                        is_valid_members = valid_members_cache.get(vm_key)
+                        if is_valid_members is None:
+                            is_valid_members = _is_valid_frozen_benchmark_members(
+                                kind, group_members, coverage_ratio=effective_cov_ratio
+                            )
+                            valid_members_cache[vm_key] = is_valid_members
+                        if is_valid_members:
+                            # 观察自身资格合法且已有合法冻结成员集：后继到期仅用冻结成员/P0/权重结算。
+                            freeze_reasons = []
+                            effective_members = group_members
+                        else:
+                            effective_members = []
+                            freeze_reasons = list(spec_reasons)
+                            if not freeze_reasons:
+                                freeze_reasons.append(_T0_FIXED_UNKNOWN)
+                            if kind == "MARKET" and not (
+                                universe_complete
+                                and market_ok
+                                and market_reason is None
+                            ):
+                                freeze_reasons = list(freeze_reasons) + [
+                                    market_reason or "T0_RESEARCH_UNIVERSE_INCOMPLETE"
+                                ]
+                                if universe_complete and market_reason in {
+                                    "MARKET_BENCHMARK_UNDER_MIN_MEMBERS_2",
+                                    "MARKET_BENCHMARK_COVERAGE_BELOW_0_8",
+                                }:
+                                    freeze_reasons.append(
+                                        "COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE"
+                                    )
                     else:
                         effective_members = []
                         freeze_reasons = list(spec_reasons)

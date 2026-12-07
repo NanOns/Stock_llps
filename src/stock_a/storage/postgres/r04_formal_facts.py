@@ -291,7 +291,7 @@ def persist_d2_day_bundle(
     entity_type: str = "STOCK",
 ) -> dict[str, Any]:
     """在单一SERIALIZABLE事务中原子持久化当日D2 episode、状态、选主投影与新父峰。"""
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _conn,
         cursor,
         _scope,
@@ -319,7 +319,11 @@ def read_d2_day_states(
     entity_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """只读查询指定交易日的D2 episode逐日状态（按单一业务键读取，rule_identity仅作元数据）。"""
-    with source_raw._transaction(config, write=False) as (_conn, cursor, _scope):
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
         where = [
             "s.entity_type = %s",
             "s.calendar_id = %s",
@@ -379,7 +383,11 @@ def read_d2_primary_projections(
     entity_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """只读查询指定交易日D2唯一主选择投影（按单一业务键读取，rule_identity仅作元数据）。"""
-    with source_raw._transaction(config, write=False) as (_conn, cursor, _scope):
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
         where = [
             "p.entity_type = %s",
             "p.calendar_id = %s",
@@ -402,10 +410,12 @@ def read_d2_primary_projections(
             LEFT JOIN stock.d2_episodes e
               ON e.episode_id = p.primary_episode_id
             LEFT JOIN stock.d2_episode_day_states s
-              ON s.episode_id = p.primary_episode_id
-             AND s.session_date = p.session_date
-             AND s.calendar_id = p.calendar_id
+              ON p.primary_episode_id IS NOT NULL
              AND s.entity_type = p.entity_type
+             AND s.entity_id = p.entity_id
+             AND s.calendar_id = p.calendar_id
+             AND s.session_date = p.session_date
+             AND s.episode_id = p.primary_episode_id
             WHERE {" AND ".join(where)}
             ORDER BY p.entity_id
             """,
@@ -432,7 +442,11 @@ def read_d2_parent_peaks_before(
     entity_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """只读查询严格早于当日（peak_ordinal < before_ordinal）的冻结父峰事件。"""
-    with source_raw._transaction(config, write=False) as (_conn, cursor, _scope):
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
         where = ["peak_ordinal < %s"]
         params: list[Any] = [before_ordinal]
         if entity_id is not None:
@@ -642,7 +656,7 @@ def persist_downstream_projections_day(
     near_miss_rows: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """在单一SERIALIZABLE事务中原子持久化股票风险、Priority、Radar与Near-Miss日事实。"""
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _conn,
         cursor,
         _scope,
@@ -916,7 +930,7 @@ def persist_d2_and_downstream_day_bundle(
     entity_type: str = "STOCK",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """在单一SERIALIZABLE事务中原子持久化当日PB/CONT四场景、D2生命周期与全部下游事实，阻断半成品暴露。"""
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _conn,
         cursor,
         _scope,
@@ -1022,7 +1036,11 @@ def read_stock_risk_summary_and_rows(
     source_symbol: str | None = None,
 ) -> dict[str, Any]:
     """只读查询指定交易日股票风险明细与覆盖率汇总。"""
-    with source_raw._transaction(config, write=False) as (_conn, cursor, _scope):
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
         summary_row = cursor.execute(
             """
             SELECT COUNT(*),

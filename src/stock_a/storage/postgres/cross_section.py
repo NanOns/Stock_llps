@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date
 from decimal import Decimal
 from fractions import Fraction
@@ -390,7 +390,7 @@ def read_cross_section_day_bundle(
     ):
         raise ValueError("CROSS_SECTION_UNIVERSE_CAPTURE_INVALID")
 
-    with _transaction(config, write=False, statement_timeout_ms=15000) as (
+    with _transaction(config, write=False, statement_timeout_ms=45000) as (
         _,
         cursor,
         _,
@@ -559,3 +559,116 @@ def read_cross_section_day_facts(
         contract_version=contract_version,
     )
     return bundle["by_entity"]
+
+
+def read_cross_section_rel_market_1_bulk(
+    config: Mapping[str, Any],
+    *,
+    sessions: Sequence[date],
+    contract_version: str = CROSS_SECTION_CONTRACT_VERSION,
+) -> dict[date, dict[str, Any]]:
+    """一次性窄 SQL 批量只读加载多日 cross.rel_market_1 与端点完整态，供 D1 跨日复用。"""
+    unique_sessions = tuple(sorted(set(sessions)))
+    if not unique_sessions:
+        return {}
+
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
+        _,
+        cursor,
+        _,
+    ):
+        cursor.execute(
+            """SELECT target_session,
+                      count(*) FILTER (WHERE endpoint_kind = 'RANK_RPS')::bigint,
+                      count(*) FILTER (WHERE endpoint_kind != 'RANK_RPS')::bigint,
+                      max(universe_capture_id)::bigint,
+                      max(contract_version)
+               FROM stock.source_cross_section_endpoints
+               WHERE target_session = ANY(%s::date[])
+               GROUP BY target_session""",
+            (list(unique_sessions),),
+        )
+        ep_by_day: dict[date, tuple[int, int, int | None, str | None]] = {}
+        complete_days: list[date] = []
+        for s_day, rank_cnt, rel_cnt, u_cap, c_ver in cursor.fetchall():
+            r_c = int(rank_cnt or 0)
+            l_c = int(rel_cnt or 0)
+            u_c = int(u_cap) if u_cap is not None else None
+            c_v = str(c_ver) if c_ver is not None else None
+            ep_by_day[s_day] = (r_c, l_c, u_c, c_v)
+            if r_c == 6 and l_c == 4:
+                complete_days.append(s_day)
+
+        rel_by_day: dict[date, dict[str, FieldValue]] = {d: {} for d in complete_days}
+        meta_by_day: dict[date, tuple[int | None, str]] = {}
+        if complete_days:
+            cursor.execute(
+                """SELECT target_session,
+                          source_symbol,
+                          rel_market_1,
+                          rel_market_1_exact,
+                          rel_market_1_quality,
+                          rel_market_1_reason,
+                          universe_capture_id,
+                          contract_version
+                   FROM stock.source_cross_section_day_facts
+                   WHERE target_session = ANY(%s::date[])""",
+                (complete_days,),
+            )
+            for (
+                s_day,
+                sym,
+                num_val,
+                exact_val,
+                qual,
+                reason,
+                u_cap,
+                c_ver,
+            ) in cursor.fetchall():
+                day_map = rel_by_day.get(s_day)
+                if day_map is None:
+                    continue
+                if s_day not in meta_by_day:
+                    meta_by_day[s_day] = (
+                        int(u_cap) if u_cap is not None else None,
+                        str(c_ver) if c_ver is not None else contract_version,
+                    )
+                if qual == "OBSERVED" and (
+                    exact_val is not None or num_val is not None
+                ):
+                    frac = (
+                        Fraction(str(exact_val))
+                        if exact_val is not None
+                        else Fraction(num_val)
+                    )
+                    day_map[str(sym)] = FieldValue(frac)
+                else:
+                    day_map[str(sym)] = unknown(str(reason or "UNKNOWN_DATA"))
+
+    result: dict[date, dict[str, Any]] = {}
+    for s_day in unique_sessions:
+        ep = ep_by_day.get(s_day)
+        if ep is None:
+            continue
+        r_c, l_c, ep_u_cap, ep_c_ver = ep
+        day_rel = rel_by_day.get(s_day) or {}
+        u_cap_row, c_ver_row = meta_by_day.get(s_day, (None, contract_version))
+        u_cap_final = u_cap_row if u_cap_row is not None else ep_u_cap
+        c_ver_final = c_ver_row or ep_c_ver or contract_version
+        if not day_rel:
+            status = "NOT_COMPUTED"
+            reason_val: str | None = "CROSS_SECTION_SCOPE_NOT_COMPUTED"
+        elif r_c != 6 or l_c != 4:
+            status = "INCOMPLETE"
+            reason_val = "CROSS_SECTION_ENDPOINTS_INCOMPLETE"
+        else:
+            status = "AVAILABLE"
+            reason_val = None
+        result[s_day] = {
+            "status": status,
+            "reason": reason_val,
+            "universe_capture_id": u_cap_final,
+            "contract_version": c_ver_final,
+            "rel_market_1_by_symbol": day_rel,
+        }
+    return result

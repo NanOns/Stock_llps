@@ -45,7 +45,7 @@ def persist_formal_focus_day_facts(
     rows: Sequence[tuple[Any, ...]],
 ) -> dict[str, Any]:
     """在单事务内按target_session/episode稳定键幂等写入Focus队列。"""
-    with _transaction(config, write=True, statement_timeout_ms=30000) as (
+    with _transaction(config, write=True, statement_timeout_ms=90000) as (
         _,
         cursor,
         _,

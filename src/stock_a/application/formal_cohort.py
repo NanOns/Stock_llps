@@ -536,7 +536,7 @@ def produce_formal_cohort_day(
     want_stock = any(r in FORMAL_STOCK_RULES for r in target_rules)
     want_sector = any(r in FORMAL_SECTOR_RULES for r in target_rules)
 
-    with _transaction(config, write=False, statement_timeout_ms=30000) as (
+    with _transaction(config, write=False, statement_timeout_ms=90000) as (
         _,
         cursor,
         _,
@@ -1303,14 +1303,12 @@ def produce_formal_cohort_day(
                            t0_failure_level_coordinate,t0_failure_level_quality
                     FROM stock.formal_research_observations
                     WHERE t0_session<%s AND time_lane=%s
-                      AND rule_id=ANY(%s::text[])
                     ORDER BY rule_id,entity_type,entity_id,observation_sub_key,t0_session DESC
                 ), roots AS (
                     SELECT DISTINCT ON (rule_id,entity_type,entity_id,observation_sub_key)
                            rule_id,entity_type,entity_id,observation_sub_key,id,t0_session
                     FROM stock.formal_research_observations
                     WHERE t0_session<%s AND time_lane=%s
-                      AND rule_id=ANY(%s::text[])
                       AND enrollment_kind IN ('ENTRY','REENTRY','FIRST_OBSERVED_LEFT_CENSORED')
                     ORDER BY rule_id,entity_type,entity_id,observation_sub_key,t0_session DESC
                 )
@@ -1325,10 +1323,8 @@ def produce_formal_cohort_day(
             (
                 target_session,
                 time_lane,
-                list(target_rules),
                 target_session,
                 time_lane,
-                list(target_rules),
             ),
         )
         for (
@@ -1366,6 +1362,23 @@ def produce_formal_cohort_day(
                     "failure_quality": failure_quality,
                 },
             )
+        enrollment_history_by_entity: dict[
+            tuple[str, str, str], list[tuple[tuple[str, str, str, str], Any]]
+        ] = {}
+        active_enrollment_by_entity: dict[
+            tuple[str, str, str], list[tuple[tuple[str, str, str, str], Any]]
+        ] = {}
+        for _ek, _ev in enrollment_history.items():
+            _e3 = _ek[:3]
+            enrollment_history_by_entity.setdefault(_e3, []).append((_ek, _ev))
+            if _ev[1] is not None and _ev[0] != "EXIT_PROVED":
+                active_enrollment_by_entity.setdefault(_e3, []).append((_ek, _ev))
+        d2_episode_meta_by_event_sym: dict[tuple[Any, str], list[tuple[Any, ...]]] = {}
+        for _ep in d2_episode_meta_by_id.values():
+            d2_episode_meta_by_event_sym.setdefault(
+                (_ep[2], str(_ep[1]).split(":", 1)[-1]), []
+            ).append(_ep)
+
         parent_root_candidates: dict[tuple[str, str, str], set[int]] = {}
         for (
             rule_id,
@@ -1400,13 +1413,24 @@ def produce_formal_cohort_day(
             if len(root_ids) == 1
         }
         parent_episode_scenarios: dict[str, str] = {}
-        d2_parent_ids = sorted(
-            {
-                str(episode[3])
-                for episode in d2_episode_meta_by_id.values()
-                if episode[3] is not None
-            }
+        d2_parent_id_set = {
+            str(episode[3])
+            for episode in d2_episode_meta_by_id.values()
+            if episode[3] is not None
+        }
+        d2_parent_id_set.update(
+            str(row[2])
+            for rows in pb_cont_by_key.values()
+            for row in rows
+            if row[2] is not None
         )
+        d2_parent_id_set.update(
+            str(row[10])
+            for rows in admission_by_key.values()
+            for row in rows
+            if len(row) > 10 and row[10] is not None
+        )
+        d2_parent_ids = sorted(d2_parent_id_set)
         if d2_parent_ids:
             cursor.execute(
                 """SELECT episode_id,scenario FROM stock.d2_episodes
@@ -1435,11 +1459,18 @@ def produce_formal_cohort_day(
                     "TREND_CONTINUE": "STOCK_D0_TREND_CONTINUE",
                     "CORE_EARLY": "STOCK_WARM",
                 }.get(scenario)
-                if scenario_rule is None:
-                    return None
-                return parent_root_by_rule_episode.get(
-                    (scenario_rule, entity_type, entity_id, parent_text)
+                if scenario_rule is not None:
+                    found = parent_root_by_rule_episode.get(
+                        (scenario_rule, entity_type, entity_id, parent_text)
+                    )
+                    if found is not None:
+                        return found
+                found = parent_root_by_rule_episode.get(
+                    (current_rule_id, entity_type, entity_id, parent_text)
                 )
+                if found is not None:
+                    return found
+                return parent_root_by_episode.get((entity_type, entity_id, parent_text))
             if entity_type in {"INDUSTRY", "CONCEPT"}:
                 rotation_rule = rotation_parent_rule_by_episode.get(parent_text)
                 if rotation_rule is None:
@@ -1666,10 +1697,10 @@ def produce_formal_cohort_day(
                             event_id = adm[5]
                             episode_matches = [
                                 item
-                                for item in d2_episode_meta_by_id.values()
-                                if item[2] == event_id
-                                and str(item[1]).split(":", 1)[-1] == sym
-                                and (adm[10] is None or item[3] == adm[10])
+                                for item in d2_episode_meta_by_event_sym.get(
+                                    (event_id, sym), ()
+                                )
+                                if adm[10] is None or item[3] == adm[10]
                             ]
                             episode = (
                                 episode_matches[0]
@@ -1796,10 +1827,10 @@ def produce_formal_cohort_day(
                             ready_cnt += 1
                             child_matches = [
                                 episode
-                                for episode in d2_episode_meta_by_id.values()
-                                if episode[2] == ev_id
-                                and str(episode[1]).split(":", 1)[-1] == sym
-                                and episode[3] == p_ep
+                                for episode in d2_episode_meta_by_event_sym.get(
+                                    (ev_id, sym), ()
+                                )
+                                if episode[3] == p_ep
                             ]
                             child_episode = (
                                 child_matches[0] if len(child_matches) == 1 else None
@@ -1901,16 +1932,10 @@ def produce_formal_cohort_day(
             )
 
             # T0观察在合法代码级描述性实体身份（ELIGIBLE）下建立；未映射槽保持隔离。
-            if (
-                u_status == "ELIGIBLE"
-                and not observation_specs
-                and not any(
-                    key[:3] == (rule_id, "STOCK", entity_id)
-                    and value[1] is not None
-                    and value[0] != "EXIT_PROVED"
-                    for key, value in enrollment_history.items()
-                )
-            ):
+            active_history = active_enrollment_by_entity.get(
+                (rule_id, "STOCK", entity_id), ()
+            )
+            if u_status == "ELIGIBLE" and not observation_specs and not active_history:
                 p0 = _to_fraction_pair(qfq_close if qfq_qual == "OBSERVED" else None)
                 profile = profile_by_symbol.get(sym)
                 cross = cross_by_symbol.get(sym)
@@ -2047,13 +2072,6 @@ def produce_formal_cohort_day(
                     )
 
             # 每个真实D0事件/D2 Episode各自登记；事件子键绝不压成PRIMARY。
-            active_history = [
-                (key, value)
-                for key, value in enrollment_history.items()
-                if key[:3] == (rule_id, "STOCK", entity_id)
-                and value[1] is not None
-                and value[0] != "EXIT_PROVED"
-            ]
             if observation_specs or u_status == "UNMAPPED_UNKNOWN" or active_history:
                 profile = profile_by_symbol.get(sym)
                 cross = cross_by_symbol.get(sym)
@@ -2438,14 +2456,10 @@ def produce_formal_cohort_day(
                 )
 
             if rule_id.startswith("ROTATION_"):
-                for prior_key, prior in enrollment_history.items():
-                    if (
-                        prior_key[0] != rule_id
-                        or prior_key[1] != e_type
-                        or prior_key[2] != b_id
-                        or prior_key[3] == observation_sub_key
-                        or prior[0] == "EXIT_PROVED"
-                    ):
+                for prior_key, prior in enrollment_history_by_entity.get(
+                    (rule_id, e_type, b_id), ()
+                ):
+                    if prior_key[3] == observation_sub_key or prior[0] == "EXIT_PROVED":
                         continue
                     prior_fact = prior[2]
                     prior_episode_id = prior_fact.get("episode_id")

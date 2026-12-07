@@ -279,11 +279,21 @@ def prepare_forward_path_rows(
             continue
         endpoint_day = date.fromisoformat(fact["target_session"])
         version = session_versions.get(endpoint_day.isoformat())
+        expected_endpoint_rows = (
+            version.get("expected_row_count") if isinstance(version, Mapping) else None
+        )
+        endpoint_rows_valid = (
+            type(expected_endpoint_rows) is int
+            and 0 < expected_endpoint_rows <= len(outcomes)
+            and version.get("row_count") == expected_endpoint_rows
+            if expected_endpoint_rows is not None
+            else version.get("row_count") == len(outcomes)
+        )
         if (
             endpoint_day <= target
             or not isinstance(version, Mapping)
             or version.get("status") != "CLOSED"
-            or version.get("row_count") != len(outcomes)
+            or not endpoint_rows_valid
         ):
             raise ValueError("已到期后继路径没有完整且同一日历的Raw来源分区")
         endpoint = fact["endpoint"]["qfq_close_relative_change"]
@@ -627,19 +637,30 @@ def write_forward_path_rows(
             stored_rows = cursor.fetchall()
             stored_symbols = tuple(row[0] for row in stored_rows)
             if label == "T0":
+                expected_stored_symbols = tuple(sorted(symbols))
                 expected_capture_by_symbol = source_capture_ids_by_symbol
             elif endpoint_source_capture_ids_by_symbol is not None:
+                expected_stored_symbols = tuple(
+                    sorted(
+                        symbol
+                        for symbol in symbols
+                        if endpoint_source_capture_ids_by_symbol.get(symbol) is not None
+                    )
+                )
                 expected_capture_by_symbol = endpoint_source_capture_ids_by_symbol
             elif endpoint_source_capture_id is not None:
+                expected_stored_symbols = tuple(sorted(symbols))
                 expected_capture_by_symbol = {
                     symbol: endpoint_source_capture_id for symbol in symbols
                 }
             else:
+                expected_stored_symbols = tuple(sorted(symbols))
                 expected_capture_by_symbol = {}
             actual_capture_by_symbol = {row[0]: row[1] for row in stored_rows}
             actual_quality_by_symbol = {row[0]: row[2] for row in stored_rows}
             if (
-                stored_symbols != tuple(sorted(symbols))
+                not expected_stored_symbols
+                or stored_symbols != expected_stored_symbols
                 or any(row[2] is None for row in stored_rows)
                 or any(row[2] == "OBSERVED" and row[1] is None for row in stored_rows)
                 or any(
@@ -849,16 +870,11 @@ def _insert_and_compare(cursor, table, columns, rows, key_columns, selection, ar
         "source_s2_t1_cohort_stats",
     ):
         update_cols = [col for col in columns if col not in key_columns]
-        comparison_cols = [
-            col
-            for col in update_cols
-            if col not in {"source_capture_id", "endpoint_source_capture_id"}
-        ]
         distinct_predicate = sql.SQL(" OR ").join(
             sql.SQL("{}.{} IS DISTINCT FROM EXCLUDED.{}").format(
                 sql.Identifier(table), sql.Identifier(col), sql.Identifier(col)
             )
-            for col in comparison_cols
+            for col in update_cols
         )
         statement = sql.SQL(
             "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) DO UPDATE SET {} WHERE {}"

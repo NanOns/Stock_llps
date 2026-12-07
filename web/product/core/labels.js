@@ -139,7 +139,8 @@ export const REASON_LABELS = {
   EXTREME_EXTENSION: "短期极度偏离（涨势过急过远，极易剧烈回调）",
   PRICE_DAMAGE: "价格走势已受损（出现明显破位或破坏性下跌）",
   CORE_PRICE_DAMAGE: "价格走势已受损（出现明显破位或破坏性下跌）",
-  CURRENT_EPISODE_INVALIDATED: "当前看涨结构已失效（收盘触及或跌破冻结失效线，C ≤ 失效位）",
+  CURRENT_EPISODE_INVALIDATED:
+    "当前看涨结构已失效（收盘触及或跌破冻结失效线，C ≤ 失效位）",
   EXTENSION_WITH_SOFT_BREACH: "短期高偏离叠加轻破支撑位",
   DAMAGE_WITH_SECOND_WARNING: "价格走势受损并叠加高偏离或轻破支撑",
   RS20_PCT_BELOW_80: "20日强度位次低于80（未达 RS20 ≥ 80 高位衰竭区）",
@@ -153,7 +154,8 @@ export const REASON_LABELS = {
   NO_APPLICABLE_BOARD: "该证券在当前快照下无适用同类板块",
   NO_QUALIFIED_LOO_BOARD: "剔除目标后无满足资格的支持板块",
   LOO_NO_QUALIFIED_BOARD: "剔除目标后无满足资格的支持板块",
-  LOO_TIEBREAK_KEY_UNKNOWN: "存在多个合格候选板块且平局排序键缺失，无法唯一裁决",
+  LOO_TIEBREAK_KEY_UNKNOWN:
+    "存在多个合格候选板块且平局排序键缺失，无法唯一裁决",
   LOO_QUALIFICATION_UNKNOWN: "剔除目标后候选板块资格关键指标缺失，无法判定",
   LOO_MEMBERSHIP_OR_SLOT_UNKNOWN:
     "剔除目标后同类成员或席位不足，无法判定 LOO 支持",
@@ -381,38 +383,38 @@ export function fepConditionLabel(code) {
 export function localizeBusinessText(text) {
   if (!text) return "—";
   let out = String(text).trim();
-  // 0. 将后端 Radar / D2 内部术语句式转换为直观中文
+  // 0. 将后端 Radar / D2 内部术语句式转换为直观中文（支持内嵌子句，不限于整句锚定）
   out = out
     .replace(
-      /^当前episode\(([A-Z0-9_]+)\)成熟度升级至([A-Z0-9_]+)。?$/,
+      /当前episode\(([A-Z0-9_]+)\)成熟度升级至([A-Z0-9_]+)。?/g,
       (_m, sc, mat) => `${scenarioLabel(sc)}升级为${statusLabel(mat)}`,
     )
     .replace(
-      /^在已证退出后出现新合格信号\(([A-Z0-9_]+)\)，建立带父谱系的新episode。?$/,
+      /在已证退出后出现新合格信号\(([A-Z0-9_]+)\)，建立带父谱系的新episode。?/g,
       (_m, sc) => `前期退出后再次触发${scenarioLabel(sc)}信号`,
     )
     .replace(
-      /^首次由无匹配转为合格\(([A-Z0-9_]+)\)并建立episode。?$/,
+      /首次由无匹配转为合格\(([A-Z0-9_]+)\)并建立episode。?/g,
       (_m, sc) => `首次触发${scenarioLabel(sc)}信号，进入跟踪`,
     )
     .replace(
-      /^当前episode\(([A-Z0-9_]+)\)成熟度确认下调。?$/,
+      /当前episode\(([A-Z0-9_]+)\)成熟度确认下调。?/g,
       (_m, sc) => `${scenarioLabel(sc)}阶段转弱`,
     )
     .replace(
-      /^当前episode\(([A-Z0-9_]+)\)连续降级达到退出条件。?$/,
+      /当前episode\(([A-Z0-9_]+)\)连续降级达到退出条件。?/g,
       (_m, sc) => `${scenarioLabel(sc)}连续转弱，已退出跟踪`,
     )
     .replace(
-      /^当前episode\(([A-Z0-9_]+)\)连续无已证改善达到到期上限。?$/,
+      /当前episode\(([A-Z0-9_]+)\)连续无已证改善达到到期上限。?/g,
       (_m, sc) => `${scenarioLabel(sc)}长期无改善，已到期退出`,
     )
     .replace(
-      /^当前episode\(([A-Z0-9_]+)\)触发冻结失效线或关联支撑硬破坏。?$/,
+      /当前episode\(([A-Z0-9_]+)\)触发冻结失效线或关联支撑硬破坏。?/g,
       (_m, sc) => `${scenarioLabel(sc)}跌破失效位，已失效退出`,
     )
     .replace(
-      /^同规则可比条件下风险由([A-Z]+)升至([A-Z]+)\(([^)]+)\)。?$/,
+      /同规则可比条件下风险由([A-Z]+)升至([A-Z]+)\(([^)]+)\)。?/g,
       (_m, prev, curr, rs) =>
         `风险由${riskLabel(prev)}升至${riskLabel(curr)}（${reasonLabel(rs)}）`,
     )
@@ -471,27 +473,33 @@ export const SCENARIO_DESCRIPTIONS = {
     watch: "重点看它后续能否放量突破平台、站稳均线或走出强势回踩。",
   },
   LAUNCH_CONFIRM: {
-    summary: "放量突破平台：收盘创近20日新高、量能放大，且收在当日高位（未冲高回落）。",
+    summary:
+      "放量突破平台：收盘创近20日新高、量能放大，且收在当日高位（未冲高回落）。",
     watch: "重点看突破后的平台支撑是否守住、不要迅速跌回突破位下方。",
   },
   RECOVERY_TURN: {
-    summary: "跌完重新站回均线：前期在5日或20日均线下方，今日放量上涨重新站回均线且短期动能转强。",
+    summary:
+      "跌完重新站回均线：前期在5日或20日均线下方，今日放量上涨重新站回均线且短期动能转强。",
     watch: "重点看站回均线后能否继续走强，不再次有效跌破触发均线。",
   },
   REPAIR_STRENGTHEN: {
-    summary: "跌完重新站回均线：前期在5日或20日均线下方，今日放量上涨重新站回均线且短期动能转强。",
+    summary:
+      "跌完重新站回均线：前期在5日或20日均线下方，今日放量上涨重新站回均线且短期动能转强。",
     watch: "重点看站回均线后能否继续走强，不再次有效跌破触发均线。",
   },
   STRONG_PULLBACK: {
-    summary: "强势回踩企稳：前期已走出一波上涨，随后缩量小幅回调未破坏趋势，今日止跌企稳或重新站回短期均线。",
+    summary:
+      "强势回踩企稳：前期已走出一波上涨，随后缩量小幅回调未破坏趋势，今日止跌企稳或重新站回短期均线。",
     watch: "重点看回踩确认后的支撑位是否稳固，能否顺势再创新高。",
   },
   TREND_CONTINUE: {
-    summary: "多头趋势延续：均线呈上涨排列、个股自身强势且有强势板块呼应，今日继续稳步创20日新高。",
+    summary:
+      "多头趋势延续：均线呈上涨排列、个股自身强势且有强势板块呼应，今日继续稳步创20日新高。",
     watch: "重点防短期涨太急导致偏离过大，同时守住下方趋势支撑。",
   },
   TREND_CONTINUATION: {
-    summary: "多头趋势延续：均线呈上涨排列、个股自身强势且有强势板块呼应，今日继续稳步创20日新高。",
+    summary:
+      "多头趋势延续：均线呈上涨排列、个股自身强势且有强势板块呼应，今日继续稳步创20日新高。",
     watch: "重点防短期涨太急导致偏离过大，同时守住下方趋势支撑。",
   },
   NONE: {
@@ -501,7 +509,8 @@ export const SCENARIO_DESCRIPTIONS = {
 };
 
 export const SECTOR_MATURITY_DESCRIPTIONS = {
-  CONFIRMED: "正式确认：板块强度、动量与参与宽度均已达标，属于当前市场主线或强势方向。",
+  CONFIRMED:
+    "正式确认：板块强度、动量与参与宽度均已达标，属于当前市场主线或强势方向。",
   WARM: "升温观察：板块动量明显改善、多只成分股开始走强，正在向正式确认演进。",
   PREWATCH: "预观察：板块刚出现初步异动或转暖迹象，仍在早期观察阶段。",
   NONE: "无活跃阶段：当前未进入预观察/升温/确认状态，暂不作为强势主线。",

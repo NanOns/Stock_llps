@@ -314,7 +314,7 @@ def persist_source_formal_admission_rows(
     expected_by_symbol = {
         row["source_symbol"]: tuple(row[c] for c in _ROW_COLUMNS) for row in rows
     }
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _,
         cursor,
         _,

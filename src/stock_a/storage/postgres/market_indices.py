@@ -47,7 +47,7 @@ def persist_market_index_day_facts(
     tx_ctx = (
         nullcontext((None, cursor, None))
         if cursor is not None
-        else _transaction(config, write=True, statement_timeout_ms=15000)
+        else _transaction(config, write=True, statement_timeout_ms=90000)
     )
     with (
         tx_ctx as (
@@ -220,7 +220,7 @@ def persist_market_environment_series(
         tx_ctx = (
             nullcontext((None, cursor, None))
             if cursor is not None
-            else _transaction(config, write=True, statement_timeout_ms=15000)
+            else _transaction(config, write=True, statement_timeout_ms=90000)
         )
         with (
             tx_ctx as (
@@ -545,7 +545,7 @@ def persist_market_index_daily_bars(
             "row_count": 0,
         }
 
-    with _transaction(config, write=True, statement_timeout_ms=30000) as (
+    with _transaction(config, write=True, statement_timeout_ms=90000) as (
         _,
         cursor,
         _,
@@ -929,7 +929,7 @@ def persist_market_indices_and_environment_for_session(
             }
         )
     # R07：在同一写事务内原子落库指数日因子与复合市场环境，防止环境失败留下无父行孤儿指数因子
-    with _transaction(config, write=True, statement_timeout_ms=30000) as (
+    with _transaction(config, write=True, statement_timeout_ms=90000) as (
         _,
         write_cursor,
         _,

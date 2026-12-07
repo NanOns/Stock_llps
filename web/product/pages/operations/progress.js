@@ -1,7 +1,7 @@
 /**
- * 运营任务轻量进度面板与自适应轮询控制器：
- * - 默认使用 include_progress=0 轻摘要（后端仍返回 unit_counts / stage_summary / live_progress）
- * - 仅在任务 RUNNING/PENDING/QUEUED 时轮询；完成/失败/离开页面/标签页隐藏立即停轮询
+ * 运营任务实时进度看板与自适应轮询控制器：
+ * - 默认使用 include_progress=0 轻摘要（后端返回 unit_counts / stage_summary / live_progress / recent_activity）
+ * - 仅在任务 RUNNING/PENDING/QUEUED 时轮询（2s）；同时运行 1s 本地计时器刷新“已运行/当前日耗时/距上次心跳”，确保页面实时可见未假死
  * - 任务从运行中变为完成或失败时，自动通知全局失效业务读缓存
  */
 
@@ -85,30 +85,40 @@ function resolveDurationMs(job) {
   return Math.max(0, endMs - startMs);
 }
 
-function resolveCurrentStageText(job, live) {
-  if (live?.stage_label || live?.stage_code) {
-    return live.stage_label || live.stage_code;
-  }
-  if (job?.current_stage) {
-    return job.current_stage;
-  }
-  const stages = Array.isArray(job?.stage_summary) ? job.stage_summary : [];
-  const runningStage = stages.find((s) => (s.running || 0) > 0);
-  if (runningStage) {
-    return runningStage.stage_label || runningStage.stage_code;
-  }
-  const failedStage = stages.find((s) => (s.failed || 0) > 0);
-  if (failedStage) {
-    return `${failedStage.stage_label || failedStage.stage_code}（失败）`;
-  }
-  if (String(job?.status || "").toUpperCase() === "COMPLETED") {
-    return "全部阶段已完成";
-  }
-  const incompleteStage = stages.find((s) => (s.incomplete || 0) > 0);
-  if (incompleteStage) {
-    return `${incompleteStage.stage_label || incompleteStage.stage_code}（未完成）`;
-  }
-  return "—";
+function formatSecondsShort(sec) {
+  if (typeof sec !== "number" || !Number.isFinite(sec) || sec < 0) return "—";
+  if (sec < 60) return `${sec.toFixed(sec < 10 ? 1 : 0)}秒`;
+  const totalSec = Math.round(sec);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}小时${m}分`;
+  return s > 0 ? `${m}分${s}秒` : `${m}分`;
+}
+
+function formatClockElapsed(startedIso) {
+  if (!startedIso) return "";
+  const ms = Date.parse(startedIso);
+  if (!Number.isFinite(ms)) return "";
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function formatTimeOnly(raw) {
+  if (!raw) return "—";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return String(raw);
+  return d.toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+function formatTimestamp(raw) {
+  if (!raw) return "—";
+  const str = String(raw);
+  return str.replace("T", " ").replace(/\.\d+/, "").replace("+08:00", "");
 }
 
 function resolveErrorText(job) {
@@ -117,12 +127,6 @@ function resolveErrorText(job) {
     job?.last_error_message || job?.first_error || job?.error_message || "";
   if (code && msg) return `[${code}] ${msg}`;
   return msg || code || "";
-}
-
-function formatTimestamp(raw) {
-  if (!raw) return "—";
-  const str = String(raw);
-  return str.replace("T", " ").replace(/\.\d+/, "").replace("+08:00", "");
 }
 
 function getStageState(st) {
@@ -143,7 +147,7 @@ function formatDateRange(first, last) {
 
 /**
  * 将同族子规则阶段（如 FORMAL_COHORT:* 共13条）聚合为一条可展开摘要，
- * 避免宽屏下数十条同名阶段刷屏。
+ * 同时汇总交易日维度进度与当前运行日。
  */
 function aggregateStages(stages) {
   const result = [];
@@ -171,6 +175,18 @@ function aggregateStages(stages) {
           not_started: 0,
           first_session: null,
           last_session: null,
+          total_sessions: 0,
+          completed_sessions: 0,
+          running_sessions: [],
+          failed_sessions: [],
+          incomplete_sessions: [],
+          current_session: null,
+          current_started_at: null,
+          last_completed_session: null,
+          last_completed_at: null,
+          avg_session_seconds: null,
+          eta_seconds: null,
+          first_error: null,
           children: [],
         };
         grouped.set(prefix, entry);
@@ -184,6 +200,10 @@ function aggregateStages(stages) {
       entry.incomplete += st.incomplete || 0;
       entry.running += st.running || 0;
       entry.not_started += st.not_started || 0;
+      entry.total_sessions = Math.max(
+        entry.total_sessions,
+        st.total_sessions || 0,
+      );
       if (
         st.first_session &&
         (!entry.first_session || st.first_session < entry.first_session)
@@ -196,167 +216,46 @@ function aggregateStages(stages) {
       ) {
         entry.last_session = st.last_session;
       }
+      if (Array.isArray(st.running_sessions)) {
+        for (const rs of st.running_sessions) {
+          if (!entry.running_sessions.includes(rs)) {
+            entry.running_sessions.push(rs);
+          }
+        }
+      }
+      if (
+        st.current_started_at &&
+        (!entry.current_started_at ||
+          st.current_started_at < entry.current_started_at)
+      ) {
+        entry.current_started_at = st.current_started_at;
+      }
+      if (
+        st.last_completed_at &&
+        (!entry.last_completed_at ||
+          st.last_completed_at > entry.last_completed_at)
+      ) {
+        entry.last_completed_at = st.last_completed_at;
+        entry.last_completed_session = st.last_completed_session;
+      }
+      if (!entry.first_error && st.first_error) {
+        entry.first_error = st.first_error;
+      }
       entry.children.push(st);
     } else {
       result.push(st);
     }
   }
+  for (const entry of grouped.values()) {
+    entry.running_sessions.sort();
+    entry.current_session = entry.running_sessions[0] || null;
+    if (entry.children.length > 0 && entry.total_sessions > 0) {
+      entry.completed_sessions = Math.min(
+        ...entry.children.map((c) => c.completed_sessions || 0),
+      );
+    }
+  }
   return result;
-}
-
-function buildStageCard(st, { expandedGroups, onToggleGroup }) {
-  const state = getStageState(st);
-  const done = (st.succeeded || 0) + (st.not_due || 0);
-  const total = st.total || 0;
-  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
-
-  const card = document.createElement("div");
-  card.className = `ops-stage-card is-${state}`;
-
-  const top = document.createElement("div");
-  top.className = "ops-stage-card-top";
-
-  const titleWrap = document.createElement("div");
-  titleWrap.className = "ops-stage-title-wrap";
-
-  const dot = document.createElement("span");
-  dot.className = `ops-stage-dot is-${state}`;
-  dot.title =
-    state === "running"
-      ? "运行中"
-      : state === "done"
-        ? "已完成"
-        : state === "failed"
-          ? "失败"
-          : state === "incomplete"
-            ? "未完成"
-            : "待执行";
-
-  const nameEl = document.createElement("span");
-  nameEl.className = "ops-stage-name";
-  const hasChildren = Array.isArray(st.children) && st.children.length > 0;
-  nameEl.textContent = hasChildren
-    ? `${st.stage_label}（${st.children.length}项规则）`
-    : st.stage_label || st.stage_code;
-  nameEl.title = nameEl.textContent;
-
-  titleWrap.append(dot, nameEl);
-
-  const badgeWrap = document.createElement("div");
-  badgeWrap.className = "ops-stage-badge-wrap mono";
-
-  if (state === "running") {
-    const b = document.createElement("span");
-    b.className = "ops-stage-pill is-running";
-    b.textContent = `运行中 ${formatInt(st.running)}`;
-    badgeWrap.appendChild(b);
-  } else if (state === "failed") {
-    const b = document.createElement("span");
-    b.className = "ops-stage-pill is-failed";
-    b.textContent = `失败 ${formatInt(st.failed)}`;
-    badgeWrap.appendChild(b);
-  } else if (state === "incomplete") {
-    const b = document.createElement("span");
-    b.className = "ops-stage-pill is-incomplete";
-    b.textContent = `未完成 ${formatInt(st.incomplete)}`;
-    badgeWrap.appendChild(b);
-  } else if (state === "done") {
-    const b = document.createElement("span");
-    b.className = "ops-stage-pill is-done";
-    b.textContent = "已完成";
-    badgeWrap.appendChild(b);
-  }
-
-  const countEl = document.createElement("span");
-  countEl.className = "ops-stage-count";
-  countEl.textContent = `${formatInt(done)} / ${formatInt(total)}`;
-  badgeWrap.appendChild(countEl);
-
-  top.append(titleWrap, badgeWrap);
-
-  const bottom = document.createElement("div");
-  bottom.className = "ops-stage-card-bottom";
-
-  const rangeEl = document.createElement("span");
-  rangeEl.className = "ops-stage-range mono";
-  rangeEl.textContent = formatDateRange(st.first_session, st.last_session);
-
-  const miniTrack = document.createElement("div");
-  miniTrack.className = "ops-mini-track";
-  const miniFill = document.createElement("div");
-  miniFill.className = `ops-mini-fill is-${state}`;
-  miniFill.style.width = `${pct}%`;
-  miniTrack.appendChild(miniFill);
-
-  bottom.append(rangeEl, miniTrack);
-  card.append(top, bottom);
-
-  if (hasChildren) {
-    const isOpen = expandedGroups.has(st.stage_code);
-    if (isOpen) {
-      card.classList.add("is-expanded");
-    }
-    const toggleBtn = document.createElement("button");
-    toggleBtn.type = "button";
-    toggleBtn.className = "ops-stage-expand-btn";
-    toggleBtn.textContent = isOpen
-      ? "收起子规则 ▴"
-      : `展开 ${st.children.length} 项子规则 ▾`;
-    toggleBtn.addEventListener("click", () => onToggleGroup(st.stage_code));
-    bottom.appendChild(toggleBtn);
-
-    if (isOpen) {
-      const childWrap = document.createElement("div");
-      childWrap.className = "ops-stage-children";
-      for (const child of st.children) {
-        const cState = getStageState(child);
-        const cDone = (child.succeeded || 0) + (child.not_due || 0);
-        const cTotal = child.total || 0;
-        const cRow = document.createElement("div");
-        cRow.className = `ops-stage-child-row is-${cState}`;
-        const suffix =
-          String(child.stage_code || "").split(":")[1] ||
-          child.stage_label ||
-          "";
-        const zhLabel = SUB_RULE_LABELS[suffix] || "";
-
-        const cLeft = document.createElement("div");
-        cLeft.className = "ops-stage-child-left";
-
-        const cDot = document.createElement("span");
-        cDot.className = `ops-stage-dot is-${cState}`;
-
-        const cTitleBox = document.createElement("div");
-        cTitleBox.className = "ops-stage-child-titles";
-
-        const cName = document.createElement("span");
-        cName.className = "ops-stage-child-name";
-        cName.textContent = zhLabel || suffix;
-        cName.title = zhLabel ? `${zhLabel} (${suffix})` : suffix;
-        cTitleBox.appendChild(cName);
-
-        if (zhLabel && suffix) {
-          const cCode = document.createElement("span");
-          cCode.className = "ops-stage-child-code mono";
-          cCode.textContent = suffix;
-          cCode.title = suffix;
-          cTitleBox.appendChild(cCode);
-        }
-
-        cLeft.append(cDot, cTitleBox);
-
-        const cStat = document.createElement("span");
-        cStat.className = "ops-stage-child-stat mono";
-        cStat.textContent = `${formatInt(cDone)} / ${formatInt(cTotal)}`;
-
-        cRow.append(cLeft, cStat);
-        childWrap.appendChild(cRow);
-      }
-      card.appendChild(childWrap);
-    }
-  }
-
-  return card;
 }
 
 function describeDirectoryProgress(live) {
@@ -377,13 +276,257 @@ function describeDirectoryProgress(live) {
   return `读取逐日名录 · 已取得 ${formatInt(downloaded + cached)} / ${total} 个交易日（下载 ${formatInt(downloaded)}，缓存 ${formatInt(cached)}）${last}${retry}`;
 }
 
+function resolveLiveSubDetail(live) {
+  if (!live) return "";
+  const dirText = describeDirectoryProgress(live);
+  if (dirText) return dirText;
+  if (
+    live.stage_code === "SOURCE_BAOSTOCK_PRICES" &&
+    typeof live.processed_symbols === "number" &&
+    typeof live.total_symbols === "number" &&
+    live.total_symbols > 0
+  ) {
+    const coordLabel =
+      live.coordinate === "RAW_UNADJUSTED"
+        ? "未复权"
+        : live.coordinate === "FORWARD_ADJUSTED"
+          ? "前复权"
+          : live.coordinate || "";
+    const batchPart =
+      typeof live.batch_index === "number" &&
+      typeof live.total_batches === "number"
+        ? `（第 ${formatInt(live.batch_index)}/${formatInt(live.total_batches)} 批）`
+        : "";
+    return `${coordLabel ? `${coordLabel} ` : ""}${formatInt(live.processed_symbols)} / ${formatInt(live.total_symbols)} 只${batchPart}`;
+  }
+  return String(live.detail || live.message || "");
+}
+
+function buildStageCard(st, { expandedGroups, onToggleGroup }) {
+  const state = getStageState(st);
+  const doneUnits = (st.succeeded || 0) + (st.not_due || 0);
+  const totalUnits = st.total || 0;
+  const totalDays = st.total_sessions || 0;
+  const doneDays = st.completed_sessions || 0;
+  const pct =
+    totalUnits > 0
+      ? Math.min(100, Math.round((doneUnits / totalUnits) * 100))
+      : 0;
+
+  const card = document.createElement("div");
+  card.className = `ops-stage-card is-${state}`;
+
+  // 头部：序号 + 名称 + 状态胶囊 + 百分比
+  const top = document.createElement("div");
+  top.className = "ops-stage-card-top";
+
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "ops-stage-title-wrap";
+
+  const dot = document.createElement("span");
+  dot.className = `ops-stage-dot is-${state}`;
+
+  const orderTag = document.createElement("span");
+  orderTag.className = "ops-stage-order mono";
+  orderTag.textContent = `#${st.stage_order ?? "—"}`;
+
+  const nameEl = document.createElement("span");
+  nameEl.className = "ops-stage-name";
+  const hasChildren = Array.isArray(st.children) && st.children.length > 0;
+  nameEl.textContent = hasChildren
+    ? `${st.stage_label}（${st.children.length}项规则）`
+    : st.stage_label || st.stage_code;
+  nameEl.title = `${nameEl.textContent} (${st.stage_code})`;
+
+  titleWrap.append(dot, orderTag, nameEl);
+
+  const rightWrap = document.createElement("div");
+  rightWrap.className = "ops-stage-badge-wrap mono";
+
+  const pill = document.createElement("span");
+  pill.className = `ops-stage-pill is-${state}`;
+  if (state === "running") {
+    pill.textContent = st.current_session
+      ? `执行中 · ${st.current_session}`
+      : `运行中`;
+  } else if (state === "failed") {
+    pill.textContent = `失败 ${formatInt(st.failed_sessions?.length || st.failed)}`;
+  } else if (state === "incomplete") {
+    pill.textContent = `未完成 ${formatInt(st.incomplete_sessions?.length || st.incomplete)}`;
+  } else if (state === "done") {
+    pill.textContent = "已完成";
+  } else {
+    pill.textContent = "待执行";
+  }
+
+  const pctEl = document.createElement("span");
+  pctEl.className = "ops-stage-pct";
+  pctEl.textContent = `${pct}%`;
+
+  rightWrap.append(pill, pctEl);
+  top.append(titleWrap, rightWrap);
+
+  // 进度条
+  const barTrack = document.createElement("div");
+  barTrack.className = "ops-mini-track";
+  const barFill = document.createElement("div");
+  barFill.className = `ops-mini-fill is-${state}`;
+  barFill.style.width = `${pct}%`;
+  barTrack.appendChild(barFill);
+
+  // 核心明细行：交易日维度 + 表单元 + 速度/ETA/当前计时
+  const detailRow = document.createElement("div");
+  detailRow.className = "ops-stage-detail-row";
+
+  const dayMetric = document.createElement("span");
+  dayMetric.className = "ops-stage-metric mono";
+  if (totalDays > 0) {
+    const unitNote =
+      totalUnits !== totalDays
+        ? `（${formatInt(doneUnits)}/${formatInt(totalUnits)} 表）`
+        : "";
+    dayMetric.textContent = `进度 ${formatInt(doneDays)} / ${formatInt(totalDays)} 天${unitNote}`;
+  } else {
+    dayMetric.textContent = `单元 ${formatInt(doneUnits)} / ${formatInt(totalUnits)}`;
+  }
+  detailRow.appendChild(dayMetric);
+
+  const rightMetrics = document.createElement("div");
+  rightMetrics.className = "ops-stage-right-metrics mono";
+
+  if (state === "running" && st.current_started_at) {
+    const tickEl = document.createElement("span");
+    tickEl.className = "ops-stage-live-clock";
+    tickEl.dataset.startedAt = st.current_started_at;
+    tickEl.textContent = `当前日耗时 ${formatClockElapsed(st.current_started_at)}`;
+    rightMetrics.appendChild(tickEl);
+  }
+  if (typeof st.avg_session_seconds === "number") {
+    const speedEl = document.createElement("span");
+    speedEl.className = "ops-stage-meta-chip";
+    speedEl.textContent = `均速 ${formatSecondsShort(st.avg_session_seconds)}/天`;
+    rightMetrics.appendChild(speedEl);
+  }
+  if (state === "running" && typeof st.eta_seconds === "number") {
+    const etaEl = document.createElement("span");
+    etaEl.className = "ops-stage-meta-chip is-eta";
+    etaEl.textContent = `剩余约 ${formatSecondsShort(st.eta_seconds)}`;
+    rightMetrics.appendChild(etaEl);
+  } else if (st.last_completed_session) {
+    const lastEl = document.createElement("span");
+    lastEl.className = "ops-stage-meta-chip";
+    lastEl.textContent =
+      state === "done"
+        ? `完成于 ${formatTimeOnly(st.last_completed_at)}`
+        : `最近完成 ${st.last_completed_session}`;
+    rightMetrics.appendChild(lastEl);
+  }
+  detailRow.appendChild(rightMetrics);
+
+  // 底部：日期区间 + 展开子规则按钮
+  const bottom = document.createElement("div");
+  bottom.className = "ops-stage-card-bottom";
+
+  const rangeEl = document.createElement("span");
+  rangeEl.className = "ops-stage-range mono";
+  rangeEl.textContent = `日期范围：${formatDateRange(st.first_session, st.last_session)}`;
+  bottom.appendChild(rangeEl);
+
+  if (hasChildren) {
+    const isOpen = expandedGroups.has(st.stage_code);
+    if (isOpen) {
+      card.classList.add("is-expanded");
+    }
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "ops-stage-expand-btn";
+    toggleBtn.textContent = isOpen
+      ? "收起子规则 ▴"
+      : `展开 ${st.children.length} 项子规则 ▾`;
+    toggleBtn.addEventListener("click", () => onToggleGroup(st.stage_code));
+    bottom.appendChild(toggleBtn);
+  }
+
+  card.append(top, barTrack, detailRow, bottom);
+
+  // 阶段级错误提示
+  if ((state === "failed" || state === "incomplete") && st.first_error) {
+    const errLine = document.createElement("div");
+    errLine.className = "ops-stage-error-line mono";
+    errLine.textContent = st.first_error;
+    card.appendChild(errLine);
+  }
+
+  // 子规则展开区
+  if (hasChildren && expandedGroups.has(st.stage_code)) {
+    const childWrap = document.createElement("div");
+    childWrap.className = "ops-stage-children";
+    for (const child of st.children) {
+      const cState = getStageState(child);
+      const cDoneDays = child.completed_sessions || 0;
+      const cTotalDays = child.total_sessions || 0;
+      const cDoneUnits = (child.succeeded || 0) + (child.not_due || 0);
+      const cTotalUnits = child.total || 0;
+      const cRow = document.createElement("div");
+      cRow.className = `ops-stage-child-row is-${cState}`;
+      const suffix =
+        String(child.stage_code || "").split(":")[1] || child.stage_label || "";
+      const zhLabel = SUB_RULE_LABELS[suffix] || "";
+
+      const cLeft = document.createElement("div");
+      cLeft.className = "ops-stage-child-left";
+
+      const cDot = document.createElement("span");
+      cDot.className = `ops-stage-dot is-${cState}`;
+
+      const cTitleBox = document.createElement("div");
+      cTitleBox.className = "ops-stage-child-titles";
+
+      const cName = document.createElement("span");
+      cName.className = "ops-stage-child-name";
+      cName.textContent = zhLabel || suffix;
+      cName.title = zhLabel ? `${zhLabel} (${suffix})` : suffix;
+      cTitleBox.appendChild(cName);
+
+      if (child.current_session) {
+        const cRun = document.createElement("span");
+        cRun.className = "ops-stage-child-code mono";
+        cRun.textContent = `正在算 ${child.current_session}`;
+        cTitleBox.appendChild(cRun);
+      } else if (zhLabel && suffix) {
+        const cCode = document.createElement("span");
+        cCode.className = "ops-stage-child-code mono";
+        cCode.textContent = suffix;
+        cCode.title = suffix;
+        cTitleBox.appendChild(cCode);
+      }
+
+      cLeft.append(cDot, cTitleBox);
+
+      const cStat = document.createElement("span");
+      cStat.className = "ops-stage-child-stat mono";
+      cStat.textContent =
+        cTotalDays > 0
+          ? `${formatInt(cDoneDays)}/${formatInt(cTotalDays)}天`
+          : `${formatInt(cDoneUnits)}/${formatInt(cTotalUnits)}`;
+
+      cRow.append(cLeft, cStat);
+      childWrap.appendChild(cRow);
+    }
+    card.appendChild(childWrap);
+  }
+
+  return card;
+}
+
 export function mountJobProgressPanel(container, { mode }) {
   let destroyed = false;
   let timer = null;
+  let tickTimer = null;
   let ctrl = null;
   let prevRunningId = null;
   let backoffMs = 2000;
-  let stageFilter = "all"; // all | active
+  let stageFilter = "all"; // all | active | pending | done
   let lastData = null;
   let lastRefreshAt = null;
   let lastRefreshError = null;
@@ -391,19 +534,26 @@ export function mountJobProgressPanel(container, { mode }) {
 
   container.innerHTML = "";
   const panel = document.createElement("div");
-  panel.className = "panel";
+  panel.className = "panel ops-progress-panel";
 
   const head = document.createElement("div");
   head.className = "panel-header";
+  const headLeft = document.createElement("div");
+  headLeft.className = "ops-head-left";
   const title = document.createElement("h3");
   title.className = "panel-title";
-  title.textContent = `最近${JOB_MODE_LABELS[mode] || mode}任务状态`;
+  title.textContent = `最近${JOB_MODE_LABELS[mode] || mode}任务监控`;
+  const heartbeatEl = document.createElement("span");
+  heartbeatEl.className = "ops-heartbeat mono";
+  heartbeatEl.textContent = "等待同步…";
+  headLeft.append(title, heartbeatEl);
+
   const refreshBtn = document.createElement("button");
   refreshBtn.type = "button";
   refreshBtn.className = "btn btn-sm";
-  refreshBtn.textContent = "刷新状态";
+  refreshBtn.textContent = "立即刷新";
   refreshBtn.addEventListener("click", () => pollOnce());
-  head.append(title, refreshBtn);
+  head.append(headLeft, refreshBtn);
 
   const body = document.createElement("div");
   body.className = "panel-body";
@@ -411,11 +561,46 @@ export function mountJobProgressPanel(container, { mode }) {
     createStatusView({
       kind: "loading",
       inline: true,
-      title: "正在读取最新任务摘要…",
+      title: "正在读取最新任务实时状态…",
     }),
   );
   panel.append(head, body);
   container.appendChild(panel);
+
+  /** 每秒本地跳动计时器，刷新所有带 data-started-at / 心跳时间的节点，避免界面静态假死 */
+  function updateLiveClocks() {
+    if (destroyed) return;
+    if (lastRefreshAt) {
+      const ago = Math.max(
+        0,
+        Math.floor((Date.now() - lastRefreshAt.getTime()) / 1000),
+      );
+      const active =
+        isJobActive(lastData?.job) || isJobActive(lastData?.running_job);
+      heartbeatEl.textContent = active
+        ? `自动同步中（2s）· 上次同步 ${ago}秒前`
+        : `上次同步 ${formatTimeOnly(lastRefreshAt)}`;
+    }
+    const clockNodes = body.querySelectorAll("[data-started-at]");
+    for (const node of clockNodes) {
+      const iso = node.dataset.startedAt;
+      const prefix = node.dataset.clockPrefix || "当前日耗时 ";
+      const text = formatClockElapsed(iso);
+      if (text) node.textContent = `${prefix}${text}`;
+    }
+    const totalClock = body.querySelector("[data-job-started-at]");
+    if (totalClock) {
+      const iso = totalClock.dataset.jobStartedAt;
+      const startMs = Date.parse(iso);
+      if (Number.isFinite(startMs)) {
+        totalClock.textContent = formatDurationMs(
+          Math.max(0, Date.now() - startMs),
+        );
+      }
+    }
+  }
+
+  tickTimer = setInterval(updateLiveClocks, 1000);
 
   function renderJob(data, error = lastRefreshError) {
     body.innerHTML = "";
@@ -425,10 +610,10 @@ export function mountJobProgressPanel(container, { mode }) {
           kind: "error",
           inline: true,
           title: lastRefreshAt
-            ? "状态刷新失败，以下为上次结果"
+            ? "状态刷新失败，以下为上次同步结果"
             : "状态读取失败",
           detail: lastRefreshAt
-            ? `最后刷新 ${lastRefreshAt.toLocaleTimeString("zh-CN")} · ${error.message}`
+            ? `最后同步 ${formatTimeOnly(lastRefreshAt)} · ${error.message}`
             : error.message,
           actionLabel: "重试",
           onAction: () => pollOnce(),
@@ -456,9 +641,9 @@ export function mountJobProgressPanel(container, { mode }) {
         createStatusView({
           kind: "unknown",
           inline: true,
-          title: `当前有另一模式任务运行中（${JOB_MODE_LABELS[running.mode] || running.mode}${runningId ? ` #${runningId}` : ""}）`,
+          title: `当前有另一模式任务运行中（${JOB_MODE_LABELS[running.mode] || running.mode}${runningId ? ` #${String(runningId).slice(0, 8)}` : ""}）`,
           detail:
-            describeDirectoryProgress(running.live_progress) ||
+            resolveLiveSubDetail(running.live_progress) ||
             running.live_progress?.stage_label ||
             "待该任务结束后再启动新任务。",
         }),
@@ -478,6 +663,7 @@ export function mountJobProgressPanel(container, { mode }) {
 
     const jobId = job.job_id ?? job.id ?? "—";
     const jobStatus = String(job.status || "").toUpperCase();
+    const isActive = isJobActive(job);
     const live =
       job.live_progress ||
       (running && runningId === jobId ? running.live_progress : null) ||
@@ -485,107 +671,166 @@ export function mountJobProgressPanel(container, { mode }) {
     const plannedUnits = resolvePlannedUnits(job);
     const completedUnits = resolveCompletedUnits(job);
     const durationMs = resolveDurationMs(job);
-    const stageText = resolveCurrentStageText(job, live);
     const errorText = resolveErrorText(job);
-    const pct =
+    const pctExact =
       plannedUnits && plannedUnits > 0 && completedUnits !== null
-        ? Math.min(
-            100,
-            Math.max(0, Math.round((completedUnits / plannedUnits) * 100)),
-          )
+        ? Math.min(100, Math.max(0, (completedUnits / plannedUnits) * 100))
         : jobStatus === "COMPLETED"
           ? 100
           : 0;
+    const pctDisplay =
+      pctExact >= 100 || pctExact === 0
+        ? `${Math.round(pctExact)}%`
+        : `${pctExact.toFixed(1)}%`;
 
-    const summary = document.createElement("div");
-    summary.className = "ops-job-summary";
-    const tag = document.createElement("span");
-    tag.className = statusTagClass(job.status);
-    tag.textContent = statusLabel(job.status);
+    const rawStages = Array.isArray(job.stage_summary) ? job.stage_summary : [];
+    const stages = aggregateStages(rawStages);
+    const runningStages = stages.filter((s) => getStageState(s) === "running");
+    const activeStage = runningStages[0] || null;
+    const currentStageLabel =
+      live?.stage_label ||
+      activeStage?.stage_label ||
+      (jobStatus === "COMPLETED" ? "全部阶段已完成" : "等待调度");
+    const currentDay =
+      activeStage?.current_session ||
+      live?.current_session ||
+      live?.session_range ||
+      "—";
+    const currentStartedIso = activeStage?.current_started_at || null;
+    const subDetail = resolveLiveSubDetail(live);
 
-    const meta = document.createElement("span");
-    meta.className = "text-sm text-secondary mono";
-    meta.textContent = `任务 #${String(jobId).slice(0, 8)} · 目标日: ${job.target_session || "—"} · 已完成任务单元 ${formatInt(completedUnits)} / ${formatInt(plannedUnits)} · 耗时 ${formatDurationMs(durationMs)}`;
+    // 1. 顶部实时运行态势大卡片（Hero Card）
+    const hero = document.createElement("div");
+    hero.className = `ops-hero-card is-${jobStatus.toLowerCase()}`;
 
-    summary.append(tag, meta);
-    body.appendChild(summary);
+    const heroTop = document.createElement("div");
+    heroTop.className = "ops-hero-top";
 
-    // 可视化总进度条
-    const barWrap = document.createElement("div");
-    barWrap.className = "ops-progress-bar-wrap";
-    const track = document.createElement("div");
-    track.className = "ops-progress-track";
-    const fill = document.createElement("div");
-    fill.className = `ops-progress-fill${isJobActive(job) ? " is-running" : ""}${jobStatus === "FAILED" ? " is-failed" : ""}${jobStatus === "COMPLETED" ? " is-completed" : ""}`;
-    fill.style.width = `${pct}%`;
-    track.appendChild(fill);
-    const pctLabel = document.createElement("span");
-    pctLabel.className = "ops-progress-pct mono";
-    pctLabel.textContent = `${pct}%`;
-    barWrap.append(track, pctLabel);
-    body.appendChild(barWrap);
+    const heroLeft = document.createElement("div");
+    heroLeft.className = "ops-hero-status-wrap";
+    if (isActive) {
+      const pulse = document.createElement("span");
+      pulse.className = "ops-pulse-dot";
+      heroLeft.appendChild(pulse);
+    }
+    const statusTag = document.createElement("span");
+    statusTag.className = statusTagClass(job.status);
+    statusTag.textContent = statusLabel(job.status);
 
-    // 运行中实时子进度提示
-    if (isJobActive(job) && live) {
-      const liveBox = document.createElement("div");
-      liveBox.className = "ops-live-banner text-sm";
-      const liveParts = [];
-      liveParts.push(`当前执行：${stageText}`);
-      const directoryText = describeDirectoryProgress(live);
-      if (directoryText) {
-        liveParts.push(directoryText);
-      } else if (live.session_range || live.current_session) {
-        liveParts.push(`交易日：${live.session_range || live.current_session}`);
+    const jobMeta = document.createElement("span");
+    jobMeta.className = "ops-hero-meta mono";
+    jobMeta.textContent = `任务 #${String(jobId).slice(0, 8)} · 目标日 ${job.target_session || "—"}`;
+    heroLeft.append(statusTag, jobMeta);
+
+    const heroRight = document.createElement("div");
+    heroRight.className = "ops-hero-pct mono";
+    heroRight.textContent = pctDisplay;
+
+    heroTop.append(heroLeft, heroRight);
+
+    // 总进度条
+    const barTrack = document.createElement("div");
+    barTrack.className = "ops-progress-track";
+    const barFill = document.createElement("div");
+    barFill.className = `ops-progress-fill${isActive ? " is-running" : ""}${jobStatus === "FAILED" ? " is-failed" : ""}${jobStatus === "COMPLETED" ? " is-completed" : ""}`;
+    barFill.style.width = `${Math.min(100, pctExact)}%`;
+    barTrack.appendChild(barFill);
+
+    // 关键实时指标网格（4格）
+    const kpiGrid = document.createElement("div");
+    kpiGrid.className = "ops-hero-kpis";
+
+    const makeKpi = (
+      label,
+      value,
+      sub,
+      { startedIso, clockPrefix, jobStartedIso } = {},
+    ) => {
+      const box = document.createElement("div");
+      box.className = "ops-kpi-box";
+      const lbl = document.createElement("div");
+      lbl.className = "ops-kpi-label";
+      lbl.textContent = label;
+      const val = document.createElement("div");
+      val.className = "ops-kpi-value mono";
+      val.textContent = value;
+      if (jobStartedIso) {
+        val.dataset.jobStartedAt = jobStartedIso;
       }
+      box.append(lbl, val);
+      if (sub || startedIso) {
+        const s = document.createElement("div");
+        s.className = "ops-kpi-sub mono";
+        if (startedIso) {
+          s.dataset.startedAt = startedIso;
+          s.dataset.clockPrefix = clockPrefix || "已耗时 ";
+          s.textContent = `${clockPrefix || "已耗时 "}${formatClockElapsed(startedIso)}`;
+        } else {
+          s.textContent = sub;
+        }
+        box.appendChild(s);
+      }
+      return box;
+    };
+
+    const stageDaySub = activeStage
+      ? `已完成 ${formatInt(activeStage.completed_sessions || 0)} / ${formatInt(activeStage.total_sessions || 0)} 天` +
+        (typeof activeStage.eta_seconds === "number"
+          ? ` · 剩余约 ${formatSecondsShort(activeStage.eta_seconds)}`
+          : "")
+      : subDetail || `共 ${stages.length} 个阶段`;
+
+    kpiGrid.append(
+      makeKpi("当前执行阶段", currentStageLabel, stageDaySub),
+      makeKpi(
+        "正在处理交易日",
+        currentDay,
+        currentStartedIso
+          ? ""
+          : activeStage?.last_completed_session
+            ? `上一日 ${activeStage.last_completed_session}`
+            : "等待启动",
+        isActive && currentStartedIso
+          ? { startedIso: currentStartedIso, clockPrefix: "本交易日已跑 " }
+          : {},
+      ),
+      makeKpi(
+        "任务单元总进度",
+        `${formatInt(completedUnits)} / ${formatInt(plannedUnits)}`,
+        `已完成阶段 ${stages.filter((s) => getStageState(s) === "done").length} / ${stages.length}`,
+      ),
+      makeKpi(
+        "累计运行时长",
+        formatDurationMs(durationMs),
+        job.updated_at ? `最近推进 ${formatTimeOnly(job.updated_at)}` : "—",
+        isActive && (job.started_at || job.created_at)
+          ? { jobStartedIso: job.started_at || job.created_at }
+          : {},
+      ),
+    );
+
+    hero.append(heroTop, barTrack, kpiGrid);
+
+    if (isActive && (subDetail || live?.baostock_quota)) {
+      const subBar = document.createElement("div");
+      subBar.className = "ops-hero-subbar mono";
+      const parts = [];
+      if (subDetail) parts.push(`实时子进度：${subDetail}`);
       if (
-        live.stage_code === "SOURCE_BAOSTOCK_PRICES" &&
-        typeof live.processed_symbols === "number" &&
-        typeof live.total_symbols === "number" &&
-        live.total_symbols > 0
-      ) {
-        const coordLabel =
-          live.coordinate === "RAW_UNADJUSTED"
-            ? "未复权"
-            : live.coordinate === "FORWARD_ADJUSTED"
-              ? "前复权"
-              : live.coordinate || "";
-        const batchPart =
-          typeof live.batch_index === "number" &&
-          typeof live.total_batches === "number"
-            ? `（第 ${formatInt(live.batch_index)}/${formatInt(live.total_batches)} 批）`
-            : "";
-        liveParts.push(
-          `${coordLabel ? `${coordLabel} ` : ""}${formatInt(live.processed_symbols)} / ${formatInt(live.total_symbols)} 只${batchPart}`,
-        );
-      }
-      if (live.detail || live.message) {
-        liveParts.push(String(live.detail || live.message));
-      }
-      const lastActivity = Math.max(
-        Date.parse(live.updated_at) || 0,
-        Date.parse(job.updated_at) || 0,
-      );
-      if (lastActivity) {
-        const activityTime = new Date(lastActivity).toLocaleTimeString("zh-CN");
-        liveParts.push(
-          (lastRefreshAt?.getTime() ?? lastActivity) - lastActivity >= 120000
-            ? `自 ${activityTime} 起暂无新进展`
-            : `最近活动 ${activityTime}`,
-        );
-      }
-      if (
-        live.baostock_quota &&
+        live?.baostock_quota &&
         typeof live.baostock_quota.used_calls === "number"
       ) {
-        liveParts.push(
-          `BaoStock 今日配额：已用 ${formatInt(live.baostock_quota.used_calls)} / ${formatInt(live.baostock_quota.daily_limit)}`,
+        parts.push(
+          `BaoStock配额 ${formatInt(live.baostock_quota.used_calls)} / ${formatInt(live.baostock_quota.daily_limit)}`,
         );
       }
-      liveBox.textContent = liveParts.join(" ｜ ") || "任务正在后台执行中…";
-      body.insertBefore(liveBox, barWrap);
+      subBar.textContent = parts.join("  ｜  ");
+      hero.appendChild(subBar);
     }
 
-    // 失败时直接展示醒目错误信息
+    body.appendChild(hero);
+
+    // 失败时醒目报错条
     if (errorText) {
       const errBox = document.createElement("div");
       errBox.className = "ops-error-banner text-sm";
@@ -593,12 +838,47 @@ export function mountJobProgressPanel(container, { mode }) {
       body.appendChild(errBox);
     }
 
-    // 分阶段进度卡片网格（双栏自适应 + 同族规则聚合 + 状态筛选）
-    const rawStages = Array.isArray(job.stage_summary) ? job.stage_summary : [];
-    const stages = aggregateStages(rawStages).sort(
-      (a, b) => Number(b.running > 0) - Number(a.running > 0),
-    );
-    if (stages.length > 0) {
+    // 2. 最近实时完成流水（证明任务正在推进）
+    const activity = Array.isArray(job.recent_activity)
+      ? job.recent_activity
+      : [];
+    if (activity.length > 0) {
+      const actWrap = document.createElement("div");
+      actWrap.className = "ops-activity-strip";
+      const actTitle = document.createElement("div");
+      actTitle.className = "ops-activity-title";
+      actTitle.textContent = "最近完成动态";
+      const actList = document.createElement("div");
+      actList.className = "ops-activity-list mono";
+      for (const ev of activity.slice(0, 6)) {
+        const chip = document.createElement("span");
+        const isErr = ev.status === "FAILED" || ev.status === "INCOMPLETE";
+        chip.className = `ops-activity-chip${isErr ? " is-err" : ""}`;
+        const durTxt =
+          typeof ev.duration_seconds === "number"
+            ? ` (${formatSecondsShort(ev.duration_seconds)})`
+            : "";
+        chip.textContent = `${formatTimeOnly(ev.completed_at)} · ${ev.stage_label} ${ev.target_session}${durTxt}`;
+        actList.appendChild(chip);
+      }
+      actWrap.append(actTitle, actList);
+      body.appendChild(actWrap);
+    }
+
+    // 3. 分阶段详细进度卡片网格（运行中/异常置顶）
+    const sortedStages = [...stages].sort((a, b) => {
+      const rank = (s) => {
+        const st = getStageState(s);
+        if (st === "running") return 0;
+        if (st === "failed" || st === "incomplete") return 1;
+        if (st === "pending") return 2;
+        return 3;
+      };
+      const diff = rank(a) - rank(b);
+      return diff !== 0 ? diff : (a.stage_order ?? 99) - (b.stage_order ?? 99);
+    });
+
+    if (sortedStages.length > 0) {
       const counts = {
         done: 0,
         running: 0,
@@ -606,7 +886,7 @@ export function mountJobProgressPanel(container, { mode }) {
         incomplete: 0,
         pending: 0,
       };
-      for (const st of stages) {
+      for (const st of sortedStages) {
         counts[getStageState(st)] += 1;
       }
 
@@ -616,11 +896,9 @@ export function mountJobProgressPanel(container, { mode }) {
       const statsEl = document.createElement("div");
       statsEl.className = "ops-stage-stats text-sm";
       statsEl.innerHTML =
-        `<span>共 <b>${stages.length}</b> 阶段</span>` +
+        `<span>共 <b>${sortedStages.length}</b> 阶段</span>` +
+        `<span class="is-running">运行中 <b>${counts.running}</b></span>` +
         `<span class="is-done">已完成 <b>${counts.done}</b></span>` +
-        (counts.running > 0
-          ? `<span class="is-running">运行中 <b>${counts.running}</b></span>`
-          : "") +
         (counts.failed > 0
           ? `<span class="is-failed">失败 <b>${counts.failed}</b></span>`
           : "") +
@@ -632,8 +910,10 @@ export function mountJobProgressPanel(container, { mode }) {
       const filterWrap = document.createElement("div");
       filterWrap.className = "ops-stage-filters";
       for (const [key, label] of [
-        ["all", "全部阶段"],
-        ["active", "仅看进行中/异常"],
+        ["all", "全部"],
+        ["active", "进行中/异常"],
+        ["pending", "待执行"],
+        ["done", "已完成"],
       ]) {
         const btn = document.createElement("button");
         btn.type = "button";
@@ -649,18 +929,20 @@ export function mountJobProgressPanel(container, { mode }) {
       toolbar.append(statsEl, filterWrap);
       body.appendChild(toolbar);
 
-      const visibleStages =
-        stageFilter === "active"
-          ? stages.filter((st) => {
-              const s = getStageState(st);
-              return s === "running" || s === "failed" || s === "incomplete";
-            })
-          : stages;
+      const visibleStages = sortedStages.filter((st) => {
+        const s = getStageState(st);
+        if (stageFilter === "active") {
+          return s === "running" || s === "failed" || s === "incomplete";
+        }
+        if (stageFilter === "pending") return s === "pending";
+        if (stageFilter === "done") return s === "done";
+        return true;
+      });
 
       if (visibleStages.length === 0) {
         const emptyHint = document.createElement("div");
         emptyHint.className = "ops-stage-empty text-sm text-secondary";
-        emptyHint.textContent = "当前没有进行中或异常阶段。";
+        emptyHint.textContent = "当前筛选条件下没有阶段。";
         body.appendChild(emptyHint);
       } else {
         const grid = document.createElement("div");
@@ -704,6 +986,8 @@ export function mountJobProgressPanel(container, { mode }) {
         ],
       }),
     );
+
+    updateLiveClocks();
   }
 
   async function pollOnce() {
@@ -760,6 +1044,7 @@ export function mountJobProgressPanel(container, { mode }) {
     destroy() {
       destroyed = true;
       clearTimeout(timer);
+      clearInterval(tickTimer);
       if (ctrl) ctrl.abort();
       document.removeEventListener("visibilitychange", onVisibility);
     },

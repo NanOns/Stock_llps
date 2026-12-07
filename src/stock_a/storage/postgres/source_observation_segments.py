@@ -402,6 +402,15 @@ def _compute_segment_rows(
                     "parent_enrollment_id": row[17],
                 }
             )
+    official_session_pos = {
+        session: idx for idx, session in enumerate(official_sessions)
+    }
+    cutoff_end_idx = 0
+    for idx, session in enumerate(official_sessions):
+        if session <= research_cutoff:
+            cutoff_end_idx = idx + 1
+        else:
+            break
     rows: list[tuple[Any, ...]] = []
     for anchor in anchors:
         (
@@ -424,7 +433,8 @@ def _compute_segment_rows(
             enrollment_reason,
             parent_enrollment_id,
         ) = anchor
-        if anchor_state != "TRUE" or t0_session not in official_sessions:
+        t0_pos = official_session_pos.get(t0_session)
+        if anchor_state != "TRUE" or t0_pos is None:
             raise ObservationSegmentConflict(
                 "来源级登记不是官方会话上的已证TRUE规则事实"
             )
@@ -487,11 +497,7 @@ def _compute_segment_rows(
         lifecycle = "ACTIVE"
         previous_session = t0_session
         previous_context_available = anchor_matches
-        sessions = tuple(
-            session
-            for session in official_sessions
-            if t0_session < session <= research_cutoff
-        )
+        sessions = tuple(official_sessions[t0_pos + 1 : cutoff_end_idx])
         for session in sessions:
             previous_context = contexts.get(previous_session)
             target_context = contexts.get(session)
@@ -682,13 +688,14 @@ def persist_source_observation_segments(
         session not in calendar_sessions for session in selected_sessions
     ):
         raise ValueError("来源观察段目标登记会话不在正式交易日历中")
-    with _transaction(config, write=True, statement_timeout_ms=60000) as (
+    # 阶段 1：只读事务批量拉取全部上游输入（不持有写锁）
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
-        cursor,
+        read_cursor,
         _,
     ):
         anchors = _anchor_rows(
-            cursor,
+            read_cursor,
             source_capture_id=source_capture_id,
             cutoff=research_cutoff,
             rule_ids=selected_rules,
@@ -714,30 +721,41 @@ def persist_source_observation_segments(
             if first_session <= session <= research_cutoff
         )
         contexts = _read_rule_day_contexts(
-            cursor,
+            read_cursor,
             sessions=sessions,
             source_capture_id=None if cross_capture else source_capture_id,
         )
         facts = _fact_groups(
-            cursor,
+            read_cursor,
             source_capture_id=source_capture_id,
             sessions=sessions,
             symbols=tuple(sorted({row[3] for row in anchors})),
             rule_ids=tuple(sorted({row[4] for row in anchors})),
             cross_capture=cross_capture,
         )
-        rows = _compute_segment_rows(
-            anchors=anchors,
-            contexts=contexts,
-            facts_by_pair=facts,
-            official_sessions=calendar_sessions,
-            source_capture_id=source_capture_id,
-            research_cutoff=research_cutoff,
-            cross_capture=cross_capture,
-        )
-        expected_by_key = {(row[0], row[10]): row for row in rows}
-        if len(expected_by_key) != len(rows):
-            raise ObservationSegmentConflict("观察段生产结果包含重复业务键")
+
+    # 阶段 2：事务外纯内存计算全量观察段行（零数据库连接占用、零写锁、不耗写事务超时）
+    rows = _compute_segment_rows(
+        anchors=anchors,
+        contexts=contexts,
+        facts_by_pair=facts,
+        official_sessions=calendar_sessions,
+        source_capture_id=source_capture_id,
+        research_cutoff=research_cutoff,
+        cross_capture=cross_capture,
+    )
+    expected_by_key = {(row[0], row[10]): row for row in rows}
+    if len(expected_by_key) != len(rows):
+        raise ObservationSegmentConflict("观察段生产结果包含重复业务键")
+    # 立即释放大体积上游中间结构，压低写阶段内存峰值
+    del contexts, facts
+
+    # 阶段 3：短写事务完成既有行核验、边界清理与批量落库
+    with _transaction(config, write=True, statement_timeout_ms=60000) as (
+        _,
+        cursor,
+        _,
+    ):
         column_sql = ", ".join(_SEGMENT_COLUMNS)
         enrollment_ids = sorted({row[0] for row in anchors})
         cursor.execute(
@@ -1038,7 +1056,7 @@ def read_source_observation_segments(
     rule_clause = " AND rule_id=%s" if rule_id else ""
     status_clause = " AND current_status=%s" if status else ""
     selected_params = params + ((rule_id,) if rule_id else ())
-    with _transaction(config, write=False, statement_timeout_ms=15000) as (
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -1627,7 +1645,7 @@ def read_source_observation_segment_followups(
         raise ValueError("来源观察段后继读取范围无效")
     if not enrollment_ids:
         return {}
-    with _transaction(config, write=False, statement_timeout_ms=15000) as (
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,

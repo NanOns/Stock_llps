@@ -393,7 +393,7 @@ def inspect_rps_pulse_groups_day_completeness(
     source_capture_id: int | None = None,
 ) -> dict[str, Any]:
     """单一完成判据：核验当日 RPS_PULSE_GROUPS 是否已完成闭合（区分未算、缺失与合法零）。"""
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -1144,7 +1144,7 @@ def persist_source_rps_pulse_t0_change_facts(
     ):
         raise ValueError("RPS×PULSE前态与目标日必须是相邻官方交易会话")
 
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _,
         cursor,
         _,

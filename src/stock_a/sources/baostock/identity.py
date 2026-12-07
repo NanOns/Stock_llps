@@ -39,7 +39,7 @@ def classify_baostock_board(source_symbol: object) -> tuple[str, str] | None:
         return market, "MAIN_BOARD"
     if market == "SZ" and code.startswith(("000", "001", "002", "003")):
         return market, "MAIN_BOARD"
-    if market == "SZ" and code.startswith(("300", "301")):
+    if market == "SZ" and code.startswith(("300", "301", "302")):
         return market, "GEM"
     return market, "OTHER"
 

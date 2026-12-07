@@ -1490,7 +1490,7 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, server_address: tuple[str, int], state: _PreviewState):
         self.state = state
-        self._request_slots = threading.BoundedSemaphore(4)
+        self._request_slots = threading.BoundedSemaphore(16)
         super().__init__(server_address, _PreviewHandler)
 
     def server_close(self) -> None:
@@ -1502,7 +1502,7 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
                 {
                     "ok": False,
                     "code": "PREVIEW_CONCURRENCY_LIMIT",
-                    "message": "预览请求并发已达4个上限，请稍后重试",
+                    "message": "预览请求并发已达16个上限，请稍后重试",
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),

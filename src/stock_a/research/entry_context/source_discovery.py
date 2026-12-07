@@ -31,7 +31,7 @@ def _normalize_symbol(value: str) -> tuple[str, str, str]:
     else:
         if code.startswith(("000", "001", "002", "003")):
             board = "MAIN_BOARD"
-        elif code.startswith(("300", "301")):
+        elif code.startswith(("300", "301", "302")):
             board = "GEM"
         else:
             board = None

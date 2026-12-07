@@ -1107,7 +1107,7 @@ def persist_existing_enrollments(
         or d1_history_count <= 0
     ):
         raise ValueError("研究登记目标范围无效")
-    with _transaction(config, write=True, statement_timeout_ms=30000) as (_, cursor, _):
+    with _transaction(config, write=True, statement_timeout_ms=90000) as (_, cursor, _):
         cursor.execute(
             """SELECT count(*),count(DISTINCT source_symbol),
                       count(DISTINCT source_capture_id)

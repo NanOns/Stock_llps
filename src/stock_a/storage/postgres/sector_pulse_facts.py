@@ -520,7 +520,7 @@ def _persist_once(
 ) -> dict[str, Any]:
     inserted: dict[str, int] = {}
     scopes = []
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _,
         cursor,
         _connection_identity,

@@ -541,17 +541,20 @@ def post_signal_price_facts(
     base = _timeline_actual_qfq_ohlc(base_row)
     base_raw = _timeline_raw_ohlc(base_row)
     base_coord = (
-        base_row.get("qfq_coordinate_id")
-        or base_row.get("coordinate_id")
-        or (
-            f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{base_row.get('qfq_source_capture_id') or base_row.get('source_capture_id')}"
-            if base_row
-            and (
-                base_row.get("qfq_source_capture_id")
-                or base_row.get("source_capture_id")
+        (
+            base_row.get("qfq_coordinate_id")
+            or base_row.get("coordinate_id")
+            or (
+                f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{base_row.get('qfq_source_capture_id') or base_row.get('source_capture_id')}"
+                if (
+                    base_row.get("qfq_source_capture_id")
+                    or base_row.get("source_capture_id")
+                )
+                else None
             )
-            else None
         )
+        if base_row
+        else None
     )
     points = []
     for index, session in enumerate(sessions[1:], 1):
@@ -559,14 +562,19 @@ def post_signal_price_facts(
         ohlc = _timeline_actual_qfq_ohlc(row)
         raw_ohlc = _timeline_raw_ohlc(row)
         row_coord = (
-            row.get("qfq_coordinate_id")
-            or row.get("coordinate_id")
-            or (
-                f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{row.get('qfq_source_capture_id') or row.get('source_capture_id')}"
-                if row
-                and (row.get("qfq_source_capture_id") or row.get("source_capture_id"))
-                else None
+            (
+                row.get("qfq_coordinate_id")
+                or row.get("coordinate_id")
+                or (
+                    f"FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:{row.get('qfq_source_capture_id') or row.get('source_capture_id')}"
+                    if (
+                        row.get("qfq_source_capture_id") or row.get("source_capture_id")
+                    )
+                    else None
+                )
             )
+            if row
+            else None
         )
         comparison = {
             "quality": "UNKNOWN",

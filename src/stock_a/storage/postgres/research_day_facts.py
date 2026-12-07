@@ -1037,6 +1037,22 @@ def _persist_source_research_day_once(
             existing_scopes.append(d0_matches)
             expected_rows["source_d0_launch_day_facts"] = len(d0_rows)
             if not d0_matches:
+                if existing_d0:
+                    d0_sym_idx = _D0_COLUMNS.index("source_symbol")
+                    expected_d0_syms = {row[d0_sym_idx] for row in d0_rows}
+                    stale_d0_syms = sorted(
+                        {
+                            row[d0_sym_idx]
+                            for row in existing_d0
+                            if row[d0_sym_idx] not in expected_d0_syms
+                        }
+                    )
+                    if stale_d0_syms:
+                        cursor.execute(
+                            f"DELETE FROM source_d0_launch_day_facts WHERE {predicate} "
+                            "AND source_symbol = ANY(%s::text[])",
+                            params + (stale_d0_syms,),
+                        )
                 inserted["source_d0_launch_day_facts"] = _insert_rows(
                     cursor,
                     "source_d0_launch_day_facts",
@@ -1133,6 +1149,32 @@ def _persist_source_research_day_once(
             existing_scopes.append(d1_matches)
             expected_rows["source_d1_structure_day_facts"] = len(d1_rows)
             if not d1_matches:
+                if existing_d1:
+                    expected_d1_keys_pre = {
+                        (item.source_symbol, item.structure_type)
+                        for item in facts.d1_structure_facts
+                    }
+                    cursor.execute(
+                        "SELECT id, source_symbol, structure_type "
+                        f"FROM source_d1_structure_day_facts WHERE {d1_predicate}",
+                        d1_params,
+                    )
+                    stale_d1_ids = [
+                        row_id
+                        for row_id, sym, stype in cursor.fetchall()
+                        if (sym, stype) not in expected_d1_keys_pre
+                    ]
+                    if stale_d1_ids:
+                        cursor.execute(
+                            "DELETE FROM source_d1_material_anchor_day_facts "
+                            "WHERE d1_structure_id = ANY(%s::bigint[])",
+                            (stale_d1_ids,),
+                        )
+                        cursor.execute(
+                            "DELETE FROM source_d1_structure_day_facts "
+                            "WHERE id = ANY(%s::bigint[])",
+                            (stale_d1_ids,),
+                        )
                 inserted["source_d1_structure_day_facts"] = _insert_rows(
                     cursor,
                     "source_d1_structure_day_facts",

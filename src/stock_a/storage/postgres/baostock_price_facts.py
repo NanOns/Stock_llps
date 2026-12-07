@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
 from decimal import Decimal
+import json
 from typing import Any
 from uuid import UUID
 
@@ -134,6 +135,186 @@ _PRICE_COLUMNS = (
     "raw_is_st_quality",
     "raw_is_st_reason",
 )
+_PRICE_TEXT_ARRAY_COLUMNS = frozenset(
+    {
+        "returned_fields",
+        "raw_response_fields",
+        "qfq_response_fields",
+    }
+)
+_PRICE_COLUMN_PG_TYPES: dict[str, str] = {
+    "source_symbol": "text",
+    "market": "text",
+    "board": "text",
+    "session_date": "date",
+    "source_capture_id": "bigint",
+    "raw_source_capture_id": "bigint",
+    "qfq_source_capture_id": "bigint",
+    "raw_observed_started_at": "timestamptz",
+    "raw_observed_completed_at": "timestamptz",
+    "qfq_observed_started_at": "timestamptz",
+    "qfq_observed_completed_at": "timestamptz",
+    "bar_status": "text",
+    "bar_reason": "text",
+    "raw_open": "numeric",
+    "raw_high": "numeric",
+    "raw_low": "numeric",
+    "raw_close": "numeric",
+    "raw_open_quality": "text",
+    "raw_open_reason": "text",
+    "raw_high_quality": "text",
+    "raw_high_reason": "text",
+    "raw_low_quality": "text",
+    "raw_low_reason": "text",
+    "raw_close_quality": "text",
+    "raw_close_reason": "text",
+    "price_quality": "text",
+    "price_reason": "text",
+    "raw_amount": "numeric",
+    "raw_amount_quality": "text",
+    "raw_amount_reason": "text",
+    "amount_quality": "text",
+    "amount_reason": "text",
+    "amount_unit_status": "text",
+    "raw_volume": "bigint",
+    "raw_volume_quality": "text",
+    "raw_volume_reason": "text",
+    "volume_quality": "text",
+    "volume_reason": "text",
+    "volume_unit_status": "text",
+    "observed_started_at": "timestamptz",
+    "observed_completed_at": "timestamptz",
+    "source_clock_role": "text",
+    "source_available_at": "timestamptz",
+    "source_code": "text",
+    "returned_fields": "jsonb",
+    "unit_contract_version": "text",
+    "raw_preclose": "numeric",
+    "raw_preclose_quality": "text",
+    "raw_preclose_reason": "text",
+    "raw_response_session_date": "date",
+    "raw_response_source_code": "text",
+    "raw_adjustflag": "smallint",
+    "raw_response_fields": "jsonb",
+    "qfq_open": "numeric",
+    "qfq_high": "numeric",
+    "qfq_low": "numeric",
+    "qfq_close": "numeric",
+    "qfq_open_quality": "text",
+    "qfq_open_reason": "text",
+    "qfq_high_quality": "text",
+    "qfq_high_reason": "text",
+    "qfq_low_quality": "text",
+    "qfq_low_reason": "text",
+    "qfq_close_quality": "text",
+    "qfq_close_reason": "text",
+    "qfq_price_quality": "text",
+    "qfq_price_reason": "text",
+    "qfq_response_session_date": "date",
+    "qfq_response_source_code": "text",
+    "qfq_adjustflag": "smallint",
+    "qfq_response_fields": "jsonb",
+    "qfq_bar_status": "text",
+    "qfq_bar_reason": "text",
+    "qfq_preclose": "numeric",
+    "qfq_preclose_quality": "text",
+    "qfq_preclose_reason": "text",
+    "qfq_volume": "numeric",
+    "qfq_volume_quality": "text",
+    "qfq_volume_reason": "text",
+    "qfq_volume_unit_status": "text",
+    "qfq_amount": "numeric",
+    "qfq_amount_quality": "text",
+    "qfq_amount_reason": "text",
+    "qfq_amount_unit_status": "text",
+    "qfq_turn_value": "numeric",
+    "qfq_turn_quality": "text",
+    "qfq_turn_reason": "text",
+    "qfq_tradestatus_value": "text",
+    "qfq_tradestatus_quality": "text",
+    "qfq_tradestatus_reason": "text",
+    "qfq_is_st_value": "text",
+    "qfq_is_st_quality": "text",
+    "qfq_is_st_reason": "text",
+    "raw_turn_value": "numeric",
+    "raw_turn_quality": "text",
+    "raw_turn_reason": "text",
+    "raw_tradestatus_value": "text",
+    "raw_tradestatus_quality": "text",
+    "raw_tradestatus_reason": "text",
+    "raw_is_st_value": "text",
+    "raw_is_st_quality": "text",
+    "raw_is_st_reason": "text",
+}
+
+
+def _unnest_value_expr(column: str) -> str:
+    if column in _PRICE_TEXT_ARRAY_COLUMNS:
+        return (
+            f"CASE WHEN v.{column} IS NULL THEN NULL "
+            f"ELSE ARRAY(SELECT jsonb_array_elements_text(v.{column})) END"
+        )
+    return f"v.{column}"
+
+
+def _coerce_unnest_value(column: str, value: Any) -> Any:
+    """将单列批量 unnest 参数归一化为单一 Python 类型，避免 psycopg3 拒绝混合类型数组。"""
+    if value is None:
+        return None
+    if column in _PRICE_TEXT_ARRAY_COLUMNS:
+        return json.dumps(list(value), ensure_ascii=False)
+    pg_type = _PRICE_COLUMN_PG_TYPES[column]
+    if pg_type == "text":
+        return value if isinstance(value, str) else str(value)
+    if pg_type == "numeric":
+        if isinstance(value, bool):
+            raise BaoStockPriceFactsError(
+                "PRICE_NUMERIC_VALUE_INVALID",
+                f"价格数值列{column}不能为布尔值",
+            )
+        if isinstance(value, Decimal):
+            return value
+        if isinstance(value, int):
+            return Decimal(value)
+        return Decimal(str(value))
+    if pg_type in {"bigint", "smallint"}:
+        if isinstance(value, bool):
+            raise BaoStockPriceFactsError(
+                "PRICE_INT_VALUE_INVALID",
+                f"价格整数列{column}不能为布尔值",
+            )
+        return value if isinstance(value, int) else int(value)
+    if pg_type == "date":
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        if isinstance(value, str):
+            return date.fromisoformat(value)
+        raise BaoStockPriceFactsError(
+            "PRICE_DATE_VALUE_INVALID",
+            f"价格日期列{column}类型非法",
+        )
+    if pg_type == "timestamptz":
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, str):
+            return datetime.fromisoformat(value)
+        raise BaoStockPriceFactsError(
+            "PRICE_TIMESTAMP_VALUE_INVALID",
+            f"价格时间列{column}类型非法",
+        )
+    return value
+
+
+def _build_unnest_column_arrays(
+    rows: Sequence[Mapping[str, Any]], columns: Sequence[str]
+) -> tuple[list[Any], ...]:
+    return tuple(
+        [_coerce_unnest_value(name, row.get(name)) for row in rows] for name in columns
+    )
+
+
 _PRICE_TRACE_ONLY_COLUMNS = frozenset(
     {
         "source_capture_id",
@@ -249,6 +430,8 @@ _RAW_ACTIVITY_COLUMNS = (
     "raw_is_st_quality",
     "raw_is_st_reason",
 )
+
+
 _QUALITY_MAP = {
     "OBSERVED": "OBSERVED",
     "UNKNOWN": "UNKNOWN",
@@ -450,7 +633,7 @@ def begin_baostock_price_capture(
         )
     coordinates = (RAW_COORDINATE, QFQ_COORDINATE)
 
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=120000) as (
         _connection,
         cursor,
         _scope,
@@ -1202,7 +1385,7 @@ def _market_board(source_symbol: str) -> tuple[str, str]:
         return market, "BEIJING_BOARD"
     if market == "SH" and code.startswith(("688", "689")):
         return market, "STAR_BOARD"
-    if market == "SZ" and code.startswith(("300", "301")):
+    if market == "SZ" and code.startswith(("300", "301", "302")):
         return market, "GEM"
     return market, "MAIN_BOARD"
 
@@ -2251,7 +2434,7 @@ def persist_baostock_price_batch(
     if isinstance(records, (str, bytes)) or not isinstance(records, Sequence):
         raise BaoStockPriceFactsError("PRICE_RECORDS_INVALID", "价格批次必须为记录序列")
 
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=120000) as (
         _connection,
         cursor,
         _scope,
@@ -2479,37 +2662,53 @@ def persist_baostock_price_batch(
                 for name in _PRICE_COLUMNS
                 if name not in {"source_symbol", "session_date"}
             )
-            insert_sql = (
-                f"INSERT INTO stock.source_raw_daily ({','.join(_PRICE_COLUMNS)}) "
-                f"VALUES ({','.join(['%s'] * len(_PRICE_COLUMNS))}) "
-                "ON CONFLICT (source_symbol,session_date) DO UPDATE SET "
-                + ",".join(f"{name}=EXCLUDED.{name}" for name in update_columns)
-            )
-            update_sql = (
-                "UPDATE stock.source_raw_daily SET "
-                + ",".join(f"{name}=%s" for name in update_columns)
-                + " WHERE source_symbol=%s AND session_date=%s"
-            )
-            insert_params: list[tuple[Any, ...]] = []
-            update_params: list[tuple[Any, ...]] = []
+            insert_rows: list[Mapping[str, Any]] = []
+            update_rows: list[Mapping[str, Any]] = []
             for key, desired in desired_rows.items():
                 existing = existing_rows.get(key)
                 if existing is None:
-                    insert_params.append(
-                        tuple(desired[name] for name in _PRICE_COLUMNS)
-                    )
+                    insert_rows.append(desired)
                 elif any(
                     not _same_row_value(existing.get(name), desired.get(name))
                     for name in update_columns
                 ):
-                    update_params.append(
-                        tuple(desired[name] for name in update_columns)
-                        + (key[0], key[1])
-                    )
-            if insert_params:
-                cursor.executemany(insert_sql, insert_params)
-            if update_params:
-                cursor.executemany(update_sql, update_params)
+                    update_rows.append(desired)
+            if insert_rows:
+                unnest_placeholders = ",".join(
+                    f"%s::{_PRICE_COLUMN_PG_TYPES[name]}[]" for name in _PRICE_COLUMNS
+                )
+                select_exprs = ",".join(
+                    _unnest_value_expr(name) for name in _PRICE_COLUMNS
+                )
+                insert_sql = (
+                    f"INSERT INTO stock.source_raw_daily ({','.join(_PRICE_COLUMNS)}) "
+                    f"SELECT {select_exprs} "
+                    f"FROM unnest({unnest_placeholders}) AS v({','.join(_PRICE_COLUMNS)}) "
+                    "ON CONFLICT (source_symbol,session_date) DO UPDATE SET "
+                    + ",".join(f"{name}=EXCLUDED.{name}" for name in update_columns)
+                )
+                cursor.execute(
+                    insert_sql,
+                    _build_unnest_column_arrays(insert_rows, _PRICE_COLUMNS),
+                )
+            if update_rows:
+                update_all_columns = ("source_symbol", "session_date") + update_columns
+                unnest_placeholders = ",".join(
+                    f"%s::{_PRICE_COLUMN_PG_TYPES[name]}[]"
+                    for name in update_all_columns
+                )
+                set_exprs = ",".join(
+                    f"{name}={_unnest_value_expr(name)}" for name in update_columns
+                )
+                update_sql = (
+                    f"UPDATE stock.source_raw_daily AS t SET {set_exprs} "
+                    f"FROM unnest({unnest_placeholders}) AS v({','.join(update_all_columns)}) "
+                    "WHERE t.source_symbol=v.source_symbol AND t.session_date=v.session_date"
+                )
+                cursor.execute(
+                    update_sql,
+                    _build_unnest_column_arrays(update_rows, update_all_columns),
+                )
 
             cursor.execute(
                 f"""SELECT {",".join(_PRICE_COLUMNS)} FROM stock.source_raw_daily
@@ -3248,13 +3447,14 @@ def read_baostock_price_history_batch(
         raise BaoStockPriceFactsError(
             "PRICE_READ_CUTOFF_EXCEEDED", "批量历史会话超过截止日"
         )
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _scope,
     ):
         _require_price_field_quality_migration(cursor)
         _require_coordinate_capture_migration(cursor)
+        cursor.execute("SET LOCAL work_mem = '32MB'")
         if source_capture_id is not None:
             cursor.execute(
                 """SELECT requested_symbol_count
@@ -3983,13 +4183,14 @@ def read_baostock_price_history_bulk(
         + " AND d.session_date=ANY(%s::date[])"
     )
     all_chunks_complete = True
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _scope,
     ):
         _require_price_field_quality_migration(cursor)
         _require_coordinate_capture_migration(cursor)
+        cursor.execute("SET LOCAL work_mem = '32MB'")
         qfq_capture_meta: dict[int, tuple[Any, ...]] = {}
         valid_qfq_cap_ids: list[int] = []
         unit_contract_meta: dict[str, tuple[Any, ...]] = {}
@@ -4308,13 +4509,14 @@ def read_baostock_price_page(
         }
     capture_ids = {item["source_capture_id"] for item in versions}
     capture_id = next(iter(capture_ids)) if len(capture_ids) == 1 else None
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _scope,
     ):
         _require_price_field_quality_migration(cursor)
         _require_coordinate_capture_migration(cursor)
+        cursor.execute("SET LOCAL work_mem = '32MB'")
         where_market = "(%s='ALL' OR d.market=%s)"
         where_board = "(%s='ALL' OR d.board=%s)"
         status_column = (
@@ -4647,13 +4849,14 @@ def read_baostock_price_detail(
         type(source_capture_id) is not int or source_capture_id <= 0
     ):
         raise BaoStockPriceFactsError("CAPTURE_ID_INVALID", "来源捕获数字键无效")
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _scope,
     ):
         _require_price_field_quality_migration(cursor)
         _require_coordinate_capture_migration(cursor)
+        cursor.execute("SET LOCAL work_mem = '32MB'")
         cursor.execute(
             _PRICE_READ_SELECT
             + " AND d.source_symbol=%s AND d.session_date=%s"
@@ -4835,7 +5038,7 @@ def persist_baostock_basic_names(
             "source_capture_id": source_capture_id,
         }
 
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=120000) as (
         _connection,
         cursor,
         _scope,
@@ -5109,6 +5312,35 @@ def read_baostock_basic_names_for_capture(
     }
 
 
+import copy as _catalog_copy
+import threading as _catalog_threading
+
+_PRICE_CATALOG_CACHE_LOCK = _catalog_threading.Lock()
+_PRICE_CATALOG_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+def _read_price_catalog_cache_key(
+    cursor: Any,
+    *,
+    cutoff: date,
+) -> tuple[Any, ...]:
+    """用单次极速索引聚合生成全量价格目录的完整失效键（任意捕获/请求变更即刻失效）。"""
+    cursor.execute(
+        """SELECT
+               (SELECT count(*)::bigint FROM source_captures WHERE provider='BAOSTOCK'),
+               (SELECT coalesce(max(capture_id), 0)::bigint FROM source_captures WHERE provider='BAOSTOCK'),
+               (SELECT max(validated_at) FROM source_captures WHERE provider='BAOSTOCK'),
+               (SELECT coalesce(sum(requested_symbol_count), 0)::bigint FROM source_captures WHERE provider='BAOSTOCK'),
+               (SELECT count(*)::bigint FROM source_capture_requests),
+               (SELECT count(*) FILTER (WHERE request_status IN ('COMPLETED','NO_DATA'))::bigint FROM source_capture_requests),
+               (SELECT max(completed_through_session) FROM source_capture_requests),
+               (SELECT max(updated_at) FROM source_capture_requests),
+               (SELECT coalesce(sum(response_row_count), 0)::bigint FROM source_capture_requests)"""
+    )
+    row = cursor.fetchone() or ()
+    return (cutoff.isoformat(), *row)
+
+
 def read_baostock_price_catalog(
     config: Mapping[str, Any],
     *,
@@ -5127,6 +5359,41 @@ def read_baostock_price_catalog(
         type(source_capture_id) is not int or source_capture_id <= 0
     ):
         raise BaoStockPriceFactsError("CAPTURE_ID_INVALID", "来源捕获数字键无效")
+    if source_capture_id is None and target_session is None:
+        with _PRICE_CATALOG_CACHE_LOCK:
+            with source_raw._transaction(
+                config, write=False, statement_timeout_ms=15000
+            ) as (_conn_k, _cur_k, _scope_k):
+                cache_key = _read_price_catalog_cache_key(_cur_k, cutoff=cutoff)
+            cached = _PRICE_CATALOG_CACHE.get(cache_key)
+            if cached is not None:
+                return _catalog_copy.deepcopy(cached)
+            result = _read_baostock_price_catalog_uncached(
+                config,
+                cutoff=cutoff,
+                source_capture_id=None,
+                target_session=None,
+            )
+            if len(_PRICE_CATALOG_CACHE) >= 4:
+                _PRICE_CATALOG_CACHE.clear()
+            _PRICE_CATALOG_CACHE[cache_key] = result
+            return _catalog_copy.deepcopy(result)
+    return _read_baostock_price_catalog_uncached(
+        config,
+        cutoff=cutoff,
+        source_capture_id=source_capture_id,
+        target_session=target_session,
+    )
+
+
+def _read_baostock_price_catalog_uncached(
+    config: Mapping[str, Any],
+    *,
+    cutoff: date,
+    source_capture_id: int | None = None,
+    target_session: date | None = None,
+) -> dict[str, Any]:
+    """无缓存底层实现：按日期与坐标返回单一有效价格事实覆盖。"""
     raw_cond = (
         "d.raw_source_capture_id IS NOT NULL"
         if source_capture_id is None
@@ -5164,7 +5431,7 @@ def read_baostock_price_catalog(
         *cap_param,
     )
     req_params: tuple[Any, ...] = (cutoff, *cap_param)
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _scope,

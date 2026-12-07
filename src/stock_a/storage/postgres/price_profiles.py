@@ -719,6 +719,18 @@ def persist_profile_records(
     raise AssertionError("不可达的画像事务重试状态")
 
 
+def _effective_raw_denominator_predicate(alias: str) -> str:
+    """排除已退市/不在当日名录且确实无Bar(TARGET_MISSING)的溯源占位行，同时保留无名录合成测试与所有在市/有Bar行。"""
+    p = f"{alias}." if alias else ""
+    return (
+        f"NOT ({p}bar_status='TARGET_MISSING' AND {p}qfq_bar_status='TARGET_MISSING' "
+        f"AND EXISTS (SELECT 1 FROM stock.source_baostock_session_directory _dir0 "
+        f"WHERE _dir0.session_date={p}session_date) "
+        f"AND NOT EXISTS (SELECT 1 FROM stock.source_baostock_session_directory _dir1 "
+        f"WHERE _dir1.session_date={p}session_date AND _dir1.source_symbol={p}source_symbol))"
+    )
+
+
 def _persist_profile_records_once(
     config: Mapping[str, Any], records: Sequence[Mapping[str, Any]]
 ) -> dict[str, Any]:
@@ -750,10 +762,11 @@ def _persist_profile_records_once(
         _scope,
     ):
         cursor.execute(
-            """SELECT id, source_symbol, market, board, qfq_source_capture_id
-FROM source_raw_daily
-WHERE session_date=%s AND qfq_source_capture_id IS NOT NULL
-ORDER BY source_symbol""",
+            f"""SELECT r.id, r.source_symbol, r.market, r.board, r.qfq_source_capture_id
+FROM source_raw_daily r
+WHERE r.session_date=%s AND r.qfq_source_capture_id IS NOT NULL
+  AND {_effective_raw_denominator_predicate("r")}
+ORDER BY r.source_symbol""",
             (target_session,),
         )
         source_rows = cursor.fetchall()
@@ -876,9 +889,28 @@ def list_profile_snapshots(
         raise PriceProfilePgError(
             "PROFILE_SNAPSHOT_CUTOFF_REQUIRED", "画像目录必须绑定显式研究截止日期"
         )
-    with _transaction(config, write=False) as (_connection, cursor, _scope):
+    with _transaction(config, write=False, statement_timeout_ms=45000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
         cursor.execute(
-            """SELECT p.target_session,max(p.source_capture_id)::bigint,
+            f"""WITH prof_days AS MATERIALIZED (
+                   SELECT DISTINCT target_session AS session_date
+                   FROM stock.source_symbol_price_profiles
+                   WHERE target_session<=%s AND source_capture_id IS NOT NULL
+               ), raw_agg AS MATERIALIZED (
+                   SELECT r.session_date,
+                          count(*)::bigint AS qfq_row_count,
+                          count(DISTINCT r.source_symbol)::bigint AS qfq_symbol_count,
+                          count(*) FILTER (WHERE r.qfq_price_quality IS NOT NULL)::bigint AS qfq_quality_row_count
+                   FROM stock.source_raw_daily r
+                   JOIN prof_days pd ON pd.session_date=r.session_date
+                   WHERE r.qfq_source_capture_id IS NOT NULL
+                     AND {_effective_raw_denominator_predicate("r")}
+                   GROUP BY r.session_date
+               )
+               SELECT p.target_session,max(p.source_capture_id)::bigint,
                       p.history_window_start,p.history_window_end,
                       p.history_requested_session_count,count(*)::bigint AS profile_rows,
                       min(r.qfq_row_count) AS expected_rows,
@@ -895,15 +927,7 @@ def list_profile_snapshots(
                         )) AS complete,
                       p.history_calendar_id,p.history_calendar_revision,p.price_coordinate
                FROM stock.source_symbol_price_profiles p
-               LEFT JOIN (
-                   SELECT session_date,
-                          count(*)::bigint AS qfq_row_count,
-                          count(DISTINCT source_symbol)::bigint AS qfq_symbol_count,
-                          count(*) FILTER (WHERE qfq_price_quality IS NOT NULL)::bigint AS qfq_quality_row_count
-                   FROM stock.source_raw_daily
-                   WHERE qfq_source_capture_id IS NOT NULL
-                   GROUP BY session_date
-               ) r ON r.session_date=p.target_session
+               LEFT JOIN raw_agg r ON r.session_date=p.target_session
                WHERE p.target_session<=%s AND p.source_capture_id IS NOT NULL
                GROUP BY p.target_session,
                         p.history_window_start,p.history_window_end,
@@ -911,7 +935,7 @@ def list_profile_snapshots(
                         p.history_calendar_revision,p.price_coordinate
                ORDER BY p.target_session DESC
                LIMIT 2000""",
-            (max_target_session,),
+            (max_target_session, max_target_session),
         )
         snapshots = [
             {
@@ -969,7 +993,11 @@ def read_source_profile_observability(
     core_values += (
         ", ('core.price_damage',p.price_damage_quality,p.price_damage_reason)"
     )
-    with _transaction(config, write=False) as (_connection, cursor, _scope):
+    with _transaction(config, write=False, statement_timeout_ms=45000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
         cursor.execute(
             """SELECT count(*)::bigint,count(DISTINCT r.source_symbol)::bigint,
                       count(DISTINCT r.qfq_source_capture_id)::bigint,
@@ -983,7 +1011,9 @@ def read_source_profile_observability(
                JOIN stock.source_captures c ON c.capture_id=r.qfq_source_capture_id
                WHERE r.session_date=%s
                  AND c.provider='BAOSTOCK' AND c.range_end_session<=%s
-                 AND r.qfq_price_quality IS NOT NULL""",
+                 AND r.qfq_price_quality IS NOT NULL
+                 AND """
+            + _effective_raw_denominator_predicate("r"),
             (target_session, cutoff),
         )
         (
@@ -1221,11 +1251,12 @@ def read_source_profile_observability(
         profile_quality_rows: list[dict[str, Any]] = []
         if selected is not None:
             cursor.execute(
-                """WITH raw_symbols AS (
-                       SELECT source_symbol, id AS source_raw_id, qfq_source_capture_id
-                       FROM stock.source_raw_daily
-                       WHERE session_date=%s AND qfq_source_capture_id IS NOT NULL
-                         AND qfq_price_quality IS NOT NULL
+                f"""WITH raw_symbols AS (
+                       SELECT r.source_symbol, r.id AS source_raw_id, r.qfq_source_capture_id
+                       FROM stock.source_raw_daily r
+                       WHERE r.session_date=%s AND r.qfq_source_capture_id IS NOT NULL
+                         AND r.qfq_price_quality IS NOT NULL
+                         AND {_effective_raw_denominator_predicate("r")}
                    ), profile_symbols AS (
                        SELECT source_symbol, source_raw_id, source_capture_id
                        FROM stock.source_symbol_price_profiles
@@ -1395,13 +1426,16 @@ def _snapshot_for_session(
                     )) AS complete
            FROM stock.source_symbol_price_profiles p
            LEFT JOIN (
-               SELECT session_date,
+               SELECT r.session_date,
                       count(*)::bigint AS qfq_row_count,
-                      count(DISTINCT source_symbol)::bigint AS qfq_symbol_count,
-                      count(*) FILTER (WHERE qfq_price_quality IS NOT NULL)::bigint AS qfq_quality_row_count
-               FROM stock.source_raw_daily
-               WHERE qfq_source_capture_id IS NOT NULL
-               GROUP BY session_date
+                      count(DISTINCT r.source_symbol)::bigint AS qfq_symbol_count,
+                      count(*) FILTER (WHERE r.qfq_price_quality IS NOT NULL)::bigint AS qfq_quality_row_count
+               FROM stock.source_raw_daily r
+               WHERE r.qfq_source_capture_id IS NOT NULL
+                 AND """
+        + _effective_raw_denominator_predicate("r")
+        + """
+               GROUP BY r.session_date
            ) r ON r.session_date=p.target_session
            WHERE """
         + " AND ".join(predicates)
@@ -4995,7 +5029,9 @@ JOIN stock.source_captures c ON c.capture_id=r.qfq_source_capture_id
 WHERE r.session_date=%s
   AND c.provider='BAOSTOCK'
   AND c.range_end_session<=%s
-  AND r.qfq_price_quality IS NOT NULL""",
+  AND r.qfq_price_quality IS NOT NULL
+  AND """
+            + _effective_raw_denominator_predicate("r"),
             (
                 target_session,
                 max_target_session,
@@ -5147,11 +5183,12 @@ WHERE r.session_date=%s
                 "目标日期与来源包数字ID没有唯一且完整的QFQ/RAW双坐标捕获代码集合",
             )
         cursor.execute(
-            """WITH raw_syms AS (
-                   SELECT source_symbol, id AS source_raw_id, qfq_source_capture_id
-                   FROM source_raw_daily
-                   WHERE session_date=%s AND qfq_source_capture_id IS NOT NULL
-                     AND qfq_price_quality IS NOT NULL
+            f"""WITH raw_syms AS (
+                   SELECT r.source_symbol, r.id AS source_raw_id, r.qfq_source_capture_id
+                   FROM source_raw_daily r
+                   WHERE r.session_date=%s AND r.qfq_source_capture_id IS NOT NULL
+                     AND r.qfq_price_quality IS NOT NULL
+                     AND {_effective_raw_denominator_predicate("r")}
                ), prof_syms AS (
                    SELECT source_symbol, source_raw_id, source_capture_id
                    FROM source_symbol_price_profiles

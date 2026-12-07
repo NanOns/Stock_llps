@@ -61,7 +61,7 @@ def classify_baostock_board(
             return "INDEX"
         return "OTHER"
     if market == "SZ":
-        if digits.startswith("300") or digits.startswith("301"):
+        if digits.startswith(("300", "301", "302")):
             return "GEM"
         if (
             digits.startswith("000")

@@ -448,6 +448,7 @@ def _normalize_daily_response_rows(
 ) -> tuple[dict[date, BaoDailyObservation], str | None]:
     """共享缓存准入和实际消费的逐行合同与错误分类。"""
     observations: dict[date, BaoDailyObservation] = {}
+    skipped_unadjusted_in_qfq = 0
     for row in rows:
         if not isinstance(row, Mapping):
             return observations, "ROW_NOT_MAPPING"
@@ -461,8 +462,15 @@ def _normalize_daily_response_rows(
             or session not in sessions
             or session > cutoff
             or normalize_baostock_symbol(row.get("code")) != symbol
-            or row.get("adjustflag") != adjustflag
         ):
+            return observations, "ROW_OUTSIDE_OFFICIAL_WINDOW_OR_COORDINATE"
+        row_adj = row.get("adjustflag")
+        if row_adj != adjustflag:
+            # BaoStock 上游偶发在 adjustflag=2 响应中对个别日（如新股上市首日）漏算前复权并原样返回 adjustflag=3：
+            # 严禁混入未复权价，仅丢弃该异常行（由下游按 TARGET_MISSING 诚实记缺）；若整响应全为 3 则仍整股拒收。
+            if adjustflag == "2" and row_adj == "3":
+                skipped_unadjusted_in_qfq += 1
+                continue
             return observations, "ROW_OUTSIDE_OFFICIAL_WINDOW_OR_COORDINATE"
         if session in observations:
             return observations, "DUPLICATE_SYMBOL_SESSION"
@@ -475,6 +483,8 @@ def _normalize_daily_response_rows(
         if observation.session_date != session:
             return observations, "NORMALIZED_SESSION_MISMATCH"
         observations[session] = observation
+    if skipped_unadjusted_in_qfq > 0 and not observations:
+        return observations, "ROW_OUTSIDE_OFFICIAL_WINDOW_OR_COORDINATE"
     return observations, None
 
 

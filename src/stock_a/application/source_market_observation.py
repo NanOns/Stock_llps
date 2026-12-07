@@ -1617,6 +1617,8 @@ def prepare_d1_material_observation(
     include_impulse: bool = True,
     dynamic_ma_events_by_symbol: Mapping[str, Sequence[Any]] | None = None,
     prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    prefetched_rel_market_1: Mapping[date, Mapping[str, Any]] | None = None,
+    shared_compute_pool: Any = None,
 ) -> dict[str, Any]:
     """一次只读准备全池D1与成员事实，供同进程筛选分页复用。"""
     _target, sessions, calendar_revision = resolve_pg_history_window(
@@ -1641,6 +1643,8 @@ def prepare_d1_material_observation(
         include_impulse=include_impulse,
         dynamic_ma_events_by_symbol=dynamic_ma_events_by_symbol,
         prefetched_histories=prefetched_histories,
+        prefetched_rel_market_1=prefetched_rel_market_1,
+        shared_compute_pool=shared_compute_pool,
     )
     snapshots = [
         read_rotation_snapshot_members(config, snapshot_id=snapshot_id, board_kind=kind)

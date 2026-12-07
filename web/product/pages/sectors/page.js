@@ -253,7 +253,9 @@ export function mount(root, routeContext) {
         `${state.selectedDetailRow.board_kind}:${state.selectedDetailRow.board_id}`
         ? state.selectedDetailRow
         : null;
-    const displayRows = pinnedRow ? [pinnedRow, ...state.dirItems] : state.dirItems;
+    const displayRows = pinnedRow
+      ? [pinnedRow, ...state.dirItems]
+      : state.dirItems;
 
     renderDataTable(leftBody, {
       loading,
@@ -293,7 +295,7 @@ export function mount(root, routeContext) {
         },
         {
           key: "rs5",
-          label: "5日强度(RS5)",
+          label: "5日强度",
           numeric: true,
           sortable: true,
           render: (b) =>
@@ -301,14 +303,14 @@ export function mount(root, routeContext) {
         },
         {
           key: "dq5",
-          label: "动量变化(DQ5)",
+          label: "动量变化",
           numeric: true,
           sortable: true,
           render: (b) => formatPercentagePoint(b.dq5 ?? b.dq5_delta),
         },
         {
           key: "breadth",
-          label: "20日均线宽度",
+          label: "MA20宽度",
           numeric: true,
           sortable: true,
           render: (b) =>
@@ -531,11 +533,7 @@ export function mount(root, routeContext) {
       makeFactorRow(
         "1. 是否已处高位（RS20 位次 ≥ 80）",
         `当前 20 日强度同类位次：${rs20Val !== null ? formatRankScore(rs20Val) : "缺失"}（达到 80 即进入高位警戒区）`,
-        rs20Val === null
-          ? "数据缺失"
-          : rs20Val >= 80
-            ? "已处高位"
-            : "未达高位",
+        rs20Val === null ? "数据缺失" : rs20Val >= 80 ? "已处高位" : "未达高位",
         rs20Val === null
           ? "tag tag-warn"
           : rs20Val >= 80
@@ -609,7 +607,9 @@ export function mount(root, routeContext) {
 
     const extConcl = document.createElement("div");
     extConcl.className = "explain-conclusion";
-    const extraReason = b.reason_code ? `（补充原因：${reasonLabel(b.reason_code)}）` : "";
+    const extraReason = b.reason_code
+      ? `（补充原因：${reasonLabel(b.reason_code)}）`
+      : "";
     extConcl.textContent = `${sectorMaturityDescription(maturity)}${extraReason}`;
 
     const extFactors = document.createElement("div");
@@ -625,7 +625,9 @@ export function mount(root, routeContext) {
       makeFactorRow(
         "领涨集中度（是否只靠龙头硬撑）",
         concText,
-        statusLabel(b.concentration_status || (top3 !== null ? "AVAILABLE" : "UNKNOWN")),
+        statusLabel(
+          b.concentration_status || (top3 !== null ? "AVAILABLE" : "UNKNOWN"),
+        ),
         statusTagClass(b.concentration_status || ""),
       ),
     );

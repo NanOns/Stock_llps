@@ -148,7 +148,7 @@ def _transaction(
 ) -> Iterator[tuple[Any, Any, None]]:
     import psycopg
 
-    max_timeout_ms = 120000 if write else 30000
+    max_timeout_ms = 120000 if write else 90000
     if (
         type(statement_timeout_ms) is not int
         or not 1000 <= statement_timeout_ms <= max_timeout_ms

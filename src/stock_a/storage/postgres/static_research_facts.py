@@ -449,7 +449,7 @@ def persist_static_d0_reference_scenario(
         try:
             inserted = {}
             with source_raw._transaction(
-                config, write=True, statement_timeout_ms=30000
+                config, write=True, statement_timeout_ms=90000
             ) as (_, cursor, _connection_identity):
                 cursor.execute("SELECT to_regclass(%s) IS NOT NULL", (_D0_TABLE,))
                 if cursor.fetchone() != (True,):

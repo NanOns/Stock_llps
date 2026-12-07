@@ -8,10 +8,28 @@ from contextvars import ContextVar
 from datetime import date
 import hashlib
 import json
+import threading
 from typing import Any
 from uuid import UUID
 
 from . import business_reset, source_raw
+
+_RAW_DAILY_BUCKET_CACHE_LOCK = threading.Lock()
+_RAW_DAILY_BUCKET_CACHE: dict[
+    tuple[Any, ...], tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]
+] = {}
+_RAW_DAILY_CAPTURE_COUNTS_CACHE: dict[tuple[Any, ...], dict[tuple[int, date], int]] = {}
+
+
+def _read_raw_capture_cache_key(cursor: Any, cutoff: date) -> tuple[Any, ...]:
+    cursor.execute(
+        """SELECT (SELECT coalesce(max(capture_id), 0) FROM stock.source_captures),
+                  (SELECT count(*) FROM stock.source_captures),
+                  (SELECT max(updated_at) FROM stock.source_capture_requests),
+                  (SELECT count(*) FROM stock.source_capture_requests)"""
+    )
+    return (cutoff, cursor.fetchone())
+
 
 _WATERMARK_REQUEST_CACHE: ContextVar[dict[tuple[Any, ...], dict[str, Any]] | None] = (
     ContextVar("_WATERMARK_REQUEST_CACHE", default=None)
@@ -760,15 +778,21 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
         raise DataJobPgError(
             "DATA_JOB_CUTOFF_REQUIRED", "Raw覆盖核验必须绑定研究截止日"
         )
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _scope,
     ):
-        cursor.execute("SET LOCAL work_mem = '64MB'")
-        cursor.execute("SET LOCAL enable_mergejoin = off")
-        cursor.execute(
-            """SELECT d.session_date,
+        raw_cache_key = _read_raw_capture_cache_key(cursor, cutoff)
+        with _RAW_DAILY_BUCKET_CACHE_LOCK:
+            cached_buckets = _RAW_DAILY_BUCKET_CACHE.get(raw_cache_key)
+            if cached_buckets is not None:
+                daily_bucket_rows, request_span_rows = cached_buckets
+            else:
+                cursor.execute("SET LOCAL work_mem = '64MB'")
+                cursor.execute("SET LOCAL enable_mergejoin = off")
+                cursor.execute(
+                    """SELECT d.session_date,
                       CASE WHEN cr.capture_id IS NOT NULL
                            THEN d.raw_source_capture_id END AS raw_capture_id,
                       CASE WHEN cq.capture_id IS NOT NULL
@@ -873,11 +897,11 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
                 WHERE d.session_date<=%s
                   AND (cr.capture_id IS NOT NULL OR cq.capture_id IS NOT NULL)
                 GROUP BY 1,2,3""",
-            (cutoff, cutoff, cutoff, cutoff, cutoff),
-        )
-        daily_bucket_rows = cursor.fetchall()
-        cursor.execute(
-            """SELECT r.capture_id,r.adjustment_flag,r.source_code,
+                    (cutoff, cutoff, cutoff, cutoff, cutoff),
+                )
+                daily_bucket_rows = cursor.fetchall()
+                cursor.execute(
+                    """SELECT r.capture_id,r.adjustment_flag,r.source_code,
                       r.eligible_start_session,r.eligible_end_session
                  FROM stock.source_capture_requests r
                  JOIN stock.source_captures c ON c.capture_id=r.capture_id
@@ -893,9 +917,15 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
                       OR (r.adjustment_flag='2'
                           AND c.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[])
                   )""",
-            (cutoff, cutoff),
-        )
-        request_span_rows = cursor.fetchall()
+                    (cutoff, cutoff),
+                )
+                request_span_rows = cursor.fetchall()
+                if len(_RAW_DAILY_BUCKET_CACHE) >= 4:
+                    _RAW_DAILY_BUCKET_CACHE.clear()
+                _RAW_DAILY_BUCKET_CACHE[raw_cache_key] = (
+                    daily_bucket_rows,
+                    request_span_rows,
+                )
 
         bucket_map: dict[tuple[date, str], dict[str, Any]] = {}
         for (
@@ -1316,7 +1346,7 @@ def read_raw_symbols_by_session(
     if source_capture_id is not None:
         params.append(source_capture_id)
     params.append(cutoff)
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _scope,
@@ -1618,7 +1648,7 @@ def read_module_completion_watermarks(
     )
     if req_cache is not None and cache_key in req_cache:
         return req_cache[cache_key]
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _scope,
@@ -1671,27 +1701,43 @@ def read_module_completion_watermarks(
                WHERE table_schema='stock'"""
         )
         existing_tables = {str(r[0]) for r in cursor.fetchall()}
+        raw_counts_by_capture_session: dict[tuple[int, date], int] = {}
+        if "stock.source_raw_daily" in existing_tables:
+            raw_cap_key = _read_raw_capture_cache_key(cursor, cutoff)
+            with _RAW_DAILY_BUCKET_CACHE_LOCK:
+                cached_cap_counts = _RAW_DAILY_CAPTURE_COUNTS_CACHE.get(raw_cap_key)
+                if cached_cap_counts is not None:
+                    raw_counts_by_capture_session = dict(cached_cap_counts)
+                else:
+                    cursor.execute(
+                        """SELECT source_capture_id,session_date,count(*)::bigint
+                           FROM stock.source_raw_daily
+                           WHERE session_date<=%s
+                           GROUP BY source_capture_id,session_date""",
+                        (cutoff,),
+                    )
+                    raw_counts_by_capture_session = {
+                        (int(capture_id), session): int(count)
+                        for capture_id, session, count in cursor.fetchall()
+                        if capture_id is not None and session is not None
+                    }
+                    if len(_RAW_DAILY_CAPTURE_COUNTS_CACHE) >= 4:
+                        _RAW_DAILY_CAPTURE_COUNTS_CACHE.clear()
+                    _RAW_DAILY_CAPTURE_COUNTS_CACHE[raw_cap_key] = dict(
+                        raw_counts_by_capture_session
+                    )
         fact_counts_by_table_session: dict[str, dict[date, int]] = {}
+        if "stock.source_raw_daily" in existing_tables:
+            by_day_raw: dict[date, int] = {}
+            for (_cid, sess), cnt in raw_counts_by_capture_session.items():
+                by_day_raw[sess] = by_day_raw.get(sess, 0) + cnt
+            fact_counts_by_table_session["stock.source_raw_daily"] = by_day_raw
         for tbl, (sql, _has_param) in _FACT_DATE_COUNT_QUERIES.items():
-            if tbl not in existing_tables:
+            if tbl == "stock.source_raw_daily" or tbl not in existing_tables:
                 continue
             cursor.execute(sql, (cutoff,))
             fact_counts_by_table_session[tbl] = {
                 r[0]: int(r[1]) for r in cursor.fetchall() if r[0] is not None
-            }
-        raw_counts_by_capture_session: dict[tuple[int, date], int] = {}
-        if "stock.source_raw_daily" in existing_tables:
-            cursor.execute(
-                """SELECT source_capture_id,session_date,count(*)::bigint
-                   FROM stock.source_raw_daily
-                   WHERE session_date<=%s
-                   GROUP BY source_capture_id,session_date""",
-                (cutoff,),
-            )
-            raw_counts_by_capture_session = {
-                (int(capture_id), session): int(count)
-                for capture_id, session, count in cursor.fetchall()
-                if capture_id is not None and session is not None
             }
         cohort_counts_by_session_cutoff: dict[tuple[date, date], int] = {}
         if "stock.source_cohort_group_stats" in existing_tables:
@@ -6356,7 +6402,7 @@ def preview_derived_cleanup(
     """预览一个已登记派生模块的日期、行数与外键依赖。"""
     _spec, sessions = _cleanup_scope(module_code, target_sessions, cutoff)
     cohort_rules = _formal_cohort_cleanup_rules(module_code, formal_cohort_rule_ids)
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _scope,
@@ -9014,35 +9060,73 @@ def _formal_t0_forward_member_inputs_in_cursor(
     )
 
     cursor.execute(
-        """SELECT rule_id,entity_id,source_symbol,universe_status
+        """SELECT rule_id,entity_id,source_symbol,board_kind,is_st,
+                  universe_status,state
            FROM stock.formal_cohort_evaluations
            WHERE target_session=%s AND entity_type='STOCK'
              AND rule_id=ANY(%s::text[])
-           ORDER BY rule_id,source_symbol,entity_id""",
+           ORDER BY rule_id,entity_id""",
         (target_session, list(FORMAL_STOCK_RULES)),
     )
-    evaluation_rows = cursor.fetchall()
+    raw_eval_rows = cursor.fetchall()
+    evaluation_rows = [(row[0], row[1], row[2], row[5]) for row in raw_eval_rows]
     cursor.execute(
-        """SELECT e.rule_id,e.entity_id,e.source_symbol,e.board_kind,e.is_st,
-                  e.universe_status,e.state,s.safety_state,
-                  p.pos60_exact_numerator,p.pos60_exact_denominator,p.pos60_quality,
-                  p.liquidity_mean20_exact_numerator,
-                  p.liquidity_mean20_exact_denominator,p.liquidity_mean20_quality,
-                  c.rps20_exact,c.rps20_quality
-           FROM stock.formal_cohort_evaluations e
-           LEFT JOIN stock.source_pool_seed_day_facts s
-             ON s.target_session=e.target_session AND s.source_symbol=e.source_symbol
-            AND s.producer_version='SOURCE_POOL_SEED_CORE_PROFILE_R2'
-           LEFT JOIN stock.source_symbol_price_profiles p
-             ON p.target_session=e.target_session AND p.source_symbol=e.source_symbol
-           LEFT JOIN stock.source_cross_section_day_facts c
-             ON c.target_session=e.target_session AND c.source_symbol=e.source_symbol
-           WHERE e.target_session=%s AND e.entity_type='STOCK'
-             AND e.rule_id=ANY(%s::text[])
-           ORDER BY e.rule_id,e.entity_id""",
-        (target_session, list(FORMAL_STOCK_RULES)),
+        """SELECT source_symbol,safety_state
+           FROM stock.source_pool_seed_day_facts
+           WHERE target_session=%s
+             AND producer_version='SOURCE_POOL_SEED_CORE_PROFILE_R2'""",
+        (target_session,),
     )
-    m5_evaluation_rows = cursor.fetchall()
+    seed_by_symbol = {str(r[0]): r[1] for r in cursor.fetchall()}
+    cursor.execute(
+        """SELECT source_symbol,pos60_exact_numerator,pos60_exact_denominator,
+                  pos60_quality,liquidity_mean20_exact_numerator,
+                  liquidity_mean20_exact_denominator,liquidity_mean20_quality
+           FROM stock.source_symbol_price_profiles
+           WHERE target_session=%s""",
+        (target_session,),
+    )
+    prof_by_symbol = {str(r[0]): r[1:] for r in cursor.fetchall()}
+    cursor.execute(
+        """SELECT source_symbol,rps20_exact,rps20_quality
+           FROM stock.source_cross_section_day_facts
+           WHERE target_session=%s""",
+        (target_session,),
+    )
+    cs_by_symbol = {str(r[0]): r[1:] for r in cursor.fetchall()}
+    m5_evaluation_rows = []
+    for (
+        rule_id,
+        entity_id,
+        source_symbol,
+        board_kind,
+        is_st,
+        universe_status,
+        state,
+    ) in raw_eval_rows:
+        sym = str(source_symbol) if source_symbol is not None else ""
+        prof = prof_by_symbol.get(sym, (None, None, None, None, None, None))
+        cs = cs_by_symbol.get(sym, (None, None))
+        m5_evaluation_rows.append(
+            (
+                rule_id,
+                entity_id,
+                source_symbol,
+                board_kind,
+                is_st,
+                universe_status,
+                state,
+                seed_by_symbol.get(sym),
+                prof[0],
+                prof[1],
+                prof[2],
+                prof[3],
+                prof[4],
+                prof[5],
+                cs[0],
+                cs[1],
+            )
+        )
     entity_ids_by_symbol: dict[str, set[str]] = {}
     universe_status_by_symbol: dict[str, set[str]] = {}
     symbols_by_rule: dict[str, set[str]] = {}
@@ -9831,7 +9915,7 @@ def read_formal_maturation_work_scope(
             for horizon in horizons
         }
 
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _identity,
@@ -10113,10 +10197,65 @@ def read_formal_maturation_work_scope(
             _formal_cohort_output_status_in_cursor,
         )
 
+        cursor.execute(
+            """SELECT session_date, source_symbol
+               FROM stock.source_baostock_session_directory
+               WHERE session_date=ANY(%s::date[])
+                 AND trade_status='SUSPENDED'""",
+            (t0_array,),
+        )
+        suspended_symbols_by_t0: dict[date, set[str]] = {}
+        for s_date, s_sym in cursor.fetchall():
+            suspended_symbols_by_t0.setdefault(s_date, set()).add(str(s_sym))
+
         by_session: dict[str, dict[str, Any]] = {}
         benchmark_work: list[date] = []
         structure_work: list[date] = []
-        for t0 in t0_list:
+        prefetched_non_pit_oracle: dict[date, dict[str, Any]] = {}
+        prefetch_chunk_size = 4
+
+        def _prefetch_non_pit_chunk(chunk_days: Sequence[date]) -> None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            need_days = [
+                day
+                for day in chunk_days
+                if any(
+                    row[1] in mature_kinds and row[3] == "STOCK"
+                    for row in observations_by_t0.get(day, ())
+                )
+            ]
+            if len(need_days) <= 1:
+                return
+
+            def _fetch_one(day: date) -> tuple[date, dict[str, Any]]:
+                with source_raw._transaction(
+                    config, write=False, statement_timeout_ms=60000
+                ) as (_w_conn, w_cur, _w_id):
+                    return (
+                        day,
+                        _formal_t0_forward_member_inputs_in_cursor(
+                            w_cur,
+                            target_session=day,
+                            cutoff=cutoff,
+                            enforce_pit_clock=False,
+                            tdx_only_fast_path=False,
+                        ),
+                    )
+
+            with ThreadPoolExecutor(
+                max_workers=min(prefetch_chunk_size, len(need_days))
+            ) as pool:
+                for day_res, oracle_res in pool.map(_fetch_one, need_days):
+                    prefetched_non_pit_oracle[day_res] = oracle_res
+
+        for t0_idx, t0 in enumerate(t0_list):
+            if (
+                len(t0_list) >= prefetch_chunk_size
+                and t0_idx % prefetch_chunk_size == 0
+            ):
+                prefetched_non_pit_oracle.clear()
+                _prefetch_non_pit_chunk(t0_list[t0_idx : t0_idx + prefetch_chunk_size])
             t0_observations = observations_by_t0.get(t0, ())
             all_observation_ids = {
                 row[0] for row in t0_observations if row[1] in mature_kinds
@@ -10197,13 +10336,21 @@ def read_formal_maturation_work_scope(
                     except (TypeError, ValueError, ZeroDivisionError):
                         return None
 
+                _valid_members_cache: dict[
+                    tuple[str, int, tuple[Fraction, ...]], bool
+                ] = {}
+
                 def _frozen_members_structurally_valid(
                     kind: str,
                     members_map: Mapping[str, tuple[Any, ...]],
                     *,
                     cov_ratios: Sequence[Fraction] = (),
                 ) -> bool:
-                    return is_valid_frozen_benchmark_members(
+                    cache_k = (kind, id(members_map), tuple(cov_ratios))
+                    cached = _valid_members_cache.get(cache_k)
+                    if cached is not None:
+                        return cached
+                    valid = is_valid_frozen_benchmark_members(
                         kind,
                         entity_ids=list(members_map.keys()),
                         weights=[
@@ -10212,6 +10359,8 @@ def read_formal_maturation_work_scope(
                         ],
                         coverage_ratios=cov_ratios,
                     )
+                    _valid_members_cache[cache_k] = valid
+                    return valid
 
                 def _frozen_controls_structurally_valid(
                     rows: Sequence[tuple[Any, ...]],
@@ -10332,6 +10481,10 @@ def read_formal_maturation_work_scope(
                     cached = member_oracle_by_pit.get(pit_flag)
                     if cached is not None and (cached[0] or not need_full):
                         return cached[1]
+                    if not pit_flag and t0 in prefetched_non_pit_oracle:
+                        oracle = prefetched_non_pit_oracle.pop(t0)
+                        member_oracle_by_pit[pit_flag] = (True, oracle)
+                        return oracle
                     oracle = _formal_t0_forward_member_inputs_in_cursor(
                         cursor,
                         target_session=t0,
@@ -11082,8 +11235,14 @@ def read_formal_maturation_work_scope(
                             benchmark_incomplete.append(
                                 "BENCHMARK_FIXED_MEMBER_KEYSET_INCOMPLETE"
                             )
+                        t0_suspended = suspended_symbols_by_t0.get(t0, ())
+                        active_p0_quals = [
+                            m[3]
+                            for m in actual_members.values()
+                            if str(m[0]) not in t0_suspended
+                        ]
                         if not frozen_benchmark_members_have_complete_p0(
-                            [m[3] for m in actual_members.values()]
+                            active_p0_quals
                         ):
                             benchmark_incomplete.append(
                                 "BENCHMARK_FROZEN_MEMBER_T0_PRICE_INCOMPLETE"
@@ -11992,7 +12151,7 @@ def read_formal_focus_expected_keys(
     rule_identity: str,
 ) -> dict[str, Any]:
     """在单一只读快照中重建并核对指定Focus日期的episode短键集合。"""
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _scope,
@@ -12043,7 +12202,7 @@ def read_formal_cohort_evaluation_keys(
             "Cohort评价键核验须绑定截止内目标日及唯一注册规则切片",
         )
     rules = tuple(sorted(rule_ids))
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _scope,
@@ -12447,7 +12606,7 @@ def read_formal_cohort_event_subrow_keys(
     }
     scenario = stock_rule_to_scenario.get(rule_id)
 
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
         _scope,
@@ -13306,7 +13465,9 @@ def read_business_table_count(
             "DATA_JOB_READBACK_KEY_REQUIRED", "板块读回缺少行业/GN快照键"
         )
     if isinstance(cursor_or_conn, Mapping):
-        with source_raw._transaction(cursor_or_conn, write=False) as (
+        with source_raw._transaction(
+            cursor_or_conn, write=False, statement_timeout_ms=45000
+        ) as (
             _connection,
             cursor,
             _scope,
@@ -13572,7 +13733,10 @@ def create_or_resume_job(
                    WHERE job_id=%s""",
                 (existing_id,),
             )
-            if job["operation"] == "RECOMPUTE":
+            if job["operation"] == "RECOMPUTE" and existing_status in {
+                "COMPLETED",
+                "NO_CHANGE",
+            }:
                 cursor.execute(
                     """UPDATE stock.data_job_progress
                        SET status='NOT_STARTED',planned_units=1,completed_units=0,
@@ -13596,12 +13760,12 @@ def create_or_resume_job(
                            profile_history_session_count=NULL,d1_history_session_count=NULL,
                            calendar_revision=NULL,industry_snapshot_id=NULL,concept_snapshot_id=NULL,
                            quality_status=NULL,error_code=NULL,error_message=NULL,
-                           verified_at=NULL,updated_at=clock_timestamp(),completed_at=NULL
+                           started_at=NULL,verified_at=NULL,updated_at=clock_timestamp(),completed_at=NULL
                        WHERE job_id=%s
                          AND status IN ('FAILED','INTERRUPTED','BLOCKED','INCOMPLETE')""",
                     (existing_id,),
                 )
-                if incomplete_unit_keys:
+                if incomplete_unit_keys and job["operation"] != "RECOMPUTE":
                     for stage_code, sess, biz_table in sorted(incomplete_unit_keys):
                         cursor.execute(
                             """UPDATE stock.data_job_progress
@@ -13875,7 +14039,10 @@ def mark_progress_running(
                    concept_snapshot_id=coalesce(%s,concept_snapshot_id),
                    deleted_rows=CASE WHEN coalesce(deleted_rows,0)>0 THEN deleted_rows ELSE 0 END
                WHERE job_id=%s AND stage_code=%s AND target_session=%s AND business_table=%s
-                 AND status IN ('NOT_STARTED','FAILED','INTERRUPTED','INCOMPLETE','CLEARED')""",
+                 AND (
+                     status IN ('NOT_STARTED','FAILED','INTERRUPTED','INCOMPLETE','CLEARED')
+                     OR (status='NO_CHANGE' AND verified_at IS NULL)
+                 )""",
             (
                 source_capture_id,
                 profile_revision,
@@ -13952,7 +14119,10 @@ def mark_progress_running_batch(
                        deleted_rows=CASE WHEN coalesce(deleted_rows,0)>0 THEN deleted_rows ELSE 0 END
                    WHERE job_id=%s AND stage_code=%s AND target_session=%s
                      AND business_table=%s
-                     AND status IN ('NOT_STARTED','FAILED','INTERRUPTED','INCOMPLETE','CLEARED')""",
+                     AND (
+                         status IN ('NOT_STARTED','FAILED','INTERRUPTED','INCOMPLETE','CLEARED')
+                         OR (status='NO_CHANGE' AND verified_at IS NULL)
+                     )""",
                 (
                     *key_vals,
                     job_id,
@@ -15306,7 +15476,32 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 cursor.rowcount,
             )
             cursor.execute(
-                """DELETE FROM stock.source_rule_evaluations r
+                """WITH protected AS (
+                       SELECT rule_fact_id AS id
+                       FROM stock.source_research_enrollments
+                       WHERE rule_fact_id IS NOT NULL
+                       UNION
+                       SELECT previous_rule_fact_id AS id
+                       FROM stock.source_research_enrollments
+                       WHERE previous_rule_fact_id IS NOT NULL
+                       UNION
+                       SELECT rule_fact_id AS id
+                       FROM stock.source_t0_early_observation_facts
+                       WHERE rule_fact_id IS NOT NULL
+                       UNION
+                       SELECT anchor_rule_fact_id AS id
+                       FROM stock.source_research_observation_segment_days
+                       WHERE anchor_rule_fact_id IS NOT NULL
+                       UNION
+                       SELECT evidence_rule_fact_id AS id
+                       FROM stock.source_research_observation_segment_days
+                       WHERE evidence_rule_fact_id IS NOT NULL
+                       UNION
+                       SELECT rule_fact_id AS id
+                       FROM stock.source_rps_pulse_t0_change_facts
+                       WHERE rule_fact_id IS NOT NULL
+                   )
+                   DELETE FROM stock.source_rule_evaluations r
                    WHERE r.target_session = ANY(%s::date[])
                      AND (
                          r.target_session = ANY(%s::date[])
@@ -15314,20 +15509,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                          OR r.source_symbol = ANY(%s::text[])
                      )
                      AND NOT EXISTS (
-                         SELECT 1 FROM stock.source_research_enrollments e
-                         WHERE e.rule_fact_id = r.id OR e.previous_rule_fact_id = r.id
-                     )
-                     AND NOT EXISTS (
-                         SELECT 1 FROM stock.source_t0_early_observation_facts t
-                         WHERE t.rule_fact_id = r.id
-                     )
-                     AND NOT EXISTS (
-                         SELECT 1 FROM stock.source_research_observation_segment_days o
-                         WHERE o.anchor_rule_fact_id = r.id OR o.evidence_rule_fact_id = r.id
-                     )
-                     AND NOT EXISTS (
-                         SELECT 1 FROM stock.source_rps_pulse_t0_change_facts c
-                         WHERE c.rule_fact_id = r.id
+                         SELECT 1 FROM protected p WHERE p.id = r.id
                      )""",
                 (d0_list, cs_list, symbol_list or None, symbol_list or None),
             )
@@ -15470,95 +15652,96 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
 
         if d0_list:
             cursor.execute(
-                """DELETE FROM stock.source_t0_early_observation_facts t
-                   WHERE t.d0_fact_id IN (
-                       SELECT d.id FROM stock.source_d0_launch_day_facts d
+                """WITH RECURSIVE seed_enrollments AS (
+                       SELECT e.id
+                       FROM stock.source_research_enrollments e
+                       JOIN stock.source_d0_launch_day_facts d
+                         ON (e.d0_fact_id = d.id OR e.adjacent_d0_fact_id = d.id)
                        WHERE d.target_session = ANY(%s::date[])
+                         AND (%s::date IS NULL OR d.target_session >= %s)
                          AND (
                              d.target_session = ANY(%s::date[])
                              OR %s::text[] IS NULL
                              OR d.source_symbol = ANY(%s::text[])
                          )
+                       UNION
+                       SELECT child.id
+                       FROM stock.source_research_enrollments child
+                       JOIN seed_enrollments parent
+                         ON child.parent_enrollment_id = parent.id
                    )
-                   OR t.seed_fact_id IN (
-                       SELECT s.id FROM stock.source_pool_seed_day_facts s
-                       WHERE s.target_session = ANY(%s::date[])
-                         AND (
-                             s.target_session = ANY(%s::date[])
-                             OR %s::text[] IS NULL
-                             OR s.source_symbol = ANY(%s::text[])
-                         )
-                   )
-                   OR t.enrollment_id IN (
-                       SELECT e.id FROM stock.source_research_enrollments e
-                       JOIN stock.source_d0_launch_day_facts d
-                         ON (e.d0_fact_id = d.id OR e.adjacent_d0_fact_id = d.id)
-                       WHERE d.target_session = ANY(%s::date[])
+                   SELECT id FROM seed_enrollments""",
+                (
+                    d0_list,
+                    preserve_cutoff,
+                    preserve_cutoff,
+                    cs_list,
+                    symbol_list or None,
+                    symbol_list or None,
+                ),
+            )
+            enrollment_ids = [int(row[0]) for row in cursor.fetchall()]
+            if enrollment_ids:
+                cursor.execute(
+                    """DELETE FROM stock.source_rps_pulse_t0_change_facts
+                       WHERE enrollment_id = ANY(%s::bigint[])""",
+                    (enrollment_ids,),
+                )
+                _mark(
+                    "stock.source_rps_pulse_t0_change_facts",
+                    d0_focus_sessions,
+                    cursor.rowcount,
+                )
+                cursor.execute(
+                    """DELETE FROM stock.source_research_observation_segment_days
+                       WHERE source_enrollment_id = ANY(%s::bigint[])
+                          OR parent_enrollment_id = ANY(%s::bigint[])
+                          OR linked_enrollment_id = ANY(%s::bigint[])""",
+                    (enrollment_ids, enrollment_ids, enrollment_ids),
+                )
+                _mark(
+                    "stock.source_research_observation_segment_days",
+                    d0_focus_sessions,
+                    cursor.rowcount,
+                )
+                cursor.execute(
+                    """DELETE FROM stock.source_t0_early_observation_facts
+                       WHERE enrollment_id = ANY(%s::bigint[])""",
+                    (enrollment_ids,),
+                )
+                _mark(
+                    "stock.source_t0_early_observation_facts",
+                    d0_focus_sessions,
+                    cursor.rowcount,
+                )
+                cursor.execute(
+                    """DELETE FROM stock.source_research_enrollments
+                       WHERE id = ANY(%s::bigint[])""",
+                    (enrollment_ids,),
+                )
+                _mark(
+                    "stock.source_research_enrollments",
+                    d0_focus_sessions,
+                    cursor.rowcount,
+                )
+            cursor.execute(
+                """DELETE FROM stock.source_t0_early_observation_facts t
+                   WHERE EXISTS (
+                       SELECT 1 FROM stock.source_d0_launch_day_facts d
+                       WHERE d.id = t.d0_fact_id
+                         AND d.target_session = ANY(%s::date[])
                          AND (
                              d.target_session = ANY(%s::date[])
                              OR %s::text[] IS NULL
                              OR d.source_symbol = ANY(%s::text[])
                          )
                    )""",
-                (
-                    d0_list,
-                    cs_list,
-                    symbol_list or None,
-                    symbol_list or None,
-                    d0_list,
-                    cs_list,
-                    symbol_list or None,
-                    symbol_list or None,
-                    d0_list,
-                    cs_list,
-                    symbol_list or None,
-                    symbol_list or None,
-                ),
+                (d0_list, cs_list, symbol_list or None, symbol_list or None),
             )
             _mark(
                 "stock.source_t0_early_observation_facts",
                 d0_focus_sessions,
                 cursor.rowcount,
-            )
-            cursor.execute(
-                """DELETE FROM stock.source_research_enrollments e
-                   WHERE e.d0_fact_id IN (
-                       SELECT d.id FROM stock.source_d0_launch_day_facts d
-                       WHERE d.target_session = ANY(%s::date[])
-                         AND (%s::date IS NULL OR d.target_session >= %s)
-                         AND (
-                             d.target_session = ANY(%s::date[])
-                             OR %s::text[] IS NULL
-                             OR d.source_symbol = ANY(%s::text[])
-                         )
-                   )
-                   OR e.adjacent_d0_fact_id IN (
-                       SELECT d.id FROM stock.source_d0_launch_day_facts d
-                       WHERE d.target_session = ANY(%s::date[])
-                         AND (%s::date IS NULL OR d.target_session >= %s)
-                         AND (
-                             d.target_session = ANY(%s::date[])
-                             OR %s::text[] IS NULL
-                             OR d.source_symbol = ANY(%s::text[])
-                         )
-                   )""",
-                (
-                    d0_list,
-                    preserve_cutoff,
-                    preserve_cutoff,
-                    cs_list,
-                    symbol_list or None,
-                    symbol_list or None,
-                    d0_list,
-                    preserve_cutoff,
-                    preserve_cutoff,
-                    cs_list,
-                    symbol_list or None,
-                    symbol_list or None,
-                ),
-            )
-            _mark(
-                "stock.source_research_enrollments", d0_focus_sessions, cursor.rowcount
             )
             cursor.execute(
                 """DELETE FROM stock.source_d0_launch_day_facts d

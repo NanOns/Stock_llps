@@ -248,9 +248,18 @@ def _quality_reasons(
             "t0_session"
         ) or anchor.get("available_from_session") > observation.get("t0_session"):
             reasons.append("LINKED_D1_ANCHOR_NOT_AVAILABLE_AT_T0")
-        elif anchor.get("source_event_id") is not None and anchor.get(
-            "source_event_id"
-        ) != observation.get("event_id"):
+        elif (
+            anchor.get("source_event_id") is not None
+            and anchor.get("source_event_id") != observation.get("event_id")
+            and not (
+                "'TREND_CONTINUE'" in str(observation.get("event_id") or "")
+                and (
+                    episode is None
+                    or episode.get("linked_anchor_id")
+                    == observation.get("linked_anchor_id")
+                )
+            )
+        ):
             reasons.append("LINKED_D1_ANCHOR_SOURCE_EVENT_MISMATCH")
     return list(dict.fromkeys(reasons))
 
@@ -684,6 +693,37 @@ def produce_formal_structure_first_events_for_t0(
             for reason in base_reasons
             if reason != "T0_FAILURE_LINE_QUALITY_UNKNOWN"
         ]
+        all_d2_days_complete = all(
+            bool((facts["d2_day_completion"].get(day) or {}).get("is_complete"))
+            for day in observation_sessions
+        )
+        if (
+            observation_episode_id is None
+            and episode is None
+            and all_d2_days_complete
+            and set(fatal_base_reasons) == {"ORIGINAL_EPISODE_NOT_PROVEN"}
+        ):
+            honest_reasons = list(dict.fromkeys(base_reasons))
+            for horizon, _ in due_horizons:
+                rows_to_write.append(
+                    (
+                        observation_id,
+                        t0_session,
+                        observation["entity_id"],
+                        None,
+                        horizon,
+                        "UNKNOWN",
+                        None,
+                        "UNKNOWN",
+                        None,
+                        None,
+                        None,
+                        None,
+                        [],
+                        honest_reasons,
+                    )
+                )
+            continue
         if fatal_base_reasons:
             for horizon, _ in due_horizons:
                 key = (observation_id, horizon)
@@ -702,6 +742,7 @@ def produce_formal_structure_first_events_for_t0(
         day_map: dict[date, dict[str, Any]] = {}
         verified_events_by_session: dict[date, list[str]] = {}
         missing_fact_sessions: set[date] = set()
+        prior_terminal_exit_observed = False
         for day in observation_sessions:
             state = (
                 d2_by_key.get(
@@ -745,6 +786,7 @@ def produce_formal_structure_first_events_for_t0(
                 ):
                     exit_events = _verified_exit_events(state)
                     if exit_events:
+                        prior_terminal_exit_observed = True
                         verified_events_by_session[day] = exit_events
                 if (
                     state_identity_ok
@@ -759,6 +801,14 @@ def produce_formal_structure_first_events_for_t0(
                     )
                 else:
                     day_reasons.append("D2_STATE_QUALITY_OR_STATUS_UNKNOWN")
+            elif (
+                episode is not None
+                and prior_terminal_exit_observed
+                and d2_completion is not None
+                and d2_completion.get("is_complete")
+            ):
+                # 该 episode 已在观测窗前序会话正式终态退出，D2 当日已完成且自然不再产生日状态行。
+                pass
             else:
                 day_reasons.append("D2_ORIGINAL_EPISODE_DAY_NOT_COMPUTED")
                 missing_fact_sessions.add(day)
@@ -793,7 +843,8 @@ def produce_formal_structure_first_events_for_t0(
                 )
                 if anchor_state is None:
                     day_reasons.append("LINKED_D1_ANCHOR_DAY_NOT_COMPUTED")
-                    missing_fact_sessions.add(day)
+                    if d2_completion is None or not d2_completion.get("is_complete"):
+                        missing_fact_sessions.add(day)
                 else:
                     anchor_ok, anchor_events = _anchor_state_events(anchor_state)
                     if not anchor_ok:

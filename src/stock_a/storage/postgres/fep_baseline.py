@@ -186,7 +186,7 @@ def read_fep_source_contexts(
     ):
         raise ValueError("FEP来源读取的截止、来源捕获、规则或期限无效")
 
-    with _transaction(config, write=False, statement_timeout_ms=30000) as (
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -668,7 +668,7 @@ def persist_fep_baseline_rows(
         }
     )
 
-    with _transaction(config, write=True, statement_timeout_ms=30000) as (
+    with _transaction(config, write=True, statement_timeout_ms=90000) as (
         _,
         cursor,
         _,
@@ -1595,7 +1595,7 @@ def read_fep_baseline(
     _, _, _, cal_sessions = _load_calendar(research_cutoff)
     cal_idx_map = {s: idx for idx, s in enumerate(cal_sessions)}
 
-    with _transaction(config, write=False, statement_timeout_ms=15000) as (
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -2051,7 +2051,7 @@ def inspect_fep_baseline_scope_completeness(
         )
     }
 
-    with _transaction(config, write=False, statement_timeout_ms=15000) as (
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,

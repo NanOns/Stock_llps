@@ -111,6 +111,10 @@ def persist_source_t1_forward_from_saved(
     horizon: int = 1,
     history_session_count: int | None = None,
     profile_revision: str | None = None,
+    _prefetched_source: Mapping[str, Any] | None = None,
+    _prefetched_seed_scope: Mapping[str, Any] | None = None,
+    _prefetched_rows_by_symbol: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    _prefetched_session_versions: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """复用已存Raw、Seed和价格路径算法，生产指定期限（默认T+1）typed范围。"""
     if (
@@ -208,12 +212,16 @@ def persist_source_t1_forward_from_saved(
             "T0与T+1跨年度官方日历修订不兼容",
         )
 
-    source = read_source_version_context(
-        config,
-        target_session=target_session,
-        research_cutoff=research_cutoff,
-        source_capture_id=None,
-        price_coordinate="FORWARD_ADJUSTED",
+    source = (
+        _prefetched_source
+        if _prefetched_source is not None
+        else read_source_version_context(
+            config,
+            target_session=target_session,
+            research_cutoff=research_cutoff,
+            source_capture_id=None,
+            price_coordinate="FORWARD_ADJUSTED",
+        )
     )
     endpoint_source = read_source_version_context(
         config,
@@ -235,13 +243,17 @@ def persist_source_t1_forward_from_saved(
                 f"{label}BaoStock QFQ坐标或NON_PIT身份不符合后验生产范围",
             )
 
-    seed_scope = read_source_pool_seed_forward_scope(
-        config,
-        target_session=target_session,
-        source_capture_id=source_capture_id,
-        expected_source_count=source.get("research_expected_row_count"),
-        profile_revision=profile_revision,
-        history_session_count=history_session_count,
+    seed_scope = (
+        _prefetched_seed_scope
+        if _prefetched_seed_scope is not None
+        else read_source_pool_seed_forward_scope(
+            config,
+            target_session=target_session,
+            source_capture_id=source_capture_id,
+            expected_source_count=source.get("research_expected_row_count"),
+            profile_revision=profile_revision,
+            history_session_count=history_session_count,
+        )
     )
     if seed_scope["calendar_revision"] != target_calendar["revision"]:
         raise SourceResearchDayError(
@@ -252,73 +264,94 @@ def persist_source_t1_forward_from_saved(
     sessions = tuple(
         cutoff_calendar_sessions[target_index : target_index + horizon + 1]
     )
-    rows_by_symbol: dict[str, list[Mapping[str, Any]]] = {
-        symbol: [] for symbol in symbols
-    }
-    session_versions: dict[str, dict[str, Any]] = {
-        day.isoformat(): {
-            "status": "CLOSED",
-            "row_count": 0,
-            "expected_row_count": 0,
-            "completed_request_count": 0,
+    if (
+        _prefetched_rows_by_symbol is not None
+        and _prefetched_session_versions is not None
+    ):
+        session_set = set(sessions)
+        rows_by_symbol: dict[str, list[Mapping[str, Any]]] = {
+            symbol: [
+                row
+                for row in _prefetched_rows_by_symbol.get(symbol, ())
+                if row["session_date"] in session_set
+            ]
+            for symbol in symbols
         }
-        for day in sessions
-    }
-    for start in range(0, len(symbols), 100):
-        symbol_batch = symbols[start : start + 100]
-        offset = 0
-        total = None
-        batch_row_count = 0
-        batch_coverage = None
-        while True:
-            page = read_baostock_price_history_batch(
-                config,
-                source_symbols=symbol_batch,
-                sessions=sessions,
-                source_capture_id=None,
-                price_coordinate="FORWARD_ADJUSTED",
-                cutoff=research_cutoff,
-                offset=offset,
-                limit=5000,
-            )
-            if page.get("price_coordinate") != "FORWARD_ADJUSTED":
-                raise SourceResearchDayError(
-                    "T1_FORWARD_QFQ_IDENTITY_INVALID",
-                    "T0/T+1历史Reader没有返回所需QFQ价格坐标。",
+        session_versions: dict[str, dict[str, Any]] = {
+            day.isoformat(): dict(_prefetched_session_versions[day.isoformat()])
+            for day in sessions
+        }
+    else:
+        rows_by_symbol = {symbol: [] for symbol in symbols}
+        session_versions = {
+            day.isoformat(): {
+                "status": "CLOSED",
+                "row_count": 0,
+                "expected_row_count": 0,
+                "completed_request_count": 0,
+            }
+            for day in sessions
+        }
+        batch_size = max(100, min(500, 4800 // max(1, len(sessions))))
+        for start in range(0, len(symbols), batch_size):
+            symbol_batch = symbols[start : start + batch_size]
+            offset = 0
+            total = None
+            batch_row_count = 0
+            batch_coverage = None
+            while True:
+                page = read_baostock_price_history_batch(
+                    config,
+                    source_symbols=symbol_batch,
+                    sessions=sessions,
+                    source_capture_id=None,
+                    price_coordinate="FORWARD_ADJUSTED",
+                    cutoff=research_cutoff,
+                    offset=offset,
+                    limit=5000,
+                    include_coverage=(offset == 0),
                 )
-            page_info = page["page"]
-            if total is None:
-                total = int(page_info["total"])
-                batch_coverage = page.get("coverage", ())
-            elif int(page_info["total"]) != total:
+                if page.get("price_coordinate") != "FORWARD_ADJUSTED":
+                    raise SourceResearchDayError(
+                        "T1_FORWARD_QFQ_IDENTITY_INVALID",
+                        "T0/T+1历史Reader没有返回所需QFQ价格坐标。",
+                    )
+                page_info = page["page"]
+                if total is None:
+                    total = int(page_info["total"])
+                    batch_coverage = page.get("coverage", ())
+                elif int(page_info["total"]) != total:
+                    raise SourceResearchDayError(
+                        "T1_FORWARD_QFQ_DENOMINATOR_CHANGED",
+                        "T0/T+1 QFQ历史分页期间分母发生变化。",
+                    )
+                for row in page.get("rows", ()):
+                    rows_by_symbol[row["source_symbol"]].append(row)
+                    batch_row_count += 1
+                next_offset = page_info.get("next_offset")
+                if next_offset is None:
+                    break
+                offset = int(next_offset)
+            if total is None or batch_row_count != total:
                 raise SourceResearchDayError(
-                    "T1_FORWARD_QFQ_DENOMINATOR_CHANGED",
-                    "T0/T+1 QFQ历史分页期间分母发生变化。",
+                    "T1_FORWARD_QFQ_HISTORY_INCOMPLETE",
+                    "T0/T+1 QFQ历史分页没有闭合到行数分母。",
                 )
-            for row in page.get("rows", ()):
-                rows_by_symbol[row["source_symbol"]].append(row)
-                batch_row_count += 1
-            next_offset = page_info.get("next_offset")
-            if next_offset is None:
-                break
-            offset = int(next_offset)
-        if total is None or batch_row_count != total:
-            raise SourceResearchDayError(
-                "T1_FORWARD_QFQ_HISTORY_INCOMPLETE",
-                "T0/T+1 QFQ历史分页没有闭合到行数分母。",
-            )
-        if any(
-            item.get("coverage_status") != "COMPLETE" for item in batch_coverage or ()
-        ):
-            raise SourceResearchDayError(
-                "T1_FORWARD_QFQ_HISTORY_INCOMPLETE",
-                "T0/T+1 QFQ历史请求或行覆盖未闭合。",
-            )
-        for item in batch_coverage or ():
-            version = session_versions[item["session_date"]]
-            version["row_count"] += int(item["row_count"])
-            version["expected_row_count"] += int(item["expected_symbol_count"])
-            version["completed_request_count"] += int(item["completed_request_count"])
+            if any(
+                item.get("coverage_status") != "COMPLETE"
+                for item in batch_coverage or ()
+            ):
+                raise SourceResearchDayError(
+                    "T1_FORWARD_QFQ_HISTORY_INCOMPLETE",
+                    "T0/T+1 QFQ历史请求或行覆盖未闭合。",
+                )
+            for item in batch_coverage or ():
+                version = session_versions[item["session_date"]]
+                version["row_count"] += int(item["row_count"])
+                version["expected_row_count"] += int(item["expected_symbol_count"])
+                version["completed_request_count"] += int(
+                    item["completed_request_count"]
+                )
     if any(
         version["row_count"] != version["expected_row_count"]
         or version["completed_request_count"] != version["expected_row_count"]
@@ -483,6 +516,213 @@ def persist_source_t1_forward_from_saved(
         "raw_recalculated": False,
         "seed_recalculated": False,
         "ddl_executed": False,
+    }
+
+
+def persist_source_forward_horizons_from_saved(
+    config: Mapping[str, Any],
+    *,
+    target_session: date,
+    research_cutoff: date,
+    source_capture_id: int,
+    horizons: Sequence[int],
+    history_session_count: int | None = None,
+    profile_revision: str | None = None,
+) -> dict[str, Any]:
+    """同日多期限Forward路径共享单次QFQ历史读取，逐期限保持原有写入与独立读回契约。"""
+    valid_horizons = tuple(sorted({int(h) for h in horizons}))
+    if not valid_horizons:
+        return {
+            "inserted_paths": 0,
+            "expected_paths": 0,
+            "horizon_results": {},
+        }
+    if len(valid_horizons) == 1:
+        single = persist_source_t1_forward_from_saved(
+            config,
+            target_session=target_session,
+            research_cutoff=research_cutoff,
+            source_capture_id=source_capture_id,
+            horizon=valid_horizons[0],
+            history_session_count=history_session_count,
+            profile_revision=profile_revision,
+        )
+        return {
+            "inserted_paths": int(single.get("inserted_paths", 0) or 0),
+            "expected_paths": int(single.get("expected_paths", 0) or 0),
+            "horizon_results": {valid_horizons[0]: single},
+        }
+
+    target_calendar, _, _, target_calendar_sessions = _load_calendar(target_session)
+    _, _, _, cutoff_calendar_sessions = _load_calendar(research_cutoff)
+    if (
+        target_session not in target_calendar_sessions
+        or research_cutoff not in cutoff_calendar_sessions
+        or target_session not in cutoff_calendar_sessions
+    ):
+        raise SourceResearchDayError(
+            "T1_FORWARD_CALENDAR_INVALID", "Forward范围不在已核验的官方日历内"
+        )
+    target_index = cutoff_calendar_sessions.index(target_session)
+    due_horizons = [
+        h
+        for h in valid_horizons
+        if target_index + h < len(cutoff_calendar_sessions)
+        and cutoff_calendar_sessions[target_index + h] <= research_cutoff
+    ]
+    if not due_horizons:
+        results = {
+            h: persist_source_t1_forward_from_saved(
+                config,
+                target_session=target_session,
+                research_cutoff=research_cutoff,
+                source_capture_id=source_capture_id,
+                horizon=h,
+                history_session_count=history_session_count,
+                profile_revision=profile_revision,
+            )
+            for h in valid_horizons
+        }
+        return {
+            "inserted_paths": 0,
+            "expected_paths": 0,
+            "horizon_results": results,
+        }
+
+    source = read_source_version_context(
+        config,
+        target_session=target_session,
+        research_cutoff=research_cutoff,
+        source_capture_id=None,
+        price_coordinate="FORWARD_ADJUSTED",
+    )
+    if (
+        source.get("status") != "AVAILABLE"
+        or source.get("version_status") != "COMPLETE"
+        or source.get("time_role") != "NON_PIT_RETROSPECTIVE"
+        or source.get("source_available_at") is not None
+        or source.get("price_coordinate") != "FORWARD_ADJUSTED"
+    ):
+        raise SourceResearchDayError(
+            "T1_FORWARD_SOURCE_SCOPE_INVALID",
+            "T0BaoStock QFQ坐标或NON_PIT身份不符合后验生产范围",
+        )
+    seed_scope = read_source_pool_seed_forward_scope(
+        config,
+        target_session=target_session,
+        source_capture_id=source_capture_id,
+        expected_source_count=source.get("research_expected_row_count"),
+        profile_revision=profile_revision,
+        history_session_count=history_session_count,
+    )
+    if seed_scope["calendar_revision"] != target_calendar["revision"]:
+        raise SourceResearchDayError(
+            "T1_FORWARD_SEED_CALENDAR_MISMATCH", "已存T0 Seed与官方交易日历修订不一致"
+        )
+
+    symbols = seed_scope["source_symbols"]
+    max_horizon = max(due_horizons)
+    max_sessions = tuple(
+        cutoff_calendar_sessions[target_index : target_index + max_horizon + 1]
+    )
+    all_rows_by_symbol: dict[str, list[Mapping[str, Any]]] = {
+        symbol: [] for symbol in symbols
+    }
+    all_session_versions: dict[str, dict[str, Any]] = {
+        day.isoformat(): {
+            "status": "CLOSED",
+            "row_count": 0,
+            "expected_row_count": 0,
+            "completed_request_count": 0,
+        }
+        for day in max_sessions
+    }
+    batch_size = max(100, min(500, 4800 // max(1, len(max_sessions))))
+    for start in range(0, len(symbols), batch_size):
+        symbol_batch = symbols[start : start + batch_size]
+        offset = 0
+        total = None
+        batch_row_count = 0
+        batch_coverage = None
+        while True:
+            page = read_baostock_price_history_batch(
+                config,
+                source_symbols=symbol_batch,
+                sessions=max_sessions,
+                source_capture_id=None,
+                price_coordinate="FORWARD_ADJUSTED",
+                cutoff=research_cutoff,
+                offset=offset,
+                limit=5000,
+                include_coverage=(offset == 0),
+            )
+            if page.get("price_coordinate") != "FORWARD_ADJUSTED":
+                raise SourceResearchDayError(
+                    "T1_FORWARD_QFQ_IDENTITY_INVALID",
+                    "T0/T+1历史Reader没有返回所需QFQ价格坐标。",
+                )
+            page_info = page["page"]
+            if total is None:
+                total = int(page_info["total"])
+                batch_coverage = page.get("coverage", ())
+            elif int(page_info["total"]) != total:
+                raise SourceResearchDayError(
+                    "T1_FORWARD_QFQ_DENOMINATOR_CHANGED",
+                    "T0/T+1 QFQ历史分页期间分母发生变化。",
+                )
+            for row in page.get("rows", ()):
+                all_rows_by_symbol[row["source_symbol"]].append(row)
+                batch_row_count += 1
+            next_offset = page_info.get("next_offset")
+            if next_offset is None:
+                break
+            offset = int(next_offset)
+        if total is None or batch_row_count != total:
+            raise SourceResearchDayError(
+                "T1_FORWARD_QFQ_HISTORY_INCOMPLETE",
+                "T0/T+1 QFQ历史分页没有闭合到行数分母。",
+            )
+        if any(
+            item.get("coverage_status") != "COMPLETE" for item in batch_coverage or ()
+        ):
+            raise SourceResearchDayError(
+                "T1_FORWARD_QFQ_HISTORY_INCOMPLETE",
+                "T0/T+1 QFQ历史请求或行覆盖未闭合。",
+            )
+        for item in batch_coverage or ():
+            version = all_session_versions[item["session_date"]]
+            version["row_count"] += int(item["row_count"])
+            version["expected_row_count"] += int(item["expected_symbol_count"])
+            version["completed_request_count"] += int(item["completed_request_count"])
+
+    total_inserted = 0
+    total_expected = 0
+    horizon_results: dict[int, dict[str, Any]] = {}
+    for h in valid_horizons:
+        res = persist_source_t1_forward_from_saved(
+            config,
+            target_session=target_session,
+            research_cutoff=research_cutoff,
+            source_capture_id=source_capture_id,
+            horizon=h,
+            history_session_count=history_session_count,
+            profile_revision=profile_revision,
+            _prefetched_source=source if h in due_horizons else None,
+            _prefetched_seed_scope=seed_scope if h in due_horizons else None,
+            _prefetched_rows_by_symbol=all_rows_by_symbol
+            if h in due_horizons
+            else None,
+            _prefetched_session_versions=(
+                all_session_versions if h in due_horizons else None
+            ),
+        )
+        horizon_results[h] = res
+        total_inserted += int(res.get("inserted_paths", 0) or 0)
+        total_expected += int(res.get("expected_paths", 0) or 0)
+    return {
+        "inserted_paths": total_inserted,
+        "expected_paths": total_expected,
+        "horizon_results": horizon_results,
     }
 
 
@@ -799,6 +1039,7 @@ def _persist_static_research_day(
     _prefetched_launch_page: Mapping[str, Any] | None = None,
     prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     prefetched_history_sessions: frozenset[date] = frozenset(),
+    shared_compute_pool: Any = None,
 ) -> dict[str, Any]:
     """由同一现役Core/Profile、RPS与D0生产者闭合全池静态事实。"""
     _validate_static_history_count(history_session_count)
@@ -841,10 +1082,20 @@ def _persist_static_research_day(
     matches = []
     target_profile_candidates = []
     for snapshot in catalog["snapshots"]:
+        snap_expected = snapshot.get("expected_source_symbol_count")
+        rows_match_expected = (
+            snapshot["source_symbol_count"] == snap_expected
+            and (
+                data_universe_expected_count is None
+                or snapshot["source_symbol_count"] <= data_universe_expected_count
+            )
+            if type(snap_expected) is int and snap_expected > 0
+            else snapshot["source_symbol_count"] == data_universe_expected_count
+        )
         if (
             snapshot["target_session"] != target_session.isoformat()
             or not snapshot["complete"]
-            or snapshot["source_symbol_count"] != data_universe_expected_count
+            or not rows_match_expected
             or snapshot["price_coordinate"] != "FORWARD_ADJUSTED"
             or snapshot["history_calendar_id"] != calendar["calendar_id"]
             or (
@@ -902,10 +1153,32 @@ def _persist_static_research_day(
         cross_section_universe_capture_id=cross_section_universe_capture_id,
         prefetched_histories=prefetched_histories,
         prefetched_history_sessions=prefetched_history_sessions,
+        shared_compute_pool=shared_compute_pool,
     )
+    effective_research_expected_count = research_universe_expected_count
+    if (
+        target_profile_candidates
+        and type(target_profile_candidates[0].get("rows")) is int
+        and type(data_universe_expected_count) is int
+        and target_profile_candidates[0]["rows"] < data_universe_expected_count
+    ):
+        from stock_a.storage.postgres.baostock_universe import (
+            resolve_date_effective_universe,
+        )
+
+        effective_research_univ = resolve_date_effective_universe(
+            config,
+            session_date=target_session,
+            directory_capture_id=None,
+            research_eligible_only=True,
+        )
+        if effective_research_univ.get("status") == "AVAILABLE":
+            effective_research_expected_count = len(
+                effective_research_univ.get("members", ())
+            )
     if (
         seed.get("stored_profile_status") != "AVAILABLE"
-        or seed.get("source_pool_total") != research_universe_expected_count
+        or seed.get("source_pool_total") != effective_research_expected_count
         or seed.get("price_coordinate") != "FORWARD_ADJUSTED"
     ):
         raise SourceResearchDayError(
@@ -2210,11 +2483,14 @@ def prepare_source_research_day(
     include_d0: bool = True,
     include_d1: bool = True,
     include_impulse: bool = True,
+    before_source_capture_id: int | None = None,
     cross_section_universe_version: str | None = None,
     cross_section_universe_capture_id: int | None = None,
     _prefetched_before_launch_page: Mapping[str, Any] | None = None,
     _after_launch_page_out: dict[str, Any] | None = None,
     prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    prefetched_rel_market_1: Mapping[date, Mapping[str, Any]] | None = None,
+    shared_compute_pool: Any = None,
 ) -> tuple[ResearchDayFacts, dict[str, Any]]:
     """按选中的研究域独立准备一个交易日；只读Raw，默认永不写PG。"""
     started = time.perf_counter()
@@ -2255,19 +2531,30 @@ def prepare_source_research_day(
     d1_wall_seconds = 0.0
     prepared: Mapping[str, Any] = {}
 
-    before_source_capture_id = source_capture_id
+    resolved_before_capture_id = (
+        before_source_capture_id
+        if type(before_source_capture_id) is int and before_source_capture_id > 0
+        else source_capture_id
+    )
     if include_d0:
-        before_catalog = read_baostock_price_catalog(config, cutoff=research_cutoff)
-        before_caps = {
-            int(item["source_capture_id"])
-            for item in before_catalog.get("price_coordinate_versions", ())
-            if item.get("session_date") == before_session.isoformat()
-            and item.get("price_coordinate") == "FORWARD_ADJUSTED"
-            and item.get("coverage_status") == "COMPLETE"
-            and type(item.get("source_capture_id")) is int
-        }
-        if len(before_caps) == 1:
-            before_source_capture_id = next(iter(before_caps))
+        if type(before_source_capture_id) is not int or before_source_capture_id <= 0:
+            from stock_a.storage.postgres import source_raw as _sr_pg
+
+            with _sr_pg._transaction(
+                config, write=False, statement_timeout_ms=15000
+            ) as (_c, _cur, _):
+                _cur.execute(
+                    """SELECT DISTINCT qfq_source_capture_id
+                       FROM stock.source_raw_daily
+                       WHERE session_date=%s
+                         AND qfq_source_capture_id IS NOT NULL
+                         AND qfq_price_quality IS NOT NULL""",
+                    (before_session,),
+                )
+                before_caps = {int(r[0]) for r in _cur.fetchall() if r[0] is not None}
+            if len(before_caps) == 1:
+                resolved_before_capture_id = next(iter(before_caps))
+        before_source_capture_id = resolved_before_capture_id
         d0_started = time.perf_counter()
         d0 = query_source_d0_raw_launch(
             config,
@@ -2317,6 +2604,8 @@ def prepare_source_research_day(
             include_impulse=include_impulse,
             dynamic_ma_events_by_symbol=dynamic_ma_events_by_symbol,
             prefetched_histories=prefetched_histories,
+            prefetched_rel_market_1=prefetched_rel_market_1,
+            shared_compute_pool=shared_compute_pool,
         )
         d1_wall_seconds = time.perf_counter() - d1_started
         d1 = prepared["d1"]
@@ -2746,6 +3035,7 @@ def run_source_research_day(
     include_d0: bool = True,
     include_d1: bool = True,
     include_static: bool = True,
+    before_source_capture_id: int | None = None,
     cross_section_universe_version: str | None = None,
     cross_section_universe_capture_id: int | None = None,
     _prefetched_before_launch_page: Mapping[str, Any] | None = None,
@@ -2753,6 +3043,8 @@ def run_source_research_day(
     on_d0_d1_persisted: Any = None,
     prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     prefetched_history_sessions: frozenset[date] = frozenset(),
+    prefetched_rel_market_1: Mapping[date, Mapping[str, Any]] | None = None,
+    shared_compute_pool: Any = None,
 ) -> dict[str, Any]:
     """执行单日研究；保存域按D0/D1输出日期独立选择。"""
     if (
@@ -2780,11 +3072,14 @@ def run_source_research_day(
         d1_history_session_count=d1_history_session_count,
         include_d0=include_d0,
         include_d1=include_d1,
+        before_source_capture_id=before_source_capture_id,
         cross_section_universe_version=cross_section_universe_version,
         cross_section_universe_capture_id=cross_section_universe_capture_id,
         _prefetched_before_launch_page=_prefetched_before_launch_page,
         _after_launch_page_out=launch_page_holder if capture_after_launch else None,
         prefetched_histories=prefetched_histories,
+        prefetched_rel_market_1=prefetched_rel_market_1,
+        shared_compute_pool=shared_compute_pool,
     )
     if _after_launch_page_out is not None and "page" in launch_page_holder:
         _after_launch_page_out["page"] = launch_page_holder["page"]
@@ -2831,6 +3126,7 @@ def run_source_research_day(
                 _prefetched_launch_page=launch_page_holder.get("page"),
                 prefetched_histories=prefetched_histories,
                 prefetched_history_sessions=prefetched_history_sessions,
+                shared_compute_pool=shared_compute_pool,
             )
             static_result["wall_seconds"] = round(
                 time.perf_counter() - static_started, 6

@@ -1024,8 +1024,8 @@ def run_source_symbol_price_profile(
             # 按 500 股大块（11 块替代原 53 页×2=106 次短事务）先以低并发完成 PG 只读拉取，
             # 再交给多进程池并行计算，避免 8 进程满载计算与 PG 批量查询争抢 CPU 触发只读超时。
             bulk_chunks = [
-                source_symbols[start : start + 500]
-                for start in range(0, len(source_symbols), 500)
+                source_symbols[start : start + 250]
+                for start in range(0, len(source_symbols), 250)
             ]
             read_workers = min(2, max(1, len(bulk_chunks)))
 
@@ -1186,11 +1186,66 @@ def run_source_symbol_price_profile(
         raise PgPriceProfileError(code, f"{error}{detail}") from error
 
 
+import copy as _profile_snap_copy
+import threading as _profile_snap_threading
+
+_PROFILE_SNAPSHOTS_CACHE_LOCK = _profile_snap_threading.Lock()
+_PROFILE_SNAPSHOTS_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+def _read_profile_snapshots_cache_key(config: Mapping[str, Any]) -> tuple[Any, ...]:
+    """用单次 O(log N) 索引与统计视图聚合生成 Profile 快照目录的完整失效键。"""
+    from stock_a.storage.postgres import source_raw
+
+    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        cursor.execute(
+            """SELECT
+                   (SELECT coalesce(max(id), 0)::bigint FROM stock.source_symbol_price_profiles),
+                   (SELECT coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint
+                    FROM pg_stat_user_tables
+                    WHERE schemaname='stock' AND relname='source_symbol_price_profiles'),
+                   (SELECT coalesce(max(capture_id), 0)::bigint FROM stock.source_captures),
+                   (SELECT coalesce(sum(requested_symbol_count), 0)::bigint FROM stock.source_captures)"""
+        )
+        return tuple(cursor.fetchone() or ())
+
+
 def source_symbol_price_profile_snapshots(
     config: Mapping[str, Any], *, max_target_session: date
 ) -> dict[str, Any]:
+    if type(max_target_session) is not date:
+        raise PgPriceProfileError(
+            "PROFILE_CUTOFF_INVALID", "Profile快照目录必须提供合法max_target_session"
+        )
     try:
-        return list_profile_snapshots(config, max_target_session=max_target_session)
+        with _PROFILE_SNAPSHOTS_CACHE_LOCK:
+            cache_key = _read_profile_snapshots_cache_key(config)
+            full_catalog = _PROFILE_SNAPSHOTS_CACHE.get(cache_key)
+            if full_catalog is None:
+                full_catalog = list_profile_snapshots(
+                    config, max_target_session=date(9999, 12, 31)
+                )
+                if len(_PROFILE_SNAPSHOTS_CACHE) >= 2:
+                    _PROFILE_SNAPSHOTS_CACHE.clear()
+                _PROFILE_SNAPSHOTS_CACHE[cache_key] = full_catalog
+        max_iso = max_target_session.isoformat()
+        filtered = _profile_snap_copy.deepcopy(full_catalog)
+        if isinstance(filtered.get("snapshots"), list):
+            filtered["snapshots"] = [
+                item
+                for item in filtered["snapshots"]
+                if isinstance(item, Mapping)
+                and str(item.get("target_session") or "") <= max_iso
+            ]
+        if "snapshot_count" in filtered and isinstance(filtered.get("snapshots"), list):
+            filtered["snapshot_count"] = len(filtered["snapshots"])
+        if "max_target_session" in filtered:
+            filtered["max_target_session"] = max_iso
+        return filtered
     except (RawSourcePgError, PriceProfilePgError) as error:
         raise PgPriceProfileError(
             getattr(error, "code", "PROFILE_READ_FAILED"), str(error)
