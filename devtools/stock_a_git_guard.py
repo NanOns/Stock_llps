@@ -393,6 +393,26 @@ def _file_io_path_errors(path: str, text: str) -> list[str]:
         tree = ast.parse(text)
     except SyntaxError:
         return []
+    lines = text.splitlines(keepends=True)
+
+    def _source_segment(node: ast.AST | None) -> str:
+        if node is None:
+            return ""
+        lineno = getattr(node, "lineno", None)
+        end_lineno = getattr(node, "end_lineno", None)
+        col = getattr(node, "col_offset", None)
+        end_col = getattr(node, "end_col_offset", None)
+        if lineno is None or end_lineno is None or col is None or end_col is None:
+            return ""
+        if lineno == end_lineno:
+            return (
+                lines[lineno - 1].encode("utf-8")[col:end_col].decode("utf-8", "ignore")
+            )
+        first = lines[lineno - 1].encode("utf-8")[col:].decode("utf-8", "ignore")
+        middle = "".join(lines[lineno : end_lineno - 1])
+        last = lines[end_lineno - 1].encode("utf-8")[:end_col].decode("utf-8", "ignore")
+        return first + middle + last
+
     assignments: dict[str, str] = {}
     errors: set[str] = set()
 
@@ -423,27 +443,62 @@ def _file_io_path_errors(path: str, text: str) -> list[str]:
                 _external_path_errors(path, node.value, allow_inline_cn_suffix=True)
             )
         elif isinstance(node, ast.Assign):
-            source = ast.get_source_segment(text, node.value) or ""
+            source = _source_segment(node.value)
             for target in node.targets:
                 remember_target(target, source)
         elif isinstance(node, ast.AnnAssign):
-            remember_target(node.target, ast.get_source_segment(text, node.value) or "")
+            remember_target(node.target, _source_segment(node.value))
         elif isinstance(node, ast.AugAssign):
             target = ast.unparse(node.target)
             previous = assignments.get(target, target)
-            value = ast.get_source_segment(text, node.value) or ""
+            value = _source_segment(node.value)
             assignments[target] = f"{previous}\n{value}"
 
-    def expand_source(source: str, seen: set[str] | None = None) -> str:
-        seen = set() if seen is None else seen
+    _token_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+
+    def _referenced_keys(expr: str) -> list[str]:
+        found: list[str] = []
+        seen_local: set[str] = set()
+        for match in _token_re.finditer(expr):
+            token = match.group(0)
+            if token in assignments and token not in seen_local:
+                seen_local.add(token)
+                found.append(token)
+            if "." in token:
+                parts = token.split(".")
+                for start_idx in range(len(parts)):
+                    prefix = parts[start_idx]
+                    if prefix in assignments and prefix not in seen_local:
+                        seen_local.add(prefix)
+                        found.append(prefix)
+                    for end_idx in range(start_idx + 1, len(parts)):
+                        prefix = f"{prefix}.{parts[end_idx]}"
+                        if prefix in assignments and prefix not in seen_local:
+                            seen_local.add(prefix)
+                            found.append(prefix)
+        return found
+
+    ref_graph: dict[str, list[str]] = {
+        name: _referenced_keys(val) for name, val in assignments.items()
+    }
+
+    def expand_source(source: str) -> str:
         parts = [source]
-        for name, value in assignments.items():
-            if name not in seen and re.search(rf"\b{re.escape(name)}\b", source):
-                parts.append(expand_source(value, seen | {name}))
+        visited: set[str] = set()
+        queue = _referenced_keys(source)
+        while queue:
+            name = queue.pop()
+            if name in visited:
+                continue
+            visited.add(name)
+            parts.append(assignments[name])
+            for nxt in ref_graph.get(name, ()):
+                if nxt not in visited:
+                    queue.append(nxt)
         return "\n".join(parts)
 
     def expression_source(node: ast.AST) -> str:
-        return expand_source(ast.get_source_segment(text, node) or "")
+        return expand_source(_source_segment(node))
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -666,7 +721,17 @@ def index_records():
             continue
         meta, path = raw.split(b"\t", 1)
         mode, oid, stage = meta.decode("ascii").split()
-        yield path.decode("utf-8"), mode, stage
+        yield path.decode("utf-8"), mode, stage, oid
+
+
+def index_changed_paths() -> set[str] | None:
+    """返回本次暂存区相对 HEAD 新增/修改/重命名的路径；无 HEAD 时返回 None 表示全量检查。"""
+    try:
+        git("rev-parse", "--verify", "HEAD")
+    except subprocess.CalledProcessError:
+        return None
+    raw = git("diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR")
+    return {item.decode("utf-8") for item in raw.split(b"\0") if item}
 
 
 def tree_records(commit: str):
@@ -675,15 +740,41 @@ def tree_records(commit: str):
             continue
         meta, path = raw.split(b"\t", 1)
         mode, kind, oid = meta.decode("ascii").split()
-        yield path.decode("utf-8"), mode, "0"
+        yield path.decode("utf-8"), mode, "0", oid
+
+
+def commit_changed_paths(commit: str) -> set[str]:
+    """返回单个 commit 相对父提交实际新增/修改/重命名的路径集合。"""
+    raw = git(
+        "diff-tree",
+        "--root",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "-z",
+        "--diff-filter=ACMR",
+        commit,
+    )
+    return {item.decode("utf-8") for item in raw.split(b"\0") if item}
 
 
 def check_records(
-    records, errors: set[str], read_blob=None, *, allow_legacy_catalog=False
+    records,
+    errors: set[str],
+    read_blob=None,
+    *,
+    allow_legacy_catalog=False,
+    content_paths: set[str] | None = None,
+    checked_blobs: set[tuple[str, str]] | None = None,
 ):
     records = list(records)
     allowed_config = None
-    if read_blob is not None:
+    need_config_catalog = read_blob is not None and (
+        content_paths is None
+        or "config/runtime.defaults.json" in content_paths
+        or any(p.startswith("config/") for p in content_paths)
+    )
+    if need_config_catalog:
         try:
             defaults = json.loads(read_blob("config/runtime.defaults.json"))
             policy = defaults.get("configuration_policy")
@@ -725,7 +816,7 @@ def check_records(
                     if path in allowed_config:
                         raise ValueError("公共配置重复登记")
                     allowed_config.add(path)
-                present = {p for p, _, _ in records}
+                present = {r[0] for r in records}
                 if not allowed_config <= present:
                     raise ValueError("公共配置登记引用不存在的文件")
         except (
@@ -739,12 +830,17 @@ def check_records(
                 "config/runtime.defaults.json：配置根/公共文件角色目录无法校验，拒绝提交/推送"
             )
             allowed_config = set()
-    for path, mode, stage in records:
+    for rec in records:
+        path, mode, stage = rec[0], rec[1], rec[2]
+        oid = rec[3] if len(rec) > 3 else ""
         reason = path_error(path)
-        if read_blob is not None and path.startswith("config/") and not reason:
+        check_content = read_blob is not None and (
+            content_paths is None or path in content_paths
+        )
+        if allowed_config is not None and path.startswith("config/") and not reason:
             if path not in allowed_config:
                 reason = "未在唯一公共业务配置目录登记，禁止测试/任务配置混入"
-            else:
+            elif check_content:
                 try:
                     if path.endswith(".json"):
                         obj = json.loads(read_blob(path))
@@ -760,7 +856,7 @@ def check_records(
                             reason = "公共配置包含测试向量/fixture/Oracle内容"
                 except (ValueError, UnicodeError, subprocess.CalledProcessError):
                     reason = "已登记公共JSON配置无法解析"
-        if read_blob is not None and path.startswith("docs/") and not reason:
+        if check_content and path.startswith("docs/") and not reason:
             lines = read_blob(path).decode("utf-8-sig").splitlines()
             heading = lines[0] if lines else ""
             if re.search(
@@ -775,7 +871,12 @@ def check_records(
             reason = "存在未解决的索引冲突"
         if reason:
             errors.add(f"{path}：{reason}")
-        if read_blob is not None and not reason:
+        if check_content and not reason:
+            blob_key = (path, oid) if oid else None
+            if checked_blobs is not None and blob_key is not None:
+                if blob_key in checked_blobs:
+                    continue
+                checked_blobs.add(blob_key)
             try:
                 content_errors = business_content_errors(path, read_blob(path))
             except (UnicodeError, subprocess.CalledProcessError):
@@ -823,8 +924,14 @@ def main():
             raise RuntimeError("business-check必须提供--root目录")
         check_business_root(sys.argv[3], errors)
     elif mode == "index":
-        check_records(index_records(), errors, lambda p: git("show", ":" + p))
+        check_records(
+            index_records(),
+            errors,
+            lambda p: git("show", ":" + p),
+            content_paths=index_changed_paths(),
+        )
     elif mode == "pre-push":
+        checked_blobs: set[tuple[str, str]] = set()
         for line in sys.stdin:
             fields = line.strip().split()
             if len(fields) != 4:
@@ -832,20 +939,23 @@ def main():
             local_ref, local_sha, remote_ref, remote_sha = fields
             if set(local_sha) == {"0"}:
                 continue
-            check_records(
-                tree_records(local_sha),
-                errors,
-                lambda p: git("show", local_sha + ":" + p),
-            )
-            revision = (
-                local_sha if set(remote_sha) == {"0"} else remote_sha + ".." + local_sha
-            )
-            for commit in git("rev-list", revision).decode("ascii").splitlines():
+            is_new_remote = set(remote_sha) == {"0"}
+            revision = local_sha if is_new_remote else remote_sha + ".." + local_sha
+            commits = git("rev-list", revision).decode("ascii").splitlines()
+            if not commits:
+                # 无新提交时仅校验目标树路径白名单，不重复全量内容扫描。
+                check_records(tree_records(local_sha), errors, read_blob=None)
+                continue
+            # 对待推送范围内的每个提交仅扫描实际变更文件内容，同一 (path, oid) 去重只扫一次。
+            for commit in commits:
+                changed = None if is_new_remote else commit_changed_paths(commit)
                 check_records(
                     tree_records(commit),
                     errors,
                     lambda p, c=commit: git("show", c + ":" + p),
                     allow_legacy_catalog=True,
+                    content_paths=changed,
+                    checked_blobs=checked_blobs,
                 )
     else:
         raise RuntimeError("未知Git准入模式")
