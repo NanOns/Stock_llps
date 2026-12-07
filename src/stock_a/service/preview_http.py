@@ -4514,10 +4514,24 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         ),
                     )
                 elif kind == "theme":
+                    cutoff = self.preview_server.state.research_cutoff
+                    clock = datetime.now(timezone(timedelta(hours=8)))
+                    through = min(cutoff, research_date, clock.date())
+                    calendar_days = _official_calendar(through)["sessions"]
+                    market_session = max(
+                        (
+                            session
+                            for session in calendar_days
+                            if session <= through
+                            and (session < clock.date() or clock.hour >= 15)
+                        ),
+                        default=None,
+                    )
                     result = read_catalyst_theme(
                         config,
                         research_date=research_date,
-                        market_cutoff=self.preview_server.state.research_cutoff,
+                        market_cutoff=cutoff,
+                        market_session=market_session,
                         theme_id=_positive_id(
                             values.get("theme_id"),
                             "CATALYST_THEME_ID_INVALID",

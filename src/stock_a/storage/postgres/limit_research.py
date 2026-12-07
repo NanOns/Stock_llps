@@ -517,24 +517,52 @@ def read_board_limit_feedback_in_cursor(
     board_native_id: str,
     page_symbols: Sequence[str],
 ) -> tuple[str, int, list[str] | None] | None:
-    """使用正式出生覆盖读取同一板块成员快照的涨停反馈。"""
+    key = (snapshot_id, board_kind, board_native_id)
+    return read_board_limit_feedbacks_in_cursor(
+        cursor, session=session, cutoff=cutoff, boards=[key], page_symbols=page_symbols
+    ).get(key)
+
+
+def read_board_limit_feedbacks_in_cursor(
+    cursor: Any,
+    *,
+    session: date,
+    cutoff: date,
+    boards: Sequence[tuple[int, str, str]],
+    page_symbols: Sequence[str] = (),
+    before: datetime | None = None,
+) -> dict[tuple[int, str, str], tuple[str, int, list[str] | None]]:
+    """同日校验一次出生覆盖，按请求的板块实际成员快照分组。"""
+    if not boards:
+        return {}
+    snapshots, kinds, ids = map(list, zip(*boards, strict=True))
     cursor.execute(
         f"""
-        SELECT d.assessment_status, COUNT(DISTINCT e.source_symbol),
+        WITH coverage AS MATERIALIZED (
+            SELECT d.trade_date, d.assessment_status
+            FROM stock.limit_research_coverage_day d
+            WHERE d.trade_date = %s AND NOT d.needs_refresh
+              AND d.computed_at < COALESCE(%s::timestamptz, 'infinity') AND ({_BIRTH_COVERAGE_KEYS_COMPLETE})
+        ), wanted AS (
+            SELECT DISTINCT * FROM unnest(%s::bigint[], %s::text[], %s::text[]) AS w(snapshot_id, board_kind, board_native_id)
+        )
+        SELECT w.snapshot_id, w.board_kind, w.board_native_id, d.assessment_status,
+               COUNT(DISTINCT e.source_symbol),
                ARRAY_AGG(DISTINCT e.source_symbol) FILTER (WHERE e.source_symbol = ANY(%s::text[]))
-        FROM stock.limit_research_coverage_day d
+        FROM wanted w CROSS JOIN coverage d
+        LEFT JOIN stock.tdx_sector_catalog c USING (snapshot_id, board_kind, board_native_id)
+        LEFT JOIN stock.tdx_sector_members m ON m.catalog_id = c.id
         LEFT JOIN stock.limit_research_event e ON e.t0_session = d.trade_date AND e.currently_confirmed
-         AND EXISTS (
-             SELECT 1 FROM stock.tdx_sector_members m JOIN stock.tdx_sector_catalog c ON c.id = m.catalog_id
-             WHERE c.snapshot_id = %s AND c.board_kind = %s AND c.board_native_id = %s
-               AND m.source_symbol = e.source_symbol
-         )
-        WHERE d.trade_date = %s AND NOT d.needs_refresh AND ({_BIRTH_COVERAGE_KEYS_COMPLETE})
-        GROUP BY d.assessment_status
+          AND e.source_symbol = m.source_symbol
+          AND e.evidence_changed_at < COALESCE(%s::timestamptz, 'infinity')
+        GROUP BY w.snapshot_id, w.board_kind, w.board_native_id, d.assessment_status
         """,
-        (list(page_symbols), snapshot_id, board_kind, board_native_id, session, cutoff),
+        (session, before, cutoff, snapshots, kinds, ids, list(page_symbols), before),
     )
-    return cursor.fetchone()
+    return {
+        (snapshot_id, kind, board_id): (status, count, symbols)
+        for snapshot_id, kind, board_id, status, count, symbols in cursor.fetchall()
+    }
 
 
 def read_limit_refresh_days(

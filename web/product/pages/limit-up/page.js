@@ -1,3 +1,7 @@
+import {
+  appendHypotheses,
+  sourceLink,
+} from "../../components/catalyst-evidence.js";
 import { renderDataTable } from "../../components/data-table.js";
 import { createEvidenceBlock } from "../../components/evidence.js";
 import { createStatusView } from "../../components/status-view.js";
@@ -585,10 +589,14 @@ export function mount(root, context = {}) {
               ["行情锚", review.market_session],
               ["处置状态", statusLabel(review.review_status)],
               ["业务与基本面解释", review.summary],
-              ["风险与反证", review.risk_summary],
+              [
+                review.company_coverage_id ? "风险与反证" : "待核风险与反证",
+                review.risk_summary || "暂无已保存的风险核查结论",
+              ],
             ],
           }),
         );
+        appendHypotheses(details, review.hypotheses, review.hypothesis_sources);
       }
       details.append(
         createEvidenceBlock({
@@ -686,28 +694,20 @@ export function mount(root, context = {}) {
           }),
         );
       }
-      for (const hypothesis of result.assessment?.hypotheses || []) {
-        details.append(
-          createEvidenceBlock({
-            summary: hypothesis.claim,
-            rows: [
-              ["传导机制", hypothesis.mechanism],
-              ["研究方向", statusLabel(hypothesis.direction)],
-              ["支持证据编号", hypothesis.supporting_evidence_ids.join("、")],
-              ["反证编号", hypothesis.counter_evidence_ids.join("、")],
-            ],
-          }),
-        );
-      }
+      appendHypotheses(details, result.assessment?.hypotheses, result.evidence);
       for (const evidence of result.evidence) {
-        const link = document.createElement("a");
-        const url = new URL(evidence.url);
-        if (!["http:", "https:"].includes(url.protocol)) continue;
-        link.href = url.href;
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-        link.textContent = evidence.title;
-        details.append(link);
+        const block = createEvidenceBlock({
+          summary: evidence.event_title || evidence.title,
+          rows: [
+            ["证据角色", statusLabel(evidence.role)],
+            ["引用事实", evidence.supports_fact],
+            ["公开时间", evidence.published_at || evidence.published_date],
+            ["首次发现", evidence.first_seen_at],
+            ["原文核查", statusLabel(evidence.access_status)],
+          ],
+        });
+        sourceLink(block, evidence);
+        details.append(block);
       }
       if (result.observations.length) {
         details.append(
