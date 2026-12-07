@@ -655,12 +655,14 @@ def read_stock_fundamental(
             read_financial_listing_start(
                 cursor, symbol=symbol, as_of=as_of, cutoff=cutoff
             )
-            if research_date is not None and valuation_from is not None
+            if as_of != report_day and valuation_from is not None
             else listing_start
         )
         sample_from = (
             max(valuation_from, valuation_listing)
-            if valuation_from and valuation_listing
+            if valuation_from
+            and valuation_listing is not None
+            and valuation_listing == listing_start
             else None
         )
         for family, fields in FINANCIAL_FIELDS.items():
@@ -773,6 +775,9 @@ def read_stock_fundamental(
         "reports": reports,
         "listing_start": listing_start,
         "identity_status": "OBSERVED" if listing_start else "UNKNOWN",
+        "valuation_listing_start": valuation_listing
+        if valuation_from is not None
+        else None,
         "changes": changes,
         "historical_limitation": (
             "当前有效值按字段实际可得时钟筛选，已替换且未留存的历史值不可还原"

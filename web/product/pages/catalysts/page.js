@@ -10,7 +10,7 @@ import { createStatusView } from "../../components/status-view.js";
 import { createTabBar } from "../../components/tabs.js";
 import { requestRead } from "../../core/api.js";
 import { formatPercent } from "../../core/format.js";
-import { statusLabel } from "../../core/labels.js";
+import { FINANCIAL_CHANGE_LABELS, statusLabel } from "../../core/labels.js";
 import { financialChangeEvidence } from "../../core/financial-display.js";
 import {
   navigateTo,
@@ -68,7 +68,18 @@ export function mount(root, context = {}) {
   const find = document.createElement("button");
   find.type = "submit";
   find.textContent = "筛选候选";
-  form.append(symbol, find);
+  const browseCompany = document.createElement("button");
+  browseCompany.type = "button";
+  browseCompany.textContent = "查看公司历史";
+  browseCompany.addEventListener("click", () => {
+    if (!symbol.value.trim()) {
+      symbol.focus();
+      return;
+    }
+    selectedCompany = symbol.value.trim();
+    load();
+  });
+  form.append(symbol, find, browseCompany);
   const filters = document.createElement("form");
   const search = document.createElement("input");
   search.type = "search";
@@ -682,6 +693,7 @@ export function mount(root, context = {}) {
     controller = new AbortController();
     const { signal } = controller;
     const tab = view;
+    const researchDate = day.value;
     list.replaceChildren(createStatusView({ kind: "loading" }));
     if (!day.value) {
       list.replaceChildren(
@@ -698,7 +710,7 @@ export function mount(root, context = {}) {
       const result = await read(
         kind,
         {
-          research_date: day.value,
+          research_date: researchDate,
           ...(tab === "stock" && !companyCandidates
             ? { symbol: selectedCompany, offset, limit: PAGE_LIMIT }
             : { offset, limit: PAGE_LIMIT }),
@@ -728,7 +740,35 @@ export function mount(root, context = {}) {
             { key: "listing_start", label: "上市段起点" },
             { key: "available_at", label: "最近可用时钟" },
             { key: "event_count", label: "事件关系", numeric: true },
-            { key: "report_count", label: "季度报告", numeric: true },
+            {
+              key: "report_count",
+              label: "披露或修订涉及的报告期",
+              numeric: true,
+            },
+            {
+              key: "report_family_count",
+              label: "报告期·财务族",
+              numeric: true,
+            },
+            { key: "change_count", label: "实际变化", numeric: true },
+            {
+              key: "latest_change_kind",
+              label: "最近实际变化",
+              render: (row) =>
+                row.latest_change_at
+                  ? `${FINANCIAL_CHANGE_LABELS[row.latest_change_kind] || statusLabel(row.latest_change_kind)} · ${row.latest_change_at}`
+                  : "—",
+            },
+            {
+              key: "pending_financial_count",
+              label: "财务待核事实",
+              numeric: true,
+            },
+            {
+              key: "reviewed_financial_count",
+              label: "财务已核事实",
+              numeric: true,
+            },
           ],
           rows: result.items,
           total: result.total,
@@ -740,7 +780,7 @@ export function mount(root, context = {}) {
             symbol.value = row.source_symbol;
             load();
           },
-          emptyState: { kind: "empty", title: "暂无已证公司或财务候选" },
+          emptyState: { kind: "empty", title: "暂无可读公司关系或财务候选" },
         });
         return;
       }
@@ -748,10 +788,14 @@ export function mount(root, context = {}) {
         const stockLink = document.createElement("button");
         stockLink.type = "button";
         stockLink.textContent = "打开个股与基本面";
+        const marketSession =
+          result.review?.market_session || result.market_session;
+        stockLink.disabled = !marketSession;
+        if (!marketSession) stockLink.title = "该研究日暂无可用行情锚";
         stockLink.onclick = () =>
           navigateToStock(result.source_symbol, {
             from: "catalysts",
-            tradeDate: result.review?.market_session || result.research_date,
+            tradeDate: marketSession,
           });
         list.replaceChildren(stockLink);
         if (result.review) {
@@ -874,7 +918,7 @@ export function mount(root, context = {}) {
                   : "当前筛选下没有可读事件变化",
         },
       });
-      if (tab === "discoveries" && offset === 0) {
+      if (tab === "discoveries" && researchDate === day.max && offset === 0) {
         const auto = await readCurrentResearchStatus(signal);
         if (signal.aborted) return;
         list.prepend(currentResearchStatusBlock(auto));
@@ -896,6 +940,8 @@ export function mount(root, context = {}) {
                 [
                   `${row.window_start} 至 ${row.requested_through}`,
                   statusLabel(row.coverage_status),
+                  row.window_basis === "INITIAL_BACKFILL_UNCONFIRMED" &&
+                    "首次范围缺证，按请求日回补",
                   row.completed_at &&
                     `连续完成至 ${row.completed_through}（${row.completed_at}）`,
                   row.requested_from &&

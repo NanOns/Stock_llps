@@ -45,6 +45,16 @@ _T0_NEW_DISPUTE = """
           )
     )
 """
+_T0_RELATION_VISIBLE = """
+    r.confidence = 'VERIFIED' AND r.relation_kind IN ('DIRECT', 'INDIRECT')
+    AND v.access_status = 'ACCESSED'
+    AND v.retrieved_at <= a.analysis_cutoff AND v.access_attested_at <= a.analysis_cutoff
+    AND fact.verification_at <= a.analysis_cutoff
+    AND r.updated_at <= a.analysis_cutoff
+    AND GREATEST(v.accepted_at, fact.accepted_at) <= a.accepted_at
+    AND (l.role = 'CONTEXT' OR l.role = v.stance
+         OR (l.role = 'COUNTER' AND v.stance = 'SUPPORT' AND fact.relation_type = 'COUNTER'))
+"""
 _T0_DISPOSITION_VALID = f"""
     a.review_status IN ('REVIEWED', 'SHARED_REVIEW', 'NO_FINDING')
     AND a.analysis_cutoff >= e.evidence_changed_at
@@ -62,6 +72,13 @@ _T0_DISPOSITION_VALID = f"""
           AND cov.accepted_at <= a.accepted_at
           AND cov.completed_at BETWEEN e.evidence_changed_at AND a.analysis_cutoff
     )
+    AND (a.review_status = 'NO_FINDING' OR NOT EXISTS (
+        SELECT 1 FROM stock.limit_catalyst_link l
+        JOIN stock.catalyst_stock_relation r USING (catalyst_event_id)
+        WHERE l.limit_event_id = a.limit_event_id AND l.research_date = a.research_date
+          AND r.source_symbol = e.source_symbol AND r.listing_start = e.listing_start
+          AND r.updated_at > a.analysis_cutoff
+    ))
     AND (a.review_status = 'NO_FINDING' OR EXISTS (
         SELECT 1 FROM stock.limit_catalyst_link l
         JOIN stock.catalyst_stock_relation r USING (catalyst_event_id, evidence_id)
@@ -69,22 +86,24 @@ _T0_DISPOSITION_VALID = f"""
         JOIN stock.catalyst_event fact USING (catalyst_event_id)
         WHERE l.limit_event_id = a.limit_event_id AND l.research_date = a.research_date
           AND r.source_symbol = e.source_symbol AND r.listing_start = e.listing_start
-          AND r.confidence = 'VERIFIED' AND r.relation_kind IN ('DIRECT', 'INDIRECT')
-          AND fact.verification_status IN ('VERIFIED', 'DISPUTED')
-          AND fact.verification_at <= a.analysis_cutoff
-          AND (fact.verification_status = 'VERIFIED' OR l.role = 'COUNTER')
-          AND v.access_status = 'ACCESSED' AND v.access_attested_at <= a.analysis_cutoff
+          AND ({_T0_RELATION_VISIBLE})
+          AND (fact.verification_status = 'VERIFIED'
+               OR (fact.verification_status = 'DISPUTED' AND l.role = 'COUNTER'))
     ))
 """
-_T0_EFFECTIVE_GRADE = """
+_T0_EFFECTIVE_GRADE = f"""
     CASE WHEN a.attribution_grade IN ('A', 'B') AND NOT EXISTS (
         SELECT 1 FROM stock.limit_catalyst_link l
         JOIN stock.catalyst_stock_relation r USING (catalyst_event_id, evidence_id)
+        JOIN stock.catalyst_evidence v USING (catalyst_event_id, evidence_id)
         JOIN stock.catalyst_event fact USING (catalyst_event_id)
         WHERE l.limit_event_id = a.limit_event_id AND l.research_date = a.research_date
           AND l.role = 'SUPPORT' AND r.source_symbol = e.source_symbol
-          AND r.listing_start = e.listing_start AND r.confidence = 'VERIFIED'
-          AND r.updated_at <= a.analysis_cutoff
+          AND r.listing_start = e.listing_start AND ({_T0_RELATION_VISIBLE})
+          AND COALESCE(v.published_at, (v.published_date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+              <= (e.t0_session + time '15:00') AT TIME ZONE 'Asia/Shanghai'
+          AND COALESCE(fact.published_at, (fact.published_date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+              <= (e.t0_session + time '15:00') AT TIME ZONE 'Asia/Shanghai'
           AND fact.verification_status = 'VERIFIED'
           AND (a.attribution_grade = 'A' AND r.relation_kind = 'DIRECT' AND fact.source_domain IN ('COMPANY_DISCLOSURE', 'POLICY')
                OR a.attribution_grade = 'B' AND r.relation_kind IN ('DIRECT', 'INDIRECT') AND fact.source_domain = 'INDUSTRY')
@@ -216,7 +235,7 @@ def _source_gaps(
 ) -> list[dict[str, Any]]:
     cursor.execute(
         """
-        SELECT source_domain, requested_from, completed_through, completed_at,
+        SELECT source_domain, requested_from, requested_through, completed_through, completed_at,
                coverage_status
         FROM stock.catalyst_source_coverage
         WHERE scope_kind = %s AND scope_key = %s AND listing_start IS NOT DISTINCT FROM %s
@@ -227,20 +246,56 @@ def _source_gaps(
         (scope_kind, scope_key, listing_start, day, before, before),
     )
     by_domain = {domain: [] for domain in sorted(SOURCE_DOMAINS)}
-    for domain, start, completed, completed_at, status in cursor.fetchall():
-        by_domain[domain].append((start, completed, completed_at, status))
+    for (
+        domain,
+        start,
+        requested_end,
+        completed,
+        completed_at,
+        status,
+    ) in cursor.fetchall():
+        by_domain[domain].append(
+            (start, requested_end, completed, completed_at, status)
+        )
     result = []
     for domain, windows in by_domain.items():
-        start = (
-            initial_from
+        first_requested = min((window[0] for window in windows), default=day)
+        start = initial_from if initial_from is not None else first_requested
+        window_basis = (
+            "EXPLICIT"
             if initial_from is not None
-            else min(
-                (first for first, _, _, _ in windows), default=day - timedelta(days=29)
-            )
+            else "STORED_REQUEST"
+            if windows
+            else "NO_REQUEST"
         )
+        if scope_kind == "MARKET":
+            # 请求业务日属于覆盖短键，回执原位修订只影响接收时钟。
+            # 完整的首次请求或29日可信已查前缀可直接接续；短请求只提供回补锚。
+            first_target = min((window[1] for window in windows), default=day)
+            has_initial_request = any(
+                (requested_end - first).days >= 29
+                for first, requested_end, _, _, _ in windows
+            )
+            first_window = min(first_requested, first_target - timedelta(days=29))
+            has_initial_prefix = any(
+                first == first_requested
+                and last is not None
+                and (last - first + timedelta(days=1)) >= timedelta(days=29)
+                for first, _, last, _, _ in windows
+            )
+            if (
+                initial_from is None
+                and not has_initial_request
+                and not has_initial_prefix
+                and (not windows or first_window < first_requested)
+            ):
+                start = first_window
+                window_basis = (
+                    "INITIAL_BACKFILL_UNCONFIRMED" if windows else "INITIAL_30_DAYS"
+                )
         next_day = start
         completed_through = completing_clock = None
-        for first, last, completed_at, _ in windows:
+        for first, _, last, completed_at, _ in windows:
             if first > next_day:
                 break
             if last is None or last < next_day:
@@ -260,20 +315,21 @@ def _source_gaps(
                 "scope_kind": scope_kind,
                 "scope_key": scope_key,
                 "window_start": start,
+                "window_basis": window_basis,
                 "requested_from": min(next_day, day),
                 "requested_through": day,
                 "completed_through": completed_through,
                 "completed_at": completing_clock,
                 "natural_day_complete": next_day > day,
                 "last_search_completed_at": max(
-                    (window[2] for window in windows if window[2]), default=None
+                    (window[3] for window in windows if window[3]), default=None
                 ),
                 "coverage_status": "COMPLETE"
                 if completed_through == day
                 else "PARTIAL"
                 if completed_through is not None
                 or any(
-                    window[3] != "FAILED" or window[1] is not None for window in windows
+                    window[4] != "FAILED" or window[2] is not None for window in windows
                 )
                 else "FAILED"
                 if windows
@@ -427,6 +483,38 @@ def read_catalyst_discoveries(
     }
 
 
+_COMPANY_CANDIDATE_LISTING = """
+    SELECT MIN(b.ipo_date) AS listing_start
+    FROM stock.source_baostock_stock_basic b
+    WHERE b.source_symbol = {alias}.source_symbol AND b.security_type = 'STOCK'
+      AND b.field_quality = 'OBSERVED' AND b.captured_at < %s
+      AND b.ipo_date <= %s AND (b.out_date IS NULL OR b.out_date > %s)
+    HAVING COUNT(DISTINCT b.ipo_date) = 1
+"""
+_FINANCIAL_CANDIDATE_FACT = """
+    (f.comparison_kind = 'REPORT' AND f.quality = 'NON_PIT'
+     AND f.change_kind IN ('DISCLOSED', 'REVISED'))
+    OR (f.comparison_kind IN ('YOY', 'PRIOR_COMPARABLE') AND f.quality = 'OBSERVED'
+        AND f.delta_unit IS NOT NULL AND f.prior_value IS NOT NULL AND f.current_value IS NOT NULL
+        AND f.delta_value IS NOT NULL AND f.delta_value <> 0)
+"""
+_FINANCIAL_CANDIDATE_REVIEWED = f"""
+    COALESCE((
+        SELECT r.analysis_cutoff >= f.available_at AND EXISTS (
+            SELECT 1 FROM stock.catalyst_source_coverage cov
+            WHERE {_COMPANY_COVERAGE_VALID}
+              AND cov.completed_at BETWEEN f.available_at AND r.analysis_cutoff
+              AND (f.available_at AT TIME ZONE 'Asia/Shanghai')::date
+                  BETWEEN cov.requested_from AND cov.completed_through
+        )
+        FROM stock.catalyst_stock_day r
+        WHERE r.source_symbol = f.source_symbol AND r.listing_start = f.listing_start
+          AND r.accepted_at < %s
+        ORDER BY r.research_date DESC LIMIT 1
+    ), FALSE)
+"""
+
+
 def read_catalyst_company_candidates(
     config: Mapping[str, Any],
     *,
@@ -437,31 +525,52 @@ def read_catalyst_company_candidates(
 ) -> dict[str, Any]:
     """按实际公司关系和财务披露汇聚供发现页消费的当前上市段。"""
     _, end = _day_bounds(research_date)
-    scope = """
+    end = min(end, datetime.now(timezone.utc))
+    scope = f"""
         WITH candidates AS (
-            SELECT source_symbol, listing_start, updated_at AS available_at, 'EVENT' AS kind
-            FROM stock.catalyst_stock_relation WHERE updated_at < %s
+            SELECT r.source_symbol, r.listing_start,
+                   GREATEST(r.updated_at, e.accepted_at, v.accepted_at) AS available_at, 'EVENT' AS kind,
+                   NULL::date AS report_end, NULL::text AS family, NULL::text AS change_kind,
+                   FALSE AS reviewed
+            FROM stock.catalyst_stock_relation r
+            JOIN stock.catalyst_event e USING (catalyst_event_id)
+            JOIN stock.catalyst_evidence v USING (catalyst_event_id, evidence_id)
+            WHERE GREATEST(r.updated_at, e.accepted_at, v.accepted_at) < %s
             UNION ALL
-            SELECT source_symbol, listing_start, available_at, 'FUNDAMENTAL'
-            FROM stock.fund_change_fact WHERE comparison_kind = 'REPORT' AND available_at < %s
+            SELECT f.source_symbol, f.listing_start, f.available_at,
+                   CASE WHEN f.comparison_kind = 'REPORT' THEN 'REPORT' ELSE 'CHANGE' END,
+                   f.report_end, f.family, f.change_kind, ({_FINANCIAL_CANDIDATE_REVIEWED})
+            FROM stock.fund_change_fact f
+            WHERE f.report_end <= %s AND f.available_at < %s AND ({_FINANCIAL_CANDIDATE_FACT})
         ), companies AS (
-            SELECT c.source_symbol, c.listing_start, MAX(c.available_at) AS available_at,
-                   COUNT(*) FILTER (WHERE c.kind = 'EVENT') AS event_count,
-                   COUNT(*) FILTER (WHERE c.kind = 'FUNDAMENTAL') AS report_count
-            FROM candidates c
-            JOIN LATERAL (
-                SELECT MIN(b.ipo_date) AS listing_start
-                FROM stock.source_baostock_stock_basic b
-                WHERE b.source_symbol = c.source_symbol AND b.security_type = 'STOCK'
-                  AND b.field_quality = 'OBSERVED' AND b.captured_at < %s
-                  AND b.ipo_date <= %s AND (b.out_date IS NULL OR b.out_date > %s)
-                HAVING COUNT(DISTINCT b.ipo_date) = 1
-            ) identity ON identity.listing_start = c.listing_start
-            WHERE (%s::text IS NULL OR strpos(c.source_symbol, upper(%s)) > 0)
-            GROUP BY c.source_symbol, c.listing_start
+            SELECT candidate.source_symbol, candidate.listing_start, MAX(candidate.available_at) AS available_at,
+                   COUNT(*) FILTER (WHERE candidate.kind = 'EVENT') AS event_count,
+                   COUNT(DISTINCT candidate.report_end) FILTER (WHERE candidate.kind = 'REPORT') AS report_count,
+                   COUNT(DISTINCT (candidate.report_end, candidate.family)) FILTER (WHERE candidate.kind = 'REPORT') AS report_family_count,
+                   COUNT(*) FILTER (WHERE candidate.kind = 'CHANGE') AS change_count,
+                   MAX(candidate.available_at) FILTER (WHERE candidate.kind = 'CHANGE') AS latest_change_at,
+                   COUNT(*) FILTER (WHERE candidate.kind <> 'EVENT' AND NOT candidate.reviewed) AS pending_financial_count,
+                   COUNT(*) FILTER (WHERE candidate.kind <> 'EVENT' AND candidate.reviewed) AS reviewed_financial_count,
+                   (ARRAY_AGG(candidate.change_kind ORDER BY candidate.available_at DESC, candidate.change_kind)
+                       FILTER (WHERE candidate.kind = 'CHANGE'))[1] AS latest_change_kind
+            FROM candidates candidate
+            JOIN LATERAL ({_COMPANY_CANDIDATE_LISTING.format(alias="candidate")})
+              AS identity ON identity.listing_start = candidate.listing_start
+            WHERE (%s::text IS NULL OR strpos(candidate.source_symbol, upper(%s)) > 0)
+            GROUP BY candidate.source_symbol, candidate.listing_start
         )
     """
-    params = (end, end, end, research_date, research_date, query, query)
+    params = (
+        end,
+        end,
+        research_date,
+        end,
+        end,
+        research_date,
+        research_date,
+        query,
+        query,
+    )
     with _transaction(config, write=False) as (_, cursor, _):
         cursor.execute(scope + " SELECT COUNT(*) FROM companies", params)
         (total,) = cursor.fetchone()
@@ -1468,11 +1577,18 @@ def read_catalyst_stock(
     offset: int = 0,
     limit: int = 24,
     through: datetime | None = None,
+    market_cutoff: date | None = None,
 ) -> dict[str, Any]:
     _, end = _day_bounds(research_date)
-    if through is not None:
-        end = min(through, end)
+    end = min(end, through or datetime.now(timezone.utc))
     with _transaction(config, write=False) as (_, cursor, _):
+        market_session = (
+            _market_anchor(
+                cursor, cutoff=market_cutoff, clock=end, through=research_date
+            )
+            if market_cutoff is not None
+            else None
+        )
         listing_start = read_financial_listing_start(
             cursor, symbol=symbol, as_of=research_date, cutoff=end
         )
@@ -1555,6 +1671,7 @@ def read_catalyst_stock(
         )
     return {
         "research_date": research_date,
+        "market_session": market_session,
         "source_symbol": symbol,
         "items": items,
         "financial_changes": financial_changes,
@@ -1782,7 +1899,7 @@ def _auto_t0_counts(
             day,
             day,
             day,
-            datetime.now(timezone.utc),
+            clock,
             min(day, cutoff),
             upper_id,
             upper_id,
@@ -1867,6 +1984,7 @@ def read_auto_status(config: Mapping[str, Any], *, cutoff: date) -> dict[str, An
             upper_theme_id=None,
             after_theme_id=None,
             limit=1,
+            pending_only=True,
         )
         finance = _auto_financial_candidates(
             cursor,
@@ -1890,6 +2008,7 @@ def read_auto_status(config: Mapping[str, Any], *, cutoff: date) -> dict[str, An
         if last_submission_at
         or t0["pending_limit_events"]
         or themes
+        or any(row["coverage_status"] != "NOT_COMPUTED" for row in market_gaps)
         or finance
         or changes
         else "NOT_COMPUTED",
@@ -1951,41 +2070,25 @@ def _auto_financial_candidates(
     limit: int,
 ) -> list[dict[str, Any]]:
     _, end = _day_bounds(research_date)
-    params = (research_date, min(through, end), min(through, end))
+    clock = min(through, end)
+    params = (clock, research_date, research_date, research_date, clock, clock)
     continuation = ""
     if after is not None:
         continuation = """
-            AND (available_at, source_symbol, listing_start, report_end,
-                 family, metric_code, comparison_kind) > (%s, %s, %s, %s, %s, %s, %s)
+            AND (f.available_at, f.source_symbol, f.listing_start, f.report_end,
+                 f.family, f.metric_code, f.comparison_kind) > (%s, %s, %s, %s, %s, %s, %s)
         """
         params = (*params, *after)
     cursor.execute(
         f"""
         SELECT f.* FROM stock.fund_change_fact f
+        JOIN LATERAL ({_COMPANY_CANDIDATE_LISTING.format(alias="f")})
+          AS identity ON identity.listing_start = f.listing_start
         WHERE f.report_end <= %s AND f.available_at < %s
-          AND (
-              (f.comparison_kind = 'REPORT' AND f.quality = 'NON_PIT'
-                AND f.change_kind IN ('DISCLOSED', 'REVISED'))
-              OR (f.comparison_kind IN ('YOY', 'PRIOR_COMPARABLE') AND f.quality = 'OBSERVED'
-                AND f.delta_unit IS NOT NULL AND f.prior_value IS NOT NULL AND f.current_value IS NOT NULL
-                AND f.delta_value IS NOT NULL AND f.delta_value <> 0)
-          )
-          AND NOT COALESCE((
-              SELECT r.analysis_cutoff >= f.available_at
-                     AND EXISTS (
-                         SELECT 1 FROM stock.catalyst_source_coverage cov
-                         WHERE {_COMPANY_COVERAGE_VALID}
-  AND cov.completed_at BETWEEN f.available_at AND r.analysis_cutoff
-                           AND (f.available_at AT TIME ZONE 'Asia/Shanghai')::date
-                               BETWEEN cov.requested_from AND cov.completed_through
-                     )
-              FROM stock.catalyst_stock_day r
-              WHERE r.source_symbol = f.source_symbol AND r.listing_start = f.listing_start
-                AND r.accepted_at < %s
-              ORDER BY r.research_date DESC LIMIT 1
-          ), FALSE)
+          AND ({_FINANCIAL_CANDIDATE_FACT})
+          AND NOT ({_FINANCIAL_CANDIDATE_REVIEWED})
           {continuation}
-        ORDER BY {", ".join(_FINANCIAL_CANDIDATE_KEY)}
+        ORDER BY {", ".join("f." + key for key in _FINANCIAL_CANDIDATE_KEY)}
         LIMIT %s
         """,
         (*params, limit),
@@ -2039,24 +2142,55 @@ def read_auto_stock_context(
     _, end = _day_bounds(research_date)
     clock = min(end, datetime.now(timezone.utc))
     explicit_session = market_session
+    birth_day = birth_listing = None
+    historical_t0 = limit_event_id is not None and view == "AS_KNOWN"
     with _transaction(config, write=False) as (_, cursor, _):
-        anchor = _market_anchor(
-            cursor,
-            cutoff=cutoff,
-            clock=clock,
-            through=explicit_session or research_date,
+        if limit_event_id is not None:
+            cursor.execute(
+                """
+                SELECT t0_session, listing_start FROM stock.limit_research_event
+                WHERE limit_event_id = %s AND source_symbol = %s AND t0_session <= %s
+                """,
+                (
+                    limit_event_id,
+                    symbol,
+                    min(research_date, cutoff, explicit_session or cutoff),
+                ),
+            )
+            birth = cursor.fetchone()
+            if birth is None or birth[0] not in sessions:
+                raise ValueError("指定T0不存在或不属于该来源证券及合法会话")
+            birth_day, birth_listing = birth
+        report_day = birth_day if historical_t0 else research_date
+        if historical_t0:
+            clock = min(
+                clock, datetime.combine(report_day, time(15), tzinfo=_CHINA_TIME)
+            )
+        anchor = (
+            birth_day
+            if historical_t0
+            else _market_anchor(
+                cursor,
+                cutoff=cutoff,
+                clock=clock,
+                through=explicit_session or report_day,
+            )
         )
         if explicit_session is not None and (
             explicit_session not in sessions
             or explicit_session > research_date
-            or anchor != explicit_session
+            or (not historical_t0 and anchor != explicit_session)
         ):
             raise ValueError("指定行情会话没有已就绪的合法行情")
         market_session = anchor
         if market_session is not None and market_session not in sessions:
             raise ValueError("实际行情锚缺少官方会话证据")
-        if limit_event_id is not None and market_session is None:
-            raise ValueError("指定T0下钻缺少合法行情会话")
+        report_listing = read_financial_listing_start(
+            cursor, symbol=symbol, as_of=report_day, cutoff=clock
+        )
+        same_company = limit_event_id is None or (
+            birth_listing is not None and birth_listing == report_listing
+        )
         cursor.execute(
             """
             SELECT r.session_date, r.raw_close, r.raw_close_quality, r.raw_tradestatus_value,
@@ -2070,7 +2204,13 @@ def read_auto_stock_context(
               AND r.raw_tradestatus_quality = 'OBSERVED' AND r.raw_tradestatus_value = '1'
               AND (NOT %s OR r.raw_observed_completed_at < %s)
             """,
-            (symbol, market_session, cutoff, view == "AS_KNOWN", clock),
+            (
+                symbol,
+                market_session,
+                report_day if historical_t0 else cutoff,
+                view == "AS_KNOWN",
+                clock,
+            ),
         )
         quotes = _records(cursor)
         stock_inputs = (
@@ -2088,61 +2228,68 @@ def read_auto_stock_context(
             JOIN stock.limit_research_event e USING (limit_event_id)
             JOIN stock.limit_tracking_day d USING (trade_date)
             WHERE m.current_symbol = %s AND m.trade_date = %s AND NOT d.needs_refresh
+              AND (%s::bigint IS NULL OR e.limit_event_id = %s)
               AND (NOT %s OR GREATEST(d.computed_at, e.evidence_changed_at) < %s)
             ORDER BY e.t0_session, e.limit_event_id
             """,
-            (symbol, market_session, view == "AS_KNOWN", clock),
+            (
+                symbol,
+                market_session,
+                limit_event_id if historical_t0 else None,
+                limit_event_id,
+                view == "AS_KNOWN",
+                clock,
+            ),
         )
         active = _records(cursor)
-    selected_t0 = None
-    birth_day = None
-    if limit_event_id is not None:
-        with _transaction(config, write=False) as (_, cursor, _):
-            cursor.execute(
-                """
-                SELECT t0_session FROM stock.limit_research_event
-                WHERE limit_event_id = %s AND source_symbol = %s AND t0_session <= %s
-                """,
-                (limit_event_id, symbol, market_session),
-            )
-            birth = cursor.fetchone()
-        if birth is None:
-            raise ValueError("指定T0不存在或不属于该来源证券")
-        (birth_day,) = birth
-    if limit_event_id is not None:
-        selected_t0 = read_limit_event(
+    selected_t0 = (
+        read_limit_event(
             config,
             event_id=limit_event_id,
-            as_of=market_session,
-            research_date=research_date,
+            as_of=market_session or birth_day,
+            research_date=report_day,
             cutoff=cutoff,
             sessions=sessions,
-            view="AS_SAVED" if view == "AS_KNOWN" else "RETROSPECTIVE",
+            view="AS_SAVED" if historical_t0 else "RETROSPECTIVE",
+            saved_cutoff=clock if historical_t0 else None,
         )
-    report_day = research_date
-    research_clock = clock
-    if view == "AS_KNOWN" and birth_day is not None:
-        report_day = birth_day
-        research_clock = min(
-            clock, datetime.combine(report_day, time(15), tzinfo=_CHINA_TIME)
-        )
-    catalysts = read_catalyst_stock(
-        config, research_date=report_day, symbol=symbol, through=research_clock
+        if limit_event_id is not None
+        else None
     )
-    valuation_session = min(market_session, report_day) if market_session else None
+    valuation_session = market_session if same_company else None
     return {
         "source_symbol": symbol,
         "market_session": market_session,
-        "market_status": "AVAILABLE" if quotes else "NOT_COMPUTED",
+        "market_status": "AVAILABLE" if quotes and same_company else "NOT_COMPUTED",
         "research_date": research_date,
         "financial_research_date": report_day,
-        "financial_cutoff": research_clock,
+        "financial_cutoff": clock,
         "valuation_session": valuation_session,
-        "quote": quotes[0] if quotes else None,
-        "stock_inputs": stock_inputs,
-        "active_t0": active,
+        "quote": quotes[0] if quotes and same_company else None,
+        "stock_inputs": stock_inputs if same_company else None,
+        "active_t0": active if same_company else [],
+        "current_symbol_context": {
+            "market_session": market_session,
+            "market_status": "AVAILABLE" if quotes else "NOT_COMPUTED",
+            "quote": quotes[0] if quotes else None,
+            "stock_inputs": stock_inputs,
+            "active_t0": active,
+            "quality": "NON_PIT",
+        }
+        if not same_company and not historical_t0
+        else None,
         "selected_t0": selected_t0,
         "view": view,
+        "context_quality": "NON_PIT" if view == "RETROSPECTIVE" else "AS_KNOWN",
+        "t0_listing_start": birth_listing,
+        "company_listing_start": report_listing,
+        "t0_company_identity": (
+            None
+            if limit_event_id is None
+            else "CONTINUOUS"
+            if same_company
+            else "UNKNOWN"
+        ),
         "fundamental": read_stock_fundamental(
             config,
             symbol=symbol,
@@ -2153,9 +2300,19 @@ def read_auto_stock_context(
             else None,
             view=view,
             research_date=report_day,
-            research_clock=research_clock,
-        ),
-        "catalysts": catalysts,
+            research_clock=clock,
+        )
+        if same_company
+        else None,
+        "catalysts": read_catalyst_stock(
+            config,
+            research_date=report_day,
+            symbol=symbol,
+            through=clock,
+            market_cutoff=cutoff,
+        )
+        if same_company
+        else None,
     }
 
 
@@ -2216,6 +2373,7 @@ def _auto_theme_candidates(
     upper_theme_id: int | None,
     after_theme_id: int | None,
     limit: int,
+    pending_only: bool = False,
 ) -> list[dict[str, Any]]:
     cursor.execute(
         """
@@ -2224,7 +2382,7 @@ def _auto_theme_candidates(
                d.next_check_session, d.next_check_condition, d.next_check_status, d.next_check_event_id,
                d.state, d.change_kind, d.market_session, d.accepted_at,
                triggers.time_due, triggers.condition_pending, triggers.new_fact,
-               triggers.new_counter, triggers.coverage_gap_domains
+               triggers.new_counter, triggers.coverage_gap_domains, pending.review_pending
         FROM stock.catalyst_theme t
         CROSS JOIN research_window w
         JOIN LATERAL (
@@ -2264,16 +2422,21 @@ def _auto_theme_candidates(
                   AND (e.verification_at IS NULL OR e.verification_at <= w.through)
             ) changes
         ) triggers
-        WHERE t.theme_id > %s AND (%s::bigint IS NULL OR t.theme_id <= %s)
-          AND (d.state NOT IN ('INACTIVE', 'REFUTED')
-               OR triggers.time_due OR triggers.condition_pending OR triggers.new_fact
-               OR d.next_check_status = 'OCCURRED_PENDING_REVIEW')
+        CROSS JOIN LATERAL (
+            SELECT triggers.time_due OR triggers.condition_pending OR triggers.new_fact
+                OR COALESCE(d.next_check_status = 'OCCURRED_PENDING_REVIEW', FALSE)
+                OR (d.state NOT IN ('INACTIVE', 'REFUTED')
+                    AND cardinality(triggers.coverage_gap_domains) > 0) AS review_pending
+        ) pending
+        WHERE (NOT %s OR pending.review_pending) AND t.theme_id > %s AND (%s::bigint IS NULL OR t.theme_id <= %s)
+          AND (d.state NOT IN ('INACTIVE', 'REFUTED') OR pending.review_pending)
         ORDER BY t.theme_id LIMIT %s
         """,
         (
             clock,
             market_session,
             sorted(SOURCE_DOMAINS),
+            pending_only,
             after_theme_id or 0,
             upper_theme_id,
             upper_theme_id,
@@ -3923,7 +4086,7 @@ def _save_limit_assessment(
         cursor.execute(
             """
             SELECT v.evidence_id, rel.relation_kind, rel.confidence, fact.source_domain,
-                   fact.verification_status, GREATEST(v.access_attested_at, fact.verification_at),
+                   fact.verification_status, GREATEST(rel.updated_at, v.retrieved_at, v.access_attested_at, fact.verification_at),
                    COALESCE(v.published_at, (v.published_date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai'),
                    COALESCE(fact.published_at, (fact.published_date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
             FROM stock.catalyst_stock_relation rel
@@ -3933,8 +4096,9 @@ def _save_limit_assessment(
               AND v.evidence_id = ANY(%s::bigint[]) AND v.access_status = 'ACCESSED'
               AND v.retrieved_at <= %s AND v.access_attested_at <= %s
               AND fact.verification_at <= %s
+              AND rel.updated_at <= %s
             """,
-            (symbol, listing_start, linked_ids, received, received, received),
+            (symbol, listing_start, linked_ids, received, received, received, received),
         )
         grades = []
         reviewed = False
@@ -3948,7 +4112,6 @@ def _save_limit_assessment(
             published,
             fact_published,
         ) in cursor.fetchall():
-            proof_clock = max(proof_clock, min(checked, received))
             verified_relation = confidence == "VERIFIED" and kind in (
                 "DIRECT",
                 "INDIRECT",
@@ -3956,7 +4119,9 @@ def _save_limit_assessment(
             if verdict == "VERIFIED" or (
                 verdict == "DISPUTED" and evidence_id in counter_ids
             ):
-                reviewed = reviewed or verified_relation
+                if verified_relation:
+                    reviewed = True
+                    proof_clock = max(proof_clock, checked)
             if (
                 evidence_id not in support_ids
                 or verdict == "DISPUTED"

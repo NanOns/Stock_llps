@@ -307,7 +307,14 @@ export function mount(root, context = {}) {
       if ((tab === "daily" || tab === "clusters") && offset === 0) {
         const auto = await readCurrentResearchStatus(signal);
         if (signal.aborted) return;
-        summary.append(currentResearchStatusBlock(auto));
+        if (
+          auto &&
+          (context.params?.researchDate
+            ? result.research_date === auto.research_date
+            : target === auto.market_session)
+        ) {
+          summary.append(currentResearchStatusBlock(auto));
+        }
       }
       if (tab === "clusters") {
         renderClusters(result, offset);

@@ -70,11 +70,14 @@ export function currentResearchStatusBlock(auto) {
         ["最新已保存研究", auto.last_submission_accepted_at || "暂无"],
         ["最近市场检索完成", auto.last_market_search_completed_at || "待核"],
         ["已就绪行情锚", auto.market_session || "未就绪"],
-        ["四域市场覆盖", statusLabel(auto.market_coverage_status)],
+        [
+          "四域市场覆盖（截至检索时钟）",
+          statusLabel(auto.market_coverage_status),
+        ],
         [
           "当前候选",
           [
-            auto.has_theme_research_candidates && "持续主题",
+            auto.has_theme_research_candidates && "主题待核",
             auto.has_financial_review_candidates && "财务变化",
             auto.has_market_change_candidates && "市场变化",
           ]
@@ -83,7 +86,7 @@ export function currentResearchStatusBlock(auto) {
         ],
         [
           "当日确证待查 / 已处置",
-          `${auto.new_t0_pending} / ${auto.new_t0_reviewed} · ${statusLabel(auto.new_t0_birth_coverage)}`,
+          `${auto.new_t0_pending || (auto.new_t0_birth_coverage === "COMPLETE" ? 0 : "未知")} / ${auto.new_t0_reviewed || (auto.new_t0_birth_coverage === "COMPLETE" ? 0 : "未知")} · ${statusLabel(auto.new_t0_birth_coverage)}`,
         ],
         [
           "较早待查 / 已处置",

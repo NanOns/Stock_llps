@@ -3166,6 +3166,7 @@ def read_limit_event(
     sessions: Sequence[date],
     view: str = "RETROSPECTIVE",
     cutoff: date | None = None,
+    saved_cutoff: datetime | None = None,
 ) -> dict[str, Any]:
     """读取一个T0的有界观察、期限结局及实际时间可见的归因证据。"""
     from .catalysts import (
@@ -3190,6 +3191,7 @@ def read_limit_event(
         else None
     )
     if saved_before is not None:
+        saved_before = min(saved_before, saved_cutoff) if saved_cutoff else saved_before
         clock = saved_before
     with _transaction(config, write=False) as (_, cursor, _):
 
@@ -3216,7 +3218,11 @@ def read_limit_event(
                 """,
                 (event_id, as_of, saved_before),
             )
-            status = "HISTORY_UNAVAILABLE" if cursor.fetchone() else "NOT_COMPUTED"
+            status = (
+                "HISTORY_UNAVAILABLE"
+                if cursor.fetchone() or saved_cutoff is not None
+                else "NOT_COMPUTED"
+            )
             return {"status": status, "event": None}
         event = events[0]
         if saved_before is not None:
@@ -3393,9 +3399,13 @@ def read_limit_event(
             and obs["identity_state"] in {"AT_BIRTH", "CONTINUOUS"}
         )
         symbol = event["source_symbol"]
-        price_rows = _read_observation_prices(
-            cursor, symbols=[symbol], sessions=allowed, cutoff=cutoff or as_of
-        ).get(symbol, {})
+        price_rows = (
+            _read_observation_prices(
+                cursor, symbols=[symbol], sessions=allowed, cutoff=cutoff or as_of
+            ).get(symbol, {})
+            if saved_cutoff is None
+            else {}
+        )
         if saved_before is not None:
             price_rows = {
                 day: row

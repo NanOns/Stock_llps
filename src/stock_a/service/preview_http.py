@@ -4581,6 +4581,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         config,
                         research_date=research_date,
                         symbol=symbol,
+                        market_cutoff=self.preview_server.state.research_cutoff,
                         offset=_nonnegative_int(values.get("offset", "0"), "offset"),
                         limit=_positive_int(
                             _nonnegative_int(values.get("limit", "24"), "limit", 100),
