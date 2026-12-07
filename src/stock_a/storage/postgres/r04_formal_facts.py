@@ -43,6 +43,83 @@ def _to_fraction(num: Any, den: Any) -> Fraction | None:
     return Fraction(Decimal(num)) / Fraction(d)
 
 
+def resolve_prior_official_session(session_date: date) -> date | None:
+    """按官方交易日历查找指定交易日的紧邻前一官方会话；首日或不在日历返回 None。"""
+    from stock_a.research.entry_context.sessions import _load_calendar
+
+    _payload, _meta, _rev, sessions = _load_calendar(session_date)
+    try:
+        idx = sessions.index(session_date)
+    except ValueError:
+        return None
+    return sessions[idx - 1] if idx > 0 else None
+
+
+def short_risk_contract_label(contract: str | None) -> str:
+    """返回风险合同的简短版本标签（用于只读说明展示）。"""
+    if contract == "STOCK_A_STOCK_RISK_COMPOSITION_R1":
+        return "R1"
+    if contract == "STOCK_A_STOCK_RISK_COMPOSITION_R2":
+        return "R2"
+    return str(contract or "UNKNOWN")
+
+
+def build_risk_rule_change_context(
+    *,
+    current_contract: str | None,
+    prior_contract: str | None,
+    prior_session: date | None,
+    prior_risk_level: str | None = None,
+    prior_risk_quality: str | None = None,
+) -> dict[str, Any]:
+    """复用前后日已持久化 risk_contract 构造规则切换只读解释（不伪造市场变化事件）。"""
+    prior_session_iso = prior_session.isoformat() if prior_session is not None else None
+    if prior_session is None or prior_contract is None or current_contract is None:
+        return {
+            "risk_rule_changed": False,
+            "prior_risk_contract": prior_contract,
+            "prior_risk_session": prior_session_iso,
+            "prior_risk_level": prior_risk_level,
+            "prior_risk_quality": prior_risk_quality,
+            "risk_rule_change_note": None,
+            "rule_change_annotations": [],
+        }
+    changed = (
+        not prior_contract
+        or prior_contract == "UNKNOWN"
+        or not current_contract
+        or current_contract == "UNKNOWN"
+        or prior_contract != current_contract
+    )
+    if not changed:
+        return {
+            "risk_rule_changed": False,
+            "prior_risk_contract": prior_contract,
+            "prior_risk_session": prior_session_iso,
+            "prior_risk_level": prior_risk_level,
+            "prior_risk_quality": prior_risk_quality,
+            "risk_rule_change_note": None,
+            "rule_change_annotations": [],
+        }
+    prev_short = short_risk_contract_label(prior_contract)
+    curr_short = short_risk_contract_label(current_contract)
+    note = (
+        f"风险评估规则由 {prev_short} 切换至 {curr_short}"
+        f"（前一官方会话 {prior_session_iso} 为 {prev_short}），"
+        "当日风险等级差异含规则口径变化，系统已自动抑制自然风险升降 Radar 事件，"
+        "不计为自然风险改善或恶化。"
+    )
+    return {
+        "risk_rule_changed": True,
+        "prior_risk_contract": prior_contract,
+        "prior_risk_session": prior_session_iso,
+        "prior_risk_level": prior_risk_level,
+        "prior_risk_quality": prior_risk_quality,
+        "risk_rule_change_note": note,
+        "rule_change_annotations": ["RULE_CHANGED"],
+    }
+
+
 def _persist_d2_day_bundle_in_cursor(
     cursor: Any,
     *,
@@ -1053,11 +1130,111 @@ def read_stock_priority_page(
         }
 
 
+def _read_stock_risk_summary_and_rows_in_cursor(
+    cursor: Any,
+    *,
+    session_date: date,
+    source_symbol: str | None = None,
+    include_rule_change: bool = True,
+) -> dict[str, Any]:
+    """在已打开的只读游标内查询指定交易日股票风险明细、覆盖率与跨日规则切换解释。"""
+    summary_row = cursor.execute(
+        """
+        SELECT COUNT(*),
+               COUNT(*) FILTER (WHERE risk_quality = 'OBSERVED'),
+               COUNT(*) FILTER (WHERE risk_quality = 'UNKNOWN')
+        FROM stock.stock_risk_day_facts
+        WHERE target_session = %s
+        """,
+        (session_date,),
+    ).fetchone()
+    total, known, unknown_cnt = (
+        int(summary_row[0]),
+        int(summary_row[1]),
+        int(summary_row[2]),
+    )
+    where = ["target_session = %s"]
+    params: list[Any] = [session_date]
+    if source_symbol is not None:
+        where.append("source_symbol = %s")
+        params.append(source_symbol)
+    rows = cursor.execute(
+        f"""
+        SELECT target_session, source_symbol, coordinate_id, selected_episode_id,
+               structure_applicability, support_applicability, risk_level, risk_quality,
+               risk_reason, lower_bound, upper_bound, primary_reason,
+               confirmed_reasons, possible_reasons,
+               damage_value, damage_quality, extension_value, extension_quality,
+               invalidated_value, invalidated_quality, shallow_breach_value, shallow_breach_quality,
+               risk_contract, acute_shock_value, acute_shock_quality,
+               acute_shock_possible, acute_shock_confirmed_reasons,
+               acute_shock_possible_reasons, exposure_confirmed_flags,
+               exposure_unknown_flags, exposure_quality
+        FROM stock.stock_risk_day_facts
+        WHERE {" AND ".join(where)}
+        ORDER BY source_symbol
+        """,
+        tuple(params),
+    ).fetchall()
+    cols = [d[0] for d in cursor.description]
+
+    prior_session = (
+        resolve_prior_official_session(session_date) if include_rule_change else None
+    )
+    prior_by_symbol: dict[str, tuple[str | None, str | None, str | None]] = {}
+    if include_rule_change and prior_session is not None and rows:
+        p_where = ["target_session = %s"]
+        p_params: list[Any] = [prior_session]
+        if source_symbol is not None:
+            p_where.append("source_symbol = %s")
+            p_params.append(source_symbol)
+        p_rows = cursor.execute(
+            f"""
+            SELECT source_symbol, risk_contract, risk_level, risk_quality
+            FROM stock.stock_risk_day_facts
+            WHERE {" AND ".join(p_where)}
+            """,
+            tuple(p_params),
+        ).fetchall()
+        prior_by_symbol = {
+            str(r[0]): (r[1], r[2], r[3]) for r in p_rows if r[0] is not None
+        }
+
+    items: list[dict[str, Any]] = []
+    rule_changed_count = 0
+    for r in rows:
+        item = dict(zip(cols, r))
+        if include_rule_change:
+            p_info = prior_by_symbol.get(str(item["source_symbol"]))
+            rc_ctx = build_risk_rule_change_context(
+                current_contract=item.get("risk_contract"),
+                prior_contract=p_info[0] if p_info is not None else None,
+                prior_session=prior_session,
+                prior_risk_level=p_info[1] if p_info is not None else None,
+                prior_risk_quality=p_info[2] if p_info is not None else None,
+            )
+            item.update(rc_ctx)
+            if rc_ctx["risk_rule_changed"]:
+                rule_changed_count += 1
+        items.append(item)
+
+    return {
+        "session_date": session_date.isoformat(),
+        "total": total,
+        "known": known,
+        "unknown": unknown_cnt,
+        "coverage": (known / total) if total > 0 else None,
+        "rule_changed_count": rule_changed_count,
+        "items": items,
+    }
+
+
 def read_stock_risk_summary_and_rows(
     config: Mapping[str, Any],
     *,
     session_date: date,
     source_symbol: str | None = None,
+    include_rule_change: bool = True,
 ) -> dict[str, Any]:
     """只读查询指定交易日股票风险明细与覆盖率汇总。"""
     with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
@@ -1065,53 +1242,138 @@ def read_stock_risk_summary_and_rows(
         cursor,
         _scope,
     ):
-        summary_row = cursor.execute(
-            """
-            SELECT COUNT(*),
-                   COUNT(*) FILTER (WHERE risk_quality = 'OBSERVED'),
-                   COUNT(*) FILTER (WHERE risk_quality = 'UNKNOWN')
-            FROM stock.stock_risk_day_facts
-            WHERE target_session = %s
-            """,
-            (session_date,),
-        ).fetchone()
-        total, known, unknown_cnt = (
-            int(summary_row[0]),
-            int(summary_row[1]),
-            int(summary_row[2]),
+        return _read_stock_risk_summary_and_rows_in_cursor(
+            cursor,
+            session_date=session_date,
+            source_symbol=source_symbol,
+            include_rule_change=include_rule_change,
         )
-        where = ["target_session = %s"]
-        params: list[Any] = [session_date]
+
+
+def _read_stock_radar_and_near_miss_in_cursor(
+    cursor: Any,
+    *,
+    session_date: date,
+    source_symbol: str | None = None,
+) -> dict[str, Any]:
+    """在已打开游标内只读查询 Radar 真实事件、Near-Miss 与前后日风险规则切换说明（不伪造事件）。"""
+    where = ["target_session = %s"]
+    params: list[Any] = [session_date]
+    if source_symbol is not None:
+        where.append("source_symbol = %s")
+        params.append(source_symbol)
+    radar_rows = cursor.execute(
+        f"""
+        SELECT target_session, source_symbol, event_type, episode_id,
+               display_order, is_primary_event, why_now, waiting_for,
+               invalid_if, annotation_flags, evidence_summary
+        FROM stock.stock_radar_day_events
+        WHERE {" AND ".join(where)}
+        ORDER BY display_order ASC
+        """,
+        tuple(params),
+    ).fetchall()
+    r_cols = [d[0] for d in cursor.description]
+    nm_rows = cursor.execute(
+        f"""
+        SELECT target_session, source_symbol, scenario, path_id, failed_predicate,
+               gap_numerator, gap_denominator, tolerance_numerator, tolerance_denominator,
+               gap_ratio_numerator, gap_ratio_denominator, emergence_rank,
+               delta3_numerator, delta3_denominator, stable_id, display_order,
+               hard_gates_summary
+        FROM stock.stock_near_miss_day_facts
+        WHERE {" AND ".join(where)}
+        ORDER BY display_order ASC
+        """,
+        tuple(params),
+    ).fetchall()
+    nm_cols = [d[0] for d in cursor.description]
+    nm_items = []
+    for r in nm_rows:
+        item = dict(zip(nm_cols, r))
+        item["gap"] = _to_fraction(
+            item.pop("gap_numerator"), item.pop("gap_denominator")
+        )
+        item["tolerance"] = _to_fraction(
+            item.pop("tolerance_numerator"), item.pop("tolerance_denominator")
+        )
+        item["gap_ratio"] = _to_fraction(
+            item.pop("gap_ratio_numerator"), item.pop("gap_ratio_denominator")
+        )
+        item["delta3"] = _to_fraction(
+            item.pop("delta3_numerator"), item.pop("delta3_denominator")
+        )
+        nm_items.append(item)
+
+    # 复用前后日已持久化 stock_risk_day_facts.risk_contract 派生只读规则切换说明（无其他 Radar 事件时同样可读回）
+    rule_change_explanations: list[dict[str, Any]] = []
+    prior_session = resolve_prior_official_session(session_date)
+    if prior_session is not None:
+        rc_where = ["cur.target_session = %s"]
+        rc_params: list[Any] = [prior_session, session_date]
         if source_symbol is not None:
-            where.append("source_symbol = %s")
-            params.append(source_symbol)
-        rows = cursor.execute(
+            rc_where.append("cur.source_symbol = %s")
+            rc_params.append(source_symbol)
+        rc_rows = cursor.execute(
             f"""
-            SELECT target_session, source_symbol, coordinate_id, selected_episode_id,
-                   structure_applicability, support_applicability, risk_level, risk_quality,
-                   risk_reason, lower_bound, upper_bound, primary_reason,
-                   confirmed_reasons, possible_reasons,
-                   damage_value, damage_quality, extension_value, extension_quality,
-                   invalidated_value, invalidated_quality, shallow_breach_value, shallow_breach_quality,
-                   risk_contract, acute_shock_value, acute_shock_quality,
-                   acute_shock_possible, acute_shock_confirmed_reasons,
-                   acute_shock_possible_reasons, exposure_confirmed_flags,
-                   exposure_unknown_flags, exposure_quality
-            FROM stock.stock_risk_day_facts
-            WHERE {" AND ".join(where)}
-            ORDER BY source_symbol
+            SELECT cur.source_symbol,
+                   cur.risk_contract,
+                   cur.risk_level,
+                   cur.risk_quality,
+                   prev.risk_contract AS prior_risk_contract,
+                   prev.risk_level AS prior_risk_level,
+                   prev.risk_quality AS prior_risk_quality
+            FROM stock.stock_risk_day_facts cur
+            JOIN stock.stock_risk_day_facts prev
+              ON prev.source_symbol = cur.source_symbol
+             AND prev.target_session = %s
+            WHERE {" AND ".join(rc_where)}
+              AND (
+                  cur.risk_contract IS DISTINCT FROM prev.risk_contract
+                  OR cur.risk_contract = 'UNKNOWN'
+                  OR prev.risk_contract = 'UNKNOWN'
+              )
+            ORDER BY cur.source_symbol ASC
             """,
-            tuple(params),
+            tuple(rc_params),
         ).fetchall()
-        cols = [d[0] for d in cursor.description]
-        return {
-            "session_date": session_date.isoformat(),
-            "total": total,
-            "known": known,
-            "unknown": unknown_cnt,
-            "coverage": (known / total) if total > 0 else None,
-            "items": [dict(zip(cols, r)) for r in rows],
-        }
+        for (
+            sym_val,
+            curr_contract,
+            curr_level,
+            _curr_quality,
+            prior_contract,
+            prior_level,
+            prior_quality,
+        ) in rc_rows:
+            rc_ctx = build_risk_rule_change_context(
+                current_contract=curr_contract,
+                prior_contract=prior_contract,
+                prior_session=prior_session,
+                prior_risk_level=prior_level,
+                prior_risk_quality=prior_quality,
+            )
+            if rc_ctx["risk_rule_changed"]:
+                rule_change_explanations.append(
+                    {
+                        "source_symbol": str(sym_val),
+                        "target_session": session_date.isoformat(),
+                        "prior_session": prior_session.isoformat(),
+                        "prior_risk_contract": prior_contract,
+                        "risk_contract": curr_contract,
+                        "prior_risk_level": prior_level,
+                        "risk_level": curr_level,
+                        "annotation_flags": list(rc_ctx["rule_change_annotations"]),
+                        "explanation": rc_ctx["risk_rule_change_note"],
+                    }
+                )
+
+    return {
+        "session_date": session_date.isoformat(),
+        "radar_events": [dict(zip(r_cols, r)) for r in radar_rows],
+        "near_miss_items": nm_items,
+        "rule_change_explanations": rule_change_explanations,
+    }
 
 
 def read_stock_radar_and_near_miss(
@@ -1120,60 +1382,13 @@ def read_stock_radar_and_near_miss(
     session_date: date,
     source_symbol: str | None = None,
 ) -> dict[str, Any]:
-    """只读查询指定交易日Radar事件与Near-Miss解释。"""
+    """只读查询指定交易日Radar事件、Near-Miss与风险规则切换说明。"""
     with source_raw._transaction(config, write=False) as (_conn, cursor, _scope):
-        where = ["target_session = %s"]
-        params: list[Any] = [session_date]
-        if source_symbol is not None:
-            where.append("source_symbol = %s")
-            params.append(source_symbol)
-        radar_rows = cursor.execute(
-            f"""
-            SELECT target_session, source_symbol, event_type, episode_id,
-                   display_order, is_primary_event, why_now, waiting_for,
-                   invalid_if, annotation_flags, evidence_summary
-            FROM stock.stock_radar_day_events
-            WHERE {" AND ".join(where)}
-            ORDER BY display_order ASC
-            """,
-            tuple(params),
-        ).fetchall()
-        r_cols = [d[0] for d in cursor.description]
-        nm_rows = cursor.execute(
-            f"""
-            SELECT target_session, source_symbol, scenario, path_id, failed_predicate,
-                   gap_numerator, gap_denominator, tolerance_numerator, tolerance_denominator,
-                   gap_ratio_numerator, gap_ratio_denominator, emergence_rank,
-                   delta3_numerator, delta3_denominator, stable_id, display_order,
-                   hard_gates_summary
-            FROM stock.stock_near_miss_day_facts
-            WHERE {" AND ".join(where)}
-            ORDER BY display_order ASC
-            """,
-            tuple(params),
-        ).fetchall()
-        nm_cols = [d[0] for d in cursor.description]
-        nm_items = []
-        for r in nm_rows:
-            item = dict(zip(nm_cols, r))
-            item["gap"] = _to_fraction(
-                item.pop("gap_numerator"), item.pop("gap_denominator")
-            )
-            item["tolerance"] = _to_fraction(
-                item.pop("tolerance_numerator"), item.pop("tolerance_denominator")
-            )
-            item["gap_ratio"] = _to_fraction(
-                item.pop("gap_ratio_numerator"), item.pop("gap_ratio_denominator")
-            )
-            item["delta3"] = _to_fraction(
-                item.pop("delta3_numerator"), item.pop("delta3_denominator")
-            )
-            nm_items.append(item)
-        return {
-            "session_date": session_date.isoformat(),
-            "radar_events": [dict(zip(r_cols, r)) for r in radar_rows],
-            "near_miss_items": nm_items,
-        }
+        return _read_stock_radar_and_near_miss_in_cursor(
+            cursor,
+            session_date=session_date,
+            source_symbol=source_symbol,
+        )
 
 
 def read_d0_pb_continue_day_facts(

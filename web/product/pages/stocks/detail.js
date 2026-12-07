@@ -845,6 +845,21 @@ export function mountStockDetailView(
       ),
     );
 
+    if (rk.risk_rule_changed === true || row.risk_rule_changed === true) {
+      const ruleNote =
+        rk.risk_rule_change_note ||
+        row.risk_rule_change_note ||
+        reasonLabel("RULE_CHANGED");
+      riskFactors.appendChild(
+        buildFactorItem(
+          "规则版本切换说明（RULE_CHANGED）",
+          ruleNote,
+          "规则切换",
+          "tag tag-warn",
+        ),
+      );
+    }
+
     riskCard.append(riskHead, riskConcl, riskFactors);
 
     // 卡片 2：当前场景规则与结构说明
@@ -948,19 +963,35 @@ export function mountStockDetailView(
           .map((c) => reasonLabel(c)),
       ),
     );
+    const ruleChangedList = Array.isArray(r04Sum.rule_change_explanations)
+      ? r04Sum.rule_change_explanations
+      : [];
+    const symRuleChanged =
+      rk.risk_rule_changed === true ||
+      row.risk_rule_changed === true ||
+      ruleChangedList.some((x) => String(x?.source_symbol || "") === symbol);
+    const symRuleChangeNote =
+      rk.risk_rule_change_note ||
+      row.risk_rule_change_note ||
+      ruleChangedList.find((x) => String(x?.source_symbol || "") === symbol)
+        ?.explanation ||
+      reasonLabel("RULE_CHANGED");
+
     const whyText = row.why_now
       ? reasonLabel(row.why_now)
       : row.material_change_reason
         ? reasonLabel(row.material_change_reason)
-        : prioSt === "RANKABLE" &&
-            row.improvement_age != null &&
-            Number(row.improvement_age) > 0
-          ? `走势与指标持续改善第 ${Number(row.improvement_age)} 个交易日，各项排序指标齐全。`
-          : prioSt === "RANKABLE"
-            ? "各项排序指标齐全，当日无新增突发异动事件，保持常规跟踪。"
-            : exclReasons.length > 0
-              ? `当前未进入正式排序：${exclReasons.join("；")}。`
-              : "当日无新增异动事件记录。";
+        : symRuleChanged
+          ? `当日无新增市场异动事件；但风险规则版本已切换（不计为自然风险改善或恶化）。${symRuleChangeNote}`
+          : prioSt === "RANKABLE" &&
+              row.improvement_age != null &&
+              Number(row.improvement_age) > 0
+            ? `走势与指标持续改善第 ${Number(row.improvement_age)} 个交易日，各项排序指标齐全。`
+            : prioSt === "RANKABLE"
+              ? "各项排序指标齐全，当日无新增突发异动事件，保持常规跟踪。"
+              : exclReasons.length > 0
+                ? `当前未进入正式排序：${exclReasons.join("；")}。`
+                : "当日无新增异动事件记录。";
 
     const chConcl = document.createElement("div");
     chConcl.className = "explain-conclusion";
@@ -968,6 +999,16 @@ export function mountStockDetailView(
 
     const chFactors = document.createElement("div");
     chFactors.className = "factor-list";
+    if (symRuleChanged) {
+      chFactors.appendChild(
+        buildFactorItem(
+          "跨日风险规则切换注记",
+          symRuleChangeNote,
+          "规则切换",
+          "tag tag-warn",
+        ),
+      );
+    }
     chFactors.appendChild(
       buildFactorItem(
         "还在等什么确认条件",

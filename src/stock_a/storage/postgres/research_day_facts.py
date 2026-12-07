@@ -2750,6 +2750,7 @@ def _read_r04_formal_summary_readonly(
             "known": risk_summary["known"],
             "unknown": risk_summary["unknown"],
             "coverage": risk_summary["coverage"],
+            "rule_changed_count": risk_summary.get("rule_changed_count", 0),
             "by_symbol": {
                 row["source_symbol"]: row
                 for row in risk_summary["items"]
@@ -2759,6 +2760,11 @@ def _read_r04_formal_summary_readonly(
         "stock_priority": priority_page_data,
         "radar_events": radar_nm["radar_events"],
         "near_miss_items": radar_nm["near_miss_items"],
+        "rule_change_explanations": [
+            item
+            for item in radar_nm.get("rule_change_explanations", ())
+            if not projection_set or item.get("source_symbol") in projection_set
+        ],
     }
 
 

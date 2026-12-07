@@ -152,6 +152,8 @@ export const REASON_LABELS = {
     "当日重度急性量价冲击叠加短期高偏离或轻破支撑（极高研究警示）",
   ACUTE_SHOCK_COMPLETION_AMBIGUOUS:
     "当日急性量价冲击因部分行情或限价输入缺失暂未唯一确定",
+  ACUTE_SHOCK_TRADE_STATUS_UNKNOWN:
+    "当日交易状态未知且缺少独立成交证据，无法排除停牌或急性冲击",
   CLOSE_LIMIT_DOWN: "收盘跌停",
   SEVERE_SINGLE_DAY_DROP: "单日重挫（主板 ≤ -7% 或创科/无涨跌幅 ≤ -10%）",
   ONE_WORD_OPEN_SEVERE_DROP: "连板后昨日一字涨停，今日开板大幅收阴",

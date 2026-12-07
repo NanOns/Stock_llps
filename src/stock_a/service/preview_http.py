@@ -4501,7 +4501,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             "排序状态筛选须为RANKABLE、EXCLUDED或UNKNOWN",
                         )
                     from stock_a.storage.postgres import source_raw
+                    from stock_a.storage.postgres.r04_formal_facts import (
+                        build_risk_rule_change_context,
+                        resolve_prior_official_session,
+                    )
 
+                    prev_session_rk = resolve_prior_official_session(target)
                     with source_raw._transaction(
                         self.preview_server.state.config,
                         write=False,
@@ -4599,7 +4604,10 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 rk.acute_shock_confirmed_reasons,
                                 rk.exposure_confirmed_flags,
                                 rk.exposure_unknown_flags,
-                                rk.exposure_quality
+                                rk.exposure_quality,
+                                prk.risk_contract,
+                                prk.risk_level,
+                                prk.risk_quality
                             FROM tot t
                             LEFT JOIN paged p ON TRUE
                             LEFT JOIN stock.source_symbol_display_names n ON n.source_symbol = p.source_symbol
@@ -4607,6 +4615,10 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 ON r.source_symbol = p.source_symbol AND r.session_date = %s
                             LEFT JOIN stock.stock_risk_day_facts rk
                                 ON rk.source_symbol = p.source_symbol AND rk.target_session = %s
+                            LEFT JOIN stock.stock_risk_day_facts prk
+                                ON %s::date IS NOT NULL
+                               AND prk.source_symbol = p.source_symbol
+                               AND prk.target_session = %s::date
                             LEFT JOIN stock.d2_primary_episode_day_facts d2
                                 ON d2.entity_type = 'STOCK'
                                AND d2.entity_id = p.source_symbol
@@ -4647,6 +4659,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 offset_rk,
                                 target,
                                 target,
+                                prev_session_rk,
+                                prev_session_rk,
                                 target,
                                 target,
                                 target,
@@ -4664,6 +4678,13 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 (raw_c - raw_p) / raw_p
                                 if raw_c is not None and raw_p is not None and raw_p > 0
                                 else None
+                            )
+                            rk_rule_ctx = build_risk_rule_change_context(
+                                current_contract=row[21],
+                                prior_contract=row[28],
+                                prior_session=prev_session_rk,
+                                prior_risk_level=row[29],
+                                prior_risk_quality=row[30],
                             )
                             rk_items.append(
                                 {
@@ -4711,6 +4732,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     if row[26] is not None
                                     else None,
                                     "exposure_quality": row[27],
+                                    **rk_rule_ctx,
                                 }
                             )
                     self._send_json(
@@ -4754,7 +4776,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             "排序状态筛选须为RANKABLE、EXCLUDED或UNKNOWN",
                         )
                     from stock_a.storage.postgres import source_raw
+                    from stock_a.storage.postgres.r04_formal_facts import (
+                        build_risk_rule_change_context,
+                        resolve_prior_official_session,
+                    )
 
+                    prev_session_ch = resolve_prior_official_session(target)
                     with source_raw._transaction(
                         self.preview_server.state.config,
                         write=False,
@@ -4900,6 +4927,9 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     rk.exposure_confirmed_flags,
                                     rk.exposure_unknown_flags,
                                     rk.exposure_quality,
+                                    prk.risk_contract AS prior_risk_contract,
+                                    prk.risk_level AS prior_risk_level,
+                                    prk.risk_quality AS prior_risk_quality,
                                     cs.rps5,
                                     cs.rps20,
                                     d2.primary_status,
@@ -4918,6 +4948,10 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 LEFT JOIN stock.source_symbol_display_names n ON n.source_symbol = f.source_symbol
                                 LEFT JOIN stock.source_raw_daily r ON r.source_symbol = f.source_symbol AND r.session_date = %s
                                 LEFT JOIN stock.stock_risk_day_facts rk ON rk.source_symbol = f.source_symbol AND rk.target_session = %s
+                                LEFT JOIN stock.stock_risk_day_facts prk
+                                    ON %s::date IS NOT NULL
+                                   AND prk.source_symbol = f.source_symbol
+                                   AND prk.target_session = %s::date
                                 LEFT JOIN stock.source_cross_section_day_facts cs ON cs.source_symbol = f.source_symbol AND cs.target_session = %s
                                 LEFT JOIN stock.d2_primary_episode_day_facts d2
                                     ON d2.entity_type = 'STOCK' AND d2.entity_id = f.source_symbol AND d2.session_date = %s
@@ -4952,7 +4986,10 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 p.acute_shock_confirmed_reasons,
                                 p.exposure_confirmed_flags,
                                 p.exposure_unknown_flags,
-                                p.exposure_quality
+                                p.exposure_quality,
+                                p.prior_risk_contract,
+                                p.prior_risk_level,
+                                p.prior_risk_quality
                             FROM tot t
                             LEFT JOIN paged p ON TRUE
                             ORDER BY p.rn ASC NULLS LAST
@@ -4968,6 +5005,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 priority_status_ch,
                                 target,
                                 target,
+                                prev_session_ch,
+                                prev_session_ch,
                                 target,
                                 target,
                                 limit_ch,
@@ -4986,6 +5025,13 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 (raw_c - raw_p) / raw_p
                                 if raw_c is not None and raw_p is not None and raw_p > 0
                                 else None
+                            )
+                            ch_rule_ctx = build_risk_rule_change_context(
+                                current_contract=row[18],
+                                prior_contract=row[25],
+                                prior_session=prev_session_ch,
+                                prior_risk_level=row[26],
+                                prior_risk_quality=row[27],
                             )
                             ch_items.append(
                                 {
@@ -5028,6 +5074,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     if row[23] is not None
                                     else None,
                                     "exposure_quality": row[24],
+                                    **ch_rule_ctx,
                                 }
                             )
                     self._send_json(
@@ -5322,7 +5369,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     ]
                     if syms:
                         from stock_a.storage.postgres import source_raw
+                        from stock_a.storage.postgres.r04_formal_facts import (
+                            build_risk_rule_change_context,
+                            resolve_prior_official_session,
+                        )
 
+                        prev_session_en = resolve_prior_official_session(target)
                         d2_map = (
                             r04_sum.get("d2_primary_by_symbol")
                             if isinstance(r04_sum.get("d2_primary_by_symbol"), dict)
@@ -5376,11 +5428,18 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     rk.acute_shock_possible_reasons,
                                     rk.exposure_confirmed_flags,
                                     rk.exposure_unknown_flags,
-                                    rk.exposure_quality
+                                    rk.exposure_quality,
+                                    prk.risk_contract,
+                                    prk.risk_level,
+                                    prk.risk_quality
                                 FROM stock.source_raw_daily r
                                 LEFT JOIN stock.stock_risk_day_facts rk
                                     ON rk.source_symbol = r.source_symbol
                                    AND rk.target_session = r.session_date
+                                LEFT JOIN stock.stock_risk_day_facts prk
+                                    ON %s::date IS NOT NULL
+                                   AND prk.source_symbol = r.source_symbol
+                                   AND prk.target_session = %s::date
                                 LEFT JOIN stock.d2_primary_episode_day_facts d2
                                     ON d2.entity_type = 'STOCK'
                                    AND d2.entity_id = r.source_symbol
@@ -5424,7 +5483,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 WHERE r.session_date = %s
                                   AND r.source_symbol = ANY(%s)
                                 """,
-                                (target, syms),
+                                (prev_session_en, prev_session_en, target, syms),
                             )
                             enrich_map = {}
                             for row in cur.fetchall():
@@ -5437,6 +5496,13 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     else None
                                 )
                                 d2_info = d2_map.get(sym_k) or {}
+                                en_rule_ctx = build_risk_rule_change_context(
+                                    current_contract=row[32],
+                                    prior_contract=row[41],
+                                    prior_session=prev_session_en,
+                                    prior_risk_level=row[42],
+                                    prior_risk_quality=row[43],
+                                )
                                 enrich_map[sym_k] = {
                                     "raw_close": rc,
                                     "raw_pct_chg": pct,
@@ -5472,6 +5538,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     "risk_quality": row[15],
                                     "risk_reason": row[16] or row[19],
                                     "risk_primary_reason": row[19],
+                                    "risk_rule_changed": en_rule_ctx[
+                                        "risk_rule_changed"
+                                    ],
+                                    "risk_rule_change_note": en_rule_ctx[
+                                        "risk_rule_change_note"
+                                    ],
                                     "risk_detail": {
                                         "risk_level": row[5] or "UNKNOWN",
                                         "risk_quality": row[15],
@@ -5514,6 +5586,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                         if row[39] is not None
                                         else None,
                                         "exposure_quality": row[40],
+                                        **en_rule_ctx,
                                     }
                                     if row[15] is not None or row[5] is not None
                                     else None,

@@ -260,16 +260,24 @@ def evaluate_acute_shock(
     prev_ma20: FieldValue,
     prev_raw_high: FieldValue | None = None,
     prev_raw_low: FieldValue | None = None,
+    raw_volume: FieldValue | None = None,
+    raw_amount: FieldValue | None = None,
 ) -> AcuteShockAssessment:
     """按 R2 合同在子谓词层严格执行三态归并，输出当日急性量价冲击评估（纯函数、零 I/O）。"""
     if not raw_source_ref or not qfq_source_ref:
         raise ValueError("评估急性冲击必须分别绑定 RAW 与 QFQ 真实来源引用")
     composite_ref = f"ACUTE[{raw_source_ref}|{qfq_source_ref}]"
 
-    # 1. 已证停牌校验（严禁凭缺行或未知 tradestatus 推停牌）
-    ts_val = (
-        str(raw_tradestatus.value) if raw_tradestatus.quality == "OBSERVED" else None
-    )
+    # 1. 已证停牌与交易状态枚举校验（严禁凭缺行或未知 tradestatus 推停牌）
+    if raw_tradestatus.quality == "OBSERVED":
+        if raw_tradestatus.value is None or str(raw_tradestatus.value) not in {
+            "0",
+            "1",
+        }:
+            raise ValueError(f"当日交易状态枚举非法: {raw_tradestatus.value!r}")
+        ts_val: str | None = str(raw_tradestatus.value)
+    else:
+        ts_val = None
     confirmed_suspended = ts_val == "0" or limit_status == "NA_SUSPENDED"
     if ts_val == "1" and limit_status == "NA_SUSPENDED":
         raise ValueError("当日交易状态正常却标 NA_SUSPENDED，来源事实矛盾")
@@ -513,7 +521,7 @@ def evaluate_acute_shock(
         prev_ge_ma20, curr_lt_ma20, ret1_le_neg3, ar5_ge_15, clv_le_30
     )
 
-    # 7. 若交易状态本身未知（既未证停牌也未证正常交易），已证非触发结果不可强判为正常无冲击
+    # 7. 子谓词三态外包络归并 + 交易状态未知分支真实三态逻辑
     sub_results = {
         "CLOSE_LIMIT_DOWN": h_limit_down,
         "SEVERE_SINGLE_DAY_DROP": h_drop,
@@ -523,39 +531,71 @@ def evaluate_acute_shock(
         "HIGH_VOLUME_BEAR_BAR": m_hv_bear,
         "BREAK_MA20_ON_VOLUME": m_break_ma20,
     }
-    if ts_val != "1":
-        # 当日交易状态非已证正常交易：无法排除停牌(NA->NONE)，也无法凭缺证断言无冲击；
-        # 若已有合法重度/中度指标，仍保留可能值集合，否则退回完整包络。
-        pass
 
     h_state = _tri_or(h_limit_down, h_drop, h_ow_severe)
     m_state = _tri_or(m_ow_div, m_limit_fail, m_hv_bear, m_break_ma20)
 
     if h_state is True:
-        possible: tuple[str, ...] = ("SEVERE",)
+        trading_possible: tuple[str, ...] = ("SEVERE",)
     elif h_state is False and m_state is True:
-        possible = ("MODERATE",)
+        trading_possible = ("MODERATE",)
     elif h_state is False and m_state is False:
-        possible = ("NONE",)
+        trading_possible = ("NONE",)
     elif h_state is False and m_state is None:
-        possible = ("NONE", "MODERATE")
+        trading_possible = ("NONE", "MODERATE")
     elif h_state is None and m_state is True:
-        possible = ("MODERATE", "SEVERE")
+        trading_possible = ("MODERATE", "SEVERE")
     else:
-        possible = ACUTE_LEVELS
+        trading_possible = ACUTE_LEVELS
 
-    # 若当日交易状态本身未知且当前未证明处于正常交易，且没有直接的合法价格证据排除停牌，
-    # 当 possible 仅为 ("SEVERE",) 但未证正常交易时（理论上停牌不会有有效下跌），仍以数据事实为准；
-    # 若交易状态未知导致全部价格缺失，h_state/m_state 自然为 None -> ACUTE_LEVELS。
-    confirmed = tuple(r for r in ACUTE_REASON_ENUM if sub_results[r] is True)
+    r_vol = _exact_observed_fraction(raw_volume, nonnegative=True)
+    r_amt = _exact_observed_fraction(raw_amount, nonnegative=True)
+    if ts_val == "1":
+        trade_applicability_known = True
+    else:
+        # 交易状态本身未知：严格基于同日合法交易/行情证据判断是否已排除停牌，
+        # 绝不将未知自动判为停牌(NOT_APPLICABLE)或无证据强判为正常交易。
+        has_positive_activity = (r_vol is not None and r_vol > 0) or (
+            r_amt is not None and r_amt > 0
+        )
+        has_intraday_spread = (
+            r_high is not None
+            and r_low is not None
+            and r_high > r_low
+            and r_vol != 0
+            and r_amt != 0
+        )
+        trade_applicability_known = (
+            limit_verified
+            or no_limit_today
+            or has_positive_activity
+            or has_intraday_spread
+        )
+
     possible_reasons = tuple(
         r for r in ACUTE_REASON_ENUM if sub_results[r] in (True, None)
     )
-
-    if len(possible) == 1:
-        a_field = FieldValue(possible[0])
+    if trade_applicability_known:
+        possible = trading_possible
+        confirmed = tuple(r for r in ACUTE_REASON_ENUM if sub_results[r] is True)
+        if len(possible) == 1:
+            a_field = FieldValue(possible[0])
+        else:
+            a_field = unknown("ACUTE_SHOCK_COMPLETION_AMBIGUOUS")
     else:
-        a_field = unknown("ACUTE_SHOCK_COMPLETION_AMBIGUOUS")
+        # 无法排除停牌(贡献 NONE 且零急性触发)与正常交易(贡献 trading_possible)两种世界分支，
+        # 合法可能域严格取两分支并集：
+        # - 若正常交易下也确定无冲击(trading_possible == ("NONE",))，则两分支一致收敛为 OBSERVED("NONE")，不扩大无关 UNKNOWN；
+        # - 否则停牌分支无法排除，输出精确并集并标 UNKNOWN_DATA，已证急性子因降为可能子因（独立于 A 的重度/极高风险仍由 compose 保留）。
+        possible = tuple(
+            x for x in ACUTE_LEVELS if x == "NONE" or x in trading_possible
+        )
+        if len(possible) == 1:
+            confirmed = ()
+            a_field = FieldValue(possible[0])
+        else:
+            confirmed = ()
+            a_field = unknown("ACUTE_SHOCK_TRADE_STATUS_UNKNOWN")
 
     return make_acute_shock_assessment(
         entity_id=entity_id,

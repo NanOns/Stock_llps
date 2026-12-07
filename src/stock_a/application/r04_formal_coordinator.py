@@ -299,6 +299,406 @@ def _risk_result_from_pg_row(row: Mapping[str, Any] | None) -> RiskResult | None
     )
 
 
+def _bind_risk_r2_source_inputs(
+    *,
+    rq: Mapping[str, Any],
+    pr: Mapping[str, Any],
+    pl_row: Mapping[str, Any],
+    prev_rq: Mapping[str, Any],
+    prev_pr: Mapping[str, Any],
+    prev_st: Mapping[str, Any],
+    prev_session_exists: bool,
+) -> dict[str, Any]:
+    """逐股校验 R2 风险新增输入的 source_raw_id、实际 source_capture_id 与价格坐标一致性。
+
+    严禁代表捕获等值门、多版本机制或全池单捕获假设：
+    - 当日/前日各股分别按自身 raw_row_id、raw_source_capture_id、qfq_source_capture_id
+      与显式价格坐标（RAW adjustflag=3 / QFQ adjustflag=2 / Profile FORWARD_ADJUSTED /
+      限价与连板 RAW_UNADJUSTED）核验绑定；
+    - 缺证或除权换基后捕获错配仅关闭依赖该输入的子谓词（置 UNKNOWN/None），完整保留独立已证风险。
+    """
+
+    def _pos_int(val: Any) -> int | None:
+        return val if type(val) is int and val > 0 else None
+
+    def _raw_pos_dec_fv(
+        row: Mapping[str, Any],
+        val_key: str,
+        qual_key: str,
+        reason_tag: str,
+        *,
+        bound: bool,
+        require_price_ok: bool = True,
+    ) -> FieldValue:
+        if not bound:
+            return unknown(reason_tag)
+        val = row.get(val_key)
+        qual = row.get(qual_key)
+        if (
+            qual == "OBSERVED"
+            and (not require_price_ok or row.get("price_quality") == "OBSERVED")
+            and val is not None
+        ):
+            d_val = Decimal(str(val))
+            if d_val > 0:
+                return FieldValue(Fraction(d_val))
+        return unknown(reason_tag)
+
+    def _raw_nonneg_dec_fv(
+        row: Mapping[str, Any],
+        val_key: str,
+        qual_key: str,
+        reason_tag: str,
+        *,
+        bound: bool,
+    ) -> FieldValue:
+        if not bound:
+            return unknown(reason_tag)
+        val = row.get(val_key)
+        qual = row.get(qual_key)
+        if qual == "OBSERVED" and val is not None:
+            d_val = Decimal(str(val))
+            if d_val >= 0:
+                return FieldValue(Fraction(d_val))
+        return unknown(reason_tag)
+
+    curr_raw_row_id = _pos_int(
+        rq.get("raw_row_id") if rq.get("raw_row_id") is not None else rq.get("id")
+    )
+    curr_raw_cap = _pos_int(rq.get("raw_source_capture_id"))
+    curr_qfq_cap = _pos_int(rq.get("qfq_source_capture_id"))
+    curr_raw_bound = (
+        curr_raw_row_id is not None
+        and curr_raw_cap is not None
+        and rq.get("bar_status") == "TARGET_PRESENT"
+        and rq.get("raw_adjustflag") is not None
+        and str(rq.get("raw_adjustflag")) == "3"
+    )
+    curr_qfq_bound = (
+        curr_raw_row_id is not None
+        and curr_qfq_cap is not None
+        and rq.get("qfq_bar_status") == "TARGET_PRESENT"
+        and rq.get("qfq_adjustflag") is not None
+        and str(rq.get("qfq_adjustflag")) == "2"
+    )
+    curr_prof_bound = (
+        bool(pr)
+        and curr_qfq_bound
+        and pr.get("price_coordinate") == "FORWARD_ADJUSTED"
+        and _pos_int(pr.get("source_raw_id")) == curr_raw_row_id
+        and _pos_int(pr.get("source_capture_id")) == curr_qfq_cap
+    )
+    curr_pl_bound = (
+        bool(pl_row)
+        and curr_raw_bound
+        and pl_row.get("price_coordinate") == "RAW_UNADJUSTED"
+        and _pos_int(pl_row.get("source_capture_id")) == curr_raw_cap
+    )
+
+    prev_raw_row_id = _pos_int(
+        prev_rq.get("raw_row_id")
+        if prev_rq.get("raw_row_id") is not None
+        else prev_rq.get("id")
+    )
+    prev_raw_cap = _pos_int(prev_rq.get("raw_source_capture_id"))
+    prev_qfq_cap = _pos_int(prev_rq.get("qfq_source_capture_id"))
+    prev_raw_bound = (
+        prev_session_exists
+        and prev_raw_row_id is not None
+        and prev_raw_cap is not None
+        and prev_rq.get("bar_status") == "TARGET_PRESENT"
+        and prev_rq.get("raw_adjustflag") is not None
+        and str(prev_rq.get("raw_adjustflag")) == "3"
+    )
+    prev_qfq_bound = (
+        prev_session_exists
+        and prev_raw_row_id is not None
+        and prev_qfq_cap is not None
+        and prev_rq.get("qfq_bar_status") == "TARGET_PRESENT"
+        and prev_rq.get("qfq_adjustflag") is not None
+        and str(prev_rq.get("qfq_adjustflag")) == "2"
+    )
+    prev_prof_bound = (
+        bool(prev_pr)
+        and prev_qfq_bound
+        and prev_pr.get("price_coordinate") == "FORWARD_ADJUSTED"
+        and _pos_int(prev_pr.get("source_raw_id")) == prev_raw_row_id
+        and _pos_int(prev_pr.get("source_capture_id")) == prev_qfq_cap
+    )
+    prev_streak_bound = (
+        bool(prev_st)
+        and prev_raw_bound
+        and prev_st.get("price_coordinate") == "RAW_UNADJUSTED"
+        and _pos_int(prev_st.get("source_capture_id")) == prev_raw_cap
+    )
+
+    raw_ts_fv = (
+        FieldValue(str(rq["raw_tradestatus_value"]))
+        if curr_raw_bound
+        and rq.get("raw_tradestatus_quality") == "OBSERVED"
+        and rq.get("raw_tradestatus_value") is not None
+        else unknown(
+            "RAW_SOURCE_BINDING_UNPROVEN"
+            if not curr_raw_bound
+            else "RAW_TRADESTATUS_UNKNOWN"
+        )
+    )
+    raw_is_st_fv = (
+        FieldValue(str(rq["raw_is_st_value"]))
+        if curr_raw_bound
+        and rq.get("raw_is_st_quality") == "OBSERVED"
+        and rq.get("raw_is_st_value") is not None
+        else unknown(
+            "RAW_SOURCE_BINDING_UNPROVEN" if not curr_raw_bound else "RAW_IS_ST_UNKNOWN"
+        )
+    )
+    prev_ts_fv = (
+        FieldValue(str(prev_rq["raw_tradestatus_value"]))
+        if prev_raw_bound
+        and prev_rq.get("raw_tradestatus_quality") == "OBSERVED"
+        and prev_rq.get("raw_tradestatus_value") is not None
+        else unknown(
+            "PREV_RAW_SOURCE_BINDING_UNPROVEN"
+            if prev_session_exists and not prev_raw_bound
+            else "PREV_TRADESTATUS_UNKNOWN"
+        )
+    )
+
+    raw_open_fv = _raw_pos_dec_fv(
+        rq,
+        "raw_open",
+        "raw_open_quality",
+        "RAW_SOURCE_BINDING_UNPROVEN" if not curr_raw_bound else "RAW_OPEN_UNKNOWN",
+        bound=curr_raw_bound,
+    )
+    raw_high_fv = _raw_pos_dec_fv(
+        rq,
+        "raw_high",
+        "raw_high_quality",
+        "RAW_SOURCE_BINDING_UNPROVEN" if not curr_raw_bound else "RAW_HIGH_UNKNOWN",
+        bound=curr_raw_bound,
+    )
+    raw_low_fv = _raw_pos_dec_fv(
+        rq,
+        "raw_low",
+        "raw_low_quality",
+        "RAW_SOURCE_BINDING_UNPROVEN" if not curr_raw_bound else "RAW_LOW_UNKNOWN",
+        bound=curr_raw_bound,
+    )
+    raw_close_fv = _raw_pos_dec_fv(
+        rq,
+        "raw_close",
+        "raw_close_quality",
+        "RAW_SOURCE_BINDING_UNPROVEN" if not curr_raw_bound else "RAW_CLOSE_UNKNOWN",
+        bound=curr_raw_bound,
+    )
+    raw_preclose_fv = _raw_pos_dec_fv(
+        rq,
+        "raw_preclose",
+        "raw_preclose_quality",
+        "RAW_SOURCE_BINDING_UNPROVEN" if not curr_raw_bound else "RAW_PRECLOSE_UNKNOWN",
+        bound=curr_raw_bound,
+        require_price_ok=False,
+    )
+    raw_volume_fv = _raw_nonneg_dec_fv(
+        rq,
+        "raw_volume",
+        "raw_volume_quality",
+        "RAW_SOURCE_BINDING_UNPROVEN" if not curr_raw_bound else "RAW_VOLUME_UNKNOWN",
+        bound=curr_raw_bound,
+    )
+    raw_amount_fv = _raw_nonneg_dec_fv(
+        rq,
+        "raw_amount",
+        "raw_amount_quality",
+        "RAW_SOURCE_BINDING_UNPROVEN" if not curr_raw_bound else "RAW_AMOUNT_UNKNOWN",
+        bound=curr_raw_bound,
+    )
+
+    pos60_val = (
+        _frac(pr.get("pos60_exact_numerator"), pr.get("pos60_exact_denominator"))
+        if curr_prof_bound
+        else None
+    )
+    pos60_fv = (
+        FieldValue(pos60_val)
+        if curr_prof_bound
+        and pr.get("pos60_quality") == "OBSERVED"
+        and pos60_val is not None
+        else unknown(
+            "CURR_PROFILE_QFQ_SOURCE_MISMATCH"
+            if not curr_prof_bound
+            else (pr.get("pos60_reason") or "POS60_UNKNOWN")
+        )
+    )
+    ar5_val = (
+        _frac(
+            pr.get("amount_ratio5_exact_numerator"),
+            pr.get("amount_ratio5_exact_denominator"),
+        )
+        if curr_prof_bound
+        else None
+    )
+    ar5_fv = (
+        FieldValue(ar5_val)
+        if curr_prof_bound
+        and pr.get("amount_ratio5_quality") == "OBSERVED"
+        and ar5_val is not None
+        else unknown(
+            "CURR_PROFILE_QFQ_SOURCE_MISMATCH"
+            if not curr_prof_bound
+            else (pr.get("amount_ratio5_reason") or "AMOUNT_RATIO5_UNKNOWN")
+        )
+    )
+    curr_qfq_close_fv = (
+        FieldValue(Fraction(Decimal(str(rq["qfq_close"]))))
+        if curr_qfq_bound
+        and rq.get("qfq_close_quality") == "OBSERVED"
+        and rq.get("qfq_price_quality") == "OBSERVED"
+        and rq.get("qfq_close") is not None
+        and Decimal(str(rq["qfq_close"])) > 0
+        else unknown(
+            "CURR_QFQ_SOURCE_BINDING_UNPROVEN"
+            if not curr_qfq_bound
+            else "CURR_QFQ_CLOSE_UNKNOWN"
+        )
+    )
+    curr_ma20_val = (
+        _frac(pr.get("ma20_exact_numerator"), pr.get("ma20_exact_denominator"))
+        if curr_prof_bound
+        else None
+    )
+    curr_ma20_fv = (
+        FieldValue(curr_ma20_val)
+        if curr_prof_bound
+        and pr.get("ma20_quality") == "OBSERVED"
+        and curr_ma20_val is not None
+        and curr_ma20_val > 0
+        else unknown(
+            "CURR_PROFILE_QFQ_SOURCE_MISMATCH"
+            if not curr_prof_bound
+            else (pr.get("ma20_reason") or "CURR_MA20_UNKNOWN")
+        )
+    )
+
+    prev_qfq_close_fv = (
+        FieldValue(Fraction(Decimal(str(prev_rq["qfq_close"]))))
+        if prev_qfq_bound
+        and prev_rq.get("qfq_close_quality") == "OBSERVED"
+        and prev_rq.get("qfq_price_quality") == "OBSERVED"
+        and prev_rq.get("qfq_close") is not None
+        and Decimal(str(prev_rq["qfq_close"])) > 0
+        else unknown(
+            "PREV_QFQ_SOURCE_BINDING_UNPROVEN"
+            if prev_session_exists and not prev_qfq_bound
+            else "PREV_QFQ_CLOSE_UNKNOWN"
+        )
+    )
+    prev_ma20_val = (
+        _frac(
+            prev_pr.get("ma20_exact_numerator"),
+            prev_pr.get("ma20_exact_denominator"),
+        )
+        if prev_prof_bound
+        else None
+    )
+    prev_ma20_fv = (
+        FieldValue(prev_ma20_val)
+        if prev_prof_bound
+        and prev_pr.get("ma20_quality") == "OBSERVED"
+        and prev_ma20_val is not None
+        and prev_ma20_val > 0
+        else unknown(
+            "PREV_PROFILE_QFQ_SOURCE_MISMATCH"
+            if prev_session_exists and not prev_prof_bound
+            else "PREV_MA20_UNKNOWN"
+        )
+    )
+    prev_raw_high_fv = _raw_pos_dec_fv(
+        prev_rq,
+        "raw_high",
+        "raw_high_quality",
+        "PREV_RAW_SOURCE_BINDING_UNPROVEN"
+        if prev_session_exists and not prev_raw_bound
+        else "PREV_RAW_HIGH_UNKNOWN",
+        bound=prev_raw_bound,
+    )
+    prev_raw_low_fv = _raw_pos_dec_fv(
+        prev_rq,
+        "raw_low",
+        "raw_low_quality",
+        "PREV_RAW_SOURCE_BINDING_UNPROVEN"
+        if prev_session_exists and not prev_raw_bound
+        else "PREV_RAW_LOW_UNKNOWN",
+        bound=prev_raw_bound,
+    )
+
+    limit_pct_fv = (
+        FieldValue(Fraction(Decimal(str(pl_row["limit_pct"]))))
+        if curr_pl_bound
+        and pl_row.get("limit_pct") is not None
+        and Decimal(str(pl_row["limit_pct"])) > 0
+        else unknown(
+            "PRICE_LIMIT_SOURCE_BINDING_UNPROVEN"
+            if not curr_pl_bound
+            else "LIMIT_PCT_UNKNOWN"
+        )
+    )
+
+    return {
+        "raw_source_ref": f"BAOSTOCK_RAW:{curr_raw_cap}"
+        if curr_raw_bound
+        else "BAOSTOCK_RAW:UNBOUND",
+        "qfq_source_ref": f"BAOSTOCK_QFQ:{curr_qfq_cap}"
+        if curr_qfq_bound
+        else "BAOSTOCK_QFQ:UNBOUND",
+        "bindings": {
+            "curr_raw_bound": curr_raw_bound,
+            "curr_qfq_bound": curr_qfq_bound,
+            "curr_prof_bound": curr_prof_bound,
+            "curr_pl_bound": curr_pl_bound,
+            "prev_raw_bound": prev_raw_bound,
+            "prev_qfq_bound": prev_qfq_bound,
+            "prev_prof_bound": prev_prof_bound,
+            "prev_streak_bound": prev_streak_bound,
+        },
+        "limit_pct": limit_pct_fv,
+        "raw_tradestatus": raw_ts_fv,
+        "raw_is_st": raw_is_st_fv,
+        "raw_open": raw_open_fv,
+        "raw_high": raw_high_fv,
+        "raw_low": raw_low_fv,
+        "raw_close": raw_close_fv,
+        "raw_preclose": raw_preclose_fv,
+        "raw_volume": raw_volume_fv,
+        "raw_amount": raw_amount_fv,
+        "limit_status": pl_row.get("limit_status") if curr_pl_bound else None,
+        "limit_quality": pl_row.get("quality") if curr_pl_bound else None,
+        "close_limit_up": pl_row.get("close_limit_up") if curr_pl_bound else None,
+        "close_limit_down": pl_row.get("close_limit_down") if curr_pl_bound else None,
+        "touched_limit_up": pl_row.get("touched_limit_up") if curr_pl_bound else None,
+        "prev_one_word_limit_up": prev_st.get("one_word_limit_up")
+        if prev_streak_bound
+        else None,
+        "prev_streak_status": prev_st.get("streak_status")
+        if prev_streak_bound
+        else None,
+        "prev_exact_streak": prev_st.get("exact_streak") if prev_streak_bound else None,
+        "prev_lower_bound_streak": prev_st.get("lower_bound_streak")
+        if prev_streak_bound
+        else None,
+        "pos60": pos60_fv,
+        "amount_ratio5": ar5_fv,
+        "curr_qfq_close": curr_qfq_close_fv,
+        "curr_ma20": curr_ma20_fv,
+        "prev_tradestatus": prev_ts_fv,
+        "prev_qfq_close": prev_qfq_close_fv,
+        "prev_ma20": prev_ma20_fv,
+        "prev_raw_high": prev_raw_high_fv,
+        "prev_raw_low": prev_raw_low_fv,
+    }
+
+
 def _support_obs_from_pg_rows(
     rows: Sequence[Mapping[str, Any]], *, ordinal: int
 ) -> tuple[SupportObservation, ...]:
@@ -1259,7 +1659,7 @@ def run_r04_d2_and_downstream_day(
     prior_risk_by_symbol: dict[str, RiskResult] = {}
     if prev_session is not None:
         prev_risk_summary = read_stock_risk_summary_and_rows(
-            config, session_date=prev_session
+            config, session_date=prev_session, include_rule_change=False
         )
         for rr in prev_risk_summary.get("items", ()):
             parsed_rr = _risk_result_from_pg_row(rr)
@@ -1316,6 +1716,7 @@ def run_r04_d2_and_downstream_day(
         prof_rows = cursor.execute(
             """
             SELECT source_symbol,
+                   source_raw_id, source_capture_id, price_coordinate,
                    ma20_exact_numerator, ma20_exact_denominator,
                    ma20_quality, ma20_reason,
                    ma_slope20_atr_exact_numerator, ma_slope20_atr_exact_denominator,
@@ -1414,6 +1815,7 @@ def run_r04_d2_and_downstream_day(
         raw_qfq_rows = cursor.execute(
             """
             SELECT source_symbol,
+                   id AS raw_row_id,
                    session_date,
                    board,
                    qfq_close, qfq_close_quality, qfq_price_reason AS qfq_close_reason,
@@ -1425,7 +1827,10 @@ def run_r04_d2_and_downstream_day(
                    raw_low, raw_low_quality,
                    raw_close, raw_close_quality, price_quality,
                    raw_preclose, raw_preclose_quality,
-                   bar_status, raw_tradestatus_value, raw_tradestatus_quality,
+                   raw_volume, raw_volume_quality,
+                   raw_amount, raw_amount_quality,
+                   bar_status, raw_adjustflag,
+                   raw_tradestatus_value, raw_tradestatus_quality,
                    raw_is_st_value, raw_is_st_quality,
                    raw_source_capture_id,
                    qfq_bar_status, qfq_tradestatus_value, qfq_tradestatus_quality,
@@ -1445,7 +1850,8 @@ def run_r04_d2_and_downstream_day(
         # R2 全研究总体当日限价 + 前一官方会话必要字段批读（零 N+1，绝不借用 parent_symbols 子集）
         pl_rows = cursor.execute(
             """
-            SELECT source_symbol, limit_status, quality, limit_pct,
+            SELECT source_symbol, source_capture_id, price_coordinate,
+                   limit_status, quality, limit_pct,
                    close_limit_up, close_limit_down, touched_limit_up
             FROM stock.source_price_limit_day_facts
             WHERE target_session = %s
@@ -1462,9 +1868,12 @@ def run_r04_d2_and_downstream_day(
             pr_raw_rows = cursor.execute(
                 """
                 SELECT source_symbol,
+                       id AS raw_row_id,
+                       bar_status, raw_adjustflag, raw_source_capture_id,
                        raw_tradestatus_value, raw_tradestatus_quality,
                        raw_high, raw_high_quality,
                        raw_low, raw_low_quality, price_quality,
+                       qfq_bar_status, qfq_adjustflag,
                        qfq_close, qfq_close_quality, qfq_price_quality,
                        qfq_source_capture_id
                 FROM stock.source_raw_daily
@@ -1478,6 +1887,7 @@ def run_r04_d2_and_downstream_day(
             pr_prof_rows = cursor.execute(
                 """
                 SELECT source_symbol,
+                       source_raw_id, source_capture_id, price_coordinate,
                        ma20_exact_numerator, ma20_exact_denominator, ma20_quality
                 FROM stock.source_symbol_price_profiles
                 WHERE target_session = %s
@@ -1493,6 +1903,7 @@ def run_r04_d2_and_downstream_day(
             pr_streak_rows = cursor.execute(
                 """
                 SELECT source_symbol,
+                       source_capture_id, price_coordinate,
                        streak_status, exact_streak, lower_bound_streak,
                        one_word_limit_up
                 FROM stock.source_limit_up_streak_day_facts
@@ -3051,187 +3462,62 @@ def run_r04_d2_and_downstream_day(
                 if pb_failed:
                     sym_pred_evidence[sc_name] = pb_failed
 
-        def _raw_dec_fv(
-            val: Any, qual: Any, reason_tag: str, *, require_price_ok: bool = True
-        ) -> FieldValue:
-            if (
-                qual == "OBSERVED"
-                and (not require_price_ok or rq.get("price_quality") == "OBSERVED")
-                and val is not None
-            ):
-                d_val = Decimal(str(val))
-                if d_val > 0:
-                    return FieldValue(Fraction(d_val))
-            return unknown(reason_tag)
-
-        pl_row = price_limit_by_symbol.get(sym, {})
-        prev_rq = prev_raw_by_symbol.get(sym, {})
-        prev_pr = prev_prof_by_symbol.get(sym, {})
-        prev_st = prev_streak_by_symbol.get(sym, {})
-
-        raw_cap = rq.get("raw_source_capture_id")
-        raw_source_ref = (
-            f"BAOSTOCK_RAW:{raw_cap}" if raw_cap is not None else "BAOSTOCK_RAW:MISSING"
-        )
-        raw_ts_fv = (
-            FieldValue(str(rq["raw_tradestatus_value"]))
-            if rq.get("raw_tradestatus_quality") == "OBSERVED"
-            and rq.get("raw_tradestatus_value") is not None
-            else unknown("RAW_TRADESTATUS_UNKNOWN")
-        )
-        raw_is_st_fv = (
-            FieldValue(str(rq["raw_is_st_value"]))
-            if rq.get("raw_is_st_quality") == "OBSERVED"
-            and rq.get("raw_is_st_value") is not None
-            else unknown("RAW_IS_ST_UNKNOWN")
-        )
-        prev_ts_fv = (
-            FieldValue(str(prev_rq["raw_tradestatus_value"]))
-            if prev_rq.get("raw_tradestatus_quality") == "OBSERVED"
-            and prev_rq.get("raw_tradestatus_value") is not None
-            else unknown("PREV_TRADESTATUS_UNKNOWN")
-        )
-        raw_open_fv = _raw_dec_fv(
-            rq.get("raw_open"), rq.get("raw_open_quality"), "RAW_OPEN_UNKNOWN"
-        )
-        raw_high_fv = _raw_dec_fv(
-            rq.get("raw_high"), rq.get("raw_high_quality"), "RAW_HIGH_UNKNOWN"
-        )
-        raw_low_fv = _raw_dec_fv(
-            rq.get("raw_low"), rq.get("raw_low_quality"), "RAW_LOW_UNKNOWN"
-        )
-        raw_close_fv = _raw_dec_fv(
-            rq.get("raw_close"), rq.get("raw_close_quality"), "RAW_CLOSE_UNKNOWN"
-        )
-        raw_preclose_fv = _raw_dec_fv(
-            rq.get("raw_preclose"),
-            rq.get("raw_preclose_quality"),
-            "RAW_PRECLOSE_UNKNOWN",
-            require_price_ok=False,
-        )
-
-        pos60_val = _frac(
-            pr.get("pos60_exact_numerator"), pr.get("pos60_exact_denominator")
-        )
-        pos60_fv = (
-            FieldValue(pos60_val)
-            if pr.get("pos60_quality") == "OBSERVED" and pos60_val is not None
-            else unknown(pr.get("pos60_reason") or "POS60_UNKNOWN")
-        )
-        ar5_val = _frac(
-            pr.get("amount_ratio5_exact_numerator"),
-            pr.get("amount_ratio5_exact_denominator"),
-        )
-        ar5_fv = (
-            FieldValue(ar5_val)
-            if pr.get("amount_ratio5_quality") == "OBSERVED" and ar5_val is not None
-            else unknown(pr.get("amount_ratio5_reason") or "AMOUNT_RATIO5_UNKNOWN")
-        )
-        curr_qfq_close_fv = (
-            FieldValue(Fraction(Decimal(str(rq["qfq_close"]))))
-            if rq.get("qfq_close_quality") == "OBSERVED"
-            and rq.get("qfq_price_quality") == "OBSERVED"
-            and rq.get("qfq_close") is not None
-            and Decimal(str(rq["qfq_close"])) > 0
-            else unknown("CURR_QFQ_CLOSE_UNKNOWN")
-        )
-        curr_ma20_val = _frac(
-            pr.get("ma20_exact_numerator"), pr.get("ma20_exact_denominator")
-        )
-        curr_ma20_fv = (
-            FieldValue(curr_ma20_val)
-            if pr.get("ma20_quality") == "OBSERVED"
-            and curr_ma20_val is not None
-            and curr_ma20_val > 0
-            else unknown(pr.get("ma20_reason") or "CURR_MA20_UNKNOWN")
-        )
-        prev_qfq_close_fv = (
-            FieldValue(Fraction(Decimal(str(prev_rq["qfq_close"]))))
-            if prev_rq.get("qfq_close_quality") == "OBSERVED"
-            and prev_rq.get("qfq_price_quality") == "OBSERVED"
-            and prev_rq.get("qfq_close") is not None
-            and Decimal(str(prev_rq["qfq_close"])) > 0
-            else unknown("PREV_QFQ_CLOSE_UNKNOWN")
-        )
-        prev_ma20_val = _frac(
-            prev_pr.get("ma20_exact_numerator"), prev_pr.get("ma20_exact_denominator")
-        )
-        prev_ma20_fv = (
-            FieldValue(prev_ma20_val)
-            if prev_pr.get("ma20_quality") == "OBSERVED"
-            and prev_ma20_val is not None
-            and prev_ma20_val > 0
-            else unknown("PREV_MA20_UNKNOWN")
-        )
-
-        prev_raw_high_fv = (
-            FieldValue(Fraction(Decimal(str(prev_rq["raw_high"]))))
-            if prev_rq.get("raw_high_quality") == "OBSERVED"
-            and prev_rq.get("price_quality") == "OBSERVED"
-            and prev_rq.get("raw_high") is not None
-            and Decimal(str(prev_rq["raw_high"])) > 0
-            else unknown("PREV_RAW_HIGH_UNKNOWN")
-        )
-        prev_raw_low_fv = (
-            FieldValue(Fraction(Decimal(str(prev_rq["raw_low"]))))
-            if prev_rq.get("raw_low_quality") == "OBSERVED"
-            and prev_rq.get("price_quality") == "OBSERVED"
-            and prev_rq.get("raw_low") is not None
-            and Decimal(str(prev_rq["raw_low"])) > 0
-            else unknown("PREV_RAW_LOW_UNKNOWN")
-        )
-
-        limit_pct_fv = (
-            FieldValue(Fraction(Decimal(str(pl_row["limit_pct"]))))
-            if pl_row.get("limit_pct") is not None
-            and Decimal(str(pl_row["limit_pct"])) > 0
-            else unknown("LIMIT_PCT_UNKNOWN")
+        r2_bound = _bind_risk_r2_source_inputs(
+            rq=rq,
+            pr=pr,
+            pl_row=price_limit_by_symbol.get(sym, {}),
+            prev_rq=prev_raw_by_symbol.get(sym, {}),
+            prev_pr=prev_prof_by_symbol.get(sym, {}),
+            prev_st=prev_streak_by_symbol.get(sym, {}),
+            prev_session_exists=(prev_session is not None),
         )
 
         acute_assessment = evaluate_acute_shock(
             entity_id=sym,
             session=target_session,
             coordinate_id=coord_id,
-            raw_source_ref=raw_source_ref,
-            qfq_source_ref=coord_id,
-            limit_pct=limit_pct_fv,
-            raw_tradestatus=raw_ts_fv,
-            raw_open=raw_open_fv,
-            raw_high=raw_high_fv,
-            raw_low=raw_low_fv,
-            raw_close=raw_close_fv,
-            raw_preclose=raw_preclose_fv,
-            limit_status=pl_row.get("limit_status"),
-            limit_quality=pl_row.get("quality"),
-            close_limit_up=pl_row.get("close_limit_up"),
-            close_limit_down=pl_row.get("close_limit_down"),
-            touched_limit_up=pl_row.get("touched_limit_up"),
+            raw_source_ref=r2_bound["raw_source_ref"],
+            qfq_source_ref=r2_bound["qfq_source_ref"],
+            limit_pct=r2_bound["limit_pct"],
+            raw_tradestatus=r2_bound["raw_tradestatus"],
+            raw_open=r2_bound["raw_open"],
+            raw_high=r2_bound["raw_high"],
+            raw_low=r2_bound["raw_low"],
+            raw_close=r2_bound["raw_close"],
+            raw_preclose=r2_bound["raw_preclose"],
+            raw_volume=r2_bound["raw_volume"],
+            raw_amount=r2_bound["raw_amount"],
+            limit_status=r2_bound["limit_status"],
+            limit_quality=r2_bound["limit_quality"],
+            close_limit_up=r2_bound["close_limit_up"],
+            close_limit_down=r2_bound["close_limit_down"],
+            touched_limit_up=r2_bound["touched_limit_up"],
             prev_session_exists=(prev_session is not None),
-            prev_one_word_limit_up=prev_st.get("one_word_limit_up"),
-            prev_streak_status=prev_st.get("streak_status"),
-            prev_exact_streak=prev_st.get("exact_streak"),
-            prev_lower_bound_streak=prev_st.get("lower_bound_streak"),
-            pos60=pos60_fv,
-            amount_ratio5=ar5_fv,
-            curr_qfq_close=curr_qfq_close_fv,
-            curr_ma20=curr_ma20_fv,
-            prev_tradestatus=prev_ts_fv,
-            prev_qfq_close=prev_qfq_close_fv,
-            prev_ma20=prev_ma20_fv,
-            prev_raw_high=prev_raw_high_fv,
-            prev_raw_low=prev_raw_low_fv,
+            prev_one_word_limit_up=r2_bound["prev_one_word_limit_up"],
+            prev_streak_status=r2_bound["prev_streak_status"],
+            prev_exact_streak=r2_bound["prev_exact_streak"],
+            prev_lower_bound_streak=r2_bound["prev_lower_bound_streak"],
+            pos60=r2_bound["pos60"],
+            amount_ratio5=r2_bound["amount_ratio5"],
+            curr_qfq_close=r2_bound["curr_qfq_close"],
+            curr_ma20=r2_bound["curr_ma20"],
+            prev_tradestatus=r2_bound["prev_tradestatus"],
+            prev_qfq_close=r2_bound["prev_qfq_close"],
+            prev_ma20=r2_bound["prev_ma20"],
+            prev_raw_high=r2_bound["prev_raw_high"],
+            prev_raw_low=r2_bound["prev_raw_low"],
         )
         exposure_assessment = evaluate_exposure_flags(
-            raw_is_st=raw_is_st_fv,
-            raw_tradestatus=raw_ts_fv,
+            raw_is_st=r2_bound["raw_is_st"],
+            raw_tradestatus=r2_bound["raw_tradestatus"],
             prev_session_exists=(prev_session is not None),
-            prev_tradestatus=prev_ts_fv,
-            raw_open=raw_open_fv,
-            raw_high=raw_high_fv,
-            raw_close=raw_close_fv,
-            raw_preclose=raw_preclose_fv,
+            prev_tradestatus=r2_bound["prev_tradestatus"],
+            raw_open=r2_bound["raw_open"],
+            raw_high=r2_bound["raw_high"],
+            raw_close=r2_bound["raw_close"],
+            raw_preclose=r2_bound["raw_preclose"],
             prior20_amount_mean=amt_fv,
-            limit_status=pl_row.get("limit_status"),
+            limit_status=r2_bound["limit_status"],
         )
 
         proj_inputs.append(
