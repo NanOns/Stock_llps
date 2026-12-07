@@ -29,12 +29,38 @@ BAOSTOCK_READY_TIME_TEXT = f"{BAOSTOCK_READY_HOUR:02d}:{BAOSTOCK_READY_MINUTE:02
 DEFAULT_PROBE_SYMBOL_NAME = "工商银行"
 DEFAULT_PROBE_CACHE_TTL_SECONDS = 300.0
 DEFAULT_PROBE_FAIL_TTL_SECONDS = 120.0
+DEFAULT_PROBE_RISK_CONTROL_TTL_SECONDS = 1800.0
 DEFAULT_PROBE_TIMEOUT_SECONDS = 8.0
 
 _PROBE_CACHE_LOCK = threading.Lock()
 _PROBE_CACHE: dict[str, dict[str, Any]] = {}
+_BAOSTOCK_PROBE_EXEC_LOCK = threading.Lock()
 _RESOLVED_PROBE_SYMBOL_LOCK = threading.Lock()
 _RESOLVED_PROBE_SYMBOL_CACHE: tuple[str, str] | None = None
+
+
+def _is_baostock_risk_control_10001011(error_code: Any, error_message: Any) -> bool:
+    code_u = str(error_code or "").upper()
+    msg = str(error_message or "")
+    return "10001011" in code_u or "10001011" in msg or "黑名单" in msg
+
+
+def _parse_valid_dates(raw_items: Any, valid_sessions_set: set[date]) -> set[date]:
+    result: set[date] = set()
+    if not isinstance(raw_items, (list, tuple, set)):
+        return result
+    for item in raw_items:
+        parsed: date | None = None
+        if isinstance(item, date) and not isinstance(item, datetime):
+            parsed = item
+        elif isinstance(item, str):
+            try:
+                parsed = date.fromisoformat(item.strip())
+            except ValueError:
+                parsed = None
+        if parsed is not None and parsed in valid_sessions_set:
+            result.add(parsed)
+    return result
 
 
 def resolve_probe_symbol_from_pg_or_env(
@@ -221,64 +247,140 @@ def _default_baostock_symbol_probe(
     start_date: date,
     end_date: date,
     timeout_seconds: float,
+    config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """用单次 BaoStock 会话轻量查询代表股的双坐标（adjustflag=3/2）最新交易日。"""
-    import baostock as bs
+    """经统一 BaoStock 串行锁与日配额护栏轻量查询代表股双坐标（adjustflag=3/2）可用交易日集合。"""
+    if not isinstance(config, Mapping) or "postgresql" not in config:
+        return {
+            "ok": False,
+            "error_code": "BAOSTOCK_ONLINE_GUARD_CONFIG_REQUIRED",
+            "error_message": "缺少 BaoStock 预算与串行锁配置，拒绝绕过护栏直接探测。",
+        }
+
+    from stock_a.sources.baostock.client import _run_with_baostock_guard
+    from stock_a.storage.postgres.baostock_quota import BaoStockQuotaError
 
     bs_code = _to_baostock_code(symbol)
     start_str = start_date.isoformat()
     end_str = end_date.isoformat()
-    old_timeout = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(float(timeout_seconds))
-    buf = io.StringIO()
-    logged_in = False
-    try:
-        with redirect_stdout(buf), redirect_stderr(buf):
-            lg = bs.login()
-        if getattr(lg, "error_code", None) != "0":
-            return {
-                "ok": False,
-                "error_code": str(getattr(lg, "error_code", "LOGIN_FAILED")),
-                "error_message": str(getattr(lg, "error_msg", "BaoStock 登录失败")),
-            }
-        logged_in = True
 
-        coord_max: dict[str, date | None] = {}
-        for coord_key, flag in (("RAW_UNADJUSTED", "3"), ("FORWARD_ADJUSTED", "2")):
-            with redirect_stdout(buf), redirect_stderr(buf):
-                rs = bs.query_history_k_data_plus(
-                    bs_code,
-                    "date,tradestatus",
-                    start_date=start_str,
-                    end_date=end_str,
-                    frequency="d",
-                    adjustflag=flag,
-                )
-            if getattr(rs, "error_code", None) != "0":
+    def _run_guarded_probe(request_sdk_call: Callable[..., Any]) -> dict[str, Any]:
+        import baostock as bs
+
+        old_timeout = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(float(timeout_seconds))
+        buf = io.StringIO()
+        logged_in = False
+        try:
+
+            def _do_login() -> Any:
+                with redirect_stdout(buf), redirect_stderr(buf):
+                    return bs.login()
+
+            lg = request_sdk_call(_do_login, quota_counted=False)
+            if getattr(lg, "error_code", None) != "0":
                 return {
                     "ok": False,
-                    "error_code": str(getattr(rs, "error_code", "QUERY_FAILED")),
-                    "error_message": (
-                        f"查询 {symbol} ({coord_key}) 失败："
-                        f"{getattr(rs, 'error_msg', '未知错误')}"
-                    ),
+                    "status": "LOGIN_FAILED",
+                    "complete": False,
+                    "login_attempted": True,
+                    "error_code": str(getattr(lg, "error_code", "LOGIN_FAILED")),
+                    "error_message": str(getattr(lg, "error_msg", "BaoStock 登录失败")),
                 }
-            dates_found: list[date] = []
-            while rs.next():
-                row = rs.get_row_data()
-                if not row:
-                    continue
-                raw_d = str(row[0] or "").strip()
-                try:
-                    dates_found.append(date.fromisoformat(raw_d))
-                except ValueError:
-                    continue
-            coord_max[coord_key] = max(dates_found) if dates_found else None
+            logged_in = True
 
+            coord_dates: dict[str, list[date]] = {}
+            for coord_key, flag in (("RAW_UNADJUSTED", "3"), ("FORWARD_ADJUSTED", "2")):
+
+                def _do_query(adj_flag: str = flag) -> Any:
+                    with redirect_stdout(buf), redirect_stderr(buf):
+                        return bs.query_history_k_data_plus(
+                            bs_code,
+                            "date,tradestatus",
+                            start_date=start_str,
+                            end_date=end_str,
+                            frequency="d",
+                            adjustflag=adj_flag,
+                        )
+
+                rs = request_sdk_call(_do_query, quota_counted=True)
+                if getattr(rs, "error_code", None) != "0":
+                    return {
+                        "ok": False,
+                        "status": "QUERY_FAILED",
+                        "complete": False,
+                        "login_attempted": True,
+                        "failed_calls": 1,
+                        "error_code": str(getattr(rs, "error_code", "QUERY_FAILED")),
+                        "error_message": (
+                            f"查询 {symbol} ({coord_key}) 失败："
+                            f"{getattr(rs, 'error_msg', '未知错误')}"
+                        ),
+                    }
+                dates_found: list[date] = []
+                while rs.next():
+                    row = rs.get_row_data()
+                    if not row:
+                        continue
+                    raw_d = str(row[0] or "").strip()
+                    try:
+                        dates_found.append(date.fromisoformat(raw_d))
+                    except ValueError:
+                        continue
+                coord_dates[coord_key] = sorted(set(dates_found))
+
+            raw_dates = coord_dates.get("RAW_UNADJUSTED", [])
+            qfq_dates = coord_dates.get("FORWARD_ADJUSTED", [])
+            return {
+                "ok": True,
+                "status": "RESPONSE_RECEIVED",
+                "complete": True,
+                "login_attempted": True,
+                "raw_dates": raw_dates,
+                "qfq_dates": qfq_dates,
+                "raw_latest_date": max(raw_dates) if raw_dates else None,
+                "qfq_latest_date": max(qfq_dates) if qfq_dates else None,
+            }
+        except BaoStockQuotaError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "status": "SDK_ERROR",
+                "complete": False,
+                "login_attempted": True,
+                "error_code": type(exc).__name__,
+                "error_message": str(exc),
+            }
+        finally:
+            if logged_in:
+                try:
+                    with redirect_stdout(buf), redirect_stderr(buf):
+                        bs.logout()
+                except Exception:  # noqa: BLE001
+                    pass
+            socket.setdefaulttimeout(old_timeout)
+
+    if not _BAOSTOCK_PROBE_EXEC_LOCK.acquire(blocking=False):
         return {
-            "ok": True,
-            "raw_latest_date": coord_max.get("RAW_UNADJUSTED"),
-            "qfq_latest_date": coord_max.get("FORWARD_ADJUSTED"),
+            "ok": False,
+            "error_code": "BAOSTOCK_PROBE_CONCURRENT_BLOCKED",
+            "error_message": "已有进行中的代表股探测请求，跳过并发探测以免干扰会话。",
+        }
+    try:
+        return _run_with_baostock_guard(
+            config=config,
+            planned_calls=2,
+            api_name="query_history_k_data_plus_probe",
+            injected_transport=False,
+            enforce_quota=True,
+            action=_run_guarded_probe,
+        )
+    except BaoStockQuotaError as exc:
+        return {
+            "ok": False,
+            "error_code": exc.code,
+            "error_message": exc.message,
         }
     except Exception as exc:  # noqa: BLE001
         return {
@@ -287,13 +389,7 @@ def _default_baostock_symbol_probe(
             "error_message": str(exc),
         }
     finally:
-        if logged_in:
-            try:
-                with redirect_stdout(buf), redirect_stderr(buf):
-                    bs.logout()
-            except Exception:  # noqa: BLE001
-                pass
-        socket.setdefaulttimeout(old_timeout)
+        _BAOSTOCK_PROBE_EXEC_LOCK.release()
 
 
 def probe_baostock_latest_available_session(
@@ -345,13 +441,21 @@ def probe_baostock_latest_available_session(
                 return result
 
     start_date = today - timedelta(days=20)
-    probe_fn = sdk_probe_fn or _default_baostock_symbol_probe
-    raw_res = probe_fn(
-        resolved_sym,
-        start_date=start_date,
-        end_date=today,
-        timeout_seconds=timeout_seconds,
-    )
+    if sdk_probe_fn is not None:
+        raw_res = sdk_probe_fn(
+            resolved_sym,
+            start_date=start_date,
+            end_date=today,
+            timeout_seconds=timeout_seconds,
+        )
+    else:
+        raw_res = _default_baostock_symbol_probe(
+            resolved_sym,
+            start_date=start_date,
+            end_date=today,
+            timeout_seconds=timeout_seconds,
+            config=config,
+        )
     probed_at_iso = clock["now_shanghai"].isoformat()
 
     if not isinstance(raw_res, Mapping) or not raw_res.get("ok"):
@@ -365,50 +469,73 @@ def probe_baostock_latest_available_session(
             if isinstance(raw_res, Mapping)
             else "BaoStock 个股探测返回异常"
         )
+        is_blacklist = _is_baostock_risk_control_10001011(err_code, err_msg)
         payload = {
-            "status": "FAILED",
+            "status": "BLOCKED_RISK_CONTROL" if is_blacklist else "FAILED",
             "probe_symbol": resolved_sym,
             "probe_symbol_name": resolved_name,
             "probed_session": None,
             "raw_latest_session": None,
             "qfq_latest_session": None,
-            "error_code": err_code,
-            "error_message": err_msg,
+            "error_code": (
+                "BAOSTOCK_IP_BLACKLIST_10001011" if is_blacklist else err_code
+            ),
+            "error_message": (
+                "BaoStock 触发风控黑名单限制（10001011），已停止自动探测与下载；请勿短时间重复请求。"
+                if is_blacklist
+                else err_msg
+            ),
             "probed_at": probed_at_iso,
             "cached": False,
         }
+        ttl = (
+            max(300.0, float(DEFAULT_PROBE_RISK_CONTROL_TTL_SECONDS))
+            if is_blacklist
+            else max(10.0, float(fail_ttl_seconds))
+        )
         if sdk_probe_fn is None:
             with _PROBE_CACHE_LOCK:
                 _PROBE_CACHE[cache_key] = {
-                    "expires_at": now_mono + max(10.0, float(fail_ttl_seconds)),
+                    "expires_at": now_mono + ttl,
                     "payload": dict(payload),
                 }
         return payload
 
-    raw_d = raw_res.get("raw_latest_date")
-    qfq_d = raw_res.get("qfq_latest_date")
-    if isinstance(raw_d, str):
-        try:
-            raw_d = date.fromisoformat(raw_d)
-        except ValueError:
-            raw_d = None
-    if isinstance(qfq_d, str):
-        try:
-            qfq_d = date.fromisoformat(qfq_d)
-        except ValueError:
-            qfq_d = None
-
-    raw_valid = (
-        raw_d if isinstance(raw_d, date) and raw_d in valid_sessions_set else None
-    )
-    qfq_valid = (
-        qfq_d if isinstance(qfq_d, date) and qfq_d in valid_sessions_set else None
-    )
-    joint_date = (
-        min(raw_valid, qfq_valid)
-        if raw_valid is not None and qfq_valid is not None
-        else None
-    )
+    has_date_sets = ("raw_dates" in raw_res) and ("qfq_dates" in raw_res)
+    if has_date_sets:
+        raw_set = _parse_valid_dates(raw_res.get("raw_dates"), valid_sessions_set)
+        qfq_set = _parse_valid_dates(raw_res.get("qfq_dates"), valid_sessions_set)
+        joint_set = raw_set & qfq_set
+        raw_valid = max(raw_set) if raw_set else None
+        qfq_valid = max(qfq_set) if qfq_set else None
+        joint_date = max(joint_set) if joint_set else None
+    else:
+        raw_d = raw_res.get("raw_latest_date")
+        qfq_d = raw_res.get("qfq_latest_date")
+        if isinstance(raw_d, str):
+            try:
+                raw_d = date.fromisoformat(raw_d)
+            except ValueError:
+                raw_d = None
+        if isinstance(qfq_d, str):
+            try:
+                qfq_d = date.fromisoformat(qfq_d)
+            except ValueError:
+                qfq_d = None
+        raw_valid = (
+            raw_d if isinstance(raw_d, date) and raw_d in valid_sessions_set else None
+        )
+        qfq_valid = (
+            qfq_d if isinstance(qfq_d, date) and qfq_d in valid_sessions_set else None
+        )
+        # 未提供双坐标日期集合时，仅当二者最新合法日期一致方可确认实际交集，严禁以 min() 假定另一坐标存在该日。
+        joint_date = (
+            raw_valid
+            if raw_valid is not None
+            and qfq_valid is not None
+            and raw_valid == qfq_valid
+            else None
+        )
 
     if joint_date is None:
         payload = {
@@ -453,13 +580,13 @@ def probe_baostock_latest_available_session(
     return payload
 
 
-def get_cached_probe_session(
+def get_probe_cache_snapshot(
     *,
     config: Mapping[str, Any] | None = None,
     probe_symbol: str | None = None,
     now_shanghai: datetime | None = None,
-) -> date | None:
-    """只读读取当前进程内尚未过期的探测结果（零网络 I/O）。"""
+) -> dict[str, Any]:
+    """只读读取当前进程内代表股探测缓存的真实状态与有效期（零网络 I/O）。"""
     now_dt = now_shanghai or current_shanghai_datetime()
     if now_dt.tzinfo is None:
         now_dt = now_dt.replace(tzinfo=SHANGHAI_TZ)
@@ -471,23 +598,81 @@ def get_cached_probe_session(
         else None
     )
     if resolved_sym is None:
+        env_sym = (
+            str(os.environ.get("STOCK_A_BAOSTOCK_PROBE_SYMBOL") or "").strip().upper()
+        )
+        if env_sym:
+            resolved_sym = env_sym
+    if resolved_sym is None:
         with _RESOLVED_PROBE_SYMBOL_LOCK:
             if _RESOLVED_PROBE_SYMBOL_CACHE is not None:
                 resolved_sym = _RESOLVED_PROBE_SYMBOL_CACHE[0]
     if resolved_sym is None:
-        return None
+        return {
+            "state": "NONE",
+            "probe_symbol": None,
+            "status": None,
+            "probed_session": None,
+            "probed_at": None,
+            "error_code": None,
+            "remaining_seconds": 0.0,
+        }
     cache_key = f"{resolved_sym}::{now_dt.date().isoformat()}"
     now_mono = time.monotonic()
     with _PROBE_CACHE_LOCK:
         cached = _PROBE_CACHE.get(cache_key)
-        if cached is None or now_mono >= float(cached.get("expires_at", 0.0)):
+        if cached is None:
+            return {
+                "state": "NONE",
+                "probe_symbol": resolved_sym,
+                "status": None,
+                "probed_session": None,
+                "probed_at": None,
+                "error_code": None,
+                "remaining_seconds": 0.0,
+            }
+        expires_at = float(cached.get("expires_at", 0.0))
+        payload = cached.get("payload") or {}
+        if now_mono >= expires_at:
+            return {
+                "state": "EXPIRED",
+                "probe_symbol": resolved_sym,
+                "status": payload.get("status"),
+                "probed_session": payload.get("probed_session"),
+                "probed_at": payload.get("probed_at"),
+                "error_code": payload.get("error_code"),
+                "remaining_seconds": 0.0,
+            }
+        return {
+            "state": "HIT",
+            "probe_symbol": resolved_sym,
+            "status": payload.get("status"),
+            "probed_session": payload.get("probed_session"),
+            "probed_at": payload.get("probed_at"),
+            "error_code": payload.get("error_code"),
+            "remaining_seconds": max(0.0, expires_at - now_mono),
+            "payload": dict(payload),
+        }
+
+
+def get_cached_probe_session(
+    *,
+    config: Mapping[str, Any] | None = None,
+    probe_symbol: str | None = None,
+    now_shanghai: datetime | None = None,
+) -> date | None:
+    """只读读取当前进程内尚未过期的探测结果（零网络 I/O）。"""
+    snap = get_probe_cache_snapshot(
+        config=config, probe_symbol=probe_symbol, now_shanghai=now_shanghai
+    )
+    if snap["state"] != "HIT" or snap.get("status") != "OK":
+        return None
+    probed_str = snap.get("probed_session")
+    if isinstance(probed_str, str):
+        try:
+            return date.fromisoformat(probed_str)
+        except ValueError:
             return None
-        probed_str = cached.get("payload", {}).get("probed_session")
-        if isinstance(probed_str, str):
-            try:
-                return date.fromisoformat(probed_str)
-            except ValueError:
-                return None
     return None
 
 
@@ -510,6 +695,10 @@ def resolve_effective_daily_session(
             "clock_session_iso": pinned_cutoff.isoformat(),
             "probe_session_iso": None,
             "resolution_source": "PINNED_CUTOFF",
+            "source_ready_verified": True,
+            "auto_download_blocked": False,
+            "waiting_for_source_ready": False,
+            "blocked_reason": None,
             "ready_time_threshold": BAOSTOCK_READY_TIME_TEXT,
             "intraday_cutoff_adjusted": False,
             "probe": None,
@@ -520,12 +709,39 @@ def resolve_effective_daily_session(
     clock_session: date = clock["clock_session"]
 
     if not enable_probe:
-        cached_probed = get_cached_probe_session(
+        snap = get_probe_cache_snapshot(
             config=config, probe_symbol=probe_symbol, now_shanghai=now_shanghai
         )
+        cached_probed: date | None = None
+        if snap["state"] == "HIT" and snap.get("status") == "OK":
+            probed_str = snap.get("probed_session")
+            if isinstance(probed_str, str):
+                try:
+                    cached_probed = date.fromisoformat(probed_str)
+                except ValueError:
+                    cached_probed = None
+        if snap["state"] == "HIT" and snap.get("status") == "BLOCKED_RISK_CONTROL":
+            return {
+                "cutoff_mode": "DYNAMIC",
+                "effective_session": clock_session,
+                "effective_session_iso": clock_session.isoformat(),
+                "clock_session_iso": clock_session.isoformat(),
+                "probe_session_iso": None,
+                "resolution_source": "BAOSTOCK_PROBE_BLOCKED_10001011",
+                "source_ready_verified": False,
+                "auto_download_blocked": True,
+                "waiting_for_source_ready": False,
+                "blocked_reason": "BAOSTOCK_IP_BLACKLIST_10001011",
+                "ready_time_threshold": BAOSTOCK_READY_TIME_TEXT,
+                "intraday_cutoff_adjusted": clock_session
+                < clock["calendar_latest_session"],
+                "probe": snap.get("payload"),
+                "reason": "BaoStock 近期触发风控黑名单限制（10001011），已停止自动下载，请稍后再试。",
+            }
         if cached_probed is not None:
             effective = cached_probed
             source = "BAOSTOCK_PROBE_CACHED"
+            verified = True
             reason = (
                 f"复用代表股最近探测结果，"
                 f"BaoStock 双坐标最新可用交易日为 {effective.isoformat()}。"
@@ -533,7 +749,11 @@ def resolve_effective_daily_session(
         else:
             effective = clock_session
             source = "CLOCK_1830"
-            reason = clock["reason"]
+            verified = False
+            reason = (
+                f"{clock['reason']}（当前仅为 {BAOSTOCK_READY_TIME_TEXT} 时钟估计口径，"
+                "尚未执行代表股探测验证来源就绪状态）"
+            )
         return {
             "cutoff_mode": "DYNAMIC",
             "effective_session": effective,
@@ -541,6 +761,10 @@ def resolve_effective_daily_session(
             "clock_session_iso": clock_session.isoformat(),
             "probe_session_iso": cached_probed.isoformat() if cached_probed else None,
             "resolution_source": source,
+            "source_ready_verified": verified,
+            "auto_download_blocked": False,
+            "waiting_for_source_ready": False,
+            "blocked_reason": None,
             "ready_time_threshold": BAOSTOCK_READY_TIME_TEXT,
             "intraday_cutoff_adjusted": effective < clock["calendar_latest_session"],
             "probe": None,
@@ -580,27 +804,92 @@ def resolve_effective_daily_session(
         else:
             extra = ""
         reason = (
-            f"通过代表股 {name}({sym_label}) 实测 BaoStock 未复权/前复权双坐标，"
+            f"通过代表股 {name}({sym_label}) 实测 BaoStock 未复权/前复权双坐标交集，"
             f"最新可用交易日为 {effective.isoformat()}{extra}。"
         )
-    else:
-        effective = clock_session
-        source = "CLOCK_1830_FALLBACK"
-        err_msg = probe_info.get("error_message") or "探测未返回有效日期"
-        reason = (
-            f"代表股 {sym_label} 探测失败（{err_msg}），"
-            f"已安全回退至 {BAOSTOCK_READY_TIME_TEXT} 时钟口径：{effective.isoformat()}。"
-        )
+        return {
+            "cutoff_mode": "DYNAMIC",
+            "effective_session": effective,
+            "effective_session_iso": effective.isoformat(),
+            "clock_session_iso": clock_session.isoformat(),
+            "probe_session_iso": probed_date.isoformat(),
+            "resolution_source": source,
+            "source_ready_verified": True,
+            "auto_download_blocked": False,
+            "waiting_for_source_ready": False,
+            "blocked_reason": None,
+            "ready_time_threshold": BAOSTOCK_READY_TIME_TEXT,
+            "intraday_cutoff_adjusted": effective < clock["calendar_latest_session"],
+            "probe": probe_info,
+            "reason": reason,
+        }
+
+    probe_status = str(probe_info.get("status") or "FAILED")
+    err_code = str(probe_info.get("error_code") or "PROBE_FAILED")
+    err_msg = str(probe_info.get("error_message") or "探测未返回有效日期")
+
+    if probe_status == "BLOCKED_RISK_CONTROL":
+        return {
+            "cutoff_mode": "DYNAMIC",
+            "effective_session": clock_session,
+            "effective_session_iso": clock_session.isoformat(),
+            "clock_session_iso": clock_session.isoformat(),
+            "probe_session_iso": None,
+            "resolution_source": "BAOSTOCK_PROBE_BLOCKED_10001011",
+            "source_ready_verified": False,
+            "auto_download_blocked": True,
+            "waiting_for_source_ready": False,
+            "blocked_reason": "BAOSTOCK_IP_BLACKLIST_10001011",
+            "ready_time_threshold": BAOSTOCK_READY_TIME_TEXT,
+            "intraday_cutoff_adjusted": clock_session
+            < clock["calendar_latest_session"],
+            "probe": probe_info,
+            "reason": (
+                f"代表股 {sym_label} 探测命中 BaoStock 风控黑名单（10001011），"
+                "已禁止回退自动下载，请稍后再试。"
+            ),
+        }
+
+    if probe_status == "NO_PROBE_SYMBOL":
+        return {
+            "cutoff_mode": "DYNAMIC",
+            "effective_session": clock_session,
+            "effective_session_iso": clock_session.isoformat(),
+            "clock_session_iso": clock_session.isoformat(),
+            "probe_session_iso": None,
+            "resolution_source": "CLOCK_1830_ESTIMATE",
+            "source_ready_verified": False,
+            "auto_download_blocked": False,
+            "waiting_for_source_ready": False,
+            "blocked_reason": None,
+            "ready_time_threshold": BAOSTOCK_READY_TIME_TEXT,
+            "intraday_cutoff_adjusted": clock_session
+            < clock["calendar_latest_session"],
+            "probe": probe_info,
+            "reason": (
+                f"尚未初始化主资料表，无法动态解析代表股代码；"
+                f"当前仅按 {BAOSTOCK_READY_TIME_TEXT} 时钟估计口径显示 {clock_session.isoformat()}"
+                "（不作为 BaoStock 来源就绪证明）。"
+            ),
+        }
 
     return {
         "cutoff_mode": "DYNAMIC",
-        "effective_session": effective,
-        "effective_session_iso": effective.isoformat(),
+        "effective_session": clock_session,
+        "effective_session_iso": clock_session.isoformat(),
         "clock_session_iso": clock_session.isoformat(),
-        "probe_session_iso": probed_date.isoformat() if probed_date else None,
-        "resolution_source": source,
+        "probe_session_iso": None,
+        "resolution_source": "WAITING_SOURCE_READY",
+        "source_ready_verified": False,
+        "auto_download_blocked": False,
+        "waiting_for_source_ready": True,
+        "blocked_reason": err_code,
         "ready_time_threshold": BAOSTOCK_READY_TIME_TEXT,
-        "intraday_cutoff_adjusted": effective < clock["calendar_latest_session"],
+        "intraday_cutoff_adjusted": clock_session < clock["calendar_latest_session"],
         "probe": probe_info,
-        "reason": reason,
+        "reason": (
+            f"代表股 {sym_label} 未获得 BaoStock 双坐标真实就绪证据（{err_msg}）；"
+            f"{BAOSTOCK_READY_TIME_TEXT} 时钟估计（{clock_session.isoformat()}）"
+            "不构成来源就绪证明，请等待来源就绪后再执行日更。"
+        ),
     }

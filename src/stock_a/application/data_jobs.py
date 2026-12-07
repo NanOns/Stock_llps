@@ -5126,6 +5126,7 @@ class DataJobCoordinator:
         self._daily_schedule_runtime: dict[str, Any] = {
             "last_handled_session": None,
             "last_triggered_session": None,
+            "last_triggered_job_id": None,
             "last_check_at": None,
             "last_trigger_at": None,
             "last_outcome": "IDLE",
@@ -5240,9 +5241,18 @@ class DataJobCoordinator:
                 status=400,
             )
         if dry_run:
-            return local_cache.reorganize_baostock_daily_cache_buckets(
-                self.config, dry_run=True
-            )
+            try:
+                return local_cache.reorganize_baostock_daily_cache_buckets(
+                    self.config, dry_run=True
+                )
+            except local_cache.SourceCacheError as error:
+                raise DataJobError(
+                    error.code,
+                    str(error),
+                    status=409
+                    if "RUNNING" in error.code or "BUSY" in error.code
+                    else 400,
+                ) from error
         with self._lock:
             running_job = data_job_pg.read_running_job(self.config)
             if running_job is not None or (
@@ -5253,9 +5263,18 @@ class DataJobCoordinator:
                     "数据任务运行中禁止整理来源缓存目录，请等待当前任务结束后再操作。",
                     status=409,
                 )
-            return local_cache.reorganize_baostock_daily_cache_buckets(
-                self.config, dry_run=False
-            )
+            try:
+                return local_cache.reorganize_baostock_daily_cache_buckets(
+                    self.config, dry_run=False
+                )
+            except local_cache.SourceCacheError as error:
+                raise DataJobError(
+                    error.code,
+                    str(error),
+                    status=409
+                    if "RUNNING" in error.code or "BUSY" in error.code
+                    else 400,
+                ) from error
 
     def prune_source_cache(self, body: Any = None) -> dict[str, Any]:
         """清理过期 QFQ2 观察日缓存与被更大区间完全覆盖的冗余 RAW3 切片。"""
@@ -5291,12 +5310,21 @@ class DataJobCoordinator:
                 status=400,
             )
         if dry_run:
-            return local_cache.prune_baostock_daily_cache(
-                self.config,
-                keep_recent_qfq_obs_count=keep_raw,
-                prune_covered_raw3=prune_raw3,
-                dry_run=True,
-            )
+            try:
+                return local_cache.prune_baostock_daily_cache(
+                    self.config,
+                    keep_recent_qfq_obs_count=keep_raw,
+                    prune_covered_raw3=prune_raw3,
+                    dry_run=True,
+                )
+            except local_cache.SourceCacheError as error:
+                raise DataJobError(
+                    error.code,
+                    str(error),
+                    status=409
+                    if "RUNNING" in error.code or "BUSY" in error.code
+                    else 400,
+                ) from error
         with self._lock:
             running_job = data_job_pg.read_running_job(self.config)
             if running_job is not None or (
@@ -5307,12 +5335,21 @@ class DataJobCoordinator:
                     "数据任务运行中禁止清理来源缓存文件，请等待当前任务结束后再操作。",
                     status=409,
                 )
-            return local_cache.prune_baostock_daily_cache(
-                self.config,
-                keep_recent_qfq_obs_count=keep_raw,
-                prune_covered_raw3=prune_raw3,
-                dry_run=False,
-            )
+            try:
+                return local_cache.prune_baostock_daily_cache(
+                    self.config,
+                    keep_recent_qfq_obs_count=keep_raw,
+                    prune_covered_raw3=prune_raw3,
+                    dry_run=False,
+                )
+            except local_cache.SourceCacheError as error:
+                raise DataJobError(
+                    error.code,
+                    str(error),
+                    status=409
+                    if "RUNNING" in error.code or "BUSY" in error.code
+                    else 400,
+                ) from error
 
     def read_daily_schedule_status(
         self, *, now_dt: datetime | None = None
@@ -5321,29 +5358,48 @@ class DataJobCoordinator:
         from stock_a.application import daily_scheduler
 
         settings = daily_scheduler.read_daily_schedule_settings(self.config)
+        pinned = getattr(self, "_pinned_research_cutoff", None)
         with self._daily_schedule_lock:
             rt = dict(self._daily_schedule_runtime)
             scheduler_running = (
                 self._daily_scheduler_thread is not None
                 and self._daily_scheduler_thread.is_alive()
             )
+        last_triggered_job_id = rt.get("last_triggered_job_id")
+        last_triggered_job_status: str | None = None
+        if isinstance(last_triggered_job_id, str) and last_triggered_job_id:
+            try:
+                job_row = data_job_pg.read_job(
+                    self.config,
+                    job_id=UUID(last_triggered_job_id),
+                    include_progress=False,
+                )
+                if isinstance(job_row, Mapping):
+                    last_triggered_job_status = str(job_row.get("status") or "") or None
+            except Exception:  # noqa: BLE001
+                last_triggered_job_status = None
         next_trigger_at = (
             daily_scheduler.compute_next_trigger_at(
                 trigger_time=settings["trigger_time"],
                 now_dt=now_dt,
                 last_handled_session=rt.get("last_handled_session"),
             )
-            if settings["enabled"]
+            if settings["enabled"] and pinned is None
             else None
         )
         return {
             **settings,
+            "cutoff_mode": "PINNED" if pinned is not None else "DYNAMIC",
             "execution_authorized": self.execution_authorized,
             "scheduler_running": scheduler_running,
-            "effective_active": bool(settings["enabled"] and self.execution_authorized),
+            "effective_active": bool(
+                settings["enabled"] and self.execution_authorized and pinned is None
+            ),
             "next_trigger_at": next_trigger_at,
             "last_handled_session": rt.get("last_handled_session"),
             "last_triggered_session": rt.get("last_triggered_session"),
+            "last_triggered_job_id": last_triggered_job_id,
+            "last_triggered_job_status": last_triggered_job_status,
             "last_check_at": rt.get("last_check_at"),
             "last_trigger_at": rt.get("last_trigger_at"),
             "last_outcome": rt.get("last_outcome"),
@@ -5445,6 +5501,21 @@ class DataJobCoordinator:
         settings = daily_scheduler.read_daily_schedule_settings(self.config)
         if not settings["enabled"]:
             return {"action": "DISABLED"}
+        pinned = getattr(self, "_pinned_research_cutoff", None)
+        today = now_sh.date()
+        today_iso = today.isoformat()
+        if pinned is not None:
+            with self._daily_schedule_lock:
+                self._daily_schedule_runtime["last_check_at"] = now_iso
+                self._daily_schedule_runtime["last_outcome"] = "DISABLED_PINNED_MODE"
+                self._daily_schedule_runtime["last_message"] = (
+                    f"服务处于历史锁定模式（research_cutoff={pinned.isoformat()}），已禁用自动定时日更。"
+                )
+            return {
+                "action": "DISABLED_PINNED_MODE",
+                "date": today_iso,
+                "pinned_cutoff": pinned.isoformat(),
+            }
         if not self.execution_authorized:
             with self._daily_schedule_lock:
                 self._daily_schedule_runtime["last_check_at"] = now_iso
@@ -5454,8 +5525,6 @@ class DataJobCoordinator:
                 )
             return {"action": "BLOCKED_READ_ONLY"}
 
-        today = now_sh.date()
-        today_iso = today.isoformat()
         if not daily_scheduler.is_official_trading_day(today):
             return {"action": "NON_TRADING_DAY", "date": today_iso}
         _, target_t = daily_scheduler.parse_trigger_time(settings["trigger_time"])
@@ -5487,39 +5556,154 @@ class DataJobCoordinator:
         plan = self.plan({"mode": "MANUAL_DAILY"})
         plan_status = str(plan.get("status") or "")
         scope_kind = str((plan.get("daily_scope_summary") or {}).get("kind") or "")
+        plan_target = str(plan.get("target_session") or "")
+        resolution = (
+            plan.get("daily_cutoff_resolution")
+            if isinstance(plan.get("daily_cutoff_resolution"), Mapping)
+            else {}
+        )
+        source_ready_verified = bool(resolution.get("source_ready_verified"))
+        target_is_today = bool(plan_target == today_iso)
+
+        if plan_status == "BLOCKED_RISK_CONTROL" or resolution.get(
+            "auto_download_blocked"
+        ):
+            reason = str(
+                plan.get("reason")
+                or resolution.get("reason")
+                or "BaoStock 触发风控限制（10001011），已停止自动下载。"
+            )
+            with self._daily_schedule_lock:
+                self._daily_schedule_runtime["last_check_at"] = now_iso
+                self._daily_schedule_runtime["last_deferred_monotonic"] = now_mono
+                self._daily_schedule_runtime["last_outcome"] = "BLOCKED_RISK_CONTROL"
+                self._daily_schedule_runtime["last_message"] = reason
+            return {
+                "action": "BLOCKED_RISK_CONTROL",
+                "date": today_iso,
+                "reason": reason,
+            }
+
+        if plan_status == "WAITING_SOURCE_READY" or resolution.get(
+            "waiting_for_source_ready"
+        ):
+            reason = str(
+                plan.get("reason")
+                or resolution.get("reason")
+                or "BaoStock 来源尚未获得双坐标真实就绪证据。"
+            )
+            with self._daily_schedule_lock:
+                self._daily_schedule_runtime["last_check_at"] = now_iso
+                self._daily_schedule_runtime["last_deferred_monotonic"] = now_mono
+                self._daily_schedule_runtime["last_outcome"] = "DEFERRED_NOT_READY"
+                self._daily_schedule_runtime["last_message"] = (
+                    f"{today_iso} 日更暂未就绪（{reason}），将在 5 分钟后再次检查。"
+                )
+            return {
+                "action": "DEFERRED_NOT_READY",
+                "date": today_iso,
+                "reason": reason,
+            }
+
         if plan.get("executable") is True:
             result = self.start({"mode": "MANUAL_DAILY"})
             accepted = bool(result.get("accepted"))
+            start_status = str(result.get("status") or "")
+            job_id_str = str(result.get("job_id") or "") or None
+            completed_immediately = (
+                start_status == "ALREADY_COMPLETE"
+                or result.get("completed_from_verified_progress") is True
+            )
             with self._daily_schedule_lock:
                 self._daily_schedule_runtime["last_check_at"] = now_iso
-                if accepted:
+                if (
+                    accepted
+                    and completed_immediately
+                    and target_is_today
+                    and source_ready_verified
+                ):
                     self._daily_schedule_runtime["last_handled_session"] = today_iso
                     self._daily_schedule_runtime["last_triggered_session"] = today_iso
-                    self._daily_schedule_runtime["last_trigger_at"] = now_iso
-                    self._daily_schedule_runtime["last_outcome"] = "TRIGGERED"
+                    self._daily_schedule_runtime["last_triggered_job_id"] = job_id_str
+                    self._daily_schedule_runtime["last_outcome"] = "ALREADY_UP_TO_DATE"
                     self._daily_schedule_runtime["last_message"] = (
-                        f"已于 {now_sh.strftime('%H:%M:%S')} 自动启动 {today_iso} 全链日更。"
+                        f"{today_iso} 全链日更经 PG 任务核验已实际业务完成，无需重复执行。"
                     )
+                elif accepted:
+                    # 启动成功不等同于业务完成：不设置 last_handled_session，待后台任务在 PG 真实完成后再确认。
+                    self._daily_schedule_runtime["last_triggered_session"] = (
+                        plan_target or today_iso
+                    )
+                    self._daily_schedule_runtime["last_triggered_job_id"] = job_id_str
+                    self._daily_schedule_runtime["last_trigger_at"] = now_iso
+                    self._daily_schedule_runtime["last_deferred_monotonic"] = now_mono
+                    self._daily_schedule_runtime["last_outcome"] = "TRIGGERED"
+                    if target_is_today:
+                        self._daily_schedule_runtime["last_message"] = (
+                            f"已于 {now_sh.strftime('%H:%M:%S')} 自动启动 {today_iso} 全链日更任务（待后台执行并核验业务完成）。"
+                        )
+                    else:
+                        self._daily_schedule_runtime["last_message"] = (
+                            f"已于 {now_sh.strftime('%H:%M:%S')} 自动启动历史交易日 {plan_target} 补齐任务"
+                            f"（今日 {today_iso} 尚未就绪，完成后将继续检查今日行情）。"
+                        )
                 else:
                     self._daily_schedule_runtime["last_deferred_monotonic"] = now_mono
                     self._daily_schedule_runtime["last_outcome"] = "START_REJECTED"
                     self._daily_schedule_runtime["last_message"] = (
                         "计划可运行但启动被拒绝，将在 5 分钟后重试检查。"
                     )
+            if (
+                accepted
+                and completed_immediately
+                and target_is_today
+                and source_ready_verified
+            ):
+                return {
+                    "action": "ALREADY_UP_TO_DATE",
+                    "date": today_iso,
+                    "target_session": plan_target,
+                    "job_id": job_id_str,
+                }
             return {
                 "action": "TRIGGERED" if accepted else "START_REJECTED",
                 "date": today_iso,
+                "target_session": plan_target,
+                "job_id": job_id_str,
             }
 
         if plan_status == "NO_CHANGE" or scope_kind == "NO_CHANGE":
+            if target_is_today and source_ready_verified:
+                with self._daily_schedule_lock:
+                    self._daily_schedule_runtime["last_check_at"] = now_iso
+                    self._daily_schedule_runtime["last_handled_session"] = today_iso
+                    self._daily_schedule_runtime["last_outcome"] = "ALREADY_UP_TO_DATE"
+                    self._daily_schedule_runtime["last_message"] = (
+                        f"{today_iso} 数据经实测就绪且已完整无变化，本次无需重复启动。"
+                    )
+                return {
+                    "action": "ALREADY_UP_TO_DATE",
+                    "date": today_iso,
+                    "target_session": plan_target,
+                }
+            reason = (
+                f"当前探测目标仍为旧交易日 {plan_target}（该日虽已完整，但今日 {today_iso} 行情尚未就绪）"
+                if plan_target and not target_is_today
+                else f"今日 {today_iso} 尚未获得 BaoStock 来源真实就绪证据"
+            )
             with self._daily_schedule_lock:
                 self._daily_schedule_runtime["last_check_at"] = now_iso
-                self._daily_schedule_runtime["last_handled_session"] = today_iso
-                self._daily_schedule_runtime["last_outcome"] = "ALREADY_UP_TO_DATE"
+                self._daily_schedule_runtime["last_deferred_monotonic"] = now_mono
+                self._daily_schedule_runtime["last_outcome"] = "DEFERRED_NOT_READY"
                 self._daily_schedule_runtime["last_message"] = (
-                    f"{today_iso} 数据已完整无变化，本次无需重复启动。"
+                    f"{reason}，将在 5 分钟后继续检查。"
                 )
-            return {"action": "ALREADY_UP_TO_DATE", "date": today_iso}
+            return {
+                "action": "DEFERRED_NOT_READY",
+                "date": today_iso,
+                "target_session": plan_target,
+                "reason": reason,
+            }
 
         reason = str(
             plan.get("reason")
@@ -6841,8 +7025,16 @@ class DataJobCoordinator:
 
     def plan(self, body: Any) -> dict[str, Any]:
         import copy as _plan_copy
+        from stock_a.application.trading_day_resolver import get_probe_cache_snapshot
 
         force_probe = isinstance(body, Mapping) and body.get("force_probe") is True
+        is_dynamic_auto_daily = bool(
+            isinstance(body, Mapping)
+            and str(body.get("mode") or "").upper() == "MANUAL_DAILY"
+            and body.get("target_session") is None
+            and getattr(self, "_pinned_research_cutoff", None) is None
+            and self.execution_authorized
+        )
         cacheable = isinstance(body, Mapping) and not force_probe
         body_key: str | None = None
         if cacheable:
@@ -6850,27 +7042,78 @@ class DataJobCoordinator:
                 body_key = json.dumps(dict(body), sort_keys=True, ensure_ascii=False)
             except (TypeError, ValueError):
                 cacheable = False
-        if not cacheable or body_key is None:
-            with data_job_pg.readonly_watermark_cache():
-                return self._plan_impl(body)
         if not hasattr(self, "_plan_cache_lock"):
             self._plan_cache_lock = threading.Lock()
             self._plan_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
-        try:
-            fp = (self._capabilities_cache_fingerprint(), body_key)
-        except Exception:  # noqa: BLE001
+        if force_probe:
+            with data_job_pg.readonly_watermark_cache():
+                result = self._plan_impl(body)
+            # 强制重探测后清空旧 plan 缓存，确保紧接着的 start() 与本次预览目标日完全一致。
+            with self._plan_cache_lock:
+                self._plan_cache.clear()
+            return result
+        if not cacheable or body_key is None:
             with data_job_pg.readonly_watermark_cache():
                 return self._plan_impl(body)
-        with self._plan_cache_lock:
-            cached = self._plan_cache.get(fp)
-            if cached is not None:
-                return _plan_copy.deepcopy(cached)
+
+        probe_key: tuple[Any, ...] | None = None
+        probe_cache_hit = True
+        if is_dynamic_auto_daily:
+            snap = get_probe_cache_snapshot(config=self.config)
+            if snap["state"] != "HIT":
+                # 探测尚未执行或 TTL 已到期：不得命中旧 plan，必须进入 _plan_impl 重新探测。
+                probe_cache_hit = False
+            else:
+                probe_key = (
+                    snap.get("probe_symbol"),
+                    snap.get("status"),
+                    snap.get("probed_session"),
+                    snap.get("probed_at"),
+                    snap.get("error_code"),
+                )
+
+        fp: tuple[Any, ...] | None = None
+        if probe_cache_hit:
+            try:
+                fp = (self._capabilities_cache_fingerprint(), body_key, probe_key)
+            except Exception:  # noqa: BLE001
+                fp = None
+        if fp is not None:
+            with self._plan_cache_lock:
+                cached = self._plan_cache.get(fp)
+                if cached is not None:
+                    return _plan_copy.deepcopy(cached)
+
         with data_job_pg.readonly_watermark_cache():
             result = self._plan_impl(body)
-        with self._plan_cache_lock:
-            if len(self._plan_cache) >= 8:
-                self._plan_cache.clear()
-            self._plan_cache[fp] = _plan_copy.deepcopy(result)
+
+        # 仅当非动态日更，或本次探测后存在有效未过期 probe 缓存条目时，按最新探测指纹回写缓存。
+        store_fp: tuple[Any, ...] | None = fp
+        if is_dynamic_auto_daily:
+            after_snap = get_probe_cache_snapshot(config=self.config)
+            if after_snap["state"] == "HIT":
+                after_probe_key = (
+                    after_snap.get("probe_symbol"),
+                    after_snap.get("status"),
+                    after_snap.get("probed_session"),
+                    after_snap.get("probed_at"),
+                    after_snap.get("error_code"),
+                )
+                try:
+                    store_fp = (
+                        self._capabilities_cache_fingerprint(),
+                        body_key,
+                        after_probe_key,
+                    )
+                except Exception:  # noqa: BLE001
+                    store_fp = None
+            else:
+                store_fp = None
+        if store_fp is not None:
+            with self._plan_cache_lock:
+                if len(self._plan_cache) >= 8:
+                    self._plan_cache.clear()
+                self._plan_cache[store_fp] = _plan_copy.deepcopy(result)
         return result
 
     def _plan_impl(self, body: Any) -> dict[str, Any]:
@@ -6983,6 +7226,50 @@ class DataJobCoordinator:
         plan["daily_cutoff_resolution"] = {
             k: v for k, v in daily_cutoff_info.items() if k != "effective_session"
         }
+        if is_auto_daily and daily_cutoff_info.get("auto_download_blocked") is True:
+            plan["executable"] = False
+            plan["status"] = "BLOCKED_RISK_CONTROL"
+            plan["reason"] = str(
+                daily_cutoff_info.get("reason")
+                or "BaoStock 触发风控限制（10001011），已停止自动下载。"
+            )
+            plan.setdefault("blocked_reasons", []).append(
+                str(
+                    daily_cutoff_info.get("blocked_reason")
+                    or "BAOSTOCK_IP_BLACKLIST_10001011"
+                )
+            )
+            plan["selected_modules"] = request["selected_modules"]
+            plan["source_modules"] = request["source_modules"]
+            plan["base_modules"] = request["base_modules"]
+            plan["research_modules"] = request["research_modules"]
+            plan["operation"] = request["operation"]
+            plan["daily_mode"] = request["daily_mode"]
+            plan["source_io_attempted"] = False
+            plan["database_write_attempted"] = False
+            return plan
+        if is_auto_daily and daily_cutoff_info.get("waiting_for_source_ready") is True:
+            plan["executable"] = False
+            plan["status"] = "WAITING_SOURCE_READY"
+            plan["reason"] = str(
+                daily_cutoff_info.get("reason")
+                or "尚未获得 BaoStock 双坐标真实就绪证据，请等待来源就绪后再执行日更。"
+            )
+            plan.setdefault("blocked_reasons", []).append(
+                str(
+                    daily_cutoff_info.get("blocked_reason")
+                    or "BAOSTOCK_SOURCE_NOT_READY_UNVERIFIED"
+                )
+            )
+            plan["selected_modules"] = request["selected_modules"]
+            plan["source_modules"] = request["source_modules"]
+            plan["base_modules"] = request["base_modules"]
+            plan["research_modules"] = request["research_modules"]
+            plan["operation"] = request["operation"]
+            plan["daily_mode"] = request["daily_mode"]
+            plan["source_io_attempted"] = False
+            plan["database_write_attempted"] = False
+            return plan
         if plan.get("status") in {"NOT_INITIALIZED", "NO_CHANGE"} and request.get(
             "simplified_daily"
         ):

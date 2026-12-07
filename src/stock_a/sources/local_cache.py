@@ -2435,6 +2435,163 @@ def _parse_daily_cache_filename(
     return sym_tok, cs, ce, None
 
 
+_CACHE_MAINTENANCE_LOCK = threading.Lock()
+_CACHE_MAINTENANCE_LOCK_FILENAME = ".stock_a_cache_maintenance.lock"
+
+
+def _symbol_from_token(sym_tok: str) -> str:
+    return f"{sym_tok[:2]}.{sym_tok[3:]}"
+
+
+def _validated_daily_cache_file(
+    fp: Path,
+    *,
+    sym_tok: str,
+    cs: date,
+    ce: date,
+    adjustflag: str,
+    obs: str | None,
+) -> dict[str, Any] | None:
+    """复用现役 payload 校验合同，核验缓存文件完整性、证券/坐标匹配与声明日期边界。"""
+    payload = _read_json_gz(fp)
+    if payload is None:
+        return None
+    if (
+        payload.get("start_date") != cs.isoformat()
+        or payload.get("end_date") != ce.isoformat()
+    ):
+        return None
+    symbol = _symbol_from_token(sym_tok)
+    return _validate_baostock_daily_payload(
+        payload,
+        symbol=symbol,
+        req_start=cs.isoformat(),
+        req_end=ce.isoformat(),
+        adjustflag=adjustflag,
+        required_fields=("date", "code", "adjustflag"),
+        observation_context=obs if adjustflag == "2" else None,
+    )
+
+
+def _validated_daily_covers(
+    superset_resp: Mapping[str, Any],
+    superset_start: date,
+    superset_end: date,
+    sub_resp: Mapping[str, Any],
+    sub_start: date,
+    sub_end: date,
+) -> bool:
+    """严格证明已校验的大区间（或目标）缓存文件在字段、坐标与真实会话行内容上完整覆盖子文件。"""
+    if not (superset_start <= sub_start <= sub_end <= superset_end):
+        return False
+    if superset_resp.get("adjustflag") != sub_resp.get(
+        "adjustflag"
+    ) or superset_resp.get("coordinate") != sub_resp.get("coordinate"):
+        return False
+    if superset_resp.get("adjustflag") == "2" and (
+        superset_resp.get("observation_context") != sub_resp.get("observation_context")
+    ):
+        return False
+    super_fields = superset_resp.get("response_fields")
+    sub_fields = sub_resp.get("response_fields")
+    if not isinstance(super_fields, list) or not isinstance(sub_fields, list):
+        return False
+    if not set(sub_fields).issubset(set(super_fields)):
+        return False
+    super_rows = superset_resp.get("rows")
+    sub_rows = sub_resp.get("rows")
+    if not isinstance(super_rows, list) or not isinstance(sub_rows, list):
+        return False
+    super_by_date: dict[str, Mapping[str, Any]] = {}
+    for row in super_rows:
+        if not isinstance(row, Mapping):
+            return False
+        d = row.get("date")
+        if not isinstance(d, str):
+            return False
+        super_by_date[d] = row
+    for sub_row in sub_rows:
+        if not isinstance(sub_row, Mapping):
+            return False
+        d = sub_row.get("date")
+        if not isinstance(d, str):
+            return False
+        matched = super_by_date.get(d)
+        if matched is None:
+            return False
+        for field in sub_fields:
+            if matched.get(field) != sub_row.get(field):
+                return False
+    return True
+
+
+@contextmanager
+def _source_cache_maintenance_guard(
+    config: Mapping[str, Any] | None,
+    root: Path,
+    *,
+    dry_run: bool,
+    operation_label: str,
+) -> Iterator[None]:
+    """统一保护 CLI 与页面缓存维护操作，防止与运行中数据任务或并发维护冲突。"""
+    if dry_run:
+        yield
+        return
+    if isinstance(config, Mapping) and "postgresql" in config:
+        from stock_a.storage.postgres import data_jobs as data_job_pg
+
+        try:
+            running_job = data_job_pg.read_running_job(config)
+        except Exception as exc:  # noqa: BLE001
+            raise SourceCacheError(
+                "SOURCE_CACHE_MAINTENANCE_PG_CHECK_FAILED",
+                f"无法核实当前是否有运行中的数据任务，已拒绝{operation_label}：{exc}",
+            ) from exc
+        if running_job is not None:
+            raise SourceCacheError(
+                "SOURCE_CACHE_MAINTENANCE_WHILE_RUNNING",
+                f"数据任务运行中禁止{operation_label}，请等待当前任务结束后再操作。",
+            )
+    if not _CACHE_MAINTENANCE_LOCK.acquire(blocking=False):
+        raise SourceCacheError(
+            "SOURCE_CACHE_MAINTENANCE_BUSY",
+            f"已有进行中的来源缓存维护操作，拒绝并发{operation_label}。",
+        )
+    lock_file = root / _CACHE_MAINTENANCE_LOCK_FILENAME
+    lock_created = False
+    try:
+        try:
+            fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(
+                    fd,
+                    f"pid={os.getpid()} at={datetime.now(timezone.utc).isoformat()}\n".encode(
+                        "utf-8"
+                    ),
+                )
+            finally:
+                os.close(fd)
+            lock_created = True
+        except FileExistsError as exc:
+            raise SourceCacheError(
+                "SOURCE_CACHE_MAINTENANCE_BUSY",
+                f"检测到缓存目录维护锁文件（{lock_file.name}），已有其他进程正在执行缓存维护。",
+            ) from exc
+        except OSError as exc:
+            raise SourceCacheError(
+                "SOURCE_CACHE_MAINTENANCE_LOCK_FAILED",
+                f"无法创建缓存维护锁文件，已拒绝{operation_label}：{exc}",
+            ) from exc
+        yield
+    finally:
+        if lock_created:
+            try:
+                lock_file.unlink()
+            except OSError:
+                pass
+        _CACHE_MAINTENANCE_LOCK.release()
+
+
 def reorganize_baostock_daily_cache_buckets(
     config: Mapping[str, Any] | None,
     *,
@@ -2449,56 +2606,103 @@ def reorganize_baostock_daily_cache_buckets(
             "moved_raw3": 0,
             "moved_qfq2": 0,
             "deduped_existing": 0,
+            "skipped_unsafe": 0,
+            "failed_ops": 0,
         }
     moved_raw3 = 0
     moved_qfq2 = 0
     deduped = 0
-    for adjustflag in ("3", "2"):
-        base_dir = _baostock_daily_dir(root, adjustflag)
-        if not base_dir.is_dir():
-            continue
-        try:
-            entries = list(os.scandir(base_dir))
-        except OSError:
-            continue
-        for entry in entries:
-            if not entry.is_file():
+    skipped_unsafe = 0
+    failed_ops = 0
+    with _source_cache_maintenance_guard(
+        config, root, dry_run=dry_run, operation_label="整理来源缓存目录"
+    ):
+        for adjustflag in ("3", "2"):
+            base_dir = _baostock_daily_dir(root, adjustflag)
+            if not base_dir.is_dir():
                 continue
-            parsed = _parse_daily_cache_filename(entry.name, adjustflag=adjustflag)
-            if parsed is None:
+            try:
+                entries = list(os.scandir(base_dir))
+            except OSError:
                 continue
-            sym_tok, _cs, _ce, obs = parsed
-            bucket = _symbol_bucket_name(sym_tok)
-            dest_dir = (
-                base_dir / f"obs{obs}" / bucket
-                if adjustflag == "2" and obs
-                else base_dir / bucket
-            )
-            dest = dest_dir / entry.name
-            src = Path(entry.path)
-            if dest.exists():
-                deduped += 1
-                if not dry_run:
+            for entry in entries:
+                if not entry.is_file():
+                    continue
+                parsed = _parse_daily_cache_filename(entry.name, adjustflag=adjustflag)
+                if parsed is None:
+                    continue
+                sym_tok, cs, ce, obs = parsed
+                bucket = _symbol_bucket_name(sym_tok)
+                dest_dir = (
+                    base_dir / f"obs{obs}" / bucket
+                    if adjustflag == "2" and obs
+                    else base_dir / bucket
+                )
+                dest = dest_dir / entry.name
+                src = Path(entry.path)
+                if dest.exists():
+                    # 目标文件存在绝不等于源文件冗余：须证明目标与源均合法且目标完整等价覆盖源。
+                    src_val = _validated_daily_cache_file(
+                        src,
+                        sym_tok=sym_tok,
+                        cs=cs,
+                        ce=ce,
+                        adjustflag=adjustflag,
+                        obs=obs,
+                    )
+                    dest_val = _validated_daily_cache_file(
+                        dest,
+                        sym_tok=sym_tok,
+                        cs=cs,
+                        ce=ce,
+                        adjustflag=adjustflag,
+                        obs=obs,
+                    )
+                    if (
+                        src_val is None
+                        or dest_val is None
+                        or not _validated_daily_covers(
+                            dest_val, cs, ce, src_val, cs, ce
+                        )
+                    ):
+                        skipped_unsafe += 1
+                        continue
+                    if dry_run:
+                        deduped += 1
+                        continue
                     try:
                         src.unlink()
                     except OSError:
-                        pass
-                continue
-            if not dry_run:
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                os.replace(str(src), str(dest))
-            if adjustflag == "3":
-                moved_raw3 += 1
-            else:
-                moved_qfq2 += 1
+                        failed_ops += 1
+                    else:
+                        deduped += 1
+                    continue
+                if dry_run:
+                    if adjustflag == "3":
+                        moved_raw3 += 1
+                    else:
+                        moved_qfq2 += 1
+                    continue
+                try:
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    os.replace(str(src), str(dest))
+                except OSError:
+                    failed_ops += 1
+                else:
+                    if adjustflag == "3":
+                        moved_raw3 += 1
+                    else:
+                        moved_qfq2 += 1
     if not dry_run and (moved_raw3 or moved_qfq2 or deduped):
         clear_local_cache_dir_index()
     return {
-        "status": "OK",
+        "status": "OK" if failed_ops == 0 else "PARTIAL",
         "dry_run": dry_run,
         "moved_raw3": moved_raw3,
         "moved_qfq2": moved_qfq2,
         "deduped_existing": deduped,
+        "skipped_unsafe": skipped_unsafe,
+        "failed_ops": failed_ops,
     }
 
 
@@ -2515,105 +2719,158 @@ def prune_baostock_daily_cache(
         return {
             "status": "SKIPPED_DISABLED",
             "dry_run": dry_run,
+            "keep_recent_qfq_obs_count": max(1, int(keep_recent_qfq_obs_count)),
             "removed_qfq_files": 0,
             "removed_raw3_files": 0,
             "freed_bytes": 0,
+            "skipped_unsafe": 0,
+            "failed_ops": 0,
         }
     keep_n = max(1, int(keep_recent_qfq_obs_count))
     removed_qfq = 0
     removed_raw3 = 0
     freed_bytes = 0
+    skipped_unsafe = 0
+    failed_ops = 0
 
-    # 1. 清理过期 QFQ2（仅保留最近 keep_n 个观察日）
-    qfq_base = _baostock_daily_dir(root, "2")
-    if qfq_base.is_dir():
-        obs_contexts: set[str] = set()
-        obs_dirs: dict[str, Path] = {}
-        flat_qfq_files: list[tuple[str, Path]] = []
-        try:
-            for entry in os.scandir(qfq_base):
-                if entry.is_dir() and entry.name.startswith("obs"):
-                    obs_val = entry.name[3:]
-                    if _OBS_CTX_RE.fullmatch(obs_val):
-                        obs_contexts.add(obs_val)
-                        obs_dirs[obs_val] = Path(entry.path)
-                elif entry.is_file():
-                    parsed = _parse_daily_cache_filename(entry.name, adjustflag="2")
-                    if parsed is not None and parsed[3]:
-                        obs_contexts.add(parsed[3])
-                        flat_qfq_files.append((parsed[3], Path(entry.path)))
-        except OSError:
-            pass
-        keep_obs = set(sorted(obs_contexts, reverse=True)[:keep_n])
-        for obs_val, obs_path in obs_dirs.items():
-            if obs_val in keep_obs:
-                continue
-            for root_dir, _dirs, files in os.walk(obs_path):
-                for fname in files:
-                    fp = Path(root_dir) / fname
-                    try:
-                        freed_bytes += fp.stat().st_size
-                    except OSError:
-                        pass
-                    removed_qfq += 1
-            if not dry_run:
-                shutil.rmtree(obs_path, ignore_errors=True)
-        for obs_val, fp in flat_qfq_files:
-            if obs_val in keep_obs:
-                continue
+    with _source_cache_maintenance_guard(
+        config, root, dry_run=dry_run, operation_label="清理来源缓存文件"
+    ):
+        # 1. 清理过期 QFQ2（仅保留最近 keep_n 个观察日）
+        qfq_base = _baostock_daily_dir(root, "2")
+        if qfq_base.is_dir():
+            obs_contexts: set[str] = set()
+            obs_dirs: dict[str, Path] = {}
+            flat_qfq_files: list[tuple[str, Path]] = []
             try:
-                freed_bytes += fp.stat().st_size
+                for entry in os.scandir(qfq_base):
+                    if entry.is_dir() and entry.name.startswith("obs"):
+                        obs_val = entry.name[3:]
+                        if _OBS_CTX_RE.fullmatch(obs_val):
+                            obs_contexts.add(obs_val)
+                            obs_dirs[obs_val] = Path(entry.path)
+                    elif entry.is_file():
+                        parsed = _parse_daily_cache_filename(entry.name, adjustflag="2")
+                        if parsed is not None and parsed[3]:
+                            obs_contexts.add(parsed[3])
+                            flat_qfq_files.append((parsed[3], Path(entry.path)))
             except OSError:
                 pass
-            removed_qfq += 1
-            if not dry_run:
-                try:
-                    fp.unlink()
-                except OSError:
-                    pass
-
-    # 2. 清理已被同一证券更大区间完全覆盖的冗余 RAW3 切片
-    raw_base = _baostock_daily_dir(root, "3")
-    if prune_covered_raw3 and raw_base.is_dir():
-        by_sym: dict[str, list[tuple[date, date, Path]]] = {}
-        for root_dir, _dirs, files in os.walk(raw_base):
-            for fname in files:
-                parsed = _parse_daily_cache_filename(fname, adjustflag="3")
-                if parsed is None:
+            keep_obs = set(sorted(obs_contexts, reverse=True)[:keep_n])
+            for obs_val, obs_path in obs_dirs.items():
+                if obs_val in keep_obs:
                     continue
-                sym_tok, cs, ce, _ = parsed
-                by_sym.setdefault(sym_tok, []).append((cs, ce, Path(root_dir) / fname))
-        for _sym_tok, items in by_sym.items():
-            if len(items) <= 1:
-                continue
-            # 按跨度降序排列，仅在更大区间文件可读合法时删除被严格包含的子切片
-            items.sort(key=lambda x: ((x[1] - x[0]).days, x[1]), reverse=True)
-            kept: list[tuple[date, date, Path]] = []
-            for cs, ce, fp in items:
-                covered_by_kept = any(ks <= cs and ce <= ke for ks, ke, _kfp in kept)
-                if covered_by_kept:
-                    try:
-                        freed_bytes += fp.stat().st_size
-                    except OSError:
-                        pass
-                    removed_raw3 += 1
-                    if not dry_run:
+                for root_dir, _dirs, files in os.walk(obs_path, topdown=False):
+                    for fname in files:
+                        fp = Path(root_dir) / fname
+                        try:
+                            fsize = fp.stat().st_size
+                        except OSError:
+                            fsize = 0
+                        if dry_run:
+                            freed_bytes += fsize
+                            removed_qfq += 1
+                            continue
                         try:
                             fp.unlink()
                         except OSError:
+                            failed_ops += 1
+                        else:
+                            freed_bytes += fsize
+                            removed_qfq += 1
+                    if not dry_run:
+                        try:
+                            os.rmdir(root_dir)
+                        except OSError:
                             pass
+            for obs_val, fp in flat_qfq_files:
+                if obs_val in keep_obs:
+                    continue
+                try:
+                    fsize = fp.stat().st_size
+                except OSError:
+                    fsize = 0
+                if dry_run:
+                    freed_bytes += fsize
+                    removed_qfq += 1
+                    continue
+                try:
+                    fp.unlink()
+                except OSError:
+                    failed_ops += 1
                 else:
-                    # 校验将作为覆盖基准的大文件未损坏，防止损坏大文件导致误删完好小切片
-                    if _read_json_gz(fp) is not None:
-                        kept.append((cs, ce, fp))
+                    freed_bytes += fsize
+                    removed_qfq += 1
+
+        # 2. 清理已被同一证券更大区间完全覆盖的冗余 RAW3 切片
+        raw_base = _baostock_daily_dir(root, "3")
+        if prune_covered_raw3 and raw_base.is_dir():
+            by_sym: dict[str, list[tuple[date, date, Path]]] = {}
+            for root_dir, _dirs, files in os.walk(raw_base):
+                for fname in files:
+                    parsed = _parse_daily_cache_filename(fname, adjustflag="3")
+                    if parsed is None:
+                        continue
+                    sym_tok, cs, ce, _ = parsed
+                    by_sym.setdefault(sym_tok, []).append(
+                        (cs, ce, Path(root_dir) / fname)
+                    )
+            for sym_tok, items in by_sym.items():
+                if len(items) <= 1:
+                    continue
+                # 按跨度降序排列，严格校验双方 payload 合法性、证券/坐标与真实会话行覆盖。
+                items.sort(key=lambda x: ((x[1] - x[0]).days, x[1]), reverse=True)
+                kept: list[tuple[date, date, dict[str, Any], Path]] = []
+                for cs, ce, fp in items:
+                    cur_val = _validated_daily_cache_file(
+                        fp,
+                        sym_tok=sym_tok,
+                        cs=cs,
+                        ce=ce,
+                        adjustflag="3",
+                        obs=None,
+                    )
+                    if cur_val is None:
+                        # 无法校验合法性的文件保守保留，既不作为覆盖基准也不盲删。
+                        skipped_unsafe += 1
+                        continue
+                    filename_covered = any(
+                        ks <= cs and ce <= ke for ks, ke, _kval, _kfp in kept
+                    )
+                    strictly_covered = any(
+                        _validated_daily_covers(kval, ks, ke, cur_val, cs, ce)
+                        for ks, ke, kval, _kfp in kept
+                    )
+                    if strictly_covered:
+                        try:
+                            fsize = fp.stat().st_size
+                        except OSError:
+                            fsize = 0
+                        if dry_run:
+                            freed_bytes += fsize
+                            removed_raw3 += 1
+                            continue
+                        try:
+                            fp.unlink()
+                        except OSError:
+                            failed_ops += 1
+                        else:
+                            freed_bytes += fsize
+                            removed_raw3 += 1
+                    else:
+                        if filename_covered:
+                            skipped_unsafe += 1
+                        kept.append((cs, ce, cur_val, fp))
 
     if not dry_run and (removed_qfq or removed_raw3):
         clear_local_cache_dir_index()
     return {
-        "status": "OK",
+        "status": "OK" if failed_ops == 0 else "PARTIAL",
         "dry_run": dry_run,
         "keep_recent_qfq_obs_count": keep_n,
         "removed_qfq_files": removed_qfq,
         "removed_raw3_files": removed_raw3,
         "freed_bytes": freed_bytes,
+        "skipped_unsafe": skipped_unsafe,
+        "failed_ops": failed_ops,
     }

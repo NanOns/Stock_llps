@@ -8,6 +8,7 @@ from stock_a.application.cli_commands.common import _emit
 from stock_a.application.runtime_config import (
     _EXIT_ARGUMENT,
     _EXIT_OK,
+    _EXIT_UNAVAILABLE,
     load_runtime_config,
 )
 from stock_a.sources import local_cache
@@ -21,10 +22,17 @@ def _run_source_cache(args: argparse.Namespace) -> int:
         _emit({"ok": True, "action": "status", "source_cache": settings})
         return _EXIT_OK
     if action == "reorganize":
-        result = local_cache.reorganize_baostock_daily_cache_buckets(
-            config,
-            dry_run=bool(getattr(args, "dry_run", False)),
-        )
+        try:
+            result = local_cache.reorganize_baostock_daily_cache_buckets(
+                config,
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+        except local_cache.SourceCacheError as error:
+            _emit(
+                {"ok": False, "code": error.code, "message": str(error)},
+                error=True,
+            )
+            return _EXIT_UNAVAILABLE
         _emit({"ok": True, "action": "reorganize", "result": result})
         return _EXIT_OK
     if action == "prune":
@@ -39,12 +47,21 @@ def _run_source_cache(args: argparse.Namespace) -> int:
                 error=True,
             )
             return _EXIT_ARGUMENT
-        result = local_cache.prune_baostock_daily_cache(
-            config,
-            keep_recent_qfq_obs_count=keep_n,
-            prune_covered_raw3=not bool(getattr(args, "no_prune_covered_raw3", False)),
-            dry_run=bool(getattr(args, "dry_run", False)),
-        )
+        try:
+            result = local_cache.prune_baostock_daily_cache(
+                config,
+                keep_recent_qfq_obs_count=keep_n,
+                prune_covered_raw3=not bool(
+                    getattr(args, "no_prune_covered_raw3", False)
+                ),
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+        except local_cache.SourceCacheError as error:
+            _emit(
+                {"ok": False, "code": error.code, "message": str(error)},
+                error=True,
+            )
+            return _EXIT_UNAVAILABLE
         _emit({"ok": True, "action": "prune", "result": result})
         return _EXIT_OK
     _emit(
