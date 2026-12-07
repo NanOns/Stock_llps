@@ -903,22 +903,71 @@ export function mount(root) {
     });
   });
 
-  fetchDataJobCapabilities({ signal: ctrl.signal })
-    .then((res) => {
-      if (destroyed) return;
-      caps = res;
-      if (res?.default_initialize_counts) {
-        const defN = res.default_initialize_counts.base_session_count;
-        const defM = res.default_initialize_counts.research_session_count;
-        if (Number.isInteger(defN)) nInput.value = String(defN);
-        if (Number.isInteger(defM)) {
-          mInput.value = String(defM);
-          localMInput.value = String(defM);
+  function loadCapabilities() {
+    localModuleHost.innerHTML = "";
+    localModuleHost.appendChild(
+      createStatusView({
+        kind: "loading",
+        inline: true,
+        title: "正在加载可重算模块列表与服务写授权状态…",
+      }),
+    );
+    return fetchDataJobCapabilities({ signal: ctrl.signal })
+      .then((res) => {
+        if (destroyed) return;
+        caps = res;
+        if (res?.default_initialize_counts) {
+          const defN =
+            res.default_initialize_counts.base_sessions ??
+            res.default_initialize_counts.base_session_count;
+          const defM =
+            res.default_initialize_counts.business_sessions ??
+            res.default_initialize_counts.research_session_count;
+          if (Number.isInteger(defN) && !nInput.dataset.userEdited) {
+            nInput.value = String(defN);
+          }
+          if (Number.isInteger(defM) && !mInput.dataset.userEdited) {
+            mInput.value = String(defM);
+          }
+          if (Number.isInteger(defM) && !localMInput.dataset.userEdited) {
+            localMInput.value = String(defM);
+          }
         }
-      }
-      renderLocalModulePicker(res?.modules);
-    })
-    .catch(() => {});
+        renderLocalModulePicker(res?.modules);
+      })
+      .catch((err) => {
+        if (err?.name === "AbortError" || destroyed) return;
+        localModuleHost.innerHTML = "";
+        const errWrap = document.createElement("div");
+        errWrap.appendChild(
+          createStatusView({
+            kind: "error",
+            inline: true,
+            title: "可重算模块列表加载失败",
+            detail: err?.message || "服务端返回异常或超时，请点击重试。",
+          }),
+        );
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "btn btn-sm";
+        retryBtn.textContent = "重新加载模块列表";
+        retryBtn.addEventListener("click", () => loadCapabilities());
+        errWrap.appendChild(retryBtn);
+        localModuleHost.appendChild(errWrap);
+      });
+  }
+
+  nInput.addEventListener("input", () => {
+    nInput.dataset.userEdited = "1";
+  });
+  mInput.addEventListener("input", () => {
+    mInput.dataset.userEdited = "1";
+  });
+  localMInput.addEventListener("input", () => {
+    localMInput.dataset.userEdited = "1";
+  });
+
+  loadCapabilities();
 
   return {
     unmount() {

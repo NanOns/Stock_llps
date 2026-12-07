@@ -124,6 +124,7 @@ _MIGRATION_FILES = (
     "0110_derived_invalidation_fk_idx.sql",
     "0111_fep_baseline_unbounded_numeric.sql",
     "0112_stock_risk_r2_acute_shock_and_exposures.sql",
+    "0113_source_raw_daily_coverage_covering_index.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -217,6 +218,7 @@ _TASK_SCOPE_MIGRATIONS = {
     "T20_DERIVED_INVALIDATION_FK_IDX_20261206": frozenset({110}),
     "T21_FEP_BASELINE_UNBOUNDED_NUMERIC_20261206": frozenset({111}),
     "T22_STOCK_RISK_R2_ACUTE_SHOCK_AND_EXPOSURES_20261207": frozenset({112}),
+    "T23_SOURCE_RAW_DAILY_COVERAGE_COVER_IDX_20261207": frozenset({113}),
 }
 _BASE_TABLES = {
     "installation_identity",
@@ -520,6 +522,7 @@ _RELATIONS_BY_MIGRATION_COUNT[109] = _RELATIONS_BY_MIGRATION_COUNT[108]
 _RELATIONS_BY_MIGRATION_COUNT[110] = _RELATIONS_BY_MIGRATION_COUNT[109]
 _RELATIONS_BY_MIGRATION_COUNT[111] = _RELATIONS_BY_MIGRATION_COUNT[110]
 _RELATIONS_BY_MIGRATION_COUNT[112] = _RELATIONS_BY_MIGRATION_COUNT[111]
+_RELATIONS_BY_MIGRATION_COUNT[113] = _RELATIONS_BY_MIGRATION_COUNT[112]
 
 
 class BindingRefused(Exception):

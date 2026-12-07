@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+import copy
 from datetime import date
 import hashlib
 import json
@@ -19,13 +20,58 @@ _RAW_DAILY_BUCKET_CACHE: dict[
     tuple[Any, ...], tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]
 ] = {}
 _RAW_DAILY_CAPTURE_COUNTS_CACHE: dict[tuple[Any, ...], dict[tuple[int, date], int]] = {}
+_WATERMARKS_MEM_CACHE_LOCK = threading.Lock()
+_WATERMARKS_MEM_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_MATURATION_SCOPE_MEM_CACHE_LOCK = threading.Lock()
+_MATURATION_SCOPE_MEM_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+def clear_watermark_caches() -> None:
+    """在业务表或任务进度写入、清理边界显式清除进程级模块完成水位与成熟度缓存。"""
+    with _WATERMARKS_MEM_CACHE_LOCK:
+        _WATERMARKS_MEM_CACHE.clear()
+    with _MATURATION_SCOPE_MEM_CACHE_LOCK:
+        _MATURATION_SCOPE_MEM_CACHE.clear()
 
 
 def clear_raw_coverage_caches() -> None:
-    """在 Raw/捕获写入、修订或清理边界显式清除进程级 Raw 覆盖缓存。"""
+    """在 Raw/捕获写入、修订或清理边界显式清除进程级 Raw 覆盖、水位与成熟度缓存。"""
     with _RAW_DAILY_BUCKET_CACHE_LOCK:
         _RAW_DAILY_BUCKET_CACHE.clear()
         _RAW_DAILY_CAPTURE_COUNTS_CACHE.clear()
+    with _WATERMARKS_MEM_CACHE_LOCK:
+        _WATERMARKS_MEM_CACHE.clear()
+    with _MATURATION_SCOPE_MEM_CACHE_LOCK:
+        _MATURATION_SCOPE_MEM_CACHE.clear()
+
+
+def _read_watermarks_mem_cache_key(
+    cursor: Any,
+    cutoff: date,
+    observation_rule_ids: tuple[str, ...] | None,
+) -> tuple[Any, ...]:
+    """构造完备的水位与成熟度缓存失效指纹：覆盖捕获、任务进度与全库 stock 表实时写统计。"""
+    raw_key = _read_raw_capture_cache_key(cursor, cutoff)
+    cursor.execute(
+        """SELECT (SELECT count(*)::bigint FROM stock.data_jobs),
+                  (SELECT max(updated_at) FROM stock.data_jobs),
+                  (SELECT max(completed_at) FROM stock.data_jobs),
+                  (SELECT count(*)::bigint FROM stock.data_job_progress),
+                  (SELECT max(updated_at) FROM stock.data_job_progress),
+                  (SELECT max(completed_at) FROM stock.data_job_progress),
+                  (SELECT coalesce(sum(verified_rows), 0)::bigint FROM stock.data_job_progress),
+                  (SELECT coalesce(sum(expected_rows), 0)::bigint FROM stock.data_job_progress),
+                  (SELECT count(*)::bigint FROM pg_stat_user_tables WHERE schemaname='stock'),
+                  (SELECT coalesce(sum(n_tup_ins), 0)::bigint FROM pg_stat_user_tables WHERE schemaname='stock'),
+                  (SELECT coalesce(sum(n_tup_upd), 0)::bigint FROM pg_stat_user_tables WHERE schemaname='stock'),
+                  (SELECT coalesce(sum(n_tup_del), 0)::bigint FROM pg_stat_user_tables WHERE schemaname='stock'),
+                  (SELECT coalesce(sum(n_live_tup), 0)::bigint FROM pg_stat_user_tables WHERE schemaname='stock'),
+                  (SELECT coalesce(sum(c.relfilenode::bigint), 0)::bigint
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid=c.relnamespace
+                    WHERE n.nspname='stock' AND c.relkind='r')"""
+    )
+    return (raw_key, observation_rule_ids, cursor.fetchone())
 
 
 def _read_raw_capture_cache_key(cursor: Any, cutoff: date) -> tuple[Any, ...]:
@@ -1658,12 +1704,42 @@ def read_module_completion_watermarks(
             "DATA_JOB_CUTOFF_REQUIRED", "模块完成水位核验必须绑定研究截止日"
         )
     req_cache = _WATERMARK_REQUEST_CACHE.get()
-    cache_key = (
-        cutoff,
-        tuple(observation_rule_ids) if observation_rule_ids is not None else None,
+    rule_ids_key = (
+        tuple(observation_rule_ids) if observation_rule_ids is not None else None
     )
+    cache_key = (cutoff, rule_ids_key)
     if req_cache is not None and cache_key in req_cache:
         return req_cache[cache_key]
+    with _WATERMARKS_MEM_CACHE_LOCK:
+        with source_raw._transaction(
+            config, write=False, statement_timeout_ms=10000
+        ) as (_fp_conn, fp_cursor, _fp_scope):
+            mem_cache_key = _read_watermarks_mem_cache_key(
+                fp_cursor, cutoff, rule_ids_key
+            )
+        cached_wm = _WATERMARKS_MEM_CACHE.get(mem_cache_key)
+        if cached_wm is not None:
+            copied = copy.deepcopy(cached_wm)
+            if req_cache is not None:
+                req_cache[cache_key] = copied
+            return copied
+        result = _compute_module_completion_watermarks(
+            config, cutoff=cutoff, observation_rule_ids=observation_rule_ids
+        )
+        if len(_WATERMARKS_MEM_CACHE) >= 4:
+            _WATERMARKS_MEM_CACHE.clear()
+        _WATERMARKS_MEM_CACHE[mem_cache_key] = copy.deepcopy(result)
+        if req_cache is not None:
+            req_cache[cache_key] = result
+        return result
+
+
+def _compute_module_completion_watermarks(
+    config: Mapping[str, Any],
+    *,
+    cutoff: date,
+    observation_rule_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
     with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
@@ -2377,8 +2453,6 @@ def read_module_completion_watermarks(
         "module_completion_source_captures": latest_captures,
         "module_session_states": module_session_states,
     }
-    if req_cache is not None:
-        req_cache[cache_key] = result
     return result
 
 
@@ -5761,12 +5835,14 @@ def invalidate_sector_derived_for_tdx_revision(
         cursor,
         _scope,
     ):
-        return invalidate_sector_derived_for_tdx_revision_in_cursor(
+        result = invalidate_sector_derived_for_tdx_revision_in_cursor(
             cursor,
             target_session=target_session,
             cutoff=cutoff,
             current_job_id=current_job_id,
         )
+    clear_watermark_caches()
+    return result
 
 
 def _cleanup_preview_in_cursor(
@@ -9935,6 +10011,46 @@ def read_formal_maturation_work_scope(
             for horizon in horizons
         }
 
+    with _MATURATION_SCOPE_MEM_CACHE_LOCK:
+        return _read_formal_maturation_work_scope_locked(
+            config,
+            cutoff=cutoff,
+            official_sessions=official_sessions,
+            target_sessions=target_sessions,
+            include_all_prior_t0=include_all_prior_t0,
+            horizons=horizons,
+            variants=variants,
+            mature_kinds=mature_kinds,
+            session_index=session_index,
+            _expected_endpoints=_expected_endpoints,
+            _forward_output_is_complete=_forward_output_is_complete,
+            is_permanent_unknown_forward_reasons=is_permanent_unknown_forward_reasons,
+            frozen_benchmark_members_have_complete_p0=frozen_benchmark_members_have_complete_p0,
+            is_valid_frozen_benchmark_members=is_valid_frozen_benchmark_members,
+            is_valid_frozen_m5_controls=is_valid_frozen_m5_controls,
+            Fraction=Fraction,
+        )
+
+
+def _read_formal_maturation_work_scope_locked(
+    config: Mapping[str, Any],
+    *,
+    cutoff: date,
+    official_sessions: Sequence[date],
+    target_sessions: Sequence[date] | None,
+    include_all_prior_t0: bool,
+    horizons: tuple[int, ...],
+    variants: tuple[str, ...],
+    mature_kinds: set[str],
+    session_index: Mapping[date, int],
+    _expected_endpoints: Any,
+    _forward_output_is_complete: Any,
+    is_permanent_unknown_forward_reasons: Any,
+    frozen_benchmark_members_have_complete_p0: Any,
+    is_valid_frozen_benchmark_members: Any,
+    is_valid_frozen_m5_controls: Any,
+    Fraction: Any,
+) -> dict[str, Any]:
     with source_raw._transaction(config, write=False, statement_timeout_ms=90000) as (
         _connection,
         cursor,
@@ -10008,6 +10124,14 @@ def read_formal_maturation_work_scope(
 
         t0_list = sorted(selected_t0_sessions)
         t0_array = t0_list
+        mat_cache_key = (
+            _read_watermarks_mem_cache_key(cursor, cutoff, None),
+            tuple(official_sessions),
+            tuple(t0_list),
+        )
+        cached_mat = _MATURATION_SCOPE_MEM_CACHE.get(mat_cache_key)
+        if cached_mat is not None:
+            return copy.deepcopy(cached_mat)
         cursor.execute(
             """SELECT observation_id,t0_session,horizon,endpoint_session,
                       outcome_quality,reason_codes
@@ -12035,13 +12159,17 @@ def read_formal_maturation_work_scope(
                 "empty_scope_unmapped_stock_count": unknown_stock_scope_rows,
                 "empty_scope_unknown_evaluation_count": unknown_cohort_evaluation_rows,
             }
-        return {
+        result = {
             "status": "AVAILABLE",
             "formal_benchmark_m5_work_sessions": tuple(benchmark_work),
             "formal_structure_events_work_sessions": tuple(structure_work),
             "by_session": by_session,
             "database_write_attempted": False,
         }
+        if len(_MATURATION_SCOPE_MEM_CACHE) >= 4:
+            _MATURATION_SCOPE_MEM_CACHE.clear()
+        _MATURATION_SCOPE_MEM_CACHE[mat_cache_key] = copy.deepcopy(result)
+        return result
 
 
 def read_formal_focus_expected_keys_in_cursor(
@@ -14379,6 +14507,7 @@ def mark_progress_verified(
                WHERE j.job_id=%s AND j.status='RUNNING'""",
             (business_table, source_capture_id, job_id),
         )
+    clear_watermark_caches()
 
 
 def mark_progress_cleared(
@@ -14714,6 +14843,7 @@ def mark_progress_cleared(
                WHERE j.job_id=%s AND j.status='RUNNING'""",
             (job_id,),
         )
+    clear_watermark_caches()
 
 
 def mark_business_reset_progress(
@@ -14859,6 +14989,7 @@ def mark_business_reset_progress(
                WHERE j.job_id=%s AND j.status='RUNNING'""",
             (job_id,),
         )
+    clear_watermark_caches()
     return {
         "business_table": business_table,
         "deleted_rows": deleted_rows,
@@ -14923,6 +15054,7 @@ def mark_progress_error(
                WHERE job_id=%s AND status='RUNNING'""",
             (status, error_code, error_message, job_id),
         )
+    clear_watermark_caches()
 
 
 def mark_progress_unavailable(
@@ -15002,6 +15134,7 @@ def mark_progress_unavailable(
                 f"{stage_code}/{target_session.isoformat()}/{business_table}"
                 f"，任务{job_id}",
             )
+    clear_watermark_caches()
 
 
 def finish_job(config: Mapping[str, Any], *, job_id: UUID) -> dict[str, Any]:
@@ -15052,6 +15185,7 @@ def finish_job(config: Mapping[str, Any], *, job_id: UUID) -> dict[str, Any]:
         )
         if cursor.rowcount != 1:
             raise DataJobPgError("DATA_JOB_STATE_CONFLICT", "任务无法完成状态转换")
+    clear_watermark_caches()
     return {
         "job_id": job_id,
         "status": status,
@@ -15095,6 +15229,7 @@ def fail_job(
                WHERE job_id=%s AND status='RUNNING'""",
             (status, error_code, error_message, job_id),
         )
+    clear_watermark_caches()
 
 
 def invalidate_derived_for_raw_price_changes(
@@ -15121,7 +15256,7 @@ def invalidate_derived_for_raw_price_changes(
         cursor,
         _scope,
     ):
-        return invalidate_derived_for_raw_price_changes_in_cursor(
+        result = invalidate_derived_for_raw_price_changes_in_cursor(
             cursor,
             changed_sessions=changed_sessions,
             raw_changed_sessions=raw_changed_sessions,
@@ -15130,6 +15265,8 @@ def invalidate_derived_for_raw_price_changes(
             current_job_id=current_job_id,
             preserve_frozen_t0_before=preserve_frozen_t0_before,
         )
+    clear_watermark_caches()
+    return result
 
 
 def invalidate_derived_for_raw_price_changes_in_cursor(
