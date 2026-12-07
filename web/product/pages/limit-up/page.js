@@ -1,4 +1,6 @@
 import {
+  currentResearchStatusBlock,
+  readCurrentResearchStatus,
   appendHypotheses,
   sourceLink,
 } from "../../components/catalyst-evidence.js";
@@ -123,6 +125,16 @@ const CHANGES = {
   PRIMARY_EPISODE_INVALIDATED: "主跟踪段失效",
   LIMIT_DOWN: "收盘跌停",
 };
+
+function temporalLabel(value) {
+  return (
+    {
+      BEFORE_T0: "T0 前",
+      T0_DAY: "T0 当日收盘前",
+      AFTER_T0: "T0 收盘后（后验）",
+    }[value] || "时序待核"
+  );
+}
 
 export function mount(root, context = {}) {
   let controller = null;
@@ -292,6 +304,11 @@ export function mount(root, context = {}) {
         signal,
       });
       if (signal.aborted) return;
+      if ((tab === "daily" || tab === "clusters") && offset === 0) {
+        const auto = await readCurrentResearchStatus(signal);
+        if (signal.aborted) return;
+        summary.append(currentResearchStatusBlock(auto));
+      }
       if (tab === "clusters") {
         renderClusters(result, offset);
         return;
@@ -573,6 +590,19 @@ export function mount(root, context = {}) {
               "处置状态",
               statusLabel(result.assessment?.review_status || "PENDING"),
             ],
+            [
+              "归因等级",
+              statusLabel(result.assessment?.attribution_grade || "UNKNOWN"),
+            ],
+            [
+              "资料公开时序",
+              temporalLabel(result.assessment?.temporal_relation),
+            ],
+            [
+              "系统发现时序",
+              temporalLabel(result.assessment?.discovery_relation),
+            ],
+            ["研究截止", result.assessment?.analysis_cutoff],
             ["已保存判断", result.assessment?.summary],
             ["竞争解释", result.assessment?.counterpoints],
             ["归因行情锚", result.assessment?.market_session],
@@ -590,7 +620,7 @@ export function mount(root, context = {}) {
               ["处置状态", statusLabel(review.review_status)],
               ["业务与基本面解释", review.summary],
               [
-                review.company_coverage_id ? "风险与反证" : "待核风险与反证",
+                "风险与反证（按独立证据）",
                 review.risk_summary || "暂无已保存的风险核查结论",
               ],
             ],
@@ -701,8 +731,14 @@ export function mount(root, context = {}) {
           rows: [
             ["证据角色", statusLabel(evidence.role)],
             ["引用事实", evidence.supports_fact],
-            ["公开时间", evidence.published_at || evidence.published_date],
-            ["首次发现", evidence.first_seen_at],
+            [
+              "事实公开",
+              evidence.event_published_at || evidence.event_published_date,
+            ],
+            ["原文公开", evidence.published_at || evidence.published_date],
+            ["事实首次发现", evidence.event_first_seen_at],
+            ["原文首次发现", evidence.first_seen_at],
+            ["原文实际取得", evidence.retrieved_at || "未知"],
             ["原文核查", statusLabel(evidence.access_status)],
           ],
         });
@@ -866,7 +902,8 @@ export function mount(root, context = {}) {
     renderDataTable(samples, {
       columns: [
         { key: "title", label: "关联事件" },
-        { key: "samples", label: "去重T0数", numeric: true },
+        { key: "samples", label: "关联T0数", numeric: true },
+        { key: "reviewed_samples", label: "已处置T0数", numeric: true },
         { key: "stocks", label: "独立证券数", numeric: true },
         {
           key: "role",
@@ -946,6 +983,11 @@ export function mount(root, context = {}) {
         columns: [
           { key: "source_symbol", label: "证券" },
           { key: "t0_session", label: "出生交易日" },
+          {
+            key: "disposition_valid",
+            label: "研究处置",
+            render: (row) => (row.disposition_valid ? "已处置" : "待核"),
+          },
           {
             key: "evidence",
             label: "归因引用",

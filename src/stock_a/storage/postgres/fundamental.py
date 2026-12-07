@@ -633,22 +633,36 @@ def read_stock_fundamental(
     symbol: str,
     as_of: date,
     quarters: int,
-    valuation_from: date,
+    valuation_from: date | None,
     view: str,
+    research_date: date | None = None,
+    research_clock: datetime | None = None,
 ) -> dict[str, Any]:
     """读取一个来源代码的财务、估值序列及各项实际分位。"""
     historical = view == "AS_KNOWN"
-    cutoff = (
+    cutoff = research_clock or (
         datetime.combine(as_of, time(15), tzinfo=_CHINA_TIME)
         if historical
         else datetime.now(timezone.utc)
     )
+    report_day = research_date or as_of
     reports = {}
     with _transaction(config, write=False) as (_, cursor, _):
         listing_start = read_financial_listing_start(
-            cursor, symbol=symbol, as_of=as_of, cutoff=cutoff
+            cursor, symbol=symbol, as_of=report_day, cutoff=cutoff
         )
-        sample_from = max(valuation_from, listing_start) if listing_start else as_of
+        valuation_listing = (
+            read_financial_listing_start(
+                cursor, symbol=symbol, as_of=as_of, cutoff=cutoff
+            )
+            if research_date is not None and valuation_from is not None
+            else listing_start
+        )
+        sample_from = (
+            max(valuation_from, valuation_listing)
+            if valuation_from and valuation_listing
+            else None
+        )
         for family, fields in FINANCIAL_FIELDS.items():
             table = f"stock.fund_{family.lower()}_quarter"
             cursor.execute(
@@ -659,7 +673,7 @@ def read_stock_fundamental(
                 ORDER BY report_end DESC
                 LIMIT %s
                 """,
-                (symbol, as_of, listing_start, cutoff, quarters),
+                (symbol, report_day, listing_start, cutoff, quarters),
             )
             columns = [column.name for column in cursor.description]
             reports[family] = []
@@ -719,7 +733,7 @@ def read_stock_fundamental(
               AND (v.captured_at <= b.cutoff OR LEAST({", ".join(_VALUATION_CLOCKS)}) <= b.cutoff)
             ORDER BY trade_date
             """,
-            (cutoff, symbol, sample_from, as_of, listing_start),
+            (cutoff, symbol, sample_from, as_of, valuation_listing),
         )
         columns = [column.name for column in cursor.description]
         series = [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
@@ -749,7 +763,8 @@ def read_stock_fundamental(
     current = series[-1] if series and series[-1]["trade_date"] == as_of else {}
     return {
         "source_symbol": symbol,
-        "as_of": as_of,
+        "as_of": as_of if valuation_from is not None else None,
+        **({"research_date": research_date} if research_date is not None else {}),
         "view": view,
         "cutoff": cutoff,
         "quality": ("NON_PIT" if not historical else "AVAILABLE_BY_CUTOFF")
@@ -776,7 +791,7 @@ def read_stock_fundamental(
         },
         "valuation": {
             "from": valuation_from,
-            "sample_from": sample_from if listing_start else None,
+            "sample_from": sample_from,
             "series": series,
             "current": current or None,
             "ranks": {

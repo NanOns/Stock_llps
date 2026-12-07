@@ -4601,6 +4601,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     {
                         "ok": True,
                         **result,
+                        "write_window_busy": state.data_jobs.research_write_busy,
                         "submit_authorized": (
                             state.data_jobs.execution_authorized
                             and bool(os.environ.get("STOCK_A_RESEARCH_AUTO_TOKEN"))
@@ -4812,6 +4813,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     self.path,
                     {
                         "upper_limit_event_id",
+                        "t0_scope",
                         "through",
                         "after_session",
                         "after_id",
@@ -4823,6 +4825,13 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "limit",
                     },
                 )
+                t0_scope = values.get("t0_scope", "ALL")
+                if t0_scope not in {"ALL", "NEW", "BACKLOG"}:
+                    raise PreviewHttpError(
+                        400,
+                        "RESEARCH_AUTO_T0_SCOPE_INVALID",
+                        "样本范围须为全部、研究当日确证或较早待查。",
+                    )
                 after_session = values.get("after_session")
                 after_id = values.get("after_id")
                 upper = values.get("upper_limit_event_id")
@@ -4927,6 +4936,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     change_session=change_session,
                     after_change_session=after_change_session,
                     through=through,
+                    t0_scope=t0_scope,
                     after_change_symbol=change_symbol,
                 )
                 self._send_json(200, {"ok": True, **result})

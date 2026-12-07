@@ -1,5 +1,7 @@
 import { renderDataTable } from "../../components/data-table.js";
 import {
+  currentResearchStatusBlock,
+  readCurrentResearchStatus,
   appendHypotheses,
   sourceLink,
 } from "../../components/catalyst-evidence.js";
@@ -763,7 +765,7 @@ export function mount(root, context = {}) {
                 ["处置状态", statusLabel(review.review_status)],
                 ["业务与基本面解释", review.summary],
                 [
-                  review.company_coverage_id ? "风险与反证" : "待核风险与反证",
+                  "风险与反证（按独立证据）",
                   review.risk_summary || "暂无已保存的风险核查结论",
                 ],
               ],
@@ -872,6 +874,11 @@ export function mount(root, context = {}) {
                   : "当前筛选下没有可读事件变化",
         },
       });
+      if (tab === "discoveries" && offset === 0) {
+        const auto = await readCurrentResearchStatus(signal);
+        if (signal.aborted) return;
+        list.prepend(currentResearchStatusBlock(auto));
+      }
       if (result.coverage) {
         list.prepend(
           createEvidenceBlock({
@@ -891,7 +898,9 @@ export function mount(root, context = {}) {
                   statusLabel(row.coverage_status),
                   row.completed_at &&
                     `连续完成至 ${row.completed_through}（${row.completed_at}）`,
-                  row.requested_from && `待查从 ${row.requested_from} 起`,
+                  row.requested_from &&
+                    !row.natural_day_complete &&
+                    `下一次从 ${row.requested_from} 起（日期检索重叠末日）`,
                 ]
                   .filter(Boolean)
                   .join(" · "),

@@ -3168,7 +3168,13 @@ def read_limit_event(
     cutoff: date | None = None,
 ) -> dict[str, Any]:
     """读取一个T0的有界观察、期限结局及实际时间可见的归因证据。"""
-    from .catalysts import _T0_NEW_DISPUTE, read_stock_review, visible_evidence_access
+    from .catalysts import (
+        _T0_DISPOSITION_VALID,
+        _T0_EFFECTIVE_GRADE,
+        _T0_NEW_DISPUTE,
+        read_stock_review,
+        visible_evidence_access,
+    )
     from .fundamental import read_stock_fundamental
     from .r03_formal_sector import read_r03_loo_support_fact
 
@@ -3321,18 +3327,27 @@ def read_limit_event(
                 outcomes[row["horizon"]] = row
         cursor.execute(
             f"""
-            SELECT a.*, ({_T0_NEW_DISPUTE}) AS reopened_by_dispute
+            SELECT a.*, ({_T0_NEW_DISPUTE}) AS reopened_by_dispute,
+                   ({_T0_DISPOSITION_VALID}) AS disposition_valid,
+                   ({_T0_EFFECTIVE_GRADE}) AS effective_grade
             FROM stock.limit_catalyst_assessment a
-            CROSS JOIN (SELECT %s::timestamptz AS review_before) bounds
+            JOIN stock.limit_research_event e USING (limit_event_id)
+            CROSS JOIN (SELECT %s::timestamptz AS review_before) review_clock
             WHERE a.limit_event_id = %s AND a.research_date <= %s AND a.accepted_at < %s
-              AND a.analysis_cutoff >= %s
             ORDER BY a.research_date DESC LIMIT 1
             """,
-            (clock, event_id, research_date, clock, event["evidence_changed_at"]),
+            (clock, event_id, research_date, clock),
         )
         assessments = rows()
         assessment = assessments[0] if assessments else None
-        if assessment and assessment["reopened_by_dispute"]:
+        if assessment:
+            assessment["attribution_grade"] = assessment.pop("effective_grade")
+        if (
+            assessment
+            and not assessment["disposition_valid"]
+            and assessment["review_status"]
+            in ("REVIEWED", "SHARED_REVIEW", "NO_FINDING")
+        ):
             assessment["review_status"] = "PENDING"
             assessment["attribution_grade"] = "UNVERIFIED"
         company_review = read_stock_review(
@@ -3346,7 +3361,9 @@ def read_limit_event(
         if assessment:
             cursor.execute(
                 """
-                SELECT l.role, e.title AS event_title, e.fact_summary, v.*
+                SELECT l.role, e.title AS event_title, e.fact_summary,
+                       e.published_at AS event_published_at, e.published_date AS event_published_date,
+                       e.first_seen_at AS event_first_seen_at, v.*
                 FROM stock.limit_catalyst_link l
                 JOIN stock.catalyst_event e USING (catalyst_event_id)
                 JOIN stock.catalyst_evidence v USING (catalyst_event_id, evidence_id)
@@ -3543,7 +3560,7 @@ def read_limit_history(
         and index + horizon < len(sessions)
         and (due := sessions[index + horizon]) <= as_of
     }
-    from .catalysts import _T0_NEW_DISPUTE
+    from .catalysts import _T0_DISPOSITION_VALID, _T0_EFFECTIVE_GRADE
     from .formal_cohort import FORMAL_STOCK_RULES
 
     group_column = {
@@ -3597,20 +3614,7 @@ def read_limit_history(
         """,
         "catalyst": f"""
             LEFT JOIN LATERAL (
-                SELECT CASE WHEN NOT ({_T0_NEW_DISPUTE.replace("bounds.review_before", "review_clock.review_before")}) THEN a.attribution_grade END AS attribution_grade
-                FROM stock.limit_catalyst_assessment a
-                CROSS JOIN LATERAL (
-                    SELECT CASE WHEN bounds.saved_before IS NULL
-                                THEN (bounds.as_of + 1)::timestamp AT TIME ZONE 'Asia/Shanghai'
-                                ELSE (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
-                           END AS review_before
-                ) review_clock
-                WHERE a.limit_event_id = e.limit_event_id AND a.research_date <= bounds.as_of
-                  AND a.analysis_cutoff >= e.evidence_changed_at
-                  AND a.analysis_cutoff <= review_clock.review_before
-                  AND a.accepted_at <= review_clock.review_before
-                  AND a.review_status IN ('REVIEWED', 'SHARED_REVIEW', 'NO_FINDING')
-                  AND NOT EXISTS (
+                SELECT CASE WHEN ({_T0_DISPOSITION_VALID}) AND NOT EXISTS (
                       SELECT 1
                       FROM stock.limit_catalyst_link link
                       JOIN stock.catalyst_event event USING (catalyst_event_id)
@@ -3628,11 +3632,16 @@ def read_limit_history(
                                 OR evidence.published_at > review_clock.review_before
                             ))
                         )
-                  )
-                  AND (
-                      bounds.saved_before IS NULL OR
-                      a.accepted_at <= (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
-                  )
+                  ) THEN ({_T0_EFFECTIVE_GRADE}) END AS attribution_grade
+                FROM stock.limit_catalyst_assessment a
+                CROSS JOIN LATERAL (
+                    SELECT CASE WHEN bounds.saved_before IS NULL
+                                THEN (bounds.as_of + 1)::timestamp AT TIME ZONE 'Asia/Shanghai'
+                                ELSE (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
+                           END AS review_before
+                ) review_clock
+                WHERE a.limit_event_id = e.limit_event_id AND a.research_date <= bounds.as_of
+                  AND a.accepted_at < review_clock.review_before
                 ORDER BY a.research_date DESC LIMIT 1
             ) assessment ON TRUE
         """,

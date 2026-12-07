@@ -4795,6 +4795,13 @@ class DataJobCoordinator:
         self._thread: threading.Thread | None = None
         self.startup_recovery = data_job_pg.recover_interrupted_jobs(config)
 
+    @property
+    def research_write_busy(self) -> bool:
+        """报告当前写入窗口的瞬时状态，正式提交仍由同一把锁裁定。"""
+        return self._lock.locked() or (
+            self._thread is not None and self._thread.is_alive()
+        )
+
     def submit_research_auto(
         self,
         payload: Mapping[str, Any],

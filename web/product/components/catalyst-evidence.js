@@ -1,3 +1,4 @@
+import { requestRead } from "../core/api.js";
 import { statusLabel } from "../core/labels.js";
 import { createEvidenceBlock } from "./evidence.js";
 
@@ -49,4 +50,60 @@ export function appendHypotheses(parent, hypotheses = [], sources = []) {
     }
     parent.append(block);
   }
+}
+
+export async function readCurrentResearchStatus(signal) {
+  try {
+    return await requestRead("/api/product/research-auto/status", {
+      signal,
+      cache: false,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function currentResearchStatusBlock(auto) {
+  const rows = auto
+    ? [
+        ["研究自然日", auto.research_date],
+        ["最新已保存研究", auto.last_submission_accepted_at || "暂无"],
+        ["最近市场检索完成", auto.last_market_search_completed_at || "待核"],
+        ["已就绪行情锚", auto.market_session || "未就绪"],
+        ["四域市场覆盖", statusLabel(auto.market_coverage_status)],
+        [
+          "当前候选",
+          [
+            auto.has_theme_research_candidates && "持续主题",
+            auto.has_financial_review_candidates && "财务变化",
+            auto.has_market_change_candidates && "市场变化",
+          ]
+            .filter(Boolean)
+            .join(" · ") || "未检出待研究候选",
+        ],
+        [
+          "当日确证待查 / 已处置",
+          `${auto.new_t0_pending} / ${auto.new_t0_reviewed} · ${statusLabel(auto.new_t0_birth_coverage)}`,
+        ],
+        [
+          "较早待查 / 已处置",
+          `${auto.backlog_t0_pending} / ${auto.backlog_t0_reviewed}`,
+        ],
+        [
+          "提交入口",
+          auto.write_window_busy
+            ? "忙"
+            : auto.submit_authorized
+              ? "已授权"
+              : "未授权",
+        ],
+        [
+          "工具证据",
+          auto.trusted_tool_capability === "UNCONFIRMED"
+            ? "独立工具回执能力待实机确认，候选仍可提交"
+            : statusLabel(auto.trusted_tool_capability),
+        ],
+      ]
+    : [["研究状态", "当前无法读取"]];
+  return createEvidenceBlock({ summary: "当前联合研究", rows });
 }
