@@ -727,7 +727,9 @@ def begin_baostock_price_capture(
             raise BaoStockPriceFactsError(
                 "CAPTURE_UUID_CONFLICT", "捕获UUID已绑定到不同的BaoStock输入范围或合同"
             )
-        return int(existing[0])
+        capture_id_out = int(existing[0])
+    _clear_raw_price_process_caches()
+    return capture_id_out
 
 
 def read_baostock_capture_roster(
@@ -2876,7 +2878,8 @@ def persist_baostock_price_batch(
             extra = on_persisted_in_tx(cursor, result)
             if isinstance(extra, Mapping):
                 result["invalidation"] = dict(extra)
-        return result
+    _clear_raw_price_process_caches()
+    return result
 
 
 _PRICE_READ_COLUMNS = (
@@ -5319,23 +5322,42 @@ _PRICE_CATALOG_CACHE_LOCK = _catalog_threading.Lock()
 _PRICE_CATALOG_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 
 
+def clear_baostock_price_catalog_cache() -> None:
+    """在 BaoStock 价格/捕获写入、修订或清理边界显式清除进程级行情目录缓存。"""
+    with _PRICE_CATALOG_CACHE_LOCK:
+        _PRICE_CATALOG_CACHE.clear()
+
+
+def _clear_raw_price_process_caches() -> None:
+    """清除所有依赖 source_raw_daily / source_captures 的进程级缓存。"""
+    clear_baostock_price_catalog_cache()
+    from stock_a.application import pg_price_profiles
+    from stock_a.storage.postgres import data_jobs as data_job_pg
+
+    data_job_pg.clear_raw_coverage_caches()
+    pg_price_profiles.clear_profile_snapshots_cache()
+
+
 def _read_price_catalog_cache_key(
     cursor: Any,
     *,
     cutoff: date,
 ) -> tuple[Any, ...]:
-    """用单次极速索引聚合生成全量价格目录的完整失效键（任意捕获/请求变更即刻失效）。"""
+    """用单次同步索引聚合生成全量价格目录失效键（覆盖 Raw/捕获/请求）。"""
     cursor.execute(
         """SELECT
                (SELECT count(*)::bigint FROM source_captures WHERE provider='BAOSTOCK'),
                (SELECT coalesce(max(capture_id), 0)::bigint FROM source_captures WHERE provider='BAOSTOCK'),
                (SELECT max(validated_at) FROM source_captures WHERE provider='BAOSTOCK'),
                (SELECT coalesce(sum(requested_symbol_count), 0)::bigint FROM source_captures WHERE provider='BAOSTOCK'),
+               (SELECT max(range_end_session) FROM source_captures WHERE provider='BAOSTOCK'),
                (SELECT count(*)::bigint FROM source_capture_requests),
                (SELECT count(*) FILTER (WHERE request_status IN ('COMPLETED','NO_DATA'))::bigint FROM source_capture_requests),
                (SELECT max(completed_through_session) FROM source_capture_requests),
                (SELECT max(updated_at) FROM source_capture_requests),
-               (SELECT coalesce(sum(response_row_count), 0)::bigint FROM source_capture_requests)"""
+               (SELECT coalesce(sum(response_row_count), 0)::bigint FROM source_capture_requests),
+               (SELECT coalesce(min(id), 0)::bigint FROM stock.source_raw_daily),
+               (SELECT coalesce(max(id), 0)::bigint FROM stock.source_raw_daily)"""
     )
     row = cursor.fetchone() or ()
     return (cutoff.isoformat(), *row)

@@ -2903,6 +2903,13 @@ def backfill_ex_dividend_qfq_history(
                 f"除权换基独立读回 {sym} 区间未通过经济坐标连续可比核验。",
             )
 
+    from stock_a.application import pg_price_profiles
+    from stock_a.storage.postgres import baostock_price_facts
+    from stock_a.storage.postgres import data_jobs as data_job_pg
+
+    baostock_price_facts.clear_baostock_price_catalog_cache()
+    data_job_pg.clear_raw_coverage_caches()
+    pg_price_profiles.clear_profile_snapshots_cache()
     ex_div_sessions_out = {
         sym: detected_ex_div_by_sym[sym].isoformat()
         for sym in validated_symbols

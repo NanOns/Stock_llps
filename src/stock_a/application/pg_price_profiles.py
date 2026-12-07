@@ -1193,8 +1193,14 @@ _PROFILE_SNAPSHOTS_CACHE_LOCK = _profile_snap_threading.Lock()
 _PROFILE_SNAPSHOTS_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 
 
+def clear_profile_snapshots_cache() -> None:
+    """在画像、Raw 或目录写入/修订/清理边界显式清除进程级画像目录缓存。"""
+    with _PROFILE_SNAPSHOTS_CACHE_LOCK:
+        _PROFILE_SNAPSHOTS_CACHE.clear()
+
+
 def _read_profile_snapshots_cache_key(config: Mapping[str, Any]) -> tuple[Any, ...]:
-    """用单次 O(log N) 索引与统计视图聚合生成 Profile 快照目录的完整失效键。"""
+    """用单次同步索引聚合生成 Profile 快照目录失效键（不依赖异步 pg_stat_user_tables）。"""
     from stock_a.storage.postgres import source_raw
 
     with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
@@ -1204,11 +1210,15 @@ def _read_profile_snapshots_cache_key(config: Mapping[str, Any]) -> tuple[Any, .
     ):
         cursor.execute(
             """SELECT
+                   (SELECT coalesce(min(id), 0)::bigint FROM stock.source_symbol_price_profiles),
                    (SELECT coalesce(max(id), 0)::bigint FROM stock.source_symbol_price_profiles),
-                   (SELECT coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint
-                    FROM pg_stat_user_tables
-                    WHERE schemaname='stock' AND relname='source_symbol_price_profiles'),
+                   (SELECT coalesce(min(id), 0)::bigint FROM stock.source_raw_daily),
+                   (SELECT coalesce(max(id), 0)::bigint FROM stock.source_raw_daily),
+                   (SELECT coalesce(min(id), 0)::bigint FROM stock.source_baostock_session_directory),
+                   (SELECT coalesce(max(id), 0)::bigint FROM stock.source_baostock_session_directory),
+                   (SELECT count(*)::bigint FROM stock.source_captures),
                    (SELECT coalesce(max(capture_id), 0)::bigint FROM stock.source_captures),
+                   (SELECT max(validated_at) FROM stock.source_captures),
                    (SELECT coalesce(sum(requested_symbol_count), 0)::bigint FROM stock.source_captures)"""
         )
         return tuple(cursor.fetchone() or ())

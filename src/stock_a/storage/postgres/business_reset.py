@@ -630,6 +630,13 @@ def clear_business_facts(
                 "RESET_CURRENT_PROGRESS_NOT_CLEARED",
                 "当前重初始化事务没有原子读回全部逐表清理进度。",
             )
+    from stock_a.application import pg_price_profiles
+    from stock_a.storage.postgres import baostock_price_facts
+    from stock_a.storage.postgres import data_jobs as data_job_pg
+
+    pg_price_profiles.clear_profile_snapshots_cache()
+    baostock_price_facts.clear_baostock_price_catalog_cache()
+    data_job_pg.clear_raw_coverage_caches()
     return {
         "status": "CLEARED",
         "deleted_rows_by_table": {

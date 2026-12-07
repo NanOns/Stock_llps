@@ -867,6 +867,10 @@ ORDER BY source_symbol""",
             raise PriceProfilePgError(
                 "PROFILE_INSERT_READBACK_MISMATCH", "画像完整typed行事务读回不一致"
             )
+    if inserted or obsolete_symbols:
+        from stock_a.application import pg_price_profiles
+
+        pg_price_profiles.clear_profile_snapshots_cache()
     return {
         "status": "PERSISTED"
         if (inserted or obsolete_symbols)

@@ -943,6 +943,132 @@ _ALL_SOURCE_MODULES_ORDERED = tuple(
     for code, (layer, _label, impl, avail) in _MODULES.items()
     if layer == "SOURCE" and impl and avail
 )
+_MODULE_ORDER = tuple(_MODULES.keys())
+_MODULE_DIRECT_DOWNSTREAM: dict[str, tuple[str, ...]] = {
+    "PRICE_LIMITS": ("LIMIT_UP_LADDER", "CROSS_SECTION", "D0", "D1"),
+    "LIMIT_UP_LADDER": ("MARKET_BREADTH", "D0"),
+    "MARKET_BREADTH": ("MARKET_INDICES_ENV", "R03_SECTOR_NATIVE"),
+    "MARKET_INDICES_ENV": ("R03_SECTOR_NATIVE", "D2_LIFECYCLE"),
+    "CROSS_SECTION": (
+        "CORE_PROFILE",
+        "D0",
+        "D1",
+        "FOCUS_FORMAL",
+        "SECTOR_PULSE",
+        "R03_SECTOR_NATIVE",
+        "D2_LIFECYCLE",
+        "RPS_PULSE_GROUPS",
+    ),
+    "CORE_PROFILE": (
+        "MARKET_PARTICIPATION",
+        "D0",
+        "D1",
+        "FOCUS_FORMAL",
+        "R03_SECTOR_NATIVE",
+        "D2_LIFECYCLE",
+    ),
+    "MARKET_PARTICIPATION": (),
+    "D0": (
+        "D1",
+        "FOCUS_FORMAL",
+        "D2_LIFECYCLE",
+        "FORWARD_PATH",
+        "COHORT_STATS",
+        "FORMAL_COHORT",
+        "OBSERVATION_SEGMENTS",
+        "RPS_PULSE_GROUPS",
+    ),
+    "D1": (
+        "FOCUS_FORMAL",
+        "D2_LIFECYCLE",
+        "FORMAL_COHORT",
+        "FORMAL_STRUCTURE_EVENTS",
+        "OBSERVATION_SEGMENTS",
+    ),
+    "FOCUS_FORMAL": (
+        "D2_LIFECYCLE",
+        "FORMAL_FOCUS",
+        "FORMAL_COHORT",
+        "OBSERVATION_SEGMENTS",
+    ),
+    "SECTOR_PULSE": ("SECTOR_TRANSITION", "SECTOR_FOLLOWUP", "RPS_PULSE_GROUPS"),
+    "SECTOR_TRANSITION": ("SECTOR_FOLLOWUP",),
+    "SECTOR_FOLLOWUP": (),
+    "R03_SECTOR_NATIVE": (
+        "R03_SECTOR_ROTATION",
+        "R03_SECTOR_OVERLAP",
+        "R03_SECTOR_LOO",
+        "D2_LIFECYCLE",
+    ),
+    "R03_SECTOR_ROTATION": ("R03_SECTOR_OVERLAP", "R03_SECTOR_LOO", "D2_LIFECYCLE"),
+    "R03_SECTOR_OVERLAP": ("R03_SECTOR_LOO",),
+    "R03_SECTOR_LOO": (
+        "D2_LIFECYCLE",
+        "FORMAL_FOCUS",
+        "FORMAL_COHORT",
+        "FORMAL_BENCHMARK_M5",
+    ),
+    "D2_LIFECYCLE": (
+        "FORMAL_FOCUS",
+        "FORMAL_COHORT",
+        "FORMAL_STRUCTURE_EVENTS",
+        "FEP_BASELINE",
+        "OBSERVATION_SEGMENTS",
+    ),
+    "FORWARD_PATH": ("COHORT_STATS", "FEP_BASELINE"),
+    "COHORT_STATS": ("FEP_BASELINE",),
+    "FORMAL_FOCUS": (),
+    "FORMAL_COHORT": ("FORMAL_BENCHMARK_M5", "FORMAL_STRUCTURE_EVENTS"),
+    "FORMAL_BENCHMARK_M5": (),
+    "FORMAL_STRUCTURE_EVENTS": (),
+    "FEP_BASELINE": (),
+    "OBSERVATION_SEGMENTS": (),
+    "RPS_PULSE_GROUPS": (),
+}
+
+
+def _summarize_planned_stages(
+    units: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """按执行顺序汇总计划 stage_units 的各阶段单元数及覆盖日期范围。"""
+    stage_summary_map: dict[str, dict[str, Any]] = {}
+    for item in units:
+        st_code = str(item.get("stage_code") or "")
+        st_sess = str(item.get("target_session") or "")
+        entry = stage_summary_map.get(st_code)
+        if entry is None:
+            entry = {
+                "stage_code": st_code,
+                "stage_label": _STAGE_LABELS.get(st_code, st_code),
+                "unit_count": 0,
+                "session_start": st_sess or None,
+                "session_end": st_sess or None,
+            }
+            stage_summary_map[st_code] = entry
+        entry["unit_count"] += 1
+        if st_sess:
+            if entry["session_start"] is None or st_sess < entry["session_start"]:
+                entry["session_start"] = st_sess
+            if entry["session_end"] is None or st_sess > entry["session_end"]:
+                entry["session_end"] = st_sess
+    return list(stage_summary_map.values())
+
+
+def resolve_downstream_modules(selected_modules: Sequence[str]) -> tuple[str, ...]:
+    """按真实业务依赖图推导选定模块之外的全部必要传递下游模块（按模块定义顺序返回）。"""
+    initial = {code for code in selected_modules if code in _MODULES}
+    visited = set(initial)
+    queue = list(initial)
+    while queue:
+        cur = queue.pop(0)
+        for nxt in _MODULE_DIRECT_DOWNSTREAM.get(cur, ()):
+            if nxt in _MODULES and nxt not in visited:
+                visited.add(nxt)
+                queue.append(nxt)
+    added = visited - initial
+    return tuple(code for code in _MODULE_ORDER if code in added)
+
+
 _STAGE_LABELS: dict[str, str] = {
     "BUSINESS_RESET": "清理业务事实",
     "SOURCE_RAW": "BaoStock股票日线价格",
@@ -1026,6 +1152,7 @@ def _request_fields(body: Any) -> dict[str, Any]:
         "reset_confirmed",
         "reset_preview_fingerprint",
         "sector_snapshot_ids_by_session",
+        "include_downstream",
     }
     if set(body) - allowed:
         raise DataJobError("DATA_JOB_INPUT_INVALID", "任务参数包含未登记字段。")
@@ -1080,6 +1207,13 @@ def _request_fields(body: Any) -> dict[str, Any]:
             "正式一键日更仅支持自动补齐缺口（FILL_MISSING），不允许清理或整库重算。",
         )
 
+    include_downstream = body.get("include_downstream", False)
+    if type(include_downstream) is not bool:
+        raise DataJobError(
+            "DATA_JOB_INPUT_INVALID", "include_downstream 必须是布尔值。"
+        )
+    requested_modules: list[str] = []
+    auto_included_downstream: list[str] = []
     business_output_session_count: int | None = None
     if simplified_init:
         history_count = _positive_integer(
@@ -1162,9 +1296,15 @@ def _request_fields(body: Any) -> dict[str, Any]:
         base_modules = body.get("base_modules")
         research_modules = body.get("research_modules")
         selections = {
-            "source": source_modules if source_modules is not None else [],
-            "base": base_modules if base_modules is not None else [],
-            "research": research_modules if research_modules is not None else [],
+            "source": list(source_modules)
+            if isinstance(source_modules, list)
+            else ([] if source_modules is None else source_modules),
+            "base": list(base_modules)
+            if isinstance(base_modules, list)
+            else ([] if base_modules is None else base_modules),
+            "research": list(research_modules)
+            if isinstance(research_modules, list)
+            else ([] if research_modules is None else research_modules),
         }
         if any(
             not isinstance(values, list)
@@ -1223,6 +1363,24 @@ def _request_fields(body: Any) -> dict[str, Any]:
             raise DataJobError(
                 "DATA_JOB_MODULE_SELECTION_EMPTY", "至少选择一个实际模块。"
             )
+        requested_modules = [code for code in _MODULE_ORDER if code in modules]
+        if has_module_selection and include_downstream:
+            auto_included_downstream = list(
+                resolve_downstream_modules(requested_modules)
+            )
+            for code in auto_included_downstream:
+                layer = _MODULES[code][0]
+                if layer == "BASE" and code not in selections["base"]:
+                    selections["base"].append(code)
+                elif layer == "RESEARCH" and code not in selections["research"]:
+                    selections["research"].append(code)
+            selections["base"] = [
+                code for code in _MODULE_ORDER if code in set(selections["base"])
+            ]
+            selections["research"] = [
+                code for code in _MODULE_ORDER if code in set(selections["research"])
+            ]
+            modules = {value for values in selections.values() for value in values}
     observation_rule_ids = body.get("observation_rule_ids")
     if observation_rule_ids is not None:
         from stock_a.storage.postgres.research_facts import RULES
@@ -1345,9 +1503,17 @@ def _request_fields(body: Any) -> dict[str, Any]:
                 "DATA_JOB_FULL_THREE_LAYERS_SCOPE_INVALID",
                 "完整三层日更必须选择全部现役基础画像与研究模块，以及BaoStock价格/主资料名录/参考指数和TDX行业/GN成员来源。",
             )
+    reuse_raw_recompute = (
+        mode == "INITIALIZE"
+        and operation == "RECOMPUTE"
+        and not selections["source"]
+        and bool(selections["base"] or selections["research"])
+    )
     if mode == "INITIALIZE" and not simplified_init:
         history_count = _positive_integer(
-            body.get("history_session_count"), "history_session_count"
+            body.get("history_session_count"),
+            "history_session_count",
+            allow_zero=reuse_raw_recompute,
         )
         if history_count > _MAX_PRICE_HISTORY_SESSIONS:
             raise DataJobError(
@@ -1363,6 +1529,11 @@ def _request_fields(body: Any) -> dict[str, Any]:
         "history_session_count": resolved_history_count,
         "business_output_session_count": business_output_session_count,
         "simplified_init": simplified_init,
+        "reuse_raw_recompute": reuse_raw_recompute,
+        "include_downstream": include_downstream,
+        "requested_modules": requested_modules
+        or [code for code in _MODULE_ORDER if code in modules],
+        "auto_included_downstream_modules": auto_included_downstream,
         "simplified_daily": simplified_daily,
         "profile_history_session_count": profile_history_count,
         "d1_history_session_count": d1_history_count,
@@ -2792,34 +2963,43 @@ def build_data_job_plan(
     profile_history = request["profile_history_session_count"]
     retrying_daily = mode == "MANUAL_DAILY" and request["target_session"] is not None
     if mode == "INITIALIZE":
+        allow_zero_raw = bool(
+            request.get("simplified_init") or request.get("reuse_raw_recompute")
+        )
         raw_history_count = _positive_integer(
             raw_history_count,
             "history_session_count",
-            allow_zero=bool(request.get("simplified_init")),
+            allow_zero=allow_zero_raw,
         )
         if profile_history is None:
-            biz_span = int(request.get("business_output_session_count") or 1)
+            biz_span = int(
+                request.get("business_output_session_count")
+                or request.get("output_session_count")
+                or 1
+            )
             stored_raw_count = int(raw_coverage.get("stored_session_count") or 0)
+            stored_profile = raw_coverage.get("current_profile_history_session_count")
             # 闭合月趋势需覆盖至少 4 个完整自然闭合月 + 当前月，推荐 120 个官方会话（不低于 CORE_MAX_ACTUAL_LOOKBACK）
             recommended_profile_lookback = max(CORE_MAX_ACTUAL_LOOKBACK, 120)
+            desired_profile_lookback = (
+                max(recommended_profile_lookback, stored_profile)
+                if type(stored_profile) is int and stored_profile > 0
+                else recommended_profile_lookback
+            )
             if raw_history_count > 0:
-                available_base = max(raw_history_count, stored_raw_count)
-                usable_for_earliest = max(1, available_base - max(0, biz_span - 1))
-                profile_history = min(recommended_profile_lookback, usable_for_earliest)
+                available_base = (
+                    max(raw_history_count, stored_raw_count)
+                    if allow_zero_raw
+                    else raw_history_count
+                )
             else:
-                stored_profile = raw_coverage.get(
-                    "current_profile_history_session_count"
-                )
-                usable_for_earliest = max(1, stored_raw_count - max(0, biz_span - 1))
-                profile_history = (
-                    min(stored_profile, usable_for_earliest)
-                    if type(stored_profile) is int and stored_profile > 0
-                    else min(recommended_profile_lookback, usable_for_earliest)
-                )
+                available_base = stored_raw_count
+            usable_for_earliest = max(1, available_base - max(0, biz_span - 1))
+            profile_history = min(desired_profile_lookback, usable_for_earliest)
         profile_history = _positive_integer(
             profile_history, "profile_history_session_count"
         )
-        if not request.get("simplified_init") and profile_history > raw_history_count:
+        if not allow_zero_raw and profile_history > raw_history_count:
             raise DataJobError(
                 "DATA_JOB_HISTORY_WINDOW_INVALID",
                 "Profile历史窗口不能超过用户显式选择的价格来源会话数。",
@@ -2830,9 +3010,18 @@ def build_data_job_plan(
             & set(request["selected_modules"])
         )
         if profile_history is None:
-            profile_history = raw_coverage.get("current_profile_history_session_count")
-        if profile_history is None:
-            profile_history = CORE_MAX_ACTUAL_LOOKBACK if needs_profile_window else 1
+            stored_profile = raw_coverage.get("current_profile_history_session_count")
+            if needs_profile_window:
+                recommended_profile_lookback = max(CORE_MAX_ACTUAL_LOOKBACK, 120)
+                profile_history = (
+                    max(recommended_profile_lookback, stored_profile)
+                    if type(stored_profile) is int and stored_profile > 0
+                    else recommended_profile_lookback
+                )
+            elif type(stored_profile) is int and stored_profile > 0:
+                profile_history = stored_profile
+            else:
+                profile_history = 1
         profile_history = _positive_integer(
             profile_history, "profile_history_session_count"
         )
@@ -3113,6 +3302,12 @@ def build_data_job_plan(
         d0_count = d0_requested
         d1_count = d1_requested
     else:
+        if (
+            request["profile_history_session_count"] is None
+            and len(eligible) > 0
+            and profile_history > len(eligible)
+        ):
+            profile_history = len(eligible)
         if len(eligible) < profile_history:
             return _blocked_plan(
                 mode,
@@ -3355,16 +3550,19 @@ def build_data_job_plan(
     )
 
     if (
-        mode == "MANUAL_DAILY"
-        and request["profile_history_session_count"] is None
+        request["profile_history_session_count"] is None
+        and (
+            mode == "MANUAL_DAILY" or (mode == "INITIALIZE" and raw_history_count == 0)
+        )
         and selected_modules
         & {"CORE_PROFILE", "MARKET_PARTICIPATION", "D0", "FOCUS_FORMAL"}
     ):
-        # 手动历史模拟按最早实际画像输出日，从PG真实paired capture和本次待采日
-        # 推导可用窗口；不强行要求开发阶段尚未取得的70日输入。
+        # 未显式指定画像窗口时，按最早实际正式画像输出日，从PG真实paired capture和本次待采日
+        # 自动确定合法窗口上限（保留基础覆盖限制，不触发额外采集，且不被旧 70/73 锁死）。
+        formal_profile_days = set(profile_dates) - set(r03_warmup_only_profile_days)
         profile_target_days = tuple(
             sorted(
-                set(profile_dates)
+                formal_profile_days
                 | set(d0_sessions)
                 | set(focus_sessions)
                 | set(participation_sessions)
@@ -4332,6 +4530,14 @@ def build_data_job_plan(
         "history_session_count": raw_request_count,
         "business_output_session_count": request.get("business_output_session_count"),
         "simplified_init": bool(request.get("simplified_init")),
+        "reuse_raw_recompute": bool(request.get("reuse_raw_recompute")),
+        "include_downstream": bool(request.get("include_downstream")),
+        "requested_modules": list(request.get("requested_modules") or ()),
+        "auto_included_downstream_modules": list(
+            request.get("auto_included_downstream_modules") or ()
+        ),
+        "planned_unit_count": len(units),
+        "planned_stage_summary": _summarize_planned_stages(units),
         "simplified_daily": bool(request.get("simplified_daily")),
         "daily_scope_summary": (
             dict(auto_daily_scope) if isinstance(auto_daily_scope, Mapping) else None
@@ -4771,6 +4977,7 @@ class DataJobCoordinator:
                 )
             except local_cache.SourceCacheError as error:
                 raise DataJobError(error.code, str(error), status=400) from error
+        self.clear_capabilities_cache()
         saved["can_modify"] = True
         return saved
 
@@ -5751,8 +5958,26 @@ class DataJobCoordinator:
             "module_sessions": module_sessions,
         }
 
+    def clear_capabilities_cache(self) -> None:
+        """显式清除 DataJobCoordinator 进程级 capabilities 缓存。"""
+        lock = getattr(self, "_capabilities_lock", None)
+        cache = getattr(self, "_capabilities_cache", None)
+        if lock is not None and cache is not None:
+            with lock:
+                cache.clear()
+
+    def _clear_all_process_caches(self) -> None:
+        """在任务启动、清理、重置与结束边界清除全部相关进程级读缓存。"""
+        self.clear_capabilities_cache()
+        from stock_a.application import pg_price_profiles
+        from stock_a.storage.postgres import baostock_price_facts
+
+        pg_price_profiles.clear_profile_snapshots_cache()
+        baostock_price_facts.clear_baostock_price_catalog_cache()
+        data_job_pg.clear_raw_coverage_caches()
+
     def _capabilities_cache_fingerprint(self) -> tuple[Any, ...]:
-        """用单次极速索引聚合生成 capabilities() 的完整失效键（任意来源/任务/进度/M5 写入即刻失效）。"""
+        """用单次同步索引聚合生成 capabilities() 失效键（不依赖异步 pg_stat_user_tables）。"""
         from stock_a.storage.postgres import source_raw
 
         daily_cutoff = self._effective_daily_cutoff()
@@ -5765,8 +5990,17 @@ class DataJobCoordinator:
                        (SELECT coalesce(max(capture_id), 0)::bigint FROM stock.source_captures),
                        (SELECT max(validated_at) FROM stock.source_captures),
                        (SELECT coalesce(sum(requested_symbol_count), 0)::bigint FROM stock.source_captures),
+                       (SELECT max(range_end_session) FROM stock.source_captures),
                        (SELECT count(*)::bigint FROM stock.source_capture_requests),
                        (SELECT max(updated_at) FROM stock.source_capture_requests),
+                       (SELECT max(completed_through_session) FROM stock.source_capture_requests),
+                       (SELECT coalesce(sum(response_row_count), 0)::bigint FROM stock.source_capture_requests),
+                       (SELECT coalesce(min(id), 0)::bigint FROM stock.source_raw_daily),
+                       (SELECT coalesce(max(id), 0)::bigint FROM stock.source_raw_daily),
+                       (SELECT coalesce(min(id), 0)::bigint FROM stock.source_symbol_price_profiles),
+                       (SELECT coalesce(max(id), 0)::bigint FROM stock.source_symbol_price_profiles),
+                       (SELECT coalesce(min(id), 0)::bigint FROM stock.source_baostock_session_directory),
+                       (SELECT coalesce(max(id), 0)::bigint FROM stock.source_baostock_session_directory),
                        (SELECT count(*)::bigint FROM stock.tdx_sector_source_snapshots),
                        (SELECT coalesce(max(snapshot_id), 0)::bigint FROM stock.tdx_sector_source_snapshots),
                        (SELECT count(*)::bigint FROM stock.data_jobs),
@@ -5774,11 +6008,9 @@ class DataJobCoordinator:
                        (SELECT count(*)::bigint FROM stock.data_job_progress),
                        (SELECT max(updated_at) FROM stock.data_job_progress),
                        (SELECT coalesce(max(id), 0)::bigint FROM stock.formal_forward_benchmarks),
+                       (SELECT max(updated_at) FROM stock.formal_forward_benchmarks),
                        (SELECT coalesce(max(id), 0)::bigint FROM stock.formal_m5_control_outcomes),
-                       (SELECT coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint
-                        FROM pg_stat_user_tables
-                        WHERE schemaname='stock'
-                          AND relname IN ('formal_forward_benchmarks','formal_m5_control_outcomes'))"""
+                       (SELECT max(updated_at) FROM stock.formal_m5_control_outcomes)"""
             )
             row = cursor.fetchone() or ()
         return (
@@ -5798,7 +6030,10 @@ class DataJobCoordinator:
             fp = self._capabilities_cache_fingerprint()
             cached = self._capabilities_cache.get(fp)
             if cached is not None:
-                return _cap_copy.deepcopy(cached)
+                refreshed = _cap_copy.deepcopy(cached)
+                refreshed["source_cache"] = self.read_source_cache_settings()
+                refreshed["baostock_quota"] = self._safe_quota_status()
+                return refreshed
             with data_job_pg.readonly_watermark_cache():
                 result = self._capabilities_impl()
             if len(self._capabilities_cache) >= 4:
@@ -5893,6 +6128,12 @@ class DataJobCoordinator:
                     "available": available,
                     "reason": reason,
                     "cleanup_allowed": cleanup_allowed,
+                    "direct_downstream_modules": list(
+                        _MODULE_DIRECT_DOWNSTREAM.get(code, ())
+                    ),
+                    "transitive_downstream_modules": list(
+                        resolve_downstream_modules([code])
+                    ),
                     "default_selected": (
                         code in _ALL_SOURCE_MODULES if layer == "SOURCE" else True
                     ),
@@ -7619,6 +7860,9 @@ class DataJobCoordinator:
                 plan["status"] = "BLOCKED_SOURCE_CACHE_UNAVAILABLE"
 
         # 最终写入门统一兜底：未获执行授权或存在任何阻断原因时，绝不允许被预览覆盖为可执行
+        final_units = plan.get("stage_units") or ()
+        plan["planned_unit_count"] = len(final_units)
+        plan["planned_stage_summary"] = _summarize_planned_stages(final_units)
         if not self.execution_authorized:
             plan["executable"] = False
             plan["blocked_reasons"] = list(
@@ -8365,6 +8609,7 @@ class DataJobCoordinator:
                                     continue
                             synced_units.append(unit)
                         plan = {**plan, "stage_units": synced_units}
+            self._clear_all_process_caches()
             self._thread = threading.Thread(
                 target=self._execute_job,
                 args=(result["job_id"], plan),
@@ -8511,6 +8756,7 @@ class DataJobCoordinator:
                         plan=plan,
                         begin_callback=self._begin_units,
                     )
+                    self._clear_all_process_caches()
                     if plan.get("operation") == "CLEAR_DERIVED":
                         data_job_pg.finish_job(self.config, job_id=job_id)
                         return
@@ -8549,6 +8795,7 @@ class DataJobCoordinator:
         finally:
             prepared_reset_inputs = None
             self._clear_live_progress(job_id)
+            self._clear_all_process_caches()
 
     def _begin_units(self, *, job_id: UUID, units: Sequence[Mapping[str, Any]]) -> None:
         if units:

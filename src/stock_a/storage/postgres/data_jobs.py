@@ -21,12 +21,28 @@ _RAW_DAILY_BUCKET_CACHE: dict[
 _RAW_DAILY_CAPTURE_COUNTS_CACHE: dict[tuple[Any, ...], dict[tuple[int, date], int]] = {}
 
 
+def clear_raw_coverage_caches() -> None:
+    """在 Raw/捕获写入、修订或清理边界显式清除进程级 Raw 覆盖缓存。"""
+    with _RAW_DAILY_BUCKET_CACHE_LOCK:
+        _RAW_DAILY_BUCKET_CACHE.clear()
+        _RAW_DAILY_CAPTURE_COUNTS_CACHE.clear()
+
+
 def _read_raw_capture_cache_key(cursor: Any, cutoff: date) -> tuple[Any, ...]:
     cursor.execute(
-        """SELECT (SELECT coalesce(max(capture_id), 0) FROM stock.source_captures),
-                  (SELECT count(*) FROM stock.source_captures),
+        """SELECT (SELECT coalesce(max(capture_id), 0)::bigint FROM stock.source_captures),
+                  (SELECT count(*)::bigint FROM stock.source_captures),
+                  (SELECT max(validated_at) FROM stock.source_captures),
+                  (SELECT coalesce(sum(requested_symbol_count), 0)::bigint FROM stock.source_captures),
+                  (SELECT max(range_end_session) FROM stock.source_captures),
                   (SELECT max(updated_at) FROM stock.source_capture_requests),
-                  (SELECT count(*) FROM stock.source_capture_requests)"""
+                  (SELECT count(*)::bigint FROM stock.source_capture_requests),
+                  (SELECT count(*) FILTER (WHERE request_status IN ('COMPLETED','NO_DATA'))::bigint
+                   FROM stock.source_capture_requests),
+                  (SELECT max(completed_through_session) FROM stock.source_capture_requests),
+                  (SELECT coalesce(sum(response_row_count), 0)::bigint FROM stock.source_capture_requests),
+                  (SELECT coalesce(min(id), 0)::bigint FROM stock.source_raw_daily),
+                  (SELECT coalesce(max(id), 0)::bigint FROM stock.source_raw_daily)"""
     )
     return (cutoff, cursor.fetchone())
 
@@ -8516,6 +8532,10 @@ def clear_derived_module(
             "database_write_attempted": True,
             "source_io_attempted": False,
         }
+    clear_raw_coverage_caches()
+    from stock_a.application import pg_price_profiles
+
+    pg_price_profiles.clear_profile_snapshots_cache()
     return result
 
 

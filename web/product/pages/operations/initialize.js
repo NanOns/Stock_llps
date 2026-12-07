@@ -21,8 +21,12 @@ export function mount(root) {
   let caps = null;
   let lastPlan = null;
   let lastRecomputePlan = null;
+  let lastLocalRecomputePlan = null;
   let lastResetPlan = null;
   let lastResetParams = null;
+  const selectedLocalModules = new Set();
+  const moduleChipMap = new Map();
+  const moduleMetaMap = new Map();
 
   root.innerHTML = "";
   const header = document.createElement("div");
@@ -90,25 +94,94 @@ export function mount(root) {
   const maintSum = document.createElement("summary");
   maintSum.className = "evidence-summary";
   maintSum.textContent =
-    "高级维护区（保留基础数据重算业务数据 / 受控全业务重置）";
+    "高级维护区（指定模块局部重算 / 全业务重算 / 受控全业务重置）";
   const maintBody = document.createElement("div");
   maintBody.className = "evidence-content ops-maint-box";
 
   const maintNote = document.createElement("div");
   maintNote.className = "text-sm text-secondary";
   maintNote.textContent =
-    "高风险操作仅允许在后端明确授权且完成实时预览核验与二次确认后执行；当前只读模式下自动拒绝写入。";
+    "高风险操作仅允许在后端明确授权且完成实时预览核验与二次确认后执行；局部重算与全业务重算均保留第一层基础数据，不触发外部采集。";
+
+  // 指定阶段 / 模块局部重算面板（复用现有 Coordinator 与真实依赖计划）
+  const localBox = document.createElement("div");
+  localBox.className = "ops-local-recompute-box";
+  const localHeader = document.createElement("div");
+  localHeader.className = "ops-local-header";
+  const localTitle = document.createElement("div");
+  localTitle.className = "ops-local-title";
+  localTitle.textContent = "指定阶段 / 模块局部重算（保留基础数据）";
+  const localClearBtn = document.createElement("button");
+  localClearBtn.type = "button";
+  localClearBtn.className = "btn btn-sm";
+  localClearBtn.textContent = "清空勾选";
+  localHeader.append(localTitle, localClearBtn);
+
+  const localControls = document.createElement("div");
+  localControls.className = "ops-input-row";
+  const localMLabel = document.createElement("label");
+  localMLabel.className = "filter-field";
+  localMLabel.textContent = "局部重算最近 M 个输出交易日";
+  const localMInput = document.createElement("input");
+  localMInput.type = "number";
+  localMInput.min = "1";
+  localMInput.max = "250";
+  localMInput.value = "5";
+  localMInput.className = "input-sm";
+  localMLabel.appendChild(localMInput);
+
+  const localDownstreamLabel = document.createElement("label");
+  localDownstreamLabel.className = "ops-module-chip";
+  const localDownstreamCheck = document.createElement("input");
+  localDownstreamCheck.type = "checkbox";
+  localDownstreamCheck.checked = true;
+  localDownstreamLabel.append(
+    localDownstreamCheck,
+    document.createTextNode("自动联动必要下游依赖"),
+  );
+
+  const localPreviewBtn = document.createElement("button");
+  localPreviewBtn.type = "button";
+  localPreviewBtn.className = "btn btn-sm";
+  localPreviewBtn.textContent = "预览局部重算计划（只读）";
+
+  const localStartBtn = document.createElement("button");
+  localStartBtn.type = "button";
+  localStartBtn.className = "btn btn-sm btn-primary";
+  localStartBtn.textContent = "执行局部重算（保留基础数据）";
+  localStartBtn.disabled = true;
+
+  localControls.append(
+    localMLabel,
+    localDownstreamLabel,
+    localPreviewBtn,
+    localStartBtn,
+  );
+
+  const localModuleHost = document.createElement("div");
+  const localDepSummary = document.createElement("div");
+  localDepSummary.className = "ops-local-summary";
+  localDepSummary.textContent =
+    "勾选需要修复的基础派生或研究模块后，点击「预览局部重算计划（只读）」查看实际影响范围与必要下游。";
+  const localPreviewHost = document.createElement("div");
+  localBox.append(
+    localHeader,
+    localControls,
+    localModuleHost,
+    localDepSummary,
+    localPreviewHost,
+  );
 
   const recomputeActions = document.createElement("div");
   recomputeActions.className = "ops-input-row";
   const recomputePreviewBtn = document.createElement("button");
   recomputePreviewBtn.type = "button";
   recomputePreviewBtn.className = "btn btn-sm";
-  recomputePreviewBtn.textContent = "预览重算业务数据（保留基础数据）";
+  recomputePreviewBtn.textContent = "预览重算全部业务数据（保留基础数据）";
   const recomputeStartBtn = document.createElement("button");
   recomputeStartBtn.type = "button";
   recomputeStartBtn.className = "btn btn-sm btn-primary";
-  recomputeStartBtn.textContent = "执行重算业务数据（保留基础数据）";
+  recomputeStartBtn.textContent = "执行重算全部业务数据（保留基础数据）";
   recomputeStartBtn.disabled = true;
   recomputeActions.append(recomputePreviewBtn, recomputeStartBtn);
   const recomputeHost = document.createElement("div");
@@ -129,6 +202,7 @@ export function mount(root) {
   const resetHost = document.createElement("div");
   maintBody.append(
     maintNote,
+    localBox,
     recomputeActions,
     recomputeHost,
     resetActions,
@@ -257,13 +331,270 @@ export function mount(root) {
     });
   });
 
+  function invalidateLocalPreview() {
+    lastLocalRecomputePlan = null;
+    localStartBtn.disabled = true;
+  }
+
+  function computeLocalDownstreamSet() {
+    const downstream = new Set();
+    if (!localDownstreamCheck.checked) return downstream;
+    for (const code of selectedLocalModules) {
+      const meta = moduleMetaMap.get(code);
+      const list = Array.isArray(meta?.transitive_downstream_modules)
+        ? meta.transitive_downstream_modules
+        : [];
+      for (const dep of list) {
+        if (!selectedLocalModules.has(dep)) downstream.add(dep);
+      }
+    }
+    return downstream;
+  }
+
+  function labelForModule(code) {
+    return moduleMetaMap.get(code)?.label || code;
+  }
+
+  function refreshLocalSelectionUI() {
+    const downstream = computeLocalDownstreamSet();
+    for (const [code, entry] of moduleChipMap.entries()) {
+      const isSelected = selectedLocalModules.has(code);
+      const isDownstream = !isSelected && downstream.has(code);
+      entry.input.checked = isSelected;
+      entry.chip.classList.toggle("is-selected", isSelected);
+      entry.chip.classList.toggle("is-downstream", isDownstream);
+    }
+    if (selectedLocalModules.size === 0) {
+      localDepSummary.textContent =
+        "勾选需要修复的基础派生或研究模块后，点击「预览局部重算计划（只读）」查看实际影响范围与必要下游。";
+      return;
+    }
+    const selLabels = Array.from(selectedLocalModules).map(labelForModule);
+    if (localDownstreamCheck.checked) {
+      const depLabels = Array.from(downstream).map(labelForModule);
+      localDepSummary.textContent =
+        depLabels.length > 0
+          ? `已选 ${selLabels.length} 项（${selLabels.join("、")}）；将自动联动 ${depLabels.length} 项必要下游（${depLabels.join("、")}）。`
+          : `已选 ${selLabels.length} 项（${selLabels.join("、")}）；无额外必要下游模块。`;
+    } else {
+      localDepSummary.textContent = `已选 ${selLabels.length} 项（${selLabels.join("、")}）；未开启自动联动下游（仅重算已勾选模块）。`;
+    }
+  }
+
+  function renderLocalModulePicker(modules) {
+    localModuleHost.innerHTML = "";
+    moduleChipMap.clear();
+    moduleMetaMap.clear();
+    const list = Array.isArray(modules) ? modules : [];
+    const groups = [
+      {
+        layer: "BASE",
+        title: "第二层：基础派生模块（复用已存第一层行情/名录）",
+      },
+      { layer: "RESEARCH", title: "第三层：正式研究与验证模块" },
+    ];
+    for (const group of groups) {
+      const items = list.filter(
+        (m) => m && m.layer === group.layer && m.implemented && m.available,
+      );
+      if (!items.length) continue;
+      const gTitle = document.createElement("div");
+      gTitle.className = "ops-module-group-title";
+      gTitle.textContent = group.title;
+      const grid = document.createElement("div");
+      grid.className = "ops-module-grid";
+      for (const item of items) {
+        moduleMetaMap.set(item.code, item);
+        const chip = document.createElement("label");
+        chip.className = "ops-module-chip";
+        chip.dataset.moduleCode = item.code;
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.value = item.code;
+        input.addEventListener("change", () => {
+          if (input.checked) {
+            selectedLocalModules.add(item.code);
+          } else {
+            selectedLocalModules.delete(item.code);
+          }
+          invalidateLocalPreview();
+          refreshLocalSelectionUI();
+        });
+        chip.append(input, document.createTextNode(item.label || item.code));
+        grid.appendChild(chip);
+        moduleChipMap.set(item.code, { chip, input });
+      }
+      localModuleHost.append(gTitle, grid);
+    }
+    refreshLocalSelectionUI();
+  }
+
+  localClearBtn.addEventListener("click", () => {
+    selectedLocalModules.clear();
+    invalidateLocalPreview();
+    localPreviewHost.innerHTML = "";
+    refreshLocalSelectionUI();
+  });
+  localMInput.addEventListener("input", invalidateLocalPreview);
+  localDownstreamCheck.addEventListener("change", () => {
+    invalidateLocalPreview();
+    refreshLocalSelectionUI();
+  });
+
+  function buildLocalRecomputePayload(localM) {
+    const baseModules = [];
+    const researchModules = [];
+    for (const code of selectedLocalModules) {
+      const layer = moduleMetaMap.get(code)?.layer;
+      if (layer === "BASE") baseModules.push(code);
+      else if (layer === "RESEARCH") researchModules.push(code);
+    }
+    return {
+      mode: "INITIALIZE",
+      operation: "RECOMPUTE",
+      initialization_mode: "REUSE_RAW",
+      history_session_count: 0,
+      base_modules: baseModules,
+      research_modules: researchModules,
+      output_session_count: localM,
+      include_downstream: Boolean(localDownstreamCheck.checked),
+    };
+  }
+
+  localPreviewBtn.addEventListener("click", async () => {
+    const localM = Number(localMInput.value);
+    localPreviewHost.innerHTML = "";
+    invalidateLocalPreview();
+    if (selectedLocalModules.size === 0) {
+      localPreviewHost.appendChild(
+        createStatusView({
+          kind: "error",
+          inline: true,
+          title: "请至少勾选 1 个需要局部重算的基础派生或研究模块。",
+        }),
+      );
+      return;
+    }
+    if (!Number.isInteger(localM) || localM <= 0 || localM > 250) {
+      localPreviewHost.appendChild(
+        createStatusView({
+          kind: "error",
+          inline: true,
+          title: "局部重算输出交易日数 M 必须为 1～250 的整数。",
+        }),
+      );
+      return;
+    }
+    localPreviewHost.appendChild(
+      createStatusView({
+        kind: "loading",
+        inline: true,
+        title: "正在生成局部重算计划预览…",
+      }),
+    );
+    const payload = buildLocalRecomputePayload(localM);
+    try {
+      const resp = await previewDataJobPlan(payload, { signal: ctrl.signal });
+      if (destroyed) return;
+      const plan = resp?.plan || resp || {};
+      lastLocalRecomputePlan = { plan, payload, localM };
+      const canRun =
+        Boolean(plan.executable) && Boolean(caps?.execution_authorized);
+      localStartBtn.disabled = !canRun;
+      const reqMods = Array.isArray(plan.requested_modules)
+        ? plan.requested_modules.map(labelForModule)
+        : Array.from(selectedLocalModules).map(labelForModule);
+      const autoDeps = Array.isArray(plan.auto_included_downstream_modules)
+        ? plan.auto_included_downstream_modules.map(labelForModule)
+        : [];
+      const stageList = Array.isArray(plan.planned_stage_summary)
+        ? plan.planned_stage_summary.map(
+            (st) =>
+              `${st.stage_label || st.stage_code}（${st.unit_count}项，${st.session_start || "—"}~${st.session_end || "—"}）`,
+          )
+        : [];
+      localPreviewHost.innerHTML = "";
+      localPreviewHost.appendChild(
+        createEvidenceBlock({
+          summary: `局部重算计划：${statusLabel(plan.status || "AVAILABLE")}（M=${localM}，共 ${plan.planned_unit_count ?? 0} 个执行单元）`,
+          open: true,
+          rows: [
+            [
+              "模式",
+              "保留第一层基础数据（0采集） / 局部重算选定模块及必要下游",
+            ],
+            ["目标日期", plan.target_session || caps?.research_cutoff || "—"],
+            ["用户勾选模块", reqMods.join("、") || "—"],
+            [
+              "自动联动必要下游",
+              autoDeps.length > 0 ? autoDeps.join("、") : "无",
+            ],
+            [
+              "实际影响阶段与范围",
+              stageList.length > 0 ? stageList.join("；") : "—",
+            ],
+            [
+              "自动推导画像历史窗口",
+              typeof plan.profile_history_session_count === "number"
+                ? `${plan.profile_history_session_count} 个交易日`
+                : "—",
+            ],
+            [
+              "服务写授权",
+              caps?.execution_authorized
+                ? "已授权"
+                : statusLabel(
+                    caps?.execution_reason || "BLOCKED_NOT_AUTHORIZED",
+                  ),
+            ],
+            ["说明", plan.reason || plan.summary || plan.message || "—"],
+          ],
+        }),
+      );
+    } catch (err) {
+      if (err?.name === "AbortError" || destroyed) return;
+      localPreviewHost.innerHTML = "";
+      localPreviewHost.appendChild(
+        createStatusView({
+          kind: "error",
+          inline: true,
+          title: "局部重算计划预览失败",
+          detail: err.message,
+        }),
+      );
+    }
+  });
+
+  localStartBtn.addEventListener("click", () => {
+    if (!lastLocalRecomputePlan || !caps?.execution_authorized) return;
+    const { payload, plan, localM } = lastLocalRecomputePlan;
+    const totalMods =
+      (payload.base_modules?.length || 0) +
+      (payload.research_modules?.length || 0);
+    const autoCount = Array.isArray(plan.auto_included_downstream_modules)
+      ? plan.auto_included_downstream_modules.length
+      : 0;
+    openConfirmModal({
+      title: "确认执行指定模块局部重算",
+      bodyText: `将保留第一层基础数据（0 采集），对选定的 ${totalMods} 个模块${autoCount > 0 ? `及自动联动的 ${autoCount} 个必要下游模块` : ""}执行最近 ${localM} 个输出交易日的局部重算（共 ${plan.planned_unit_count ?? 0} 个执行单元）。确认继续？`,
+      confirmLabel: "确认局部重算",
+      onConfirm: async () => {
+        await startDataJob(payload);
+        localStartBtn.disabled = true;
+        progressHandle.refresh();
+      },
+    });
+  });
+
   function invalidatePreviews() {
     lastPlan = null;
     lastRecomputePlan = null;
+    lastLocalRecomputePlan = null;
     lastResetPlan = null;
     lastResetParams = null;
     startBtn.disabled = true;
     recomputeStartBtn.disabled = true;
+    localStartBtn.disabled = true;
     resetStartBtn.disabled = true;
   }
   nInput.addEventListener("input", invalidatePreviews);
@@ -508,8 +839,12 @@ export function mount(root) {
         const defN = res.default_initialize_counts.base_session_count;
         const defM = res.default_initialize_counts.research_session_count;
         if (Number.isInteger(defN)) nInput.value = String(defN);
-        if (Number.isInteger(defM)) mInput.value = String(defM);
+        if (Number.isInteger(defM)) {
+          mInput.value = String(defM);
+          localMInput.value = String(defM);
+        }
       }
+      renderLocalModulePicker(res?.modules);
     })
     .catch(() => {});
 
