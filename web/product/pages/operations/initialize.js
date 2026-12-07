@@ -22,6 +22,8 @@ export function mount(root) {
   let lastPlan = null;
   let lastRecomputePlan = null;
   let lastLocalRecomputePlan = null;
+  let localPreviewSeq = 0;
+  let localPreviewAbort = null;
   let lastResetPlan = null;
   let lastResetParams = null;
   const selectedLocalModules = new Set();
@@ -331,7 +333,21 @@ export function mount(root) {
     });
   });
 
+  function getCurrentLocalRecomputeKey() {
+    return JSON.stringify({
+      m: String(localMInput.value).trim(),
+      include_downstream: Boolean(localDownstreamCheck.checked),
+      modules: Array.from(selectedLocalModules).sort(),
+    });
+  }
+
   function invalidateLocalPreview() {
+    localPreviewSeq += 1;
+    if (localPreviewAbort) {
+      localPreviewAbort.abort();
+      localPreviewAbort = null;
+      localPreviewHost.innerHTML = "";
+    }
     lastLocalRecomputePlan = null;
     localStartBtn.disabled = true;
   }
@@ -493,11 +509,23 @@ export function mount(root) {
       }),
     );
     const payload = buildLocalRecomputePayload(localM);
+    const reqSeq = localPreviewSeq;
+    const reqKey = getCurrentLocalRecomputeKey();
+    const reqCtrl = new AbortController();
+    localPreviewAbort = reqCtrl;
     try {
-      const resp = await previewDataJobPlan(payload, { signal: ctrl.signal });
-      if (destroyed) return;
+      const resp = await previewDataJobPlan(payload, {
+        signal: reqCtrl.signal,
+      });
+      if (
+        destroyed ||
+        reqSeq !== localPreviewSeq ||
+        reqKey !== getCurrentLocalRecomputeKey()
+      ) {
+        return;
+      }
       const plan = resp?.plan || resp || {};
-      lastLocalRecomputePlan = { plan, payload, localM };
+      lastLocalRecomputePlan = { plan, payload, localM, key: reqKey };
       const canRun =
         Boolean(plan.executable) && Boolean(caps?.execution_authorized);
       localStartBtn.disabled = !canRun;
@@ -513,46 +541,71 @@ export function mount(root) {
               `${st.stage_label || st.stage_code}（${st.unit_count}项，${st.session_start || "—"}~${st.session_end || "—"}）`,
           )
         : [];
+      const invWarn = plan.unplanned_invalidation_warning;
+      const hasInvWarn = Boolean(invWarn?.has_unplanned_invalidation);
+      const invWarnText =
+        hasInvWarn && Array.isArray(invWarn.affected_modules)
+          ? invWarn.affected_modules
+              .map(
+                (item) =>
+                  `${item.module_label || item.module_code}（${item.session_start || "—"}~${item.session_end || "—"}，共${item.session_count ?? 0}日${item.existing_row_count > 0 ? `，已存${item.existing_row_count}行` : "，当前无已存行"}）`,
+              )
+              .join("；")
+          : "";
       localPreviewHost.innerHTML = "";
+      if (hasInvWarn) {
+        localPreviewHost.appendChild(
+          createStatusView({
+            kind: "unknown",
+            inline: true,
+            title: "注意：关闭自动下游联动后仍有上游级联失效",
+            detail: invWarn.summary || invWarnText,
+          }),
+        );
+      }
+      const rows = [
+        ["模式", "保留第一层基础数据（0采集） / 局部重算选定模块及必要下游"],
+        ["目标日期", plan.target_session || caps?.research_cutoff || "—"],
+        ["用户勾选模块", reqMods.join("、") || "—"],
+        ["自动联动必要下游", autoDeps.length > 0 ? autoDeps.join("、") : "无"],
+      ];
+      if (hasInvWarn) {
+        rows.push(["未联动仍将失效范围", invWarnText || invWarn.summary]);
+      }
+      rows.push(
+        [
+          "实际影响阶段与范围",
+          stageList.length > 0 ? stageList.join("；") : "—",
+        ],
+        [
+          "自动推导画像历史窗口",
+          typeof plan.profile_history_session_count === "number"
+            ? `${plan.profile_history_session_count} 个交易日`
+            : "—",
+        ],
+        [
+          "服务写授权",
+          caps?.execution_authorized
+            ? "已授权"
+            : statusLabel(caps?.execution_reason || "BLOCKED_NOT_AUTHORIZED"),
+        ],
+        ["说明", plan.reason || plan.summary || plan.message || "—"],
+      );
       localPreviewHost.appendChild(
         createEvidenceBlock({
           summary: `局部重算计划：${statusLabel(plan.status || "AVAILABLE")}（M=${localM}，共 ${plan.planned_unit_count ?? 0} 个执行单元）`,
           open: true,
-          rows: [
-            [
-              "模式",
-              "保留第一层基础数据（0采集） / 局部重算选定模块及必要下游",
-            ],
-            ["目标日期", plan.target_session || caps?.research_cutoff || "—"],
-            ["用户勾选模块", reqMods.join("、") || "—"],
-            [
-              "自动联动必要下游",
-              autoDeps.length > 0 ? autoDeps.join("、") : "无",
-            ],
-            [
-              "实际影响阶段与范围",
-              stageList.length > 0 ? stageList.join("；") : "—",
-            ],
-            [
-              "自动推导画像历史窗口",
-              typeof plan.profile_history_session_count === "number"
-                ? `${plan.profile_history_session_count} 个交易日`
-                : "—",
-            ],
-            [
-              "服务写授权",
-              caps?.execution_authorized
-                ? "已授权"
-                : statusLabel(
-                    caps?.execution_reason || "BLOCKED_NOT_AUTHORIZED",
-                  ),
-            ],
-            ["说明", plan.reason || plan.summary || plan.message || "—"],
-          ],
+          rows,
         }),
       );
     } catch (err) {
-      if (err?.name === "AbortError" || destroyed) return;
+      if (
+        err?.name === "AbortError" ||
+        destroyed ||
+        reqSeq !== localPreviewSeq
+      ) {
+        return;
+      }
       localPreviewHost.innerHTML = "";
       localPreviewHost.appendChild(
         createStatusView({
@@ -562,25 +615,45 @@ export function mount(root) {
           detail: err.message,
         }),
       );
+    } finally {
+      if (localPreviewAbort === reqCtrl) {
+        localPreviewAbort = null;
+      }
     }
   });
 
   localStartBtn.addEventListener("click", () => {
     if (!lastLocalRecomputePlan || !caps?.execution_authorized) return;
-    const { payload, plan, localM } = lastLocalRecomputePlan;
+    if (lastLocalRecomputePlan.key !== getCurrentLocalRecomputeKey()) {
+      invalidateLocalPreview();
+      return;
+    }
+    const { payload, plan, localM, key } = lastLocalRecomputePlan;
     const totalMods =
       (payload.base_modules?.length || 0) +
       (payload.research_modules?.length || 0);
     const autoCount = Array.isArray(plan.auto_included_downstream_modules)
       ? plan.auto_included_downstream_modules.length
       : 0;
+    const invSummary = plan.unplanned_invalidation_warning
+      ?.has_unplanned_invalidation
+      ? `\n\n注意：${plan.unplanned_invalidation_warning.summary}`
+      : "";
     openConfirmModal({
       title: "确认执行指定模块局部重算",
-      bodyText: `将保留第一层基础数据（0 采集），对选定的 ${totalMods} 个模块${autoCount > 0 ? `及自动联动的 ${autoCount} 个必要下游模块` : ""}执行最近 ${localM} 个输出交易日的局部重算（共 ${plan.planned_unit_count ?? 0} 个执行单元）。确认继续？`,
+      bodyText: `将保留第一层基础数据（0 采集），对选定的 ${totalMods} 个模块${autoCount > 0 ? `及自动联动的 ${autoCount} 个必要下游模块` : ""}执行最近 ${localM} 个输出交易日的局部重算（共 ${plan.planned_unit_count ?? 0} 个执行单元）。${invSummary}\n\n确认继续？`,
       confirmLabel: "确认局部重算",
       onConfirm: async () => {
+        if (
+          !lastLocalRecomputePlan ||
+          lastLocalRecomputePlan.key !== key ||
+          key !== getCurrentLocalRecomputeKey()
+        ) {
+          invalidateLocalPreview();
+          return;
+        }
         await startDataJob(payload);
-        localStartBtn.disabled = true;
+        invalidateLocalPreview();
         progressHandle.refresh();
       },
     });
@@ -589,12 +662,11 @@ export function mount(root) {
   function invalidatePreviews() {
     lastPlan = null;
     lastRecomputePlan = null;
-    lastLocalRecomputePlan = null;
+    invalidateLocalPreview();
     lastResetPlan = null;
     lastResetParams = null;
     startBtn.disabled = true;
     recomputeStartBtn.disabled = true;
-    localStartBtn.disabled = true;
     resetStartBtn.disabled = true;
   }
   nInput.addEventListener("input", invalidatePreviews);
@@ -851,6 +923,10 @@ export function mount(root) {
   return {
     unmount() {
       destroyed = true;
+      if (localPreviewAbort) {
+        localPreviewAbort.abort();
+        localPreviewAbort = null;
+      }
       ctrl.abort();
       progressHandle.destroy();
     },

@@ -960,6 +960,7 @@ _MODULE_DIRECT_DOWNSTREAM: dict[str, tuple[str, ...]] = {
         "RPS_PULSE_GROUPS",
     ),
     "CORE_PROFILE": (
+        "MARKET_BREADTH",
         "MARKET_PARTICIPATION",
         "D0",
         "D1",
@@ -971,6 +972,7 @@ _MODULE_DIRECT_DOWNSTREAM: dict[str, tuple[str, ...]] = {
     "D0": (
         "D1",
         "FOCUS_FORMAL",
+        "R03_SECTOR_NATIVE",
         "D2_LIFECYCLE",
         "FORWARD_PATH",
         "COHORT_STATS",
@@ -987,12 +989,19 @@ _MODULE_DIRECT_DOWNSTREAM: dict[str, tuple[str, ...]] = {
     ),
     "FOCUS_FORMAL": (
         "D2_LIFECYCLE",
+        "COHORT_STATS",
         "FORMAL_FOCUS",
         "FORMAL_COHORT",
         "OBSERVATION_SEGMENTS",
+        "RPS_PULSE_GROUPS",
     ),
-    "SECTOR_PULSE": ("SECTOR_TRANSITION", "SECTOR_FOLLOWUP", "RPS_PULSE_GROUPS"),
-    "SECTOR_TRANSITION": ("SECTOR_FOLLOWUP",),
+    "SECTOR_PULSE": (
+        "FOCUS_FORMAL",
+        "SECTOR_TRANSITION",
+        "SECTOR_FOLLOWUP",
+        "RPS_PULSE_GROUPS",
+    ),
+    "SECTOR_TRANSITION": ("FOCUS_FORMAL", "SECTOR_FOLLOWUP"),
     "SECTOR_FOLLOWUP": (),
     "R03_SECTOR_NATIVE": (
         "R03_SECTOR_ROTATION",
@@ -1067,6 +1076,203 @@ def resolve_downstream_modules(selected_modules: Sequence[str]) -> tuple[str, ..
                 queue.append(nxt)
     added = visited - initial
     return tuple(code for code in _MODULE_ORDER if code in added)
+
+
+_R03_UPSTREAM_INVALIDATION_TRIGGERS: tuple[str, ...] = (
+    "CROSS_SECTION",
+    "CORE_PROFILE",
+    "D0",
+)
+
+
+def _preview_unplanned_r03_invalidation(
+    config: Mapping[str, Any],
+    *,
+    cutoff: date,
+    planned_modules: set[str],
+    module_output_sessions: Mapping[str, Sequence[str]],
+) -> dict[str, Any] | None:
+    """复用 _resolve_r03_upstream_cascade_plan 预览关闭下游联动时仍将失效且不在本次重算内的真实 R03 范围。"""
+    trigger_modules = [
+        mod
+        for mod in _R03_UPSTREAM_INVALIDATION_TRIGGERS
+        if mod in planned_modules and module_output_sessions.get(mod)
+    ]
+    if not trigger_modules:
+        return None
+    from stock_a.storage.postgres import source_raw as _sr_inv
+
+    sector_sessions: set[date] = set()
+    market_sessions: set[date] = set()
+    counts_by_table: dict[str, int] = {}
+    env_sessions: list[date] = []
+    formal_breadth_existing_days: list[date] = []
+    with _sr_inv._transaction(config, write=False, statement_timeout_ms=15000) as (
+        _conn,
+        cursor,
+        _,
+    ):
+        for up_mod in trigger_modules:
+            versions = [
+                {"target_session": date.fromisoformat(str(day_text)), "version_key": {}}
+                for day_text in module_output_sessions.get(up_mod, ())
+            ]
+            if not versions:
+                continue
+            r03_plan = data_job_pg._resolve_r03_upstream_cascade_plan(
+                cursor,
+                module_code=up_mod,
+                versions=versions,
+                cutoff=cutoff,
+            )
+            sector_sessions.update(r03_plan.get("sector_sessions") or ())
+            market_sessions.update(r03_plan.get("market_sessions") or ())
+            for tbl, cnt in (r03_plan.get("counts_by_table") or {}).items():
+                counts_by_table[tbl] = max(counts_by_table.get(tbl, 0), int(cnt))
+        if market_sessions:
+            cursor.execute(
+                """SELECT DISTINCT trade_date
+                   FROM stock.r03_formal_market_breadth_facts
+                   WHERE trade_date = ANY(%s)
+                   ORDER BY trade_date""",
+                (sorted(market_sessions),),
+            )
+            formal_breadth_existing_days = [
+                row[0] for row in cursor.fetchall() if type(row[0]) is date
+            ]
+            counts_by_table["stock.r03_formal_market_breadth_facts"] = len(
+                formal_breadth_existing_days
+            )
+            if formal_breadth_existing_days:
+                cursor.execute(
+                    """SELECT DISTINCT target_session
+                       FROM stock.source_market_environment_day_facts
+                       WHERE target_session >= %s AND target_session <= %s
+                       ORDER BY target_session""",
+                    (min(formal_breadth_existing_days), cutoff),
+                )
+                env_sessions = [
+                    row[0] for row in cursor.fetchall() if type(row[0]) is date
+                ]
+                if env_sessions:
+                    counts_by_table["stock.source_market_environment_day_facts"] = len(
+                        env_sessions
+                    )
+
+    if not sector_sessions and not market_sessions:
+        return None
+
+    module_specs: tuple[tuple[str, set[date], tuple[str, ...]], ...] = (
+        (
+            "MARKET_BREADTH",
+            market_sessions,
+            ("stock.r03_formal_market_breadth_facts",),
+        ),
+        (
+            "MARKET_INDICES_ENV",
+            set(env_sessions),
+            ("stock.source_market_environment_day_facts",),
+        ),
+        (
+            "R03_SECTOR_NATIVE",
+            sector_sessions,
+            ("stock.r03_sector_native_day_facts",),
+        ),
+        (
+            "R03_SECTOR_ROTATION",
+            sector_sessions,
+            (
+                "stock.r03_sector_rotation_board_day_facts",
+                "stock.r03_sector_rotation_day_states",
+                "stock.r03_sector_rotation_episodes",
+                "stock.r03_sector_rotation_basket_members",
+            ),
+        ),
+        (
+            "R03_SECTOR_OVERLAP",
+            sector_sessions,
+            (
+                "stock.r03_sector_overlap_clusters",
+                "stock.r03_sector_overlap_board_facts",
+                "stock.r03_sector_overlap_pair_facts",
+            ),
+        ),
+        (
+            "R03_SECTOR_LOO",
+            sector_sessions,
+            (
+                "stock.r03_sector_loo_support_facts",
+                "stock.r03_sector_loo_candidate_facts",
+            ),
+        ),
+    )
+
+    affected_modules: list[dict[str, Any]] = []
+    total_existing_rows = 0
+    for mod_code, aff_days, tables in module_specs:
+        if not aff_days:
+            continue
+        planned_days = (
+            {
+                date.fromisoformat(str(d))
+                for d in module_output_sessions.get(mod_code, ())
+            }
+            if mod_code in planned_modules
+            else set()
+        )
+        uncovered = sorted(aff_days - planned_days)
+        if not uncovered:
+            continue
+        row_count = sum(int(counts_by_table.get(tbl, 0)) for tbl in tables)
+        total_existing_rows += row_count
+        affected_modules.append(
+            {
+                "module_code": mod_code,
+                "module_label": _MODULES[mod_code][1],
+                "uncovered_sessions": [d.isoformat() for d in uncovered],
+                "session_start": uncovered[0].isoformat(),
+                "session_end": uncovered[-1].isoformat(),
+                "session_count": len(uncovered),
+                "existing_row_count": row_count,
+            }
+        )
+
+    if not affected_modules:
+        return None
+
+    trigger_labels = [_MODULES[m][1] for m in trigger_modules]
+    parts = [
+        (
+            f"{item['module_label']}（{item['session_start']}~{item['session_end']}，"
+            f"共{item['session_count']}日"
+            + (
+                f"，已存{item['existing_row_count']}行"
+                if item["existing_row_count"] > 0
+                else "，当前无已存行"
+            )
+            + "）"
+        )
+        for item in affected_modules
+    ]
+    if total_existing_rows > 0:
+        summary = (
+            f"当前已关闭自动下游联动，但重算 {'、'.join(trigger_labels)} 仍会触发 R03 上游级联失效，"
+            f"以下不在本次重算计划内的模块对应日期事实将被失效/删除（共涉及已存 {total_existing_rows} 行），"
+            f"执行后需后续补算：{'；'.join(parts)}。"
+        )
+    else:
+        summary = (
+            f"当前已关闭自动下游联动；重算 {'、'.join(trigger_labels)} 会触发 R03 上游级联失效检查，"
+            f"涉及以下不在本次重算计划内的模块日期范围（当前库中对应范围暂无已存事实）：{'；'.join(parts)}。"
+        )
+    return {
+        "has_unplanned_invalidation": True,
+        "trigger_modules": trigger_modules,
+        "trigger_module_labels": trigger_labels,
+        "affected_modules": affected_modules,
+        "total_existing_rows": total_existing_rows,
+        "summary": summary,
+    }
 
 
 _STAGE_LABELS: dict[str, str] = {
@@ -7863,6 +8069,22 @@ class DataJobCoordinator:
         final_units = plan.get("stage_units") or ()
         plan["planned_unit_count"] = len(final_units)
         plan["planned_stage_summary"] = _summarize_planned_stages(final_units)
+        if plan.get("operation") == "RECOMPUTE" and not plan.get(
+            "include_downstream", False
+        ):
+            plan["unplanned_invalidation_warning"] = (
+                _preview_unplanned_r03_invalidation(
+                    self.config,
+                    cutoff=date.fromisoformat(plan["research_cutoff"]),
+                    planned_modules={
+                        *request.get("base_modules", ()),
+                        *request.get("research_modules", ()),
+                    },
+                    module_output_sessions=plan.get("module_output_sessions") or {},
+                )
+            )
+        else:
+            plan["unplanned_invalidation_warning"] = None
         if not self.execution_authorized:
             plan["executable"] = False
             plan["blocked_reasons"] = list(
