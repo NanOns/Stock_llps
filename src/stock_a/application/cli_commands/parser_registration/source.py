@@ -235,3 +235,40 @@ def register_commands(commands):
         action="store_true",
         help="仅为实际显示的板块成员附加Core与D0首日RAW价格损伤事实",
     )
+    source_cache = commands.add_parser(
+        "source-cache",
+        help="查看、二级分桶归位或清理本机共享原始来源缓存",
+    )
+    cache_actions = source_cache.add_subparsers(
+        dest="source_cache_action", parser_class=ChineseParser, required=True
+    )
+    cache_actions.add_parser("status", help="只读查看当前本地原始来源缓存配置与状态")
+    cache_reorg = cache_actions.add_parser(
+        "reorganize",
+        help="将历史平铺在 raw3/ 与 qfq2/ 根目录的日线缓存同盘原子归位至二级分桶子目录",
+    )
+    cache_reorg.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅预览待归位文件统计，不移动任何文件",
+    )
+    cache_prune = cache_actions.add_parser(
+        "prune",
+        help="清理过期 QFQ2 观察日缓存与被更大区间完全覆盖的冗余 RAW3 切片",
+    )
+    cache_prune.add_argument(
+        "--keep-recent-qfq-obs-count",
+        type=int,
+        default=5,
+        help="保留最近 N 个 QFQ2 观察日目录/文件（默认 5，范围 1-30）",
+    )
+    cache_prune.add_argument(
+        "--no-prune-covered-raw3",
+        action="store_true",
+        help="跳过被更大区间完全覆盖的冗余 RAW3 切片清理",
+    )
+    cache_prune.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅预览待清理文件数与可释放字节数，不删除任何文件",
+    )

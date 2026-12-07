@@ -1519,6 +1519,8 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
         super().__init__(server_address, _PreviewHandler)
 
     def server_close(self) -> None:
+        if hasattr(self, "state") and hasattr(self.state, "data_jobs"):
+            self.state.data_jobs.stop_daily_scheduler()
         super().server_close()
 
     def process_request(self, request: socket.socket, client_address: Any) -> None:
@@ -4397,6 +4399,21 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     {
                         "ok": True,
                         "source_cache": self.preview_server.state.data_jobs.read_source_cache_settings(),
+                    },
+                )
+                return
+            if parsed.path == "/api/product/data-jobs/daily-schedule":
+                if parsed.query:
+                    raise PreviewHttpError(
+                        400,
+                        "DATA_JOB_QUERY_INVALID",
+                        "定时日更状态读取不接受查询参数。",
+                    )
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "daily_schedule": self.preview_server.state.data_jobs.read_daily_schedule_status(),
                     },
                 )
                 return
@@ -10194,6 +10211,9 @@ class _PreviewHandler(BaseHTTPRequestHandler):
             "/api/product/data-jobs/plan",
             "/api/product/data-jobs/start",
             "/api/product/data-jobs/source-cache",
+            "/api/product/data-jobs/source-cache/reorganize",
+            "/api/product/data-jobs/source-cache/prune",
+            "/api/product/data-jobs/daily-schedule",
             "/api/product/data-jobs/retry-now",
             "/api/product/data-jobs/cancel-retry",
         }:
@@ -10247,6 +10267,9 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 "/api/product/data-jobs/plan",
                 "/api/product/data-jobs/start",
                 "/api/product/data-jobs/source-cache",
+                "/api/product/data-jobs/source-cache/reorganize",
+                "/api/product/data-jobs/source-cache/prune",
+                "/api/product/data-jobs/daily-schedule",
                 "/api/product/data-jobs/retry-now",
                 "/api/product/data-jobs/cancel-retry",
             }
@@ -10341,6 +10364,22 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     )
                 )
                 self._send_json(200, {"ok": True, "source_cache": saved})
+                return
+            if post_path == "/api/product/data-jobs/source-cache/reorganize":
+                res = self.preview_server.state.data_jobs.reorganize_source_cache(body)
+                self._send_json(200, {"ok": True, "result": res})
+                return
+            if post_path == "/api/product/data-jobs/source-cache/prune":
+                res = self.preview_server.state.data_jobs.prune_source_cache(body)
+                self._send_json(200, {"ok": True, "result": res})
+                return
+            if post_path == "/api/product/data-jobs/daily-schedule":
+                saved = (
+                    self.preview_server.state.data_jobs.update_daily_schedule_settings(
+                        body
+                    )
+                )
+                self._send_json(200, {"ok": True, "daily_schedule": saved})
                 return
             if post_path == "/api/product/data-jobs/retry-now":
                 res = self.preview_server.state.data_jobs.trigger_retry_now()
@@ -12059,6 +12098,7 @@ def run_preview_server(
         if research_cutoff is not None
         else f"常驻动态交易日模式（当前有效日 {state.research_cutoff.isoformat()}，18:30 门槛 + 个股探测）"
     )
+    state.data_jobs.start_daily_scheduler()
     print(
         f"Stock A 本机来源级研究预览已启动：http://127.0.0.1:28766/（{mode_hint}；Ctrl+C安全停止）"
     )

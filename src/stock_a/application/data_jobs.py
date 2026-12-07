@@ -5119,6 +5119,19 @@ class DataJobCoordinator:
         self._retry_wake_event = threading.Event()
         self._retry_cancel_requested = False
         self._retry_delay_schedule_seconds: tuple[float, ...] = (900.0, 1800.0, 1800.0)
+        self._daily_schedule_lock = threading.Lock()
+        self._daily_scheduler_stop_event = threading.Event()
+        self._daily_scheduler_wake_event = threading.Event()
+        self._daily_scheduler_thread: threading.Thread | None = None
+        self._daily_schedule_runtime: dict[str, Any] = {
+            "last_handled_session": None,
+            "last_triggered_session": None,
+            "last_check_at": None,
+            "last_trigger_at": None,
+            "last_outcome": "IDLE",
+            "last_message": None,
+            "last_deferred_monotonic": 0.0,
+        }
         self.startup_recovery = data_job_pg.recover_interrupted_jobs(config)
 
     @property
@@ -5206,6 +5219,322 @@ class DataJobCoordinator:
         self.clear_capabilities_cache()
         saved["can_modify"] = True
         return saved
+
+    def reorganize_source_cache(self, body: Any = None) -> dict[str, Any]:
+        """将历史平铺在 raw3/ 与 qfq2/ 根目录的日线缓存同盘原子归位至二级分桶子目录。"""
+        from stock_a.sources import local_cache
+
+        if body is None:
+            body = {}
+        if not isinstance(body, Mapping):
+            raise DataJobError(
+                "SOURCE_CACHE_REQUEST_INVALID",
+                "缓存归位请求必须是 JSON 对象。",
+                status=400,
+            )
+        dry_run = body.get("dry_run", False)
+        if type(dry_run) is not bool:
+            raise DataJobError(
+                "SOURCE_CACHE_REQUEST_INVALID",
+                "dry_run 必须是布尔值。",
+                status=400,
+            )
+        if dry_run:
+            return local_cache.reorganize_baostock_daily_cache_buckets(
+                self.config, dry_run=True
+            )
+        with self._lock:
+            running_job = data_job_pg.read_running_job(self.config)
+            if running_job is not None or (
+                self._thread is not None and self._thread.is_alive()
+            ):
+                raise DataJobError(
+                    "SOURCE_CACHE_MAINTENANCE_WHILE_RUNNING",
+                    "数据任务运行中禁止整理来源缓存目录，请等待当前任务结束后再操作。",
+                    status=409,
+                )
+            return local_cache.reorganize_baostock_daily_cache_buckets(
+                self.config, dry_run=False
+            )
+
+    def prune_source_cache(self, body: Any = None) -> dict[str, Any]:
+        """清理过期 QFQ2 观察日缓存与被更大区间完全覆盖的冗余 RAW3 切片。"""
+        from stock_a.sources import local_cache
+
+        if body is None:
+            body = {}
+        if not isinstance(body, Mapping):
+            raise DataJobError(
+                "SOURCE_CACHE_REQUEST_INVALID",
+                "缓存清理请求必须是 JSON 对象。",
+                status=400,
+            )
+        dry_run = body.get("dry_run", False)
+        if type(dry_run) is not bool:
+            raise DataJobError(
+                "SOURCE_CACHE_REQUEST_INVALID",
+                "dry_run 必须是布尔值。",
+                status=400,
+            )
+        keep_raw = body.get("keep_recent_qfq_obs_count", 5)
+        if type(keep_raw) is not int or not (1 <= keep_raw <= 30):
+            raise DataJobError(
+                "SOURCE_CACHE_REQUEST_INVALID",
+                "keep_recent_qfq_obs_count 必须是 1 到 30 之间的整数。",
+                status=400,
+            )
+        prune_raw3 = body.get("prune_covered_raw3", True)
+        if type(prune_raw3) is not bool:
+            raise DataJobError(
+                "SOURCE_CACHE_REQUEST_INVALID",
+                "prune_covered_raw3 必须是布尔值。",
+                status=400,
+            )
+        if dry_run:
+            return local_cache.prune_baostock_daily_cache(
+                self.config,
+                keep_recent_qfq_obs_count=keep_raw,
+                prune_covered_raw3=prune_raw3,
+                dry_run=True,
+            )
+        with self._lock:
+            running_job = data_job_pg.read_running_job(self.config)
+            if running_job is not None or (
+                self._thread is not None and self._thread.is_alive()
+            ):
+                raise DataJobError(
+                    "SOURCE_CACHE_MAINTENANCE_WHILE_RUNNING",
+                    "数据任务运行中禁止清理来源缓存文件，请等待当前任务结束后再操作。",
+                    status=409,
+                )
+            return local_cache.prune_baostock_daily_cache(
+                self.config,
+                keep_recent_qfq_obs_count=keep_raw,
+                prune_covered_raw3=prune_raw3,
+                dry_run=False,
+            )
+
+    def read_daily_schedule_status(
+        self, *, now_dt: datetime | None = None
+    ) -> dict[str, Any]:
+        """只读读取盘后定时日更开关、触发时间与实时调度状态。"""
+        from stock_a.application import daily_scheduler
+
+        settings = daily_scheduler.read_daily_schedule_settings(self.config)
+        with self._daily_schedule_lock:
+            rt = dict(self._daily_schedule_runtime)
+            scheduler_running = (
+                self._daily_scheduler_thread is not None
+                and self._daily_scheduler_thread.is_alive()
+            )
+        next_trigger_at = (
+            daily_scheduler.compute_next_trigger_at(
+                trigger_time=settings["trigger_time"],
+                now_dt=now_dt,
+                last_handled_session=rt.get("last_handled_session"),
+            )
+            if settings["enabled"]
+            else None
+        )
+        return {
+            **settings,
+            "execution_authorized": self.execution_authorized,
+            "scheduler_running": scheduler_running,
+            "effective_active": bool(settings["enabled"] and self.execution_authorized),
+            "next_trigger_at": next_trigger_at,
+            "last_handled_session": rt.get("last_handled_session"),
+            "last_triggered_session": rt.get("last_triggered_session"),
+            "last_check_at": rt.get("last_check_at"),
+            "last_trigger_at": rt.get("last_trigger_at"),
+            "last_outcome": rt.get("last_outcome"),
+            "last_message": rt.get("last_message"),
+        }
+
+    def update_daily_schedule_settings(self, body: Any) -> dict[str, Any]:
+        """校验并持久化更新盘后定时日更开关与触发时间，同时唤醒调度器刷新。"""
+        from stock_a.application import daily_scheduler
+
+        if not isinstance(body, Mapping):
+            raise DataJobError(
+                "DAILY_SCHEDULE_REQUEST_INVALID",
+                "定时日更设置请求必须是 JSON 对象。",
+                status=400,
+            )
+        current = daily_scheduler.read_daily_schedule_settings(self.config)
+        enabled = body.get("enabled", current["enabled"])
+        trigger_time = body.get("trigger_time", current["trigger_time"])
+        if type(enabled) is not bool:
+            raise DataJobError(
+                "DAILY_SCHEDULE_REQUEST_INVALID",
+                "enabled 必须是布尔值。",
+                status=400,
+            )
+        try:
+            daily_scheduler.save_daily_schedule_settings(
+                self.config,
+                enabled=enabled,
+                trigger_time=str(trigger_time) if trigger_time is not None else None,
+            )
+        except daily_scheduler.DailyScheduleError as error:
+            raise DataJobError(error.code, str(error), status=400) from error
+        with self._daily_schedule_lock:
+            self._daily_schedule_runtime["last_deferred_monotonic"] = 0.0
+            if not enabled:
+                self._daily_schedule_runtime["last_outcome"] = "DISABLED"
+                self._daily_schedule_runtime["last_message"] = (
+                    "已由用户关闭定时自动日更。"
+                )
+            else:
+                self._daily_schedule_runtime["last_outcome"] = "ARMED"
+                self._daily_schedule_runtime["last_message"] = (
+                    f"已开启定时自动日更（北京时间 {trigger_time}）。"
+                )
+        self._daily_scheduler_wake_event.set()
+        return self.read_daily_schedule_status()
+
+    def start_daily_scheduler(self) -> None:
+        """随常驻服务启动盘后定时日更后台守护线程（幂等）。"""
+        with self._daily_schedule_lock:
+            if (
+                self._daily_scheduler_thread is not None
+                and self._daily_scheduler_thread.is_alive()
+            ):
+                return
+            self._daily_scheduler_stop_event.clear()
+            self._daily_scheduler_wake_event.clear()
+            thread = threading.Thread(
+                target=self._daily_scheduler_loop,
+                name="stock-a-daily-scheduler",
+                daemon=True,
+            )
+            self._daily_scheduler_thread = thread
+            thread.start()
+
+    def stop_daily_scheduler(self) -> None:
+        """优雅停止盘后定时日更后台守护线程。"""
+        self._daily_scheduler_stop_event.set()
+        self._daily_scheduler_wake_event.set()
+        thread = self._daily_scheduler_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+
+    def _daily_scheduler_loop(self) -> None:
+        while not self._daily_scheduler_stop_event.is_set():
+            try:
+                self._run_daily_schedule_tick()
+            except Exception as error:  # noqa: BLE001
+                with self._daily_schedule_lock:
+                    self._daily_schedule_runtime["last_outcome"] = "CHECK_ERROR"
+                    self._daily_schedule_runtime["last_message"] = (
+                        f"定时日更检查异常：{type(error).__name__}: {error}"
+                    )
+            self._daily_scheduler_wake_event.wait(timeout=30.0)
+            self._daily_scheduler_wake_event.clear()
+
+    def _run_daily_schedule_tick(
+        self, *, now_dt: datetime | None = None
+    ) -> dict[str, Any]:
+        """执行单次定时日更判定；纯时间与配置校验，满足条件时经权威 plan/start 启动。"""
+        from zoneinfo import ZoneInfo
+        import time as _time
+        from stock_a.application import daily_scheduler
+
+        sh_tz = ZoneInfo("Asia/Shanghai")
+        now_sh = now_dt.astimezone(sh_tz) if now_dt is not None else datetime.now(sh_tz)
+        now_iso = now_sh.isoformat()
+        settings = daily_scheduler.read_daily_schedule_settings(self.config)
+        if not settings["enabled"]:
+            return {"action": "DISABLED"}
+        if not self.execution_authorized:
+            with self._daily_schedule_lock:
+                self._daily_schedule_runtime["last_check_at"] = now_iso
+                self._daily_schedule_runtime["last_outcome"] = "BLOCKED_READ_ONLY"
+                self._daily_schedule_runtime["last_message"] = (
+                    "服务未开启写授权，定时开关已保存但暂不自动启动。"
+                )
+            return {"action": "BLOCKED_READ_ONLY"}
+
+        today = now_sh.date()
+        today_iso = today.isoformat()
+        if not daily_scheduler.is_official_trading_day(today):
+            return {"action": "NON_TRADING_DAY", "date": today_iso}
+        _, target_t = daily_scheduler.parse_trigger_time(settings["trigger_time"])
+        if now_sh.time() < target_t:
+            return {"action": "BEFORE_TRIGGER_TIME", "date": today_iso}
+
+        now_mono = _time.monotonic()
+        with self._daily_schedule_lock:
+            if self._daily_schedule_runtime.get("last_handled_session") == today_iso:
+                return {"action": "ALREADY_HANDLED", "date": today_iso}
+            last_def = float(
+                self._daily_schedule_runtime.get("last_deferred_monotonic") or 0.0
+            )
+            if last_def > 0.0 and (now_mono - last_def) < 300.0:
+                return {"action": "DEFERRED_COOLDOWN", "date": today_iso}
+
+        running_job = data_job_pg.read_running_job(self.config)
+        if running_job is not None or (
+            self._thread is not None and self._thread.is_alive()
+        ):
+            with self._daily_schedule_lock:
+                self._daily_schedule_runtime["last_check_at"] = now_iso
+                self._daily_schedule_runtime["last_outcome"] = "SKIPPED_JOB_RUNNING"
+                self._daily_schedule_runtime["last_message"] = (
+                    "当前已有数据任务运行或等待重试，跳过本次定时触发。"
+                )
+            return {"action": "SKIPPED_JOB_RUNNING", "date": today_iso}
+
+        plan = self.plan({"mode": "MANUAL_DAILY"})
+        plan_status = str(plan.get("status") or "")
+        scope_kind = str((plan.get("daily_scope_summary") or {}).get("kind") or "")
+        if plan.get("executable") is True:
+            result = self.start({"mode": "MANUAL_DAILY"})
+            accepted = bool(result.get("accepted"))
+            with self._daily_schedule_lock:
+                self._daily_schedule_runtime["last_check_at"] = now_iso
+                if accepted:
+                    self._daily_schedule_runtime["last_handled_session"] = today_iso
+                    self._daily_schedule_runtime["last_triggered_session"] = today_iso
+                    self._daily_schedule_runtime["last_trigger_at"] = now_iso
+                    self._daily_schedule_runtime["last_outcome"] = "TRIGGERED"
+                    self._daily_schedule_runtime["last_message"] = (
+                        f"已于 {now_sh.strftime('%H:%M:%S')} 自动启动 {today_iso} 全链日更。"
+                    )
+                else:
+                    self._daily_schedule_runtime["last_deferred_monotonic"] = now_mono
+                    self._daily_schedule_runtime["last_outcome"] = "START_REJECTED"
+                    self._daily_schedule_runtime["last_message"] = (
+                        "计划可运行但启动被拒绝，将在 5 分钟后重试检查。"
+                    )
+            return {
+                "action": "TRIGGERED" if accepted else "START_REJECTED",
+                "date": today_iso,
+            }
+
+        if plan_status == "NO_CHANGE" or scope_kind == "NO_CHANGE":
+            with self._daily_schedule_lock:
+                self._daily_schedule_runtime["last_check_at"] = now_iso
+                self._daily_schedule_runtime["last_handled_session"] = today_iso
+                self._daily_schedule_runtime["last_outcome"] = "ALREADY_UP_TO_DATE"
+                self._daily_schedule_runtime["last_message"] = (
+                    f"{today_iso} 数据已完整无变化，本次无需重复启动。"
+                )
+            return {"action": "ALREADY_UP_TO_DATE", "date": today_iso}
+
+        reason = str(
+            plan.get("reason")
+            or (plan.get("daily_scope_summary") or {}).get("reason")
+            or plan_status
+            or "暂未就绪"
+        )
+        with self._daily_schedule_lock:
+            self._daily_schedule_runtime["last_check_at"] = now_iso
+            self._daily_schedule_runtime["last_deferred_monotonic"] = now_mono
+            self._daily_schedule_runtime["last_outcome"] = "DEFERRED_NOT_READY"
+            self._daily_schedule_runtime["last_message"] = (
+                f"{today_iso} 日更暂未就绪（{reason}），将在 5 分钟后再次检查。"
+            )
+        return {"action": "DEFERRED_NOT_READY", "date": today_iso, "reason": reason}
 
     def _set_live_progress(self, job_id: UUID, patch: Mapping[str, Any]) -> None:
         from datetime import datetime, timezone

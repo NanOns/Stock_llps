@@ -69,6 +69,42 @@ export async function fetchSourceCacheStatus({ signal = null } = {}) {
   });
 }
 
+export async function reorganizeSourceCache(
+  payload = {},
+  { signal = null } = {},
+) {
+  return requestWrite("/api/product/data-jobs/source-cache/reorganize", {
+    body: payload,
+    signal,
+  });
+}
+
+export async function pruneSourceCache(payload = {}, { signal = null } = {}) {
+  return requestWrite("/api/product/data-jobs/source-cache/prune", {
+    body: payload,
+    signal,
+  });
+}
+
+export async function fetchDailyScheduleStatus({ signal = null } = {}) {
+  return requestRead("/api/product/data-jobs/daily-schedule", {
+    priority: "normal",
+    domain: "operations",
+    cache: false,
+    signal,
+  });
+}
+
+export async function updateDailyScheduleSettings(
+  payload,
+  { signal = null } = {},
+) {
+  return requestWrite("/api/product/data-jobs/daily-schedule", {
+    body: payload,
+    signal,
+  });
+}
+
 export async function triggerJobRetryNow({ signal = null } = {}) {
   return requestWrite("/api/product/data-jobs/retry-now", {
     body: {},

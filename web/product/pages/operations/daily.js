@@ -9,9 +9,11 @@ import { openConfirmModal } from "../../components/modal.js";
 import { createStatusView } from "../../components/status-view.js";
 import { statusLabel } from "../../core/labels.js";
 import {
+  fetchDailyScheduleStatus,
   fetchDataJobCapabilities,
   previewDataJobPlan,
   startDataJob,
+  updateDailyScheduleSettings,
 } from "./data.js";
 import { mountJobProgressPanel } from "./progress.js";
 
@@ -27,6 +29,67 @@ export function mount(root) {
   header.className = "page-header";
   header.innerHTML =
     '<div class="page-header-left"><h1 class="page-title">数据日更</h1><span class="page-subtitle">自动判定连续日更、断档补齐、内部缺口或已完整无变化</span></div>';
+
+  const schedulePanel = document.createElement("div");
+  schedulePanel.className = "panel";
+  const scheduleHead = document.createElement("div");
+  scheduleHead.className = "panel-header";
+  scheduleHead.innerHTML = '<h3 class="panel-title">盘后定时自动日更</h3>';
+
+  const scheduleTools = document.createElement("div");
+  scheduleTools.className = "panel-tools ops-schedule-tools";
+
+  const scheduleBadge = document.createElement("span");
+  scheduleBadge.className = "ops-stage-pill is-pending";
+  scheduleBadge.textContent = "加载中…";
+
+  const switchLabel = document.createElement("label");
+  switchLabel.className = "ops-switch";
+  switchLabel.title = "开启或关闭盘后定时自动日更";
+  const switchInput = document.createElement("input");
+  switchInput.type = "checkbox";
+  switchInput.disabled = true;
+  const switchTrack = document.createElement("span");
+  switchTrack.className = "ops-switch-track";
+  const switchText = document.createElement("span");
+  switchText.className = "ops-switch-text";
+  switchText.textContent = "定时开关";
+  switchLabel.append(switchInput, switchTrack, switchText);
+
+  scheduleTools.append(scheduleBadge, switchLabel);
+  scheduleHead.appendChild(scheduleTools);
+
+  const scheduleBody = document.createElement("div");
+  scheduleBody.className = "panel-body ops-form-body";
+
+  const scheduleRow = document.createElement("div");
+  scheduleRow.className = "ops-input-row";
+
+  const timeLabel = document.createElement("label");
+  timeLabel.className = "filter-field";
+  timeLabel.textContent = "每日触发时间（北京时间，不早于 18:30）";
+  const timeInput = document.createElement("input");
+  timeInput.type = "time";
+  timeInput.min = "18:30";
+  timeInput.max = "23:59";
+  timeInput.value = "18:35";
+  timeInput.className = "input-sm";
+  timeLabel.appendChild(timeInput);
+
+  const saveTimeBtn = document.createElement("button");
+  saveTimeBtn.type = "button";
+  saveTimeBtn.className = "btn btn-sm";
+  saveTimeBtn.textContent = "保存触发时间";
+  saveTimeBtn.disabled = true;
+
+  scheduleRow.append(timeLabel, saveTimeBtn);
+
+  const scheduleInfo = document.createElement("div");
+  scheduleInfo.className = "ops-local-summary";
+  scheduleInfo.textContent = "正在读取定时日更配置…";
+
+  scheduleBody.append(scheduleRow, scheduleInfo);
+  schedulePanel.append(scheduleHead, scheduleBody);
 
   const planPanel = document.createElement("div");
   planPanel.className = "panel";
@@ -60,7 +123,7 @@ export function mount(root) {
   planPanel.append(planHead, planBody);
 
   const progressHost = document.createElement("div");
-  root.append(header, planPanel, progressHost);
+  root.append(header, schedulePanel, planPanel, progressHost);
 
   progressHandle = mountJobProgressPanel(progressHost, {
     mode: "MANUAL_DAILY",
@@ -181,6 +244,108 @@ export function mount(root) {
       },
     });
   });
+
+  function formatTriggerTimeText(isoText) {
+    if (!isoText) return "—";
+    return String(isoText)
+      .replace("T", " ")
+      .replace(/\+08:00$/, "（北京时间）");
+  }
+
+  function renderScheduleState(ds, errorMsg = "") {
+    if (errorMsg) {
+      scheduleBadge.className = "ops-stage-pill is-failed";
+      scheduleBadge.textContent = "读取异常";
+      scheduleInfo.textContent = errorMsg;
+      return;
+    }
+    const enabled = Boolean(ds?.enabled);
+    const authorized = Boolean(ds?.execution_authorized);
+    switchInput.checked = enabled;
+    switchInput.disabled = false;
+    saveTimeBtn.disabled = false;
+    if (ds?.trigger_time) {
+      timeInput.value = ds.trigger_time;
+    }
+    if (!enabled) {
+      scheduleBadge.className = "ops-stage-pill is-pending";
+      scheduleBadge.textContent = "已关闭";
+    } else if (!authorized) {
+      scheduleBadge.className = "ops-stage-pill is-incomplete";
+      scheduleBadge.textContent = "已开启（只读保护）";
+    } else {
+      scheduleBadge.className = "ops-stage-pill is-done";
+      scheduleBadge.textContent = "已开启";
+    }
+
+    const parts = [];
+    if (!enabled) {
+      parts.push("当前已关闭自动定时日更，仅支持下方手动触发。");
+    } else if (!authorized) {
+      parts.push(
+        "开关已保存为开启，但当前服务未开启写授权（--authorize-data-jobs），暂不会自动启动。",
+      );
+    } else {
+      parts.push(
+        `每个官方交易日 ${ds.trigger_time || "18:35"} 后自动核对计划并在有新增交易日时启动全链日更。`,
+      );
+    }
+    if (enabled && ds?.next_trigger_at) {
+      parts.push(`下次预计检查：${formatTriggerTimeText(ds.next_trigger_at)}`);
+    }
+    if (ds?.last_message) {
+      parts.push(`最近状态：${ds.last_message}`);
+    }
+    scheduleInfo.textContent = parts.join(" ｜ ");
+  }
+
+  async function persistSchedule(nextEnabled, nextTime) {
+    switchInput.disabled = true;
+    saveTimeBtn.disabled = true;
+    try {
+      const resp = await updateDailyScheduleSettings(
+        {
+          enabled: nextEnabled,
+          trigger_time: nextTime,
+        },
+        { signal: ctrl.signal },
+      );
+      if (destroyed) return;
+      renderScheduleState(resp?.daily_schedule || resp);
+    } catch (err) {
+      if (err?.name === "AbortError" || destroyed) return;
+      scheduleInfo.textContent = `保存定时日更设置失败：${err.message || err}`;
+      switchInput.disabled = false;
+      saveTimeBtn.disabled = false;
+      // 恢复后端最新值，避免开关状态与持久化脱节
+      fetchDailyScheduleStatus({ signal: ctrl.signal })
+        .then((res) => {
+          if (!destroyed) renderScheduleState(res?.daily_schedule || res);
+        })
+        .catch(() => {});
+    }
+  }
+
+  switchInput.addEventListener("change", () => {
+    persistSchedule(switchInput.checked, timeInput.value || "18:35");
+  });
+
+  saveTimeBtn.addEventListener("click", () => {
+    persistSchedule(switchInput.checked, timeInput.value || "18:35");
+  });
+
+  fetchDailyScheduleStatus({ signal: ctrl.signal })
+    .then((res) => {
+      if (!destroyed) renderScheduleState(res?.daily_schedule || res);
+    })
+    .catch((err) => {
+      if (err?.name !== "AbortError" && !destroyed) {
+        renderScheduleState(
+          null,
+          `读取定时日更配置失败：${err.message || err}`,
+        );
+      }
+    });
 
   fetchDataJobCapabilities({ signal: ctrl.signal })
     .then((res) => {

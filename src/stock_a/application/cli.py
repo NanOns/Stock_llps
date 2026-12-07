@@ -17,6 +17,9 @@ from stock_a.application.cli_commands.research.fep_baseline import (
 from stock_a.application.cli_commands.source.sector_members import (
     _run_source_tdx_sector_members,
 )
+from stock_a.application.cli_commands.source.source_cache_cli import (
+    _run_source_cache,
+)
 from stock_a.application.cli_commands.source.source_diagnostics import (
     _run_doctor,
     _run_pg_bind,
@@ -49,6 +52,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run_pg_bind(args)
         if args.command == "source-tdx-sector-members":
             return _run_source_tdx_sector_members(args)
+        if args.command == "source-cache":
+            return _run_source_cache(args)
         if args.command == "source-d0-raw":
             return _run_source_d0_raw(args)
         if args.command == "source-fep-baseline":

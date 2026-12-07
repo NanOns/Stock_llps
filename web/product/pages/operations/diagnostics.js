@@ -3,12 +3,18 @@
  */
 
 import { createEvidenceBlock } from "../../components/evidence.js";
+import { openConfirmModal } from "../../components/modal.js";
 import { createStatusView } from "../../components/status-view.js";
 import { apiMetrics } from "../../core/api.js";
 import { formatDurationMs, formatInt } from "../../core/format.js";
 import { statusLabel } from "../../core/labels.js";
 import { appState } from "../../core/state.js";
-import { fetchDataJobCapabilities, fetchSourceCacheStatus } from "./data.js";
+import {
+  fetchDataJobCapabilities,
+  fetchSourceCacheStatus,
+  pruneSourceCache,
+  reorganizeSourceCache,
+} from "./data.js";
 
 export function mount(root) {
   let destroyed = false;
@@ -102,15 +108,31 @@ export function mount(root) {
     }
 
     if (cacheRes.status === "fulfilled") {
-      const sc = cacheRes.value;
-      body.appendChild(
+      const sc = cacheRes.value?.source_cache || cacheRes.value || {};
+      const cachePanel = document.createElement("div");
+      cachePanel.className = "panel";
+
+      const cacheHead = document.createElement("div");
+      cacheHead.className = "panel-header";
+      cacheHead.innerHTML =
+        '<h3 class="panel-title">本机共享原始来源缓存与维护</h3>';
+
+      const cacheBody = document.createElement("div");
+      cacheBody.className = "panel-body ops-form-body";
+      cacheBody.appendChild(
         createEvidenceBlock({
-          summary: "本机共享原始来源缓存状态（只读查看）",
-          open: false,
+          summary: "缓存目录配置与当前状态",
+          open: true,
           rows: [
             ["缓存状态", statusLabel(sc.status || "AVAILABLE")],
-            ["缓存启用", String(sc.enabled ?? "—")],
+            ["缓存启用", sc.enabled ? "已启用" : "未启用"],
             ["缓存根目录", sc.cache_root || "—"],
+            [
+              "维护操作可用",
+              sc.can_modify === false
+                ? "有任务运行中（暂不可整理/清理）"
+                : "可用",
+            ],
             [
               "最近耗时",
               formatDurationMs(
@@ -120,6 +142,142 @@ export function mount(root) {
           ],
         }),
       );
+
+      const actionRow = document.createElement("div");
+      actionRow.className = "ops-input-row";
+
+      const keepLabel = document.createElement("label");
+      keepLabel.className = "filter-field";
+      keepLabel.textContent = "QFQ2 保留最近观察日数";
+      const keepInput = document.createElement("input");
+      keepInput.type = "number";
+      keepInput.min = "1";
+      keepInput.max = "30";
+      keepInput.value = "5";
+      keepInput.className = "input-sm";
+      keepLabel.appendChild(keepInput);
+
+      const reorgDryBtn = document.createElement("button");
+      reorgDryBtn.type = "button";
+      reorgDryBtn.className = "btn btn-sm";
+      reorgDryBtn.textContent = "预览分桶归位";
+
+      const reorgBtn = document.createElement("button");
+      reorgBtn.type = "button";
+      reorgBtn.className = "btn btn-sm";
+      reorgBtn.textContent = "执行二级分桶归位";
+      reorgBtn.disabled = sc.can_modify === false || !sc.enabled;
+
+      const pruneDryBtn = document.createElement("button");
+      pruneDryBtn.type = "button";
+      pruneDryBtn.className = "btn btn-sm";
+      pruneDryBtn.textContent = "预览过期与冗余清理";
+
+      const pruneBtn = document.createElement("button");
+      pruneBtn.type = "button";
+      pruneBtn.className = "btn btn-sm btn-primary";
+      pruneBtn.textContent = "执行缓存清理";
+      pruneBtn.disabled = sc.can_modify === false || !sc.enabled;
+
+      actionRow.append(keepLabel, reorgDryBtn, reorgBtn, pruneDryBtn, pruneBtn);
+
+      const actionResult = document.createElement("div");
+      actionResult.className = "ops-local-summary";
+      actionResult.textContent =
+        "分桶归位仅同盘原子移动平铺文件至二级子目录（不修改文件内容）；缓存清理将移除超出保留数的旧 QFQ2 观察日及已被更大区间完全覆盖的冗余 RAW3 切片。";
+
+      const formatBytes = (bytes) => {
+        const n = Number(bytes || 0);
+        if (n < 1024) return `${n} B`;
+        if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+        return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+      };
+
+      const getKeepCount = () => {
+        const val = Number(String(keepInput.value || "5").trim());
+        if (!Number.isInteger(val) || val < 1 || val > 30) return 5;
+        return val;
+      };
+
+      const setButtonsBusy = (busy) => {
+        const locked = busy || sc.can_modify === false || !sc.enabled;
+        reorgDryBtn.disabled = busy || !sc.enabled;
+        pruneDryBtn.disabled = busy || !sc.enabled;
+        reorgBtn.disabled = locked;
+        pruneBtn.disabled = locked;
+      };
+
+      const runReorg = async (dryRun) => {
+        setButtonsBusy(true);
+        actionResult.textContent = dryRun
+          ? "正在扫描待归位平铺文件…"
+          : "正在同盘原子归位平铺文件至二级分桶目录…";
+        try {
+          const resp = await reorganizeSourceCache(
+            { dry_run: dryRun },
+            { signal: ctrl.signal },
+          );
+          if (destroyed) return;
+          const r = resp?.result || {};
+          actionResult.textContent = `${dryRun ? "【预览】" : "【已完成】"}状态：${r.status || "OK"}；RAW3 待移动/已移动 ${formatInt(r.moved_raw3)} 个，QFQ2 ${formatInt(r.moved_qfq2)} 个，重复去重 ${formatInt(r.deduped_existing)} 个。`;
+        } catch (err) {
+          if (err?.name === "AbortError" || destroyed) return;
+          actionResult.textContent = `归位操作失败：${err.message || err}`;
+        } finally {
+          if (!destroyed) setButtonsBusy(false);
+        }
+      };
+
+      const runPrune = async (dryRun) => {
+        const keepN = getKeepCount();
+        setButtonsBusy(true);
+        actionResult.textContent = dryRun
+          ? "正在扫描过期 QFQ2 与冗余 RAW3 切片（需校验大区间文件完整性，约耗时数十秒）…"
+          : "正在清理过期 QFQ2 与冗余 RAW3 切片…";
+        try {
+          const resp = await pruneSourceCache(
+            {
+              dry_run: dryRun,
+              keep_recent_qfq_obs_count: keepN,
+              prune_covered_raw3: true,
+            },
+            { signal: ctrl.signal },
+          );
+          if (destroyed) return;
+          const r = resp?.result || {};
+          actionResult.textContent = `${dryRun ? "【预览】" : "【已完成】"}状态：${r.status || "OK"}（保留最近 ${keepN} 个 QFQ2 观察日）；过期 QFQ2 ${formatInt(r.removed_qfq_files)} 个，被覆盖冗余 RAW3 ${formatInt(r.removed_raw3_files)} 个，预计/已释放 ${formatBytes(r.freed_bytes)}。`;
+        } catch (err) {
+          if (err?.name === "AbortError" || destroyed) return;
+          actionResult.textContent = `清理操作失败：${err.message || err}`;
+        } finally {
+          if (!destroyed) setButtonsBusy(false);
+        }
+      };
+
+      reorgDryBtn.addEventListener("click", () => runReorg(true));
+      reorgBtn.addEventListener("click", () => {
+        openConfirmModal({
+          title: "确认执行缓存二级分桶归位",
+          bodyText:
+            "将把 raw3/ 与 qfq2/ 根目录残余平铺文件同盘原子移动至二级分桶子目录，不改动文件内容。",
+          confirmLabel: "开始归位",
+          onConfirm: () => runReorg(false),
+        });
+      });
+      pruneDryBtn.addEventListener("click", () => runPrune(true));
+      pruneBtn.addEventListener("click", () => {
+        const keepN = getKeepCount();
+        openConfirmModal({
+          title: "确认清理过期与冗余缓存",
+          bodyText: `将仅保留最近 ${keepN} 个 QFQ2 观察日缓存，并清理已被同一证券更大区间（已校验完好）完全覆盖的冗余 RAW3 切片。`,
+          confirmLabel: "确认清理",
+          onConfirm: () => runPrune(false),
+        });
+      });
+
+      cacheBody.append(actionRow, actionResult);
+      cachePanel.append(cacheHead, cacheBody);
+      body.appendChild(cachePanel);
     }
   }
 
