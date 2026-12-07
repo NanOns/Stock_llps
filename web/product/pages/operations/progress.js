@@ -14,7 +14,11 @@ import {
   statusTagClass,
 } from "../../core/labels.js";
 import { notifyBusinessDataUpdated, setRunningJob } from "../../core/state.js";
-import { fetchLatestDataJob } from "./data.js";
+import {
+  cancelWaitingJobRetry,
+  fetchLatestDataJob,
+  triggerJobRetryNow,
+} from "./data.js";
 
 const ACTIVE_JOB_STATUSES = new Set(["RUNNING", "PENDING", "QUEUED"]);
 
@@ -380,12 +384,10 @@ function buildStageCard(st, { expandedGroups, onToggleGroup }) {
 
   const dayMetric = document.createElement("span");
   dayMetric.className = "ops-stage-metric mono";
-  if (totalDays > 0) {
-    const unitNote =
-      totalUnits !== totalDays
-        ? `（${formatInt(doneUnits)}/${formatInt(totalUnits)} 表）`
-        : "";
-    dayMetric.textContent = `进度 ${formatInt(doneDays)} / ${formatInt(totalDays)} 天${unitNote}`;
+  if (totalDays > 0 && totalUnits > totalDays) {
+    dayMetric.textContent = `单元 ${formatInt(doneUnits)} / ${formatInt(totalUnits)}（已闭合 ${formatInt(doneDays)} / ${formatInt(totalDays)} 天）`;
+  } else if (totalDays > 0) {
+    dayMetric.textContent = `进度 ${formatInt(doneDays)} / ${formatInt(totalDays)} 天`;
   } else {
     dayMetric.textContent = `单元 ${formatInt(doneUnits)} / ${formatInt(totalUnits)}`;
   }
@@ -773,8 +775,19 @@ export function mountJobProgressPanel(container, { mode }) {
       return box;
     };
 
+    const activeDoneUnits = activeStage
+      ? (activeStage.succeeded || 0) + (activeStage.not_due || 0)
+      : 0;
+    const activeTotalUnits = activeStage?.total || 0;
+    const activeTotalDays = activeStage?.total_sessions || 0;
+    const activeTableHint = live?.business_table
+      ? ` · 当前表 ${String(live.business_table).replace(/^stock\./, "")}`
+      : "";
     const stageDaySub = activeStage
-      ? `已完成 ${formatInt(activeStage.completed_sessions || 0)} / ${formatInt(activeStage.total_sessions || 0)} 天` +
+      ? (activeTotalDays > 0 && activeTotalUnits > activeTotalDays
+          ? `已完成 ${formatInt(activeDoneUnits)} / ${formatInt(activeTotalUnits)} 单元（闭合 ${formatInt(activeStage.completed_sessions || 0)}/${formatInt(activeTotalDays)} 天）`
+          : `已完成 ${formatInt(activeStage.completed_sessions || 0)} / ${formatInt(activeTotalDays)} 天`) +
+        activeTableHint +
         (typeof activeStage.eta_seconds === "number"
           ? ` · 剩余约 ${formatSecondsShort(activeStage.eta_seconds)}`
           : "")
@@ -811,11 +824,32 @@ export function mountJobProgressPanel(container, { mode }) {
 
     hero.append(heroTop, barTrack, kpiGrid);
 
-    if (isActive && (subDetail || live?.baostock_quota)) {
+    const cacheStats = live?.source_cache_stats || null;
+    const hasCacheStats =
+      cacheStats &&
+      ((cacheStats.cache_hits || 0) > 0 ||
+        (cacheStats.cache_misses || 0) > 0 ||
+        (cacheStats.pg_reused_units || 0) > 0);
+    if (isActive && (subDetail || live?.baostock_quota || hasCacheStats)) {
       const subBar = document.createElement("div");
       subBar.className = "ops-hero-subbar mono";
       const parts = [];
       if (subDetail) parts.push(`实时子进度：${subDetail}`);
+      if (hasCacheStats) {
+        const hits = cacheStats.cache_hits || 0;
+        const misses = cacheStats.cache_misses || 0;
+        const pgReused = cacheStats.pg_reused_units || 0;
+        const cacheParts = [];
+        if (hits > 0 || misses > 0) {
+          cacheParts.push(
+            `本地缓存命中 ${formatInt(hits)} / 回源 ${formatInt(misses)}`,
+          );
+        }
+        if (pgReused > 0) {
+          cacheParts.push(`PG复用 ${formatInt(pgReused)} 单元`);
+        }
+        if (cacheParts.length > 0) parts.push(cacheParts.join(" · "));
+      }
       if (
         live?.baostock_quota &&
         typeof live.baostock_quota.used_calls === "number"
@@ -826,6 +860,53 @@ export function mountJobProgressPanel(container, { mode }) {
       }
       subBar.textContent = parts.join("  ｜  ");
       hero.appendChild(subBar);
+    }
+
+    // B2: WAITING_RETRY 延时等待续跑控制条
+    if (
+      isActive &&
+      live?.phase === "WAITING_RETRY" &&
+      live?.retry_state?.waiting
+    ) {
+      const rs = live.retry_state;
+      const retryBar = document.createElement("div");
+      retryBar.className = "ops-hero-subbar ops-retry-bar";
+      const infoSpan = document.createElement("span");
+      infoSpan.className = "mono";
+      infoSpan.textContent = `外部来源暂不可用，等待第 ${rs.attempt}/${rs.max_attempts} 次自动断点续跑（预计 ${formatTimeOnly(rs.next_retry_at)}）· ${rs.last_error_message || rs.last_error_code || ""}`;
+      const btnWrap = document.createElement("div");
+      btnWrap.style.display = "inline-flex";
+      btnWrap.style.gap = "8px";
+      btnWrap.style.marginLeft = "12px";
+      const nowBtn = document.createElement("button");
+      nowBtn.type = "button";
+      nowBtn.className = "btn btn-sm btn-primary";
+      nowBtn.textContent = "立即续跑";
+      nowBtn.addEventListener("click", async () => {
+        nowBtn.disabled = true;
+        try {
+          await triggerJobRetryNow();
+          pollOnce();
+        } finally {
+          nowBtn.disabled = false;
+        }
+      });
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn btn-sm";
+      cancelBtn.textContent = "取消等待";
+      cancelBtn.addEventListener("click", async () => {
+        cancelBtn.disabled = true;
+        try {
+          await cancelWaitingJobRetry();
+          pollOnce();
+        } finally {
+          cancelBtn.disabled = false;
+        }
+      });
+      btnWrap.append(nowBtn, cancelBtn);
+      retryBar.append(infoSpan, btnWrap);
+      hero.appendChild(retryBar);
     }
 
     body.appendChild(hero);

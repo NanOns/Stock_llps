@@ -26,6 +26,8 @@ export const STATUS_LABELS = {
   FIRST_OBSERVED_LEFT_CENSORED: "首次观测",
   UNKNOWN_PAUSED: "未知暂停",
   PAUSED_UNKNOWN: "未知暂停",
+  PAUSED_NOT_QUALIFIED: "条件暂不满足（暂停）",
+  SAVED: "已保存",
   IN: "观察中",
   NATIVE_MEMBER_SNAPSHOT_UNPROVEN: "板块成员快照未证明",
   CONFLICT: "来源冲突",
@@ -196,6 +198,19 @@ export const REASON_LABELS = {
   "KNOWN_FALSE:CLOSE_ABOVE_PHC20": "收盘价未突破前20日收盘高点",
   "KNOWN_FALSE:CLOSE_ABOVE_MA20": "收盘价未站上20日均线",
   "KNOWN_FALSE:MA20_SLOPE_POSITIVE": "20日均线斜率未转正",
+  VERIFIED_EVENT_BIRTH: "规则信号成立，新建立正式观察",
+  CHILD_EVENT_BIRTH_LINKED_TO_PARENT_ENROLLMENT:
+    "触发新子信号，已关联父观察记录",
+  ADJACENT_FALSE_TO_TRUE: "前一日未命中，今日转为命中并入池",
+  MATCH_AFTER_PROVED_EXIT: "前期已证退出，今日再次命中并重入",
+  LANDMARK_FOR_ACTIVE_ENROLLMENT: "活跃观察周期的每日跟踪标记",
+  TRUE_TO_FALSE_EVENT_EXIT: "原触发事件由符合转为不符合，已证退出",
+  TRUE_TO_FALSE_EXIT: "规则由符合转为不符合，已证退出",
+  UNKNOWN_PAUSE_KEEP_ENROLLMENT: "关键数据未知，暂缓判定并保留原登记",
+  UNKNOWN_RECOVERY_DOES_NOT_CREATE_ENTRY: "从未知状态恢复，不重复计为首次新进",
+  EVENT_IDENTITY_OR_STATE_UNKNOWN: "事件身份或状态未知，暂缓判定",
+  EVENT_SPECIFIC_STATE_NOT_PROVEN: "子事件状态尚缺充分证据",
+  PARENT_ENROLLMENT_ROOT_NOT_PROVEN: "父级观察起点尚缺充分证据",
 };
 
 export const COORDINATE_LABELS = {
@@ -299,8 +314,14 @@ export const D1_STRUCTURE_LABELS = {
   SUPPORT_ZONE: "支撑区间",
   RESISTANCE_ZONE: "压力区间",
   BREAKOUT: "突破结构",
+  BREAKOUT_PLATFORM: "突破平台",
   PULLBACK: "回踩结构",
   GAP: "缺口结构",
+  GAP_ZONE: "缺口区间",
+  RANGE_FLOOR: "箱体下沿",
+  RANGE_CEILING: "箱体上沿",
+  IMPULSE_BODY: "脉冲实体",
+  IMPULSE_LOW: "脉冲低点",
   PIVOT_HIGH: "阶段高点",
   PIVOT_LOW: "阶段低点",
   CONSOLIDATION: "整理平台",
@@ -584,7 +605,10 @@ export function statusTagClass(code) {
     key === "MEDIUM" ||
     key === "NON_PIT" ||
     key === "NOT_COMPARABLE" ||
-    key === "WARNING"
+    key === "WARNING" ||
+    key === "PAUSED_NOT_QUALIFIED" ||
+    key === "PAUSED_UNKNOWN" ||
+    key === "UNKNOWN_PAUSED"
   ) {
     return "tag tag-warn";
   }

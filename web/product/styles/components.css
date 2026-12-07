@@ -465,7 +465,7 @@
 
 .kv-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   gap: 6px 14px;
 }
 
@@ -481,13 +481,15 @@
   color: var(--muted);
   font-size: 12px;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .kv-val {
   color: var(--text);
   font-size: 12px;
   text-align: right;
-  word-break: break-all;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
 }
 
 /* 确认弹窗 */

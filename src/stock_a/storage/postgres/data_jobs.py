@@ -851,10 +851,63 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
             if cached_buckets is not None:
                 daily_bucket_rows, request_span_rows = cached_buckets
             else:
-                cursor.execute("SET LOCAL work_mem = '64MB'")
-                cursor.execute("SET LOCAL enable_mergejoin = off")
+                cursor.execute("SET LOCAL work_mem = '128MB'")
                 cursor.execute(
-                    """SELECT d.session_date,
+                    """WITH valid_cr AS MATERIALIZED (
+                          SELECT capture_id
+                          FROM stock.source_captures
+                          WHERE provider='BAOSTOCK'
+                            AND range_end_session<=%s
+                            AND price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[]
+                      ),
+                      valid_cq AS MATERIALIZED (
+                          SELECT capture_id
+                          FROM stock.source_captures
+                          WHERE provider='BAOSTOCK'
+                            AND range_end_session<=%s
+                            AND price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]
+                      ),
+                      req_raw AS MATERIALIZED (
+                          SELECT r.capture_id,
+                                 r.source_code,
+                                 (
+                                     r.request_status IN ('COMPLETED','NO_DATA')
+                                     AND (
+                                         r.request_status='NO_DATA'
+                                         OR r.completed_through_session>=r.range_end_session
+                                     )
+                                     AND r.eligible_start_session IS NOT NULL
+                                     AND r.eligible_end_session IS NOT NULL
+                                 ) AS base_ok,
+                                 r.eligible_start_session,
+                                 r.eligible_end_session,
+                                 r.response_row_count
+                          FROM stock.source_capture_requests r
+                          JOIN valid_cr c ON c.capture_id=r.capture_id
+                          WHERE r.adjustment_flag='3'
+                            AND r.range_end_session<=%s
+                      ),
+                      req_qfq AS MATERIALIZED (
+                          SELECT r.capture_id,
+                                 r.source_code,
+                                 (
+                                     r.request_status IN ('COMPLETED','NO_DATA')
+                                     AND (
+                                         r.request_status='NO_DATA'
+                                         OR r.completed_through_session>=r.range_end_session
+                                     )
+                                     AND r.eligible_start_session IS NOT NULL
+                                     AND r.eligible_end_session IS NOT NULL
+                                 ) AS base_ok,
+                                 r.eligible_start_session,
+                                 r.eligible_end_session,
+                                 r.response_row_count
+                          FROM stock.source_capture_requests r
+                          JOIN valid_cq c ON c.capture_id=r.capture_id
+                          WHERE r.adjustment_flag='2'
+                            AND r.range_end_session<=%s
+                      )
+                      SELECT d.session_date,
                       CASE WHEN cr.capture_id IS NOT NULL
                            THEN d.raw_source_capture_id END AS raw_capture_id,
                       CASE WHEN cq.capture_id IS NOT NULL
@@ -871,13 +924,7 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
                       )::bigint AS raw_obs,
                       bool_and(
                           rr.capture_id IS NOT NULL
-                          AND rr.request_status IN ('COMPLETED','NO_DATA')
-                          AND (
-                              rr.request_status='NO_DATA'
-                              OR rr.completed_through_session>=rr.range_end_session
-                          )
-                          AND rr.eligible_start_session IS NOT NULL
-                          AND rr.eligible_end_session IS NOT NULL
+                          AND rr.base_ok
                           AND d.session_date BETWEEN rr.eligible_start_session
                                                  AND rr.eligible_end_session
                       ) FILTER (
@@ -909,13 +956,7 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
                       )::bigint AS qfq_obs,
                       bool_and(
                           rq.capture_id IS NOT NULL
-                          AND rq.request_status IN ('COMPLETED','NO_DATA')
-                          AND (
-                              rq.request_status='NO_DATA'
-                              OR rq.completed_through_session>=rq.range_end_session
-                          )
-                          AND rq.eligible_start_session IS NOT NULL
-                          AND rq.eligible_end_session IS NOT NULL
+                          AND rq.base_ok
                           AND d.session_date BETWEEN rq.eligible_start_session
                                                  AND rq.eligible_end_session
                       ) FILTER (
@@ -936,26 +977,16 @@ def read_raw_coverage(config: Mapping[str, Any], *, cutoff: date) -> dict[str, A
                           0
                       )::bigint AS qfq_resp_rows
                  FROM stock.source_raw_daily d
-                 LEFT JOIN stock.source_captures cr
+                 LEFT JOIN valid_cr cr
                    ON cr.capture_id=d.raw_source_capture_id
-                  AND cr.provider='BAOSTOCK'
-                  AND cr.range_end_session<=%s
-                  AND cr.price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[]
-                 LEFT JOIN stock.source_captures cq
+                 LEFT JOIN valid_cq cq
                    ON cq.capture_id=d.qfq_source_capture_id
-                  AND cq.provider='BAOSTOCK'
-                  AND cq.range_end_session<=%s
-                  AND cq.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]
-                 LEFT JOIN stock.source_capture_requests rr
+                 LEFT JOIN req_raw rr
                    ON rr.capture_id=d.raw_source_capture_id
-                  AND rr.adjustment_flag='3'
                   AND rr.source_code=d.source_code
-                  AND rr.range_end_session<=%s
-                 LEFT JOIN stock.source_capture_requests rq
+                 LEFT JOIN req_qfq rq
                    ON rq.capture_id=d.qfq_source_capture_id
-                  AND rq.adjustment_flag='2'
                   AND rq.source_code=d.source_code
-                  AND rq.range_end_session<=%s
                 WHERE d.session_date<=%s
                   AND (cr.capture_id IS NOT NULL OR cq.capture_id IS NOT NULL)
                 GROUP BY 1,2,3""",
@@ -2003,24 +2034,41 @@ def _compute_module_completion_watermarks(
             "stock.source_d0_scenario_day_facts",
             "stock.source_d0_formal_admission_day_facts",
         }.issubset(existing_tables):
+            cursor.execute("SET LOCAL work_mem = '128MB'")
             cursor.execute(
-                """SELECT DISTINCT seed.target_session
+                """WITH pb_s AS MATERIALIZED (
+                       SELECT id, target_session, source_symbol, scenario
+                       FROM stock.source_d0_scenario_day_facts
+                       WHERE target_session <= %s
+                         AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
+                   ),
+                   pb_a AS MATERIALIZED (
+                       SELECT raw_fact_id, target_session, source_symbol, scenario
+                       FROM stock.source_d0_formal_admission_day_facts
+                       WHERE target_session <= %s
+                         AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
+                   ),
+                   pb_ok AS MATERIALIZED (
+                       SELECT s.target_session, s.source_symbol, s.scenario
+                       FROM pb_s s
+                       JOIN pb_a a
+                         ON a.raw_fact_id = s.id
+                        AND a.target_session = s.target_session
+                        AND a.source_symbol = s.source_symbol
+                        AND a.scenario = s.scenario
+                   )
+                   SELECT DISTINCT seed.target_session
                    FROM stock.source_pool_seed_day_facts seed
                    CROSS JOIN (
                        VALUES ('STRONG_PULLBACK'), ('TREND_CONTINUE')
                    ) AS sc(scenario)
-                   LEFT JOIN stock.source_d0_scenario_day_facts s
-                     ON s.target_session = seed.target_session
-                    AND s.source_symbol = seed.source_symbol
-                    AND s.scenario = sc.scenario
-                   LEFT JOIN stock.source_d0_formal_admission_day_facts a
-                     ON a.raw_fact_id = s.id
-                    AND a.target_session = seed.target_session
-                    AND a.source_symbol = seed.source_symbol
-                    AND a.scenario = sc.scenario
+                   LEFT JOIN pb_ok ok
+                     ON ok.target_session = seed.target_session
+                    AND ok.source_symbol = seed.source_symbol
+                    AND ok.scenario = sc.scenario
                    WHERE seed.target_session <= %s
-                     AND (s.id IS NULL OR a.id IS NULL)""",
-                (cutoff,),
+                     AND ok.target_session IS NULL""",
+                (cutoff, cutoff, cutoff),
             )
             pb_cont_incomplete_sessions = {
                 r[0] for r in cursor.fetchall() if r[0] is not None
@@ -9155,16 +9203,20 @@ def _formal_t0_forward_member_inputs_in_cursor(
         )
     )
 
+    stock_rules_set = set(FORMAL_STOCK_RULES)
     cursor.execute(
         """SELECT rule_id,entity_id,source_symbol,board_kind,is_st,
-                  universe_status,state
+                  universe_status,state,entity_type
            FROM stock.formal_cohort_evaluations
-           WHERE target_session=%s AND entity_type='STOCK'
-             AND rule_id=ANY(%s::text[])
-           ORDER BY rule_id,entity_id""",
-        (target_session, list(FORMAL_STOCK_RULES)),
+           WHERE target_session=%s""",
+        (target_session,),
     )
-    raw_eval_rows = cursor.fetchall()
+    raw_eval_rows = [
+        row[:7]
+        for row in cursor.fetchall()
+        if row[7] == "STOCK" and row[0] in stock_rules_set
+    ]
+    raw_eval_rows.sort(key=lambda r: (str(r[0]), str(r[1])))
     evaluation_rows = [(row[0], row[1], row[2], row[5]) for row in raw_eval_rows]
     cursor.execute(
         """SELECT source_symbol,safety_state
@@ -10356,7 +10408,7 @@ def _read_formal_maturation_work_scope_locked(
         benchmark_work: list[date] = []
         structure_work: list[date] = []
         prefetched_non_pit_oracle: dict[date, dict[str, Any]] = {}
-        prefetch_chunk_size = 4
+        prefetch_chunk_size = 2
 
         def _prefetch_non_pit_chunk(chunk_days: Sequence[date]) -> None:
             from concurrent.futures import ThreadPoolExecutor

@@ -1,0 +1,606 @@
+"""常驻动态交易日解析与 BaoStock 个股最新可用日期探测。
+
+权威口径：
+- 盘后默认时间门槛为北京时间 18:30（为 BaoStock 官方盘后数据入库留足缓冲）；
+- 交易日 18:30 前时钟口径回落到上一官方交易日，18:30 后推进到当日，非交易日回落到最近官方交易日；
+- 支持使用高流动性代表股（默认动态解析「工商银行」，或取库内活跃主板股）双坐标（adjustflag=3 未复权 + adjustflag=2 前复权）
+  轻量探测 BaoStock 实际最新可用交易日，带短期内存缓存与超时/异常安全降级到 18:30 时钟口径。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import date, datetime, timedelta
+import io
+import os
+import socket
+import threading
+import time
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from stock_a.research.entry import _load_calendar
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+BAOSTOCK_READY_HOUR = 18
+BAOSTOCK_READY_MINUTE = 30
+BAOSTOCK_READY_TIME_TEXT = f"{BAOSTOCK_READY_HOUR:02d}:{BAOSTOCK_READY_MINUTE:02d}"
+DEFAULT_PROBE_SYMBOL_NAME = "工商银行"
+DEFAULT_PROBE_CACHE_TTL_SECONDS = 300.0
+DEFAULT_PROBE_FAIL_TTL_SECONDS = 120.0
+DEFAULT_PROBE_TIMEOUT_SECONDS = 8.0
+
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE: dict[str, dict[str, Any]] = {}
+_RESOLVED_PROBE_SYMBOL_LOCK = threading.Lock()
+_RESOLVED_PROBE_SYMBOL_CACHE: tuple[str, str] | None = None
+
+
+def resolve_probe_symbol_from_pg_or_env(
+    config: Mapping[str, Any] | None = None,
+    *,
+    preferred_name: str = DEFAULT_PROBE_SYMBOL_NAME,
+) -> tuple[str | None, str]:
+    """动态解析用于 BaoStock 最新交易日探测的代表股代码与名称（严禁硬编码固定证券代码）。
+
+    优先级：
+    1. 环境变量 STOCK_A_BAOSTOCK_PROBE_SYMBOL；
+    2. 从 PG stock.source_baostock_stock_basic 动态查询名称匹配 preferred_name（默认工商银行）的活跃股票；
+    3. 退回 PG 中首只活跃主板股票（若尚未初始化则返回 None，由调用方按名称动态向 BaoStock 解析或回退 18:30 时钟）。
+    """
+    global _RESOLVED_PROBE_SYMBOL_CACHE
+    env_sym = str(os.environ.get("STOCK_A_BAOSTOCK_PROBE_SYMBOL") or "").strip().upper()
+    if env_sym:
+        return env_sym, env_sym
+    with _RESOLVED_PROBE_SYMBOL_LOCK:
+        if _RESOLVED_PROBE_SYMBOL_CACHE is not None:
+            return _RESOLVED_PROBE_SYMBOL_CACHE
+    if isinstance(config, Mapping) and "postgresql" in config:
+        try:
+            from stock_a.storage.postgres import source_raw
+
+            with source_raw._transaction(
+                config, write=False, statement_timeout_ms=5000
+            ) as (_c, cur, _s):
+                cur.execute(
+                    """SELECT source_symbol, code_name
+                       FROM stock.source_baostock_stock_basic
+                       WHERE code_name = %s
+                       ORDER BY id DESC
+                       LIMIT 1""",
+                    (preferred_name,),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    cur.execute(
+                        """SELECT source_symbol, code_name
+                           FROM stock.source_baostock_stock_basic
+                           WHERE status = '1' AND type = '1'
+                             AND code_name NOT LIKE '%%ST%%'
+                           ORDER BY source_symbol
+                           LIMIT 1"""
+                    )
+                    row = cur.fetchone()
+                if row and row[0]:
+                    resolved = (str(row[0]).upper(), str(row[1] or preferred_name))
+                    with _RESOLVED_PROBE_SYMBOL_LOCK:
+                        _RESOLVED_PROBE_SYMBOL_CACHE = resolved
+                    return resolved
+        except Exception:  # noqa: BLE001
+            pass
+    return None, preferred_name
+
+
+def current_shanghai_datetime() -> datetime:
+    """返回当前北京时间（Asia/Shanghai）。"""
+    return datetime.now(SHANGHAI_TZ)
+
+
+def clear_baostock_probe_cache() -> None:
+    """清空进程内个股探测缓存（供测试或显式刷新使用）。"""
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.clear()
+
+
+def _load_sessions_through(target: date) -> tuple[date, ...]:
+    """加载截止到 target（含）之前的全部官方交易日（支持周末与节假日自然日）。"""
+    from importlib.resources import files
+    from stock_a.research.entry_context.sessions import (
+        _CALENDAR_RESOURCE_PATTERN,
+        _calendar_payload,
+    )
+
+    calendar_package = files("stock_a.research.calendars")
+    resources: dict[int, str] = {}
+    for item in calendar_package.iterdir():
+        match = _CALENDAR_RESOURCE_PATTERN.fullmatch(item.name)
+        if match:
+            resources[int(match.group(1))] = item.name
+    years = sorted(y for y in resources if y <= target.year)
+    all_sessions: list[date] = []
+    for yr in years:
+        _payload, yr_sessions = _calendar_payload(resources[yr], yr)
+        for d in yr_sessions:
+            if d <= target:
+                all_sessions.append(d)
+    return tuple(all_sessions)
+
+
+def resolve_clock_latest_session(
+    *,
+    now_shanghai: datetime | None = None,
+    ready_hour: int = BAOSTOCK_READY_HOUR,
+    ready_minute: int = BAOSTOCK_READY_MINUTE,
+) -> dict[str, Any]:
+    """按北京时间与官方交易日历计算 18:30 门槛下的最新可用交易日。"""
+    now_dt = now_shanghai or current_shanghai_datetime()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=SHANGHAI_TZ)
+    else:
+        now_dt = now_dt.astimezone(SHANGHAI_TZ)
+    today = now_dt.date()
+    sessions = _load_sessions_through(today)
+    if not sessions:
+        raise ValueError(f"官方交易日历在 {today.isoformat()} 之前没有有效交易日")
+
+    is_trading_day = sessions[-1] == today
+    before_ready_cutoff = (now_dt.hour, now_dt.minute) < (ready_hour, ready_minute)
+
+    if is_trading_day and before_ready_cutoff:
+        if len(sessions) >= 2:
+            clock_session = sessions[-2]
+            adjusted = True
+            reason = (
+                f"当前为交易日 {today.isoformat()} {now_dt.strftime('%H:%M')}，"
+                f"早于 BaoStock 盘后缓冲门槛 {ready_hour:02d}:{ready_minute:02d}，"
+                f"默认回落至上一交易日 {clock_session.isoformat()}。"
+            )
+        else:
+            clock_session = sessions[-1]
+            adjusted = False
+            reason = f"当前日历仅含单日 {clock_session.isoformat()}。"
+    elif is_trading_day:
+        clock_session = today
+        adjusted = False
+        reason = (
+            f"当前为交易日 {today.isoformat()} {now_dt.strftime('%H:%M')}，"
+            f"已过 {ready_hour:02d}:{ready_minute:02d} 缓冲门槛。"
+        )
+    else:
+        clock_session = sessions[-1]
+        adjusted = True
+        reason = (
+            f"今日 {today.isoformat()} 为非交易日（休市），"
+            f"自动回落至最近官方交易日 {clock_session.isoformat()}。"
+        )
+
+    return {
+        "today": today,
+        "now_shanghai": now_dt,
+        "is_trading_day": is_trading_day,
+        "before_ready_cutoff": before_ready_cutoff,
+        "clock_session": clock_session,
+        "calendar_latest_session": sessions[-1],
+        "intraday_cutoff_adjusted": adjusted,
+        "reason": reason,
+        "sessions_through_today": sessions,
+    }
+
+
+def resolve_qfq_observation_session(
+    *,
+    now_shanghai: datetime | None = None,
+    ready_hour: int = BAOSTOCK_READY_HOUR,
+    ready_minute: int = BAOSTOCK_READY_MINUTE,
+) -> date:
+    """返回前复权（QFQ2）本地缓存应锚定的观察交易日（18:30 为界）。
+
+    周五 18:30 后至下周一 18:30 前（含整个周末与节假日）均统一锚定到最近已可用交易日，
+    避免自然日跨 00:00 触发无效的 QFQ2 缓存失效。
+    """
+    info = resolve_clock_latest_session(
+        now_shanghai=now_shanghai,
+        ready_hour=ready_hour,
+        ready_minute=ready_minute,
+    )
+    return info["clock_session"]
+
+
+def _to_baostock_code(symbol: str) -> str:
+    text = str(symbol or "").strip().upper()
+    if "." in text:
+        ex, code = text.split(".", 1)
+        return f"{ex.lower()}.{code}"
+    return text.lower()
+
+
+def _default_baostock_symbol_probe(
+    symbol: str,
+    *,
+    start_date: date,
+    end_date: date,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    """用单次 BaoStock 会话轻量查询代表股的双坐标（adjustflag=3/2）最新交易日。"""
+    import baostock as bs
+
+    bs_code = _to_baostock_code(symbol)
+    start_str = start_date.isoformat()
+    end_str = end_date.isoformat()
+    old_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(float(timeout_seconds))
+    buf = io.StringIO()
+    logged_in = False
+    try:
+        with redirect_stdout(buf), redirect_stderr(buf):
+            lg = bs.login()
+        if getattr(lg, "error_code", None) != "0":
+            return {
+                "ok": False,
+                "error_code": str(getattr(lg, "error_code", "LOGIN_FAILED")),
+                "error_message": str(getattr(lg, "error_msg", "BaoStock 登录失败")),
+            }
+        logged_in = True
+
+        coord_max: dict[str, date | None] = {}
+        for coord_key, flag in (("RAW_UNADJUSTED", "3"), ("FORWARD_ADJUSTED", "2")):
+            with redirect_stdout(buf), redirect_stderr(buf):
+                rs = bs.query_history_k_data_plus(
+                    bs_code,
+                    "date,tradestatus",
+                    start_date=start_str,
+                    end_date=end_str,
+                    frequency="d",
+                    adjustflag=flag,
+                )
+            if getattr(rs, "error_code", None) != "0":
+                return {
+                    "ok": False,
+                    "error_code": str(getattr(rs, "error_code", "QUERY_FAILED")),
+                    "error_message": (
+                        f"查询 {symbol} ({coord_key}) 失败："
+                        f"{getattr(rs, 'error_msg', '未知错误')}"
+                    ),
+                }
+            dates_found: list[date] = []
+            while rs.next():
+                row = rs.get_row_data()
+                if not row:
+                    continue
+                raw_d = str(row[0] or "").strip()
+                try:
+                    dates_found.append(date.fromisoformat(raw_d))
+                except ValueError:
+                    continue
+            coord_max[coord_key] = max(dates_found) if dates_found else None
+
+        return {
+            "ok": True,
+            "raw_latest_date": coord_max.get("RAW_UNADJUSTED"),
+            "qfq_latest_date": coord_max.get("FORWARD_ADJUSTED"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error_code": type(exc).__name__,
+            "error_message": str(exc),
+        }
+    finally:
+        if logged_in:
+            try:
+                with redirect_stdout(buf), redirect_stderr(buf):
+                    bs.logout()
+            except Exception:  # noqa: BLE001
+                pass
+        socket.setdefaulttimeout(old_timeout)
+
+
+def probe_baostock_latest_available_session(
+    *,
+    config: Mapping[str, Any] | None = None,
+    probe_symbol: str | None = None,
+    probe_symbol_name: str | None = None,
+    now_shanghai: datetime | None = None,
+    force_refresh: bool = False,
+    cache_ttl_seconds: float = DEFAULT_PROBE_CACHE_TTL_SECONDS,
+    fail_ttl_seconds: float = DEFAULT_PROBE_FAIL_TTL_SECONDS,
+    timeout_seconds: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
+    sdk_probe_fn: Callable[..., Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """探测 BaoStock 上代表股（默认动态解析工商银行）双坐标均已就绪的最新官方交易日。"""
+    clock = resolve_clock_latest_session(now_shanghai=now_shanghai)
+    today: date = clock["today"]
+    valid_sessions_set = set(clock["sessions_through_today"])
+    resolved_sym = (
+        probe_symbol.upper()
+        if isinstance(probe_symbol, str) and probe_symbol.strip()
+        else None
+    )
+    resolved_name = probe_symbol_name or DEFAULT_PROBE_SYMBOL_NAME
+    if resolved_sym is None:
+        resolved_sym, resolved_name = resolve_probe_symbol_from_pg_or_env(config)
+    if resolved_sym is None:
+        return {
+            "status": "NO_PROBE_SYMBOL",
+            "probe_symbol": None,
+            "probe_symbol_name": resolved_name,
+            "probed_session": None,
+            "raw_latest_session": None,
+            "qfq_latest_session": None,
+            "error_code": "PROBE_SYMBOL_UNRESOLVED",
+            "error_message": "尚未初始化主资料表，无法动态解析代表股代码，回退至 18:30 时钟口径。",
+            "probed_at": clock["now_shanghai"].isoformat(),
+            "cached": False,
+        }
+    cache_key = f"{resolved_sym}::{today.isoformat()}"
+    now_mono = time.monotonic()
+
+    if not force_refresh and sdk_probe_fn is None:
+        with _PROBE_CACHE_LOCK:
+            cached = _PROBE_CACHE.get(cache_key)
+            if cached is not None and now_mono < float(cached.get("expires_at", 0.0)):
+                result = dict(cached["payload"])
+                result["cached"] = True
+                return result
+
+    start_date = today - timedelta(days=20)
+    probe_fn = sdk_probe_fn or _default_baostock_symbol_probe
+    raw_res = probe_fn(
+        resolved_sym,
+        start_date=start_date,
+        end_date=today,
+        timeout_seconds=timeout_seconds,
+    )
+    probed_at_iso = clock["now_shanghai"].isoformat()
+
+    if not isinstance(raw_res, Mapping) or not raw_res.get("ok"):
+        err_code = (
+            str(raw_res.get("error_code") or "PROBE_FAILED")
+            if isinstance(raw_res, Mapping)
+            else "PROBE_FAILED"
+        )
+        err_msg = (
+            str(raw_res.get("error_message") or "BaoStock 个股探测失败")
+            if isinstance(raw_res, Mapping)
+            else "BaoStock 个股探测返回异常"
+        )
+        payload = {
+            "status": "FAILED",
+            "probe_symbol": resolved_sym,
+            "probe_symbol_name": resolved_name,
+            "probed_session": None,
+            "raw_latest_session": None,
+            "qfq_latest_session": None,
+            "error_code": err_code,
+            "error_message": err_msg,
+            "probed_at": probed_at_iso,
+            "cached": False,
+        }
+        if sdk_probe_fn is None:
+            with _PROBE_CACHE_LOCK:
+                _PROBE_CACHE[cache_key] = {
+                    "expires_at": now_mono + max(10.0, float(fail_ttl_seconds)),
+                    "payload": dict(payload),
+                }
+        return payload
+
+    raw_d = raw_res.get("raw_latest_date")
+    qfq_d = raw_res.get("qfq_latest_date")
+    if isinstance(raw_d, str):
+        try:
+            raw_d = date.fromisoformat(raw_d)
+        except ValueError:
+            raw_d = None
+    if isinstance(qfq_d, str):
+        try:
+            qfq_d = date.fromisoformat(qfq_d)
+        except ValueError:
+            qfq_d = None
+
+    raw_valid = (
+        raw_d if isinstance(raw_d, date) and raw_d in valid_sessions_set else None
+    )
+    qfq_valid = (
+        qfq_d if isinstance(qfq_d, date) and qfq_d in valid_sessions_set else None
+    )
+    joint_date = (
+        min(raw_valid, qfq_valid)
+        if raw_valid is not None and qfq_valid is not None
+        else None
+    )
+
+    if joint_date is None:
+        payload = {
+            "status": "NO_JOINT_DATA",
+            "probe_symbol": resolved_sym,
+            "probe_symbol_name": resolved_name,
+            "probed_session": None,
+            "raw_latest_session": raw_valid.isoformat() if raw_valid else None,
+            "qfq_latest_session": qfq_valid.isoformat() if qfq_valid else None,
+            "error_code": "PROBE_INCOMPLETE_COORDINATES",
+            "error_message": "代表股近20日内未同时返回有效的未复权与前复权官方交易日。",
+            "probed_at": probed_at_iso,
+            "cached": False,
+        }
+        ttl = max(10.0, float(fail_ttl_seconds))
+    else:
+        payload = {
+            "status": "OK",
+            "probe_symbol": resolved_sym,
+            "probe_symbol_name": resolved_name,
+            "probed_session": joint_date.isoformat(),
+            "raw_latest_session": raw_valid.isoformat() if raw_valid else None,
+            "qfq_latest_session": qfq_valid.isoformat() if qfq_valid else None,
+            "error_code": None,
+            "error_message": None,
+            "probed_at": probed_at_iso,
+            "cached": False,
+        }
+        if clock["is_trading_day"] and joint_date == today:
+            ttl = 8 * 3600.0
+        else:
+            ttl = max(30.0, float(cache_ttl_seconds))
+
+    if sdk_probe_fn is None:
+        with _PROBE_CACHE_LOCK:
+            if len(_PROBE_CACHE) > 16:
+                _PROBE_CACHE.clear()
+            _PROBE_CACHE[cache_key] = {
+                "expires_at": now_mono + ttl,
+                "payload": dict(payload),
+            }
+    return payload
+
+
+def get_cached_probe_session(
+    *,
+    config: Mapping[str, Any] | None = None,
+    probe_symbol: str | None = None,
+    now_shanghai: datetime | None = None,
+) -> date | None:
+    """只读读取当前进程内尚未过期的探测结果（零网络 I/O）。"""
+    now_dt = now_shanghai or current_shanghai_datetime()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=SHANGHAI_TZ)
+    else:
+        now_dt = now_dt.astimezone(SHANGHAI_TZ)
+    resolved_sym = (
+        probe_symbol.upper()
+        if isinstance(probe_symbol, str) and probe_symbol.strip()
+        else None
+    )
+    if resolved_sym is None:
+        with _RESOLVED_PROBE_SYMBOL_LOCK:
+            if _RESOLVED_PROBE_SYMBOL_CACHE is not None:
+                resolved_sym = _RESOLVED_PROBE_SYMBOL_CACHE[0]
+    if resolved_sym is None:
+        return None
+    cache_key = f"{resolved_sym}::{now_dt.date().isoformat()}"
+    now_mono = time.monotonic()
+    with _PROBE_CACHE_LOCK:
+        cached = _PROBE_CACHE.get(cache_key)
+        if cached is None or now_mono >= float(cached.get("expires_at", 0.0)):
+            return None
+        probed_str = cached.get("payload", {}).get("probed_session")
+        if isinstance(probed_str, str):
+            try:
+                return date.fromisoformat(probed_str)
+            except ValueError:
+                return None
+    return None
+
+
+def resolve_effective_daily_session(
+    *,
+    config: Mapping[str, Any] | None = None,
+    pinned_cutoff: date | None = None,
+    enable_probe: bool = True,
+    force_probe: bool = False,
+    probe_symbol: str | None = None,
+    now_shanghai: datetime | None = None,
+    sdk_probe_fn: Callable[..., Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """综合显式锁定日、18:30 时钟门槛与 BaoStock 个股探测，返回最终有效交易日及完整溯源。"""
+    if pinned_cutoff is not None:
+        return {
+            "cutoff_mode": "PINNED",
+            "effective_session": pinned_cutoff,
+            "effective_session_iso": pinned_cutoff.isoformat(),
+            "clock_session_iso": pinned_cutoff.isoformat(),
+            "probe_session_iso": None,
+            "resolution_source": "PINNED_CUTOFF",
+            "ready_time_threshold": BAOSTOCK_READY_TIME_TEXT,
+            "intraday_cutoff_adjusted": False,
+            "probe": None,
+            "reason": f"服务以显式锁定截止日 {pinned_cutoff.isoformat()} 运行（历史回放/冻结模式）。",
+        }
+
+    clock = resolve_clock_latest_session(now_shanghai=now_shanghai)
+    clock_session: date = clock["clock_session"]
+
+    if not enable_probe:
+        cached_probed = get_cached_probe_session(
+            config=config, probe_symbol=probe_symbol, now_shanghai=now_shanghai
+        )
+        if cached_probed is not None:
+            effective = cached_probed
+            source = "BAOSTOCK_PROBE_CACHED"
+            reason = (
+                f"复用代表股最近探测结果，"
+                f"BaoStock 双坐标最新可用交易日为 {effective.isoformat()}。"
+            )
+        else:
+            effective = clock_session
+            source = "CLOCK_1830"
+            reason = clock["reason"]
+        return {
+            "cutoff_mode": "DYNAMIC",
+            "effective_session": effective,
+            "effective_session_iso": effective.isoformat(),
+            "clock_session_iso": clock_session.isoformat(),
+            "probe_session_iso": cached_probed.isoformat() if cached_probed else None,
+            "resolution_source": source,
+            "ready_time_threshold": BAOSTOCK_READY_TIME_TEXT,
+            "intraday_cutoff_adjusted": effective < clock["calendar_latest_session"],
+            "probe": None,
+            "reason": reason,
+        }
+
+    probe_info = probe_baostock_latest_available_session(
+        config=config,
+        probe_symbol=probe_symbol,
+        now_shanghai=now_shanghai,
+        force_refresh=force_probe,
+        sdk_probe_fn=sdk_probe_fn,
+    )
+    probed_str = probe_info.get("probed_session")
+    probed_date = (
+        date.fromisoformat(probed_str)
+        if isinstance(probed_str, str) and probe_info.get("status") == "OK"
+        else None
+    )
+    sym_label = probe_info.get("probe_symbol") or "代表股"
+
+    if probed_date is not None:
+        effective = probed_date
+        source = "BAOSTOCK_PROBE"
+        name = probe_info.get("probe_symbol_name") or sym_label
+        if clock["is_trading_day"] and probed_date < clock["today"]:
+            extra = (
+                f"（今日 {clock['today'].isoformat()} 盘后双坐标尚未在 BaoStock 入库齐备，"
+                f"自动等待而不空跑）"
+            )
+        elif (
+            clock["is_trading_day"]
+            and probed_date == clock["today"]
+            and clock["before_ready_cutoff"]
+        ):
+            extra = f"（提前于 {BAOSTOCK_READY_TIME_TEXT} 实测双坐标均已就绪）"
+        else:
+            extra = ""
+        reason = (
+            f"通过代表股 {name}({sym_label}) 实测 BaoStock 未复权/前复权双坐标，"
+            f"最新可用交易日为 {effective.isoformat()}{extra}。"
+        )
+    else:
+        effective = clock_session
+        source = "CLOCK_1830_FALLBACK"
+        err_msg = probe_info.get("error_message") or "探测未返回有效日期"
+        reason = (
+            f"代表股 {sym_label} 探测失败（{err_msg}），"
+            f"已安全回退至 {BAOSTOCK_READY_TIME_TEXT} 时钟口径：{effective.isoformat()}。"
+        )
+
+    return {
+        "cutoff_mode": "DYNAMIC",
+        "effective_session": effective,
+        "effective_session_iso": effective.isoformat(),
+        "clock_session_iso": clock_session.isoformat(),
+        "probe_session_iso": probed_date.isoformat() if probed_date else None,
+        "resolution_source": source,
+        "ready_time_threshold": BAOSTOCK_READY_TIME_TEXT,
+        "intraday_cutoff_adjusted": effective < clock["calendar_latest_session"],
+        "probe": probe_info,
+        "reason": reason,
+    }

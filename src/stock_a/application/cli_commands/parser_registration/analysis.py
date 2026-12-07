@@ -143,8 +143,9 @@ def register_commands(commands):
     )
     product_serve.add_argument(
         "--research-cutoff",
-        required=True,
-        help="显式冻结研究截止日；之后的页面查询在访问PG前拒绝",
+        required=False,
+        default=None,
+        help="可选历史回放/冻结截止日YYYY-MM-DD；不传时按北京时间18:30门槛与BaoStock个股探测动态解析最新可用交易日",
     )
     product_serve.add_argument(
         "--authorize-data-jobs",

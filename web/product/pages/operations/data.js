@@ -68,3 +68,17 @@ export async function fetchSourceCacheStatus({ signal = null } = {}) {
     signal,
   });
 }
+
+export async function triggerJobRetryNow({ signal = null } = {}) {
+  return requestWrite("/api/product/data-jobs/retry-now", {
+    body: {},
+    signal,
+  });
+}
+
+export async function cancelWaitingJobRetry({ signal = null } = {}) {
+  return requestWrite("/api/product/data-jobs/cancel-retry", {
+    body: {},
+    signal,
+  });
+}

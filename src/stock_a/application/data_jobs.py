@@ -1359,6 +1359,7 @@ def _request_fields(body: Any) -> dict[str, Any]:
         "reset_preview_fingerprint",
         "sector_snapshot_ids_by_session",
         "include_downstream",
+        "force_probe",
     }
     if set(body) - allowed:
         raise DataJobError("DATA_JOB_INPUT_INVALID", "任务参数包含未登记字段。")
@@ -5103,11 +5104,11 @@ class DataJobCoordinator:
         self,
         *,
         config: Mapping[str, Any],
-        research_cutoff: date,
+        research_cutoff: date | None = None,
         execution_authorized: bool = False,
     ) -> None:
         self.config = config
-        self.research_cutoff = research_cutoff
+        self._pinned_research_cutoff: date | None = research_cutoff
         self.execution_authorized = execution_authorized is True
         self._lock = threading.Lock()
         self._live_progress_lock = threading.Lock()
@@ -5115,7 +5116,26 @@ class DataJobCoordinator:
         self._job_trackers: dict[str, Any] = {}
         self._finished_cache_stats: dict[str, dict[str, Any]] = {}
         self._thread: threading.Thread | None = None
+        self._retry_wake_event = threading.Event()
+        self._retry_cancel_requested = False
+        self._retry_delay_schedule_seconds: tuple[float, ...] = (900.0, 1800.0, 1800.0)
         self.startup_recovery = data_job_pg.recover_interrupted_jobs(config)
+
+    @property
+    def research_cutoff(self) -> date:
+        if getattr(self, "_pinned_research_cutoff", None) is not None:
+            return self._pinned_research_cutoff  # type: ignore[return-value]
+        from stock_a.application.trading_day_resolver import (
+            resolve_effective_daily_session,
+        )
+
+        return resolve_effective_daily_session(pinned_cutoff=None, enable_probe=False)[
+            "effective_session"
+        ]
+
+    @research_cutoff.setter
+    def research_cutoff(self, value: date | None) -> None:
+        self._pinned_research_cutoff = value
 
     def _safe_quota_status(self) -> dict[str, Any] | None:
         try:
@@ -5231,13 +5251,70 @@ class DataJobCoordinator:
             return {"phase": "FINISHED", "source_cache_stats": dict(finished_stats)}
         return None
 
-    def _effective_daily_cutoff(self) -> date:
-        """自动日更有效截止日：若 research_cutoff 覆盖上海当日且早于收盘（15:30），退回前一日。"""
+    def _resolve_daily_cutoff_info(
+        self,
+        *,
+        enable_probe: bool = False,
+        force_probe: bool = False,
+    ) -> dict[str, Any]:
+        """解析自动日更有效截止日：
+        - 常驻动态模式（未锁定 research_cutoff）：结合北京时间 18:30 门槛与代表股双坐标探测；
+        - 显式锁定模式：若锁定日覆盖上海当日且早于 18:30，退回前一个交易日。
+        """
+        from stock_a.application.trading_day_resolver import (
+            BAOSTOCK_READY_HOUR,
+            BAOSTOCK_READY_MINUTE,
+            BAOSTOCK_READY_TIME_TEXT,
+            resolve_effective_daily_session,
+        )
+
+        pinned = getattr(self, "_pinned_research_cutoff", None)
+        if pinned is None:
+            return resolve_effective_daily_session(
+                config=self.config,
+                pinned_cutoff=None,
+                enable_probe=enable_probe,
+                force_probe=force_probe,
+            )
         now_sh = _current_shanghai_datetime()
         today_sh = now_sh.date()
-        if self.research_cutoff >= today_sh and (now_sh.hour, now_sh.minute) < (15, 30):
-            return min(self.research_cutoff, today_sh - timedelta(days=1))
-        return self.research_cutoff
+        effective = pinned
+        adjusted = False
+        reason = f"服务以显式锁定截止日 {pinned.isoformat()} 运行。"
+        if pinned >= today_sh and (now_sh.hour, now_sh.minute) < (
+            BAOSTOCK_READY_HOUR,
+            BAOSTOCK_READY_MINUTE,
+        ):
+            effective = min(pinned, today_sh - timedelta(days=1))
+            adjusted = effective < pinned
+            reason = (
+                f"当前早于 BaoStock 盘后缓冲门槛 {BAOSTOCK_READY_TIME_TEXT}，"
+                f"目标日已自动对齐至 {effective.isoformat()}。"
+            )
+        return {
+            "cutoff_mode": "PINNED",
+            "effective_session": effective,
+            "effective_session_iso": effective.isoformat(),
+            "clock_session_iso": effective.isoformat(),
+            "probe_session_iso": None,
+            "resolution_source": "PINNED_CUTOFF",
+            "ready_time_threshold": BAOSTOCK_READY_TIME_TEXT,
+            "intraday_cutoff_adjusted": adjusted,
+            "probe": None,
+            "reason": reason,
+        }
+
+    def _effective_daily_cutoff(
+        self,
+        *,
+        enable_probe: bool = False,
+        force_probe: bool = False,
+    ) -> date:
+        """自动日更有效截止日。"""
+        info = self._resolve_daily_cutoff_info(
+            enable_probe=enable_probe, force_probe=force_probe
+        )
+        return info["effective_session"]
 
     def _coverage(self, *, cutoff: date | None = None) -> dict[str, Any]:
         return data_job_pg.read_raw_coverage(
@@ -6165,12 +6242,17 @@ class DataJobCoordinator:
         }
 
     def clear_capabilities_cache(self) -> None:
-        """显式清除 DataJobCoordinator 进程级 capabilities 缓存。"""
+        """显式清除 DataJobCoordinator 进程级 capabilities 与 plan 缓存。"""
         lock = getattr(self, "_capabilities_lock", None)
         cache = getattr(self, "_capabilities_cache", None)
         if lock is not None and cache is not None:
             with lock:
                 cache.clear()
+        plan_lock = getattr(self, "_plan_cache_lock", None)
+        plan_cache = getattr(self, "_plan_cache", None)
+        if plan_lock is not None and plan_cache is not None:
+            with plan_lock:
+                plan_cache.clear()
 
     def _clear_all_process_caches(self) -> None:
         """在任务启动、清理、重置与结束边界清除全部相关进程级读缓存。"""
@@ -6408,6 +6490,16 @@ class DataJobCoordinator:
             "running_job": running_job,
             "source_cache": self.read_source_cache_settings(),
             "baostock_quota": self._safe_quota_status(),
+            "cutoff_mode": (
+                "PINNED"
+                if getattr(self, "_pinned_research_cutoff", None) is not None
+                else "DYNAMIC"
+            ),
+            "daily_cutoff_resolution": {
+                k: v
+                for k, v in self._resolve_daily_cutoff_info(enable_probe=False).items()
+                if k != "effective_session"
+            },
             "latest_job": recent_all[0] if recent_all else None,
             "latest_initialize_job": recent_init[0] if recent_init else None,
             "latest_daily_job": recent_daily[0] if recent_daily else None,
@@ -6419,16 +6511,63 @@ class DataJobCoordinator:
         }
 
     def plan(self, body: Any) -> dict[str, Any]:
+        import copy as _plan_copy
+
+        force_probe = isinstance(body, Mapping) and body.get("force_probe") is True
+        cacheable = isinstance(body, Mapping) and not force_probe
+        body_key: str | None = None
+        if cacheable:
+            try:
+                body_key = json.dumps(dict(body), sort_keys=True, ensure_ascii=False)
+            except (TypeError, ValueError):
+                cacheable = False
+        if not cacheable or body_key is None:
+            with data_job_pg.readonly_watermark_cache():
+                return self._plan_impl(body)
+        if not hasattr(self, "_plan_cache_lock"):
+            self._plan_cache_lock = threading.Lock()
+            self._plan_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        try:
+            fp = (self._capabilities_cache_fingerprint(), body_key)
+        except Exception:  # noqa: BLE001
+            with data_job_pg.readonly_watermark_cache():
+                return self._plan_impl(body)
+        with self._plan_cache_lock:
+            cached = self._plan_cache.get(fp)
+            if cached is not None:
+                return _plan_copy.deepcopy(cached)
         with data_job_pg.readonly_watermark_cache():
-            return self._plan_impl(body)
+            result = self._plan_impl(body)
+        with self._plan_cache_lock:
+            if len(self._plan_cache) >= 8:
+                self._plan_cache.clear()
+            self._plan_cache[fp] = _plan_copy.deepcopy(result)
+        return result
 
     def _plan_impl(self, body: Any) -> dict[str, Any]:
         request = _request_fields(body)
         is_auto_daily = bool(
             request.get("simplified_daily") and request["target_session"] is None
         )
+        force_probe = bool(
+            isinstance(body, Mapping) and body.get("force_probe") is True
+        )
+        daily_cutoff_info = (
+            self._resolve_daily_cutoff_info(
+                enable_probe=bool(
+                    is_auto_daily
+                    and getattr(self, "_pinned_research_cutoff", None) is None
+                    and self.execution_authorized
+                ),
+                force_probe=force_probe,
+            )
+            if is_auto_daily
+            else self._resolve_daily_cutoff_info(enable_probe=False)
+        )
         plan_cutoff = (
-            self._effective_daily_cutoff() if is_auto_daily else self.research_cutoff
+            daily_cutoff_info["effective_session"]
+            if is_auto_daily
+            else self.research_cutoff
         )
         coverage = self._coverage(cutoff=plan_cutoff)
         reset_preflight_required = (
@@ -6507,9 +6646,14 @@ class DataJobCoordinator:
             auto_daily_scope=auto_daily_scope,
         )
         _restore_persisted_dynamic_historical_r03_snapshot_bindings(self.config, plan)
-        if plan_cutoff < self.research_cutoff:
+        if plan_cutoff < self.research_cutoff or daily_cutoff_info.get(
+            "intraday_cutoff_adjusted"
+        ):
             plan["intraday_cutoff_adjusted"] = True
             plan["configured_research_cutoff"] = self.research_cutoff.isoformat()
+        plan["daily_cutoff_resolution"] = {
+            k: v for k, v in daily_cutoff_info.items() if k != "effective_session"
+        }
         if plan.get("status") in {"NOT_INITIALIZED", "NO_CHANGE"} and request.get(
             "simplified_daily"
         ):
@@ -8846,6 +8990,127 @@ class DataJobCoordinator:
             "reused": result.get("reused", False),
         }
 
+    def trigger_retry_now(self) -> dict[str, Any]:
+        """立即唤醒处于 WAITING_RETRY 状态的后台任务，不等倒计时结束直接断点续跑。"""
+        self._retry_cancel_requested = False
+        self._retry_wake_event.set()
+        return {"ok": True, "action": "RETRY_NOW", "message": "已触发立即断点续跑。"}
+
+    def cancel_waiting_retry(self) -> dict[str, Any]:
+        """取消处于 WAITING_RETRY 状态的延时等待并结束当前任务。"""
+        self._retry_cancel_requested = True
+        self._retry_wake_event.set()
+        return {
+            "ok": True,
+            "action": "CANCEL_RETRY",
+            "message": "已请求取消等待自动续跑。",
+        }
+
+    @staticmethod
+    def _classify_baostock_retry_error(
+        error_code: str, error_message: str
+    ) -> tuple[str, str]:
+        """分类任务异常：BLACKLIST_STOP（风控长停）、TRANSIENT_RETRY（可延时续跑）、FATAL（立即失败）。"""
+        code_u = str(error_code or "").upper()
+        msg_l = str(error_message or "").lower()
+        if "10001011" in msg_l or "10001011" in code_u or "黑名单" in error_message:
+            return (
+                "BLACKLIST_STOP",
+                "BaoStock 触发风控黑名单限制（10001011），已立即长停保护；请勿短时间重复请求，建议间隔数小时或次日再试。",
+            )
+        if code_u.startswith(("BLOCKED_", "NOT_AUTHORIZED", "DATA_JOB_")):
+            return ("FATAL", error_message)
+        transient_codes = (
+            "BAOSTOCK_NETWORK",
+            "BAOSTOCK_TIMEOUT",
+            "BAOSTOCK_QUERY",
+            "BAOSTOCK_LOGIN",
+            "BAOSTOCK_SOURCE_UNAVAILABLE",
+            "BAOSTOCK_RATE_LIMIT",
+            "TIMEOUTERROR",
+            "CONNECTIONERROR",
+            "BROKENPIPEERROR",
+            "CONNECTIONRESETERROR",
+            "OSERROR",
+        )
+        transient_keywords = (
+            "timed out",
+            "timeout",
+            "连接超时",
+            "网络",
+            "socket",
+            "10002007",
+            "服务器",
+            "baostock",
+            "接收数据异常",
+            "connection reset",
+            "temporarily unavailable",
+        )
+        if any(code_u.startswith(p) for p in transient_codes) or any(
+            kw in msg_l for kw in transient_keywords
+        ):
+            return ("TRANSIENT_RETRY", error_message)
+        return ("FATAL", error_message)
+
+    def _sync_plan_with_persisted_progress(
+        self, job_id: UUID, plan: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """断点续跑前将 PG 已核验落盘的完成单元同步回内存 plan，避免重跑已完成阶段。"""
+        resumed = data_job_pg.read_job(self.config, job_id=job_id)
+        closed_statuses = {
+            "COMPLETED",
+            "ALREADY_COMPLETE",
+            "NO_CHANGE",
+            "CLEARED",
+            "NOT_DUE",
+            "SKIPPED_BY_USER",
+            "SKIPPED_NOT_IMPLEMENTED",
+        }
+        persisted_progress = (
+            resumed.get("progress", ()) if isinstance(resumed, Mapping) else ()
+        )
+        persisted_closed_map: dict[tuple[str, date, str], str] = {}
+        for p_unit in persisted_progress:
+            if not isinstance(p_unit, Mapping):
+                continue
+            p_status = p_unit.get("status")
+            if p_status in closed_statuses and (
+                p_status in {"NOT_DUE", "SKIPPED_BY_USER", "SKIPPED_NOT_IMPLEMENTED"}
+                or p_unit.get("verified_at") is not None
+            ):
+                p_sess = p_unit.get("target_session")
+                if isinstance(p_sess, str):
+                    p_sess = date.fromisoformat(p_sess)
+                if isinstance(p_sess, date):
+                    persisted_closed_map[
+                        (
+                            str(p_unit.get("stage_code") or ""),
+                            p_sess,
+                            str(p_unit.get("business_table") or ""),
+                        )
+                    ] = str(p_status)
+        if not persisted_closed_map:
+            return dict(plan)
+        synced_units = []
+        for unit in plan.get("stage_units", ()):
+            if isinstance(unit, Mapping):
+                u_sess = unit.get("target_session")
+                if isinstance(u_sess, str):
+                    u_sess = date.fromisoformat(u_sess)
+                u_key = (
+                    str(unit.get("stage_code") or ""),
+                    u_sess,
+                    str(unit.get("business_table") or ""),
+                )
+                closed_st = persisted_closed_map.get(u_key)
+                if closed_st is not None and unit.get("status") == "NOT_STARTED":
+                    updated_unit = dict(unit)
+                    updated_unit["status"] = closed_st
+                    synced_units.append(updated_unit)
+                    continue
+            synced_units.append(unit)
+        return {**plan, "stage_units": synced_units}
+
     def _execute_job(self, job_id: UUID, plan: Mapping[str, Any]) -> None:
         from stock_a.sources import local_cache
 
@@ -8860,160 +9125,250 @@ class DataJobCoordinator:
         tracker.inc("pg_reused_units", pg_reused)
         with self._live_progress_lock:
             self._job_trackers[str(job_id)] = tracker
+        self._retry_cancel_requested = False
+        self._retry_wake_event.clear()
+        retry_schedule = tuple(
+            getattr(self, "_retry_delay_schedule_seconds", (900.0, 1800.0, 1800.0))
+        )
+        retry_attempt = 0
+        current_plan = dict(plan)
         try:
             with local_cache.bind_source_cache_tracker(tracker):
-                execution_plan = dict(plan)
-                execution_plan["_live_progress_callback"] = lambda patch: (
-                    self._set_live_progress(job_id, patch)
-                )
-                self._set_live_progress(
-                    job_id,
-                    {
-                        "stage_code": "INITIALIZING",
-                        "stage_label": "正在准备执行任务",
-                        "phase": "STARTING",
-                    },
-                )
-                if (
-                    plan.get("mode") == "INITIALIZE"
-                    and plan.get("initialization_mode") == "RESET_ALL_BUSINESS_FACTS"
-                ):
-                    progress_job = data_job_pg.read_job(self.config, job_id=job_id)
-                    reset_progress = [
-                        item
-                        for item in (progress_job or {}).get("progress", ())
-                        if item.get("stage_code") == "BUSINESS_RESET"
-                    ]
-                    reset_already_completed = bool(reset_progress) and all(
-                        item.get("status") == "CLEARED" for item in reset_progress
+                while True:
+                    execution_plan = dict(current_plan)
+                    execution_plan["_live_progress_callback"] = lambda patch: (
+                        self._set_live_progress(job_id, patch)
                     )
-                    expected_input_fingerprint = (
-                        None
-                        if reset_already_completed
-                        else data_job_pg.read_reset_preflight_fingerprint(
-                            self.config, job_id=job_id
-                        )
+                    self._set_live_progress(
+                        job_id,
+                        {
+                            "stage_code": "INITIALIZING",
+                            "stage_label": (
+                                f"正在断点续跑（第 {retry_attempt} 次自动重试）"
+                                if retry_attempt > 0
+                                else "正在准备执行任务"
+                            ),
+                            "phase": "STARTING",
+                            "retry_state": None,
+                        },
                     )
-                    prepared = _prepare_reset_source_inputs(
-                        self.config,
-                        plan,
-                        job_id=job_id,
-                        expected_preflight_fingerprint=expected_input_fingerprint,
-                        reset_already_completed=reset_already_completed,
-                        live_progress_callback=execution_plan[
-                            "_live_progress_callback"
-                        ],
-                    )
-                    prepared_reset_inputs = prepared
-                    if not reset_already_completed:
-                        data_job_pg.bind_reset_preflight_fingerprint(
-                            self.config,
-                            job_id=job_id,
-                            fingerprint=prepared["preflight_fingerprint"],
-                        )
-                    execution_plan["_prepared_baostock_reset_inputs"] = (
-                        prepared_reset_inputs
-                    )
-                    execution_plan["_prepared_sector_snapshots"] = prepared[
-                        "sector_snapshots"
-                    ]
-                    if not reset_already_completed:
-                        reset_units = [
-                            unit
-                            for unit in plan.get("stage_units", ())
-                            if unit.get("stage_code") == "BUSINESS_RESET"
-                        ]
-                        begin_callback = self._begin_units
-                        begin_callback(job_id=job_id, units=reset_units)
-                        preview = plan.get("reset_preview")
-                        if not isinstance(preview, Mapping):
-                            raise DataJobError(
-                                "RESET_PREVIEW_REQUIRED",
-                                "清理前缺少完整业务事实影响预览。",
-                                status=409,
+                    try:
+                        if (
+                            current_plan.get("mode") == "INITIALIZE"
+                            and current_plan.get("initialization_mode")
+                            == "RESET_ALL_BUSINESS_FACTS"
+                        ):
+                            progress_job = data_job_pg.read_job(
+                                self.config, job_id=job_id
                             )
-                        self._set_live_progress(
-                            job_id,
-                            {
-                                "stage_code": "BUSINESS_RESET",
-                                "stage_label": f"正在事务清理业务事实表（共 {len(preview.get('affected_tables', ()))} 张）",
-                                "phase": "PERSISTING",
-                            },
-                        )
-                        expected_counts = {
-                            str(item["table"]): int(item["row_count"])
-                            for item in preview.get("affected_tables", ())
-                        }
-                        reset_result = business_reset_pg.clear_business_facts(
-                            self.config,
-                            job_id=job_id,
-                            expected_preview_fingerprint=str(
-                                preview.get("reset_preview_fingerprint") or ""
-                            ),
-                            expected_table_counts=expected_counts,
-                            target_sessions=tuple(preview.get("target_sessions", ())),
-                            source_modules=tuple(preview.get("source_modules", ())),
-                            history_session_count=int(
-                                preview.get("history_session_count") or 0
-                            ),
-                            module_output_session_counts=preview.get(
-                                "module_output_session_counts", {}
-                            ),
-                        )
-                        deleted_rows = reset_result.get("deleted_rows_by_table", {})
-                        for unit in reset_units:
-                            data_job_pg.mark_business_reset_progress(
+                            reset_progress = [
+                                item
+                                for item in (progress_job or {}).get("progress", ())
+                                if item.get("stage_code") == "BUSINESS_RESET"
+                            ]
+                            reset_already_completed = bool(reset_progress) and all(
+                                item.get("status") == "CLEARED"
+                                for item in reset_progress
+                            )
+                            expected_input_fingerprint = (
+                                None
+                                if reset_already_completed
+                                else data_job_pg.read_reset_preflight_fingerprint(
+                                    self.config, job_id=job_id
+                                )
+                            )
+                            prepared = _prepare_reset_source_inputs(
                                 self.config,
+                                current_plan,
                                 job_id=job_id,
-                                target_session=unit["target_session"],
-                                business_table=unit["business_table"],
-                                deleted_rows=int(
-                                    deleted_rows.get(unit["business_table"], 0)
-                                ),
+                                expected_preflight_fingerprint=expected_input_fingerprint,
+                                reset_already_completed=reset_already_completed,
+                                live_progress_callback=execution_plan[
+                                    "_live_progress_callback"
+                                ],
                             )
-                if plan.get("operation") in _CLEANUP_OPERATIONS:
-                    _execute_derived_cleanup(
-                        config=self.config,
-                        job_id=job_id,
-                        plan=plan,
-                        begin_callback=self._begin_units,
-                    )
-                    self._clear_all_process_caches()
-                    if plan.get("operation") == "CLEAR_DERIVED":
+                            prepared_reset_inputs = prepared
+                            if not reset_already_completed:
+                                data_job_pg.bind_reset_preflight_fingerprint(
+                                    self.config,
+                                    job_id=job_id,
+                                    fingerprint=prepared["preflight_fingerprint"],
+                                )
+                            execution_plan["_prepared_baostock_reset_inputs"] = (
+                                prepared_reset_inputs
+                            )
+                            execution_plan["_prepared_sector_snapshots"] = prepared[
+                                "sector_snapshots"
+                            ]
+                            if not reset_already_completed:
+                                reset_units = [
+                                    unit
+                                    for unit in current_plan.get("stage_units", ())
+                                    if unit.get("stage_code") == "BUSINESS_RESET"
+                                ]
+                                begin_callback = self._begin_units
+                                begin_callback(job_id=job_id, units=reset_units)
+                                preview = current_plan.get("reset_preview")
+                                if not isinstance(preview, Mapping):
+                                    raise DataJobError(
+                                        "RESET_PREVIEW_REQUIRED",
+                                        "清理前缺少完整业务事实影响预览。",
+                                        status=409,
+                                    )
+                                self._set_live_progress(
+                                    job_id,
+                                    {
+                                        "stage_code": "BUSINESS_RESET",
+                                        "stage_label": f"正在事务清理业务事实表（共 {len(preview.get('affected_tables', ()))} 张）",
+                                        "phase": "PERSISTING",
+                                    },
+                                )
+                                expected_counts = {
+                                    str(item["table"]): int(item["row_count"])
+                                    for item in preview.get("affected_tables", ())
+                                }
+                                reset_result = business_reset_pg.clear_business_facts(
+                                    self.config,
+                                    job_id=job_id,
+                                    expected_preview_fingerprint=str(
+                                        preview.get("reset_preview_fingerprint") or ""
+                                    ),
+                                    expected_table_counts=expected_counts,
+                                    target_sessions=tuple(
+                                        preview.get("target_sessions", ())
+                                    ),
+                                    source_modules=tuple(
+                                        preview.get("source_modules", ())
+                                    ),
+                                    history_session_count=int(
+                                        preview.get("history_session_count") or 0
+                                    ),
+                                    module_output_session_counts=preview.get(
+                                        "module_output_session_counts", {}
+                                    ),
+                                )
+                                deleted_rows = reset_result.get(
+                                    "deleted_rows_by_table", {}
+                                )
+                                for unit in reset_units:
+                                    data_job_pg.mark_business_reset_progress(
+                                        self.config,
+                                        job_id=job_id,
+                                        target_session=unit["target_session"],
+                                        business_table=unit["business_table"],
+                                        deleted_rows=int(
+                                            deleted_rows.get(unit["business_table"], 0)
+                                        ),
+                                    )
+                        if current_plan.get("operation") in _CLEANUP_OPERATIONS:
+                            _execute_derived_cleanup(
+                                config=self.config,
+                                job_id=job_id,
+                                plan=current_plan,
+                                begin_callback=self._begin_units,
+                            )
+                            self._clear_all_process_caches()
+                            if current_plan.get("operation") == "CLEAR_DERIVED":
+                                data_job_pg.finish_job(self.config, job_id=job_id)
+                                return
+                        effective_plan_cutoff = (
+                            date.fromisoformat(str(execution_plan["research_cutoff"]))
+                            if isinstance(execution_plan.get("research_cutoff"), str)
+                            and execution_plan.get("research_cutoff")
+                            else self.research_cutoff
+                        )
+                        _execute_shared_production_chain(
+                            config=self.config,
+                            job_id=job_id,
+                            plan=execution_plan,
+                            progress_callback=lambda **kwargs: (
+                                self._record_verified_unit(
+                                    research_cutoff=effective_plan_cutoff,
+                                    **kwargs,
+                                )
+                            ),
+                            begin_callback=self._begin_units,
+                        )
                         data_job_pg.finish_job(self.config, job_id=job_id)
                         return
-                effective_plan_cutoff = (
-                    date.fromisoformat(str(execution_plan["research_cutoff"]))
-                    if isinstance(execution_plan.get("research_cutoff"), str)
-                    and execution_plan.get("research_cutoff")
-                    else self.research_cutoff
-                )
-                _execute_shared_production_chain(
-                    config=self.config,
-                    job_id=job_id,
-                    plan=execution_plan,
-                    progress_callback=lambda **kwargs: self._record_verified_unit(
-                        research_cutoff=effective_plan_cutoff,
-                        **kwargs,
-                    ),
-                    begin_callback=self._begin_units,
-                )
-                data_job_pg.finish_job(self.config, job_id=job_id)
-        except Exception as error:  # noqa: BLE001 - 后台任务必须把任意阶段异常持久化为失败状态。
-            error_code = getattr(error, "code", type(error).__name__)
-            error_message = str(error)[:1000]
-            status = (
-                "BLOCKED"
-                if str(error_code).startswith(("BLOCKED_", "NOT_AUTHORIZED"))
-                else "FAILED"
-            )
-            data_job_pg.fail_job(
-                self.config,
-                job_id=job_id,
-                status=status,
-                error_code=error_code,
-                error_message=error_message,
-            )
+                    except Exception as error:  # noqa: BLE001
+                        error_code = str(getattr(error, "code", type(error).__name__))
+                        error_message = str(error)[:1000]
+                        err_kind, friendly_msg = self._classify_baostock_retry_error(
+                            error_code, error_message
+                        )
+                        if err_kind == "BLACKLIST_STOP":
+                            data_job_pg.fail_job(
+                                self.config,
+                                job_id=job_id,
+                                status="FAILED",
+                                error_code="BAOSTOCK_IP_BLACKLIST_10001011",
+                                error_message=friendly_msg,
+                            )
+                            return
+                        if err_kind == "TRANSIENT_RETRY" and retry_attempt < len(
+                            retry_schedule
+                        ):
+                            delay_s = float(retry_schedule[retry_attempt])
+                            retry_attempt += 1
+                            next_at = (
+                                _current_shanghai_datetime()
+                                + timedelta(seconds=delay_s)
+                            ).isoformat()
+                            self._retry_wake_event.clear()
+                            self._set_live_progress(
+                                job_id,
+                                {
+                                    "stage_code": "WAITING_RETRY",
+                                    "stage_label": (
+                                        f"外部来源异常，等待自动断点续跑（第 {retry_attempt}/{len(retry_schedule)} 次）"
+                                    ),
+                                    "phase": "WAITING_RETRY",
+                                    "detail": (
+                                        f"将在约 {max(1, int(round(delay_s / 60)))} 分钟后自动续跑"
+                                        if delay_s >= 60
+                                        else f"将在 {int(round(delay_s))} 秒后自动续跑"
+                                    ),
+                                    "retry_state": {
+                                        "waiting": True,
+                                        "attempt": retry_attempt,
+                                        "max_attempts": len(retry_schedule),
+                                        "delay_seconds": delay_s,
+                                        "next_retry_at": next_at,
+                                        "last_error_code": error_code,
+                                        "last_error_message": error_message,
+                                    },
+                                },
+                            )
+                            self._retry_wake_event.wait(timeout=delay_s)
+                            if self._retry_cancel_requested:
+                                data_job_pg.fail_job(
+                                    self.config,
+                                    job_id=job_id,
+                                    status="FAILED",
+                                    error_code="RETRY_CANCELLED_BY_USER",
+                                    error_message=(
+                                        f"用户已取消等待自动续跑（上次错误：[{error_code}] {error_message}）"
+                                    )[:1000],
+                                )
+                                return
+                            current_plan = self._sync_plan_with_persisted_progress(
+                                job_id, current_plan
+                            )
+                            continue
+                        status = (
+                            "BLOCKED"
+                            if error_code.startswith(("BLOCKED_", "NOT_AUTHORIZED"))
+                            else "FAILED"
+                        )
+                        data_job_pg.fail_job(
+                            self.config,
+                            job_id=job_id,
+                            status=status,
+                            error_code=error_code,
+                            error_message=error_message,
+                        )
+                        return
         finally:
             prepared_reset_inputs = None
             self._clear_live_progress(job_id)
@@ -9041,6 +9396,7 @@ class DataJobCoordinator:
                 {
                     "stage_code": stage_code,
                     "stage_label": stage_label,
+                    "business_table": str(first.get("business_table") or "") or None,
                     "phase": "RUNNING",
                     "current_session": sessions[-1] if sessions else None,
                     "session_range": (

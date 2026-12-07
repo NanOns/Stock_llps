@@ -104,7 +104,7 @@ export class StockPriceChart {
       const rect = this.canvas.getBoundingClientRect();
       const ratio = Math.max(
         0,
-        Math.min(1, (e.clientX - rect.left - 8) / Math.max(1, rect.width - 68)),
+        Math.min(1, (e.clientX - rect.left - 8) / Math.max(1, rect.width - 80)),
       );
       const anchor = this.viewStart + span * ratio;
       let nextStart = Math.round(anchor - nextSpan * ratio);
@@ -130,7 +130,7 @@ export class StockPriceChart {
       if (total === 0) return;
 
       const plotLeft = 8;
-      const plotWidth = Math.max(1, rect.width - 68);
+      const plotWidth = Math.max(1, rect.width - 80);
       const span = Math.max(1, this.viewEnd - this.viewStart);
 
       if (this.isDragging) {
@@ -337,7 +337,7 @@ export class StockPriceChart {
 
     const padTop = 26;
     const padLeft = 8;
-    const padRight = 60;
+    const padRight = 72;
     const padBottom = 22;
     const gapH = 12;
     const plotW = Math.max(10, width - padLeft - padRight);
@@ -554,7 +554,7 @@ export class StockPriceChart {
       ctx.fillText(label, x, height - 6);
     }
 
-    // 副图右轴最大值标签
+    // 副图右轴最大值与零基线标签（消除成交量右侧空白并防长单位裁切）
     ctx.textAlign = "left";
     ctx.fillStyle = colors.muted;
     if (maxVol > 0) {
@@ -563,6 +563,7 @@ export class StockPriceChart {
           ? formatAmountCny(maxVol)
           : formatVolumeShares(maxVol);
       ctx.fillText(vText, padLeft + plotW + 6, volTop + 10);
+      ctx.fillText("0", padLeft + plotW + 6, volTop + volH - 1);
     }
 
     // 5. 同轴十字光标

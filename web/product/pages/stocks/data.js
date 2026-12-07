@@ -12,7 +12,12 @@ export async function fetchStockRanking({
   tradeDate,
   page = 1,
   pageSize = 50,
-  priorityStatus = "",
+  priorityStatus = "RANKABLE",
+  scenario = "",
+  riskLevel = "",
+  q = "",
+  sortBy = "rps20",
+  sortDir = "desc",
   structureType = "",
   materialChangeReason = "",
   signal = null,
@@ -28,6 +33,11 @@ export async function fetchStockRanking({
       priority_page: page,
       priority_page_size: pageSize,
       priority_status: priorityStatus || undefined,
+      scenario: scenario || undefined,
+      risk_level: riskLevel || undefined,
+      q: q ? q.trim() : undefined,
+      sort_by: sortBy || undefined,
+      sort_dir: sortDir || undefined,
       structure_type: structureType || undefined,
       material_change_reason: materialChangeReason || undefined,
     },
@@ -39,13 +49,19 @@ export async function fetchStockRanking({
 }
 
 /**
- * 读取当日真实变化个股列表（独立去重、服务端分页与排序状态筛选，不以静态排名补满）。
+ * 读取当日真实变化个股列表（独立去重、服务端分页、变化范围与强度排序筛选，不以静态排名补满）。
  */
 export async function fetchStockChanges({
   tradeDate,
   page = 1,
   pageSize = 50,
-  priorityStatus = "",
+  changeScope = "OBSERVABLE",
+  priorityStatus = "RANKABLE",
+  scenario = "",
+  riskLevel = "",
+  q = "",
+  sortBy = "rps20",
+  sortDir = "desc",
   signal = null,
 }) {
   return requestRead("/api/product/research-day", {
@@ -53,9 +69,15 @@ export async function fetchStockChanges({
       target_session: tradeDate,
       d1_history_session_count: appState.d1HistorySessionCount || 40,
       changes_only: 1,
+      change_scope: changeScope || "OBSERVABLE",
       offset: (page - 1) * pageSize,
       limit: Math.min(pageSize, 50),
       priority_status: priorityStatus || undefined,
+      scenario: scenario || undefined,
+      risk_level: riskLevel || undefined,
+      q: q ? q.trim() : undefined,
+      sort_by: sortBy || undefined,
+      sort_dir: sortDir || undefined,
     },
     priority: "high",
     domain: "stocks",

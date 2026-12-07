@@ -422,9 +422,14 @@ export function mount(root, routeContext) {
         `有效成员 ${formatInt(b.member_count ?? b.evaluable_member_count)}`,
       ],
       [
-        "正式资格",
-        statusLabel(b.eligibility_status || b.formal_status || "UNKNOWN"),
-        "板块原生事实",
+        "所处阶段",
+        statusLabel(
+          b.display_maturity ||
+            b.effective_maturity ||
+            b.maturity_stage ||
+            "NONE",
+        ),
+        `正式资格：${statusLabel(b.eligibility_status || b.formal_status || "UNKNOWN")}`,
       ],
       [
         "衰竭 / 风险",

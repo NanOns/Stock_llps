@@ -3140,7 +3140,12 @@ def read_formal_cohort_summary(
     """只读查询 13 类正式 Cohort 评价汇总（区分 MATCH/NO_MATCH/UNKNOWN 及隔离未映射分母；未完成规则仅局部展示已完成规则）。"""
     if rule_id is not None and rule_id not in ALL_FORMAL_COHORT_RULES:
         raise ValueError(f"正式Cohort规则枚举无效：{rule_id}")
-    if entity_type is not None and entity_type not in {"STOCK", "SECTOR"}:
+    if entity_type is not None and entity_type not in {
+        "STOCK",
+        "INDUSTRY",
+        "CONCEPT",
+        "SECTOR",
+    }:
         raise ValueError(f"正式Cohort实体类型枚举无效：{entity_type}")
     with _transaction(config, write=False, statement_timeout_ms=15000) as (
         _,
@@ -3169,7 +3174,9 @@ def read_formal_cohort_summary(
             }
         where = ["target_session=%s", "rule_id=ANY(%s::text[])"]
         params: list[Any] = [target_session, completed_rules]
-        if entity_type is not None:
+        if entity_type == "SECTOR":
+            where.append("entity_type IN ('INDUSTRY','CONCEPT')")
+        elif entity_type is not None:
             where.append("entity_type=%s")
             params.append(entity_type)
         cursor.execute(
@@ -3236,7 +3243,12 @@ def read_formal_cohort_members(
         raise ValueError("正式Cohort分页参数无效")
     if rule_id not in ALL_FORMAL_COHORT_RULES:
         raise ValueError(f"正式Cohort规则枚举无效：{rule_id}")
-    if entity_type is not None and entity_type not in {"STOCK", "SECTOR"}:
+    if entity_type is not None and entity_type not in {
+        "STOCK",
+        "INDUSTRY",
+        "CONCEPT",
+        "SECTOR",
+    }:
         raise ValueError(f"正式Cohort实体类型枚举无效：{entity_type}")
     if state_filter is not None and state_filter not in {"TRUE", "FALSE", "UNKNOWN"}:
         raise ValueError(f"正式Cohort状态枚举无效：{state_filter}")
@@ -3261,7 +3273,9 @@ def read_formal_cohort_members(
             }
         where = ["target_session=%s", "rule_id=%s"]
         params: list[Any] = [target_session, rule_id]
-        if entity_type is not None:
+        if entity_type == "SECTOR":
+            where.append("entity_type IN ('INDUSTRY','CONCEPT')")
+        elif entity_type is not None:
             where.append("entity_type=%s")
             params.append(entity_type)
         if state_filter is not None:
@@ -3351,17 +3365,49 @@ def read_formal_observations(
     t0_session: date | None = None,
     rule_id: str | None = None,
     time_lane: str | None = None,
+    entity_type: str | None = None,
     entity_id: str | None = None,
+    enrollment_kind: str | None = None,
+    q: str | None = None,
+    sort_by: str | None = None,
     episode_id: str | None = None,
     max_t0_session: date | None = None,
     offset: int = 0,
     limit: int = 50,
 ) -> dict[str, Any]:
-    """只读查询冻结 T0 观察与登记明细（含父子重入、左截断、暂停、退出与冻结特征；支持精确 episode_id 导航）。"""
+    """只读查询冻结 T0 观察与登记明细（支持对象类型/规则/登记类型/关键字筛选、强度排序、分面计数与精确 episode_id 导航）。"""
     if offset < 0 or not 1 <= limit <= 100:
         raise ValueError("正式观察分页参数无效")
+    if sort_by is not None and sort_by not in {"default", "strength"}:
+        raise ValueError(f"正式观察排序方式枚举无效：{sort_by}")
     if time_lane is not None and time_lane not in {"H", "L", "LATE"}:
         raise ValueError("正式观察time_lane必须为H/L/LATE")
+    if entity_type is not None and entity_type not in {
+        "STOCK",
+        "INDUSTRY",
+        "CONCEPT",
+        "SECTOR",
+    }:
+        raise ValueError(f"正式观察对象类型枚举无效：{entity_type}")
+    allowed_enrollment_kinds = {
+        "ENTRY",
+        "REENTRY",
+        "DAILY_LANDMARK",
+        "EXIT_PROVED",
+        "UNKNOWN_PAUSED",
+        "FIRST_OBSERVED_LEFT_CENSORED",
+    }
+    enrollment_kinds: list[str] | None = None
+    if enrollment_kind is not None:
+        parsed_kinds = [
+            k.strip().upper() for k in str(enrollment_kind).split(",") if k.strip()
+        ]
+        if not parsed_kinds or any(
+            k not in allowed_enrollment_kinds for k in parsed_kinds
+        ):
+            raise ValueError(f"正式观察登记类型枚举无效：{enrollment_kind}")
+        enrollment_kinds = parsed_kinds
+    keyword = str(q).strip() if q is not None and str(q).strip() else None
     if t0_session is None and not episode_id:
         raise ValueError("正式观察查询须提供t0_session或episode_id")
     with _transaction(config, write=False, statement_timeout_ms=15000) as (
@@ -3592,30 +3638,149 @@ def read_formal_observations(
         if entity_id is not None:
             where.append("entity_id=%s")
             params.append(entity_id)
+
+        # 计算分面计数（仅在按 t0_session 查询时提供，帮助界面按对象类型与登记类型细分展示）
+        facets: dict[str, Any] = {}
+        if t0_session is not None:
+            cursor.execute(
+                """SELECT entity_type, count(*)
+                   FROM stock.formal_research_observations
+                   WHERE t0_session=%s AND rule_id=ANY(%s::text[])
+                   GROUP BY entity_type""",
+                (
+                    t0_session,
+                    (
+                        completed_rules
+                        if rule_id is None
+                        else _formal_cohort_completed_rules_in_cursor(
+                            cursor,
+                            target_session=t0_session,
+                            rule_id=None,
+                            time_lane=time_lane or "H",
+                        )[2]
+                    ),
+                ),
+            )
+            facets["by_entity_type"] = {str(r[0]): int(r[1]) for r in cursor.fetchall()}
+
+            ek_where = list(where)
+            ek_params = list(params)
+            if entity_type == "SECTOR":
+                ek_where.append("entity_type IN ('INDUSTRY','CONCEPT')")
+            elif entity_type is not None:
+                ek_where.append("entity_type=%s")
+                ek_params.append(entity_type)
+            cursor.execute(
+                f"""SELECT enrollment_kind, count(*)
+                    FROM stock.formal_research_observations
+                    WHERE {" AND ".join(ek_where)}
+                    GROUP BY enrollment_kind""",
+                tuple(ek_params),
+            )
+            facets["by_enrollment_kind"] = {
+                str(r[0]): int(r[1]) for r in cursor.fetchall()
+            }
+
+        if entity_type == "SECTOR":
+            where.append("entity_type IN ('INDUSTRY','CONCEPT')")
+        elif entity_type is not None:
+            where.append("entity_type=%s")
+            params.append(entity_type)
+        if enrollment_kinds is not None:
+            where.append("enrollment_kind=ANY(%s::text[])")
+            params.append(enrollment_kinds)
+        if keyword is not None:
+            like_pat = f"%{keyword}%"
+            where.append(
+                """(
+                    entity_id ILIKE %s
+                    OR COALESCE(source_symbol, '') ILIKE %s
+                    OR EXISTS (
+                        SELECT 1 FROM stock.source_baostock_stock_basic sb
+                        WHERE sb.source_symbol = formal_research_observations.source_symbol
+                          AND sb.code_name ILIKE %s
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM stock.tdx_sector_catalog sc
+                        WHERE sc.board_kind = formal_research_observations.entity_type
+                          AND sc.board_native_id = formal_research_observations.entity_id
+                          AND sc.board_name ILIKE %s
+                    )
+                )"""
+            )
+            params.extend([like_pat, like_pat, like_pat, like_pat])
+
         where_sql = " AND ".join(where)
         cursor.execute(
             f"SELECT count(*) FROM stock.formal_research_observations WHERE {where_sql}",
             tuple(params),
         )
         total = int(cursor.fetchone()[0] or 0)
+        obs_order = (
+            "COALESCE(cs.rps20, sn.rs5_pct) DESC NULLS LAST, sn.rs20_pct DESC NULLS LAST, p.priority_rank ASC NULLS LAST, o.t0_session DESC, o.rule_id, o.entity_type, o.entity_id"
+            if sort_by == "strength"
+            else "o.t0_session DESC, o.rule_id, o.entity_type, o.entity_id, o.observation_sub_key"
+        )
+        aliased_where = (
+            where_sql.replace("formal_research_observations.", "o.")
+            .replace("t0_session", "o.t0_session")
+            .replace("rule_id", "o.rule_id")
+            .replace("time_lane", "o.time_lane")
+            .replace("episode_id", "o.episode_id")
+            .replace("entity_type", "o.entity_type")
+            .replace("entity_id", "o.entity_id")
+            .replace("enrollment_kind", "o.enrollment_kind")
+            .replace("COALESCE(source_symbol,", "COALESCE(o.source_symbol,")
+            .replace("o.o.", "o.")
+        )
         cursor.execute(
-            f"""SELECT id, t0_session, time_lane, rule_id, entity_type, entity_id, observation_sub_key,
-                       source_symbol, enrollment_kind, parent_observation_id, episode_id,
-                       event_id, linked_anchor_id, t0_p0_numerator, t0_p0_denominator,
-                       t0_qfq_coordinate_id, t0_industry_id, t0_board_type, t0_is_st,
-                       t0_safety_gate_passed, source_available_at, first_captured_at, reason_codes,
-                       t0_p0_quality,t0_qfq_coordinate_quality,t0_rps20_quality,
-                       t0_pos60_quality,t0_amt20_quality,t0_industry_quality,
-                       t0_safety_gate_quality,t0_identity_quality,t0_board_quality,
-                       t0_is_st_quality,t0_failure_level_numerator,
-                       t0_failure_level_denominator,t0_failure_level_coordinate,
-                       t0_failure_level_quality
-                FROM stock.formal_research_observations
-                WHERE {where_sql}
-                ORDER BY t0_session DESC, rule_id, entity_type, entity_id, observation_sub_key
+            f"""SELECT o.id, o.t0_session, o.time_lane, o.rule_id, o.entity_type, o.entity_id, o.observation_sub_key,
+                       o.source_symbol, o.enrollment_kind, o.parent_observation_id, o.episode_id,
+                       o.event_id, o.linked_anchor_id, o.t0_p0_numerator, o.t0_p0_denominator,
+                       o.t0_qfq_coordinate_id, o.t0_industry_id, o.t0_board_type, o.t0_is_st,
+                       o.t0_safety_gate_passed, o.source_available_at, o.first_captured_at, o.reason_codes,
+                       o.t0_p0_quality, o.t0_qfq_coordinate_quality, o.t0_rps20_quality,
+                       o.t0_pos60_quality, o.t0_amt20_quality, o.t0_industry_quality,
+                       o.t0_safety_gate_quality, o.t0_identity_quality, o.t0_board_quality,
+                       o.t0_is_st_quality, o.t0_failure_level_numerator,
+                       o.t0_failure_level_denominator, o.t0_failure_level_coordinate,
+                       o.t0_failure_level_quality,
+                       cs.rps20, cs.rps5, p.priority_rank, sn.rs5_pct, sn.rs20_pct
+                FROM stock.formal_research_observations o
+                LEFT JOIN stock.source_cross_section_day_facts cs
+                  ON o.entity_type = 'STOCK'
+                 AND cs.source_symbol = o.source_symbol
+                 AND cs.target_session = o.t0_session
+                LEFT JOIN stock.stock_priority_day_facts p
+                  ON o.entity_type = 'STOCK'
+                 AND p.source_symbol = o.source_symbol
+                 AND p.target_session = o.t0_session
+                LEFT JOIN stock.r03_sector_native_day_facts sn
+                  ON o.entity_type IN ('INDUSTRY', 'CONCEPT')
+                 AND sn.board_kind = o.entity_type
+                 AND sn.board_id = o.entity_id
+                 AND sn.trade_date = o.t0_session
+                WHERE {aliased_where}
+                ORDER BY {obs_order}
                 LIMIT %s OFFSET %s""",
             (*params, limit, offset),
         )
+        raw_rows = cursor.fetchall()
+        stock_symbols = sorted(
+            {str(r[7]) for r in raw_rows if r[4] == "STOCK" and r[7]}
+        )
+        stock_name_map: dict[str, str] = {}
+        if stock_symbols:
+            cursor.execute(
+                """SELECT DISTINCT ON (source_symbol) source_symbol, code_name
+                   FROM stock.source_baostock_stock_basic
+                   WHERE source_symbol = ANY(%s::text[])
+                   ORDER BY source_symbol, id DESC""",
+                (stock_symbols,),
+            )
+            stock_name_map = {
+                str(sym): str(name) for sym, name in cursor.fetchall() if sym and name
+            }
         items = [
             {
                 "observation_id": int(r[0]),
@@ -3626,6 +3791,7 @@ def read_formal_observations(
                 "entity_id": r[5],
                 "observation_sub_key": r[6],
                 "source_symbol": r[7],
+                "stock_name": stock_name_map.get(str(r[7])) if r[7] else None,
                 "enrollment_kind": r[8],
                 "parent_observation_id": int(r[9]) if r[9] is not None else None,
                 "episode_id": r[10],
@@ -3667,8 +3833,13 @@ def read_formal_observations(
                     if r[33] is not None and r[34] is not None
                     else None
                 ),
+                "rps20": float(r[37]) if r[37] is not None else None,
+                "rps5": float(r[38]) if r[38] is not None else None,
+                "priority_rank": int(r[39]) if r[39] is not None else None,
+                "rs5_pct": float(r[40]) if r[40] is not None else None,
+                "rs20_pct": float(r[41]) if r[41] is not None else None,
             }
-            for r in cursor.fetchall()
+            for r in raw_rows
         ]
     return {
         "status": output_status,
@@ -3677,6 +3848,7 @@ def read_formal_observations(
         "episode_id": episode_id,
         "incomplete_scopes": incomplete_scopes,
         "total": total,
+        "facets": facets,
         "items": items,
         "page": {
             "offset": offset,

@@ -98,14 +98,27 @@ export function mount(root) {
       const blockedReasons = Array.isArray(plan.blocked_reasons)
         ? plan.blocked_reasons.join("；")
         : "";
+      const cutoffInfo =
+        plan.daily_cutoff_resolution || caps?.daily_cutoff_resolution || null;
+      const resolutionText = cutoffInfo
+        ? cutoffInfo.resolution_source === "BAOSTOCK_PROBE" ||
+          cutoffInfo.resolution_source === "BAOSTOCK_PROBE_CACHED"
+          ? `代表股探测（${cutoffInfo.probe?.probe_symbol_name || "代表股"}${cutoffInfo.probe?.probe_symbol ? ` ${cutoffInfo.probe.probe_symbol}` : ""} 双坐标最新：${cutoffInfo.probe_session_iso || cutoffInfo.effective_session_iso || "—"}）`
+          : cutoffInfo.resolution_source === "CLOCK_1830_FALLBACK"
+            ? `18:30 时钟回退（探测异常：${cutoffInfo.probe?.error_message || "暂不可用"}）`
+            : cutoffInfo.resolution_source === "PINNED_CUTOFF"
+              ? `锁定截止日模式（${cutoffInfo.effective_session_iso || "—"}）`
+              : `18:30 时钟门槛（${cutoffInfo.clock_session_iso || "—"}）`
+        : "—";
       const summaryNote =
         plan.reason ||
         plan.daily_scope_summary?.reason ||
         plan.summary ||
         plan.message ||
         blockedReasons ||
+        cutoffInfo?.reason ||
         (plan.intraday_cutoff_adjusted
-          ? `今日尚未收盘（15:30前），目标日已自动对齐至最近已收盘交易日 ${plan.target_session || plan.research_cutoff || "—"}`
+          ? `当前早于 18:30 缓冲门槛或非交易日，目标日已自动对齐至最近可用交易日 ${plan.target_session || plan.research_cutoff || "—"}`
           : "—");
 
       planBody.appendChild(
@@ -122,6 +135,7 @@ export function mount(root) {
                 caps?.research_cutoff ||
                 "—",
             ],
+            ["最新日期判定", resolutionText],
             [
               "计划执行单元",
               typeof plan.planned_unit_count === "number"

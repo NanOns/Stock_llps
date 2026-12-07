@@ -988,6 +988,8 @@ def read_source_observation_segments(
     event_offset: int = 0,
     event_limit: int = 20,
     outcome_horizon: int = 1,
+    include_daily_events: bool = True,
+    include_outcomes: bool = True,
 ) -> dict[str, Any]:
     """同一只读快照内读取状态、日期事件、历史与原T0后继。"""
     _validate_read_arguments(
@@ -1009,7 +1011,8 @@ def read_source_observation_segments(
     next_official_session = next(
         (session for session in official_sessions if session > research_cutoff), None
     )
-    base = """WITH segments AS (
+    base_rule_clause = " AND r.rule_id=%s" if rule_id else ""
+    base = f"""WITH segments AS MATERIALIZED (
         SELECT e.id AS enrollment_id,r.source_capture_id,r.source_symbol,r.rule_id,
                r.rule_version,r.target_session AS t0_session,r.id AS anchor_rule_fact_id,
                r.source_capture_id AS anchor_capture_id,e.enrollment_kind,
@@ -1051,27 +1054,30 @@ def read_source_observation_segments(
         WHERE r.source_capture_id=%s AND r.target_session<=%s
           AND e.enrollment_kind IN
               ('ENTRY','FIRST_OBSERVED_LEFT_CENSORED','REENTRY')
+          {base_rule_clause}
     )"""
-    params = (as_of, as_of, source_capture_id, as_of)
-    rule_clause = " AND rule_id=%s" if rule_id else ""
+    params = (as_of, as_of, source_capture_id, as_of) + ((rule_id,) if rule_id else ())
     status_clause = " AND current_status=%s" if status else ""
-    selected_params = params + ((rule_id,) if rule_id else ())
+    selected_params = params
     with _transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
     ):
-        outcome_summary, outcome_by_enrollment = (
-            read_source_observation_outcomes_cursor(
-                cursor,
-                source_capture_id=source_capture_id,
-                t0_session=as_of,
-                research_cutoff=research_cutoff,
-                rule_id=rule_id,
-                horizon=outcome_horizon,
-                official_sessions=official_sessions,
+        if include_outcomes:
+            outcome_summary, outcome_by_enrollment = (
+                read_source_observation_outcomes_cursor(
+                    cursor,
+                    source_capture_id=source_capture_id,
+                    t0_session=as_of,
+                    research_cutoff=research_cutoff,
+                    rule_id=rule_id,
+                    horizon=outcome_horizon,
+                    official_sessions=official_sessions,
+                )
             )
-        )
+        else:
+            outcome_summary, outcome_by_enrollment = None, {}
         cursor.execute(
             """SELECT r.rule_id,count(*) AS enrollment_count,
                       count(DISTINCT r.source_symbol) AS source_symbol_count
@@ -1091,219 +1097,345 @@ def read_source_observation_segments(
             }
             for row in cursor.fetchall()
         ]
+        # 合并 status_counts / total_count / risk_set / page_rows 到单次 segments 物化扫描
         cursor.execute(
-            f"""{base}
-                SELECT current_status,count(*) AS enrollment_count,
-                       count(DISTINCT source_symbol) AS source_symbol_count,
-                       count(*) FILTER (WHERE latest_observation_session IS NULL)
-                         AS not_computed_count,
-                       count(*) FILTER (WHERE latest_quality_status='INCOMPLETE')
-                         AS incomplete_count,
-                       count(*) FILTER (WHERE latest_quality_status='UNKNOWN')
-                         AS unknown_count,
-                       count(*) FILTER (WHERE latest_quality_status='OBSERVED')
-                         AS observed_segment_count
-                FROM segments WHERE 1=1 {rule_clause}
-                GROUP BY current_status ORDER BY current_status""",
-            selected_params,
-        )
-        status_counts = {
-            row[0]: {
-                "enrollment_count": row[1],
-                "source_symbol_count": row[2],
-                "not_computed_count": row[3],
-                "incomplete_count": row[4],
-                "unknown_count": row[5],
-                "observed_segment_count": row[6],
-            }
-            for row in cursor.fetchall()
-        }
-        cursor.execute(
-            f"""{base}
-                SELECT count(*),count(DISTINCT source_symbol)
-                FROM segments WHERE 1=1 {rule_clause} {status_clause}""",
-            selected_params + ((status,) if status else ()),
-        )
-        total_count, source_symbol_count = cursor.fetchone()
-        cursor.execute(
-            f"""{base}
-                SELECT enrollment_id,source_capture_id,source_symbol,rule_id,rule_version,
-                       t0_session,anchor_rule_fact_id,anchor_capture_id,enrollment_kind,
-                       enrollment_reason,parent_enrollment_id,anchor_profile_revision,
-                       anchor_history_session_count,anchor_d1_history_session_count,
-                       anchor_event_window_start,anchor_calendar_revision,scope,
-                       latest_observation_session,latest_observation_state,latest_lifecycle,
-                       latest_event_code,latest_quality_status,latest_reason_code,
-                       latest_evidence_rule_fact_id,latest_capture_id,
-                       latest_linked_enrollment_id,current_status
-                FROM segments WHERE 1=1 {rule_clause} {status_clause}
-                ORDER BY t0_session DESC,rule_id,source_symbol,enrollment_id
-                LIMIT %s OFFSET %s""",
-            selected_params + ((status,) if status else ()) + (limit, offset),
-        )
-        page_rows = cursor.fetchall()
-        event_rule_clause = " AND s.rule_id=%s" if rule_id else ""
-        event_base = f"""{base}, actual AS (
-          SELECT o.source_enrollment_id AS enrollment_id,s.source_symbol,s.rule_id,
-                 o.event_code AS event_type,o.id AS event_fact_id,
-                 o.evidence_rule_fact_id AS event_evidence_fact_id,
-                 o.quality_status AS event_quality_status,o.reason_code AS event_reason,
-                 o.target_capture_id AS event_capture_id,
-                 o.observation_state AS event_state,o.lifecycle AS event_lifecycle,
-                 o.comparability_status AS event_comparability,
-                 o.previous_session AS event_previous_session
-          FROM segments s
-          JOIN source_research_observation_segment_days o
-            ON o.source_enrollment_id=s.enrollment_id
-          WHERE o.source_capture_id=%s AND o.observation_session=%s
-            AND NOT (o.event_code='REENTRY' AND o.linked_enrollment_id IS NOT NULL
-                     AND s.enrollment_kind<>'REENTRY') {event_rule_clause}
-        ), expected AS (
-          SELECT s.enrollment_id,s.source_symbol,s.rule_id,s.t0_session,
-                 previous.id AS previous_fact_id,
-                 previous.observation_session AS previous_session,
-                 previous.observation_state AS previous_state,
-                 previous.lifecycle AS previous_lifecycle
-          FROM segments s
-          LEFT JOIN LATERAL (
-            SELECT o.id,o.observation_session,o.observation_state,o.lifecycle
-            FROM source_research_observation_segment_days o
-            WHERE o.source_enrollment_id=s.enrollment_id
-              AND o.observation_session<%s
-            ORDER BY o.observation_session DESC,o.id DESC LIMIT 1
-          ) previous ON TRUE
-          WHERE (s.t0_session=%s OR previous.id IS NULL
-                 OR previous.lifecycle<>'EXITED') {event_rule_clause}
-        ), missing AS (
-          SELECT e.enrollment_id,e.source_symbol,e.rule_id,
-                 CASE WHEN e.previous_fact_id IS NULL
-                      THEN 'NOT_COMPUTED' ELSE 'INCOMPLETE' END AS event_type,
-                 NULL::bigint AS event_fact_id,
-                 NULL::bigint AS event_evidence_fact_id,
-                 CASE WHEN e.previous_fact_id IS NULL
-                      THEN 'NOT_COMPUTED' ELSE 'INCOMPLETE' END
-                      AS event_quality_status,
-                 CASE WHEN e.previous_fact_id IS NULL
-                      THEN 'OBSERVATION_SEGMENT_NOT_COMPUTED'
-                      ELSE 'DUE_OBSERVATION_FACT_MISSING' END AS event_reason,
-                 NULL::bigint AS event_capture_id,e.previous_state AS event_state,
-                 e.previous_lifecycle AS event_lifecycle,
-                 'INCOMPLETE'::text AS event_comparability,
-                 e.previous_session AS event_previous_session
-          FROM expected e
-          WHERE NOT EXISTS (
-            SELECT 1 FROM actual a WHERE a.enrollment_id=e.enrollment_id
-          )
-        ), event_rows AS (
-          SELECT * FROM actual
-          UNION ALL
-          SELECT * FROM missing
-        )"""
-        event_base_params = params + (source_capture_id, as_of)
-        event_base_params += (rule_id,) if rule_id else ()
-        event_base_params += (as_of, as_of)
-        event_base_params += (rule_id,) if rule_id else ()
-        cursor.execute(
-            f"""{event_base}
-                SELECT event_type,count(DISTINCT enrollment_id),
-                       count(DISTINCT source_symbol)
-                FROM event_rows
-                GROUP BY event_type ORDER BY event_type""",
-            event_base_params,
-        )
-        daily_event_counts = {
-            row[0]: {"segment_count": row[1], "source_symbol_count": row[2]}
-            for row in cursor.fetchall()
-        }
-        cursor.execute(
-            f"""{event_base}
-                SELECT (SELECT count(*) FROM actual),
-                       (SELECT count(DISTINCT source_symbol) FROM actual),
-                       (SELECT count(*) FROM expected),
-                       (SELECT count(*) FROM missing),
-                       (SELECT count(*) FROM actual
-                         WHERE event_quality_status='UNKNOWN'),
-                       (SELECT count(*) FROM actual
-                         WHERE event_quality_status='INCOMPLETE'),
-                       (SELECT count(*) FROM missing
-                         WHERE event_type='NOT_COMPUTED')""",
-            event_base_params,
+            f"""{base},
+                status_agg AS (
+                    SELECT current_status,count(*) AS enrollment_count,
+                           count(DISTINCT source_symbol) AS source_symbol_count,
+                           count(*) FILTER (WHERE latest_observation_session IS NULL)
+                             AS not_computed_count,
+                           count(*) FILTER (WHERE latest_quality_status='INCOMPLETE')
+                             AS incomplete_count,
+                           count(*) FILTER (WHERE latest_quality_status='UNKNOWN')
+                             AS unknown_count,
+                           count(*) FILTER (WHERE latest_quality_status='OBSERVED')
+                             AS observed_segment_count
+                    FROM segments
+                    GROUP BY current_status
+                ),
+                totals_agg AS (
+                    SELECT count(*) AS total_count,
+                           count(DISTINCT source_symbol) AS source_symbol_count
+                    FROM segments WHERE 1=1 {status_clause}
+                ),
+                risk_agg AS (
+                    SELECT count(*) AS risk_segment_count,
+                           count(DISTINCT source_symbol) AS risk_symbol_count
+                    FROM segments WHERE current_status IN ('ACTIVE','PAUSED')
+                ),
+                paged AS (
+                    SELECT enrollment_id,source_capture_id,source_symbol,rule_id,rule_version,
+                           t0_session,anchor_rule_fact_id,anchor_capture_id,enrollment_kind,
+                           enrollment_reason,parent_enrollment_id,anchor_profile_revision,
+                           anchor_history_session_count,anchor_d1_history_session_count,
+                           anchor_event_window_start,anchor_calendar_revision,scope,
+                           latest_observation_session,latest_observation_state,latest_lifecycle,
+                           latest_event_code,latest_quality_status,latest_reason_code,
+                           latest_evidence_rule_fact_id,latest_capture_id,
+                           latest_linked_enrollment_id,current_status
+                    FROM segments WHERE 1=1 {status_clause}
+                    ORDER BY t0_session DESC,rule_id,source_symbol,enrollment_id
+                    LIMIT %s OFFSET %s
+                )
+                SELECT
+                    (SELECT coalesce(json_agg(row_to_json(status_agg) ORDER BY current_status), '[]'::json) FROM status_agg),
+                    (SELECT total_count FROM totals_agg),
+                    (SELECT source_symbol_count FROM totals_agg),
+                    (SELECT risk_segment_count FROM risk_agg),
+                    (SELECT risk_symbol_count FROM risk_agg),
+                    (SELECT coalesce(json_agg(row_to_json(paged)), '[]'::json) FROM paged)""",
+            selected_params
+            + ((status,) if status else ())
+            + ((status,) if status else ())
+            + (limit, offset),
         )
         (
-            observed_day_segment_count,
-            observed_day_symbol_count,
-            due_segment_count,
-            missing_due_segment_count,
-            unknown_day_count,
-            incomplete_day_count,
-            not_computed_day_count,
+            status_agg_json,
+            total_count,
+            source_symbol_count,
+            risk_set_segment_count,
+            risk_set_symbol_count,
+            paged_json,
         ) = cursor.fetchone()
-        cursor.execute(
-            """SELECT count(*),count(DISTINCT source_symbol)
-               FROM source_rule_evaluations
-               WHERE source_capture_id=%s AND target_session=%s
-                 AND (%s::text IS NULL OR rule_id=%s)""",
-            (source_capture_id, as_of, rule_id, rule_id),
-        )
-        input_rule_fact_count, input_rule_symbol_count = cursor.fetchone()
-        cursor.execute(
-            f"""{base}
-                SELECT count(*),count(DISTINCT source_symbol)
-                FROM segments WHERE current_status IN ('ACTIVE','PAUSED')
-                  {rule_clause}""",
-            selected_params,
-        )
-        risk_set_segment_count, risk_set_symbol_count = cursor.fetchone()
-        event_filter_conditions = []
-        event_filter_params: list[Any] = []
-        if event_code == "INCOMPLETE":
-            event_filter_conditions.append(
-                "(event_type='INCOMPLETE' OR event_quality_status='INCOMPLETE')"
+        status_counts = {
+            row["current_status"]: {
+                "enrollment_count": int(row["enrollment_count"]),
+                "source_symbol_count": int(row["source_symbol_count"]),
+                "not_computed_count": int(row["not_computed_count"]),
+                "incomplete_count": int(row["incomplete_count"]),
+                "unknown_count": int(row["unknown_count"]),
+                "observed_segment_count": int(row["observed_segment_count"]),
+            }
+            for row in (status_agg_json or [])
+        }
+        page_rows = [
+            (
+                int(r["enrollment_id"]),
+                int(r["source_capture_id"]),
+                r["source_symbol"],
+                r["rule_id"],
+                r["rule_version"],
+                date.fromisoformat(r["t0_session"])
+                if isinstance(r["t0_session"], str)
+                else r["t0_session"],
+                int(r["anchor_rule_fact_id"]),
+                int(r["anchor_capture_id"]),
+                r["enrollment_kind"],
+                r["enrollment_reason"],
+                int(r["parent_enrollment_id"])
+                if r["parent_enrollment_id"] is not None
+                else None,
+                r["anchor_profile_revision"],
+                r["anchor_history_session_count"],
+                r["anchor_d1_history_session_count"],
+                date.fromisoformat(r["anchor_event_window_start"])
+                if isinstance(r["anchor_event_window_start"], str)
+                else r["anchor_event_window_start"],
+                r["anchor_calendar_revision"],
+                r["scope"],
+                date.fromisoformat(r["latest_observation_session"])
+                if isinstance(r["latest_observation_session"], str)
+                else r["latest_observation_session"],
+                r["latest_observation_state"],
+                r["latest_lifecycle"],
+                r["latest_event_code"],
+                r["latest_quality_status"],
+                r["latest_reason_code"],
+                int(r["latest_evidence_rule_fact_id"])
+                if r["latest_evidence_rule_fact_id"] is not None
+                else None,
+                int(r["latest_capture_id"])
+                if r["latest_capture_id"] is not None
+                else None,
+                int(r["latest_linked_enrollment_id"])
+                if r["latest_linked_enrollment_id"] is not None
+                else None,
+                r["current_status"],
             )
-        elif event_code is not None:
-            event_filter_conditions.append("event_type=%s")
-            event_filter_params.append(event_code)
-        if status is not None:
-            event_filter_conditions.append("s.current_status=%s")
-            event_filter_params.append(status)
-        event_filter_clause = (
-            "WHERE " + " AND ".join(event_filter_conditions)
-            if event_filter_conditions
-            else ""
-        )
-        cursor.execute(
-            f"""{event_base}
-                SELECT count(*)
-                FROM event_rows er JOIN segments s ON s.enrollment_id=er.enrollment_id
-                {event_filter_clause}""",
-            event_base_params + tuple(event_filter_params),
-        )
-        total_event_count = cursor.fetchone()[0]
-        cursor.execute(
-            f"""{event_base}
-                SELECT s.enrollment_id,s.source_capture_id,s.source_symbol,s.rule_id,
-                       s.rule_version,s.t0_session,s.anchor_rule_fact_id,
-                       s.anchor_capture_id,s.enrollment_kind,s.enrollment_reason,
-                       s.parent_enrollment_id,s.anchor_profile_revision,
-                       s.anchor_history_session_count,s.anchor_d1_history_session_count,
-                       s.anchor_event_window_start,s.anchor_calendar_revision,s.scope,
-                       s.latest_observation_session,s.latest_observation_state,
-                       s.latest_lifecycle,s.latest_event_code,s.latest_quality_status,
-                       s.latest_reason_code,s.latest_evidence_rule_fact_id,
-                       s.latest_capture_id,s.latest_linked_enrollment_id,s.current_status,
-                       er.event_type,er.event_fact_id,er.event_evidence_fact_id,
-                       er.event_quality_status,er.event_reason,er.event_capture_id,
-                       er.event_state,er.event_lifecycle,er.event_comparability,
-                       er.event_previous_session
-                FROM event_rows er JOIN segments s ON s.enrollment_id=er.enrollment_id
-                {event_filter_clause}
-                ORDER BY er.event_type,s.source_symbol,s.enrollment_id
-                LIMIT %s OFFSET %s""",
-            event_base_params
-            + tuple(event_filter_params)
-            + (event_limit, event_offset),
-        )
-        event_page_rows = cursor.fetchall()
+            for r in (paged_json or [])
+        ]
+        daily_event_counts: dict[str, Any] = {}
+        observed_day_segment_count = 0
+        observed_day_symbol_count = 0
+        due_segment_count = 0
+        missing_due_segment_count = 0
+        unknown_day_count = 0
+        incomplete_day_count = 0
+        not_computed_day_count = 0
+        input_rule_fact_count = 0
+        input_rule_symbol_count = 0
+        total_event_count = 0
+        event_page_rows: list[tuple[Any, ...]] = []
+        if include_daily_events:
+            event_base = f"""{base}, actual AS MATERIALIZED (
+              SELECT o.source_enrollment_id AS enrollment_id,s.source_symbol,s.rule_id,
+                     o.event_code AS event_type,o.id AS event_fact_id,
+                     o.evidence_rule_fact_id AS event_evidence_fact_id,
+                     o.quality_status AS event_quality_status,o.reason_code AS event_reason,
+                     o.target_capture_id AS event_capture_id,
+                     o.observation_state AS event_state,o.lifecycle AS event_lifecycle,
+                     o.comparability_status AS event_comparability,
+                     o.previous_session AS event_previous_session
+              FROM segments s
+              JOIN source_research_observation_segment_days o
+                ON o.source_enrollment_id=s.enrollment_id
+              WHERE o.source_capture_id=%s AND o.observation_session=%s
+                AND NOT (o.event_code='REENTRY' AND o.linked_enrollment_id IS NOT NULL
+                         AND s.enrollment_kind<>'REENTRY')
+            ), expected AS MATERIALIZED (
+              SELECT s.enrollment_id,s.source_symbol,s.rule_id,s.t0_session,
+                     previous.id AS previous_fact_id,
+                     previous.observation_session AS previous_session,
+                     previous.observation_state AS previous_state,
+                     previous.lifecycle AS previous_lifecycle
+              FROM segments s
+              LEFT JOIN LATERAL (
+                SELECT o.id,o.observation_session,o.observation_state,o.lifecycle
+                FROM source_research_observation_segment_days o
+                WHERE o.source_enrollment_id=s.enrollment_id
+                  AND o.observation_session<%s
+                ORDER BY o.observation_session DESC,o.id DESC LIMIT 1
+              ) previous ON TRUE
+              WHERE (s.t0_session=%s OR previous.id IS NULL
+                     OR previous.lifecycle<>'EXITED')
+            ), missing AS (
+              SELECT e.enrollment_id,e.source_symbol,e.rule_id,
+                     CASE WHEN e.previous_fact_id IS NULL
+                          THEN 'NOT_COMPUTED' ELSE 'INCOMPLETE' END AS event_type,
+                     NULL::bigint AS event_fact_id,
+                     NULL::bigint AS event_evidence_fact_id,
+                     CASE WHEN e.previous_fact_id IS NULL
+                          THEN 'NOT_COMPUTED' ELSE 'INCOMPLETE' END
+                          AS event_quality_status,
+                     CASE WHEN e.previous_fact_id IS NULL
+                          THEN 'OBSERVATION_SEGMENT_NOT_COMPUTED'
+                          ELSE 'DUE_OBSERVATION_FACT_MISSING' END AS event_reason,
+                     NULL::bigint AS event_capture_id,e.previous_state AS event_state,
+                     e.previous_lifecycle AS event_lifecycle,
+                     'INCOMPLETE'::text AS event_comparability,
+                     e.previous_session AS event_previous_session
+              FROM expected e
+              WHERE NOT EXISTS (
+                SELECT 1 FROM actual a WHERE a.enrollment_id=e.enrollment_id
+              )
+            ), event_rows AS MATERIALIZED (
+              SELECT * FROM actual
+              UNION ALL
+              SELECT * FROM missing
+            )"""
+            event_base_params = params + (source_capture_id, as_of, as_of, as_of)
+            event_filter_conditions = []
+            event_filter_params: list[Any] = []
+            if event_code == "INCOMPLETE":
+                event_filter_conditions.append(
+                    "(event_type='INCOMPLETE' OR event_quality_status='INCOMPLETE')"
+                )
+            elif event_code is not None:
+                event_filter_conditions.append("event_type=%s")
+                event_filter_params.append(event_code)
+            if status is not None:
+                event_filter_conditions.append("s.current_status=%s")
+                event_filter_params.append(status)
+            event_filter_clause = (
+                "WHERE " + " AND ".join(event_filter_conditions)
+                if event_filter_conditions
+                else ""
+            )
+            cursor.execute(
+                f"""{event_base},
+                    ev_counts AS (
+                        SELECT event_type,count(DISTINCT enrollment_id) AS segment_count,
+                               count(DISTINCT source_symbol) AS source_symbol_count
+                        FROM event_rows GROUP BY event_type
+                    ),
+                    ev_filtered AS (
+                        SELECT s.enrollment_id,s.source_capture_id,s.source_symbol,s.rule_id,
+                               s.rule_version,s.t0_session,s.anchor_rule_fact_id,
+                               s.anchor_capture_id,s.enrollment_kind,s.enrollment_reason,
+                               s.parent_enrollment_id,s.anchor_profile_revision,
+                               s.anchor_history_session_count,s.anchor_d1_history_session_count,
+                               s.anchor_event_window_start,s.anchor_calendar_revision,s.scope,
+                               s.latest_observation_session,s.latest_observation_state,
+                               s.latest_lifecycle,s.latest_event_code,s.latest_quality_status,
+                               s.latest_reason_code,s.latest_evidence_rule_fact_id,
+                               s.latest_capture_id,s.latest_linked_enrollment_id,s.current_status,
+                               er.event_type,er.event_fact_id,er.event_evidence_fact_id,
+                               er.event_quality_status,er.event_reason,er.event_capture_id,
+                               er.event_state,er.event_lifecycle,er.event_comparability,
+                               er.event_previous_session
+                        FROM event_rows er JOIN segments s ON s.enrollment_id=er.enrollment_id
+                        {event_filter_clause}
+                    ),
+                    ev_paged AS (
+                        SELECT * FROM ev_filtered
+                        ORDER BY event_type,source_symbol,enrollment_id
+                        LIMIT %s OFFSET %s
+                    )
+                    SELECT
+                        (SELECT coalesce(json_agg(row_to_json(ev_counts) ORDER BY event_type), '[]'::json) FROM ev_counts),
+                        (SELECT count(*) FROM actual),
+                        (SELECT count(DISTINCT source_symbol) FROM actual),
+                        (SELECT count(*) FROM expected),
+                        (SELECT count(*) FROM missing),
+                        (SELECT count(*) FROM actual WHERE event_quality_status='UNKNOWN'),
+                        (SELECT count(*) FROM actual WHERE event_quality_status='INCOMPLETE'),
+                        (SELECT count(*) FROM missing WHERE event_type='NOT_COMPUTED'),
+                        (SELECT count(*) FROM ev_filtered),
+                        (SELECT coalesce(json_agg(row_to_json(ev_paged)), '[]'::json) FROM ev_paged)""",
+                event_base_params
+                + tuple(event_filter_params)
+                + (event_limit, event_offset),
+            )
+            (
+                ev_counts_json,
+                observed_day_segment_count,
+                observed_day_symbol_count,
+                due_segment_count,
+                missing_due_segment_count,
+                unknown_day_count,
+                incomplete_day_count,
+                not_computed_day_count,
+                total_event_count,
+                ev_paged_json,
+            ) = cursor.fetchone()
+            daily_event_counts = {
+                row["event_type"]: {
+                    "segment_count": int(row["segment_count"]),
+                    "source_symbol_count": int(row["source_symbol_count"]),
+                }
+                for row in (ev_counts_json or [])
+            }
+            event_page_rows = [
+                (
+                    int(r["enrollment_id"]),
+                    int(r["source_capture_id"]),
+                    r["source_symbol"],
+                    r["rule_id"],
+                    r["rule_version"],
+                    date.fromisoformat(r["t0_session"])
+                    if isinstance(r["t0_session"], str)
+                    else r["t0_session"],
+                    int(r["anchor_rule_fact_id"]),
+                    int(r["anchor_capture_id"]),
+                    r["enrollment_kind"],
+                    r["enrollment_reason"],
+                    int(r["parent_enrollment_id"])
+                    if r["parent_enrollment_id"] is not None
+                    else None,
+                    r["anchor_profile_revision"],
+                    r["anchor_history_session_count"],
+                    r["anchor_d1_history_session_count"],
+                    date.fromisoformat(r["anchor_event_window_start"])
+                    if isinstance(r["anchor_event_window_start"], str)
+                    else r["anchor_event_window_start"],
+                    r["anchor_calendar_revision"],
+                    r["scope"],
+                    date.fromisoformat(r["latest_observation_session"])
+                    if isinstance(r["latest_observation_session"], str)
+                    else r["latest_observation_session"],
+                    r["latest_observation_state"],
+                    r["latest_lifecycle"],
+                    r["latest_event_code"],
+                    r["latest_quality_status"],
+                    r["latest_reason_code"],
+                    int(r["latest_evidence_rule_fact_id"])
+                    if r["latest_evidence_rule_fact_id"] is not None
+                    else None,
+                    int(r["latest_capture_id"])
+                    if r["latest_capture_id"] is not None
+                    else None,
+                    int(r["latest_linked_enrollment_id"])
+                    if r["latest_linked_enrollment_id"] is not None
+                    else None,
+                    r["current_status"],
+                    r["event_type"],
+                    int(r["event_fact_id"]) if r["event_fact_id"] is not None else None,
+                    int(r["event_evidence_fact_id"])
+                    if r["event_evidence_fact_id"] is not None
+                    else None,
+                    r["event_quality_status"],
+                    r["event_reason"],
+                    int(r["event_capture_id"])
+                    if r["event_capture_id"] is not None
+                    else None,
+                    r["event_state"],
+                    r["event_lifecycle"],
+                    r["event_comparability"],
+                    date.fromisoformat(r["event_previous_session"])
+                    if isinstance(r["event_previous_session"], str)
+                    else r["event_previous_session"],
+                )
+                for r in (ev_paged_json or [])
+            ]
+            cursor.execute(
+                """SELECT count(*),count(DISTINCT source_symbol)
+                   FROM source_rule_evaluations
+                   WHERE source_capture_id=%s AND target_session=%s
+                     AND (%s::text IS NULL OR rule_id=%s)""",
+                (source_capture_id, as_of, rule_id, rule_id),
+            )
+            input_rule_fact_count, input_rule_symbol_count = cursor.fetchone()
         related_parent_ids = {
             row[10] for row in page_rows + event_page_rows if row[10] is not None
         }

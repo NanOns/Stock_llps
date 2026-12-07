@@ -32,10 +32,13 @@ export function renderStockDirectory(
     total = 0,
     page = 1,
     pageSize = 50,
+    sortBy = "rps20",
+    sortDir = "desc",
     loading = false,
     error = null,
     selectedSymbol = null,
     onOpenStock,
+    onSort,
     onPageChange,
     onRetry,
   },
@@ -58,10 +61,11 @@ export function renderStockDirectory(
 
   const columns = [
     {
-      key: "rank",
-      label: "排名",
+      key: "priority_rank",
+      label: "综合排名",
       numeric: true,
-      width: "66px",
+      sortable: true,
+      width: "78px",
       render: (r) => {
         if (r.priority_rank !== undefined && r.priority_rank !== null) {
           return `#${r.priority_rank}`;
@@ -97,9 +101,10 @@ export function renderStockDirectory(
       render: (r) => formatRawPrice(r.raw_close ?? r.close),
     },
     {
-      key: "pct",
+      key: "pct_chg",
       label: "涨跌幅",
       numeric: true,
+      sortable: true,
       render: (r) => {
         const v = r.raw_pct_chg ?? r.pct_chg ?? r.return_1d;
         const span = document.createElement("span");
@@ -137,12 +142,14 @@ export function renderStockDirectory(
       key: "rps20",
       label: "20日相对强度(RPS20)",
       numeric: true,
+      sortable: true,
       render: (r) => formatRankScore(r.rps20 ?? r.rps_20),
     },
     {
       key: "amount",
       label: "成交额",
       numeric: true,
+      sortable: true,
       render: (r) => formatAmountCny(r.raw_amount ?? r.amount),
     },
     {
@@ -233,11 +240,14 @@ export function renderStockDirectory(
     total,
     offset: (page - 1) * pageSize,
     limit: pageSize,
+    sortBy,
+    sortDir,
     loading,
     selectedKey: selectedSymbol,
     getRowKey: (r) => normalizeSourceSymbol(r),
-    maxHeight: "calc(100vh - 235px)",
+    maxHeight: "calc(100vh - 275px)",
     emptyState,
+    onSort,
     onRowClick: (r) => onOpenStock(normalizeSourceSymbol(r), r),
     onPageChange: (nextOffset, nextLimit) => {
       onPageChange(Math.floor(nextOffset / nextLimit) + 1, nextLimit);

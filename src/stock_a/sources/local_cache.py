@@ -204,12 +204,23 @@ def _track_phase(phase: str) -> None:
 
 
 def current_observation_date_str(config: Mapping[str, Any] | None = None) -> str:
-    """获取当前真实观察日（北京时间 YYYY-MM-DD），支持测试隔离注入。"""
+    """获取当前前复权缓存观察交易日（18:30 为界，支持测试隔离注入）。
+
+    绑定到最新已可用官方交易日（周五 18:30 后至下周一 18:30 前均锚定到周五），
+    消除周末及节假日跨自然日 00:00 触发的无效 QFQ2 缓存失效。
+    """
     if isinstance(config, Mapping):
         override = config.get("_source_cache_observation_context")
         if isinstance(override, str) and _OBS_CTX_RE.fullmatch(override.strip()):
             return override.strip()
-    return datetime.now(_SHANGHAI_TZ).date().isoformat()
+    try:
+        from stock_a.application.trading_day_resolver import (
+            resolve_qfq_observation_session,
+        )
+
+        return resolve_qfq_observation_session().isoformat()
+    except Exception:  # noqa: BLE001
+        return datetime.now(_SHANGHAI_TZ).date().isoformat()
 
 
 def _equivalent_qfq_observation_contexts(
@@ -220,8 +231,8 @@ def _equivalent_qfq_observation_contexts(
 ) -> tuple[str, ...]:
     """返回前复权缓存可安全复用的等价观察日列表。
 
-    仅在未显式指定 observation_context 时，允许休市日（周六/周日）及交易日 18:00 复权因子入库前
-    复用同一无复权变更窗口内的前一日缓存，避免跨午夜 00:00 触发无效全量重下。
+    仅在未显式指定 observation_context 时，允许休市日（周六/周日）及交易日 18:30 复权因子入库前
+    复用同一无复权变更窗口内的等价观察日缓存，避免跨午夜 00:00 触发无效全量重下。
     """
     if explicit or not _DATE_RE.fullmatch(obs_ctx):
         return (obs_ctx,)
@@ -237,8 +248,8 @@ def _equivalent_qfq_observation_contexts(
     elif weekday == 6:  # 周日：可复用周六、周五
         extras.append((obs_date - timedelta(days=1)).isoformat())
         extras.append((obs_date - timedelta(days=2)).isoformat())
-    elif now_dt.date() == obs_date and now_dt.hour < 18:
-        if weekday == 0:  # 周一 18:00 前：可复用周日、周六、周五
+    elif now_dt.date() == obs_date and (now_dt.hour, now_dt.minute) < (18, 30):
+        if weekday == 0:  # 周一 18:30 前：可复用周日、周六、周五
             extras.extend(
                 [
                     (obs_date - timedelta(days=1)).isoformat(),
@@ -246,8 +257,16 @@ def _equivalent_qfq_observation_contexts(
                     (obs_date - timedelta(days=3)).isoformat(),
                 ]
             )
-        else:  # 周二至周五 18:00 前：可复用前一日
+        else:  # 周二至周五 18:30 前：可复用前一日
             extras.append((obs_date - timedelta(days=1)).isoformat())
+    # 若 obs_ctx 已锚定到交易日（例如周五），同时兼容周末自然日下已写入的旧平铺缓存
+    if now_dt.date() > obs_date and (now_dt.date() - obs_date).days <= 3:
+        cur_d = now_dt.date()
+        while cur_d > obs_date:
+            iso = cur_d.isoformat()
+            if iso not in extras:
+                extras.append(iso)
+            cur_d -= timedelta(days=1)
     return (obs_ctx, *extras)
 
 
@@ -781,6 +800,14 @@ def _baostock_daily_dir(root: Path, adjustflag: str) -> Path:
     return root / "baostock" / "stock_daily" / coord_dir
 
 
+def _symbol_bucket_name(sym_tok: str) -> str:
+    """将证券代码标识（<交易所>_<6位代码>）映射为二级分桶目录名（<交易所>_<前3位>）。"""
+    parts = sym_tok.split("_", 1)
+    if len(parts) == 2 and len(parts[1]) >= 3:
+        return f"{parts[0]}_{parts[1][:3]}"
+    return sym_tok
+
+
 def _baostock_daily_path(
     root: Path,
     *,
@@ -791,6 +818,7 @@ def _baostock_daily_path(
     observation_context: str | None = None,
 ) -> Path:
     sym_tok = _safe_symbol_token(symbol)
+    bucket = _symbol_bucket_name(sym_tok)
     _validate_iso_date(start_date)
     _validate_iso_date(end_date)
     base = _baostock_daily_dir(root, adjustflag)
@@ -801,8 +829,58 @@ def _baostock_daily_path(
                 "SOURCE_CACHE_QFQ_CONTEXT_REQUIRED",
                 "前复权缓存必须绑定合法观察上下文。",
             )
-        return base / f"{sym_tok}_{start_date}_{end_date}_obs{obs}.json.gz"
-    return base / f"{sym_tok}_{start_date}_{end_date}.json.gz"
+        return (
+            base
+            / f"obs{obs}"
+            / bucket
+            / f"{sym_tok}_{start_date}_{end_date}_obs{obs}.json.gz"
+        )
+    return base / bucket / f"{sym_tok}_{start_date}_{end_date}.json.gz"
+
+
+def _candidate_daily_symbol_files(
+    base_dir: Path,
+    sym_tok: str,
+    *,
+    adjustflag: str,
+    observation_context: str | None,
+    allow_older_qfq_obs: bool,
+) -> list[Path]:
+    """收集某证券的全部候选缓存文件：优先新二级分桶目录，同时无缝兼容旧平铺根目录。"""
+    bucket = _symbol_bucket_name(sym_tok)
+    obs_suffix = (
+        f"_obs{observation_context}.json.gz"
+        if adjustflag == "2" and not allow_older_qfq_obs
+        else None
+    )
+    results: list[Path] = []
+    seen: set[str] = set()
+
+    def _collect(directory: Path) -> None:
+        for fp in _list_cached_symbol_files(directory, sym_tok, obs_suffix=obs_suffix):
+            key = os.path.normcase(str(fp))
+            if key not in seen:
+                seen.add(key)
+                results.append(fp)
+
+    if adjustflag == "2":
+        if not allow_older_qfq_obs and observation_context:
+            _collect(base_dir / f"obs{observation_context}" / bucket)
+        else:
+            try:
+                with os.scandir(base_dir) as it:
+                    for entry in it:
+                        if entry.is_dir() and entry.name.startswith("obs"):
+                            _collect(Path(entry.path) / bucket)
+            except OSError:
+                pass
+        # 兼容历史平铺在 qfq2/ 根目录的文件
+        _collect(base_dir)
+    else:
+        _collect(base_dir / bucket)
+        # 兼容历史平铺在 raw3/ 根目录的文件
+        _collect(base_dir)
+    return results
 
 
 def _validate_baostock_daily_payload(
@@ -1148,13 +1226,14 @@ def _scan_valid_baostock_daily_segments(
     target_set = set(target_dates)
     req_s = target_dates[0]
     req_e = target_dates[-1]
-    obs_suffix = (
-        f"_obs{observation_context}.json.gz"
-        if adjustflag == "2" and not allow_older_qfq_obs
-        else None
-    )
     candidates: list[tuple[str, int, date, date, Path]] = []
-    for fp in _list_cached_symbol_files(base_dir, sym_tok, obs_suffix=obs_suffix):
+    for fp in _candidate_daily_symbol_files(
+        base_dir,
+        sym_tok,
+        adjustflag=adjustflag,
+        observation_context=observation_context,
+        allow_older_qfq_obs=allow_older_qfq_obs,
+    ):
         if not fp.name.endswith(".json.gz") or not fp.is_file():
             continue
         stem = fp.name[:-8]
@@ -2323,3 +2402,218 @@ def read_tdx_remote_sector_cache(
     _track_inc("cache_hits", 1)
     _track_inc("tdx_cache_hits", 1)
     return rebuilt, observed_at
+
+
+# ---------------------------------------------------------------------------
+# 6. 本地原始缓存目录二级分桶整理与过期/冗余碎片清理（安全同盘操作）
+# ---------------------------------------------------------------------------
+
+
+def _parse_daily_cache_filename(
+    filename: str, *, adjustflag: str
+) -> tuple[str, date, date, str | None] | None:
+    if not filename.endswith(".json.gz"):
+        return None
+    parts = filename[:-8].split("_")
+    if len(parts) < 4:
+        return None
+    sym_tok = f"{parts[0]}_{parts[1]}"
+    if not re.fullmatch(r"(SH|SZ|BJ)_[0-9]{6}", sym_tok):
+        return None
+    try:
+        cs = date.fromisoformat(parts[2])
+        ce = date.fromisoformat(parts[3])
+    except ValueError:
+        return None
+    if adjustflag == "2":
+        if len(parts) < 5 or not parts[4].startswith("obs"):
+            return None
+        obs = parts[4][3:]
+        if not _OBS_CTX_RE.fullmatch(obs):
+            return None
+        return sym_tok, cs, ce, obs
+    return sym_tok, cs, ce, None
+
+
+def reorganize_baostock_daily_cache_buckets(
+    config: Mapping[str, Any] | None,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """将历史平铺在 raw3/ 与 qfq2/ 根目录的日线缓存同盘原子归位至二级分桶子目录。"""
+    root = resolve_active_cache_root(config, create_if_missing=False)
+    if root is None:
+        return {
+            "status": "SKIPPED_DISABLED",
+            "dry_run": dry_run,
+            "moved_raw3": 0,
+            "moved_qfq2": 0,
+            "deduped_existing": 0,
+        }
+    moved_raw3 = 0
+    moved_qfq2 = 0
+    deduped = 0
+    for adjustflag in ("3", "2"):
+        base_dir = _baostock_daily_dir(root, adjustflag)
+        if not base_dir.is_dir():
+            continue
+        try:
+            entries = list(os.scandir(base_dir))
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_file():
+                continue
+            parsed = _parse_daily_cache_filename(entry.name, adjustflag=adjustflag)
+            if parsed is None:
+                continue
+            sym_tok, _cs, _ce, obs = parsed
+            bucket = _symbol_bucket_name(sym_tok)
+            dest_dir = (
+                base_dir / f"obs{obs}" / bucket
+                if adjustflag == "2" and obs
+                else base_dir / bucket
+            )
+            dest = dest_dir / entry.name
+            src = Path(entry.path)
+            if dest.exists():
+                deduped += 1
+                if not dry_run:
+                    try:
+                        src.unlink()
+                    except OSError:
+                        pass
+                continue
+            if not dry_run:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                os.replace(str(src), str(dest))
+            if adjustflag == "3":
+                moved_raw3 += 1
+            else:
+                moved_qfq2 += 1
+    if not dry_run and (moved_raw3 or moved_qfq2 or deduped):
+        clear_local_cache_dir_index()
+    return {
+        "status": "OK",
+        "dry_run": dry_run,
+        "moved_raw3": moved_raw3,
+        "moved_qfq2": moved_qfq2,
+        "deduped_existing": deduped,
+    }
+
+
+def prune_baostock_daily_cache(
+    config: Mapping[str, Any] | None,
+    *,
+    keep_recent_qfq_obs_count: int = 5,
+    prune_covered_raw3: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """清理过期 QFQ2 观察日目录/文件与被更大区间完全覆盖的冗余 RAW3 切片。"""
+    root = resolve_active_cache_root(config, create_if_missing=False)
+    if root is None:
+        return {
+            "status": "SKIPPED_DISABLED",
+            "dry_run": dry_run,
+            "removed_qfq_files": 0,
+            "removed_raw3_files": 0,
+            "freed_bytes": 0,
+        }
+    keep_n = max(1, int(keep_recent_qfq_obs_count))
+    removed_qfq = 0
+    removed_raw3 = 0
+    freed_bytes = 0
+
+    # 1. 清理过期 QFQ2（仅保留最近 keep_n 个观察日）
+    qfq_base = _baostock_daily_dir(root, "2")
+    if qfq_base.is_dir():
+        obs_contexts: set[str] = set()
+        obs_dirs: dict[str, Path] = {}
+        flat_qfq_files: list[tuple[str, Path]] = []
+        try:
+            for entry in os.scandir(qfq_base):
+                if entry.is_dir() and entry.name.startswith("obs"):
+                    obs_val = entry.name[3:]
+                    if _OBS_CTX_RE.fullmatch(obs_val):
+                        obs_contexts.add(obs_val)
+                        obs_dirs[obs_val] = Path(entry.path)
+                elif entry.is_file():
+                    parsed = _parse_daily_cache_filename(entry.name, adjustflag="2")
+                    if parsed is not None and parsed[3]:
+                        obs_contexts.add(parsed[3])
+                        flat_qfq_files.append((parsed[3], Path(entry.path)))
+        except OSError:
+            pass
+        keep_obs = set(sorted(obs_contexts, reverse=True)[:keep_n])
+        for obs_val, obs_path in obs_dirs.items():
+            if obs_val in keep_obs:
+                continue
+            for root_dir, _dirs, files in os.walk(obs_path):
+                for fname in files:
+                    fp = Path(root_dir) / fname
+                    try:
+                        freed_bytes += fp.stat().st_size
+                    except OSError:
+                        pass
+                    removed_qfq += 1
+            if not dry_run:
+                shutil.rmtree(obs_path, ignore_errors=True)
+        for obs_val, fp in flat_qfq_files:
+            if obs_val in keep_obs:
+                continue
+            try:
+                freed_bytes += fp.stat().st_size
+            except OSError:
+                pass
+            removed_qfq += 1
+            if not dry_run:
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+
+    # 2. 清理已被同一证券更大区间完全覆盖的冗余 RAW3 切片
+    raw_base = _baostock_daily_dir(root, "3")
+    if prune_covered_raw3 and raw_base.is_dir():
+        by_sym: dict[str, list[tuple[date, date, Path]]] = {}
+        for root_dir, _dirs, files in os.walk(raw_base):
+            for fname in files:
+                parsed = _parse_daily_cache_filename(fname, adjustflag="3")
+                if parsed is None:
+                    continue
+                sym_tok, cs, ce, _ = parsed
+                by_sym.setdefault(sym_tok, []).append((cs, ce, Path(root_dir) / fname))
+        for _sym_tok, items in by_sym.items():
+            if len(items) <= 1:
+                continue
+            # 按跨度降序排列，仅在更大区间文件可读合法时删除被严格包含的子切片
+            items.sort(key=lambda x: ((x[1] - x[0]).days, x[1]), reverse=True)
+            kept: list[tuple[date, date, Path]] = []
+            for cs, ce, fp in items:
+                covered_by_kept = any(ks <= cs and ce <= ke for ks, ke, _kfp in kept)
+                if covered_by_kept:
+                    try:
+                        freed_bytes += fp.stat().st_size
+                    except OSError:
+                        pass
+                    removed_raw3 += 1
+                    if not dry_run:
+                        try:
+                            fp.unlink()
+                        except OSError:
+                            pass
+                else:
+                    # 校验将作为覆盖基准的大文件未损坏，防止损坏大文件导致误删完好小切片
+                    if _read_json_gz(fp) is not None:
+                        kept.append((cs, ce, fp))
+
+    if not dry_run and (removed_qfq or removed_raw3):
+        clear_local_cache_dir_index()
+    return {
+        "status": "OK",
+        "dry_run": dry_run,
+        "keep_recent_qfq_obs_count": keep_n,
+        "removed_qfq_files": removed_qfq,
+        "removed_raw3_files": removed_raw3,
+        "freed_bytes": freed_bytes,
+    }
