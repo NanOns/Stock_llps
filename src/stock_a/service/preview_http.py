@@ -4613,12 +4613,28 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             LEFT JOIN stock.source_symbol_display_names n ON n.source_symbol = p.source_symbol
                             LEFT JOIN stock.source_raw_daily r
                                 ON r.source_symbol = p.source_symbol AND r.session_date = %s
-                            LEFT JOIN stock.stock_risk_day_facts rk
-                                ON rk.source_symbol = p.source_symbol AND rk.target_session = %s
-                            LEFT JOIN stock.stock_risk_day_facts prk
-                                ON %s::date IS NOT NULL
-                               AND prk.source_symbol = p.source_symbol
-                               AND prk.target_session = %s::date
+                            LEFT JOIN LATERAL (
+                                SELECT
+                                    risk_level,
+                                    risk_contract,
+                                    acute_shock_value,
+                                    acute_shock_quality,
+                                    acute_shock_confirmed_reasons,
+                                    exposure_confirmed_flags,
+                                    exposure_unknown_flags,
+                                    exposure_quality
+                                FROM stock.stock_risk_day_facts
+                                WHERE target_session = %s
+                                  AND source_symbol = p.source_symbol
+                                LIMIT 1
+                            ) rk ON TRUE
+                            LEFT JOIN LATERAL (
+                                SELECT risk_contract, risk_level, risk_quality
+                                FROM stock.stock_risk_day_facts
+                                WHERE target_session = %s::date
+                                  AND source_symbol = p.source_symbol
+                                LIMIT 1
+                            ) prk ON %s::date IS NOT NULL
                             LEFT JOIN stock.d2_primary_episode_day_facts d2
                                 ON d2.entity_type = 'STOCK'
                                AND d2.entity_id = p.source_symbol
@@ -4919,17 +4935,6 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     f.priority_rank,
                                     f.priority_status,
                                     COALESCE(d2e.scenario, 'NONE') AS primary_scenario,
-                                    rk.risk_level,
-                                    rk.risk_contract,
-                                    rk.acute_shock_value,
-                                    rk.acute_shock_quality,
-                                    rk.acute_shock_confirmed_reasons,
-                                    rk.exposure_confirmed_flags,
-                                    rk.exposure_unknown_flags,
-                                    rk.exposure_quality,
-                                    prk.risk_contract AS prior_risk_contract,
-                                    prk.risk_level AS prior_risk_level,
-                                    prk.risk_quality AS prior_risk_quality,
                                     cs.rps5,
                                     cs.rps20,
                                     d2.primary_status,
@@ -4947,11 +4952,6 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 FROM filtered f
                                 LEFT JOIN stock.source_symbol_display_names n ON n.source_symbol = f.source_symbol
                                 LEFT JOIN stock.source_raw_daily r ON r.source_symbol = f.source_symbol AND r.session_date = %s
-                                LEFT JOIN stock.stock_risk_day_facts rk ON rk.source_symbol = f.source_symbol AND rk.target_session = %s
-                                LEFT JOIN stock.stock_risk_day_facts prk
-                                    ON %s::date IS NOT NULL
-                                   AND prk.source_symbol = f.source_symbol
-                                   AND prk.target_session = %s::date
                                 LEFT JOIN stock.source_cross_section_day_facts cs ON cs.source_symbol = f.source_symbol AND cs.target_session = %s
                                 LEFT JOIN stock.d2_primary_episode_day_facts d2
                                     ON d2.entity_type = 'STOCK' AND d2.entity_id = f.source_symbol AND d2.session_date = %s
@@ -4975,23 +4975,45 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 p.priority_rank,
                                 p.priority_status,
                                 p.primary_scenario,
-                                p.risk_level,
+                                rk.risk_level,
                                 p.rps5,
                                 p.rps20,
                                 p.primary_status,
                                 t.total_cnt,
-                                p.risk_contract,
-                                p.acute_shock_value,
-                                p.acute_shock_quality,
-                                p.acute_shock_confirmed_reasons,
-                                p.exposure_confirmed_flags,
-                                p.exposure_unknown_flags,
-                                p.exposure_quality,
-                                p.prior_risk_contract,
-                                p.prior_risk_level,
-                                p.prior_risk_quality
+                                rk.risk_contract,
+                                rk.acute_shock_value,
+                                rk.acute_shock_quality,
+                                rk.acute_shock_confirmed_reasons,
+                                rk.exposure_confirmed_flags,
+                                rk.exposure_unknown_flags,
+                                rk.exposure_quality,
+                                prk.risk_contract,
+                                prk.risk_level,
+                                prk.risk_quality
                             FROM tot t
                             LEFT JOIN paged p ON TRUE
+                            LEFT JOIN LATERAL (
+                                SELECT
+                                    risk_level,
+                                    risk_contract,
+                                    acute_shock_value,
+                                    acute_shock_quality,
+                                    acute_shock_confirmed_reasons,
+                                    exposure_confirmed_flags,
+                                    exposure_unknown_flags,
+                                    exposure_quality
+                                FROM stock.stock_risk_day_facts
+                                WHERE target_session = %s
+                                  AND source_symbol = p.source_symbol
+                                LIMIT 1
+                            ) rk ON TRUE
+                            LEFT JOIN LATERAL (
+                                SELECT risk_contract, risk_level, risk_quality
+                                FROM stock.stock_risk_day_facts
+                                WHERE target_session = %s::date
+                                  AND source_symbol = p.source_symbol
+                                LIMIT 1
+                            ) prk ON %s::date IS NOT NULL
                             ORDER BY p.rn ASC NULLS LAST
                             """,
                             (
@@ -5005,12 +5027,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 priority_status_ch,
                                 target,
                                 target,
-                                prev_session_ch,
-                                prev_session_ch,
-                                target,
                                 target,
                                 limit_ch,
                                 offset_ch,
+                                target,
+                                prev_session_ch,
+                                prev_session_ch,
                             ),
                         )
                         ch_rows = cur.fetchall()
@@ -5433,13 +5455,47 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     prk.risk_level,
                                     prk.risk_quality
                                 FROM stock.source_raw_daily r
-                                LEFT JOIN stock.stock_risk_day_facts rk
-                                    ON rk.source_symbol = r.source_symbol
-                                   AND rk.target_session = r.session_date
-                                LEFT JOIN stock.stock_risk_day_facts prk
-                                    ON %s::date IS NOT NULL
-                                   AND prk.source_symbol = r.source_symbol
-                                   AND prk.target_session = %s::date
+                                LEFT JOIN LATERAL (
+                                    SELECT
+                                        risk_level,
+                                        risk_quality,
+                                        risk_reason,
+                                        lower_bound,
+                                        upper_bound,
+                                        primary_reason,
+                                        confirmed_reasons,
+                                        possible_reasons,
+                                        structure_applicability,
+                                        support_applicability,
+                                        damage_value,
+                                        damage_quality,
+                                        extension_value,
+                                        extension_quality,
+                                        invalidated_value,
+                                        invalidated_quality,
+                                        shallow_breach_value,
+                                        shallow_breach_quality,
+                                        risk_contract,
+                                        acute_shock_value,
+                                        acute_shock_quality,
+                                        acute_shock_possible,
+                                        acute_shock_confirmed_reasons,
+                                        acute_shock_possible_reasons,
+                                        exposure_confirmed_flags,
+                                        exposure_unknown_flags,
+                                        exposure_quality
+                                    FROM stock.stock_risk_day_facts
+                                    WHERE target_session = r.session_date
+                                      AND source_symbol = r.source_symbol
+                                    LIMIT 1
+                                ) rk ON TRUE
+                                LEFT JOIN LATERAL (
+                                    SELECT risk_contract, risk_level, risk_quality
+                                    FROM stock.stock_risk_day_facts
+                                    WHERE target_session = %s::date
+                                      AND source_symbol = r.source_symbol
+                                    LIMIT 1
+                                ) prk ON %s::date IS NOT NULL
                                 LEFT JOIN stock.d2_primary_episode_day_facts d2
                                     ON d2.entity_type = 'STOCK'
                                    AND d2.entity_id = r.source_symbol

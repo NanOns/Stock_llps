@@ -1306,67 +1306,69 @@ def _read_stock_radar_and_near_miss_in_cursor(
         nm_items.append(item)
 
     # 复用前后日已持久化 stock_risk_day_facts.risk_contract 派生只读规则切换说明（无其他 Radar 事件时同样可读回）
+    # 采用两次单表索引扫描 + Python 哈希字典 O(N) 匹配，完全免疫 PG MCV 统计滞后导致的 O(N^2) 自连接退化
     rule_change_explanations: list[dict[str, Any]] = []
     prior_session = resolve_prior_official_session(session_date)
     if prior_session is not None:
-        rc_where = ["cur.target_session = %s"]
-        rc_params: list[Any] = [prior_session, session_date]
-        if source_symbol is not None:
-            rc_where.append("cur.source_symbol = %s")
-            rc_params.append(source_symbol)
-        rc_rows = cursor.execute(
+        cur_rows = cursor.execute(
             f"""
-            SELECT cur.source_symbol,
-                   cur.risk_contract,
-                   cur.risk_level,
-                   cur.risk_quality,
-                   prev.risk_contract AS prior_risk_contract,
-                   prev.risk_level AS prior_risk_level,
-                   prev.risk_quality AS prior_risk_quality
-            FROM stock.stock_risk_day_facts cur
-            JOIN stock.stock_risk_day_facts prev
-              ON prev.source_symbol = cur.source_symbol
-             AND prev.target_session = %s
-            WHERE {" AND ".join(rc_where)}
-              AND (
-                  cur.risk_contract IS DISTINCT FROM prev.risk_contract
-                  OR cur.risk_contract = 'UNKNOWN'
-                  OR prev.risk_contract = 'UNKNOWN'
-              )
-            ORDER BY cur.source_symbol ASC
+            SELECT source_symbol, risk_contract, risk_level, risk_quality
+            FROM stock.stock_risk_day_facts
+            WHERE {" AND ".join(where)}
+            ORDER BY source_symbol ASC
             """,
-            tuple(rc_params),
+            tuple(params),
         ).fetchall()
-        for (
-            sym_val,
-            curr_contract,
-            curr_level,
-            _curr_quality,
-            prior_contract,
-            prior_level,
-            prior_quality,
-        ) in rc_rows:
-            rc_ctx = build_risk_rule_change_context(
-                current_contract=curr_contract,
-                prior_contract=prior_contract,
-                prior_session=prior_session,
-                prior_risk_level=prior_level,
-                prior_risk_quality=prior_quality,
-            )
-            if rc_ctx["risk_rule_changed"]:
-                rule_change_explanations.append(
-                    {
-                        "source_symbol": str(sym_val),
-                        "target_session": session_date.isoformat(),
-                        "prior_session": prior_session.isoformat(),
-                        "prior_risk_contract": prior_contract,
-                        "risk_contract": curr_contract,
-                        "prior_risk_level": prior_level,
-                        "risk_level": curr_level,
-                        "annotation_flags": list(rc_ctx["rule_change_annotations"]),
-                        "explanation": rc_ctx["risk_rule_change_note"],
-                    }
+        if cur_rows:
+            prev_where = ["target_session = %s"]
+            prev_params: list[Any] = [prior_session]
+            if source_symbol is not None:
+                prev_where.append("source_symbol = %s")
+                prev_params.append(source_symbol)
+            prev_rows = cursor.execute(
+                f"""
+                SELECT source_symbol, risk_contract, risk_level, risk_quality
+                FROM stock.stock_risk_day_facts
+                WHERE {" AND ".join(prev_where)}
+                """,
+                tuple(prev_params),
+            ).fetchall()
+            prev_by_symbol = {
+                str(r[0]): (r[1], r[2], r[3]) for r in prev_rows if r[0] is not None
+            }
+            for sym_val, curr_contract, curr_level, _curr_quality in cur_rows:
+                sym_str = str(sym_val)
+                prev_info = prev_by_symbol.get(sym_str)
+                if prev_info is None:
+                    continue
+                prior_contract, prior_level, prior_quality = prev_info
+                if (
+                    curr_contract == prior_contract
+                    and curr_contract != "UNKNOWN"
+                    and prior_contract != "UNKNOWN"
+                ):
+                    continue
+                rc_ctx = build_risk_rule_change_context(
+                    current_contract=curr_contract,
+                    prior_contract=prior_contract,
+                    prior_session=prior_session,
+                    prior_risk_level=prior_level,
+                    prior_risk_quality=prior_quality,
                 )
+                if rc_ctx["risk_rule_changed"]:
+                    rule_change_explanations.append(
+                        {
+                            "source_symbol": sym_str,
+                            "target_session": session_date.isoformat(),
+                            "prior_session": prior_session.isoformat(),
+                            "prior_risk_contract": prior_contract,
+                            "risk_contract": curr_contract,
+                            "prior_risk_level": prior_level,
+                            "risk_level": curr_level,
+                            "annotation_flags": list(rc_ctx["rule_change_annotations"]),
+                            "explanation": rc_ctx["risk_rule_change_note"],
+                        }
+                    )
 
     return {
         "session_date": session_date.isoformat(),
