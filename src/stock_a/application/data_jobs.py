@@ -5655,6 +5655,16 @@ class DataJobCoordinator:
                 "error_code": err_code or "BAOSTOCK_RETRY_EXHAUSTED",
                 "error_message": err_msg or "自动断点续跑已达到重试上限并停止。",
             }
+        # 服务重启导致的中断（INTERRUPTED / PROCESS_RESTARTED）属于可恢复断点，
+        # 交回现有 plan/start 断点恢复机制从已核验单元继续执行，不得归为不可恢复错误。
+        if status == "INTERRUPTED" and err_code in {"", "PROCESS_RESTARTED"}:
+            return None
+        # 上游变更、派生结果清理或部分单元待补齐造成的 INCOMPLETE（非显式阻断/合同致命错）
+        # 应交由现役 plan 按实际业务完成水位与补缺计划判断，不得一律停止当日更新。
+        if status == "INCOMPLETE" and not err_code.startswith(
+            ("BLOCKED_", "NOT_AUTHORIZED", "DATA_JOB_")
+        ):
+            return None
         return {
             "category": "UNRECOVERABLE_ERROR",
             "job_id": job_id_str,
