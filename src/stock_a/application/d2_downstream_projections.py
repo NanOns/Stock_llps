@@ -26,7 +26,13 @@ from stock_a.research.priority_radar import (
     sort_radar_events,
     support_observation_to_structure_rank,
 )
-from stock_a.research.risk import RiskResult, compose as compose_risk
+from stock_a.research.risk import (
+    CONTRACT as RISK_CONTRACT,
+    AcuteShockAssessment,
+    ExposureAssessment,
+    RiskResult,
+    compose as compose_risk,
+)
 from stock_a.research.state import State, primary_episode
 from stock_a.research.structure import SupportObservation
 
@@ -47,6 +53,8 @@ class StockProjectionInput:
     extension: Fact
     invalidated: Fact
     shallow_breach: Fact
+    acute_shock: AcuteShockAssessment
+    exposure: ExposureAssessment
     structure_applicability: str  # ABSENT / LINKED / UNKNOWN
     support_applicability: str  # ABSENT / LINKED / UNKNOWN
     linked_support_observations: tuple[SupportObservation, ...]
@@ -364,6 +372,8 @@ class StockRiskRow:
     extension_detail: RiskComponentDetail | None = None
     invalidated_detail: RiskComponentDetail | None = None
     shallow_breach_detail: RiskComponentDetail | None = None
+    acute_shock_detail: RiskComponentDetail | None = None
+    exposure: ExposureAssessment | None = None
     linked_anchor_ids: tuple[str, ...] = ()
 
 
@@ -445,6 +455,12 @@ def compose_three_family_risk_summary(
         for ev in stock_radar_events
         if ev.event_type in {"RISK_WORSENED", "RISK_IMPROVED"}
     )
+    stock_contracts = {r.risk.contract for r in stock_risk_rows if r.risk.contract}
+    stock_contract_label = (
+        next(iter(stock_contracts))
+        if len(stock_contracts) == 1
+        else (RISK_CONTRACT if not stock_contracts else "MIXED_RISK_CONTRACTS")
+    )
     stock_summary = SingleFamilyRiskSummary(
         family="stock",
         total=stock_total,
@@ -453,7 +469,7 @@ def compose_three_family_risk_summary(
         coverage=Fraction(stock_known, stock_total) if stock_total > 0 else None,
         level_counts=stock_levels,
         changed_count=stock_changed,
-        source_contract="STOCK_A_STOCK_RISK_COMPOSITION_R1",
+        source_contract=stock_contract_label,
     )
 
     def _from_r03_mapping(
@@ -657,7 +673,7 @@ def build_d2_downstream_projections(
         curr_state = _find_state_by_episode(item.current_states, selected_ep_id)
         prev_state = _find_state_by_episode(item.prior_states, prev_ep_id)
 
-        # 1. 股票综合风险
+        # 1. 股票综合风险（R2 五维有限域归并）
         risk_result = compose_risk(
             entity_id=item.entity_id,
             session=item.session,
@@ -669,10 +685,33 @@ def build_d2_downstream_projections(
             extension=item.extension,
             invalidated=item.invalidated,
             shallow_breach=item.shallow_breach,
+            acute_shock=item.acute_shock,
             capability_state=item.capability_state,
         )
         if risk_result.level.quality == "OBSERVED":
             risk_known += 1
+
+        acute_detail = (
+            RiskComponentDetail(
+                value=str(item.acute_shock.field.value),
+                quality="OBSERVED",
+                reason=item.acute_shock.field.reason,
+            )
+            if item.acute_shock.field.quality == "OBSERVED"
+            and item.acute_shock.field.value is not None
+            else RiskComponentDetail(
+                value=None,
+                quality="NOT_APPLICABLE",
+                reason=item.acute_shock.field.reason or "CONFIRMED_SUSPENSION",
+            )
+            if item.acute_shock.field.quality == "NOT_APPLICABLE"
+            else RiskComponentDetail(
+                value=None,
+                quality="UNKNOWN",
+                reason=item.acute_shock.field.reason
+                or "ACUTE_SHOCK_COMPLETION_AMBIGUOUS",
+            )
+        )
 
         linked_anchor_ids = tuple(
             sorted(
@@ -698,6 +737,8 @@ def build_d2_downstream_projections(
                 shallow_breach_detail=fact_to_risk_component_detail(
                     item.shallow_breach, anchor_ids=linked_anchor_ids
                 ),
+                acute_shock_detail=acute_detail,
+                exposure=item.exposure,
                 linked_anchor_ids=linked_anchor_ids,
             )
         )

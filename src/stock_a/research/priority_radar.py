@@ -647,11 +647,23 @@ def generate_stock_radar_events(
     annotations: list[str] = []
     if prior_mode == "FIRST_OBSERVATION":
         annotations.append("FIRST_OBSERVED")
-    if prior_mode == "MODEL_BOUNDARY" or (
+    d2_rule_changed = prior_mode == "MODEL_BOUNDARY" or (
         prior_state is not None
         and current_state is not None
         and prior_state.rule_identity != current_state.rule_identity
-    ):
+    )
+    risk_rule_changed = (
+        prior_risk is not None
+        and current_risk is not None
+        and (
+            not prior_risk.contract
+            or prior_risk.contract == "UNKNOWN"
+            or not current_risk.contract
+            or current_risk.contract == "UNKNOWN"
+            or prior_risk.contract != current_risk.contract
+        )
+    )
+    if d2_rule_changed or risk_rule_changed:
         annotations.append("RULE_CHANGED")
 
     curr_ep = (
@@ -669,7 +681,7 @@ def generate_stock_radar_events(
         else None
     )
     if (
-        "RULE_CHANGED" not in annotations
+        not d2_rule_changed
         and "FIRST_OBSERVED" not in annotations
         and prior_primary.quality == "OBSERVED"
         and current_primary.quality == "OBSERVED"
@@ -678,12 +690,13 @@ def generate_stock_radar_events(
         annotations.append("SELECTION_CHANGED")
 
     if (
-        "RULE_CHANGED" not in annotations
+        not d2_rule_changed
         and "FIRST_OBSERVED" not in annotations
         and "SELECTION_CHANGED" not in annotations
         and (
             (
-                prior_risk is not None
+                not risk_rule_changed
+                and prior_risk is not None
                 and current_risk is not None
                 and prior_risk.level.quality == "UNKNOWN_DATA"
                 and current_risk.level.quality == "OBSERVED"
@@ -756,10 +769,11 @@ def generate_stock_radar_events(
                 )
             )
 
-    # 风险变化仅在同规则、非首观测、非换主且可比适用性下比较
+    # 风险变化仅在同风险合同、非首观测、非换主且可比适用性下比较
     risk_comparable = (
         "FIRST_OBSERVED" not in annotation_tuple
-        and "RULE_CHANGED" not in annotation_tuple
+        and not d2_rule_changed
+        and not risk_rule_changed
         and "SELECTION_CHANGED" not in annotation_tuple
         and prior_risk is not None
         and current_risk is not None
@@ -767,6 +781,7 @@ def generate_stock_radar_events(
         and current_risk.level.quality == "OBSERVED"
         and prior_risk.structure_na == current_risk.structure_na
         and prior_risk.support_na == current_risk.support_na
+        and prior_risk.acute_shock_na == current_risk.acute_shock_na
     )
     if risk_comparable:
         assert prior_risk is not None and current_risk is not None

@@ -24,6 +24,7 @@ import {
   boardKindLabel,
   localizeBusinessText,
   marketClassLabel,
+  reasonLabel,
   riskLabel,
   scenarioLabel,
   statusLabel,
@@ -525,7 +526,16 @@ export function mount(root, routeContext) {
             const lv = s.risk_level || s.stock_risk_level || "UNKNOWN";
             const tag = document.createElement("span");
             tag.className = statusTagClass(lv);
-            tag.textContent = riskLabel(lv);
+            const acuteReasons = Array.isArray(s.acute_shock_confirmed_reasons)
+              ? s.acute_shock_confirmed_reasons
+              : [];
+            tag.textContent =
+              acuteReasons.length > 0
+                ? `${riskLabel(lv)}·${reasonLabel(acuteReasons[0])}`
+                : riskLabel(lv);
+            if (acuteReasons.length > 0) {
+              tag.title = `急性量价冲击：${acuteReasons.map((r) => reasonLabel(r)).join("；")}`;
+            }
             return tag;
           },
         },

@@ -4592,7 +4592,14 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 rd.why_now,
                                 rd.waiting_for,
                                 rd.invalid_if,
-                                t.total_cnt
+                                t.total_cnt,
+                                rk.risk_contract,
+                                rk.acute_shock_value,
+                                rk.acute_shock_quality,
+                                rk.acute_shock_confirmed_reasons,
+                                rk.exposure_confirmed_flags,
+                                rk.exposure_unknown_flags,
+                                rk.exposure_quality
                             FROM tot t
                             LEFT JOIN paged p ON TRUE
                             LEFT JOIN stock.source_symbol_display_names n ON n.source_symbol = p.source_symbol
@@ -4691,6 +4698,19 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     "why_now": row[17],
                                     "waiting_for": row[18],
                                     "invalid_if": row[19],
+                                    "risk_contract": row[21],
+                                    "acute_shock_value": row[22],
+                                    "acute_shock_quality": row[23],
+                                    "acute_shock_confirmed_reasons": list(row[24])
+                                    if row[24] is not None
+                                    else None,
+                                    "exposure_confirmed_flags": list(row[25])
+                                    if row[25] is not None
+                                    else None,
+                                    "exposure_unknown_flags": list(row[26])
+                                    if row[26] is not None
+                                    else None,
+                                    "exposure_quality": row[27],
                                 }
                             )
                     self._send_json(
@@ -4873,6 +4893,13 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     f.priority_status,
                                     COALESCE(d2e.scenario, 'NONE') AS primary_scenario,
                                     rk.risk_level,
+                                    rk.risk_contract,
+                                    rk.acute_shock_value,
+                                    rk.acute_shock_quality,
+                                    rk.acute_shock_confirmed_reasons,
+                                    rk.exposure_confirmed_flags,
+                                    rk.exposure_unknown_flags,
+                                    rk.exposure_quality,
                                     cs.rps5,
                                     cs.rps20,
                                     d2.primary_status,
@@ -4918,7 +4945,14 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 p.rps5,
                                 p.rps20,
                                 p.primary_status,
-                                t.total_cnt
+                                t.total_cnt,
+                                p.risk_contract,
+                                p.acute_shock_value,
+                                p.acute_shock_quality,
+                                p.acute_shock_confirmed_reasons,
+                                p.exposure_confirmed_flags,
+                                p.exposure_unknown_flags,
+                                p.exposure_quality
                             FROM tot t
                             LEFT JOIN paged p ON TRUE
                             ORDER BY p.rn ASC NULLS LAST
@@ -4981,6 +5015,19 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     if row[15] is not None
                                     else None,
                                     "d2_state": row[16] or "NO_ACTIVE_EPISODE",
+                                    "risk_contract": row[18],
+                                    "acute_shock_value": row[19],
+                                    "acute_shock_quality": row[20],
+                                    "acute_shock_confirmed_reasons": list(row[21])
+                                    if row[21] is not None
+                                    else None,
+                                    "exposure_confirmed_flags": list(row[22])
+                                    if row[22] is not None
+                                    else None,
+                                    "exposure_unknown_flags": list(row[23])
+                                    if row[23] is not None
+                                    else None,
+                                    "exposure_quality": row[24],
                                 }
                             )
                     self._send_json(
@@ -5320,7 +5367,16 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     rk.invalidated_value,
                                     rk.invalidated_quality,
                                     rk.shallow_breach_value,
-                                    rk.shallow_breach_quality
+                                    rk.shallow_breach_quality,
+                                    rk.risk_contract,
+                                    rk.acute_shock_value,
+                                    rk.acute_shock_quality,
+                                    rk.acute_shock_possible,
+                                    rk.acute_shock_confirmed_reasons,
+                                    rk.acute_shock_possible_reasons,
+                                    rk.exposure_confirmed_flags,
+                                    rk.exposure_unknown_flags,
+                                    rk.exposure_quality
                                 FROM stock.source_raw_daily r
                                 LEFT JOIN stock.stock_risk_day_facts rk
                                     ON rk.source_symbol = r.source_symbol
@@ -5439,6 +5495,25 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                         "invalidated_quality": row[29],
                                         "shallow_breach_value": row[30],
                                         "shallow_breach_quality": row[31],
+                                        "risk_contract": row[32],
+                                        "acute_shock_value": row[33],
+                                        "acute_shock_quality": row[34],
+                                        "acute_shock_possible": list(row[35])
+                                        if row[35] is not None
+                                        else None,
+                                        "acute_shock_confirmed_reasons": list(row[36])
+                                        if row[36] is not None
+                                        else None,
+                                        "acute_shock_possible_reasons": list(row[37])
+                                        if row[37] is not None
+                                        else None,
+                                        "exposure_confirmed_flags": list(row[38])
+                                        if row[38] is not None
+                                        else None,
+                                        "exposure_unknown_flags": list(row[39])
+                                        if row[39] is not None
+                                        else None,
+                                        "exposure_quality": row[40],
                                     }
                                     if row[15] is not None or row[5] is not None
                                     else None,

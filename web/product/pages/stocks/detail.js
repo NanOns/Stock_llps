@@ -599,7 +599,8 @@ export function mountStockDetailView(
           kind: "not_computed",
           inline: true,
           title: "该日期暂无正式风险与场景判定拆解",
-          detail: "仅已完成正式研究计算的业务日与正式研究范围内证券展示完整拆解。",
+          detail:
+            "仅已完成正式研究计算的业务日与正式研究范围内证券展示完整拆解。",
         }),
       );
       return;
@@ -646,9 +647,20 @@ export function mountStockDetailView(
       const reasonText = mainReasonCode
         ? reasonLabel(mainReasonCode)
         : riskLv === "LOW"
-          ? "4项检查均正常，未触发任何风险警示"
-          : "已按价格损伤、短期偏离、结构失效与支撑破位4项综合定级";
-      riskConcl.textContent = `当前判定为「${riskLabel(riskLv)}」：${reasonText}。`;
+          ? "已注册检查项均正常，未触发风险警示"
+          : "已按价格损伤、短期偏离、结构失效、支撑破位与当日急性量价冲击综合定级";
+      const contractTag =
+        rk.risk_contract === "STOCK_A_STOCK_RISK_COMPOSITION_R2"
+          ? "（规则 R2）"
+          : rk.risk_contract === "STOCK_A_STOCK_RISK_COMPOSITION_R1"
+            ? "（历史规则 R1）"
+            : "";
+      const highPrioNote =
+        (riskLv === "HIGH" || riskLv === "EXTREME") &&
+        String(row.priority_status || "").toUpperCase() === "RANKABLE"
+          ? " 注：研究警示与可排序状态可并存，不代表买入建议。"
+          : "";
+      riskConcl.textContent = `当前判定为「${riskLabel(riskLv)}」${contractTag}：${reasonText}。${highPrioNote}`;
     }
 
     const riskFactors = document.createElement("div");
@@ -739,6 +751,100 @@ export function mountStockDetailView(
       ),
     );
 
+    // 5) 当日急性量价冲击（P17 R2 第五维；严格区分旧 R1 未评估 / 停牌 NA / 已知 / 未知）
+    const acQ = String(rk.acute_shock_quality || "").toUpperCase();
+    const acV = String(rk.acute_shock_value || "").toUpperCase();
+    const acConfirmed = Array.isArray(rk.acute_shock_confirmed_reasons)
+      ? rk.acute_shock_confirmed_reasons
+      : [];
+    const acPossible = Array.isArray(rk.acute_shock_possible_reasons)
+      ? rk.acute_shock_possible_reasons
+      : [];
+    const acLevels = Array.isArray(rk.acute_shock_possible)
+      ? rk.acute_shock_possible
+      : [];
+    const acMap = {
+      NONE: ["正常未触发", "tag tag-down"],
+      MODERATE: ["中度急性冲击", "tag tag-warn"],
+      SEVERE: ["重度急性冲击", "tag tag-err"],
+    };
+    const acBadge = !acQ
+      ? ["旧 R1 行未评估", "tag"]
+      : acQ === "OBSERVED" && acMap[acV]
+        ? acMap[acV]
+        : acQ === "NOT_APPLICABLE"
+          ? ["停牌不适用", "tag"]
+          : ["待补齐/未知", "tag tag-warn"];
+    let acDesc =
+      "基于当日未复权价量（跌停/单日重挫/连板一字开板/炸板回落）与前复权跨日均线（高位放量长阴/首破MA20）综合判定";
+    if (!acQ) {
+      acDesc = "该日期记录由历史 R1 规则生成，尚未执行 R2 当日急性量价冲击评估";
+    } else if (acConfirmed.length > 0) {
+      acDesc = `已证触发：${acConfirmed.map((c) => reasonLabel(c)).join("；")}`;
+    } else if (acQ === "UNKNOWN") {
+      const acLvCn = { NONE: "无冲击", MODERATE: "中度", SEVERE: "重度" };
+      const lvText = acLevels.length
+        ? `可行档位：${acLevels.map((lv) => acLvCn[lv] || lv).join(" / ")}；`
+        : "";
+      const posText = acPossible.length
+        ? `可能子因：${acPossible.map((c) => reasonLabel(c)).join("；")}`
+        : "部分行情或限价输入缺失";
+      acDesc = `${lvText}${posText}`;
+    }
+    riskFactors.appendChild(
+      buildFactorItem(
+        "5. 当日急性量价冲击（RAW 价格 + QFQ 均线）",
+        acDesc,
+        acBadge[0],
+        acBadge[1],
+      ),
+    );
+
+    // 单列非加权暴露标签（严禁暗加权进主风险四档；严格区分已证无暴露 / 部分未知 / 旧 R1 未评估）
+    const expQ = String(rk.exposure_quality || "").toUpperCase();
+    const expConfirmed = Array.isArray(rk.exposure_confirmed_flags)
+      ? rk.exposure_confirmed_flags
+      : [];
+    const expUnknown = Array.isArray(rk.exposure_unknown_flags)
+      ? rk.exposure_unknown_flags
+      : [];
+    let expBadge = ["旧 R1 未评估", "tag"];
+    let expDesc = "历史 R1 记录尚未核证单列暴露标签（不以空白冒充无暴露）";
+    if (expQ === "OBSERVED") {
+      if (expConfirmed.length === 0) {
+        expBadge = ["已核证无暴露", "tag tag-down"];
+        expDesc =
+          "已核证 6 项单列暴露（ST、低价<1.50元、低流动性、复牌首日、新股无涨跌幅、未补缺大跳空）均未触发";
+      } else {
+        expBadge = [`${expConfirmed.length} 项暴露警示`, "tag tag-warn"];
+        expDesc = `已证暴露：${expConfirmed.map((c) => reasonLabel(c)).join("；")}（单列提示，不暗加权四档主风险）`;
+      }
+    } else if (expQ === "PARTIAL_UNKNOWN" || expQ === "UNKNOWN") {
+      expBadge = ["部分暴露未核证", "tag tag-warn"];
+      const parts = [];
+      if (expConfirmed.length > 0) {
+        parts.push(
+          `已证暴露：${expConfirmed.map((c) => reasonLabel(c)).join("；")}`,
+        );
+      }
+      if (expUnknown.length > 0) {
+        parts.push(
+          `未核证项：${expUnknown.map((c) => reasonLabel(c)).join("；")}`,
+        );
+      }
+      expDesc =
+        parts.join(" ｜ ") ||
+        "部分暴露输入缺失，暂无法核证（不以空白冒充无暴露）";
+    }
+    riskFactors.appendChild(
+      buildFactorItem(
+        "附：单列风险暴露标签（非加权）",
+        expDesc,
+        expBadge[0],
+        expBadge[1],
+      ),
+    );
+
     riskCard.append(riskHead, riskConcl, riskFactors);
 
     // 卡片 2：当前场景规则与结构说明
@@ -777,7 +883,11 @@ export function mountStockDetailView(
       buildFactorItem(
         "接下来重点看什么",
         scInfo.watch,
-        scCode === "CORE_EARLY" ? "预备观察" : scCode === "NONE" ? "未命中" : "标准形态",
+        scCode === "CORE_EARLY"
+          ? "预备观察"
+          : scCode === "NONE"
+            ? "未命中"
+            : "标准形态",
         scCode === "CORE_EARLY"
           ? "tag tag-warn"
           : scCode === "NONE"
@@ -785,7 +895,9 @@ export function mountStockDetailView(
             : "tag tag-accent",
       ),
     );
-    const d1Cnt = Number(row.d1_structures?.length ?? row.d1_structure_count ?? 0);
+    const d1Cnt = Number(
+      row.d1_structures?.length ?? row.d1_structure_count ?? 0,
+    );
     scFactors.appendChild(
       buildFactorItem(
         "K线结构参考线（D1）",
@@ -799,7 +911,9 @@ export function mountStockDetailView(
     // 卡片 3：主要变化、原因与未入选完整明细
     const chCard = document.createElement("div");
     chCard.className = "explain-card";
-    const prioSt = String(row.priority_status || row.status || "UNKNOWN").toUpperCase();
+    const prioSt = String(
+      row.priority_status || row.status || "UNKNOWN",
+    ).toUpperCase();
 
     const chHead = document.createElement("div");
     chHead.className = "explain-card-head";
@@ -977,8 +1091,9 @@ export function mountStockDetailView(
       const rawPts =
         viewState.rawTimeline?.points || viewState.rawQuote?.points || [];
       const targetRaw =
-        rawPts.find((p) => String(p?.session_date || "") === String(tradeDate)) ||
-        null;
+        rawPts.find(
+          (p) => String(p?.session_date || "") === String(tradeDate),
+        ) || null;
       const bar = targetRaw?.raw_ohlc || {};
       const act = targetRaw?.raw_activity || bar;
       const rawVol = act.volume ?? act.raw_volume ?? act.vol ?? bar.volume;
@@ -1018,7 +1133,9 @@ export function mountStockDetailView(
             ],
             [
               "20日额比",
-              formatRatio(row?.amount_ratio20 ?? targetRaw?.core_amount_ratio20),
+              formatRatio(
+                row?.amount_ratio20 ?? targetRaw?.core_amount_ratio20,
+              ),
             ],
             ["前20日均额", prior20Text],
           ],
@@ -1141,9 +1258,7 @@ export function mountStockDetailView(
             ([, v]) => String(v?.state || "").toUpperCase() === "TRUE",
           );
           if (matched.length > 0) {
-            return matched
-              .map(([k]) => `${scenarioLabel(k)}：符合`)
-              .join("；");
+            return matched.map(([k]) => `${scenarioLabel(k)}：符合`).join("；");
           }
           const baseState = row.d0?.after_state;
           if (baseState) {
@@ -1162,7 +1277,10 @@ export function mountStockDetailView(
         return statusLabel("NOT_COMPUTED");
       })();
       const exclText = (() => {
-        if (Array.isArray(row.exclusion_reasons) && row.exclusion_reasons.length > 0) {
+        if (
+          Array.isArray(row.exclusion_reasons) &&
+          row.exclusion_reasons.length > 0
+        ) {
           return row.exclusion_reasons.map((r) => reasonLabel(r)).join("；");
         }
         if (row.exclusion_reason) return reasonLabel(row.exclusion_reason);

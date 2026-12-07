@@ -499,9 +499,14 @@ def _persist_downstream_projections_in_cursor(
                 risk_reason, lower_bound, upper_bound, primary_reason,
                 confirmed_reasons, possible_reasons, damage_value, damage_quality,
                 extension_value, extension_quality, invalidated_value, invalidated_quality,
-                shallow_breach_value, shallow_breach_quality
+                shallow_breach_value, shallow_breach_quality,
+                risk_contract, acute_shock_value, acute_shock_quality,
+                acute_shock_possible, acute_shock_confirmed_reasons,
+                acute_shock_possible_reasons, exposure_confirmed_flags,
+                exposure_unknown_flags, exposure_quality
             ) VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
             )
             """,
             (
@@ -527,6 +532,25 @@ def _persist_downstream_projections_in_cursor(
                 rr["invalidated_quality"],
                 rr.get("shallow_breach_value"),
                 rr["shallow_breach_quality"],
+                rr.get("risk_contract") or "STOCK_A_STOCK_RISK_COMPOSITION_R2",
+                rr.get("acute_shock_value"),
+                rr.get("acute_shock_quality"),
+                list(rr["acute_shock_possible"])
+                if rr.get("acute_shock_possible") is not None
+                else None,
+                list(rr["acute_shock_confirmed_reasons"])
+                if rr.get("acute_shock_confirmed_reasons") is not None
+                else None,
+                list(rr["acute_shock_possible_reasons"])
+                if rr.get("acute_shock_possible_reasons") is not None
+                else None,
+                list(rr["exposure_confirmed_flags"])
+                if rr.get("exposure_confirmed_flags") is not None
+                else None,
+                list(rr["exposure_unknown_flags"])
+                if rr.get("exposure_unknown_flags") is not None
+                else None,
+                rr.get("exposure_quality"),
             ),
         )
 
@@ -1068,7 +1092,11 @@ def read_stock_risk_summary_and_rows(
                    risk_reason, lower_bound, upper_bound, primary_reason,
                    confirmed_reasons, possible_reasons,
                    damage_value, damage_quality, extension_value, extension_quality,
-                   invalidated_value, invalidated_quality, shallow_breach_value, shallow_breach_quality
+                   invalidated_value, invalidated_quality, shallow_breach_value, shallow_breach_quality,
+                   risk_contract, acute_shock_value, acute_shock_quality,
+                   acute_shock_possible, acute_shock_confirmed_reasons,
+                   acute_shock_possible_reasons, exposure_confirmed_flags,
+                   exposure_unknown_flags, exposure_quality
             FROM stock.stock_risk_day_facts
             WHERE {" AND ".join(where)}
             ORDER BY source_symbol
