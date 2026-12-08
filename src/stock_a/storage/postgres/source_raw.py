@@ -156,7 +156,12 @@ def readonly_request_connection() -> Iterator[None]:
     if existing is not None:
         yield
         return
-    holder: list[Any] = [None, False]  # [conn, validated]
+    holder: list[Any] = [
+        None,
+        False,
+        0,
+        None,
+    ]  # [conn, validated, tx_depth, outer_timeout_ms]
     token = _READONLY_REQ_CONN_HOLDER.set(holder)
     try:
         yield
@@ -165,6 +170,8 @@ def readonly_request_connection() -> Iterator[None]:
         conn = holder[0]
         holder[0] = None
         holder[1] = False
+        holder[2] = 0
+        holder[3] = None
         if conn is not None:
             try:
                 conn.close()
@@ -187,7 +194,72 @@ def _transaction(
         raise ValueError(f"PG语句超时必须在1至{max_seconds}秒之间")
     ro_holder = None if write else _READONLY_REQ_CONN_HOLDER.get()
     if ro_holder is not None:
+        is_nested = int(ro_holder[2]) > 0
         conn = ro_holder[0]
+        if is_nested:
+            if conn is None or getattr(conn, "closed", False):
+                raise RawSourcePgError(
+                    "PG_READ_FAILED",
+                    "嵌套只读事务复用连接已关闭，无法继续当前事务读取",
+                )
+            prev_timeout_ms = ro_holder[3]
+            ro_holder[2] = int(ro_holder[2]) + 1
+            try:
+                with conn.cursor() as cursor:
+                    if prev_timeout_ms != statement_timeout_ms:
+                        cursor.execute(
+                            "SELECT set_config('statement_timeout', %s, true)",
+                            (str(statement_timeout_ms),),
+                        )
+                        ro_holder[3] = statement_timeout_ms
+                    yield conn, cursor, None
+                    if prev_timeout_ms is not None and ro_holder[3] != prev_timeout_ms:
+                        cursor.execute(
+                            "SELECT set_config('statement_timeout', %s, true)",
+                            (str(prev_timeout_ms),),
+                        )
+                        ro_holder[3] = prev_timeout_ms
+                return
+            except RawSourcePgError:
+                raise
+            except psycopg.Error as error:
+                if getattr(error, "preserve_transaction_error", False) is True:
+                    raise
+                sqlstate = getattr(error, "sqlstate", None)
+                failure_code = (
+                    "PG_TIMEOUT"
+                    if sqlstate == "57014"
+                    else "PG_READ_PERMISSION_DENIED"
+                    if sqlstate == "42501"
+                    else "PG_READ_FAILED"
+                )
+                origin = ""
+                frames = traceback.extract_tb(error.__traceback__)
+                if frames:
+                    frame = frames[-1]
+                    origin = f"，位置={Path(frame.filename).name}:{frame.lineno} {frame.name}"
+                detail = ""
+                if (
+                    sqlstate is None and type(error).__name__ == "ProgrammingError"
+                ) or (sqlstate == "22P02"):
+                    primary = getattr(
+                        getattr(error, "diag", None), "message_primary", None
+                    )
+                    if not isinstance(primary, str) or not primary.strip():
+                        primary = str(error).splitlines()[0] if str(error) else ""
+                    if primary:
+                        if sqlstate == "22P02":
+                            primary = re.sub(r'"[^"\r\n]*"', '"<已隐藏值>"', primary)
+                        detail = f"，诊断={primary[:180]}"
+                raise RawSourcePgError(
+                    failure_code,
+                    "固定stock_a.stock来源Raw事务失败"
+                    f"（{type(error).__name__}，SQLSTATE={sqlstate or 'UNKNOWN'}{origin}{detail}）",
+                ) from error
+            finally:
+                ro_holder[2] = max(0, int(ro_holder[2]) - 1)
+                ro_holder[3] = prev_timeout_ms
+
         if conn is not None and getattr(conn, "closed", False):
             ro_holder[0] = None
             ro_holder[1] = False
@@ -204,6 +276,8 @@ def _transaction(
                 conn = psycopg.connect(**parameters)
                 ro_holder[0] = conn
                 ro_holder[1] = False
+            ro_holder[2] = 1
+            ro_holder[3] = statement_timeout_ms
             with conn.cursor() as cursor:
                 cursor.execute(
                     "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
@@ -220,11 +294,17 @@ def _transaction(
             conn.commit()
             return
         except RawSourcePgError:
-            try:
-                if ro_holder[0] is not None:
+            if ro_holder[0] is not None:
+                try:
                     ro_holder[0].rollback()
-            except Exception:  # noqa: BLE001
-                pass
+                except Exception:  # noqa: BLE001
+                    bad = ro_holder[0]
+                    ro_holder[0] = None
+                    ro_holder[1] = False
+                    try:
+                        bad.close()
+                    except Exception:  # noqa: BLE001
+                        pass
             raise
         except psycopg.Error as error:
             bad = ro_holder[0]
@@ -269,12 +349,21 @@ def _transaction(
                 f"（{type(error).__name__}，SQLSTATE={sqlstate or 'UNKNOWN'}{origin}{detail}）",
             ) from error
         except Exception:
-            try:
-                if ro_holder[0] is not None:
+            if ro_holder[0] is not None:
+                try:
                     ro_holder[0].rollback()
-            except Exception:  # noqa: BLE001
-                pass
+                except Exception:  # noqa: BLE001
+                    bad = ro_holder[0]
+                    ro_holder[0] = None
+                    ro_holder[1] = False
+                    try:
+                        bad.close()
+                    except Exception:  # noqa: BLE001
+                        pass
             raise
+        finally:
+            ro_holder[2] = 0
+            ro_holder[3] = None
     parameters = _connection_parameters()
     parameters.update(
         connect_timeout=5,

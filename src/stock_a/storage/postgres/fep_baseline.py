@@ -2825,37 +2825,23 @@ def _inspect_fep_baseline_scope_lightweight(
                             )
                         )
 
-        # 5. 已存 FEP T0 轻量聚合
+        # 5. 读取已存 FEP T0 汇总行（按实际日/规则/horizon/lane 复用现役 _validate_fep_baseline_closure）
         cursor.execute(
-            f"""SELECT target_session, rule_id, horizon, lane,
-                       count(*)::bigint AS row_cnt,
-                       count(*) FILTER (
-                           WHERE status='NOT_DUE' AND COALESCE(member_count, 0) > 0
-                       )::bigint AS not_due_pos_cnt,
-                       min(source_capture_id), max(source_capture_id),
-                       min(rule_version), max(rule_version),
-                       min(profile_revision), max(profile_revision),
-                       min(calendar_revision), max(calendar_revision),
-                       min(source_pool_count), max(source_pool_count)
+            f"""SELECT {",".join(_COLUMNS)}
                 FROM {_TABLE}
                 WHERE summary_scope='T0'
                   AND target_session=ANY(%s::date[])
                   AND rule_id=ANY(%s)
                   AND horizon=ANY(%s)
-                  AND lane=ANY(%s)
-                GROUP BY target_session, rule_id, horizon, lane""",
+                  AND lane=ANY(%s)""",
             (sessions_list, rules_list, horizons_list, lanes_list),
         )
-        t0_agg_by_scope: dict[tuple[date, str, int, str], tuple[Any, ...]] = {}
-        t0_total_rows = 0
-        for row in cursor.fetchall():
-            t0_agg_by_scope[(row[0], str(row[1]), int(row[2]), str(row[3]))] = row
-            t0_total_rows += int(row[4] or 0)
+        t0_rows = cursor.fetchall()
+        t0_total_rows = len(t0_rows)
 
-        # 6. 已存 EQUAL_DATE 区间汇总（最多 180 行）
+        # 6. 读取已存 EQUAL_DATE 区间汇总（最多 180 行，复用现役闭合判据）
         cursor.execute(
-            f"""SELECT rule_id, horizon, lane, group_code, metric_code,
-                       condition_code, requested_date_count, not_due_date_count
+            f"""SELECT {",".join(_COLUMNS)}
                 FROM {_TABLE}
                 WHERE summary_scope='EQUAL_DATE'
                   AND source_capture_id IS NULL
@@ -3078,6 +3064,17 @@ def _inspect_fep_baseline_scope_lightweight(
             # 存在 FEP 进度但找不到覆盖该 T0 的合法完成范围记录，不能假报完整
             upstream_changed_days.add(day)
 
+    index = {name: _COLUMNS.index(name) for name in _COLUMNS}
+    t0_by_scope: dict[tuple[date, str, int, str], list[tuple[Any, ...]]] = {}
+    t0_by_rhl: dict[tuple[str, int, str], list[tuple[Any, ...]]] = {}
+    for row in t0_rows:
+        t0_d = row[index["target_session"]]
+        r_id = str(row[index["rule_id"]])
+        h_v = int(row[index["horizon"]])
+        ln_v = str(row[index["lane"]])
+        t0_by_scope.setdefault((t0_d, r_id, h_v, ln_v), []).append(row)
+        t0_by_rhl.setdefault((r_id, h_v, ln_v), []).append(row)
+
     missing_t0_scopes: list[dict[str, Any]] = []
     invalid_t0_scopes: list[dict[str, Any]] = []
     stale_t0_scopes: list[dict[str, Any]] = []
@@ -3088,8 +3085,8 @@ def _inspect_fep_baseline_scope_lightweight(
             for h in horizons:
                 is_due = due_by_day_horizon[(day, h)]
                 for ln in lanes:
-                    agg = t0_agg_by_scope.get((day, rule, h, ln))
-                    if agg is None:
+                    scope_rows = t0_by_scope.get((day, rule, h, ln), [])
+                    if not scope_rows:
                         missing_t0_scopes.append(
                             {
                                 "target_session": day.isoformat(),
@@ -3099,51 +3096,51 @@ def _inspect_fep_baseline_scope_lightweight(
                             }
                         )
                         continue
-                    (
-                        _d,
-                        _r,
-                        _h,
-                        _ln,
-                        row_cnt,
-                        nd_pos,
-                        min_cap,
-                        max_cap,
-                        min_rv,
-                        max_rv,
-                        min_pr,
-                        max_pr,
-                        min_cr,
-                        max_cr,
-                        min_sp,
-                        max_sp,
-                    ) = agg
-                    if (
-                        int(row_cnt or 0) != 13
-                        or min_cap != max_cap
-                        or min_rv != max_rv
-                        or min_pr != max_pr
-                        or min_cr != max_cr
-                        or min_sp != max_sp
-                    ):
+                    closure_err = _validate_fep_baseline_closure(
+                        scope_rows, require_equal_date=False
+                    )
+                    if closure_err:
                         invalid_t0_scopes.append(
                             {
                                 "target_session": day.isoformat(),
                                 "rule_id": rule,
                                 "horizon": h,
                                 "lane": ln,
-                                "reasons": ["T0_AGGREGATE_CLOSURE_MISMATCH"],
+                                "reasons": closure_err,
                             }
                         )
                         continue
+                    meta_tuples = {
+                        (
+                            r[index["source_capture_id"]],
+                            r[index["rule_version"]],
+                            r[index["profile_revision"]],
+                            r[index["calendar_revision"]],
+                            r[index["source_pool_count"]],
+                        )
+                        for r in scope_rows
+                    }
+                    if len(meta_tuples) != 1:
+                        invalid_t0_scopes.append(
+                            {
+                                "target_session": day.isoformat(),
+                                "rule_id": rule,
+                                "horizon": h,
+                                "lane": ln,
+                                "reasons": ["T0_METADATA_CONFLICT"],
+                            }
+                        )
+                        continue
+                    sample = scope_rows[0]
                     identity_changed = False
                     if up_meta is not None:
                         cap_id, rver, prev, crev, sym_cnt, _dup, _tc = up_meta
                         if (
-                            int(min_cap or 0) != cap_id
-                            or str(min_rv) != rver
-                            or str(min_pr) != prev
-                            or str(min_cr) != crev
-                            or int(min_sp or 0) != sym_cnt
+                            int(sample[index["source_capture_id"]] or 0) != cap_id
+                            or str(sample[index["rule_version"]]) != rver
+                            or str(sample[index["profile_revision"]]) != prev
+                            or str(sample[index["calendar_revision"]]) != crev
+                            or int(sample[index["source_pool_count"]] or 0) != sym_cnt
                         ):
                             identity_changed = True
                     if identity_changed or day in upstream_changed_days:
@@ -3161,7 +3158,11 @@ def _inspect_fep_baseline_scope_lightweight(
                             }
                         )
                         continue
-                    if is_due and int(nd_pos or 0) > 0:
+                    if is_due and any(
+                        r[index["status"]] == "NOT_DUE"
+                        and int(r[index["member_count"]] or 0) > 0
+                        for r in scope_rows
+                    ):
                         stale_t0_scopes.append(
                             {
                                 "target_session": day.isoformat(),
@@ -3174,7 +3175,14 @@ def _inspect_fep_baseline_scope_lightweight(
 
     eq_by_scope: dict[tuple[str, int, str], list[tuple[Any, ...]]] = {}
     for row in equal_rows:
-        eq_by_scope.setdefault((str(row[0]), int(row[1]), str(row[2])), []).append(row)
+        eq_by_scope.setdefault(
+            (
+                str(row[index["rule_id"]]),
+                int(row[index["horizon"]]),
+                str(row[index["lane"]]),
+            ),
+            [],
+        ).append(row)
 
     equal_date_stale_by_upstream = bool(
         (
@@ -3198,11 +3206,40 @@ def _inspect_fep_baseline_scope_lightweight(
             expected_not_due_days = requested_day_count - due_days_for_h
             for ln in lanes:
                 scope_eq = eq_by_scope.get((rule, h, ln), [])
-                eq_keys = [(r[3], r[4], r[5]) for r in scope_eq]
+                scope_t0_all = t0_by_rhl.get((rule, h, ln), [])
+                eq_closure_reasons: list[str] = []
+                if scope_eq and scope_t0_all:
+                    eq_closure_reasons = [
+                        code
+                        for code in _validate_fep_baseline_closure(
+                            scope_t0_all + scope_eq, require_equal_date=True
+                        )
+                        if code
+                        in {
+                            "FEP_READER_DUPLICATE_BUSINESS_SCOPE",
+                            "FEP_READER_EQUAL_DATE_CONDITIONS_INCOMPLETE",
+                            "FEP_READER_EQUAL_DATE_RANGE_MISMATCH",
+                        }
+                    ]
+                eq_keys = [
+                    (
+                        r[index["group_code"]],
+                        r[index["metric_code"]],
+                        r[index["condition_code"]],
+                    )
+                    for r in scope_eq
+                ]
                 if (
-                    len(eq_keys) != len(set(eq_keys))
+                    bool(eq_closure_reasons)
+                    or len(eq_keys) != len(set(eq_keys))
                     or set(eq_keys) != expected_equal_conditions
-                    or any(int(r[6] or 0) != requested_day_count for r in scope_eq)
+                    or any(
+                        r[index["period_start_session"]] != p_start
+                        or r[index["period_end_session"]] != p_end
+                        or int(r[index["requested_date_count"]] or 0)
+                        != requested_day_count
+                        for r in scope_eq
+                    )
                 ):
                     missing_equal_date_scopes.append(
                         {
@@ -3223,10 +3260,13 @@ def _inspect_fep_baseline_scope_lightweight(
                         }
                     )
                     continue
-                all_eq_row = next((r for r in scope_eq if r[5] == "ALL"), None)
+                all_eq_row = next(
+                    (r for r in scope_eq if r[index["condition_code"]] == "ALL"), None
+                )
                 if (
                     all_eq_row is not None
-                    and int(all_eq_row[7] or 0) > expected_not_due_days
+                    and int(all_eq_row[index["not_due_date_count"]] or 0)
+                    > expected_not_due_days
                 ):
                     missing_equal_date_scopes.append(
                         {
