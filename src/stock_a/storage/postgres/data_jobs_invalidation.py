@@ -1207,7 +1207,11 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         2,
                         (
                             "stock.formal_m5_matched_controls",
-                            "DELETE FROM stock.formal_m5_matched_controls WHERE observation_id=ANY(%s::bigint[])",
+                            """DELETE FROM stock.formal_m5_matched_controls mc
+                               USING stock.formal_research_observations o
+                               WHERE mc.observation_id = o.id
+                                 AND mc.observation_id = ANY(%s::bigint[])
+                                 AND o.time_lane = 'H'""",
                         ),
                     )
                 for table, query in obs_del_tables:
@@ -1219,16 +1223,18 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         actual_deleted_days=[t0_session] if cursor.rowcount else [],
                     )
                 if partial_preserve_birth:
-                    # F04：混合批次下仅删除自身为真实修订股或对照组含真实修订股的 M5 冻结对照，
-                    # 保护无关股与严格纯比例股的 T0 冻结匹配对照与固定权重。
+                    # G02：仅删除观察主体本身属于真实非比例修订股且为可重算 H 通道的 M5 对照组，
+                    # 严禁按 mc.control_symbol 删除未受损目标股固定对照组中的单个成员（避免制造坏组触发全组重选）。
+                    # 受影响目标股的 M5 收益已由上方 formal_m5_control_outcomes 精准失效，按一致 QFQ 重算。
                     cursor.execute(
                         """DELETE FROM stock.formal_m5_matched_controls mc
                            USING stock.formal_research_observations o
                            WHERE mc.observation_id = o.id
                              AND mc.observation_id = ANY(%s::bigint[])
+                             AND o.time_lane = 'H'
                              AND (
                                  o.source_symbol = ANY(%s::text[])
-                                 OR mc.control_symbol = ANY(%s::text[])
+                                 OR (o.entity_type = 'STOCK' AND o.entity_id = ANY(%s::text[]))
                              )""",
                         (observation_ids, true_non_prop_list, true_non_prop_list),
                     )
@@ -1286,10 +1292,12 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         actual_deleted_days=[prior_t0] if deleted_cnt else [],
                     )
             if partial_preserve_birth:
-                # F04：混合批次下仅删除真实非比例修订股的 T0 原观察，保护无关股/严格股真实 T0 身份
+                # G01/G02：混合批次下仅删除真实非比例修订股可重算 H 通道观察，
+                # 严禁删除真实实时/迟采 L/LATE 出生观察，同时保护无关股与严格纯比例股真实 T0 身份。
                 cursor.execute(
                     """DELETE FROM stock.formal_research_observations
                        WHERE t0_session=%s
+                         AND time_lane='H'
                          AND (
                              source_symbol = ANY(%s::text[])
                              OR (entity_type = 'STOCK' AND entity_id = ANY(%s::text[]))
@@ -1307,7 +1315,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             elif not preserve_birth_only:
                 cursor.execute(
                     """DELETE FROM stock.formal_research_observations
-                       WHERE t0_session=%s RETURNING t0_session""",
+                       WHERE t0_session=%s AND time_lane='H' RETURNING t0_session""",
                     (t0_session,),
                 )
                 cursor.fetchall()
@@ -1328,22 +1336,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 cursor.rowcount,
                 actual_deleted_days=[t0_session] if cursor.rowcount else [],
             )
-            if partial_preserve_birth:
-                # F04：保护早于事件日的共享基准 T0 冻结篮子成员与固定权重；仅清理真实修订股自身 SELF_BASKET
-                cursor.execute(
-                    """DELETE FROM stock.formal_forward_benchmark_members
-                       WHERE t0_session=%s
-                         AND benchmark_kind='SELF_BASKET'
-                         AND source_symbol=ANY(%s::text[])""",
-                    (t0_session, true_non_prop_list),
-                )
-                _mark(
-                    "stock.formal_forward_benchmark_members",
-                    [t0_session],
-                    cursor.rowcount,
-                    actual_deleted_days=[t0_session] if cursor.rowcount else [],
-                )
-            elif not preserve_birth_only:
+            if not preserve_birth_only and not partial_preserve_birth:
+                # G02：冻结窗口内保护全部共享基准及板块/轮动 SELF_BASKET 的完整冻结成员与固定权重；
+                # 严禁按成分股 source_symbol 挖删 SELF_BASKET 单行成员破坏板块/轮动固定篮子。
                 cursor.execute(
                     """DELETE FROM stock.formal_forward_benchmark_members
                        WHERE t0_session=%s""",
@@ -1884,4 +1879,14 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             if days
         },
         "ex_dividend_targeted": ex_dividend_targeted,
+        "preserve_frozen_t0_before": (
+            effective_business_preserve.isoformat()
+            if effective_business_preserve is not None
+            else None
+        ),
+        "preserve_frozen_evidence_before": (
+            effective_frozen_evidence.isoformat()
+            if effective_frozen_evidence is not None
+            else None
+        ),
     }

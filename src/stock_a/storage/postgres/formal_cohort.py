@@ -15,6 +15,8 @@ from stock_a.domain.formal_cohort_registration import (
     d0_admission_observation_subkey,
     d0_parent_detail_observation_subkey,
     d2_cohort_episode_keys,
+    merge_preserved_frozen_observation_row,
+    parse_qfq_capture_id_from_coordinate,
     resolve_enrollment_transition,
     resolve_event_enrollment_transition,
     resolve_parent_scenario_cohort_state,
@@ -285,89 +287,27 @@ def _formal_cohort_output_status_in_cursor(
     rule_id: str | None = None,
     time_lane: str = "H",
 ) -> tuple[str, str | None]:
-    """按规则切片进度及实际行数区分未计算、完整空与缺行。"""
+    """按规则切片进度及实际行数区分未计算、完整空与缺行（复用批量核验实现）。"""
     rules = (rule_id,) if rule_id is not None else ALL_FORMAL_COHORT_RULES
     if any(item not in ALL_FORMAL_COHORT_RULES for item in rules):
         return "NOT_COMPUTED", "FORMAL_COHORT_RULE_UNKNOWN"
-    cursor.execute(
-        """SELECT DISTINCT ON (p.stage_code,p.business_table)
-                  p.stage_code,p.business_table,p.status,p.expected_rows,
-                  p.verified_rows,p.completed_at
-           FROM stock.data_job_progress p
-           JOIN stock.data_jobs j ON j.job_id=p.job_id
-           WHERE p.target_session=%s
-             AND p.business_table=ANY(%s::text[])
-             AND p.stage_code LIKE 'FORMAL_COHORT:%%'
-             AND NOT (p.status='NO_CHANGE' AND p.completed_at IS NULL
-                      AND p.expected_rows IS NULL)
-           ORDER BY p.stage_code,p.business_table,
-                    COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC""",
-        (target_session, list(_FORMAL_COHORT_PROGRESS_TABLES)),
+    statuses = read_formal_cohort_rule_completion_statuses_in_cursor(
+        cursor,
+        target_session=target_session,
+        rule_ids=rules,
+        time_lane=time_lane,
     )
-    progress_by_rule_table: dict[tuple[str, str], tuple[Any, ...]] = {}
-    for (
-        stage_code,
-        table,
-        status,
-        expected,
-        verified,
-        completed_at,
-    ) in cursor.fetchall():
-        if not isinstance(stage_code, str) or not stage_code.startswith(
-            "FORMAL_COHORT:"
-        ):
-            continue
-        selected_rule = stage_code.removeprefix("FORMAL_COHORT:")
-        if selected_rule in rules:
-            progress_by_rule_table[(selected_rule, str(table))] = (
-                status,
-                expected,
-                verified,
-                completed_at,
-            )
-    if not progress_by_rule_table:
+    if all(
+        statuses[item] == ("NOT_COMPUTED", "FORMAL_COHORT_NOT_COMPUTED")
+        for item in rules
+    ):
         return "NOT_COMPUTED", "FORMAL_COHORT_NOT_COMPUTED"
-    expected_progress_keys = {
-        (selected_rule, table)
-        for selected_rule in rules
-        for table in _FORMAL_COHORT_PROGRESS_TABLES
-    }
-    if set(progress_by_rule_table) != expected_progress_keys:
-        return "INCOMPLETE", "FORMAL_COHORT_PROGRESS_MISSING"
-    for selected_rule in rules:
-        for table in _FORMAL_COHORT_PROGRESS_TABLES:
-            status, expected, verified, completed_at = progress_by_rule_table[
-                (selected_rule, table)
-            ]
-            if (
-                status not in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
-                or expected is None
-                or verified is None
-                or completed_at is None
-                or int(expected) != int(verified)
-            ):
-                return "INCOMPLETE", "FORMAL_COHORT_PROGRESS_NOT_COMPLETE"
-            if table == "stock.formal_cohort_evaluations":
-                cursor.execute(
-                    """SELECT count(*) FROM stock.formal_cohort_evaluations
-                       WHERE target_session=%s AND rule_id=%s""",
-                    (target_session, selected_rule),
-                )
-            elif table == "stock.formal_cohort_event_subrows":
-                cursor.execute(
-                    """SELECT count(*) FROM stock.formal_cohort_event_subrows
-                       WHERE target_session=%s AND rule_id=%s""",
-                    (target_session, selected_rule),
-                )
-            else:
-                cursor.execute(
-                    """SELECT count(*) FROM stock.formal_research_observations
-                       WHERE t0_session=%s AND rule_id=%s AND time_lane=%s""",
-                    (target_session, selected_rule, time_lane),
-                )
-            actual = int(cursor.fetchone()[0] or 0)
-            if actual != int(expected):
-                return "INCOMPLETE", "FORMAL_COHORT_FACT_COUNT_MISMATCH"
+    for item in rules:
+        st, reason = statuses[item]
+        if st == "NOT_COMPUTED":
+            return "INCOMPLETE", "FORMAL_COHORT_PROGRESS_MISSING"
+        if st != "AVAILABLE":
+            return st, reason
     return "AVAILABLE", None
 
 
@@ -582,7 +522,8 @@ def persist_formal_cohort_day(
     ):
         changed_rules: set[str] = set()
         stock_state_changed_keys: set[tuple[str, str]] = set()
-        basket_inputs_changed = False
+        basket_members_invalidated = False
+        basket_returns_invalidated = False
         cursor.execute(
             f"""SELECT {", ".join(_EVAL_COLUMNS)}
                FROM stock.formal_cohort_evaluations
@@ -629,8 +570,9 @@ def persist_formal_cohort_day(
                 changed_rules.add(key[0])
                 row = new_row if new_row is not None else old_row
                 if row is not None and row[2] == "STOCK":
-                    # 仅当删除评价或新增评价的总体成员与同T0其他已存股票规则不一致时，
-                    # 才判定T0分母/安全门发生变化并撤销旧共享篮子；单规则缺行恢复不误删合法冻结。
+                    # 仅当删除旧评价或新增评价与同T0其他已存股票规则总体不一致时失效收益；
+                    # 若整日旧评价已被前置失效清空待重产（old_row is None 且无旧评价冲突），
+                    # 仅失效非冻结收益 formal_forward_benchmarks，不误删已保留的 T0 冻结篮子成员。
                     is_single_rule_backfill = (
                         old_row is None
                         and new_row is not None
@@ -639,7 +581,9 @@ def persist_formal_cohort_day(
                         == other_universe_ref
                     )
                     if not is_single_rule_backfill:
-                        basket_inputs_changed = True
+                        basket_returns_invalidated = True
+                        if old_row is not None or other_universe_ref is not None:
+                            basket_members_invalidated = True
                     stock_state_changed_keys.add((key[0], key[2]))
                 continue
             if any(old_row[index] != new_row[index] for index in compare_eval_fields):
@@ -647,7 +591,8 @@ def persist_formal_cohort_day(
                 if old_row[2] == "STOCK" and any(
                     old_row[index] != new_row[index] for index in (4, 5, 6, 7)
                 ):
-                    basket_inputs_changed = True
+                    basket_returns_invalidated = True
+                    basket_members_invalidated = True
                 if old_row[2] == "STOCK" and old_row[8] != new_row[8]:
                     stock_state_changed_keys.add((key[0], key[2]))
 
@@ -661,6 +606,50 @@ def persist_formal_cohort_day(
             (str(row[3]), str(row[4]), str(row[5]), str(row[6])): row
             for row in cursor.fetchall()
         }
+        # G01：批量核验本次写入坐标中哪些来自合法供应方除权换基捕获，不依赖进程内 plan。
+        candidate_rebase_caps: set[int] = set()
+        for row in observations:
+            obs_k = (str(row[2]), str(row[3]), str(row[4]), str(row[5]))
+            if obs_k not in old_obs_by_key:
+                continue
+            new_cap = parse_qfq_capture_id_from_coordinate(row[14])
+            if new_cap is not None:
+                candidate_rebase_caps.add(new_cap)
+        supplier_rebase_capture_ids: set[int] = set()
+        if candidate_rebase_caps:
+            cursor.execute(
+                """SELECT capture_id FROM stock.source_captures
+                   WHERE capture_id = ANY(%s::bigint[])
+                     AND parser_contract = 'BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'
+                     AND unit_contract_version IS NOT NULL
+                     AND unit_contract_version <> ''""",
+                (sorted(candidate_rebase_caps),),
+            )
+            supplier_rebase_capture_ids = {int(r[0]) for r in cursor.fetchall()}
+
+        effective_observations: list[tuple[Any, ...]] = []
+        for row in observations:
+            obs_k = (str(row[2]), str(row[3]), str(row[4]), str(row[5]))
+            old_row = old_obs_by_key.get(obs_k)
+            if old_row is None:
+                effective_observations.append(tuple(row))
+                continue
+            old_cap = parse_qfq_capture_id_from_coordinate(old_row[15])
+            new_cap = parse_qfq_capture_id_from_coordinate(row[14])
+            is_rebase_coord = (
+                new_cap is not None
+                and new_cap in supplier_rebase_capture_ids
+                and (old_cap is None or new_cap != old_cap)
+            )
+            effective_observations.append(
+                merge_preserved_frozen_observation_row(
+                    old_row[1:],
+                    row,
+                    time_lane=time_lane,
+                    new_coord_is_supplier_rebase=is_rebase_coord,
+                )
+            )
+        observations = effective_observations
         incoming_obs_by_key = {
             (str(row[2]), str(row[3]), str(row[4]), str(row[5])): row
             for row in observations
@@ -684,7 +673,8 @@ def persist_formal_cohort_day(
             old_member_basis_by_symbol.keys() & new_member_basis_by_symbol.keys()
         ):
             if old_member_basis_by_symbol[symbol] != new_member_basis_by_symbol[symbol]:
-                basket_inputs_changed = True
+                basket_returns_invalidated = True
+                basket_members_invalidated = True
         # 仅比较金融与身份实质字段；纯溯源时钟(source_available_at/first_captured_at)与说明(reason_codes)不触发后继失效。
         non_financial_obs_indexes = {25, 26, 27}
         financial_obs_indexes = tuple(
@@ -696,6 +686,8 @@ def persist_formal_cohort_day(
             old_row = old_obs_by_key.get(key)
             new_row = incoming_obs_by_key.get(key)
             if old_row is None or new_row is None:
+                if time_lane in {"L", "LATE"} and new_row is None:
+                    continue
                 obs_keys_that_changed.add(key)
                 continue
             old_values = old_row[1:]
@@ -894,41 +886,43 @@ def persist_formal_cohort_day(
                 (target_session, rule_array),
             )
 
-        if obs_keys:
-            obs_rule_ids, obs_entity_types, obs_entity_ids, obs_subkeys = map(
-                list, zip(*obs_keys)
-            )
-            cursor.execute(
-                """DELETE FROM stock.formal_research_observations o
-                   WHERE o.t0_session=%s AND o.time_lane=%s AND o.rule_id=ANY(%s::text[])
-                     AND NOT EXISTS (
-                         SELECT 1 FROM unnest(%s::text[],%s::text[],%s::text[],%s::text[])
-                           AS k(rule_id,entity_type,entity_id,observation_sub_key)
-                         WHERE (k.rule_id,k.entity_type,k.entity_id,k.observation_sub_key)=
-                               (o.rule_id,o.entity_type,o.entity_id,o.observation_sub_key)
-                     )""",
-                (
-                    target_session,
-                    time_lane,
-                    rule_array,
-                    obs_rule_ids,
-                    obs_entity_types,
-                    obs_entity_ids,
-                    obs_subkeys,
-                ),
-            )
-        else:
-            cursor.execute(
-                "DELETE FROM stock.formal_research_observations WHERE t0_session=%s AND time_lane=%s AND rule_id=ANY(%s::text[])",
-                (target_session, time_lane, rule_array),
-            )
+        if time_lane == "H":
+            if obs_keys:
+                obs_rule_ids, obs_entity_types, obs_entity_ids, obs_subkeys = map(
+                    list, zip(*obs_keys)
+                )
+                cursor.execute(
+                    """DELETE FROM stock.formal_research_observations o
+                       WHERE o.t0_session=%s AND o.time_lane=%s AND o.rule_id=ANY(%s::text[])
+                         AND NOT EXISTS (
+                             SELECT 1 FROM unnest(%s::text[],%s::text[],%s::text[],%s::text[])
+                               AS k(rule_id,entity_type,entity_id,observation_sub_key)
+                             WHERE (k.rule_id,k.entity_type,k.entity_id,k.observation_sub_key)=
+                                   (o.rule_id,o.entity_type,o.entity_id,o.observation_sub_key)
+                         )""",
+                    (
+                        target_session,
+                        time_lane,
+                        rule_array,
+                        obs_rule_ids,
+                        obs_entity_types,
+                        obs_entity_ids,
+                        obs_subkeys,
+                    ),
+                )
+            else:
+                cursor.execute(
+                    "DELETE FROM stock.formal_research_observations WHERE t0_session=%s AND time_lane=%s AND rule_id=ANY(%s::text[])",
+                    (target_session, time_lane, rule_array),
+                )
 
-        # 仅撤销真实依赖当前T0修订的后继；重复同输入不会触碰已完成M5/结构结果。
-        if basket_inputs_changed:
+        # G01：区分非冻结收益失效与冻结成员重选；不因重产 evaluations 误删已保留冻结篮子成员。
+        if basket_members_invalidated:
             cursor.execute(
                 "DELETE FROM stock.formal_forward_benchmark_members WHERE t0_session=%s",
                 (target_session,),
             )
+        if basket_returns_invalidated:
             cursor.execute(
                 "DELETE FROM stock.formal_forward_benchmarks WHERE t0_session=%s",
                 (target_session,),
@@ -945,22 +939,15 @@ def persist_formal_cohort_day(
                 )
             )
 
+        # G01/G02：仅失效非冻结 M5 收益统计，严禁按 changed_rules 整规则删除未受损观察的冻结 M5 对照成员。
         if changed_rules:
             cursor.execute(
-                """SELECT id FROM stock.formal_research_observations
-                   WHERE t0_session=%s AND rule_id=ANY(%s::text[])""",
+                """DELETE FROM stock.formal_m5_control_outcomes o
+                   USING stock.formal_research_observations obs
+                   WHERE o.observation_id=obs.id
+                     AND obs.t0_session=%s AND obs.rule_id=ANY(%s::text[])""",
                 (target_session, sorted(changed_rules)),
             )
-            affected_m5_ids = {int(row[0]) for row in cursor.fetchall()}
-            if affected_m5_ids:
-                cursor.execute(
-                    "DELETE FROM stock.formal_m5_control_outcomes WHERE observation_id=ANY(%s::bigint[])",
-                    (sorted(affected_m5_ids),),
-                )
-                cursor.execute(
-                    "DELETE FROM stock.formal_m5_matched_controls WHERE observation_id=ANY(%s::bigint[])",
-                    (sorted(affected_m5_ids),),
-                )
 
         affected_ids = set(changed_obs_ids) | set(descendant_ids)
         if affected_ids:
@@ -1058,18 +1045,6 @@ def read_formal_cohort_observation_manifest(
     每个键的形式为`(rule_id, entity_type, entity_id)`，`None`代表该规则分母未闭合。
     本函数不读取Producer返回的manifest，也不以当前Observation行构造expected候选。
     """
-    from stock_a.domain.formal_cohort_registration import (
-        ObservationBusinessKey,
-        PriorEnrollment,
-        RegistrationCandidate,
-        build_observation_key_manifest,
-        d0_admission_observation_subkey,
-        d0_parent_detail_observation_subkey,
-        d2_cohort_episode_keys,
-        resolve_enrollment_transition,
-        resolve_event_enrollment_transition,
-    )
-
     if (
         type(target_session) is not date
         or type(research_cutoff) is not date

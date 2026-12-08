@@ -512,6 +512,12 @@ def register_ex_dividend_dynamic_recompute_units(
         )
 
     plan["_ex_dividend_invalidation_report"] = ex_inv_report
+    plan["_ex_dividend_preserve_frozen_t0_before"] = ex_inv_report.get(
+        "preserve_frozen_t0_before"
+    )
+    plan["_ex_dividend_preserve_frozen_evidence_before"] = ex_inv_report.get(
+        "preserve_frozen_evidence_before"
+    )
     recompute_by_tbl = ex_inv_report.get("recompute_sessions_by_table")
     if not (isinstance(recompute_by_tbl, Mapping) and recompute_by_tbl):
         return
@@ -565,6 +571,54 @@ def register_ex_dividend_dynamic_recompute_units(
                 else None
             ),
         )
+
+
+def resolve_r03_upstream_cascade_preserve_bounds(
+    cursor: Any,
+    *,
+    plan: Mapping[str, Any],
+    from_session: date,
+    cutoff: date,
+) -> tuple[date | None, date | None]:
+    """解析上游重算触发 R03 级联失效时的双分离边界 (preserve_frozen_t0_before, preserve_frozen_evidence_before)。
+
+    G03：
+    - preserve_frozen_t0_before：仅在全批严格纯比例换基时有值，混合批次必须保持 None，
+      绝不因统一截断遗漏非比例真实修订旧日期的 R03 日事实/日状态重算；
+    - preserve_frozen_evidence_before：保护早于事件日的冻结 R03 Episode 与固定轮动篮子成员；
+      优先读取本任务 plan 中的分离边界；若异常中断后在普通 FILL_MISSING 中无进程内旧 plan，
+      则直接依据 PG 既有已提交 BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1 捕获事实判定，零新表/账本依赖。
+    """
+
+    def _parse_opt_date(raw: Any) -> date | None:
+        if type(raw) is date:
+            return raw
+        if isinstance(raw, str) and raw.strip():
+            return date.fromisoformat(raw.strip())
+        return None
+
+    preserve_t0 = _parse_opt_date(plan.get("_ex_dividend_preserve_frozen_t0_before"))
+    preserve_ev = _parse_opt_date(
+        plan.get("_ex_dividend_preserve_frozen_evidence_before")
+    )
+    if preserve_ev is None:
+        if preserve_t0 is not None:
+            preserve_ev = preserve_t0
+        elif str(plan.get("mode") or "") in {"MANUAL_DAILY", "FILL_MISSING"}:
+            cursor.execute(
+                """SELECT MIN(COALESCE(target_session, range_end_session))
+                   FROM stock.source_captures
+                   WHERE parser_contract = 'BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'
+                     AND unit_contract_version IS NOT NULL
+                     AND unit_contract_version <> ''
+                     AND COALESCE(target_session, range_end_session) > %s
+                     AND COALESCE(target_session, range_end_session) <= %s""",
+                (from_session, cutoff),
+            )
+            row = cursor.fetchone()
+            if row and type(row[0]) is date:
+                preserve_ev = row[0]
+    return preserve_t0, preserve_ev
 
 
 def find_raw_price_limit_gap_sessions(

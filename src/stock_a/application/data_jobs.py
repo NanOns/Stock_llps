@@ -15380,24 +15380,20 @@ def _execute_shared_production_chain_impl(
         universe_version_filter: str | None = None,
     ) -> None:
         """与清理路径共享同一 _resolve_r03_upstream_cascade_plan 与精确事务失效实现。"""
+        from stock_a.application import data_jobs_exdiv as _exdiv_inv
         from stock_a.storage.postgres import source_raw as _sr_inv
 
         versions_arg = [{"target_session": from_session, "version_key": {}}]
-        raw_preserve_before = plan.get("_ex_dividend_preserve_frozen_t0_before")
-        preserve_before_arg = (
-            raw_preserve_before
-            if isinstance(raw_preserve_before, date)
-            else (
-                date.fromisoformat(raw_preserve_before)
-                if isinstance(raw_preserve_before, str) and raw_preserve_before
-                else None
-            )
-        )
         with _sr_inv._transaction(config, write=True, statement_timeout_ms=60000) as (
             _c,
             _cur,
             _,
         ):
+            preserve_before_arg, preserve_evidence_arg = (
+                _exdiv_inv.resolve_r03_upstream_cascade_preserve_bounds(
+                    _cur, plan=plan, from_session=from_session, cutoff=cutoff
+                )
+            )
             r03_plan = data_job_pg._resolve_r03_upstream_cascade_plan(
                 _cur,
                 module_code=upstream_module,
@@ -15420,6 +15416,7 @@ def _execute_shared_production_chain_impl(
                     error_code="UPSTREAM_RECOMPUTED",
                     error_message="上游输入已修订重算，R03后继需按依赖重算。",
                     preserve_frozen_t0_before=preserve_before_arg,
+                    preserve_frozen_evidence_before=preserve_evidence_arg,
                 )
             )
             for inv_jid in {r[0] for r in inv_rows}:

@@ -1330,6 +1330,7 @@ def run_r03_formal_sector_day(
     previous_session_missing: bool = False,
     prev_trade_date: date | None = None,
     session_gap: int | None = None,
+    existing_birth_baskets: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """执行单日 R03 正式 Native、资格、前态、Rotation、Overlap 与 LOO 离线生产并幂等落库。"""
     active_modules = modules or {
@@ -1541,79 +1542,117 @@ def run_r03_formal_sector_day(
             new_basket = None
             parent_ep_id = None
             if st_res["state"] == "PULSE" and not active_prev:
-                prev_lk = (
-                    prev_state_dict.get("last_known_state")
-                    if prev_state_dict is not None
-                    else None
-                )
-                if bt1 is None:
-                    st_res = {
-                        **st_res,
-                        "state": "UNKNOWN",
-                        "last_known_state": prev_lk,
-                        "reason": "BIRTH_T1_MISSING",
-                    }
-                elif not bt1.get("membership_complete", True):
-                    st_res = {
-                        **st_res,
-                        "state": "UNKNOWN",
-                        "last_known_state": prev_lk,
-                        "reason": "BIRTH_MEMBERSHIP_INCOMPLETE",
-                    }
-                elif any(s.entity_id is None for s in bt1["members"]):
-                    st_res = {
-                        **st_res,
-                        "state": "UNKNOWN",
-                        "last_known_state": prev_lk,
-                        "reason": "BIRTH_UNMAPPED_MEMBER",
-                    }
-                elif not board_comp_t1:
-                    st_res = {
-                        **st_res,
-                        "state": "UNKNOWN",
-                        "last_known_state": prev_lk,
-                        "reason": "ROTATION_COORDINATE_INCOMPARABLE",
-                    }
-                else:
-                    members_t1 = [
-                        s.entity_id for s in bt1["members"] if s.entity_id is not None
-                    ]
-                    new_basket, err_reason = create_frozen_basket(
-                        episode_id=f"{nr['board_kind']}:{nr['board_id']}:{trade_date.isoformat()}",
-                        board_id=str(nr["board_id"]),
-                        board_kind=str(nr["board_kind"]),
-                        t0_session=trade_date.isoformat(),
-                        members_t0_minus_1=members_t1,
-                        prices_t0_minus_1=rot_in["prices_t1"],
-                        prices_t0=rot_in["prices_t"],
-                        seed_t0=rot_in["seed_t"],
-                        ret1_t0=rot_in["ret1_t"],
-                        rps20_t0_minus_1=rot_in["rps20_t1"],
-                        left_censored=(prev_state_dict is None),
+                existing_birth = (existing_birth_baskets or {}).get(bkey)
+                if (
+                    existing_birth is not None
+                    and existing_birth.get("basket") is not None
+                ):
+                    # G03：历史冻结 Episode 与固定轮动篮子已受保护存在，复用原 episode_pg_id，
+                    # 绝不覆写原冻结出生/成员或触发 R03_ROTATION_T0_EVIDENCE_IMMUTABLE；
+                    # 仅在内存中按供应方一致坐标评估当日 basket_metrics。
+                    prev_ep_pg_id = int(existing_birth["episode_pg_id"])
+                    parent_ep_id = existing_birth.get("parent_episode_id")
+                    eval_birth_basket = (
+                        existing_birth.get("eval_basket") or existing_birth["basket"]
                     )
-                    if new_basket is None:
+                    birth_incomp_members = (
+                        existing_birth.get("incomparable_price_members") or frozenset()
+                    )
+                    birth_formation_r_t0 = _compute_basket_formation_r_t0(
+                        eval_birth_basket,
+                        incomparable_price_members=birth_incomp_members,
+                    )
+                    basket_metrics = evaluate_basket_metrics(
+                        eval_birth_basket,
+                        prices_u=rot_in["prices_t"],
+                        seed_u=rot_in["seed_t"],
+                        seed_prev=rot_in["seed_t1"],
+                        rps20_u=rot_in["rps20_t"],
+                        breadth_delta1=nr.get("breadth_delta1"),
+                        top1_concentration=nr["concentration"].get(
+                            "top1_concentration"
+                        ),
+                        quote_states_u=rot_in["quote_states_t"],
+                        last_actual_quotes_u=rot_in["last_actual_quotes_t"],
+                        formation_r_t0=birth_formation_r_t0,
+                        incomparable_price_members=birth_incomp_members,
+                    )
+                else:
+                    prev_lk = (
+                        prev_state_dict.get("last_known_state")
+                        if prev_state_dict is not None
+                        else None
+                    )
+                    if bt1 is None:
                         st_res = {
                             **st_res,
                             "state": "UNKNOWN",
                             "last_known_state": prev_lk,
-                            "reason": err_reason or "BIRTH_BASKET_INVALID",
+                            "reason": "BIRTH_T1_MISSING",
+                        }
+                    elif not bt1.get("membership_complete", True):
+                        st_res = {
+                            **st_res,
+                            "state": "UNKNOWN",
+                            "last_known_state": prev_lk,
+                            "reason": "BIRTH_MEMBERSHIP_INCOMPLETE",
+                        }
+                    elif any(s.entity_id is None for s in bt1["members"]):
+                        st_res = {
+                            **st_res,
+                            "state": "UNKNOWN",
+                            "last_known_state": prev_lk,
+                            "reason": "BIRTH_UNMAPPED_MEMBER",
+                        }
+                    elif not board_comp_t1:
+                        st_res = {
+                            **st_res,
+                            "state": "UNKNOWN",
+                            "last_known_state": prev_lk,
+                            "reason": "ROTATION_COORDINATE_INCOMPARABLE",
                         }
                     else:
-                        parent_ep_id = prev_ep_pg_id
-                        prev_ep_pg_id = None
-                        basket_metrics = evaluate_basket_metrics(
-                            new_basket,
-                            prices_u=rot_in["prices_t"],
-                            seed_u=rot_in["seed_t"],
-                            seed_prev=rot_in["seed_t1"],
-                            rps20_u=rot_in["rps20_t"],
-                            breadth_delta1=nr.get("breadth_delta1"),
-                            top1_concentration=nr["concentration"].get(
-                                "top1_concentration"
-                            ),
-                            quote_states_u=rot_in["quote_states_t"],
-                            last_actual_quotes_u=rot_in["last_actual_quotes_t"],
+                        members_t1 = [
+                            s.entity_id
+                            for s in bt1["members"]
+                            if s.entity_id is not None
+                        ]
+                        new_basket, err_reason = create_frozen_basket(
+                            episode_id=f"{nr['board_kind']}:{nr['board_id']}:{trade_date.isoformat()}",
+                            board_id=str(nr["board_id"]),
+                            board_kind=str(nr["board_kind"]),
+                            t0_session=trade_date.isoformat(),
+                            members_t0_minus_1=members_t1,
+                            prices_t0_minus_1=rot_in["prices_t1"],
+                            prices_t0=rot_in["prices_t"],
+                            seed_t0=rot_in["seed_t"],
+                            ret1_t0=rot_in["ret1_t"],
+                            rps20_t0_minus_1=rot_in["rps20_t1"],
+                            left_censored=(prev_state_dict is None),
                         )
+                        if new_basket is None:
+                            st_res = {
+                                **st_res,
+                                "state": "UNKNOWN",
+                                "last_known_state": prev_lk,
+                                "reason": err_reason or "BIRTH_BASKET_INVALID",
+                            }
+                        else:
+                            parent_ep_id = prev_ep_pg_id
+                            prev_ep_pg_id = None
+                            basket_metrics = evaluate_basket_metrics(
+                                new_basket,
+                                prices_u=rot_in["prices_t"],
+                                seed_u=rot_in["seed_t"],
+                                seed_prev=rot_in["seed_t1"],
+                                rps20_u=rot_in["rps20_t"],
+                                breadth_delta1=nr.get("breadth_delta1"),
+                                top1_concentration=nr["concentration"].get(
+                                    "top1_concentration"
+                                ),
+                                quote_states_u=rot_in["quote_states_t"],
+                                last_actual_quotes_u=rot_in["last_actual_quotes_t"],
+                            )
 
             rot_records.append(
                 {
@@ -2209,6 +2248,85 @@ def _resolve_rotation_basket_coordinate_alignment(
     return eval_basket, frozenset(incomparable_members)
 
 
+def _read_existing_birth_rotation_baskets_in_cursor(
+    cur: Any,
+    *,
+    trade_date: date,
+    official_sessions: Sequence[date],
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """批量只读查询当日已受保护保留的冻结 Rotation Episode 与固定篮子成员（G03）。"""
+    cur.execute(
+        """SELECT id, episode_key, board_kind, board_id, parent_episode_id,
+                  frozen_member_count, s0_known, u0_known, h0_known, left_censored
+           FROM stock.r03_sector_rotation_episodes
+           WHERE t0_session=%s
+           ORDER BY id""",
+        (trade_date,),
+    )
+    ep_rows = cur.fetchall()
+    if not ep_rows:
+        return {}
+    ep_ids = [int(r[0]) for r in ep_rows]
+    cur.execute(
+        """SELECT episode_id, entity_id, weight, b_price, p_price, in_s0, in_u0, in_h0
+           FROM stock.r03_sector_rotation_basket_members
+           WHERE episode_id = ANY(%s::bigint[])
+           ORDER BY episode_id, entity_id""",
+        (ep_ids,),
+    )
+    members_by_ep: dict[int, list[tuple[Any, ...]]] = {}
+    for mr in cur.fetchall():
+        members_by_ep.setdefault(int(mr[0]), []).append(mr)
+
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in ep_rows:
+        ep_id = int(row[0])
+        ep_key = str(row[1])
+        bk = str(row[2])
+        bid = str(row[3])
+        parent_ep_id = int(row[4]) if row[4] is not None else None
+        exp_fc = int(row[5] or 0)
+        m_rows = members_by_ep.get(ep_id, [])
+        if exp_fc <= 0 or len(m_rows) != exp_fc:
+            continue
+        exact_eq_weight = Fraction(1, exp_fc)
+        if any(
+            abs(Fraction(mr[2]) - exact_eq_weight) > Fraction(1, 10**6) for mr in m_rows
+        ):
+            continue
+        basket = FrozenRotationBasket(
+            episode_id=ep_key,
+            board_id=bid,
+            board_kind=bk,
+            t0_session=trade_date.isoformat(),
+            members=tuple(str(mr[1]) for mr in m_rows),
+            weights={str(mr[1]): exact_eq_weight for mr in m_rows},
+            b_prices={str(mr[1]): Fraction(mr[3]) for mr in m_rows},
+            p_prices={str(mr[1]): Fraction(mr[4]) for mr in m_rows},
+            s0_seed=frozenset(str(mr[1]) for mr in m_rows if mr[5]),
+            u0_up=frozenset(str(mr[1]) for mr in m_rows if mr[6]),
+            h0_strong=frozenset(str(mr[1]) for mr in m_rows if mr[7]),
+            s0_known=bool(row[6]),
+            u0_known=bool(row[7]),
+            h0_known=bool(row[8]),
+            left_censored=bool(row[9]),
+        )
+        eval_basket, incomp_members = _resolve_rotation_basket_coordinate_alignment(
+            cur,
+            basket=basket,
+            target_session=trade_date,
+            official_sessions=official_sessions,
+        )
+        out[(bk, bid)] = {
+            "episode_pg_id": ep_id,
+            "parent_episode_id": parent_ep_id,
+            "basket": basket,
+            "eval_basket": eval_basket,
+            "incomparable_price_members": incomp_members,
+        }
+    return out
+
+
 def run_r03_formal_sector_for_session(
     config: Mapping[str, Any],
     *,
@@ -2228,6 +2346,12 @@ def run_r03_formal_sector_for_session(
     allow_revision: bool = False,
 ) -> dict[str, Any]:
     """正常业务入口：从 PG 读取组装全部上游三端独立输入并恢复前态后执行 R03 正式生产。"""
+    active_mods = modules or {
+        "R03_SECTOR_NATIVE",
+        "R03_SECTOR_ROTATION",
+        "R03_SECTOR_OVERLAP",
+        "R03_SECTOR_LOO",
+    }
     rot_recovery = (
         read_r03_rotation_recovery_states(
             config,
@@ -2236,7 +2360,8 @@ def run_r03_formal_sector_for_session(
         if t1_session is not None
         else {}
     )
-    if rot_recovery:
+    existing_birth_baskets: dict[tuple[str, str], dict[str, Any]] = {}
+    if rot_recovery or "R03_SECTOR_ROTATION" in active_mods:
         from stock_a.application.data_jobs import _load_official_sessions
 
         _cal_id_rot, _cal_rev_rot, official_rot_sessions = _load_official_sessions(
@@ -2264,19 +2389,27 @@ def run_r03_formal_sector_for_session(
                 _rec["eval_basket"] = _eval_bask
                 _rec["incomparable_price_members"] = _incomp_members
                 _rec["origin_coordinate_comparable"] = True
+            if "R03_SECTOR_ROTATION" in active_mods:
+                existing_birth_baskets = (
+                    _read_existing_birth_rotation_baskets_in_cursor(
+                        _cur_chk,
+                        trade_date=target_session,
+                        official_sessions=official_rot_sessions,
+                    )
+                )
 
-    extra_entities_by_board = {
-        _bk_k: tuple(_rec["basket"].members)
-        for _bk_k, _rec in rot_recovery.items()
-        if _rec.get("basket") is not None
-    }
+    extra_entities_by_board: dict[tuple[str, str], tuple[str, ...]] = {}
+    for _bk_k, _rec in rot_recovery.items():
+        if _rec.get("basket") is not None:
+            extra_entities_by_board[_bk_k] = tuple(_rec["basket"].members)
+    for _bk_k, _rec in existing_birth_baskets.items():
+        if _rec.get("basket") is not None:
+            prev_m = extra_entities_by_board.get(_bk_k, ())
+            extra_entities_by_board[_bk_k] = tuple(
+                dict.fromkeys((*prev_m, *_rec["basket"].members))
+            )
     active_frozen_entities = sorted(
-        {
-            eid
-            for rec in rot_recovery.values()
-            if rec.get("basket") is not None
-            for eid in rec["basket"].members
-        }
+        {eid for members in extra_entities_by_board.values() for eid in members}
     )
     assembled = assemble_r03_session_inputs(
         config,
@@ -2295,12 +2428,6 @@ def run_r03_formal_sector_for_session(
         extra_research_entities=active_frozen_entities,
         extra_entities_by_board=extra_entities_by_board,
     )
-    active_mods = modules or {
-        "R03_SECTOR_NATIVE",
-        "R03_SECTOR_ROTATION",
-        "R03_SECTOR_OVERLAP",
-        "R03_SECTOR_LOO",
-    }
     if "R03_SECTOR_LOO" in active_mods and not assembled.get("universe_ready_t", False):
         raise R03FormalSectorPgError(
             "R03_UNIVERSE_MISSING",
@@ -2351,6 +2478,7 @@ def run_r03_formal_sector_for_session(
         previous_session_missing=native_previous_session_missing,
         prev_trade_date=native_prev_trade_date,
         session_gap=native_session_gap,
+        existing_birth_baskets=existing_birth_baskets,
     )
     day_res["formal_market_breadth"] = None
     day_res["prev_trade_date"] = native_prev_trade_date

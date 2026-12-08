@@ -627,3 +627,76 @@ def build_observation_key_manifest(
             for rule_id, rule_reasons in sorted(reasons.items())
         },
     )
+
+
+def parse_qfq_capture_id_from_coordinate(coordinate_id: Any) -> int | None:
+    """从正式 QFQ 经济坐标字符串中解析供应方 source_capture_id。"""
+    if not isinstance(coordinate_id, str) or not coordinate_id:
+        return None
+    prefix = "FORWARD_ADJUSTED:BAOSTOCK_SOURCE_CAPTURE:"
+    if not coordinate_id.startswith(prefix):
+        return None
+    tail = coordinate_id[len(prefix) :].split(":", 1)[0].strip()
+    if tail.isdigit():
+        parsed = int(tail)
+        return parsed if parsed > 0 else None
+    return None
+
+
+_FROZEN_FEATURE_GROUPS: tuple[tuple[tuple[int, ...], int, frozenset[str]], ...] = (
+    ((15, 16), 30, frozenset({"OBSERVED"})),
+    ((17, 18), 31, frozenset({"OBSERVED"})),
+    ((19, 20), 32, frozenset({"OBSERVED"})),
+    ((21,), 33, frozenset({"OBSERVED", "NON_PIT"})),
+    ((22,), 36, frozenset({"OBSERVED"})),
+    ((23,), 37, frozenset({"OBSERVED"})),
+    ((24,), 34, frozenset({"OBSERVED"})),
+    ((38, 39, 40), 41, frozenset({"OBSERVED"})),
+)
+
+
+def merge_preserved_frozen_observation_row(
+    old_values: Sequence[Any],
+    new_values: Sequence[Any],
+    *,
+    time_lane: str,
+    new_coord_is_supplier_rebase: bool,
+) -> tuple[Any, ...]:
+    """在正式 Cohort Writer 中按通道与换基证据保护既有 T0 冻结出生金融证据。
+
+    - L / LATE：真实实时/迟采 PIT 出生记录，保护已有冻结价格、特征、时钟与出生关系，不以新坐标覆写；
+    - H：仅当原行已有合法 OBSERVED T0 P0 且本次新坐标来自供应方除权换基捕获时，复用原冻结 T0 价格、
+      坐标、时钟与已有合法特征，避免将换基新坐标写回原出生；普通 H 非冻结错值纠正照常替换。
+    """
+    if len(old_values) < 42 or len(new_values) < 42:
+        return tuple(new_values)
+    is_pit_lane = time_lane in {"L", "LATE"}
+    has_old_p0 = (
+        old_values[28] == "OBSERVED"
+        and old_values[12] is not None
+        and old_values[13] is not None
+    )
+    if not is_pit_lane and not (has_old_p0 and new_coord_is_supplier_rebase):
+        return tuple(new_values)
+
+    merged = list(new_values)
+    if has_old_p0:
+        for idx in (12, 13, 14, 28, 29):
+            merged[idx] = old_values[idx]
+    for value_indexes, quality_idx, allowed_qualities in _FROZEN_FEATURE_GROUPS:
+        if old_values[quality_idx] in allowed_qualities:
+            for idx in value_indexes:
+                merged[idx] = old_values[idx]
+            merged[quality_idx] = old_values[quality_idx]
+    if old_values[35] == "OBSERVED":
+        merged[6] = old_values[6]
+        merged[35] = old_values[35]
+    if old_values[25] is not None:
+        merged[25] = old_values[25]
+    if old_values[26] is not None:
+        merged[26] = old_values[26]
+    if is_pit_lane:
+        for idx in (7, 8, 9, 10, 11):
+            if old_values[idx] is not None:
+                merged[idx] = old_values[idx]
+    return tuple(merged)
