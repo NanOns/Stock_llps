@@ -1645,12 +1645,165 @@ def write_baostock_daily_cache(
 
 _BAOSTOCK_MARKET_DAY_K_SCHEMA = "BAOSTOCK_MARKET_DAY_K_RAW_CACHE/R1"
 _BAOSTOCK_MARKET_DAY_ADJ_SCHEMA = "BAOSTOCK_MARKET_DAY_ADJUST_FACTOR_RAW_CACHE/R1"
+_MARKET_DAY_K_REQUIRED_FIELDS = frozenset(
+    ("date", "code", "open", "high", "low", "close", "preclose", "adjustflag")
+)
+_MARKET_DAY_ADJ_REQUIRED_FIELDS = frozenset(("code", "dividOperateDate"))
 
 
 def _baostock_market_day_path(root: Path, *, kind: str, session_date: str) -> Path:
     day_obj = date.fromisoformat(session_date)
     ym = day_obj.strftime("%Y-%m")
     return root / "baostock" / "market_day" / kind / ym / f"{session_date}.json.gz"
+
+
+def _validate_baostock_market_day_k_payload(
+    payload: Mapping[str, Any],
+    *,
+    session_date: str,
+) -> dict[str, Any] | None:
+    """校验按日全市场未复权日线原始缓存载荷的字段、行长、日期、坐标、唯一性与捕获时钟。"""
+    if (
+        not isinstance(payload, Mapping)
+        or payload.get("cache_schema") != _BAOSTOCK_MARKET_DAY_K_SCHEMA
+        or payload.get("source") != "BAOSTOCK"
+        or payload.get("api") != "query_daily_history_k_AStock"
+        or payload.get("session_date") != session_date
+        or payload.get("complete") is not True
+        or payload.get("query_error_code") != "0"
+    ):
+        return None
+    try:
+        _validate_iso_date(session_date)
+    except SourceCacheError:
+        return None
+    if not _is_valid_tz_iso(payload.get("request_started_at")) or not _is_valid_tz_iso(
+        payload.get("request_completed_at")
+    ):
+        return None
+    fields = payload.get("response_fields")
+    raw_rows = payload.get("raw_row_values")
+    if (
+        not isinstance(fields, list)
+        or not fields
+        or any(not isinstance(f, str) or not f for f in fields)
+        or len(fields) != len(set(fields))
+        or not _MARKET_DAY_K_REQUIRED_FIELDS.issubset(fields)
+        or not isinstance(raw_rows, list)
+        or not raw_rows
+    ):
+        return None
+    field_count = len(fields)
+    date_idx = fields.index("date")
+    code_idx = fields.index("code")
+    adj_idx = fields.index("adjustflag")
+    seen_codes: dict[str, list[str]] = {}
+    validated_rows: list[list[str]] = []
+    for item in raw_rows:
+        if (
+            not isinstance(item, list)
+            or len(item) != field_count
+            or any(not isinstance(cell, str) for cell in item)
+        ):
+            return None
+        if item[date_idx] != session_date or item[adj_idx] != "3":
+            return None
+        code_key = item[code_idx].strip().lower()
+        if not code_key:
+            return None
+        prev_row = seen_codes.get(code_key)
+        if prev_row is not None:
+            # 同日同证券重复且内容冲突一律拒收
+            if prev_row != item:
+                return None
+            continue
+        seen_codes[code_key] = item
+        validated_rows.append(list(item))
+    if not validated_rows:
+        return None
+    return {
+        "status": "RESPONSE_RECEIVED",
+        "complete": True,
+        "session_date": session_date,
+        "query_error_code": "0",
+        "query_error_message": str(payload.get("query_error_message") or ""),
+        "response_fields": tuple(fields),
+        "raw_row_values": validated_rows,
+        "request_started_at": str(payload["request_started_at"]),
+        "request_completed_at": str(payload["request_completed_at"]),
+        "sdk_version": payload.get("sdk_version"),
+        "cache_hit": True,
+    }
+
+
+def _validate_baostock_market_day_adjust_factor_payload(
+    payload: Mapping[str, Any],
+    *,
+    session_date: str,
+) -> dict[str, Any] | None:
+    """校验按日全市场复权因子原始缓存载荷的字段、行长、日期与捕获时钟。"""
+    if (
+        not isinstance(payload, Mapping)
+        or payload.get("cache_schema") != _BAOSTOCK_MARKET_DAY_ADJ_SCHEMA
+        or payload.get("source") != "BAOSTOCK"
+        or payload.get("api") != "query_daily_adjust_factor"
+        or payload.get("session_date") != session_date
+        or payload.get("complete") is not True
+        or payload.get("query_error_code") != "0"
+    ):
+        return None
+    try:
+        _validate_iso_date(session_date)
+    except SourceCacheError:
+        return None
+    if not _is_valid_tz_iso(payload.get("request_started_at")) or not _is_valid_tz_iso(
+        payload.get("request_completed_at")
+    ):
+        return None
+    fields = payload.get("response_fields")
+    raw_rows = payload.get("raw_row_values")
+    if (
+        not isinstance(fields, list)
+        or not fields
+        or any(not isinstance(f, str) or not f for f in fields)
+        or len(fields) != len(set(fields))
+        or not _MARKET_DAY_ADJ_REQUIRED_FIELDS.issubset(fields)
+        or not isinstance(raw_rows, list)
+    ):
+        return None
+    field_count = len(fields)
+    code_idx = fields.index("code")
+    div_date_idx = fields.index("dividOperateDate")
+    validated_rows: list[list[str]] = []
+    for item in raw_rows:
+        if (
+            not isinstance(item, list)
+            or len(item) != field_count
+            or any(not isinstance(cell, str) for cell in item)
+        ):
+            return None
+        if not item[code_idx].strip():
+            return None
+        div_date_val = item[div_date_idx].strip()
+        if div_date_val:
+            try:
+                _validate_iso_date(div_date_val)
+            except SourceCacheError:
+                return None
+        validated_rows.append(list(item))
+    return {
+        "status": "RESPONSE_RECEIVED",
+        "complete": True,
+        "session_date": session_date,
+        "query_error_code": "0",
+        "query_error_message": str(payload.get("query_error_message") or ""),
+        "response_fields": tuple(fields),
+        "raw_row_values": validated_rows,
+        "request_started_at": str(payload["request_started_at"]),
+        "request_completed_at": str(payload["request_completed_at"]),
+        "sdk_version": payload.get("sdk_version"),
+        "cache_hit": True,
+    }
 
 
 def read_baostock_market_day_k_cache(
@@ -1668,34 +1821,14 @@ def read_baostock_market_day_k_cache(
         _track_inc("cache_misses", 1)
         return None
     payload = _read_json_gz(path)
-    if (
-        not isinstance(payload, Mapping)
-        or payload.get("cache_schema") != _BAOSTOCK_MARKET_DAY_K_SCHEMA
-        or payload.get("source") != "BAOSTOCK"
-        or payload.get("api") != "query_daily_history_k_AStock"
-        or payload.get("session_date") != session_date
-        or payload.get("complete") is not True
-        or payload.get("query_error_code") != "0"
-        or not isinstance(payload.get("response_fields"), list)
-        or not payload.get("response_fields")
-        or not isinstance(payload.get("raw_row_values"), list)
-    ):
+    validated = _validate_baostock_market_day_k_payload(
+        payload, session_date=session_date
+    )
+    if validated is None:
         _track_inc("cache_corrupt", 1)
         return None
     _track_inc("cache_hits", 1)
-    return {
-        "status": "RESPONSE_RECEIVED",
-        "complete": True,
-        "session_date": session_date,
-        "query_error_code": "0",
-        "query_error_message": str(payload.get("query_error_message") or ""),
-        "response_fields": tuple(str(f) for f in payload["response_fields"]),
-        "raw_row_values": [list(r) for r in payload["raw_row_values"]],
-        "request_started_at": payload.get("request_started_at"),
-        "request_completed_at": payload.get("request_completed_at"),
-        "sdk_version": payload.get("sdk_version"),
-        "cache_hit": True,
-    }
+    return validated
 
 
 def write_baostock_market_day_k_cache(
@@ -1705,7 +1838,7 @@ def write_baostock_market_day_k_cache(
     response: Mapping[str, Any],
     sdk_version: str | None = None,
 ) -> Path | None:
-    """原子写入指定交易日全市场未复权日线原始响应缓存。"""
+    """原子写入指定交易日全市场未复权日线原始响应缓存（写入前通过完整结构校验）。"""
     if (
         response.get("complete") is not True
         or response.get("status") != "RESPONSE_RECEIVED"
@@ -1730,6 +1863,11 @@ def write_baostock_market_day_k_cache(
         "response_fields": list(response.get("response_fields") or ()),
         "raw_row_values": [list(r) for r in (response.get("raw_row_values") or ())],
     }
+    if (
+        _validate_baostock_market_day_k_payload(payload, session_date=session_date)
+        is None
+    ):
+        return None
     _track_phase("CACHE_WRITE")
     _atomic_write_json_gz(target, payload)
     _track_inc("cache_writes", 1)
@@ -1753,33 +1891,14 @@ def read_baostock_market_day_adjust_factor_cache(
         _track_inc("cache_misses", 1)
         return None
     payload = _read_json_gz(path)
-    if (
-        not isinstance(payload, Mapping)
-        or payload.get("cache_schema") != _BAOSTOCK_MARKET_DAY_ADJ_SCHEMA
-        or payload.get("source") != "BAOSTOCK"
-        or payload.get("api") != "query_daily_adjust_factor"
-        or payload.get("session_date") != session_date
-        or payload.get("complete") is not True
-        or payload.get("query_error_code") != "0"
-        or not isinstance(payload.get("response_fields"), list)
-        or not isinstance(payload.get("raw_row_values"), list)
-    ):
+    validated = _validate_baostock_market_day_adjust_factor_payload(
+        payload, session_date=session_date
+    )
+    if validated is None:
         _track_inc("cache_corrupt", 1)
         return None
     _track_inc("cache_hits", 1)
-    return {
-        "status": "RESPONSE_RECEIVED",
-        "complete": True,
-        "session_date": session_date,
-        "query_error_code": "0",
-        "query_error_message": str(payload.get("query_error_message") or ""),
-        "response_fields": tuple(str(f) for f in payload["response_fields"]),
-        "raw_row_values": [list(r) for r in payload["raw_row_values"]],
-        "request_started_at": payload.get("request_started_at"),
-        "request_completed_at": payload.get("request_completed_at"),
-        "sdk_version": payload.get("sdk_version"),
-        "cache_hit": True,
-    }
+    return validated
 
 
 def write_baostock_market_day_adjust_factor_cache(
@@ -1789,7 +1908,7 @@ def write_baostock_market_day_adjust_factor_cache(
     response: Mapping[str, Any],
     sdk_version: str | None = None,
 ) -> Path | None:
-    """原子写入指定交易日全市场复权因子原始响应缓存。"""
+    """原子写入指定交易日全市场复权因子原始响应缓存（写入前通过完整结构校验）。"""
     if (
         response.get("complete") is not True
         or response.get("status") != "RESPONSE_RECEIVED"
@@ -1816,6 +1935,13 @@ def write_baostock_market_day_adjust_factor_cache(
         "response_fields": list(response.get("response_fields") or ()),
         "raw_row_values": [list(r) for r in (response.get("raw_row_values") or ())],
     }
+    if (
+        _validate_baostock_market_day_adjust_factor_payload(
+            payload, session_date=session_date
+        )
+        is None
+    ):
+        return None
     _track_phase("CACHE_WRITE")
     _atomic_write_json_gz(target, payload)
     _track_inc("cache_writes", 1)

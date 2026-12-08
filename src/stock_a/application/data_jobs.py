@@ -14402,6 +14402,7 @@ def _execute_baostock_source_stage(
     if (
         plan.get("_baostock_transport") is None
         and sessions
+        and (max_login_batches - login_used) >= 1
         and (len(pending_raw_initial) + len(pending_qfq_initial)) > len(sessions) * 2
     ):
         from stock_a.application.baostock_daily_jobs import (
@@ -14463,6 +14464,7 @@ def _execute_baostock_source_stage(
         )
         persist_chunk_size = 500
         if md_result.get("status") == "COMPLETED":
+            budget_accounted = False
             md_raw_syms = tuple(md_result.get("raw_symbols") or ())
             md_raw_recs = md_result.get("raw_records_by_symbol") or {}
             md_raw_att = md_result.get("raw_attempts") or {}
@@ -14471,14 +14473,15 @@ def _execute_baostock_source_stage(
                 chunk_records = tuple(
                     rec for s in chunk_syms for rec in md_raw_recs.get(s, ())
                 )
+                count_now = not budget_accounted
                 chunk_outcome = {
                     "status": "COMPLETED",
                     "completion_status": "COMPLETED",
                     "api_calls": int(md_result.get("api_calls") or 0)
-                    if chunk_off == 0
+                    if count_now
                     else 0,
                     "login_batches": int(md_result.get("login_batches") or 0)
-                    if chunk_off == 0
+                    if count_now
                     else 0,
                     "records": chunk_records,
                     "request_attempts": {
@@ -14500,8 +14503,9 @@ def _execute_baostock_source_stage(
                         }
                     )
                 persist_outcome(
-                    chunk_syms, chunk_outcome, count_login_batches=(chunk_off == 0)
+                    chunk_syms, chunk_outcome, count_login_batches=count_now
                 )
+                budget_accounted = True
 
             md_qfq_syms = tuple(md_result.get("qfq_direct_symbols") or ())
             md_qfq_recs = md_result.get("qfq_direct_records_by_symbol") or {}
@@ -14511,11 +14515,16 @@ def _execute_baostock_source_stage(
                 chunk_records = tuple(
                     rec for s in chunk_syms for rec in md_qfq_recs.get(s, ())
                 )
+                count_now = not budget_accounted
                 chunk_outcome = {
                     "status": "COMPLETED",
                     "completion_status": "COMPLETED",
-                    "api_calls": 0,
-                    "login_batches": 0,
+                    "api_calls": int(md_result.get("api_calls") or 0)
+                    if count_now
+                    else 0,
+                    "login_batches": int(md_result.get("login_batches") or 0)
+                    if count_now
+                    else 0,
                     "records": chunk_records,
                     "request_attempts": {
                         "FORWARD_ADJUSTED": {s: md_qfq_att[s] for s in chunk_syms}
@@ -14535,21 +14544,60 @@ def _execute_baostock_source_stage(
                             "universe_symbols": len(universe),
                         }
                     )
-                persist_outcome(chunk_syms, chunk_outcome, count_login_batches=False)
+                persist_outcome(
+                    chunk_syms, chunk_outcome, count_login_batches=count_now
+                )
+                budget_accounted = True
+            if not budget_accounted:
+                login_used += int(md_result.get("login_batches") or 0)
         else:
             from stock_a.application.trading_day_resolver import (
                 _is_baostock_risk_control_10001011,
+                record_baostock_risk_control_block,
             )
 
-            md_risk_blocked = any(
-                _is_baostock_risk_control_10001011(
-                    err.get("error_code"), err.get("error_message")
-                )
+            login_used += int(md_result.get("login_batches") or 0)
+            md_errors = tuple(
+                err
                 for err in (md_result.get("errors") or ())
                 if isinstance(err, Mapping)
             )
-            if md_risk_blocked:
-                login_used = max_login_batches
+            md_risk_err = next(
+                (
+                    err
+                    for err in md_errors
+                    if bool(err.get("risk_control_blocked"))
+                    or _is_baostock_risk_control_10001011(
+                        err.get("error_code"), err.get("error_message")
+                    )
+                ),
+                None,
+            )
+            if (
+                md_result.get("status") == "RISK_CONTROL_BLOCKED"
+                or md_risk_err is not None
+            ):
+                raw_err_code = (
+                    str(md_risk_err.get("error_code") or "10001011")
+                    if md_risk_err is not None
+                    else "10001011"
+                )
+                raw_err_msg = (
+                    str(md_risk_err.get("error_message") or "")
+                    if md_risk_err is not None
+                    else ""
+                )
+                block_msg = (
+                    f"BaoStock 按日全市场采集命中风控黑名单（{raw_err_code}）：{raw_err_msg}"
+                    if raw_err_msg
+                    else f"BaoStock 按日全市场采集命中风控黑名单（{raw_err_code}），已立即长停保护。"
+                )
+                record_baostock_risk_control_block(error_message=block_msg)
+                raise DataJobError(
+                    "BAOSTOCK_IP_BLACKLIST_10001011",
+                    block_msg,
+                    status=503,
+                )
 
     for coordinate in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
         pending_symbols = _pending_symbols_for_coord(coordinate)

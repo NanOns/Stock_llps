@@ -4107,11 +4107,13 @@ def _query_daily_market_snapshot(
                 login_batches += 1
 
             if login_code != "0":
-                if _is_baostock_risk_control_10001011(login_code, login_msg):
+                risk_blocked = _is_baostock_risk_control_10001011(login_code, login_msg)
+                if risk_blocked:
                     record_baostock_risk_control_block(error_message=login_msg)
                 return {
                     "status": "LOGIN_FAILED",
                     "complete": False,
+                    "risk_control_blocked": risk_blocked,
                     "session_date": day_iso,
                     "query_error_code": login_code,
                     "query_error_message": login_msg,
@@ -4178,11 +4180,13 @@ def _query_daily_market_snapshot(
                     code, msg = re_code, re_msg
 
             if code != "0":
-                if _is_baostock_risk_control_10001011(code, msg):
+                risk_blocked = _is_baostock_risk_control_10001011(code, msg)
+                if risk_blocked:
                     record_baostock_risk_control_block(error_message=msg)
                 return {
                     "status": "QUERY_FAILED",
                     "complete": False,
+                    "risk_control_blocked": risk_blocked,
                     "session_date": day_iso,
                     "query_error_code": code,
                     "query_error_message": msg,
@@ -4202,9 +4206,13 @@ def _query_daily_market_snapshot(
             post_code = _code(rs)
             post_msg = _error_message(rs)
             if post_code != "0":
+                risk_blocked = _is_baostock_risk_control_10001011(post_code, post_msg)
+                if risk_blocked:
+                    record_baostock_risk_control_block(error_message=post_msg)
                 return {
                     "status": "QUERY_FAILED",
                     "complete": False,
+                    "risk_control_blocked": risk_blocked,
                     "session_date": day_iso,
                     "query_error_code": post_code,
                     "query_error_message": post_msg,
@@ -4219,6 +4227,7 @@ def _query_daily_market_snapshot(
             return {
                 "status": "RESPONSE_RECEIVED",
                 "complete": True,
+                "risk_control_blocked": False,
                 "session_date": day_iso,
                 "query_error_code": "0",
                 "query_error_message": msg,
