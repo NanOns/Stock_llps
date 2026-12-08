@@ -259,18 +259,24 @@ def persist_source_price_limits_for_session(
             )
 
         target_symbols = [rec[1] for rec in records]
-        if target_symbols:
+        if not target_symbols:
+            raise ValueError("目标会话未生成任何合法限价记录，拒绝清理或覆盖现有合法行")
+        # E09：仅在已证实 target_symbols 完整覆盖当日 PG 中全部 RAW3 行（非部分截断总体）时，
+        # 才允许清理当日残留证券行，防止部分 RAW 输入误删合法历史限价事实。
+        cursor.execute(
+            """SELECT count(DISTINCT source_symbol)::bigint
+               FROM stock.source_raw_daily
+               WHERE session_date = %s
+                 AND raw_source_capture_id IS NOT NULL""",
+            (target_session,),
+        )
+        total_raw_symbols = int((cursor.fetchone() or (0,))[0] or 0)
+        if total_raw_symbols == len(set(target_symbols)):
             cursor.execute(
                 """DELETE FROM stock.source_price_limit_day_facts
                    WHERE target_session = %s
                      AND NOT (source_symbol = ANY(%s::text[]))""",
                 (target_session, target_symbols),
-            )
-        else:
-            cursor.execute(
-                """DELETE FROM stock.source_price_limit_day_facts
-                   WHERE target_session = %s""",
-                (target_session,),
             )
 
         cursor.executemany(

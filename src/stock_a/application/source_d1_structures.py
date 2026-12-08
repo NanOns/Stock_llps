@@ -3564,42 +3564,30 @@ def evaluate_source_d1_structure_timeline(
         observed_anchors = []
         today_coord = observations[index].coordinate_id
         prev_obs = observations[index - 1] if index > 0 else None
+        from stock_a.application.price_coordinate_reread import (
+            evaluate_d1_support_anchor_observation,
+        )
+
         for anchor_id, item in anchors.items():
             anchor = item["anchor"]
             if anchor.relation != "SUPPORT" or index <= anchor.created_ordinal:
                 continue
             prior_obs = item.get("prior_observation")
-            coordinate_comparable = anchor.coordinate_id == today_coord and (
-                prev_obs is None
-                or prev_obs.state != "ACTUAL"
-                or prev_obs.coordinate_id == anchor.coordinate_id
-            )
-            if not coordinate_comparable:
-                observation = SupportObservation(
-                    anchor.anchor_id,
-                    index,
-                    "UNKNOWN",
-                    "UNKNOWN",
-                    "STALE",
-                    0,
-                    0,
-                    prior_obs.test_count if prior_obs else 0,
-                    0,
-                    False,
-                    "NOT_COMPARABLE_PRICE_COORDINATE",
-                )
-            else:
-                observation = observe_support(
-                    anchor,
+            coordinate_comparable, eval_lower, observation = (
+                evaluate_d1_support_anchor_observation(
+                    anchor=anchor,
+                    target_ordinal=index,
+                    sessions=sessions,
+                    row_map=row_map,
+                    today_coord=today_coord,
+                    prev_obs=prev_obs,
                     today=today,
-                    prior=prior_obs,
-                    lower=FieldValue(anchor.lower),
-                    upper=FieldValue(anchor.upper),
+                    prior_obs=prior_obs,
                     atr_previous=atr_previous,
                     clv=clv,
                     actual=actual,
-                    capability_state="READY",
                 )
+            )
             item["prior_observation"] = observation
             observation_payload: dict[str, Any] = {
                 "anchor_id": anchor_id,
@@ -3645,7 +3633,7 @@ def evaluate_source_d1_structure_timeline(
                     else:
                         ret_val = impulse_retention(
                             t0_obs.close,
-                            FieldValue(anchor.lower),
+                            FieldValue(eval_lower),
                             observations[index].close,
                         )
                         if (
@@ -3654,11 +3642,11 @@ def evaluate_source_d1_structure_timeline(
                             and observations[index].close.quality == "OBSERVED"
                         ):
                             ret_den = exact_number(t0_obs.close.value) - exact_number(
-                                anchor.lower
+                                eval_lower
                             )
                             ret_num = exact_number(
                                 observations[index].close.value
-                            ) - exact_number(anchor.lower)
+                            ) - exact_number(eval_lower)
                     rendered_ret = _render_field(ret_val)
                     rendered_ret["numerator"] = (
                         _render_value(ret_num) if ret_num is not None else None

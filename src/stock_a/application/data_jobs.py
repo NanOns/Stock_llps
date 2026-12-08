@@ -7074,7 +7074,6 @@ class DataJobCoordinator:
                     for direct_mod in (
                         "CORE_PROFILE",
                         "CROSS_SECTION",
-                        "PRICE_LIMITS",
                         "MARKET_BREADTH",
                         "MARKET_PARTICIPATION",
                         "SEED",
@@ -7087,8 +7086,32 @@ class DataJobCoordinator:
                     ):
                         _schedule_fep_upstream(direct_mod, valid_qfq_days)
                     _schedule_fep_upstream("D0", qfq_adj_days)
+                    # E09：RAW-only 模块（PRICE_LIMITS / LIMIT_UP_LADDER）与 QFQ 总体缺口解耦，
+                    # 仅在独立核验确认存在真实 RAW3 证券总体或事实表缺口时才排入重算。
+                    from stock_a.application.data_jobs_exdiv import (
+                        find_raw_price_limit_gap_sessions,
+                    )
+
+                    raw_pl_gaps, raw_st_gaps = find_raw_price_limit_gap_sessions(
+                        self.config, session_isos=valid_qfq_days
+                    )
+                    if raw_pl_gaps:
+                        pl_sched = set(raw_pl_gaps)
+                        for p_iso in raw_pl_gaps:
+                            p_pos = eligible_pos.get(p_iso)
+                            if p_pos is not None and p_pos + 1 < len(eligible_iso_list):
+                                nxt_p = eligible_iso_list[p_pos + 1]
+                                if nxt_p in biz_expected_isos:
+                                    pl_sched.add(nxt_p)
+                        _schedule_fep_upstream("PRICE_LIMITS", pl_sched)
+                    raw_streak_seed = raw_pl_gaps | raw_st_gaps
+                    if raw_streak_seed:
+                        min_raw_st = min(raw_streak_seed)
+                        _schedule_fep_upstream(
+                            "LIMIT_UP_LADDER",
+                            {iso for iso in biz_expected_isos if iso >= min_raw_st},
+                        )
                     for st_mod in (
-                        "LIMIT_UP_LADDER",
                         "MARKET_INDICES_ENV",
                         "R03_SECTOR_NATIVE",
                         "R03_SECTOR_ROTATION",
@@ -15489,37 +15512,27 @@ def _execute_baostock_source_stage(
     resolved_target_capture = (
         final_px_check.get("target_capture_id") or source_capture_id
     )
-    ex_div_backfill: dict[str, Any] | None = None
-    if plan.get("mode") == "MANUAL_DAILY" and sessions:
-        from stock_a.application.baostock_daily_jobs import (
-            backfill_ex_dividend_qfq_history,
-        )
+    from stock_a.application.data_jobs_exdiv import (
+        run_ex_dividend_rebase_in_source_stage,
+    )
 
-        # A02：多日断档全扫描（不只最后一个新增日）；对已换基对齐股 100% 幂等不重复外采
-        target_day = sessions[-1]
-        prev_day = None
-        if target_day in official_sessions:
-            t_idx = official_sessions.index(target_day)
-            if t_idx > 0:
-                prev_day = official_sessions[t_idx - 1]
-        ex_div_backfill = backfill_ex_dividend_qfq_history(
-            config,
-            target_session=target_day,
-            prev_session=prev_day,
-            cutoff=cutoff,
-            target_sessions=sessions,
-            official_sessions=official_sessions,
-            transport=plan.get("_baostock_transport"),
-            enforce_quota=True,
-        )
-        if ex_div_backfill.get("symbols"):
-            # 定向除权换基产生了独立新 qfq_source_capture_id，重新校验窗口覆盖状态
-            final_px_check = _check_baostock_prices_window_complete(
-                config, sessions=sessions, cutoff=cutoff
-            )
-            resolved_target_capture = (
-                final_px_check.get("target_capture_id") or resolved_target_capture
-            )
+    (
+        ex_div_backfill,
+        final_px_check,
+        resolved_target_capture,
+        ex_div_failure_code,
+        ex_div_failure_detail,
+    ) = run_ex_dividend_rebase_in_source_stage(
+        config=config,
+        job_id=job_id,
+        plan=plan,
+        sessions=sessions,
+        official_sessions=official_sessions,
+        cutoff=cutoff,
+        batch_results=batch_results,
+        final_px_check=final_px_check,
+        resolved_target_capture=resolved_target_capture,
+    )
     if isinstance(plan, dict):
         plan["_paired_source_capture_id"] = resolved_target_capture
         plan["_paired_capture_uuid"] = str(capture_uuid)
@@ -15527,6 +15540,21 @@ def _execute_baostock_source_stage(
         plan["_eligible_sessions_by_symbol"] = eligible_sessions_by_symbol
         if ex_div_backfill is not None:
             plan["_ex_dividend_qfq_backfill"] = ex_div_backfill
+
+    if ex_div_failure_code is not None:
+        return {
+            "status": "INCOMPLETE",
+            "source_capture_id": resolved_target_capture,
+            "capture_uuid": str(capture_uuid),
+            "universe_count": len(universe),
+            "identity_scope": identity_scope,
+            "batch_results": batch_results,
+            "names_result": names_result,
+            "price_window_state": final_px_check,
+            "ex_dividend_qfq_backfill": ex_div_backfill,
+            "reason_code": ex_div_failure_code,
+            "reason_detail": ex_div_failure_detail,
+        }
 
     return {
         "status": "COMPLETED",
@@ -15968,7 +15996,10 @@ def _execute_shared_production_chain_impl(
                             "reason_code", "BAOSTOCK_SOURCE_CAPTURE_INCOMPLETE"
                         )
                     ),
-                    "BaoStock paired capture未完成；依赖它的研究阶段保持未执行。",
+                    str(
+                        (source_result or {}).get("reason_detail")
+                        or "BaoStock paired capture未完成；依赖它的研究阶段保持未执行。"
+                    ),
                     status=409,
                 )
             source_sessions = tuple(plan.get("raw_history_sessions", ()))
@@ -16045,121 +16076,6 @@ def _execute_shared_production_chain_impl(
                         if px_state["window_status"] == "PAIRED_CAPTURE_ID_AVAILABLE"
                         else None
                     )
-                # A02.4：若本轮发生除权定向换基，真正接入受影响股票与历史日期的派生依赖失效与同任务重算，
-                # 同时严格保护早于除权日的已合法冻结历史 T0 证据（d2_episodes / formal_research_observations / 成员 / 对照组）
-                ex_div_info = plan.get("_ex_dividend_qfq_backfill")
-                if isinstance(ex_div_info, Mapping) and ex_div_info.get("symbols"):
-                    rebased_symbols = tuple(
-                        str(s) for s in ex_div_info.get("symbols", ()) if s
-                    )
-                    affected_dates = [
-                        date.fromisoformat(s)
-                        for s in (ex_div_info.get("affected_sessions") or ())
-                        if isinstance(s, str)
-                    ]
-                    ex_div_day_map = ex_div_info.get("ex_dividend_sessions_by_symbol")
-                    ex_div_days = [
-                        date.fromisoformat(v)
-                        for v in (
-                            ex_div_day_map.values()
-                            if isinstance(ex_div_day_map, Mapping)
-                            else ()
-                        )
-                        if isinstance(v, str)
-                    ]
-                    preserve_before = (
-                        min(ex_div_days)
-                        if ex_div_days
-                        else (
-                            date.fromisoformat(str(ex_div_info["target_session"]))
-                            if ex_div_info.get("target_session")
-                            else None
-                        )
-                    )
-                    if preserve_before is not None:
-                        plan["_ex_dividend_preserve_frozen_t0_before"] = (
-                            preserve_before.isoformat()
-                        )
-                    if affected_dates:
-                        cutoff_d_ex = date.fromisoformat(plan["research_cutoff"])
-                        # 必须在失效修改 data_job_progress 状态前，只读捕获历史研究日已有效完成的原绑定成员快照。
-                        (
-                            pre_inv_r03_bindings,
-                            pre_inv_r03_binding_errors,
-                        ) = _read_completed_r03_historical_snapshot_bindings(
-                            config,
-                            cutoff=cutoff_d_ex,
-                            exclude_job_id=job_id,
-                        )
-                        ex_inv_report = (
-                            data_job_pg.invalidate_derived_for_raw_price_changes(
-                                config,
-                                changed_sessions=affected_dates,
-                                raw_changed_sessions=(),
-                                changed_symbols=rebased_symbols,
-                                cutoff=cutoff_d_ex,
-                                current_job_id=job_id,
-                                preserve_frozen_t0_before=preserve_before,
-                            )
-                        )
-                        plan["_ex_dividend_invalidation_report"] = ex_inv_report
-                        recompute_by_tbl = ex_inv_report.get(
-                            "recompute_sessions_by_table"
-                        )
-                        if isinstance(recompute_by_tbl, Mapping) and recompute_by_tbl:
-                            (
-                                dyn_units_to_register,
-                                all_dyn_days,
-                                extra_days_by_stage_mod,
-                            ) = _apply_dynamic_recompute_units_to_plan(
-                                plan,
-                                recompute_sessions_by_table=recompute_by_tbl,
-                                base_modules=base_modules,
-                                research_modules=research_modules,
-                            )
-                            if dyn_units_to_register:
-                                data_job_pg.register_dynamic_progress_units(
-                                    config,
-                                    job_id=job_id,
-                                    units=dyn_units_to_register,
-                                )
-                            # 同步补充任何历史重算日的 endpoint_capture_ids 与原绑定 TDX 快照映射，
-                            # 严禁动态历史 R03 日因缺少原绑定而回退到未完成进度或本次任务的新快照。
-                            if all_dyn_days:
-                                dyn_px = _check_baostock_prices_window_complete(
-                                    config,
-                                    sessions=all_dyn_days,
-                                    cutoff=cutoff_d_ex,
-                                )
-                                for ck, smap in dyn_px[
-                                    "endpoint_capture_ids_by_session_coordinate"
-                                ].items():
-                                    plan.setdefault(
-                                        "endpoint_capture_ids_by_session_coordinate",
-                                        {},
-                                    ).setdefault(ck, {}).update(smap)
-                                plan.setdefault(
-                                    "endpoint_capture_ids_by_session", {}
-                                ).update(dyn_px["endpoint_capture_ids_by_session"])
-                            dyn_r03_days = sorted(
-                                {
-                                    date.fromisoformat(d_iso)
-                                    for (
-                                        st_c,
-                                        _m_c,
-                                        _l_c,
-                                    ), d_set in extra_days_by_stage_mod.items()
-                                    if st_c in _R03_TABLE_BY_MODULE
-                                    for d_iso in d_set
-                                }
-                            )
-                            if dyn_r03_days:
-                                _apply_dynamic_historical_r03_snapshot_bindings(
-                                    plan,
-                                    dynamic_r03_days=dyn_r03_days,
-                                    historical_completed_bindings=pre_inv_r03_bindings,
-                                    historical_binding_errors=pre_inv_r03_binding_errors,
-                                )
         except Exception as error:  # noqa: BLE001 - 价格来源失败仅阻断依赖它的后继，不回滚已提交的独立来源。
             failed_sources.add("BAOSTOCK_PRICES")
             price_units = [
@@ -16179,6 +16095,30 @@ def _execute_shared_production_chain_impl(
                 f"BaoStock双坐标日线价格来源未完成：{str(error)[:300]}",
             )
             incomplete_stage_errors.append(baostock_prices_error)
+        # E05：来源本身独立提交成功后，在独立 try 中完成除权换基动态单元登记，
+        # 绝不将派生失效/动态登记异常误归类为 BAOSTOCK_SOURCE_CAPTURE_INCOMPLETE。
+        if "BAOSTOCK_PRICES" not in failed_sources and isinstance(plan, dict):
+            try:
+                from stock_a.application.data_jobs_exdiv import (
+                    register_ex_dividend_dynamic_recompute_units,
+                )
+
+                register_ex_dividend_dynamic_recompute_units(
+                    config=config,
+                    job_id=job_id,
+                    plan=plan,
+                    base_modules=base_modules,
+                    research_modules=research_modules,
+                )
+            except Exception as dyn_error:  # noqa: BLE001
+                err_code = str(
+                    getattr(dyn_error, "code", "EX_DIVIDEND_POST_REBASE_PLAN_FAILED")
+                )
+                raise DataJobError(
+                    err_code,
+                    f"除权换基来源已提交，但动态重算单元登记失败（{err_code}）：{str(dyn_error)[:300]}",
+                    status=409,
+                ) from dyn_error
     if "BAOSTOCK_PRICES" in failed_sources:
         dependent_units = [
             unit

@@ -11054,51 +11054,16 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                     else None,
                                 }
                             else:
-                                # 按现役有界单股 actual-bars 规则补算同捕获连续 QFQ 均线（仅跳过已证停牌，未知缺口阻断不凑齐）
-                                valid_closes: list[Fraction] = []
-                                for back_d in reversed(sessions[: idx_s + 1]):
-                                    b_row = rows_by_session.get(back_d)
-                                    if _timeline_valid_qfq_bar(b_row):
-                                        b_cap = (
-                                            b_row.get("qfq_source_capture_id")
-                                            or b_row.get("source_capture_id")
-                                            if b_row is not None
-                                            else None
-                                        )
-                                        if (
-                                            pt_cap is not None
-                                            and b_cap is not None
-                                            and int(b_cap) != int(pt_cap)
-                                        ):
-                                            break
-                                        valid_closes.append(
-                                            Fraction(str(b_row["qfq_close"]))
-                                        )
-                                        if len(valid_closes) == 60:
-                                            break
-                                        continue
-                                    t_state, _t_reason = trade_status_state_from_pg_row(
-                                        b_row, price_coordinate="FORWARD_ADJUSTED"
-                                    )
-                                    if t_state == "CONFIRMED_SUSPENSION":
-                                        continue
-                                    break
-                                profile_out = {
-                                    "ma5": float(sum(valid_closes[:5]) / 5)
-                                    if len(valid_closes) >= 5
-                                    else None,
-                                    "ma10": float(sum(valid_closes[:10]) / 10)
-                                    if len(valid_closes) >= 10
-                                    else None,
-                                    "ma20": float(sum(valid_closes[:20]) / 20)
-                                    if len(valid_closes) >= 20
-                                    else None,
-                                    "ma60": float(sum(valid_closes[:60]) / 60)
-                                    if len(valid_closes) >= 60
-                                    else None,
-                                    "atr20": None,
-                                    "prior_high20": None,
-                                }
+                                from stock_a.application.price_coordinate_reread import (
+                                    compute_bounded_chart_qfq_indicators,
+                                )
+
+                                profile_out = compute_bounded_chart_qfq_indicators(
+                                    sessions=sessions,
+                                    idx_s=idx_s,
+                                    rows_by_session=rows_by_session,
+                                    valid_bar_fn=_timeline_valid_qfq_bar,
+                                )
                         compact_points.append(
                             {
                                 "session_date": sess_d.isoformat(),

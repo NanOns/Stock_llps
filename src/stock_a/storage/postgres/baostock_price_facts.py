@@ -1831,21 +1831,20 @@ def _compatible_coordinate_schemas(
     left: Sequence[str],
     right: Sequence[str],
 ) -> tuple[str, ...] | None:
-    """校验 RAW/QFQ 响应字段表头兼容性。
-
-    同一捕获中，双坐标可能分别来自 BaoStock 官方逐股接口（13 个核心字段）
-    与官方按日全市场接口（18 个字段，额外包含未消费估值/涨跌幅列）。
-    两者完全一致时原样返回；若存在差异，仅当交集完整覆盖全部正式消费的核心字段时
-    视为合法双接口兼容并返回共同字段交集，否则返回 None 拒绝混入。
-    """
-    left_set = set(left)
-    right_set = set(right)
-    if left_set == right_set:
-        return tuple(sorted(left_set))
+    """校验 RAW/QFQ 响应表头兼容性：无重复字段且共同交集完整覆盖正式核心字段。"""
+    if isinstance(left, (str, bytes)) or isinstance(right, (str, bytes)):
+        return None
+    if any(not isinstance(f, str) or not f.strip() for f in left) or any(
+        not isinstance(f, str) or not f.strip() for f in right
+    ):
+        return None
+    left_set, right_set = set(left), set(right)
+    if len(left_set) != len(left) or len(right_set) != len(right):
+        return None
     common = left_set & right_set
-    if _REQUIRED_COORDINATE_FIELDS.issubset(common):
-        return tuple(sorted(common))
-    return None
+    return (
+        tuple(sorted(common)) if _REQUIRED_COORDINATE_FIELDS.issubset(common) else None
+    )
 
 
 def _attempt_schema(

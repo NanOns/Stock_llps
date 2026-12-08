@@ -2558,77 +2558,23 @@ def run_r04_d2_and_downstream_day(
                 official_sessions=coord_proof_sessions,
             )
 
+        from stock_a.application.price_coordinate_reread import (
+            reread_supplier_rebased_failure_line as _reread_failure_line_impl,
+        )
+
         def _reread_supplier_rebased_failure_line(
             birth_day: date | None, source_ref: str | None
         ) -> Fraction | None:
-            """在确认发生合法供应方除权换基时，仅对可无歧义按供应方同新坐标原值重读的失效线重读数值。
-
-            严禁使用旧价格数值、严禁自研复权比例、严禁改写原 T0 冻结表证据。
-            仅支持：
-            - T0_PHC20: 出生日前严格 20 个官方会话的 max(qfq_close)
-            - T0_MA20 / T0_MA20_FALLBACK / R20_MA20: 含出生日共 20 个官方会话的 mean(qfq_close)
-            - T0_MA5 / R5_MA5: 含出生日共 5 个官方会话的 mean(qfq_close)
-            窗口内任一日缺失、非合法实际交易日或跨未衔接坐标则返回 None（交由状态机诚实输出 UNKNOWN）。
-            """
-            if type(birth_day) is not date or not sym_raw_history:
-                return None
-            b_row = sym_raw_history.get(birth_day)
-            if not isinstance(b_row, Mapping):
-                return None
-            b_cap = b_row.get("qfq_source_capture_id")
-            if type(b_cap) is not int or b_cap not in rebased_qfq_capture_ids:
-                return None
-            b_idx = session_to_ordinal.get(birth_day)
-            if b_idx is None:
-                return None
-            if source_ref == "T0_PHC20":
-                if b_idx < 20:
-                    return None
-                win_days = sessions[b_idx - 20 : b_idx]
-                mode = "MAX"
-            elif source_ref in ("T0_MA20", "T0_MA20_FALLBACK", "R20_MA20"):
-                if b_idx < 19:
-                    return None
-                win_days = sessions[b_idx - 19 : b_idx + 1]
-                mode = "MEAN"
-            elif source_ref in ("T0_MA5", "R5_MA5"):
-                if b_idx < 4:
-                    return None
-                win_days = sessions[b_idx - 4 : b_idx + 1]
-                mode = "MEAN"
-            else:
-                return None
-            if not qfq_series_economically_comparable(
-                sym_raw_history,
-                win_days[0],
-                target_session,
-                official_sessions=coord_proof_sessions,
-            ):
-                return None
-            closes: list[Fraction] = []
-            for d_win in win_days:
-                w_row = sym_raw_history.get(d_win)
-                if not isinstance(w_row, Mapping):
-                    return None
-                w_state, _ = trade_status_state_from_pg_row(
-                    w_row, price_coordinate="FORWARD_ADJUSTED"
-                )
-                if (
-                    w_state != "ACTUAL"
-                    or w_row.get("qfq_bar_status") != "TARGET_PRESENT"
-                    or w_row.get("qfq_close_quality") != "OBSERVED"
-                    or w_row.get("qfq_close") is None
-                ):
-                    return None
-                c_val = Fraction(Decimal(w_row["qfq_close"]))
-                if c_val <= 0:
-                    return None
-                closes.append(c_val)
-            if not closes or len(closes) != len(win_days):
-                return None
-            if mode == "MAX":
-                return max(closes)
-            return sum(closes, Fraction(0)) / len(closes)
+            return _reread_failure_line_impl(
+                birth_day=birth_day,
+                source_ref=source_ref,
+                target_session=target_session,
+                sessions=sessions,
+                session_to_ordinal=session_to_ordinal,
+                sym_raw_history=sym_raw_history,
+                rebased_qfq_capture_ids=rebased_qfq_capture_ids,
+                coord_proof_sessions=coord_proof_sessions,
+            )
 
         comparable_failure_lines: dict[str, FieldValue] = {}
         for prior_st in p_states:
@@ -2687,8 +2633,16 @@ def run_r04_d2_and_downstream_day(
                 breach_fv = unknown(sup.get("reason") or "SUPPORT_STATE_UNKNOWN")
             sup_coord = sup.get("coordinate_id") or coord_id
             if sup_coord != coord_id:
-                if _session_comparable_without_rebase(
-                    sup.get("created_session"), sup_coord
+                sup_created = sup.get("created_session")
+                if _session_comparable_without_rebase(sup_created, sup_coord) or (
+                    sup.get("comparability_status") == "COMPARABLE"
+                    and type(sup_created) is date
+                    and qfq_series_economically_comparable(
+                        sym_raw_history,
+                        sup_created,
+                        target_session,
+                        official_sessions=coord_proof_sessions,
+                    )
                 ):
                     sup_coord = coord_id
                 else:
@@ -2767,6 +2721,10 @@ def run_r04_d2_and_downstream_day(
                     prev_session is not None and sym in prior_d1_completed_symbols
                 ),
             )
+            from stock_a.application.price_coordinate_reread import (
+                reread_supplier_rebased_peak_event,
+            )
+
             sym_prior_peaks: dict[str, PeakEvent] = {}
             for prior_st in p_states:
                 ep_id = prior_st.episode_id
@@ -2781,11 +2739,21 @@ def run_r04_d2_and_downstream_day(
                             else None
                         )
                     )
-                    if (
-                        pk.coordinate_id != coord_id
-                        and _session_comparable_without_rebase(pk_day, pk.coordinate_id)
-                    ):
-                        sym_prior_peaks[ep_id] = _dc_replace(pk, coordinate_id=coord_id)
+                    if pk.coordinate_id != coord_id:
+                        if _session_comparable_without_rebase(pk_day, pk.coordinate_id):
+                            sym_prior_peaks[ep_id] = _dc_replace(
+                                pk, coordinate_id=coord_id
+                            )
+                        else:
+                            sym_prior_peaks[ep_id] = reread_supplier_rebased_peak_event(
+                                peak=pk,
+                                peak_day=pk_day,
+                                target_session=target_session,
+                                coord_id=coord_id,
+                                sym_raw_history=sym_raw_history,
+                                rebased_qfq_capture_ids=rebased_qfq_capture_ids,
+                                coord_proof_sessions=coord_proof_sessions,
+                            )
                     else:
                         sym_prior_peaks[ep_id] = pk
             pb_res = produce_pb_continue_and_peaks_for_stock(
