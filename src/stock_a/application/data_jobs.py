@@ -4578,9 +4578,9 @@ def build_data_job_plan(
             request.get("replace_known_incomplete_observation_successors")
         ),
         module_completed_fn=_module_completed_for_session,
-        forced_recompute_by_module=(
-            auto_daily_scope.get("fep_upstream_recompute_by_module")
-            if isinstance(auto_daily_scope, Mapping)
+        auto_daily_scope=(
+            auto_daily_scope
+            if use_auto_daily and isinstance(auto_daily_scope, Mapping)
             else None
         ),
     )

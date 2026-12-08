@@ -697,7 +697,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     if d0_list:
         cursor.execute(
             """WITH RECURSIVE seed_enrollments AS (
-                   SELECT e.id
+                   SELECT e.id, d.target_session
                    FROM stock.source_research_enrollments e
                    JOIN stock.source_d0_launch_day_facts d
                      ON (e.d0_fact_id = d.id OR e.adjacent_d0_fact_id = d.id)
@@ -709,12 +709,12 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                          OR d.source_symbol = ANY(%s::text[])
                      )
                    UNION
-                   SELECT child.id
+                   SELECT child.id, parent.target_session
                    FROM stock.source_research_enrollments child
                    JOIN seed_enrollments parent
                      ON child.parent_enrollment_id = parent.id
                )
-               SELECT id FROM seed_enrollments""",
+               SELECT id, target_session FROM seed_enrollments""",
             (
                 d0_list,
                 preserve_cutoff,
@@ -724,7 +724,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 symbol_list or None,
             ),
         )
-        enrollment_ids = [int(row[0]) for row in cursor.fetchall()]
+        enr_seed_rows = cursor.fetchall()
+        enrollment_ids = sorted({int(row[0]) for row in enr_seed_rows})
+        enrollment_seed_days = {row[1] for row in enr_seed_rows if type(row[1]) is date}
         if enrollment_ids:
             cursor.execute(
                 """DELETE FROM stock.source_rps_pulse_t0_change_facts
@@ -744,7 +746,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                    WHERE source_enrollment_id = ANY(%s::bigint[])
                       OR parent_enrollment_id = ANY(%s::bigint[])
                       OR linked_enrollment_id = ANY(%s::bigint[])
-                   RETURNING target_session""",
+                   RETURNING observation_session""",
                 (enrollment_ids, enrollment_ids, enrollment_ids),
             )
             seg_rows = cursor.fetchall()
@@ -769,16 +771,15 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             )
             cursor.execute(
                 """DELETE FROM stock.source_research_enrollments
-                   WHERE id = ANY(%s::bigint[])
-                   RETURNING target_session""",
+                   WHERE id = ANY(%s::bigint[])""",
                 (enrollment_ids,),
             )
-            enr_rows = cursor.fetchall()
+            enr_del_cnt = int(cursor.rowcount or 0)
             _mark(
                 "stock.source_research_enrollments",
                 d0_focus_sessions,
-                len(enr_rows),
-                actual_deleted_days={r[0] for r in enr_rows if type(r[0]) is date},
+                enr_del_cnt,
+                actual_deleted_days=enrollment_seed_days if enr_del_cnt else (),
             )
         cursor.execute(
             """DELETE FROM stock.source_t0_early_observation_facts t

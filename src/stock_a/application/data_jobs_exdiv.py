@@ -472,12 +472,13 @@ def mark_completed_history_units_no_change(
     fillable_price_sessions: set[str],
     replace_known_incomplete_observation_successors: bool,
     module_completed_fn: Any,
-    forced_recompute_by_module: Mapping[str, Sequence[str] | set[str]] | None = None,
+    auto_daily_scope: Mapping[str, Any] | None = None,
 ) -> None:
     """在 FILL_MISSING 模式下对不受本次新采集影响且已完成的历史业务单元标为 NO_CHANGE。
 
     修复盘后新增 1 天（如 12-07 -> 12-08）时因 source_will_fill_prices=True 一刀切跳过
-    历史已完成日复用，导致历史 31 天（如 r03_warmup 附带日或已完成模块）被重排为 NOT_STARTED 的缺陷。
+    历史已完成日复用的缺陷；同时在自动日更模式下严守 _compute_auto_daily_scope 明确排入
+    重算的日期（如 R03/市场环境依赖级联或 FEP 强制补缺），绝不误改回 NO_CHANGE。
     """
     if operation != "FILL_MISSING" or replace_known_incomplete_observation_successors:
         return
@@ -486,7 +487,16 @@ def mark_completed_history_units_no_change(
         if (source_will_fill_prices and fillable_price_sessions)
         else None
     )
-    forced_map = forced_recompute_by_module or {}
+    forced_map = (
+        auto_daily_scope.get("fep_upstream_recompute_by_module")
+        if isinstance(auto_daily_scope, Mapping)
+        else None
+    ) or {}
+    auto_sched_map = (
+        auto_daily_scope.get("module_sessions")
+        if isinstance(auto_daily_scope, Mapping)
+        else None
+    ) or {}
     for unit in units:
         if unit.get("status") != "NOT_STARTED":
             continue
@@ -514,7 +524,9 @@ def mark_completed_history_units_no_change(
             )
         else:
             continue
-        if day_iso in (forced_map.get(state_key) or ()):
+        if day_iso in (forced_map.get(state_key) or ()) or day_iso in (
+            auto_sched_map.get(state_key) or ()
+        ):
             continue
         if module_completed_fn(state_key, target_sess):
             unit["status"] = "NO_CHANGE"

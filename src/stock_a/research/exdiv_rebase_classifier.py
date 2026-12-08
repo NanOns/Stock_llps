@@ -315,6 +315,7 @@ def classify_symbol_qfq_rebase(
 
     latest_event = raw_events[-1]
     segment_proofs: list[RebaseSegmentProof] = []
+    segment_bounds_by_idx: list[tuple[int, Fraction, Fraction]] = []
     changed_event_boundaries: set[date] = set()
     total_prior_compared_days = 0
 
@@ -475,9 +476,7 @@ def classify_symbol_qfq_rebase(
                 "NON_PROPORTIONAL_RATIO_RESIDUAL",
                 f"最新除权边界 {latest_event.isoformat()} 及之后价格发生非舍入变化（k 不含 1）。",
             )
-        if not is_latest_segment and not contains_one:
-            # 该段与后续段之间发生了实际比例换基，定位其右侧紧邻事件边界
-            changed_event_boundaries.add(raw_events[idx_seg])
+        segment_bounds_by_idx.append((idx_seg, k_min, k_max))
 
         segment_proofs.append(
             RebaseSegmentProof(
@@ -490,6 +489,16 @@ def classify_symbol_qfq_rebase(
                 contains_identity=contains_one,
             )
         )
+
+    # 仅当相邻有效分段的可行比例因子区间无交集时，才认定两段之间的事件边界发生了本次新换基跳变
+    # （避免把早先早已换过基的历史除权日误判为本次新失效边界）
+    for pos in range(len(segment_bounds_by_idx) - 1):
+        left_idx, left_lo, left_hi = segment_bounds_by_idx[pos]
+        right_idx, right_lo, right_hi = segment_bounds_by_idx[pos + 1]
+        if max(left_lo, right_lo) > min(left_hi, right_hi):
+            for boundary_i in range(left_idx, right_idx):
+                if boundary_i < len(raw_events):
+                    changed_event_boundaries.add(raw_events[boundary_i])
 
     if total_prior_compared_days == 0:
         return _reject(
