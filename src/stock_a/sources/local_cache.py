@@ -1736,12 +1736,43 @@ def _validate_baostock_market_day_k_payload(
     }
 
 
+def _is_market_day_adjust_factor_clock_ready(
+    completed_iso: str,
+    session_date: str,
+) -> bool:
+    """确认复权因子捕获完成时刻不早于该交易日北京时间盘后就绪门槛（默认 18:30）。"""
+    from stock_a.application.trading_day_resolver import (
+        BAOSTOCK_READY_HOUR,
+        BAOSTOCK_READY_MINUTE,
+        SHANGHAI_TZ,
+    )
+
+    try:
+        completed_dt = datetime.fromisoformat(completed_iso)
+        day = date.fromisoformat(session_date)
+    except ValueError:
+        return False
+    if completed_dt.tzinfo is None:
+        return False
+    ready_dt = datetime(
+        day.year,
+        day.month,
+        day.day,
+        BAOSTOCK_READY_HOUR,
+        BAOSTOCK_READY_MINUTE,
+        tzinfo=SHANGHAI_TZ,
+    )
+    return completed_dt.astimezone(SHANGHAI_TZ) >= ready_dt
+
+
 def _validate_baostock_market_day_adjust_factor_payload(
     payload: Mapping[str, Any],
     *,
     session_date: str,
 ) -> dict[str, Any] | None:
-    """校验按日全市场复权因子原始缓存载荷的字段、行长、日期与捕获时钟。"""
+    """校验按日全市场复权因子原始缓存载荷的字段、行长、证券代码、除权日期与盘后就绪捕获时钟。"""
+    from stock_a.sources.baostock.identity import normalize_baostock_symbol
+
     if (
         not isinstance(payload, Mapping)
         or payload.get("cache_schema") != _BAOSTOCK_MARKET_DAY_ADJ_SCHEMA
@@ -1756,8 +1787,17 @@ def _validate_baostock_market_day_adjust_factor_payload(
         _validate_iso_date(session_date)
     except SourceCacheError:
         return None
-    if not _is_valid_tz_iso(payload.get("request_started_at")) or not _is_valid_tz_iso(
-        payload.get("request_completed_at")
+    started_raw = payload.get("request_started_at")
+    completed_raw = payload.get("request_completed_at")
+    if not _is_valid_tz_iso(started_raw) or not _is_valid_tz_iso(completed_raw):
+        return None
+    try:
+        started_dt = datetime.fromisoformat(str(started_raw))
+        completed_dt = datetime.fromisoformat(str(completed_raw))
+    except ValueError:
+        return None
+    if completed_dt < started_dt or not _is_market_day_adjust_factor_clock_ready(
+        str(completed_raw), session_date
     ):
         return None
     fields = payload.get("response_fields")
@@ -1782,14 +1822,16 @@ def _validate_baostock_market_day_adjust_factor_payload(
             or any(not isinstance(cell, str) for cell in item)
         ):
             return None
-        if not item[code_idx].strip():
+        code_val = item[code_idx].strip()
+        if not code_val or normalize_baostock_symbol(code_val) is None:
             return None
         div_date_val = item[div_date_idx].strip()
-        if div_date_val:
-            try:
-                _validate_iso_date(div_date_val)
-            except SourceCacheError:
-                return None
+        if not div_date_val or div_date_val != session_date:
+            return None
+        try:
+            _validate_iso_date(div_date_val)
+        except SourceCacheError:
+            return None
         validated_rows.append(list(item))
     return {
         "status": "RESPONSE_RECEIVED",
@@ -1799,8 +1841,8 @@ def _validate_baostock_market_day_adjust_factor_payload(
         "query_error_message": str(payload.get("query_error_message") or ""),
         "response_fields": tuple(fields),
         "raw_row_values": validated_rows,
-        "request_started_at": str(payload["request_started_at"]),
-        "request_completed_at": str(payload["request_completed_at"]),
+        "request_started_at": str(started_raw),
+        "request_completed_at": str(completed_raw),
         "sdk_version": payload.get("sdk_version"),
         "cache_hit": True,
     }

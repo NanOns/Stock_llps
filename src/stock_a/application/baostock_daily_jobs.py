@@ -2959,6 +2959,9 @@ def fetch_baostock_market_day_window(
     """
     from dataclasses import replace as _dc_replace
     from stock_a.application.trading_day_resolver import (
+        BAOSTOCK_READY_HOUR,
+        BAOSTOCK_READY_MINUTE,
+        SHANGHAI_TZ,
         _is_baostock_risk_control_10001011,
         _load_sessions_through,
         resolve_clock_latest_session,
@@ -2982,10 +2985,14 @@ def fetch_baostock_market_day_window(
             "raw_records_by_symbol": {},
             "raw_attempts": {},
             "raw_failed_symbols": (),
+            "raw_missing_symbols": (),
             "qfq_direct_symbols": (),
             "qfq_direct_records_by_symbol": {},
             "qfq_direct_attempts": {},
             "qfq_ex_dividend_symbols": (),
+            "qfq_source_mode": None,
+            "qfq_factor_window": None,
+            "qfq_factor_completed_at": None,
             "ex_dividend_symbols": (),
             "errors": (),
             "elapsed_seconds": 0.0,
@@ -2993,7 +3000,7 @@ def fetch_baostock_market_day_window(
 
     def _valid_clock_pair(
         resp: Mapping[str, Any],
-    ) -> tuple[str, str, datetime] | None:
+    ) -> tuple[str, str, datetime, datetime] | None:
         raw_s = resp.get("request_started_at")
         raw_c = resp.get("request_completed_at")
         if not isinstance(raw_s, str) or not isinstance(raw_c, str):
@@ -3011,7 +3018,7 @@ def fetch_baostock_market_day_window(
             or dt_c < dt_s
         ):
             return None
-        return raw_s, raw_c, dt_c
+        return raw_s, raw_c, dt_s, dt_c
 
     def _early_abort(status_val: str) -> dict[str, Any]:
         return {
@@ -3022,10 +3029,14 @@ def fetch_baostock_market_day_window(
             "raw_records_by_symbol": {},
             "raw_attempts": {},
             "raw_failed_symbols": (),
+            "raw_missing_symbols": (),
             "qfq_direct_symbols": (),
             "qfq_direct_records_by_symbol": {},
             "qfq_direct_attempts": {},
             "qfq_ex_dividend_symbols": (),
+            "qfq_source_mode": None,
+            "qfq_factor_window": None,
+            "qfq_factor_completed_at": None,
             "ex_dividend_symbols": (),
             "errors": tuple(errors),
             "elapsed_seconds": perf_counter() - started,
@@ -3049,8 +3060,9 @@ def fetch_baostock_market_day_window(
             tuple[BaoDailyObservation, tuple[str, ...], datetime, str, str],
         ],
     ] = {}
-    day_meta: dict[date, tuple[tuple[str, ...], str, str, datetime]] = {}
+    day_meta: dict[date, tuple[tuple[str, ...], str, str, datetime, datetime]] = {}
     raw_contract_failed_symbols: set[str] = set()
+    raw_missing_symbols: set[str] = set()
 
     for day_idx, day in enumerate(ordered_sessions, start=1):
         day_iso = day.isoformat()
@@ -3129,7 +3141,7 @@ def fetch_baostock_market_day_window(
             )
             return _early_abort("INCOMPLETE")
 
-        started_iso, completed_iso, captured_dt = clock_k
+        started_iso, completed_iso, started_dt, captured_dt = clock_k
         field_count = len(fields_k)
         date_idx = fields_k.index("date")
         code_idx = fields_k.index("code")
@@ -3211,7 +3223,7 @@ def fetch_baostock_market_day_window(
                 sdk_version=res_k.get("sdk_version"),
             )
 
-        day_meta[day] = (fields_k, started_iso, completed_iso, captured_dt)
+        day_meta[day] = (fields_k, started_iso, completed_iso, started_dt, captured_dt)
         market_day_rows_by_session[day] = day_map
 
         if callable(progress_callback):
@@ -3235,7 +3247,8 @@ def fetch_baostock_market_day_window(
             except Exception:  # noqa: BLE001
                 pass
 
-    # 构造未复权（RAW_UNADJUSTED）同构记录与请求尝试台账（合同失败股留给原逐股路径，绝不静默标成功）
+    # 构造未复权（RAW_UNADJUSTED）同构记录与请求尝试台账：
+    # 合同失败股与全市场接口未返回的合法总体成员均留给现役逐股路径核实，绝不冒充逐股成功无数据。
     raw_offsets = (
         request_attempt_offsets.get("RAW_UNADJUSTED", {})
         if isinstance(request_attempt_offsets, Mapping)
@@ -3252,65 +3265,50 @@ def fetch_baostock_market_day_window(
             for d in eligible_sessions_by_symbol.get(sym, ())
             if d in market_day_rows_by_session
         )
+        if not sym_eligible:
+            continue
+        if any(market_day_rows_by_session[d].get(sym) is None for d in sym_eligible):
+            raw_missing_symbols.add(sym)
+            continue
         sym_records: list[BaoStockPriceWindowRecord] = []
         sym_row_cnt = 0
-        sym_started_list: list[str] = []
-        sym_completed_list: list[str] = []
+        sym_started_pairs: list[tuple[datetime, str]] = []
+        sym_completed_pairs: list[tuple[datetime, str]] = []
         sym_fields: tuple[str, ...] | None = None
         for d in sym_eligible:
-            entry = market_day_rows_by_session[d].get(sym)
-            meta_fields, meta_start, meta_end, meta_dt = day_meta[d]
-            sym_started_list.append(meta_start)
-            sym_completed_list.append(meta_end)
-            if sym_fields is None:
-                sym_fields = meta_fields
-            if entry is not None:
-                obs, f_tup, cap_dt, _s_iso, _c_iso = entry
-                sym_row_cnt += 1
-                sym_fields = f_tup
-                sym_records.append(
-                    BaoStockPriceWindowRecord(
-                        source_symbol=sym,
-                        requested_source_code=sym.lower(),
-                        source_code=obs.source_code,
-                        session_date=d,
-                        raw_observation=obs,
-                        qfq_ohlc=None,
-                        qfq_observation=None,
-                        response_fields_by_coordinate={"RAW_UNADJUSTED": f_tup},
-                        raw_captured_at=cap_dt,
-                        qfq_captured_at=None,
-                        coverage_status="QFQ_BAR_MISSING_UNKNOWN",
-                    )
+            entry = market_day_rows_by_session[d][sym]
+            meta_fields, meta_start, meta_end, meta_start_dt, meta_dt = day_meta[d]
+            sym_started_pairs.append((meta_start_dt, meta_start))
+            sym_completed_pairs.append((meta_dt, meta_end))
+            obs, f_tup, cap_dt, _s_iso, _c_iso = entry
+            sym_row_cnt += 1
+            sym_fields = f_tup
+            sym_records.append(
+                BaoStockPriceWindowRecord(
+                    source_symbol=sym,
+                    requested_source_code=sym.lower(),
+                    source_code=obs.source_code,
+                    session_date=d,
+                    raw_observation=obs,
+                    qfq_ohlc=None,
+                    qfq_observation=None,
+                    response_fields_by_coordinate={"RAW_UNADJUSTED": f_tup},
+                    raw_captured_at=cap_dt,
+                    qfq_captured_at=None,
+                    coverage_status="QFQ_BAR_MISSING_UNKNOWN",
                 )
-            else:
-                sym_records.append(
-                    BaoStockPriceWindowRecord(
-                        source_symbol=sym,
-                        requested_source_code=sym.lower(),
-                        source_code=sym.lower(),
-                        session_date=d,
-                        raw_observation=None,
-                        qfq_ohlc=None,
-                        qfq_observation=None,
-                        response_fields_by_coordinate={"RAW_UNADJUSTED": meta_fields},
-                        raw_captured_at=meta_dt,
-                        qfq_captured_at=None,
-                        coverage_status="NO_BAR_IN_EITHER_COORDINATE_UNKNOWN",
-                    )
-                )
-        if not sym_started_list:
-            continue
+            )
         raw_ok_syms.append(sym)
         raw_records_by_symbol[sym] = sym_records
         raw_attempts[sym] = {
-            "request_started_at": min(sym_started_list),
-            "request_completed_at": max(sym_completed_list),
+            "request_started_at": min(sym_started_pairs, key=lambda x: x[0])[1],
+            "request_completed_at": max(sym_completed_pairs, key=lambda x: x[0])[1],
             "status": "RESPONSE_RECEIVED",
             "response_row_count": sym_row_cnt,
             "attempt_count": int(raw_offsets.get(sym, 0) or 0) + 1,
             "local_error": None,
             "returned_fields": sym_fields or (),
+            "raw_source_mode": "MARKET_DAY_ASTOCK",
         }
 
     # 检查复权因子：必须覆盖从 earliest session 到合法已发布基准（clock_session 且 <= cutoff）的完整连续官方日历
@@ -3319,7 +3317,8 @@ def fetch_baostock_market_day_window(
     qfq_direct_records_by_symbol: dict[str, list[BaoStockPriceWindowRecord]] = {}
     qfq_direct_attempts: dict[str, dict[str, Any]] = {}
     ex_dividend_set: set[str] = set()
-    max_factor_completed_iso: str | None = None
+    max_factor_completed: tuple[datetime, str] | None = None
+    verified_factor_window: tuple[str, str] | None = None
 
     if qfq_syms:
         clock_info = resolve_clock_latest_session()
@@ -3435,6 +3434,31 @@ def fetch_baostock_market_day_window(
                     factor_check_ok = False
                     break
 
+                adj_ready_dt = datetime(
+                    fd.year,
+                    fd.month,
+                    fd.day,
+                    BAOSTOCK_READY_HOUR,
+                    BAOSTOCK_READY_MINUTE,
+                    tzinfo=SHANGHAI_TZ,
+                )
+                if clock_adj[3].astimezone(SHANGHAI_TZ) < adj_ready_dt:
+                    errors.append(
+                        {
+                            "api": "query_daily_adjust_factor",
+                            "session_date": fd_iso,
+                            "status": "RESPONSE_NOT_READY",
+                            "error_code": "MARKET_DAY_ADJ_NOT_READY_YET",
+                            "error_message": (
+                                f"复权因子捕获完成时刻 {clock_adj[1]} 早于 {fd_iso} "
+                                f"{BAOSTOCK_READY_HOUR:02d}:{BAOSTOCK_READY_MINUTE:02d} 盘后就绪门槛，"
+                                "不得将未成熟响应当作合法零除权证据"
+                            ),
+                        }
+                    )
+                    factor_check_ok = False
+                    break
+
                 adj_field_count = len(adj_fields)
                 code_idx = adj_fields.index("code")
                 div_date_idx = adj_fields.index("dividOperateDate")
@@ -3448,19 +3472,20 @@ def fetch_baostock_market_day_window(
                         adj_body_ok = False
                         break
                     code_cell = str(adj_vals[code_idx]).strip()
-                    if not code_cell:
+                    norm_ex = normalize_baostock_symbol(code_cell)
+                    if not code_cell or norm_ex is None:
                         adj_body_ok = False
                         break
                     div_date_cell = str(adj_vals[div_date_idx]).strip()
-                    if div_date_cell:
-                        try:
-                            date.fromisoformat(div_date_cell)
-                        except ValueError:
-                            adj_body_ok = False
-                            break
-                    norm_ex = normalize_baostock_symbol(code_cell)
-                    if norm_ex is not None:
-                        day_ex_syms.add(norm_ex)
+                    if not div_date_cell or div_date_cell != fd_iso:
+                        adj_body_ok = False
+                        break
+                    try:
+                        date.fromisoformat(div_date_cell)
+                    except ValueError:
+                        adj_body_ok = False
+                        break
+                    day_ex_syms.add(norm_ex)
 
                 if not adj_body_ok:
                     errors.append(
@@ -3469,7 +3494,7 @@ def fetch_baostock_market_day_window(
                             "session_date": fd_iso,
                             "status": "RESPONSE_CONTRACT_INVALID",
                             "error_code": "MARKET_DAY_ADJ_BODY_INVALID",
-                            "error_message": "按日复权因子响应存在非法行长、空代码或非法除权日期",
+                            "error_message": "按日复权因子响应存在非法行长、非法证券代码、缺失或不匹配的除权日期",
                         }
                     )
                     factor_check_ok = False
@@ -3484,22 +3509,31 @@ def fetch_baostock_market_day_window(
                     )
                 ex_dividend_set.update(day_ex_syms)
                 if (
-                    max_factor_completed_iso is None
-                    or clock_adj[1] > max_factor_completed_iso
+                    max_factor_completed is None
+                    or clock_adj[3] > max_factor_completed[0]
                 ):
-                    max_factor_completed_iso = clock_adj[1]
+                    max_factor_completed = (clock_adj[3], clock_adj[1])
 
-        if not factor_check_ok:
+        if not factor_check_ok or max_factor_completed is None:
             # 复权因子检查不可用、未就绪或受历史 cutoff 限制时，保守退回全量逐股官方前复权
             qfq_ex_dividend_symbols = list(qfq_syms)
         else:
+            verified_factor_window = (
+                factor_days[0].isoformat(),
+                factor_days[-1].isoformat(),
+            )
+            max_factor_dt, max_factor_iso = max_factor_completed
             qfq_offsets = (
                 request_attempt_offsets.get("FORWARD_ADJUSTED", {})
                 if isinstance(request_attempt_offsets, Mapping)
                 else {}
             )
             for sym in qfq_syms:
-                if sym in ex_dividend_set or sym in raw_contract_failed_symbols:
+                if (
+                    sym in ex_dividend_set
+                    or sym in raw_contract_failed_symbols
+                    or sym in raw_missing_symbols
+                ):
                     qfq_ex_dividend_symbols.append(sym)
                     continue
                 sym_eligible = tuple(
@@ -3507,86 +3541,75 @@ def fetch_baostock_market_day_window(
                     for d in eligible_sessions_by_symbol.get(sym, ())
                     if d in market_day_rows_by_session
                 )
+                if not sym_eligible:
+                    continue
+                if any(
+                    market_day_rows_by_session[d].get(sym) is None for d in sym_eligible
+                ):
+                    raw_missing_symbols.add(sym)
+                    qfq_ex_dividend_symbols.append(sym)
+                    continue
                 sym_qfq_records: list[BaoStockPriceWindowRecord] = []
                 sym_row_cnt = 0
-                sym_started_list: list[str] = []
-                sym_completed_list: list[str] = []
+                sym_started_pairs: list[tuple[datetime, str]] = []
+                sym_completed_pairs: list[tuple[datetime, str]] = []
                 sym_fields: tuple[str, ...] | None = None
                 for d in sym_eligible:
-                    entry = market_day_rows_by_session[d].get(sym)
-                    meta_fields, meta_start, meta_end, meta_dt = day_meta[d]
-                    sym_started_list.append(meta_start)
-                    sym_completed_list.append(meta_end)
-                    if sym_fields is None:
-                        sym_fields = meta_fields
-                    if entry is not None:
-                        raw_obs, f_tup, cap_dt, _s_iso, _c_iso = entry
-                        qfq_obs = _dc_replace(
-                            raw_obs,
-                            adjustment_flag="2",
-                            price_coordinate="FORWARD_ADJUSTED",
+                    entry = market_day_rows_by_session[d][sym]
+                    meta_fields, meta_start, meta_end, meta_start_dt, meta_dt = (
+                        day_meta[d]
+                    )
+                    sym_started_pairs.append((meta_start_dt, meta_start))
+                    sym_completed_pairs.append((meta_dt, meta_end))
+                    raw_obs, f_tup, cap_dt, _s_iso, _c_iso = entry
+                    qfq_obs = _dc_replace(
+                        raw_obs,
+                        adjustment_flag="2",
+                        price_coordinate="FORWARD_ADJUSTED",
+                    )
+                    # 逐行 QFQ 证据完成时间必须覆盖该日 RAW 与全部必要复权因子的最晚获得时间（带时区 datetime 比较）
+                    row_qfq_captured_dt = (
+                        max_factor_dt if max_factor_dt > cap_dt else cap_dt
+                    )
+                    sym_row_cnt += 1
+                    sym_fields = f_tup
+                    sym_qfq_records.append(
+                        BaoStockPriceWindowRecord(
+                            source_symbol=sym,
+                            requested_source_code=sym.lower(),
+                            source_code=qfq_obs.source_code,
+                            session_date=d,
+                            raw_observation=None,
+                            qfq_ohlc=BaoStockQfqOhlc(
+                                open=qfq_obs.open,
+                                high=qfq_obs.high,
+                                low=qfq_obs.low,
+                                close=qfq_obs.close,
+                                preclose=qfq_obs.preclose,
+                            ),
+                            qfq_observation=qfq_obs,
+                            response_fields_by_coordinate={"FORWARD_ADJUSTED": f_tup},
+                            raw_captured_at=None,
+                            qfq_captured_at=row_qfq_captured_dt,
+                            coverage_status="RAW_BAR_MISSING_UNKNOWN",
                         )
-                        sym_row_cnt += 1
-                        sym_fields = f_tup
-                        sym_qfq_records.append(
-                            BaoStockPriceWindowRecord(
-                                source_symbol=sym,
-                                requested_source_code=sym.lower(),
-                                source_code=qfq_obs.source_code,
-                                session_date=d,
-                                raw_observation=None,
-                                qfq_ohlc=BaoStockQfqOhlc(
-                                    open=qfq_obs.open,
-                                    high=qfq_obs.high,
-                                    low=qfq_obs.low,
-                                    close=qfq_obs.close,
-                                    preclose=qfq_obs.preclose,
-                                ),
-                                qfq_observation=qfq_obs,
-                                response_fields_by_coordinate={
-                                    "FORWARD_ADJUSTED": f_tup
-                                },
-                                raw_captured_at=None,
-                                qfq_captured_at=cap_dt,
-                                coverage_status="RAW_BAR_MISSING_UNKNOWN",
-                            )
-                        )
-                    else:
-                        sym_qfq_records.append(
-                            BaoStockPriceWindowRecord(
-                                source_symbol=sym,
-                                requested_source_code=sym.lower(),
-                                source_code=sym.lower(),
-                                session_date=d,
-                                raw_observation=None,
-                                qfq_ohlc=None,
-                                qfq_observation=None,
-                                response_fields_by_coordinate={
-                                    "FORWARD_ADJUSTED": meta_fields
-                                },
-                                raw_captured_at=None,
-                                qfq_captured_at=meta_dt,
-                                coverage_status="NO_BAR_IN_EITHER_COORDINATE_UNKNOWN",
-                            )
-                        )
-                if not sym_started_list:
-                    continue
-                qfq_completed_iso = max(sym_completed_list)
-                if (
-                    max_factor_completed_iso is not None
-                    and max_factor_completed_iso > qfq_completed_iso
-                ):
-                    qfq_completed_iso = max_factor_completed_iso
+                    )
+                sym_completed_pairs.append((max_factor_dt, max_factor_iso))
                 qfq_direct_symbols.append(sym)
                 qfq_direct_records_by_symbol[sym] = sym_qfq_records
                 qfq_direct_attempts[sym] = {
-                    "request_started_at": min(sym_started_list),
-                    "request_completed_at": qfq_completed_iso,
+                    "request_started_at": min(sym_started_pairs, key=lambda x: x[0])[1],
+                    "request_completed_at": max(
+                        sym_completed_pairs, key=lambda x: x[0]
+                    )[1],
                     "status": "RESPONSE_RECEIVED",
                     "response_row_count": sym_row_cnt,
                     "attempt_count": int(qfq_offsets.get(sym, 0) or 0) + 1,
                     "local_error": None,
                     "returned_fields": sym_fields or (),
+                    "qfq_source_mode": "MARKET_DAY_RAW_FACTOR_EQUIVALENT",
+                    "factor_window": verified_factor_window,
+                    "factor_completed_at": max_factor_iso,
                 }
 
     return {
@@ -3597,10 +3620,18 @@ def fetch_baostock_market_day_window(
         "raw_records_by_symbol": raw_records_by_symbol,
         "raw_attempts": raw_attempts,
         "raw_failed_symbols": tuple(sorted(raw_contract_failed_symbols)),
+        "raw_missing_symbols": tuple(sorted(raw_missing_symbols)),
         "qfq_direct_symbols": tuple(qfq_direct_symbols),
         "qfq_direct_records_by_symbol": qfq_direct_records_by_symbol,
         "qfq_direct_attempts": qfq_direct_attempts,
         "qfq_ex_dividend_symbols": tuple(qfq_ex_dividend_symbols),
+        "qfq_source_mode": (
+            "MARKET_DAY_RAW_FACTOR_EQUIVALENT" if qfq_direct_symbols else None
+        ),
+        "qfq_factor_window": verified_factor_window,
+        "qfq_factor_completed_at": (
+            max_factor_completed[1] if max_factor_completed is not None else None
+        ),
         "ex_dividend_symbols": tuple(sorted(ex_dividend_set)),
         "errors": tuple(errors),
         "elapsed_seconds": perf_counter() - started,
