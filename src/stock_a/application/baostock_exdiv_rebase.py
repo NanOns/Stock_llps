@@ -713,7 +713,7 @@ def backfill_ex_dividend_qfq_history(
     effective_unit_contract = next(iter(validated_unit_versions))
     effective_unit_obj = resolved_unit_by_sym[validated_symbols[0]]
 
-    # E02：写入前执行纯比例等价实证分类（临时内存结构，绝不落库）
+    # E02 & C01：写入前执行三态实证分类（从真实字段小数位推导误差界，绝不默认 1e-4）
     batch_classification = classify_batch_qfq_rebase(
         validated_symbols=validated_symbols,
         stored_rows_by_sym=stored_rows_by_sym,
@@ -722,7 +722,6 @@ def backfill_ex_dividend_qfq_history(
         detected_events_by_sym=detected_events_by_sym,
         official_sessions=valid_official_window or None,
         raw_changed_symbols=raw_changed_symbols,
-        price_error_bound=BAOSTOCK_QFQ_ROUNDING_TOLERANCE,
     )
 
     # 3. 同事务校对分类依据旧行、写入新 QFQ 规范响应并原子执行派生失效回调
@@ -760,16 +759,42 @@ def backfill_ex_dividend_qfq_history(
         cursor,
         _scope,
     ):
-        # E03：同事务一致性校对——确认分类所依据的旧行未被并发修改
+        # E03 & C02：同事务一致性校对——补全分类所依据的全部关键字段投影，防并发脏读
+        _tx_snapshot_cols = (
+            "qfq_source_capture_id",
+            "bar_status",
+            "raw_close",
+            "raw_preclose",
+            "raw_close_quality",
+            "raw_preclose_quality",
+            "qfq_open",
+            "qfq_high",
+            "qfq_low",
+            "qfq_close",
+            "qfq_preclose",
+            "qfq_price_quality",
+            "qfq_open_quality",
+            "qfq_high_quality",
+            "qfq_low_quality",
+            "qfq_close_quality",
+            "qfq_preclose_quality",
+            "qfq_volume",
+            "qfq_amount",
+            "qfq_turn_value",
+            "qfq_volume_quality",
+            "qfq_amount_quality",
+            "qfq_turn_quality",
+            "qfq_bar_status",
+            "qfq_tradestatus_value",
+            "qfq_tradestatus_quality",
+            "qfq_is_st_value",
+            "qfq_is_st_quality",
+        )
         cursor.execute(
-            """
+            f"""
             SELECT source_symbol,
                    session_date,
-                   qfq_source_capture_id,
-                   qfq_open, qfq_high, qfq_low, qfq_close, qfq_preclose,
-                   raw_close,
-                   qfq_bar_status,
-                   qfq_tradestatus_value
+                   {", ".join(_tx_snapshot_cols)}
             FROM stock.source_raw_daily
             WHERE session_date <= %s
               AND source_symbol = ANY(%s)
@@ -797,17 +822,7 @@ def backfill_ex_dividend_qfq_history(
             )
         for (sym, sdate), tx_row in tx_rows_by_key.items():
             old_row = stored_rows_by_sym[sym][sdate]
-            for chk_col in (
-                "qfq_source_capture_id",
-                "qfq_open",
-                "qfq_high",
-                "qfq_low",
-                "qfq_close",
-                "qfq_preclose",
-                "raw_close",
-                "qfq_bar_status",
-                "qfq_tradestatus_value",
-            ):
+            for chk_col in _tx_snapshot_cols:
                 if tx_row.get(chk_col) != old_row.get(chk_col):
                     raise BaoStockDailyJobError(
                         "EX_DIVIDEND_QFQ_CONCURRENT_SNAPSHOT_CHANGED",
@@ -1006,12 +1021,19 @@ def backfill_ex_dividend_qfq_history(
                 "symbols": tuple(validated_symbols),
                 "affected_sessions": tuple(affected_dates_sorted),
                 "pure_proportional_symbols": batch_classification.pure_proportional_symbols,
+                "rounding_compatible_symbols": batch_classification.rounding_compatible_symbols,
                 "non_proportional_symbols": batch_classification.non_proportional_symbols,
                 "pure_proportional_events_by_symbol": dict(
                     batch_classification.pure_proportional_events_by_symbol
                 ),
+                "rounding_compatible_events_by_symbol": dict(
+                    batch_classification.rounding_compatible_events_by_symbol
+                ),
                 "non_proportional_reasons_by_symbol": dict(
                     batch_classification.non_proportional_reasons_by_symbol
+                ),
+                "actual_changed_dates_by_symbol": dict(
+                    batch_classification.actual_changed_dates_by_symbol
                 ),
                 "ex_dividend_events_by_symbol": {
                     sym: tuple(date.fromisoformat(d_s) for d_s in d_list)
@@ -1029,111 +1051,115 @@ def backfill_ex_dividend_qfq_history(
             }
             in_tx_callback_result = on_rebased_in_tx(cursor, rebase_tx_summary)
 
-    # 4. 事务提交后独立只读事务读回核验
-    readback_by_sym: dict[str, dict[date, dict[str, Any]]] = {}
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
-        _conn,
-        cursor,
-        _scope,
-    ):
-        cursor.execute(
-            """
-            SELECT source_symbol, session_date, source_capture_id,
-                   raw_source_capture_id, qfq_source_capture_id,
-                   bar_status, raw_open, raw_high, raw_low, raw_close, raw_preclose,
-                   raw_close_quality, raw_preclose_quality, price_quality,
-                   qfq_open, qfq_high, qfq_low, qfq_close, qfq_preclose,
-                   qfq_price_quality, qfq_close_quality, qfq_preclose_quality,
-                   qfq_bar_status, qfq_adjustflag,
-                   qfq_response_session_date, qfq_response_source_code,
-                   qfq_tradestatus_value, qfq_tradestatus_quality,
-                   CASE WHEN qfq_adjustflag::text = '2' THEN 'FORWARD_ADJUSTED' ELSE NULL END AS qfq_price_coordinate
-            FROM stock.source_raw_daily
-            WHERE source_symbol = ANY(%s::text[])
-              AND session_date >= %s
-              AND session_date <= %s
-            ORDER BY source_symbol, session_date
-            """,
-            (validated_symbols, min_written_date, max_written_date),
-        )
-        rb_cols = [desc[0] for desc in cursor.description]
-        for rb_tuple in cursor.fetchall():
-            rb_row = dict(zip(rb_cols, rb_tuple))
-            readback_by_sym.setdefault(str(rb_row["source_symbol"]).upper(), {})[
-                rb_row["session_date"]
-            ] = rb_row
-
-    actual_rebased_keys: set[tuple[str, date]] = set()
-    for (sym, sdate), exp_item in expected_keys_written.items():
-        rb_row = readback_by_sym.get(sym, {}).get(sdate)
-        old_row = stored_rows_by_sym.get(sym, {}).get(sdate)
-        if rb_row is None or old_row is None:
-            raise BaoStockDailyJobError(
-                "EX_DIVIDEND_QFQ_READBACK_MISSING",
-                f"除权换基独立读回缺少业务键 {sym}@{sdate.isoformat()}。",
-            )
-        if rb_row.get("qfq_source_capture_id") != new_qfq_capture_id:
-            raise BaoStockDailyJobError(
-                "EX_DIVIDEND_QFQ_READBACK_CAPTURE_MISMATCH",
-                f"除权换基独立读回 {sym}@{sdate.isoformat()} 的 qfq_source_capture_id 不等于新捕获 {new_qfq_capture_id}。",
-            )
-        actual_rebased_keys.add((sym, sdate))
-        for q_col in (
-            "qfq_open",
-            "qfq_high",
-            "qfq_low",
-            "qfq_close",
-            "qfq_preclose",
-            "qfq_price_quality",
-            "qfq_close_quality",
-            "qfq_bar_status",
-        ):
-            if rb_row.get(q_col) != exp_item.get(q_col):
-                raise BaoStockDailyJobError(
-                    "EX_DIVIDEND_QFQ_READBACK_VALUE_MISMATCH",
-                    f"除权换基独立读回 {sym}@{sdate.isoformat()} 列 {q_col} 与写入值不一致。",
-                )
-        for raw_col in (
-            "source_capture_id",
-            "raw_source_capture_id",
-            "raw_open",
-            "raw_high",
-            "raw_low",
-            "raw_close",
-            "raw_preclose",
-        ):
-            if rb_row.get(raw_col) != old_row.get(raw_col):
-                raise BaoStockDailyJobError(
-                    "EX_DIVIDEND_QFQ_RAW3_MUTATED",
-                    f"除权换基独立读回发现未复权列 {raw_col} 在 {sym}@{sdate.isoformat()} 被非法改动。",
-                )
-
-    if actual_rebased_keys != set(expected_keys_written.keys()):
-        raise BaoStockDailyJobError(
-            "EX_DIVIDEND_QFQ_READBACK_KEYSET_MISMATCH",
-            "除权换基独立读回更新键集合与预期写入键集合不一致。",
-        )
-    for sym in validated_symbols:
-        sym_dates_written = sorted(
-            r["session_date"] for r in validated_rows_by_sym[sym]
-        )
-        if not qfq_series_economically_comparable(
-            readback_by_sym.get(sym, {}),
-            sym_dates_written[0],
-            sym_dates_written[-1],
-            official_sessions=valid_official_window or None,
-        ):
-            raise BaoStockDailyJobError(
-                "EX_DIVIDEND_QFQ_READBACK_NOT_COMPARABLE",
-                f"除权换基独立读回 {sym} 区间未通过经济坐标连续可比核验。",
-            )
-
+    # 4. 事务提交后独立只读事务读回核验；C02：写事务已提交，无论读回是否抛异常均须清旧缓存
     from stock_a.application import pg_price_profiles
     from stock_a.storage.postgres import data_jobs as data_job_pg
 
-    baostock_price_facts.clear_baostock_price_catalog_cache()
-    data_job_pg.clear_raw_coverage_caches()
-    pg_price_profiles.clear_profile_snapshots_cache()
+    try:
+        readback_by_sym: dict[str, dict[date, dict[str, Any]]] = {}
+        with source_raw._transaction(
+            config, write=False, statement_timeout_ms=15000
+        ) as (
+            _conn,
+            cursor,
+            _scope,
+        ):
+            cursor.execute(
+                """
+                SELECT source_symbol, session_date, source_capture_id,
+                       raw_source_capture_id, qfq_source_capture_id,
+                       bar_status, raw_open, raw_high, raw_low, raw_close, raw_preclose,
+                       raw_close_quality, raw_preclose_quality, price_quality,
+                       qfq_open, qfq_high, qfq_low, qfq_close, qfq_preclose,
+                       qfq_price_quality, qfq_close_quality, qfq_preclose_quality,
+                       qfq_bar_status, qfq_adjustflag,
+                       qfq_response_session_date, qfq_response_source_code,
+                       qfq_tradestatus_value, qfq_tradestatus_quality,
+                       CASE WHEN qfq_adjustflag::text = '2' THEN 'FORWARD_ADJUSTED' ELSE NULL END AS qfq_price_coordinate
+                FROM stock.source_raw_daily
+                WHERE source_symbol = ANY(%s::text[])
+                  AND session_date >= %s
+                  AND session_date <= %s
+                ORDER BY source_symbol, session_date
+                """,
+                (validated_symbols, min_written_date, max_written_date),
+            )
+            rb_cols = [desc[0] for desc in cursor.description]
+            for rb_tuple in cursor.fetchall():
+                rb_row = dict(zip(rb_cols, rb_tuple))
+                readback_by_sym.setdefault(str(rb_row["source_symbol"]).upper(), {})[
+                    rb_row["session_date"]
+                ] = rb_row
+
+        actual_rebased_keys: set[tuple[str, date]] = set()
+        for (sym, sdate), exp_item in expected_keys_written.items():
+            rb_row = readback_by_sym.get(sym, {}).get(sdate)
+            old_row = stored_rows_by_sym.get(sym, {}).get(sdate)
+            if rb_row is None or old_row is None:
+                raise BaoStockDailyJobError(
+                    "EX_DIVIDEND_QFQ_READBACK_MISSING",
+                    f"除权换基独立读回缺少业务键 {sym}@{sdate.isoformat()}。",
+                )
+            if rb_row.get("qfq_source_capture_id") != new_qfq_capture_id:
+                raise BaoStockDailyJobError(
+                    "EX_DIVIDEND_QFQ_READBACK_CAPTURE_MISMATCH",
+                    f"除权换基独立读回 {sym}@{sdate.isoformat()} 的 qfq_source_capture_id 不等于新捕获 {new_qfq_capture_id}。",
+                )
+            actual_rebased_keys.add((sym, sdate))
+            for q_col in (
+                "qfq_open",
+                "qfq_high",
+                "qfq_low",
+                "qfq_close",
+                "qfq_preclose",
+                "qfq_price_quality",
+                "qfq_close_quality",
+                "qfq_bar_status",
+            ):
+                if rb_row.get(q_col) != exp_item.get(q_col):
+                    raise BaoStockDailyJobError(
+                        "EX_DIVIDEND_QFQ_READBACK_VALUE_MISMATCH",
+                        f"除权换基独立读回 {sym}@{sdate.isoformat()} 列 {q_col} 与写入值不一致。",
+                    )
+            for raw_col in (
+                "source_capture_id",
+                "raw_source_capture_id",
+                "raw_open",
+                "raw_high",
+                "raw_low",
+                "raw_close",
+                "raw_preclose",
+            ):
+                if rb_row.get(raw_col) != old_row.get(raw_col):
+                    raise BaoStockDailyJobError(
+                        "EX_DIVIDEND_QFQ_RAW3_MUTATED",
+                        f"除权换基独立读回发现未复权列 {raw_col} 在 {sym}@{sdate.isoformat()} 被非法改动。",
+                    )
+
+        if actual_rebased_keys != set(expected_keys_written.keys()):
+            raise BaoStockDailyJobError(
+                "EX_DIVIDEND_QFQ_READBACK_KEYSET_MISMATCH",
+                "除权换基独立读回更新键集合与预期写入键集合不一致。",
+            )
+        for sym in validated_symbols:
+            sym_dates_written = sorted(
+                r["session_date"] for r in validated_rows_by_sym[sym]
+            )
+            if not qfq_series_economically_comparable(
+                readback_by_sym.get(sym, {}),
+                sym_dates_written[0],
+                sym_dates_written[-1],
+                official_sessions=valid_official_window or None,
+            ):
+                raise BaoStockDailyJobError(
+                    "EX_DIVIDEND_QFQ_READBACK_NOT_COMPARABLE",
+                    f"除权换基独立读回 {sym} 区间未通过经济坐标连续可比核验。",
+                )
+    finally:
+        baostock_price_facts.clear_baostock_price_catalog_cache()
+        data_job_pg.clear_raw_coverage_caches()
+        data_job_pg.clear_watermark_caches()
+        pg_price_profiles.clear_profile_snapshots_cache()
 
     return {
         "status": "PARTIAL_BACKFILLED" if failed_symbols else "BACKFILLED",
@@ -1148,14 +1174,25 @@ def backfill_ex_dividend_qfq_history(
         "pure_proportional_symbols": list(
             batch_classification.pure_proportional_symbols
         ),
+        "rounding_compatible_symbols": list(
+            batch_classification.rounding_compatible_symbols
+        ),
         "non_proportional_symbols": list(batch_classification.non_proportional_symbols),
         "pure_proportional_events_by_symbol": {
             sym: [d.isoformat() for d in evs]
             for sym, evs in batch_classification.pure_proportional_events_by_symbol.items()
         },
+        "rounding_compatible_events_by_symbol": {
+            sym: [d.isoformat() for d in evs]
+            for sym, evs in batch_classification.rounding_compatible_events_by_symbol.items()
+        },
         "non_proportional_reasons_by_symbol": dict(
             batch_classification.non_proportional_reasons_by_symbol
         ),
+        "actual_changed_dates_by_symbol": {
+            sym: [d.isoformat() for d in ds]
+            for sym, ds in batch_classification.actual_changed_dates_by_symbol.items()
+        },
         "extra_response_dates_by_symbol": {
             sym: [d.isoformat() for d in ds]
             for sym, ds in batch_classification.extra_response_dates_by_symbol.items()

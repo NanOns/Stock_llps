@@ -10973,6 +10973,18 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                             for p_row in cur.fetchall():
                                 stored_profiles_by_session[p_row[0]] = p_row
 
+                    chart_qfq_series: list[dict[str, Any]] | None = None
+                    if is_qfq and sessions:
+                        from stock_a.application.price_coordinate_reread import (
+                            compute_bounded_chart_qfq_indicators_series,
+                            select_chart_qfq_profile_point,
+                        )
+
+                        chart_qfq_series = compute_bounded_chart_qfq_indicators_series(
+                            sessions=sessions,
+                            rows_by_session=rows_by_session,
+                            valid_bar_fn=_timeline_valid_qfq_bar,
+                        )
                     compact_points: list[dict[str, Any]] = []
                     for idx_s, sess_d in enumerate(sessions):
                         row = rows_by_session.get(sess_d)
@@ -11023,47 +11035,17 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         pt_cap = (q_cap or s_cap) if is_qfq else (r_cap or s_cap)
                         profile_out: dict[str, Any] = {}
                         if is_qfq:
-                            prof_row = stored_profiles_by_session.get(sess_d)
-                            prof_matched = (
-                                prof_row is not None
-                                and pt_cap is not None
-                                and prof_row[1] is not None
-                                and int(prof_row[1]) == int(pt_cap)
+                            series_item = (
+                                chart_qfq_series[idx_s]
+                                if chart_qfq_series is not None
+                                and idx_s < len(chart_qfq_series)
+                                else None
                             )
-                            if prof_matched:
-                                (
-                                    _pd,
-                                    _pcap,
-                                    ma5,
-                                    ma10,
-                                    ma20,
-                                    ma60,
-                                    atr20,
-                                    ph20,
-                                ) = prof_row
-                                profile_out = {
-                                    "ma5": float(ma5) if ma5 is not None else None,
-                                    "ma10": float(ma10) if ma10 is not None else None,
-                                    "ma20": float(ma20) if ma20 is not None else None,
-                                    "ma60": float(ma60) if ma60 is not None else None,
-                                    "atr20": float(atr20)
-                                    if atr20 is not None
-                                    else None,
-                                    "prior_high20": float(ph20)
-                                    if ph20 is not None
-                                    else None,
-                                }
-                            else:
-                                from stock_a.application.price_coordinate_reread import (
-                                    compute_bounded_chart_qfq_indicators,
-                                )
-
-                                profile_out = compute_bounded_chart_qfq_indicators(
-                                    sessions=sessions,
-                                    idx_s=idx_s,
-                                    rows_by_session=rows_by_session,
-                                    valid_bar_fn=_timeline_valid_qfq_bar,
-                                )
+                            profile_out = select_chart_qfq_profile_point(
+                                prof_row=stored_profiles_by_session.get(sess_d),
+                                pt_cap=pt_cap,
+                                series_item=series_item,
+                            )
                         compact_points.append(
                             {
                                 "session_date": sess_d.isoformat(),

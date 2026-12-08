@@ -261,17 +261,61 @@ def persist_source_price_limits_for_session(
         target_symbols = [rec[1] for rec in records]
         if not target_symbols:
             raise ValueError("目标会话未生成任何合法限价记录，拒绝清理或覆盖现有合法行")
-        # E09：仅在已证实 target_symbols 完整覆盖当日 PG 中全部 RAW3 行（非部分截断总体）时，
-        # 才允许清理当日残留证券行，防止部分 RAW 输入误删合法历史限价事实。
+        target_symbol_set = set(target_symbols)
+
+        # C04：严禁仅凭 source_raw_daily 现有行数自证总体；同事务核验当日权威逐日名录
+        # （剔除已确认上市前/退市后证券）与 PG 全部 RAW3 键集合，仅在严格闭合时才允许清理残留证券行。
         cursor.execute(
-            """SELECT count(DISTINCT source_symbol)::bigint
+            """WITH latest_dir_cap AS (
+                   SELECT max(d.source_capture_id) AS cap_id
+                   FROM stock.source_baostock_session_directory d
+                   JOIN stock.source_captures c ON c.capture_id = d.source_capture_id
+                   WHERE d.session_date = %s
+                     AND c.provider = 'BAOSTOCK'
+                     AND c.range_end_session <= %s
+               ),
+               basic_life AS (
+                   SELECT DISTINCT ON (b.source_symbol)
+                          b.source_symbol, b.ipo_date, b.out_date
+                   FROM stock.source_baostock_stock_basic b
+                   JOIN stock.source_captures bc ON bc.capture_id = b.source_capture_id
+                   WHERE bc.range_end_session <= %s
+                     AND b.field_quality <> 'CONFLICT_QUARANTINED'
+                   ORDER BY b.source_symbol, b.source_capture_id DESC
+               )
+               SELECT d.source_symbol
+               FROM stock.source_baostock_session_directory d
+               JOIN latest_dir_cap lc ON lc.cap_id = d.source_capture_id
+               LEFT JOIN basic_life bl ON bl.source_symbol = d.source_symbol
+               WHERE d.session_date = %s
+                 AND d.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD', 'BEIJING_BOARD')
+                 AND (bl.ipo_date IS NULL OR %s >= bl.ipo_date)
+                 AND (bl.out_date IS NULL OR %s < bl.out_date)""",
+            (
+                target_session,
+                research_cutoff,
+                research_cutoff,
+                target_session,
+                target_session,
+                target_session,
+            ),
+        )
+        expected_dir_symbols = {str(r[0]) for r in cursor.fetchall() if r and r[0]}
+        cursor.execute(
+            """SELECT DISTINCT source_symbol
                FROM stock.source_raw_daily
                WHERE session_date = %s
                  AND raw_source_capture_id IS NOT NULL""",
             (target_session,),
         )
-        total_raw_symbols = int((cursor.fetchone() or (0,))[0] or 0)
-        if total_raw_symbols == len(set(target_symbols)):
+        stored_raw_symbols = {str(r[0]) for r in cursor.fetchall() if r and r[0]}
+
+        missing_from_dir = sorted(expected_dir_symbols - target_symbol_set)
+        missing_from_raw = sorted(stored_raw_symbols - target_symbol_set)
+        universe_complete = (
+            bool(expected_dir_symbols) and not missing_from_dir and not missing_from_raw
+        )
+        if universe_complete:
             cursor.execute(
                 """DELETE FROM stock.source_price_limit_day_facts
                    WHERE target_session = %s
@@ -360,7 +404,11 @@ def persist_source_price_limits_for_session(
         )
     raw_capture_ids = sorted({int(row[3]) for row in raw_rows})
     return {
-        "status": "PERSISTED",
+        "status": "PERSISTED" if universe_complete else "PARTIAL_PERSISTED",
+        "universe_complete": universe_complete,
+        "missing_directory_symbols_count": len(missing_from_dir),
+        "missing_raw_symbols_count": len(missing_from_raw),
+        "directory_available": bool(expected_dir_symbols),
         "target_session": target_session.isoformat(),
         "source_capture_id": raw_capture_ids[0] if len(raw_capture_ids) == 1 else None,
         "raw_source_capture_ids": raw_capture_ids,

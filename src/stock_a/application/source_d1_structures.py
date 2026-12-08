@@ -3457,6 +3457,12 @@ def evaluate_source_d1_structure_timeline(
         item = fields.get(name) if isinstance(fields, Mapping) else None
         return _field_from_rendered(item, name)
 
+    from stock_a.application.price_coordinate_reread import (
+        QfqSeriesComparabilityIndex,
+        evaluate_d1_support_anchor_observation,
+    )
+
+    comp_index = QfqSeriesComparabilityIndex(sessions=sessions, row_map=row_map)
     for index, day in enumerate(sessions):
         if dynamic_ma_only:
             previous_fields = None
@@ -3563,29 +3569,22 @@ def evaluate_source_d1_structure_timeline(
         )
         observed_anchors = []
         today_coord = observations[index].coordinate_id
-        prev_obs = observations[index - 1] if index > 0 else None
-        from stock_a.application.price_coordinate_reread import (
-            evaluate_d1_support_anchor_observation,
-        )
-
         for anchor_id, item in anchors.items():
             anchor = item["anchor"]
             if anchor.relation != "SUPPORT" or index <= anchor.created_ordinal:
                 continue
-            prior_obs = item.get("prior_observation")
             coordinate_comparable, eval_lower, observation = (
                 evaluate_d1_support_anchor_observation(
                     anchor=anchor,
                     target_ordinal=index,
                     sessions=sessions,
                     row_map=row_map,
-                    today_coord=today_coord,
-                    prev_obs=prev_obs,
                     today=today,
-                    prior_obs=prior_obs,
+                    prior_obs=item.get("prior_observation"),
                     atr_previous=atr_previous,
                     clv=clv,
                     actual=actual,
+                    comp_index=comp_index,
                 )
             )
             item["prior_observation"] = observation

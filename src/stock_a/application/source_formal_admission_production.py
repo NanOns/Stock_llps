@@ -907,31 +907,34 @@ def run_source_formal_admission_from_saved(
     history_candidates.sort()
     if not history_candidates:
         histories: dict[str, dict[date, dict[str, Any]]] = {}
-    elif (
-        prefetched_histories is not None
-        and prefetched_history_sessions is not None
-        and set(sessions).issubset(prefetched_history_sessions)
-        and all(sym in prefetched_histories for sym in history_candidates)
-    ):
+    else:
         from stock_a.application.batch_prefetch import (
+            is_verified_prefetch_covering,
             slice_prefetched_history_by_session_map,
         )
 
-        histories = slice_prefetched_history_by_session_map(
+        if is_verified_prefetch_covering(
             prefetched_histories,
+            prefetched_history_sessions,
             symbols=history_candidates,
             sessions=sessions,
-            allowed_keys=_FORMAL_ADMISSION_HISTORY_KEYS,
-        )
-    else:
-        histories = _raw_history_for_candidates(
-            config=config,
-            target_session=target_session,
             research_cutoff=research_cutoff,
-            source_capture_id=source_capture_id,
-            candidates=history_candidates,
-            sessions=sessions,
-        )
+        ):
+            histories = slice_prefetched_history_by_session_map(
+                prefetched_histories,
+                symbols=history_candidates,
+                sessions=sessions,
+                allowed_keys=_FORMAL_ADMISSION_HISTORY_KEYS,
+            )
+        else:
+            histories = _raw_history_for_candidates(
+                config=config,
+                target_session=target_session,
+                research_cutoff=research_cutoff,
+                source_capture_id=source_capture_id,
+                candidates=history_candidates,
+                sessions=sessions,
+            )
 
     window_ok = (
         d0["history_session_count"] == expected_history_session_count

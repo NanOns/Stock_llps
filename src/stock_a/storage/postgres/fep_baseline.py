@@ -13,6 +13,20 @@ from stock_a.storage.postgres.research_facts import PATH_VERSION, ResearchFactCo
 from stock_a.storage.postgres.source_raw import _transaction
 
 _TABLE = "source_fep_baseline_facts"
+# C05：严格与轻量 FEP 统一复用同一合法多捕获 QFQ 研究总体口径（主板/创业板/科创板，核 BAOSTOCK + cutoff + adjustflag='2' 请求闭合）
+_VALID_QFQ_RESEARCH_UNIVERSE_SQL = (
+    "SELECT r.session_date, r.source_symbol FROM stock.source_raw_daily r "
+    "JOIN stock.source_captures qc ON qc.capture_id=r.qfq_source_capture_id "
+    "AND qc.provider='BAOSTOCK' AND qc.range_start_session<=r.session_date "
+    "AND qc.range_end_session>=r.session_date AND qc.range_end_session<=%s "
+    "AND qc.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[] "
+    "JOIN stock.source_capture_requests qreq ON qreq.capture_id=r.qfq_source_capture_id "
+    "AND qreq.source_code=r.source_code AND qreq.adjustment_flag='2' "
+    "AND qreq.request_status IN ('COMPLETED','NO_DATA') "
+    "AND (qreq.request_status='NO_DATA' OR qreq.completed_through_session>=qreq.range_end_session) "
+    "WHERE r.session_date=ANY(%s::date[]) AND r.qfq_source_capture_id IS NOT NULL "
+    "AND r.board IN ('MAIN_BOARD','GEM','STAR_BOARD')"
+)
 _COLUMNS = (
     "research_cutoff",
     "source_capture_id",
@@ -1382,15 +1396,8 @@ def _inspect_upstream_fep_keys_in_cursor(
             bucket["true_fact_ids"].add(fid)
             all_true_fact_ids.append(fid)
 
-    # 2. 按 qfq_source_capture_id（含单股除权换基捕获）核验 QFQ 正式板块研究总体键集合（主板+创业板+科创板，含ST/合法停牌/UNKNOWN）
-    cursor.execute(
-        """SELECT r.session_date, r.source_symbol
-           FROM stock.source_raw_daily r
-           WHERE r.session_date=ANY(%s::date[])
-             AND r.qfq_source_capture_id IS NOT NULL
-             AND r.board IN ('MAIN_BOARD','GEM','STAR_BOARD')""",
-        (sessions_list,),
-    )
+    # 2. C05：多捕获（含除权换基）统一核验合法 BAOSTOCK 来源、research_cutoff 与 adjustflag='2' 请求闭合
+    cursor.execute(_VALID_QFQ_RESEARCH_UNIVERSE_SQL, (research_cutoff, sessions_list))
     qfq_symbols_by_day: dict[date, set[str]] = {}
     for s_day, symbol in cursor.fetchall():
         qfq_symbols_by_day.setdefault(s_day, set()).add(str(symbol))
@@ -2434,13 +2441,7 @@ def _inspect_fep_baseline_scope_lightweight(
             sc_days = sorted({d_k for (d_k, _) in single_ctx_days_caps})
             sc_cids = sorted({v[0] for v in single_ctx_days_caps.values()})
             cursor.execute(
-                """WITH qfq_all AS MATERIALIZED (
-                       SELECT raw.session_date, raw.source_symbol
-                       FROM stock.source_raw_daily raw
-                       WHERE raw.session_date=ANY(%s::date[])
-                         AND raw.qfq_source_capture_id IS NOT NULL
-                         AND raw.board IN ('MAIN_BOARD','GEM','STAR_BOARD')
-                   ),
+                f"""WITH qfq_all AS MATERIALIZED ({_VALID_QFQ_RESEARCH_UNIVERSE_SQL}),
                    qfq_total_cnt AS MATERIALIZED (
                        SELECT session_date, count(*)::bigint AS qfq_cnt
                        FROM qfq_all
@@ -2471,7 +2472,7 @@ def _inspect_fep_baseline_scope_lightweight(
                      ON qc.session_date=ra.target_session
                    WHERE ra.matched_cnt <> ra.rule_cnt
                       OR ra.rule_cnt <> COALESCE(qc.qfq_cnt, 0)""",
-                (sc_days, sc_days, rules_list, sc_cids),
+                (research_cutoff, sc_days, sc_days, rules_list, sc_cids),
             )
             for row in cursor.fetchall():
                 if (row[0], str(row[1])) in single_ctx_days_caps and int(
@@ -2545,18 +2546,12 @@ def _inspect_fep_baseline_scope_lightweight(
             if rules_by_day_cap_cal:
                 chk_days = sorted({k[0] for k in rules_by_day_cap_cal})
                 cursor.execute(
-                    """WITH due_ep AS MATERIALIZED (
+                    f"""WITH due_ep AS MATERIALIZED (
                            SELECT *
                            FROM unnest(%s::date[], %s::smallint[], %s::date[])
                              AS d(target_session, horizon, expected_ep)
                        ),
-                       qfq_all AS MATERIALIZED (
-                           SELECT raw.session_date, raw.source_symbol
-                           FROM stock.source_raw_daily raw
-                           WHERE raw.session_date=ANY(%s::date[])
-                             AND raw.qfq_source_capture_id IS NOT NULL
-                             AND raw.board IN ('MAIN_BOARD','GEM','STAR_BOARD')
-                       ),
+                       qfq_all AS MATERIALIZED ({_VALID_QFQ_RESEARCH_UNIVERSE_SQL}),
                        fwd_agg AS (
                            SELECT f.target_session, f.horizon, f.calendar_revision,
                                   count(*)::bigint AS total_rows,
@@ -2587,6 +2582,7 @@ def _inspect_fep_baseline_scope_lightweight(
                         due_day_arr,
                         due_h_arr,
                         due_ep_arr,
+                        research_cutoff,
                         chk_days,
                         chk_days,
                         horizons_list,

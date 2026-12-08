@@ -17743,20 +17743,11 @@ def invalidate_derived_for_raw_price_changes(
     config: Mapping[str, Any],
     *,
     changed_sessions: Sequence[date],
-    raw_changed_sessions: Sequence[date] | None = None,
-    changed_symbols: Sequence[str] | None = None,
     cutoff: date,
-    current_job_id: UUID | None = None,
-    preserve_frozen_t0_before: date | None = None,
-    pure_proportional_ex_div_events_by_symbol: (
-        Mapping[str, Sequence[date]] | None
-    ) = None,
-    non_proportional_symbols: Sequence[str] | None = None,
-    non_proportional_changed_sessions: Sequence[date] | None = None,
+    **kwargs: Any,
 ) -> dict[str, Any]:
     """Raw/QFQ价格或捕获发生业务变化时，按公式窗口与真实依赖失效下游派生事实与任务进度。"""
-    changed_set = {d for d in changed_sessions if type(d) is date and d <= cutoff}
-    if not changed_set:
+    if not any(type(d) is date and d <= cutoff for d in changed_sessions):
         return {
             "deleted_by_table": {},
             "invalidated_tables": [],
@@ -17770,53 +17761,21 @@ def invalidate_derived_for_raw_price_changes(
         _scope,
     ):
         result = invalidate_derived_for_raw_price_changes_in_cursor(
-            cursor,
-            changed_sessions=changed_sessions,
-            raw_changed_sessions=raw_changed_sessions,
-            changed_symbols=changed_symbols,
-            cutoff=cutoff,
-            current_job_id=current_job_id,
-            preserve_frozen_t0_before=preserve_frozen_t0_before,
-            pure_proportional_ex_div_events_by_symbol=pure_proportional_ex_div_events_by_symbol,
-            non_proportional_symbols=non_proportional_symbols,
-            non_proportional_changed_sessions=non_proportional_changed_sessions,
+            cursor, changed_sessions=changed_sessions, cutoff=cutoff, **kwargs
         )
     clear_watermark_caches()
     return result
 
 
 def invalidate_derived_for_raw_price_changes_in_cursor(
-    cursor: Any,
-    *,
-    changed_sessions: Sequence[date],
-    raw_changed_sessions: Sequence[date] | None = None,
-    changed_symbols: Sequence[str] | None = None,
-    cutoff: date,
-    current_job_id: UUID | None = None,
-    preserve_frozen_t0_before: date | None = None,
-    pure_proportional_ex_div_events_by_symbol: (
-        Mapping[str, Sequence[date]] | None
-    ) = None,
-    non_proportional_symbols: Sequence[str] | None = None,
-    non_proportional_changed_sessions: Sequence[date] | None = None,
+    cursor: Any, *, changed_sessions: Sequence[date], cutoff: date, **kwargs: Any
 ) -> dict[str, Any]:
     """委托 data_jobs_invalidation 在既有写事务 cursor 内执行精准派生失效。"""
     from stock_a.storage.postgres.data_jobs_invalidation import (
         invalidate_derived_for_raw_price_changes_in_cursor as _impl,
     )
 
-    return _impl(
-        cursor,
-        changed_sessions=changed_sessions,
-        raw_changed_sessions=raw_changed_sessions,
-        changed_symbols=changed_symbols,
-        cutoff=cutoff,
-        current_job_id=current_job_id,
-        preserve_frozen_t0_before=preserve_frozen_t0_before,
-        pure_proportional_ex_div_events_by_symbol=pure_proportional_ex_div_events_by_symbol,
-        non_proportional_symbols=non_proportional_symbols,
-        non_proportional_changed_sessions=non_proportional_changed_sessions,
-    )
+    return _impl(cursor, changed_sessions=changed_sessions, cutoff=cutoff, **kwargs)
 
 
 def read_forward_path_due_complete(

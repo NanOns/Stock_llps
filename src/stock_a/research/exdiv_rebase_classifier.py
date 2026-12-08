@@ -1,13 +1,16 @@
 """除权换基前复权纯比例等价实证分类器（纯内存核，零 IO / 零 PG / 不落库）。
 
-设计原则（TASK_EXDIV_R2 E01/E02）：
+设计原则（TASK_EXDIV_R2 E01/E02 & TASK_EXDIV_CLOSE C01）：
 1. 仅作本次换基调用的临时范围判别证据，绝不自研复权生产行情、不落库比例表、不建版本层；
-2. 全部采用精确 Decimal / Fraction 运算，按供应方字段误差界 (e_new + k * e_old) 构造每个正价
-   约束的可行正比例因子闭区间 [k_min, k_max]，一次线性遍历求交集；
-3. 覆盖 OHLC + preclose、日期键集（含过滤前完整响应键集）、交易/停牌状态、ST、质量与量额换手；
-4. 支持每股独立除权边界及同股多事件分段，跨事件边界日 preclose 按原字段衔接语义处理；
-5. 无法证明纯比例等价、缺旧证据、存在新增未存 Bar、状态/质量/量额变化、非真实 RAW 除权断口
-   或区间交集为空时，一律诚实归入 NON_PROPORTIONAL_OR_UNPROVEN 并附明确原因码。
+2. 全部采用精确 Decimal / Fraction 运算，严格区分三类结果：
+   - STRICT_PROPORTIONAL：零误差界（e=0）下所有历史段五价严格满足 p_new = k * p_old（无舍入残差），
+     且满足全部键集、旧/新身份、三态、量额换手、累计交集与 RAW3 跳变边界证据；
+   - ROUNDING_COMPATIBLE_PROPORTIONAL：仅在由真实保存字段精度（Decimal 负指数半 ULP）推导出的
+     误差界内相容，存在舍入残差；未获用户批准舍入级稳定政策前，不自动豁免非冻结精确历史事实；
+   - NON_PROPORTIONAL_OR_UNPROVEN：真实非比例修订、缺证、精度未知、新增/缺失 Bar、状态/质量/量额变化等；
+3. 覆盖 OHLC + 必选 OBSERVED preclose、日期键集（含过滤前完整响应键集）、实际交易/确认停牌三态、
+   ST、质量与量额换手（停牌日亦核对量额换手），并产出每股真实变化日期 actual_changed_dates；
+4. 支持每股独立除权边界及同股多事件分段，相邻段按累计交集证明共同因子（防 A∩B≠∅, B∩C≠∅ 而 A∩B∩C=∅）。
 """
 
 from __future__ import annotations
@@ -19,10 +22,7 @@ from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import Any
 
-from stock_a.research.d0_price_facts import (
-    BAOSTOCK_QFQ_ROUNDING_TOLERANCE,
-    trade_status_state_from_pg_row,
-)
+from stock_a.research.d0_price_facts import trade_status_state_from_pg_row
 
 # 逐日必须保持完全一致的 QFQ 状态与质量字段
 _INVARIANT_QUALITY_AND_STATUS_KEYS: tuple[str, ...] = (
@@ -78,7 +78,8 @@ class SymbolRebaseClassification:
     """单只股票本次换基的实证分类结果（临时内存结构，不落库）。"""
 
     source_symbol: str
-    category: str  # "PURE_PROPORTIONAL" | "NON_PROPORTIONAL_OR_UNPROVEN"
+    # "STRICT_PROPORTIONAL" | "ROUNDING_COMPATIBLE_PROPORTIONAL" | "NON_PROPORTIONAL_OR_UNPROVEN"
+    category: str
     reason_code: str
     event_sessions: tuple[date, ...]
     earliest_event_session: date | None
@@ -86,10 +87,23 @@ class SymbolRebaseClassification:
     missing_stored_dates: tuple[date, ...]
     segment_proofs: tuple[RebaseSegmentProof, ...]
     detail: str
+    actual_changed_dates: tuple[date, ...] = ()
+
+    @property
+    def is_strict_proportional(self) -> bool:
+        return self.category == "STRICT_PROPORTIONAL"
+
+    @property
+    def is_rounding_compatible(self) -> bool:
+        return self.category in (
+            "STRICT_PROPORTIONAL",
+            "ROUNDING_COMPATIBLE_PROPORTIONAL",
+        )
 
     @property
     def is_pure_proportional(self) -> bool:
-        return self.category == "PURE_PROPORTIONAL"
+        """在未获用户明确批准舍入级稳定政策前，仅严格比例等价可自动豁免非冻结历史精确事实。"""
+        return self.category == "STRICT_PROPORTIONAL"
 
 
 @dataclass(frozen=True)
@@ -102,6 +116,15 @@ class BatchRebaseClassification:
     non_proportional_reasons_by_symbol: dict[str, str]
     classifications_by_symbol: dict[str, SymbolRebaseClassification]
     extra_response_dates_by_symbol: dict[str, tuple[date, ...]]
+    rounding_compatible_symbols: tuple[str, ...] = ()
+    rounding_compatible_events_by_symbol: dict[str, tuple[date, ...]] = None  # type: ignore[assignment]
+    actual_changed_dates_by_symbol: dict[str, tuple[date, ...]] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.rounding_compatible_events_by_symbol is None:
+            object.__setattr__(self, "rounding_compatible_events_by_symbol", {})
+        if self.actual_changed_dates_by_symbol is None:
+            object.__setattr__(self, "actual_changed_dates_by_symbol", {})
 
 
 def _exact_fraction(value: Any) -> Fraction | None:
@@ -126,6 +149,43 @@ def _exact_fraction(value: Any) -> Fraction | None:
     return None
 
 
+def _field_half_ulp_error_bound(
+    value: Any, *, explicit_decimal_places: int | None = None
+) -> Fraction | None:
+    """从真实保存字段的小数位数证据推导半 ULP 绝对误差界（绝不默认猜测 1e-4）。
+
+    - 若调用方传入经合同证明的 explicit_decimal_places (>= 1)，返回 1 / (2 * 10**places)；
+    - 否则仅从 Decimal / 数字字符串的真实负指数（小数位数 >= 1）推导；
+    - 整数、无小数位或不可解析值返回 None（归为精度未知/缺证）。
+    """
+    if explicit_decimal_places is not None:
+        if isinstance(explicit_decimal_places, int) and explicit_decimal_places >= 1:
+            return Fraction(1, 2 * (10**explicit_decimal_places))
+        return None
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        exp = value.as_tuple().exponent
+        if isinstance(exp, int) and exp < 0:
+            return Fraction(1, 2 * (10 ** (-exp)))
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            dec = Decimal(text)
+        except InvalidOperation:
+            return None
+        if not dec.is_finite():
+            return None
+        exp = dec.as_tuple().exponent
+        if isinstance(exp, int) and exp < 0:
+            return Fraction(1, 2 * (10 ** (-exp)))
+        return None
+    return None
+
+
 def _norm_status_value(val: Any) -> str | None:
     if val is None:
         return None
@@ -133,12 +193,22 @@ def _norm_status_value(val: Any) -> str | None:
     return text if text != "" else None
 
 
-def _is_confirmed_suspension(row: Mapping[str, Any]) -> bool:
+def _qfq_trade_state(row: Mapping[str, Any]) -> str:
     state, _ = trade_status_state_from_pg_row(row, price_coordinate="FORWARD_ADJUSTED")
-    return state == "CONFIRMED_SUSPENSION"
+    return state
 
 
-def _is_actual_raw_bar(row: Mapping[str, Any]) -> bool:
+def _raw_trade_state(row: Mapping[str, Any]) -> str:
+    state, _ = trade_status_state_from_pg_row(row, price_coordinate="UNADJUSTED")
+    return state
+
+
+def _is_confirmed_suspension(row: Mapping[str, Any]) -> bool:
+    return _qfq_trade_state(row) == "CONFIRMED_SUSPENSION"
+
+
+def _is_confirmed_raw_trading_bar(row: Mapping[str, Any]) -> bool:
+    """严格要求 RAW3 为 TARGET_PRESENT + 已观测正收盘 + 确认交易态，绝不把 UNKNOWN 当成交。"""
     if row.get("bar_status") != "TARGET_PRESENT":
         return False
     if row.get("raw_close_quality") != "OBSERVED":
@@ -146,13 +216,9 @@ def _is_actual_raw_bar(row: Mapping[str, Any]) -> bool:
     rc = _exact_fraction(row.get("raw_close"))
     if rc is None or rc <= 0:
         return False
-    raw_ts_q = row.get("raw_tradestatus_quality")
-    raw_ts_v = _norm_status_value(row.get("raw_tradestatus_value"))
-    if raw_ts_q == "OBSERVED" and raw_ts_v == "0":
+    if _raw_trade_state(row) != "ACTUAL":
         return False
-    qfq_ts_q = row.get("qfq_tradestatus_quality")
-    qfq_ts_v = _norm_status_value(row.get("qfq_tradestatus_value"))
-    if qfq_ts_q == "OBSERVED" and qfq_ts_v == "0":
+    if _qfq_trade_state(row) == "CONFIRMED_SUSPENSION":
         return False
     return True
 
@@ -160,15 +226,23 @@ def _is_actual_raw_bar(row: Mapping[str, Any]) -> bool:
 def extract_raw_ex_dividend_event_sessions(
     stored_rows_by_date: Mapping[date, Mapping[str, Any]],
 ) -> tuple[date, ...]:
-    """从已存双坐标历史行线性提取全部真实 RAW3 除权事件日（相邻实际交易日 prev_raw_close != cur_raw_preclose）。"""
+    """从已存 RAW3 历史行提取相邻确认交易日 prev_raw_close != cur_raw_preclose 价格跳变候选边界。
+
+    仅允许跨过已确认停牌日延续 prev_raw_close；遇到未知交易状态或缺失质量行时重置前态，
+    避免把无证据缺口或未知状态误连为相邻交易日跳变。候选边界本身不等价于已证明公司行为。
+    """
     events: list[date] = []
     prev_raw_close: Fraction | None = None
     for sdate in sorted(stored_rows_by_date):
         row = stored_rows_by_date[sdate]
-        if not _is_actual_raw_bar(row):
+        if _raw_trade_state(row) == "CONFIRMED_SUSPENSION":
+            continue
+        if not _is_confirmed_raw_trading_bar(row):
+            prev_raw_close = None
             continue
         cur_raw_close = _exact_fraction(row.get("raw_close"))
         if cur_raw_close is None or cur_raw_close <= 0:
+            prev_raw_close = None
             continue
         if prev_raw_close is not None:
             if row.get("raw_preclose_quality") == "OBSERVED":
@@ -181,6 +255,52 @@ def extract_raw_ex_dividend_event_sessions(
                     events.append(sdate)
         prev_raw_close = cur_raw_close
     return tuple(events)
+
+
+def _row_business_changed(
+    old_row: Mapping[str, Any], new_row: Mapping[str, Any]
+) -> bool:
+    """精确判定单日 QFQ 业务价格、状态、质量或量额换手是否发生实际变化。"""
+    for key in _INVARIANT_QUALITY_AND_STATUS_KEYS:
+        if _norm_status_value(old_row.get(key)) != _norm_status_value(new_row.get(key)):
+            return True
+    for num_key in (
+        "qfq_open",
+        "qfq_high",
+        "qfq_low",
+        "qfq_close",
+        "qfq_preclose",
+        *_INVARIANT_NUMERIC_ACTIVITY_KEYS,
+    ):
+        old_v = old_row.get(num_key)
+        new_v = new_row.get(num_key)
+        if old_v is None and new_v is None:
+            continue
+        old_f = _exact_fraction(old_v)
+        new_f = _exact_fraction(new_v)
+        if old_f is None or new_f is None or old_f != new_f:
+            return True
+    return False
+
+
+def _collect_actual_changed_dates(
+    stored_rows_by_date: Mapping[date, Mapping[str, Any]],
+    new_payload_by_date: Mapping[date, Mapping[str, Any]],
+    *,
+    extra_dates: Sequence[date],
+    missing_dates: Sequence[date],
+) -> tuple[date, ...]:
+    """收集该股全部实际发生数值/状态/键集变化的日期，不把未变化日盲目纳入。"""
+    changed: set[date] = set(extra_dates) | set(missing_dates)
+    all_dates = set(stored_rows_by_date.keys()) | set(new_payload_by_date.keys())
+    for sdate in all_dates:
+        old_r = stored_rows_by_date.get(sdate)
+        new_r = new_payload_by_date.get(sdate)
+        if old_r is None or new_r is None:
+            changed.add(sdate)
+        elif _row_business_changed(old_r, new_r):
+            changed.add(sdate)
+    return tuple(sorted(changed))
 
 
 def _update_ratio_bounds(
@@ -208,6 +328,40 @@ def _update_ratio_bounds(
     return (next_lo, next_hi)
 
 
+def _validate_row_qfq_identity(
+    row: Mapping[str, Any], *, sym: str, sdate: date
+) -> bool:
+    """校验单行 QFQ 身份字段（adjustflag=2、日期与代码均须匹配）。"""
+    return (
+        row.get("qfq_adjustflag") in (2, "2")
+        and row.get("qfq_response_session_date") == sdate
+        and str(row.get("qfq_response_source_code") or "").strip().upper() == sym
+    )
+
+
+def _detect_segment_breakpoints_cumulative(
+    segment_bounds_by_idx: Sequence[tuple[int, Fraction, Fraction]],
+    raw_events: Sequence[date],
+) -> set[date]:
+    """按累计交集证明连续等价段共同因子（防 A∩B≠∅, B∩C≠∅ 而 A∩B∩C=∅ 漏检）。"""
+    changed_boundaries: set[date] = set()
+    if len(segment_bounds_by_idx) <= 1:
+        return changed_boundaries
+    prev_idx, acc_lo, acc_hi = segment_bounds_by_idx[0]
+    for cur_idx, cur_lo, cur_hi in segment_bounds_by_idx[1:]:
+        cand_lo = max(acc_lo, cur_lo)
+        cand_hi = min(acc_hi, cur_hi)
+        if cand_lo > cand_hi:
+            for boundary_i in range(prev_idx, cur_idx):
+                if boundary_i < len(raw_events):
+                    changed_boundaries.add(raw_events[boundary_i])
+            acc_lo, acc_hi = cur_lo, cur_hi
+        else:
+            acc_lo, acc_hi = cand_lo, cand_hi
+        prev_idx = cur_idx
+    return changed_boundaries
+
+
 def classify_symbol_qfq_rebase(
     *,
     source_symbol: str,
@@ -217,9 +371,10 @@ def classify_symbol_qfq_rebase(
     detected_event_sessions: Sequence[date],
     official_sessions: Sequence[date] | None = None,
     raw_changed_for_symbol: bool = False,
-    price_error_bound: Fraction = BAOSTOCK_QFQ_ROUNDING_TOLERANCE,
+    price_error_bound: Fraction | None = None,
+    price_decimal_places: int | None = None,
 ) -> SymbolRebaseClassification:
-    """对单只换基股票执行纯比例等价实证分类（O(D) 线性扫描）。"""
+    """对单只换基股票执行严格比例 / 误差相容 / 非比例三态实证分类（O(D) 线性扫描）。"""
     sym = str(source_symbol).strip().upper()
     stored_dates = set(stored_rows_by_date.keys())
     resp_dates = {d for d in response_all_dates if type(d) is date}
@@ -227,6 +382,12 @@ def classify_symbol_qfq_rebase(
     missing_dates = tuple(sorted(stored_dates - resp_dates))
     detected_sorted = tuple(
         sorted({d for d in detected_event_sessions if type(d) is date})
+    )
+    actual_changed = _collect_actual_changed_dates(
+        stored_rows_by_date,
+        new_payload_by_date,
+        extra_dates=extra_dates,
+        missing_dates=missing_dates,
     )
 
     def _reject(reason_code: str, detail: str) -> SymbolRebaseClassification:
@@ -240,6 +401,7 @@ def classify_symbol_qfq_rebase(
             missing_stored_dates=missing_dates,
             segment_proofs=(),
             detail=detail,
+            actual_changed_dates=actual_changed,
         )
 
     if raw_changed_for_symbol:
@@ -272,7 +434,6 @@ def classify_symbol_qfq_rebase(
             "待写入新 QFQ 日期键集与 PG 已存历史日期键集不一致。",
         )
 
-    # 校验官方会话区间合法性（若提供 official_sessions，历史范围内所有已存日必须位于官方会话内）
     if official_sessions is not None:
         official_set = {d for d in official_sessions if type(d) is date}
         non_official = sorted(d for d in stored_dates if d not in official_set)
@@ -282,29 +443,28 @@ def classify_symbol_qfq_rebase(
                 f"历史键集包含非官方交易日（如 {non_official[0].isoformat()}）。",
             )
 
-    # 提取全部真实 RAW 除权事件日，核验检测断口确有真实除权边界支撑
+    if price_error_bound is not None and price_error_bound < 0:
+        return _reject(
+            "INSUFFICIENT_PRICE_PRECISION",
+            "显式价格误差界不可为负，无法构建可行比例区间。",
+        )
+
+    # 提取 RAW3 相邻确认交易日价格跳变候选边界，核验检测断口确有对应边界支撑
     raw_events = extract_raw_ex_dividend_event_sessions(stored_rows_by_date)
     raw_event_set = set(raw_events)
     if not raw_events:
         return _reject(
             "UNPROVEN_EX_DIVIDEND_BOUNDARY",
-            "已存 RAW3 历史中未观测到 prev_raw_close != cur_raw_preclose 真实除权边界。",
+            "已存 RAW3 历史中未观测到相邻确认交易日 prev_raw_close != cur_raw_preclose 候选边界。",
         )
     if detected_sorted:
         unproven_detected = [d for d in detected_sorted if d not in raw_event_set]
         if unproven_detected:
             return _reject(
                 "UNPROVEN_EX_DIVIDEND_BOUNDARY",
-                f"检测到非真实 RAW 除权断口日 {unproven_detected[0].isoformat()}，坐标断裂不等价于真实除权。",
+                f"检测到无 RAW3 候选边界支撑的断口日 {unproven_detected[0].isoformat()}，坐标断裂不等价于经证明公司行为。",
             )
 
-    if price_error_bound <= 0:
-        return _reject(
-            "INSUFFICIENT_PRICE_PRECISION",
-            "供应方价格误差界未正定，无法构建可行比例区间。",
-        )
-
-    # 按真实 RAW 除权边界将全部历史划分为连续段 S_0, S_1, ..., S_m
     sorted_dates = sorted(stored_dates)
     segment_buckets: list[list[date]] = [[] for _ in range(len(raw_events) + 1)]
     seg_idx = 0
@@ -315,30 +475,35 @@ def classify_symbol_qfq_rebase(
 
     latest_event = raw_events[-1]
     segment_proofs: list[RebaseSegmentProof] = []
-    segment_bounds_by_idx: list[tuple[int, Fraction, Fraction]] = []
-    changed_event_boundaries: set[date] = set()
+    strict_segment_bounds: list[tuple[int, Fraction, Fraction]] = []
+    rounding_segment_bounds: list[tuple[int, Fraction, Fraction]] = []
+    all_segments_strict = True
+    rounding_precision_unknown_detail: str | None = None
     total_prior_compared_days = 0
 
     for idx_seg, seg_dates in enumerate(segment_buckets):
         if not seg_dates:
             continue
         is_latest_segment = idx_seg == len(raw_events)
+        strict_k: Fraction | None = None
+        seg_strict_ok = True
         k_min: Fraction | None = None
         k_max: Fraction | None = None
         compared_days = 0
         compared_points = 0
+        has_non_suspended_day = False
 
         for sdate in seg_dates:
             old_row = stored_rows_by_date[sdate]
             new_row = new_payload_by_date[sdate]
 
-            # 1) 身份与质量/状态一致性核验
-            if (
-                new_row.get("qfq_adjustflag") not in (2, "2")
-                or new_row.get("qfq_response_session_date") != sdate
-                or str(new_row.get("qfq_response_source_code") or "").strip().upper()
-                != sym
-            ):
+            # 1) 旧行与新行身份一致性核验（绝不跳过旧行身份缺失）
+            if not _validate_row_qfq_identity(old_row, sym=sym, sdate=sdate):
+                return _reject(
+                    "OLD_ROW_IDENTITY_INVALID",
+                    f"{sdate.isoformat()} 已存旧行 QFQ 身份字段缺失或不匹配。",
+                )
+            if not _validate_row_qfq_identity(new_row, sym=sym, sdate=sdate):
                 return _reject(
                     "RESPONSE_IDENTITY_INVALID",
                     f"{sdate.isoformat()} 规范响应身份校验未通过。",
@@ -353,29 +518,7 @@ def classify_symbol_qfq_rebase(
                         f"{sdate.isoformat()} 字段 {key} 发生变化（旧={old_row.get(key)!r}，新={new_row.get(key)!r}）。",
                     )
 
-            # 2) 停牌日独立放行（不参与正价比例约束，避免除零）
-            old_susp = _is_confirmed_suspension(old_row)
-            new_susp = _is_confirmed_suspension(new_row)
-            if old_susp or new_susp:
-                if old_susp != new_susp:
-                    return _reject(
-                        "STATUS_OR_QUALITY_CHANGED",
-                        f"{sdate.isoformat()} 停牌状态前后不一致。",
-                    )
-                continue
-
-            # 3) 实际交易日校验：非 TARGET_PRESENT 或价格质量非 OBSERVED 一律不盲判纯比例
-            if (
-                old_row.get("qfq_bar_status") != "TARGET_PRESENT"
-                or old_row.get("qfq_price_quality") != "OBSERVED"
-                or old_row.get("qfq_close_quality") != "OBSERVED"
-            ):
-                return _reject(
-                    "INSUFFICIENT_COMPARISON_EVIDENCE",
-                    f"{sdate.isoformat()} 非完整可比实际交易日。",
-                )
-
-            # 4) 量额换手精确核对
+            # 2) 量额换手精确核对（含确认停牌日，绝不跳过有消费者的停牌量额质量变化）
             for num_key in _INVARIANT_NUMERIC_ACTIVITY_KEYS:
                 old_v = old_row.get(num_key)
                 new_v = new_row.get(num_key)
@@ -389,66 +532,165 @@ def classify_symbol_qfq_rebase(
                         f"{sdate.isoformat()} 字段 {num_key} 发生变化（旧={old_v!r}，新={new_v!r}）。",
                     )
 
-            # 5) 四价 OHLC 逐字段更新段内可行比例区间交集
+            # 3) 停牌与实际交易三态严格判定（未知交易状态一律不视为实际成交或停牌）
+            old_state = _qfq_trade_state(old_row)
+            new_state = _qfq_trade_state(new_row)
+            if old_state != new_state:
+                return _reject(
+                    "STATUS_OR_QUALITY_CHANGED",
+                    f"{sdate.isoformat()} 交易状态前后不一致（旧={old_state}，新={new_state}）。",
+                )
+            if old_state == "CONFIRMED_SUSPENSION":
+                continue
+
+            has_non_suspended_day = True
+            if (
+                old_state != "ACTUAL"
+                or old_row.get("qfq_bar_status") != "TARGET_PRESENT"
+                or old_row.get("qfq_price_quality") != "OBSERVED"
+                or old_row.get("qfq_close_quality") != "OBSERVED"
+            ):
+                return _reject(
+                    "INSUFFICIENT_COMPARISON_EVIDENCE",
+                    f"{sdate.isoformat()} 非已确认实际交易日或价格质量不完整（state={old_state}）。",
+                )
+
+            # 4) 必选五价（OHLC + preclose）均须 OBSERVED；preclose 非 OBSERVED 绝不视为完整证明
+            if (
+                old_row.get("qfq_preclose_quality") != "OBSERVED"
+                or new_row.get("qfq_preclose_quality") != "OBSERVED"
+            ):
+                return _reject(
+                    "INSUFFICIENT_COMPARISON_EVIDENCE",
+                    f"{sdate.isoformat()} qfq_preclose 非 OBSERVED，无法作为五价完整证明。",
+                )
+
+            def _resolve_pair_errors(
+                raw_old_v: Any, raw_new_v: Any
+            ) -> tuple[Fraction | None, Fraction | None]:
+                if price_error_bound is not None:
+                    return price_error_bound, price_error_bound
+                e_o = _field_half_ulp_error_bound(
+                    raw_old_v, explicit_decimal_places=price_decimal_places
+                )
+                e_n = _field_half_ulp_error_bound(
+                    raw_new_v, explicit_decimal_places=price_decimal_places
+                )
+                return e_o, e_n
+
+            # 5) 四价 OHLC 逐字段更新严格轨道与字段精度误差界轨道
             for price_key, quality_key in _OHLC_PRICE_FIELDS:
-                if old_row.get(quality_key) != "OBSERVED":
+                if (
+                    old_row.get(quality_key) != "OBSERVED"
+                    or new_row.get(quality_key) != "OBSERVED"
+                ):
                     return _reject(
                         "INSUFFICIENT_COMPARISON_EVIDENCE",
-                        f"{sdate.isoformat()} 缺少 {price_key} 已观测旧证据。",
+                        f"{sdate.isoformat()} 缺少 {price_key} 已观测证据。",
                     )
-                p_old = _exact_fraction(old_row.get(price_key))
-                p_new = _exact_fraction(new_row.get(price_key))
+                raw_old_v = old_row.get(price_key)
+                raw_new_v = new_row.get(price_key)
+                p_old = _exact_fraction(raw_old_v)
+                p_new = _exact_fraction(raw_new_v)
                 if p_old is None or p_new is None or p_old <= 0 or p_new <= 0:
                     return _reject(
                         "INSUFFICIENT_PRICE_PRECISION",
                         f"{sdate.isoformat()} {price_key} 非正或精度不可解析。",
                     )
-                if p_old <= price_error_bound or p_new <= price_error_bound:
-                    return _reject(
-                        "INSUFFICIENT_PRICE_PRECISION",
-                        f"{sdate.isoformat()} {price_key} 数值不大于误差界，无法严格证明正比例。",
-                    )
-                updated = _update_ratio_bounds(
-                    p_old, p_new, price_error_bound, price_error_bound, k_min, k_max
-                )
-                if updated is None:
-                    return _reject(
-                        "NON_PROPORTIONAL_RATIO_RESIDUAL",
-                        f"{sdate.isoformat()} {price_key} 超出单段单一正比例因子误差界。",
-                    )
-                k_min, k_max = updated
-                compared_points += 1
+                ratio_exact = p_new / p_old
+                if strict_k is None:
+                    strict_k = ratio_exact
+                elif ratio_exact != strict_k:
+                    seg_strict_ok = False
 
-            # 6) preclose 按是否跨除权事件边界区分语义
-            if old_row.get("qfq_preclose_quality") == "OBSERVED":
-                pc_old = _exact_fraction(old_row.get("qfq_preclose"))
-                pc_new = _exact_fraction(new_row.get("qfq_preclose"))
-                if pc_old is None or pc_new is None or pc_old <= 0 or pc_new <= 0:
-                    return _reject(
-                        "INSUFFICIENT_PRICE_PRECISION",
-                        f"{sdate.isoformat()} qfq_preclose 非正或精度不可解析。",
-                    )
-                if pc_old <= price_error_bound or pc_new <= price_error_bound:
-                    return _reject(
-                        "INSUFFICIENT_PRICE_PRECISION",
-                        f"{sdate.isoformat()} qfq_preclose 数值不大于误差界。",
-                    )
-                if sdate == latest_event:
-                    # 最新除权日当天 preclose 已位于最新基准下，应与旧值同基准（k=1 容差 2*e）
-                    if abs(pc_new - pc_old) > price_error_bound * 2:
+                e_old, e_new = _resolve_pair_errors(raw_old_v, raw_new_v)
+                if e_old is None or e_new is None:
+                    if rounding_precision_unknown_detail is None:
+                        rounding_precision_unknown_detail = (
+                            f"{sdate.isoformat()} {price_key} 缺少小数位精度证据，"
+                            "无法推导供应方报价误差界。"
+                        )
+                    if not seg_strict_ok:
                         return _reject(
-                            "NON_PROPORTIONAL_RATIO_RESIDUAL",
-                            f"最新除权边界日 {sdate.isoformat()} qfq_preclose 发生非舍入偏移。",
+                            "INSUFFICIENT_PRICE_PRECISION",
+                            rounding_precision_unknown_detail,
                         )
                 else:
-                    # 非最新边界日（含段内普通日及更早除权事件日）纳入当前段比例交集
+                    if p_old <= e_old or p_new <= e_new:
+                        return _reject(
+                            "INSUFFICIENT_PRICE_PRECISION",
+                            f"{sdate.isoformat()} {price_key} 数值不大于字段误差界，无法严格证明正比例。",
+                        )
                     updated = _update_ratio_bounds(
-                        pc_old,
-                        pc_new,
-                        price_error_bound,
-                        price_error_bound,
-                        k_min,
-                        k_max,
+                        p_old, p_new, e_old, e_new, k_min, k_max
+                    )
+                    if updated is None:
+                        return _reject(
+                            "NON_PROPORTIONAL_RATIO_RESIDUAL",
+                            f"{sdate.isoformat()} {price_key} 超出单段单一正比例因子误差界。",
+                        )
+                    k_min, k_max = updated
+                compared_points += 1
+
+            # 6) preclose 按是否跨最新候选边界区分语义（已确认 OBSERVED）
+            raw_pc_old = old_row.get("qfq_preclose")
+            raw_pc_new = new_row.get("qfq_preclose")
+            pc_old = _exact_fraction(raw_pc_old)
+            pc_new = _exact_fraction(raw_pc_new)
+            if pc_old is None or pc_new is None or pc_old <= 0 or pc_new <= 0:
+                return _reject(
+                    "INSUFFICIENT_PRICE_PRECISION",
+                    f"{sdate.isoformat()} qfq_preclose 非正或精度不可解析。",
+                )
+            e_pc_old, e_pc_new = _resolve_pair_errors(raw_pc_old, raw_pc_new)
+            if sdate == latest_event:
+                if pc_new != pc_old:
+                    seg_strict_ok = False
+                if e_pc_old is None or e_pc_new is None:
+                    if rounding_precision_unknown_detail is None:
+                        rounding_precision_unknown_detail = (
+                            f"{sdate.isoformat()} qfq_preclose 缺少小数位精度证据。"
+                        )
+                    if not seg_strict_ok:
+                        return _reject(
+                            "INSUFFICIENT_PRICE_PRECISION",
+                            rounding_precision_unknown_detail,
+                        )
+                else:
+                    if pc_old <= e_pc_old or pc_new <= e_pc_new:
+                        return _reject(
+                            "INSUFFICIENT_PRICE_PRECISION",
+                            f"{sdate.isoformat()} qfq_preclose 数值不大于字段误差界。",
+                        )
+                    if abs(pc_new - pc_old) > (e_pc_old + e_pc_new):
+                        return _reject(
+                            "NON_PROPORTIONAL_RATIO_RESIDUAL",
+                            f"最新边界日 {sdate.isoformat()} qfq_preclose 发生非舍入偏移。",
+                        )
+            else:
+                pc_ratio = pc_new / pc_old
+                if strict_k is None:
+                    strict_k = pc_ratio
+                elif pc_ratio != strict_k:
+                    seg_strict_ok = False
+                if e_pc_old is None or e_pc_new is None:
+                    if rounding_precision_unknown_detail is None:
+                        rounding_precision_unknown_detail = (
+                            f"{sdate.isoformat()} qfq_preclose 缺少小数位精度证据。"
+                        )
+                    if not seg_strict_ok:
+                        return _reject(
+                            "INSUFFICIENT_PRICE_PRECISION",
+                            rounding_precision_unknown_detail,
+                        )
+                else:
+                    if pc_old <= e_pc_old or pc_new <= e_pc_new:
+                        return _reject(
+                            "INSUFFICIENT_PRICE_PRECISION",
+                            f"{sdate.isoformat()} qfq_preclose 数值不大于字段误差界。",
+                        )
+                    updated = _update_ratio_bounds(
+                        pc_old, pc_new, e_pc_old, e_pc_new, k_min, k_max
                     )
                     if updated is None:
                         return _reject(
@@ -456,73 +698,118 @@ def classify_symbol_qfq_rebase(
                             f"{sdate.isoformat()} qfq_preclose 超出单段单一正比例因子误差界。",
                         )
                     k_min, k_max = updated
-                    compared_points += 1
+                compared_points += 1
 
             compared_days += 1
             if not is_latest_segment:
                 total_prior_compared_days += 1
 
-        if compared_days == 0 or k_min is None or k_max is None:
-            if is_latest_segment:
+        if compared_days == 0:
+            if is_latest_segment or has_non_suspended_day:
                 return _reject(
                     "INSUFFICIENT_COMPARISON_EVIDENCE",
-                    "最新除权边界及之后缺少有效实际交易日比对证据。",
+                    "分段缺少有效实际交易日比对证据，无法证明纯比例换基。",
                 )
             continue
 
-        contains_one = k_min <= Fraction(1) <= k_max
+        if is_latest_segment and (not seg_strict_ok or strict_k != Fraction(1)):
+            seg_strict_ok = False
+
+        if not seg_strict_ok:
+            all_segments_strict = False
+            if (
+                rounding_precision_unknown_detail is not None
+                or k_min is None
+                or k_max is None
+            ):
+                return _reject(
+                    "INSUFFICIENT_PRICE_PRECISION",
+                    rounding_precision_unknown_detail
+                    or "缺少真实字段小数位精度证据，无法证明舍入误差区间相容。",
+                )
+
+        eff_k_min = strict_k if (seg_strict_ok and strict_k is not None) else k_min
+        eff_k_max = strict_k if (seg_strict_ok and strict_k is not None) else k_max
+        if eff_k_min is None or eff_k_max is None:
+            return _reject(
+                "INSUFFICIENT_COMPARISON_EVIDENCE",
+                "分段未能构建有效可行比例区间。",
+            )
+
+        contains_one = eff_k_min <= Fraction(1) <= eff_k_max
         if is_latest_segment and not contains_one:
             return _reject(
                 "NON_PROPORTIONAL_RATIO_RESIDUAL",
-                f"最新除权边界 {latest_event.isoformat()} 及之后价格发生非舍入变化（k 不含 1）。",
+                f"最新边界 {latest_event.isoformat()} 及之后价格发生非舍入变化（k 不含 1）。",
             )
-        segment_bounds_by_idx.append((idx_seg, k_min, k_max))
+
+        if seg_strict_ok and strict_k is not None:
+            strict_segment_bounds.append((idx_seg, strict_k, strict_k))
+        if k_min is not None and k_max is not None:
+            rounding_segment_bounds.append((idx_seg, k_min, k_max))
+        else:
+            rounding_segment_bounds.append((idx_seg, eff_k_min, eff_k_max))
 
         segment_proofs.append(
             RebaseSegmentProof(
                 segment_start=seg_dates[0],
                 segment_end=seg_dates[-1],
-                k_min=k_min,
-                k_max=k_max,
+                k_min=eff_k_min,
+                k_max=eff_k_max,
                 compared_days=compared_days,
                 compared_price_points=compared_points,
                 contains_identity=contains_one,
             )
         )
 
-    # 仅当相邻有效分段的可行比例因子区间无交集时，才认定两段之间的事件边界发生了本次新换基跳变
-    # （避免把早先早已换过基的历史除权日误判为本次新失效边界）
-    for pos in range(len(segment_bounds_by_idx) - 1):
-        left_idx, left_lo, left_hi = segment_bounds_by_idx[pos]
-        right_idx, right_lo, right_hi = segment_bounds_by_idx[pos + 1]
-        if max(left_lo, right_lo) > min(left_hi, right_hi):
-            for boundary_i in range(left_idx, right_idx):
-                if boundary_i < len(raw_events):
-                    changed_event_boundaries.add(raw_events[boundary_i])
-
     if total_prior_compared_days == 0:
         return _reject(
             "INSUFFICIENT_COMPARISON_EVIDENCE",
-            "除权边界之前无有效历史实际交易日比对证据，无法证明纯比例换基。",
+            "候选边界之前无有效历史实际交易日比对证据，无法证明纯比例换基。",
         )
 
+    active_bounds = (
+        strict_segment_bounds if all_segments_strict else rounding_segment_bounds
+    )
+    changed_event_boundaries = _detect_segment_breakpoints_cumulative(
+        active_bounds, raw_events
+    )
     effective_events = tuple(sorted(changed_event_boundaries | set(detected_sorted)))
     if not effective_events:
         effective_events = (latest_event,)
 
+    if all_segments_strict:
+        return SymbolRebaseClassification(
+            source_symbol=sym,
+            category="STRICT_PROPORTIONAL",
+            reason_code="PROVED_STRICT_PROPORTIONAL_REBASE",
+            event_sessions=effective_events,
+            earliest_event_session=effective_events[0],
+            extra_response_dates=(),
+            missing_stored_dates=(),
+            segment_proofs=tuple(segment_proofs),
+            detail=(
+                f"已实证严格无舍入纯比例换基（事件边界={','.join(d.isoformat() for d in effective_events)}，"
+                f"历史比对日数={total_prior_compared_days}，分段数={len(segment_proofs)}）。"
+            ),
+            actual_changed_dates=actual_changed,
+        )
+
     return SymbolRebaseClassification(
         source_symbol=sym,
-        category="PURE_PROPORTIONAL",
-        reason_code="PROVED_PURE_PROPORTIONAL_REBASE",
+        category="ROUNDING_COMPATIBLE_PROPORTIONAL",
+        reason_code="PROVED_ROUNDING_COMPATIBLE_REBASE_POLICY_PENDING",
         event_sessions=effective_events,
         earliest_event_session=effective_events[0],
         extra_response_dates=(),
         missing_stored_dates=(),
         segment_proofs=tuple(segment_proofs),
         detail=(
-            f"已实证纯比例换基（事件边界={','.join(d.isoformat() for d in effective_events)}，"
-            f"历史比对日数={total_prior_compared_days}，分段数={len(segment_proofs)}）。"
+            f"在字段精度半 ULP 误差界内与纯比例换基相容（事件边界={','.join(d.isoformat() for d in effective_events)}，"
+            f"历史比对日数={total_prior_compared_days}，分段数={len(segment_proofs)}）；"
+            "因存在舍入残差且用户尚未批准舍入级稳定政策，不自动豁免非冻结精确历史事实。"
         ),
+        actual_changed_dates=actual_changed,
     )
 
 
@@ -535,16 +822,20 @@ def classify_batch_qfq_rebase(
     detected_events_by_sym: Mapping[str, Sequence[date]],
     official_sessions: Sequence[date] | None = None,
     raw_changed_symbols: Collection[str] | None = None,
-    price_error_bound: Fraction = BAOSTOCK_QFQ_ROUNDING_TOLERANCE,
+    price_error_bound: Fraction | None = None,
+    price_decimal_places: int | None = None,
 ) -> BatchRebaseClassification:
-    """对整批待写换基股票执行纯比例等价实证分类汇总。"""
+    """对整批待写换基股票执行三态实证分类汇总。"""
     raw_changed_set = {str(s).strip().upper() for s in (raw_changed_symbols or ()) if s}
     pure_syms: list[str] = []
+    rounding_syms: list[str] = []
     non_pure_syms: list[str] = []
     pure_events: dict[str, tuple[date, ...]] = {}
+    rounding_events: dict[str, tuple[date, ...]] = {}
     non_pure_reasons: dict[str, str] = {}
     classifications: dict[str, SymbolRebaseClassification] = {}
     extra_dates_by_sym: dict[str, tuple[date, ...]] = {}
+    actual_changed_by_sym: dict[str, tuple[date, ...]] = {}
 
     for raw_sym in sorted({str(s).strip().upper() for s in validated_symbols if s}):
         cls_res = classify_symbol_qfq_rebase(
@@ -556,13 +847,21 @@ def classify_batch_qfq_rebase(
             official_sessions=official_sessions,
             raw_changed_for_symbol=(raw_sym in raw_changed_set),
             price_error_bound=price_error_bound,
+            price_decimal_places=price_decimal_places,
         )
         classifications[raw_sym] = cls_res
         if cls_res.extra_response_dates:
             extra_dates_by_sym[raw_sym] = cls_res.extra_response_dates
-        if cls_res.is_pure_proportional:
+        if cls_res.actual_changed_dates:
+            actual_changed_by_sym[raw_sym] = cls_res.actual_changed_dates
+        if cls_res.is_strict_proportional:
             pure_syms.append(raw_sym)
             pure_events[raw_sym] = cls_res.event_sessions
+        elif cls_res.category == "ROUNDING_COMPATIBLE_PROPORTIONAL":
+            rounding_syms.append(raw_sym)
+            rounding_events[raw_sym] = cls_res.event_sessions
+            non_pure_syms.append(raw_sym)
+            non_pure_reasons[raw_sym] = cls_res.reason_code
         else:
             non_pure_syms.append(raw_sym)
             non_pure_reasons[raw_sym] = cls_res.reason_code
@@ -574,4 +873,7 @@ def classify_batch_qfq_rebase(
         non_proportional_reasons_by_symbol=non_pure_reasons,
         classifications_by_symbol=classifications,
         extra_response_dates_by_symbol=extra_dates_by_sym,
+        rounding_compatible_symbols=tuple(rounding_syms),
+        rounding_compatible_events_by_symbol=rounding_events,
+        actual_changed_dates_by_symbol=actual_changed_by_sym,
     )

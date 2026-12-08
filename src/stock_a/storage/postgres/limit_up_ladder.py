@@ -183,16 +183,20 @@ def persist_limit_up_streaks_for_session(
             }
 
         target_symbols = sorted(expected)
-        if target_symbols:
+        if not target_symbols:
+            raise ValueError("目标会话未生成任何合法连板记录，拒绝清理或覆盖现有合法行")
+        cursor.execute(
+            """SELECT DISTINCT source_symbol
+               FROM stock.source_price_limit_day_facts
+               WHERE target_session = %s""",
+            (target_session,),
+        )
+        stored_pl_symbols = {str(r[0]) for r in cursor.fetchall() if r and r[0]}
+        if stored_pl_symbols and stored_pl_symbols.issubset(set(target_symbols)):
             cursor.execute(
                 """DELETE FROM stock.source_limit_up_streak_day_facts
                    WHERE target_session = %s AND NOT (source_symbol = ANY(%s::text[]))""",
                 (target_session, target_symbols),
-            )
-        else:
-            cursor.execute(
-                "DELETE FROM stock.source_limit_up_streak_day_facts WHERE target_session = %s",
-                (target_session,),
             )
 
         cursor.executemany(

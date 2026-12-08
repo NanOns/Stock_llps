@@ -28,13 +28,22 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     cutoff: date,
     current_job_id: UUID | None = None,
     preserve_frozen_t0_before: date | None = None,
+    preserve_frozen_evidence_before: date | None = None,
     pure_proportional_ex_div_events_by_symbol: (
         Mapping[str, Sequence[date]] | None
     ) = None,
     non_proportional_symbols: Sequence[str] | None = None,
     non_proportional_changed_sessions: Sequence[date] | None = None,
 ) -> dict[str, Any]:
-    """在既有PG写事务cursor内执行Raw/QFQ价格变化后的下游派生事实与任务进度失效。"""
+    """在既有PG写事务cursor内执行Raw/QFQ价格变化后的下游派生事实与任务进度失效。
+
+    C01 双域分离原则：
+    - preserve_frozen_t0_before 仅在全批严格纯比例（ex_dividend_targeted=True）时用于收窄常规历史失效边界；
+    - 非纯比例或混合批次绝不用 preserve_frozen_t0_before 截断受真实修订/舍入影响的非冻结历史
+      D0/D1/D2/R03/Formal 计算事实；
+    - preserve_frozen_evidence_before 仅保护早于该边界的冻结 T0 出生/成员/篮子原证据，不截断计算结果失效；
+    - 混合批次分别归集严格纯比例股（>= ev_day + 跨界 Forward/基准/M5）与非纯比例股（实际变化日），去重合并。
+    """
     changed_set = {d for d in changed_sessions if type(d) is date and d <= cutoff}
     if not changed_set:
         return {
@@ -56,6 +65,11 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     symbol_list = sorted({str(s).strip().upper() for s in (changed_symbols or ()) if s})
     preserve_cutoff = (
         preserve_frozen_t0_before if type(preserve_frozen_t0_before) is date else None
+    )
+    frozen_evidence_cutoff = (
+        preserve_frozen_evidence_before
+        if type(preserve_frozen_evidence_before) is date
+        else None
     )
 
     pure_events_by_sym: dict[str, tuple[date, ...]] = {}
@@ -79,8 +93,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         if type(d) is date and d <= cutoff
     }
 
-    # E03：严格要求存在纯比例实证分类且整批无非纯比例/无 RAW 变化时才启用收敛模式；
-    # 严禁仅凭 preserve_cutoff + 无 RAW 变化 + symbol_list 盲目豁免历史失效。
+    # C01：严格要求全批均为严格纯比例实证且无非纯比例/无 RAW 变化时才启用收敛模式；
     ex_dividend_targeted = (
         preserve_cutoff is not None
         and not raw_changed_set
@@ -89,12 +102,25 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         and not non_pure_sym_set
         and set(symbol_list).issubset(set(pure_events_by_sym.keys()))
     )
+    # 混合批次：既有严格纯比例股又有非纯比例股，分别归集真实影响域后再去重合并
+    is_mixed_rebase_batch = (
+        not ex_dividend_targeted
+        and not raw_changed_set
+        and bool(pure_events_by_sym)
+        and bool(non_pure_sym_set)
+    )
+    # 常规业务计算截断边界仅在全批严格纯比例时生效；非纯比例/混合批次绝不截断非冻结历史业务失效
+    effective_business_preserve = preserve_cutoff if ex_dividend_targeted else None
+    # 冻结出生/成员/篮子原证据保护边界（纯比例模式取 preserve_cutoff，误差相容模式可取 frozen_evidence_cutoff）
+    effective_frozen_evidence = (
+        preserve_cutoff if ex_dividend_targeted else frozen_evidence_cutoff
+    )
 
     ex_div_from_days: set[date] = set()
+    all_pure_event_days = {
+        ev for evs in pure_events_by_sym.values() for ev in evs if ev <= cutoff
+    }
     if ex_dividend_targeted:
-        all_pure_event_days = {
-            ev for evs in pure_events_by_sym.values() for ev in evs if ev <= cutoff
-        }
         earliest_pure_ev = min(all_pure_event_days)
         effective_preserve = (
             min(preserve_cutoff, earliest_pure_ev)
@@ -104,8 +130,23 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         ex_div_from_days = {
             d for d in changed_set if d >= effective_preserve
         } | all_pure_event_days
+    elif is_mixed_rebase_batch:
+        earliest_pure_ev = min(all_pure_event_days)
+        pure_from_days = {
+            d for d in changed_set if d >= earliest_pure_ev
+        } | all_pure_event_days
+        # 混合批次：非纯比例股用其真实变化日期，严格纯比例股仅用 >= 事件日，绝不把纯比例无关历史卷入
+        changed_set = non_pure_changed_set | pure_from_days
+        if not changed_set:
+            changed_set = pure_from_days
     elif non_pure_changed_set:
-        changed_set = changed_set | non_pure_changed_set
+        changed_set = non_pure_changed_set
+
+    # 混合批次下，对严格早于 earliest_pure_ev 的单股过滤表仅作用于非纯比例股，保护纯比例股无关历史
+    early_non_pure_symbols = (
+        sorted(non_pure_sym_set) if is_mixed_rebase_batch else symbol_list
+    )
+    earliest_pure_ev_opt = min(all_pure_event_days) if all_pure_event_days else None
 
     from stock_a.application.data_jobs import _load_official_sessions
     from stock_a.storage.postgres.data_jobs import (
@@ -253,8 +294,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         profile_sessions = profile_sessions | cs_sessions
 
     d1_scan_min = (
-        max(min_changed, preserve_cutoff)
-        if preserve_cutoff is not None
+        max(min_changed, effective_business_preserve)
+        if effective_business_preserve is not None
         else min_changed
     )
     d1_candidate_days = [d for d in official_sessions if d1_scan_min <= d <= cutoff]
@@ -459,12 +500,14 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             actual_deleted_days=part_days,
         )
 
-    if preserve_cutoff is not None:
-        d0_focus_sessions = {d for d in d0_focus_sessions if d >= preserve_cutoff}
-        d1_sessions = {d for d in d1_sessions if d >= preserve_cutoff}
-        if preserve_cutoff <= cutoff:
-            d0_focus_sessions.add(preserve_cutoff)
-            d1_sessions.add(preserve_cutoff)
+    if effective_business_preserve is not None:
+        d0_focus_sessions = {
+            d for d in d0_focus_sessions if d >= effective_business_preserve
+        }
+        d1_sessions = {d for d in d1_sessions if d >= effective_business_preserve}
+        if effective_business_preserve <= cutoff:
+            d0_focus_sessions.add(effective_business_preserve)
+            d1_sessions.add(effective_business_preserve)
     d0_list = sorted(d0_focus_sessions)
     d1_list = sorted(d1_sessions)
     if d0_list:
@@ -541,6 +584,15 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         d1_obs_deleted = 0
         d1_obs_days: set[date] = set()
         for d1_day in d1_list:
+            d1_syms_for_day = (
+                early_non_pure_symbols
+                if (
+                    is_mixed_rebase_batch
+                    and earliest_pure_ev_opt is not None
+                    and d1_day < earliest_pure_ev_opt
+                )
+                else symbol_list
+            )
             cursor.execute(
                 """DELETE FROM stock.source_d1_material_anchor_day_facts a
                    USING stock.source_d1_structure_day_facts d
@@ -550,7 +602,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                          OR %s::text[] IS NULL
                          OR d.source_symbol = ANY(%s::text[])
                      )""",
-                (d1_day, cs_list, symbol_list or None, symbol_list or None),
+                (d1_day, cs_list, d1_syms_for_day or None, d1_syms_for_day or None),
             )
             if cursor.rowcount:
                 d1_ma_deleted += int(cursor.rowcount)
@@ -563,7 +615,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                          OR %s::text[] IS NULL
                          OR source_symbol = ANY(%s::text[])
                      )""",
-                (d1_day, cs_list, symbol_list or None, symbol_list or None),
+                (d1_day, cs_list, d1_syms_for_day or None, d1_syms_for_day or None),
             )
             if cursor.rowcount:
                 d1_struct_deleted += int(cursor.rowcount)
@@ -576,7 +628,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                          OR %s::text[] IS NULL
                          OR source_symbol = ANY(%s::text[])
                      )""",
-                (d1_day, cs_list, symbol_list or None, symbol_list or None),
+                (d1_day, cs_list, d1_syms_for_day or None, d1_syms_for_day or None),
             )
             if cursor.rowcount:
                 d1_obs_deleted += int(cursor.rowcount)
@@ -608,14 +660,14 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                      SELECT 1 FROM stock.source_d1_anchor_day_observations o
                      WHERE o.anchor_id = a.id
                  )""",
-            (d1_list, preserve_cutoff, preserve_cutoff),
+            (d1_list, effective_frozen_evidence, effective_frozen_evidence),
         )
 
     r04_affected = sorted(set(d0_list) | set(d1_list))
-    if preserve_cutoff is not None:
-        r04_affected = [d for d in r04_affected if d >= preserve_cutoff]
-        if preserve_cutoff <= cutoff:
-            r04_affected = sorted(set(r04_affected) | {preserve_cutoff})
+    if effective_business_preserve is not None:
+        r04_affected = [d for d in r04_affected if d >= effective_business_preserve]
+        if effective_business_preserve <= cutoff:
+            r04_affected = sorted(set(r04_affected) | {effective_business_preserve})
     if r04_affected:
         r04_min_day = min(r04_affected)
         cursor.execute(
@@ -687,11 +739,17 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         cursor.execute(
             """DELETE FROM stock.d2_episodes e
                WHERE e.birth_session >= %s AND e.birth_session <= %s
+                 AND (%s::date IS NULL OR e.birth_session >= %s)
                  AND NOT EXISTS (
                      SELECT 1 FROM stock.d2_episode_day_states s
                      WHERE s.episode_id = e.episode_id
                  )""",
-            (r04_min_day, r04_max_day),
+            (
+                r04_min_day,
+                r04_max_day,
+                effective_frozen_evidence,
+                effective_frozen_evidence,
+            ),
         )
 
     if d0_list:
@@ -717,8 +775,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                SELECT id, target_session FROM seed_enrollments""",
             (
                 d0_list,
-                preserve_cutoff,
-                preserve_cutoff,
+                effective_frozen_evidence,
+                effective_frozen_evidence,
                 cs_list,
                 symbol_list or None,
                 symbol_list or None,
@@ -858,6 +916,10 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                      OR %s::text[] IS NULL
                      OR d.source_symbol = ANY(%s::text[])
                  )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM stock.source_research_enrollments e
+                     WHERE e.d0_fact_id = d.id OR e.adjacent_d0_fact_id = d.id
+                 )
                RETURNING d.target_session""",
             (d0_list, cs_list, symbol_list or None, symbol_list or None),
         )
@@ -976,6 +1038,15 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         prof_days: set[date] = set()
         prof_deleted_total = 0
         for prof_day in prof_list:
+            prof_syms_for_day = (
+                early_non_pure_symbols
+                if (
+                    is_mixed_rebase_batch
+                    and earliest_pure_ev_opt is not None
+                    and prof_day < earliest_pure_ev_opt
+                )
+                else symbol_list
+            )
             cursor.execute(
                 """DELETE FROM stock.source_symbol_price_profiles
                    WHERE target_session = %s
@@ -984,7 +1055,12 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                          OR %s::text[] IS NULL
                          OR source_symbol = ANY(%s::text[])
                      )""",
-                (prof_day, cs_list, symbol_list or None, symbol_list or None),
+                (
+                    prof_day,
+                    cs_list,
+                    prof_syms_for_day or None,
+                    prof_syms_for_day or None,
+                ),
             )
             if cursor.rowcount:
                 prof_days.add(prof_day)
@@ -996,11 +1072,13 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             actual_deleted_days=prof_days,
         )
 
-    # E08：Formal T0 与跨除权日前瞻/共享基准/M5 对照组精准失效
+    # E08 & C01：Formal T0 与跨除权日前瞻/共享基准/M5 对照组精准失效
     downstream_stats_pairs: set[tuple[date, int]] = set()
     if changed_set:
         first_changed_session = (
-            preserve_cutoff if preserve_cutoff is not None else min(changed_set)
+            effective_business_preserve
+            if effective_business_preserve is not None
+            else min(changed_set)
         )
         cursor.execute(
             """SELECT target_session FROM stock.formal_cohort_evaluations
@@ -1027,7 +1105,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         )
         full_t0_seed = (
             {d for d in changed_set if d >= first_changed_session}
-            if preserve_cutoff is not None
+            if effective_business_preserve is not None
             else set(changed_set)
         )
         t0_changed = sorted(full_t0_seed | {row[0] for row in cursor.fetchall()})
@@ -1068,9 +1146,13 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             observation_ids_by_t0.setdefault(t0_session, []).append(int(observation_id))
 
         for t0_session in t0_changed:
+            preserve_birth_only = (
+                effective_frozen_evidence is not None
+                and t0_session < effective_frozen_evidence
+            )
             observation_ids = observation_ids_by_t0.get(t0_session, [])
             if observation_ids:
-                for table, query in (
+                obs_del_tables: list[tuple[str, str]] = [
                     (
                         "stock.formal_structure_first_events",
                         "DELETE FROM stock.formal_structure_first_events WHERE observation_id=ANY(%s::bigint[])",
@@ -1080,14 +1162,19 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         "DELETE FROM stock.formal_m5_control_outcomes WHERE observation_id=ANY(%s::bigint[])",
                     ),
                     (
-                        "stock.formal_m5_matched_controls",
-                        "DELETE FROM stock.formal_m5_matched_controls WHERE observation_id=ANY(%s::bigint[])",
-                    ),
-                    (
                         "stock.formal_forward_target_outcomes",
                         "DELETE FROM stock.formal_forward_target_outcomes WHERE observation_id=ANY(%s::bigint[])",
                     ),
-                ):
+                ]
+                if not preserve_birth_only:
+                    obs_del_tables.insert(
+                        2,
+                        (
+                            "stock.formal_m5_matched_controls",
+                            "DELETE FROM stock.formal_m5_matched_controls WHERE observation_id=ANY(%s::bigint[])",
+                        ),
+                    )
+                for table, query in obs_del_tables:
                     cursor.execute(query, (observation_ids,))
                     _mark(
                         table,
@@ -1142,18 +1229,19 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         deleted_cnt,
                         actual_deleted_days=[prior_t0] if deleted_cnt else [],
                     )
-            cursor.execute(
-                """DELETE FROM stock.formal_research_observations
-                   WHERE t0_session=%s RETURNING t0_session""",
-                (t0_session,),
-            )
-            cursor.fetchall()
-            _mark(
-                "stock.formal_research_observations",
-                [t0_session],
-                cursor.rowcount,
-                actual_deleted_days=[t0_session] if cursor.rowcount else [],
-            )
+            if not preserve_birth_only:
+                cursor.execute(
+                    """DELETE FROM stock.formal_research_observations
+                       WHERE t0_session=%s RETURNING t0_session""",
+                    (t0_session,),
+                )
+                cursor.fetchall()
+                _mark(
+                    "stock.formal_research_observations",
+                    [t0_session],
+                    cursor.rowcount,
+                    actual_deleted_days=[t0_session] if cursor.rowcount else [],
+                )
             cursor.execute(
                 """DELETE FROM stock.formal_forward_benchmarks
                    WHERE t0_session=%s""",
@@ -1165,20 +1253,21 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 cursor.rowcount,
                 actual_deleted_days=[t0_session] if cursor.rowcount else [],
             )
-            cursor.execute(
-                """DELETE FROM stock.formal_forward_benchmark_members
-                   WHERE t0_session=%s""",
-                (t0_session,),
-            )
-            _mark(
-                "stock.formal_forward_benchmark_members",
-                [t0_session],
-                cursor.rowcount,
-                actual_deleted_days=[t0_session] if cursor.rowcount else [],
-            )
+            if not preserve_birth_only:
+                cursor.execute(
+                    """DELETE FROM stock.formal_forward_benchmark_members
+                       WHERE t0_session=%s""",
+                    (t0_session,),
+                )
+                _mark(
+                    "stock.formal_forward_benchmark_members",
+                    [t0_session],
+                    cursor.rowcount,
+                    actual_deleted_days=[t0_session] if cursor.rowcount else [],
+                )
 
-        if ex_dividend_targeted:
-            # E08：按每股真实事件边界构造跨界 (sym, t0_session, horizon) 精确集合，
+        if ex_dividend_targeted or is_mixed_rebase_batch:
+            # E08：按每股真实事件边界构造严格纯比例股跨界 (sym, t0_session, horizon) 精确集合，
             # 批量清理自身目标、M5 对照组及所有包含除权股的共享基准篮子（按 benchmark_kind 精准键），
             # 严禁删冻结成员/冻结观测/未到期 NOT_DUE/严格早于事件日的成熟结果。
             cross_triples: set[tuple[str, date, int]] = set()
@@ -1362,14 +1451,22 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     downstream_stats_pairs.update(
                         (r[0], int(r[1])) for r in ffb_del if type(r[0]) is date
                     )
-        else:
+        if not ex_dividend_targeted:
             horizon_by_t0: dict[date, set[int]] = {}
             t0_for_endpoint_only: dict[date, set[int]] = {}
-            for changed_day in changed_sorted:
+            non_pure_fwd_days = (
+                sorted(non_pure_changed_set)
+                if is_mixed_rebase_batch
+                else changed_sorted
+            )
+            for changed_day in non_pure_fwd_days:
                 endpoint_index = sess_index.get(changed_day)
                 if endpoint_index is None:
                     continue
-                if preserve_cutoff is not None and changed_day < preserve_cutoff:
+                if (
+                    effective_business_preserve is not None
+                    and changed_day < effective_business_preserve
+                ):
                     if changed_day not in t0_changed_set:
                         for h_cand in (1, 3, 5, 10, 20):
                             if endpoint_index + h_cand < len(official_sessions):
@@ -1469,14 +1566,15 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         downstream_stats_pairs.add((t0_session, int(h)))
 
     if symbol_list:
-        if ex_dividend_targeted:
+        fwd_rows: list[Any] = []
+        fwd_existing_pairs: set[tuple[date, int]] = set()
+        if ex_dividend_targeted or is_mixed_rebase_batch:
             ev_pair_syms: list[str] = []
             ev_pair_days: list[date] = []
             for sym_u, evs in sorted(pure_events_by_sym.items()):
                 for ev_d in evs:
                     ev_pair_syms.append(sym_u)
                     ev_pair_days.append(ev_d)
-            fwd_rows: list[Any] = []
             if ev_pair_syms:
                 cursor.execute(
                     """WITH ev_pairs(sym, ev_day) AS (
@@ -1491,49 +1589,56 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                        RETURNING f.target_session, f.horizon""",
                     (ev_pair_syms, ev_pair_days, cutoff),
                 )
-                fwd_rows = list(cursor.fetchall())
-            fwd_existing_pairs: set[tuple[date, int]] = set()
-        else:
-            cursor.execute(
-                """DELETE FROM stock.source_forward_path_facts f
-                   WHERE f.source_symbol = ANY(%s::text[])
-                     AND EXISTS (
-                         SELECT 1
-                         FROM unnest(%s::date[]) AS ch(d)
-                         WHERE f.target_session <= ch.d
-                           AND ch.d <= f.endpoint_session
-                     )
-                   RETURNING f.target_session, f.horizon""",
-                (symbol_list, changed_sorted),
+                fwd_rows.extend(cursor.fetchall())
+        if not ex_dividend_targeted:
+            fwd_non_pure_syms = (
+                sorted(non_pure_sym_set) if is_mixed_rebase_batch else symbol_list
             )
-            fwd_rows = list(cursor.fetchall())
-            fwd_existing_pairs = set()
-            fwd_candidate_t0s: set[date] = set(changed_set)
-            for ch_d in changed_sorted:
-                ch_idx = sess_index.get(ch_d)
-                if ch_idx is None:
-                    continue
-                for off in range(1, 21):
-                    if ch_idx - off >= 0:
-                        fwd_candidate_t0s.add(official_sessions[ch_idx - off])
-            if fwd_candidate_t0s:
+            fwd_non_pure_days = (
+                sorted(non_pure_changed_set)
+                if is_mixed_rebase_batch
+                else changed_sorted
+            )
+            if fwd_non_pure_syms and fwd_non_pure_days:
                 cursor.execute(
-                    """SELECT DISTINCT f.target_session, f.horizon
-                       FROM stock.source_forward_path_facts f
-                       WHERE f.target_session = ANY(%s::date[])
+                    """DELETE FROM stock.source_forward_path_facts f
+                       WHERE f.source_symbol = ANY(%s::text[])
                          AND EXISTS (
                              SELECT 1
                              FROM unnest(%s::date[]) AS ch(d)
                              WHERE f.target_session <= ch.d
                                AND ch.d <= f.endpoint_session
-                         )""",
-                    (sorted(fwd_candidate_t0s), changed_sorted),
+                         )
+                       RETURNING f.target_session, f.horizon""",
+                    (fwd_non_pure_syms, fwd_non_pure_days),
                 )
-                fwd_existing_pairs = {
-                    (row[0], int(row[1]))
-                    for row in cursor.fetchall()
-                    if type(row[0]) is date
-                }
+                fwd_rows.extend(cursor.fetchall())
+                fwd_candidate_t0s: set[date] = set(fwd_non_pure_days)
+                for ch_d in fwd_non_pure_days:
+                    ch_idx = sess_index.get(ch_d)
+                    if ch_idx is None:
+                        continue
+                    for off in range(1, 21):
+                        if ch_idx - off >= 0:
+                            fwd_candidate_t0s.add(official_sessions[ch_idx - off])
+                if fwd_candidate_t0s:
+                    cursor.execute(
+                        """SELECT DISTINCT f.target_session, f.horizon
+                           FROM stock.source_forward_path_facts f
+                           WHERE f.target_session = ANY(%s::date[])
+                             AND EXISTS (
+                                 SELECT 1
+                                 FROM unnest(%s::date[]) AS ch(d)
+                                 WHERE f.target_session <= ch.d
+                                   AND ch.d <= f.endpoint_session
+                             )""",
+                        (sorted(fwd_candidate_t0s), fwd_non_pure_days),
+                    )
+                    fwd_existing_pairs = {
+                        (row[0], int(row[1]))
+                        for row in cursor.fetchall()
+                        if type(row[0]) is date
+                    }
         all_fwd_pairs = {(r[0], int(r[1])) for r in fwd_rows} | fwd_existing_pairs
         if all_fwd_pairs:
             fwd_affected_days = {p[0] for p in all_fwd_pairs}
@@ -1606,7 +1711,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             module_code=r03_mod,
             versions=versions_arg,
             cutoff=cutoff,
-            preserve_frozen_t0_before=preserve_cutoff,
+            preserve_frozen_t0_before=effective_business_preserve,
         )
         if (
             r03_plan["sector_sessions"]
@@ -1621,7 +1726,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     current_job_id=current_job_id,
                     error_code="UPSTREAM_SOURCE_CHANGED",
                     error_message="上游Raw/QFQ价格或捕获发生业务变化，R03后继需重算。",
-                    preserve_frozen_t0_before=preserve_cutoff,
+                    preserve_frozen_t0_before=effective_business_preserve,
                     return_sessions_by_table=True,
                 )
             )

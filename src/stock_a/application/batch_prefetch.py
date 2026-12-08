@@ -14,6 +14,69 @@ from stock_a.storage.postgres.baostock_price_facts import (
 _LOGGER = logging.getLogger(__name__)
 
 
+class VerifiedPrefetchedHistoryMap(dict):
+    """经 read_baostock_price_history_bulk 逐 chunk 核验完整覆盖的 QFQ 预读映射。
+
+    保留独立的 cutoff、sessions、symbols 与逐日 coverage_by_session 覆盖证明，
+    供下游切片投影核验，严禁下游用切片后返回行数自证预期覆盖。
+    """
+
+    __slots__ = ("cutoff", "sessions", "symbols", "coverage_by_session")
+
+    def __init__(
+        self,
+        data: Mapping[str, list[dict[str, Any]]],
+        *,
+        cutoff: date,
+        sessions: frozenset[date],
+        symbols: frozenset[str],
+        coverage_by_session: Mapping[str, Mapping[str, Any]],
+    ) -> None:
+        super().__init__(data)
+        self.cutoff = cutoff
+        self.sessions = sessions
+        self.symbols = symbols
+        self.coverage_by_session = {
+            str(k): dict(v) for k, v in coverage_by_session.items()
+        }
+
+
+def is_verified_prefetch_covering(
+    prefetched_histories: Any,
+    prefetched_history_sessions: frozenset[date] | None,
+    *,
+    symbols: Sequence[str],
+    sessions: Sequence[date],
+    research_cutoff: date,
+) -> bool:
+    """严格核验预读历史是否独立覆盖目标证券、目标会话及相同研究截止日。"""
+    if not isinstance(prefetched_histories, VerifiedPrefetchedHistoryMap):
+        return False
+    if prefetched_histories.cutoff != research_cutoff:
+        return False
+    req_sessions = set(sessions)
+    if (
+        prefetched_history_sessions is not None
+        and not req_sessions.issubset(prefetched_history_sessions)
+    ) or not req_sessions.issubset(prefetched_histories.sessions):
+        return False
+    req_symbols = set(symbols)
+    if not req_symbols.issubset(prefetched_histories.symbols):
+        return False
+    cov_map = prefetched_histories.coverage_by_session
+    for day in req_sessions:
+        cov = cov_map.get(day.isoformat())
+        if not isinstance(cov, Mapping):
+            return False
+        if not bool(cov.get("coverage_complete")):
+            return False
+        exp_cnt = int(cov.get("expected_row_count", 0))
+        comp_cnt = int(cov.get("completed_request_count", 0))
+        if exp_cnt <= 0 or comp_cnt < exp_cnt:
+            return False
+    return True
+
+
 def prefetch_qfq_history_union(
     config: Mapping[str, Any],
     *,
@@ -63,11 +126,12 @@ def prefetch_qfq_history_union(
         return resp["rows_by_symbol"], list(coverage)
 
     merged_rows: dict[str, list[dict[str, Any]]] = {}
-    coverage_by_session: dict[str, dict[str, int]] = {
+    coverage_by_session: dict[str, dict[str, Any]] = {
         key: {
             "row_count": 0,
             "expected_row_count": 0,
             "completed_request_count": 0,
+            "coverage_complete": True,
         }
         for key in session_keys
     }
@@ -90,14 +154,26 @@ def prefetch_qfq_history_union(
                 acc["completed_request_count"] += int(
                     item.get("completed_request_count", 0)
                 )
+                if item.get("coverage_status") != "COMPLETE":
+                    acc["coverage_complete"] = False
     except Exception as error:  # noqa: BLE001 - 预读失败时退回原逐日逻辑，不影响正确性
         _LOGGER.warning("%s 多日历史并集预读失败，退回逐日读取: %s", stage_label, error)
         return None
 
+    verified_sessions = frozenset(unique_sessions)
+    verified_symbols = frozenset(unique_symbols)
+    verified_map = VerifiedPrefetchedHistoryMap(
+        merged_rows,
+        cutoff=cutoff,
+        sessions=verified_sessions,
+        symbols=verified_symbols,
+        coverage_by_session=coverage_by_session,
+    )
     return {
-        "rows_by_symbol": merged_rows,
-        "sessions": frozenset(unique_sessions),
-        "symbols": frozenset(unique_symbols),
+        "rows_by_symbol": verified_map,
+        "sessions": verified_sessions,
+        "symbols": verified_symbols,
+        "cutoff": cutoff,
         "coverage_by_session": coverage_by_session,
     }
 
@@ -153,20 +229,28 @@ def try_build_prefetched_forward_history(
     *,
     symbols: Sequence[str],
     max_sessions: Sequence[date],
+    research_cutoff: date | None = None,
 ) -> tuple[dict[str, list[Mapping[str, Any]]], dict[str, dict[str, Any]]] | None:
-    """若预读历史完整覆盖目标证券与前瞻窗口，直接切片并构造 session_versions 汇总。"""
-    if (
-        prefetched_histories is None
-        or prefetched_history_sessions is None
-        or not set(max_sessions).issubset(prefetched_history_sessions)
-        or not all(sym in prefetched_histories for sym in symbols)
+    """若预读历史经独立核验完整覆盖目标证券、前瞻窗口与相同截止日，投影返回切片与真实覆盖元数据。
+
+    C05：严禁拿切片后的返回行数同时充当 expected_row_count 与 completed_request_count 自证覆盖；
+    无法证明独立 bulk 覆盖与 cutoff 一致时返回 None 退回现役严格分页读。
+    """
+    if research_cutoff is None or not is_verified_prefetch_covering(
+        prefetched_histories,
+        prefetched_history_sessions,
+        symbols=symbols,
+        sessions=max_sessions,
+        research_cutoff=research_cutoff,
     ):
         return None
+    assert isinstance(prefetched_histories, VerifiedPrefetchedHistoryMap)
     all_rows_by_symbol = slice_prefetched_history_rows(
         prefetched_histories,
         symbols=symbols,
         sessions=max_sessions,
     )
+    unique_target_sym_count = len(set(symbols))
     per_day_counts: dict[str, int] = {day.isoformat(): 0 for day in max_sessions}
     for sym_rows in all_rows_by_symbol.values():
         for row in sym_rows:
@@ -177,8 +261,8 @@ def try_build_prefetched_forward_history(
         day_iso: {
             "status": "CLOSED",
             "row_count": cnt,
-            "expected_row_count": cnt,
-            "completed_request_count": cnt,
+            "expected_row_count": unique_target_sym_count,
+            "completed_request_count": unique_target_sym_count,
         }
         for day_iso, cnt in per_day_counts.items()
     }
@@ -202,6 +286,7 @@ def load_forward_horizons_qfq_history(
         prefetched_history_sessions,
         symbols=symbols,
         max_sessions=max_sessions,
+        research_cutoff=research_cutoff,
     )
     if prefetched_slice is not None:
         return prefetched_slice

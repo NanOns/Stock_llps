@@ -74,7 +74,10 @@ def run_ex_dividend_rebase_in_source_stage(
     )
     from stock_a.storage.postgres import data_jobs as data_job_pg
 
-    if plan.get("mode") != "MANUAL_DAILY" or not sessions:
+    if (
+        plan.get("mode") != "MANUAL_DAILY"
+        and not bool(plan.get("_pending_exdiv_rebase_only"))
+    ) or not sessions:
         return None, final_px_check, resolved_target_capture, None, None
 
     target_day = sessions[-1]
@@ -113,22 +116,56 @@ def run_ex_dividend_rebase_in_source_stage(
                 "recompute_sessions_by_table": {},
                 "ex_dividend_targeted": False,
             }
-        ev_by_sym = rebase_tx_summary.get("ex_dividend_events_by_symbol") or {}
-        all_ev_days = [
+        pure_events = rebase_tx_summary.get("pure_proportional_events_by_symbol") or {}
+        rounding_syms = {
+            str(s).strip().upper()
+            for s in (rebase_tx_summary.get("rounding_compatible_symbols") or ())
+            if s
+        }
+        rounding_events = (
+            rebase_tx_summary.get("rounding_compatible_events_by_symbol") or {}
+        )
+        non_pure_syms = tuple(rebase_tx_summary.get("non_proportional_symbols") or ())
+        actual_changed_by_sym = (
+            rebase_tx_summary.get("actual_changed_dates_by_symbol") or {}
+        )
+        aff_by_sym = rebase_tx_summary.get("affected_sessions_by_symbol") or {}
+
+        # C01：区分严格纯比例、误差区间相容与真实非比例修订；
+        # 绝不将全批最早除权日传给非比例修订用于截断非冻结历史失效
+        all_strict_pure = bool(pure_events) and not non_pure_syms
+        pure_ev_days = [
             d
-            for evs in ev_by_sym.values()
+            for evs in pure_events.values()
             for d in (evs or ())
             if type(d) is date and d <= cutoff
         ]
-        preserve_before = min(all_ev_days) if all_ev_days else target_day
-        pure_events = rebase_tx_summary.get("pure_proportional_events_by_symbol") or {}
-        non_pure_syms = tuple(rebase_tx_summary.get("non_proportional_symbols") or ())
-        aff_by_sym = rebase_tx_summary.get("affected_sessions_by_symbol") or {}
+        preserve_t0_before = (
+            (min(pure_ev_days) if pure_ev_days else target_day)
+            if all_strict_pure
+            else None
+        )
+        # 若全部非严格股均为误差区间相容（无真实非比例修订/缺证），仅保护早于事件日的冻结出生原证据
+        all_non_strict_are_rounding = bool(non_pure_syms) and all(
+            str(s).strip().upper() in rounding_syms for s in non_pure_syms
+        )
+        rounding_ev_days = [
+            d
+            for evs in rounding_events.values()
+            for d in (evs or ())
+            if type(d) is date and d <= cutoff
+        ]
+        preserve_frozen_evidence_before = (
+            min(pure_ev_days + rounding_ev_days)
+            if (all_non_strict_are_rounding and (pure_ev_days or rounding_ev_days))
+            else None
+        )
+        # 非纯比例股按实际变化日期集合失效（不用全批写入日期并集）
         non_pure_changed = sorted(
             {
                 d
                 for s in non_pure_syms
-                for d in (aff_by_sym.get(s) or ())
+                for d in (actual_changed_by_sym.get(s) or aff_by_sym.get(s) or ())
                 if type(d) is date and d <= cutoff
             }
         )
@@ -139,7 +176,8 @@ def run_ex_dividend_rebase_in_source_stage(
             changed_symbols=rebased_syms,
             cutoff=cutoff,
             current_job_id=job_id,
-            preserve_frozen_t0_before=preserve_before,
+            preserve_frozen_t0_before=preserve_t0_before,
+            preserve_frozen_evidence_before=preserve_frozen_evidence_before,
             pure_proportional_ex_div_events_by_symbol=pure_events,
             non_proportional_symbols=non_pure_syms,
             non_proportional_changed_sessions=non_pure_changed or None,
@@ -213,6 +251,122 @@ def run_ex_dividend_rebase_in_source_stage(
     return ex_div_backfill, final_px_check, resolved_target_capture, None, None
 
 
+def execute_pending_exdiv_rebase_on_complete_prices(
+    *,
+    config: Mapping[str, Any],
+    job_id: UUID,
+    plan: dict[str, Any],
+    scan_sessions: Sequence[date],
+    official_sessions: Sequence[date],
+    cutoff: date,
+    px_check: dict[str, Any],
+    progress_callback: Any | None = None,
+) -> dict[str, Any]:
+    """C02：双坐标价格目录已完整但存在或可能存在未对齐除权股时，先执行换基核验/定向重试再返回。
+
+    无未对齐股时直接返回 ALREADY_COMPLETE（零外采当天 RAW/QFQ）；
+    有未对齐股时仅定向重试未对齐股票，按同事务失效与五态结果分流返回 COMPLETED 或 INCOMPLETE。
+    """
+    target_cap = px_check.get("target_capture_id")
+    if isinstance(plan, dict) and target_cap is not None:
+        plan["_paired_source_capture_id"] = target_cap
+
+    effective_sessions = tuple(
+        sorted({d for d in scan_sessions if type(d) is date and d <= cutoff})
+    )
+    should_check_exdiv = (
+        plan.get("mode") == "MANUAL_DAILY"
+        or bool(plan.get("_pending_exdiv_rebase_only"))
+    ) and bool(effective_sessions)
+    if not should_check_exdiv:
+        return {
+            "status": "ALREADY_COMPLETE",
+            "skipped_no_change": True,
+            "source_capture_id": target_cap,
+            "price_window_state": px_check,
+        }
+
+    (
+        ex_div_backfill,
+        updated_px_check,
+        updated_cap,
+        ex_div_failure_code,
+        ex_div_failure_detail,
+    ) = run_ex_dividend_rebase_in_source_stage(
+        config=config,
+        job_id=job_id,
+        plan=plan,
+        sessions=effective_sessions,
+        official_sessions=official_sessions,
+        cutoff=cutoff,
+        batch_results=(),
+        final_px_check=dict(px_check),
+        resolved_target_capture=target_cap,
+    )
+    if isinstance(plan, dict):
+        if updated_cap is not None:
+            plan["_paired_source_capture_id"] = updated_cap
+        if ex_div_backfill is not None:
+            plan["_ex_dividend_qfq_backfill"] = ex_div_backfill
+    if ex_div_failure_code is not None:
+        return {
+            "status": "INCOMPLETE",
+            "source_capture_id": updated_cap,
+            "price_window_state": updated_px_check,
+            "ex_dividend_qfq_backfill": ex_div_backfill,
+            "reason_code": ex_div_failure_code,
+            "reason_detail": ex_div_failure_detail,
+        }
+    rebased_done = bool(ex_div_backfill and ex_div_backfill.get("symbols"))
+    pending_units = [
+        u
+        for u in plan.get("stage_units", ())
+        if u.get("stage_code") == "SOURCE_BAOSTOCK_PRICES"
+        and u.get("status") == "NOT_STARTED"
+    ]
+    if pending_units:
+        ep_by_sess = updated_px_check.get("endpoint_capture_ids_by_session", {})
+        row_cnt_by_sess = updated_px_check.get("session_row_count_by_day", {})
+        final_st = "COMPLETED" if rebased_done else "ALREADY_COMPLETE"
+        for unit in pending_units:
+            sess = unit.get("target_session")
+            sess_iso = sess.isoformat() if isinstance(sess, date) else str(sess or "")
+            unit["status"] = final_st
+            if progress_callback is not None and isinstance(sess, date):
+                cnt = int(row_cnt_by_sess.get(sess_iso) or 0)
+                cap_id = ep_by_sess.get(sess_iso) or updated_cap
+                progress_callback(
+                    stage_code="SOURCE_BAOSTOCK_PRICES",
+                    target_session=sess,
+                    business_table=str(
+                        unit.get("business_table") or "stock.source_raw_daily"
+                    ),
+                    status=final_st,
+                    expected_rows=cnt,
+                    verified_rows=cnt,
+                    updated_rows=int(ex_div_backfill.get("updated_rows") or 0)
+                    if rebased_done
+                    else 0,
+                    quality_status="COMPLETE",
+                    source_capture_id=int(cap_id) if cap_id is not None else None,
+                )
+    if rebased_done:
+        return {
+            "status": "COMPLETED",
+            "skipped_no_change": False,
+            "source_capture_id": updated_cap,
+            "price_window_state": updated_px_check,
+            "ex_dividend_qfq_backfill": ex_div_backfill,
+        }
+    return {
+        "status": "ALREADY_COMPLETE",
+        "skipped_no_change": True,
+        "source_capture_id": updated_cap,
+        "price_window_state": updated_px_check,
+        "ex_dividend_qfq_backfill": ex_div_backfill,
+    }
+
+
 def register_ex_dividend_dynamic_recompute_units(
     *,
     config: Mapping[str, Any],
@@ -223,9 +377,10 @@ def register_ex_dividend_dynamic_recompute_units(
 ) -> None:
     """将除权换基同事务已产出的失效报告动态登记到 plan 与 PG 进度表（独立于来源阶段）。
 
-    若调用方跳过同事务回调（兼容旧测试路径），仍按实证分类参数执行派生失效。
+    C02：严禁在事务外作为正常旁路再次执行非原子派生失效；缺失同事务报告时显式抛错阻断。
     """
     from stock_a.application.data_jobs import (
+        DataJobError,
         _R03_TABLE_BY_MODULE,
         _apply_dynamic_historical_r03_snapshot_bindings,
         _apply_dynamic_recompute_units_to_plan,
@@ -238,31 +393,11 @@ def register_ex_dividend_dynamic_recompute_units(
     if not isinstance(ex_div_info, Mapping) or not ex_div_info.get("symbols"):
         return
 
-    rebased_symbols = tuple(str(s) for s in ex_div_info.get("symbols", ()) if s)
     affected_dates = [
         date.fromisoformat(s)
         for s in (ex_div_info.get("affected_sessions") or ())
         if isinstance(s, str)
     ]
-    ex_div_day_map = ex_div_info.get("ex_dividend_sessions_by_symbol")
-    ex_div_days = [
-        date.fromisoformat(v)
-        for v in (
-            ex_div_day_map.values() if isinstance(ex_div_day_map, Mapping) else ()
-        )
-        if isinstance(v, str)
-    ]
-    preserve_before = (
-        min(ex_div_days)
-        if ex_div_days
-        else (
-            date.fromisoformat(str(ex_div_info["target_session"]))
-            if ex_div_info.get("target_session")
-            else None
-        )
-    )
-    if preserve_before is not None:
-        plan["_ex_dividend_preserve_frozen_t0_before"] = preserve_before.isoformat()
     if not affected_dates:
         return
 
@@ -280,32 +415,10 @@ def register_ex_dividend_dynamic_recompute_units(
 
     ex_inv_report = ex_div_info.get("in_tx_invalidation_report")
     if not isinstance(ex_inv_report, Mapping):
-        # 兼容未启用同事务回调的旧路径：仍严格传入纯比例实证分类参数
-        raw_pure_evs = ex_div_info.get("pure_proportional_events_by_symbol") or {}
-        pure_evs_parsed = {
-            str(sym).upper(): tuple(
-                date.fromisoformat(d_s)
-                for d_s in (d_list or ())
-                if isinstance(d_s, str)
-            )
-            for sym, d_list in raw_pure_evs.items()
-            if isinstance(raw_pure_evs, Mapping)
-        }
-        non_pure_syms = tuple(
-            str(s).upper()
-            for s in (ex_div_info.get("non_proportional_symbols") or ())
-            if s
-        )
-        ex_inv_report = data_job_pg.invalidate_derived_for_raw_price_changes(
-            config,
-            changed_sessions=affected_dates,
-            raw_changed_sessions=(),
-            changed_symbols=rebased_symbols,
-            cutoff=cutoff_d_ex,
-            current_job_id=job_id,
-            preserve_frozen_t0_before=preserve_before,
-            pure_proportional_ex_div_events_by_symbol=pure_evs_parsed or None,
-            non_proportional_symbols=non_pure_syms or None,
+        raise DataJobError(
+            "EX_DIVIDEND_IN_TX_INVALIDATION_MISSING",
+            "除权换基缺少同事务派生失效报告，拒绝走事务外非原子补失效旁路。",
+            status=409,
         )
 
     plan["_ex_dividend_invalidation_report"] = ex_inv_report
@@ -368,12 +481,16 @@ def find_raw_price_limit_gap_sessions(
     config: Mapping[str, Any],
     *,
     session_isos: Sequence[str] | set[str],
+    research_cutoff: date | None = None,
 ) -> tuple[set[str], set[str]]:
-    """独立核验给定日期集上是否存在真实 RAW3 证券总体 vs 限价/连板事实表键集缺口（E09）。
+    """批量独立核验给定日期集上的权威 RAW3 证券总体 vs 限价/连板事实表键集同构性（E09 & C04）。
 
-    纯 QFQ 缺口或纯比例换基绝不视为 RAW 缺口；仅当当日合法 RAW3 总体键集合与
-    stock.source_price_limit_day_facts / stock.source_limit_up_streak_day_facts
-    存在真实集合差异（如新增历史合法股 302132）时返回受影响日期。
+    - 严禁仅凭 raw_source_capture_id IS NOT NULL 自证合法总体；
+    - 联合核验 source_captures（provider='BAOSTOCK', range_end_session<=cutoff）、
+      source_capture_requests（adjustment_flag='3', COMPLETED/NO_DATA）及逐日权威名录
+      source_baostock_session_directory（主板/创业板/科创板/北交所，排除上市前/退市后）；
+    - 缺合法名录或权威总体存在缺失 RAW3 时，均标记为缺口，绝不假报完成；
+    - 纯 QFQ 缺口或纯比例换基不触发 RAW 缺口，真正新增历史股仍精准触发补缺。
     """
     from stock_a.storage.postgres import source_raw
 
@@ -382,6 +499,7 @@ def find_raw_price_limit_gap_sessions(
     )
     if not target_dates:
         return set(), set()
+    eff_cutoff = research_cutoff if type(research_cutoff) is date else max(target_dates)
 
     pl_gap_days: set[str] = set()
     streak_gap_days: set[str] = set()
@@ -392,10 +510,62 @@ def find_raw_price_limit_gap_sessions(
     ):
         cursor.execute(
             """WITH raw_u AS MATERIALIZED (
-                   SELECT session_date, source_symbol
-                   FROM stock.source_raw_daily
-                   WHERE session_date = ANY(%s::date[])
-                     AND raw_source_capture_id IS NOT NULL
+                   SELECT d.session_date, d.source_symbol
+                   FROM stock.source_raw_daily d
+                   JOIN stock.source_captures c
+                     ON c.capture_id = d.raw_source_capture_id
+                   JOIN stock.source_capture_requests req
+                     ON req.capture_id = d.raw_source_capture_id
+                    AND req.source_code = d.source_code
+                    AND req.adjustment_flag = '3'
+                   WHERE d.session_date = ANY(%s::date[])
+                     AND d.raw_source_capture_id IS NOT NULL
+                     AND c.provider = 'BAOSTOCK'
+                     AND c.range_end_session <= %s
+                     AND req.request_status IN ('COMPLETED', 'NO_DATA')
+                     AND (
+                         req.request_status = 'NO_DATA'
+                         OR req.completed_through_session >= req.range_end_session
+                     )
+               ),
+               latest_dir_cap AS (
+                   SELECT d.session_date, max(d.source_capture_id) AS cap_id
+                   FROM stock.source_baostock_session_directory d
+                   JOIN stock.source_captures c ON c.capture_id = d.source_capture_id
+                   WHERE d.session_date = ANY(%s::date[])
+                     AND c.provider = 'BAOSTOCK'
+                     AND c.range_end_session <= %s
+                   GROUP BY d.session_date
+               ),
+               basic_life AS (
+                   SELECT DISTINCT ON (b.source_symbol)
+                          b.source_symbol, b.ipo_date, b.out_date
+                   FROM stock.source_baostock_stock_basic b
+                   JOIN stock.source_captures bc ON bc.capture_id = b.source_capture_id
+                   WHERE bc.range_end_session <= %s
+                     AND b.field_quality <> 'CONFLICT_QUARANTINED'
+                   ORDER BY b.source_symbol, b.source_capture_id DESC
+               ),
+               dir_u AS MATERIALIZED (
+                   SELECT d.session_date, d.source_symbol
+                   FROM stock.source_baostock_session_directory d
+                   JOIN latest_dir_cap lc
+                     ON lc.session_date = d.session_date
+                    AND lc.cap_id = d.source_capture_id
+                   LEFT JOIN basic_life bl ON bl.source_symbol = d.source_symbol
+                   WHERE d.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD', 'BEIJING_BOARD')
+                     AND (bl.ipo_date IS NULL OR d.session_date >= bl.ipo_date)
+                     AND (bl.out_date IS NULL OR d.session_date < bl.out_date)
+               ),
+               dir_chk AS (
+                   SELECT du.session_date,
+                          count(*)::bigint AS dir_cnt,
+                          count(*) FILTER (WHERE r.source_symbol IS NULL)::bigint AS dir_missing_raw_cnt
+                   FROM dir_u du
+                   LEFT JOIN raw_u r
+                     ON r.session_date = du.session_date
+                    AND r.source_symbol = du.source_symbol
+                   GROUP BY du.session_date
                ),
                raw_cnt AS (
                    SELECT session_date, count(*)::bigint AS exp_cnt
@@ -426,23 +596,44 @@ def find_raw_price_limit_gap_sessions(
                )
                SELECT rc.session_date,
                       rc.exp_cnt,
+                      COALESCE(dc.dir_cnt, 0)::bigint,
+                      COALESCE(dc.dir_missing_raw_cnt, 0)::bigint,
                       COALESCE(pl.tot_cnt, 0)::bigint,
                       COALESCE(pl.match_cnt, 0)::bigint,
                       COALESCE(st.tot_cnt, 0)::bigint,
                       COALESCE(st.match_cnt, 0)::bigint
                FROM raw_cnt rc
+               LEFT JOIN dir_chk dc ON dc.session_date = rc.session_date
                LEFT JOIN pl_agg pl ON pl.session_date = rc.session_date
                LEFT JOIN st_agg st ON st.session_date = rc.session_date""",
-            (target_dates, target_dates, target_dates),
+            (
+                target_dates,
+                eff_cutoff,
+                target_dates,
+                eff_cutoff,
+                eff_cutoff,
+                target_dates,
+                target_dates,
+            ),
         )
         seen_dates: set[date] = set()
-        for sess_d, exp_c, pl_tot, pl_m, st_tot, st_m in cursor.fetchall():
+        for (
+            sess_d,
+            exp_c,
+            dir_c,
+            dir_miss_c,
+            pl_tot,
+            pl_m,
+            st_tot,
+            st_m,
+        ) in cursor.fetchall():
             seen_dates.add(sess_d)
             d_iso = sess_d.isoformat()
             exp_i = int(exp_c or 0)
-            if exp_i <= 0 or int(pl_tot) != exp_i or int(pl_m) != exp_i:
+            dir_ok = int(dir_c or 0) > 0 and int(dir_miss_c or 0) == 0
+            if not dir_ok or exp_i <= 0 or int(pl_tot) != exp_i or int(pl_m) != exp_i:
                 pl_gap_days.add(d_iso)
-            if exp_i <= 0 or int(st_tot) != exp_i or int(st_m) != exp_i:
+            if not dir_ok or exp_i <= 0 or int(st_tot) != exp_i or int(st_m) != exp_i:
                 streak_gap_days.add(d_iso)
         for d in target_dates:
             if d not in seen_dates:
@@ -519,6 +710,7 @@ def mark_completed_history_units_no_change(
                 in {
                     "stock.source_d1_structure_day_facts",
                     "stock.source_d1_material_anchor_day_facts",
+                    "stock.source_d1_anchor_day_observations",
                 }
                 else "D0"
             )
@@ -530,6 +722,212 @@ def mark_completed_history_units_no_change(
             continue
         if module_completed_fn(state_key, target_sess):
             unit["status"] = "NO_CHANGE"
+
+
+_DYNAMIC_RECOMPUTE_TABLE_TO_STAGE_MOD: dict[str, tuple[str, str, str]] = {
+    "stock.source_price_limit_day_facts": ("PRICE_LIMITS", "PRICE_LIMITS", "BASE"),
+    "stock.source_limit_up_streak_day_facts": (
+        "LIMIT_UP_LADDER",
+        "LIMIT_UP_LADDER",
+        "BASE",
+    ),
+    "stock.source_symbol_price_profiles": ("CORE_PROFILE", "CORE_PROFILE", "BASE"),
+    "stock.source_cross_section_day_facts": ("CROSS_SECTION", "CROSS_SECTION", "BASE"),
+    "stock.source_cross_section_endpoints": ("CROSS_SECTION", "CROSS_SECTION", "BASE"),
+    "stock.source_market_breadth_days": ("MARKET_BREADTH", "MARKET_BREADTH", "BASE"),
+    "stock.source_market_breadth_symbols": ("MARKET_BREADTH", "MARKET_BREADTH", "BASE"),
+    "stock.source_market_breadth_change_days": (
+        "MARKET_BREADTH",
+        "MARKET_BREADTH",
+        "BASE",
+    ),
+    "stock.r03_formal_market_breadth_facts": (
+        "MARKET_BREADTH",
+        "MARKET_BREADTH",
+        "BASE",
+    ),
+    "stock.source_market_participation_days": (
+        "MARKET_PARTICIPATION",
+        "MARKET_PARTICIPATION",
+        "BASE",
+    ),
+    "stock.source_market_participation_unknown_reasons": (
+        "MARKET_PARTICIPATION",
+        "MARKET_PARTICIPATION",
+        "BASE",
+    ),
+    "stock.source_market_environment_day_facts": (
+        "MARKET_INDICES_ENV",
+        "MARKET_INDICES_ENV",
+        "BASE",
+    ),
+    "stock.source_d0_scenario_day_facts": ("STATIC_RESEARCH", "D0", "RESEARCH"),
+    "stock.source_pool_seed_day_facts": ("STATIC_RESEARCH", "D0", "RESEARCH"),
+    "stock.source_d0_launch_day_facts": ("D0_D1", "D0", "RESEARCH"),
+    "stock.source_research_enrollments": ("D0_D1", "D0", "RESEARCH"),
+    "stock.source_d1_structure_day_facts": ("D0_D1", "D1", "RESEARCH"),
+    "stock.source_d1_material_anchor_day_facts": ("D0_D1", "D1", "RESEARCH"),
+    "stock.source_d1_anchor_day_observations": ("D0_D1", "D1", "RESEARCH"),
+    "stock.source_d0_formal_admission_day_facts": (
+        "FOCUS_FORMAL",
+        "FOCUS_FORMAL",
+        "RESEARCH",
+    ),
+    "stock.source_rule_evaluations": (
+        "FOCUS_RESEARCH_CONTEXT",
+        "FOCUS_FORMAL",
+        "RESEARCH",
+    ),
+    "stock.source_t0_early_observation_facts": (
+        "FOCUS_RESEARCH_CONTEXT",
+        "FOCUS_FORMAL",
+        "RESEARCH",
+    ),
+    "stock.source_research_observation_segment_days": (
+        "OBSERVATION_SEGMENTS",
+        "OBSERVATION_SEGMENTS",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_native_day_facts": (
+        "R03_SECTOR_NATIVE",
+        "R03_SECTOR_NATIVE",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_rotation_board_day_facts": (
+        "R03_SECTOR_ROTATION",
+        "R03_SECTOR_ROTATION",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_rotation_day_states": (
+        "R03_SECTOR_ROTATION",
+        "R03_SECTOR_ROTATION",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_rotation_basket_members": (
+        "R03_SECTOR_ROTATION",
+        "R03_SECTOR_ROTATION",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_rotation_episodes": (
+        "R03_SECTOR_ROTATION",
+        "R03_SECTOR_ROTATION",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_overlap_clusters": (
+        "R03_SECTOR_OVERLAP",
+        "R03_SECTOR_OVERLAP",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_overlap_board_facts": (
+        "R03_SECTOR_OVERLAP",
+        "R03_SECTOR_OVERLAP",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_overlap_pair_facts": (
+        "R03_SECTOR_OVERLAP",
+        "R03_SECTOR_OVERLAP",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_loo_support_facts": (
+        "R03_SECTOR_LOO",
+        "R03_SECTOR_LOO",
+        "RESEARCH",
+    ),
+    "stock.r03_sector_loo_candidate_facts": (
+        "R03_SECTOR_LOO",
+        "R03_SECTOR_LOO",
+        "RESEARCH",
+    ),
+    "stock.d2_episode_day_states": ("D2_LIFECYCLE", "D2_LIFECYCLE", "RESEARCH"),
+    "stock.d2_primary_episode_day_facts": ("D2_LIFECYCLE", "D2_LIFECYCLE", "RESEARCH"),
+    "stock.stock_risk_day_facts": ("D2_LIFECYCLE", "D2_LIFECYCLE", "RESEARCH"),
+    "stock.stock_priority_day_facts": ("D2_LIFECYCLE", "D2_LIFECYCLE", "RESEARCH"),
+    "stock.stock_radar_day_events": ("D2_LIFECYCLE", "D2_LIFECYCLE", "RESEARCH"),
+    "stock.stock_near_miss_day_facts": ("D2_LIFECYCLE", "D2_LIFECYCLE", "RESEARCH"),
+    "stock.d0_parent_scenario_detail_facts": (
+        "D2_LIFECYCLE",
+        "D2_LIFECYCLE",
+        "RESEARCH",
+    ),
+    "stock.formal_focus_episode_day_facts": (
+        "FORMAL_FOCUS",
+        "FORMAL_FOCUS",
+        "RESEARCH",
+    ),
+    "stock.source_forward_path_facts": ("FORWARD_PATH", "FORWARD_PATH", "RESEARCH"),
+    "stock.source_cohort_group_stats": ("COHORT_STATS", "COHORT_STATS", "RESEARCH"),
+    "stock.source_rps_pulse_t0_change_facts": (
+        "RPS_PULSE_GROUPS",
+        "RPS_PULSE_GROUPS",
+        "RESEARCH",
+    ),
+    "stock.formal_cohort_evaluations": ("FORMAL_COHORT", "FORMAL_COHORT", "RESEARCH"),
+    "stock.formal_cohort_event_subrows": ("FORMAL_COHORT", "FORMAL_COHORT", "RESEARCH"),
+    "stock.formal_research_observations": (
+        "FORMAL_COHORT",
+        "FORMAL_COHORT",
+        "RESEARCH",
+    ),
+    "stock.formal_forward_benchmark_members": (
+        "FORMAL_BENCHMARK_M5",
+        "FORMAL_BENCHMARK_M5",
+        "RESEARCH",
+    ),
+    "stock.formal_forward_target_outcomes": (
+        "FORMAL_BENCHMARK_M5",
+        "FORMAL_BENCHMARK_M5",
+        "RESEARCH",
+    ),
+    "stock.formal_forward_benchmarks": (
+        "FORMAL_BENCHMARK_M5",
+        "FORMAL_BENCHMARK_M5",
+        "RESEARCH",
+    ),
+    "stock.formal_m5_matched_controls": (
+        "FORMAL_BENCHMARK_M5",
+        "FORMAL_BENCHMARK_M5",
+        "RESEARCH",
+    ),
+    "stock.formal_m5_control_outcomes": (
+        "FORMAL_BENCHMARK_M5",
+        "FORMAL_BENCHMARK_M5",
+        "RESEARCH",
+    ),
+    "stock.formal_structure_first_events": (
+        "FORMAL_STRUCTURE_EVENTS",
+        "FORMAL_STRUCTURE_EVENTS",
+        "RESEARCH",
+    ),
+}
+
+
+def detect_pending_exdiv_sessions_for_scope(
+    config: Mapping[str, Any],
+    *,
+    sessions: Sequence[date],
+) -> tuple[list[str], list[str]]:
+    """C02：有界检测已存双坐标价格会话中尚未换基对齐的除权断口日期与股票列表（只读，不扫无关200日）。"""
+    from stock_a.application.baostock_exdiv_rebase import (
+        detect_ex_dividend_events_for_sessions,
+    )
+
+    ordered = sorted({d for d in sessions if type(d) is date})
+    if not ordered:
+        return [], []
+    events_by_sym = detect_ex_dividend_events_for_sessions(
+        config, target_sessions=ordered
+    )
+    if not events_by_sym:
+        return [], []
+    pending_days = sorted(
+        {
+            d.isoformat()
+            for evs in events_by_sym.values()
+            for d in evs
+            if type(d) is date
+        }
+    )
+    return pending_days, sorted(events_by_sym.keys())
 
 
 def apply_dynamic_historical_r03_snapshot_bindings_impl(
