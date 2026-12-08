@@ -528,6 +528,8 @@ def persist_source_forward_horizons_from_saved(
     horizons: Sequence[int],
     history_session_count: int | None = None,
     profile_revision: str | None = None,
+    prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    prefetched_history_sessions: frozenset[date] | None = None,
 ) -> dict[str, Any]:
     """同日多期限Forward路径共享单次QFQ历史读取，逐期限保持原有写入与独立读回契约。"""
     valid_horizons = tuple(sorted({int(h) for h in horizons}))
@@ -625,75 +627,18 @@ def persist_source_forward_horizons_from_saved(
     max_sessions = tuple(
         cutoff_calendar_sessions[target_index : target_index + max_horizon + 1]
     )
-    all_rows_by_symbol: dict[str, list[Mapping[str, Any]]] = {
-        symbol: [] for symbol in symbols
-    }
-    all_session_versions: dict[str, dict[str, Any]] = {
-        day.isoformat(): {
-            "status": "CLOSED",
-            "row_count": 0,
-            "expected_row_count": 0,
-            "completed_request_count": 0,
-        }
-        for day in max_sessions
-    }
-    batch_size = max(100, min(500, 4800 // max(1, len(max_sessions))))
-    for start in range(0, len(symbols), batch_size):
-        symbol_batch = symbols[start : start + batch_size]
-        offset = 0
-        total = None
-        batch_row_count = 0
-        batch_coverage = None
-        while True:
-            page = read_baostock_price_history_batch(
-                config,
-                source_symbols=symbol_batch,
-                sessions=max_sessions,
-                source_capture_id=None,
-                price_coordinate="FORWARD_ADJUSTED",
-                cutoff=research_cutoff,
-                offset=offset,
-                limit=5000,
-                include_coverage=(offset == 0),
-            )
-            if page.get("price_coordinate") != "FORWARD_ADJUSTED":
-                raise SourceResearchDayError(
-                    "T1_FORWARD_QFQ_IDENTITY_INVALID",
-                    "T0/T+1历史Reader没有返回所需QFQ价格坐标。",
-                )
-            page_info = page["page"]
-            if total is None:
-                total = int(page_info["total"])
-                batch_coverage = page.get("coverage", ())
-            elif int(page_info["total"]) != total:
-                raise SourceResearchDayError(
-                    "T1_FORWARD_QFQ_DENOMINATOR_CHANGED",
-                    "T0/T+1 QFQ历史分页期间分母发生变化。",
-                )
-            for row in page.get("rows", ()):
-                all_rows_by_symbol[row["source_symbol"]].append(row)
-                batch_row_count += 1
-            next_offset = page_info.get("next_offset")
-            if next_offset is None:
-                break
-            offset = int(next_offset)
-        if total is None or batch_row_count != total:
-            raise SourceResearchDayError(
-                "T1_FORWARD_QFQ_HISTORY_INCOMPLETE",
-                "T0/T+1 QFQ历史分页没有闭合到行数分母。",
-            )
-        if any(
-            item.get("coverage_status") != "COMPLETE" for item in batch_coverage or ()
-        ):
-            raise SourceResearchDayError(
-                "T1_FORWARD_QFQ_HISTORY_INCOMPLETE",
-                "T0/T+1 QFQ历史请求或行覆盖未闭合。",
-            )
-        for item in batch_coverage or ():
-            version = all_session_versions[item["session_date"]]
-            version["row_count"] += int(item["row_count"])
-            version["expected_row_count"] += int(item["expected_symbol_count"])
-            version["completed_request_count"] += int(item["completed_request_count"])
+    from stock_a.application.batch_prefetch import load_forward_horizons_qfq_history
+
+    all_rows_by_symbol, all_session_versions = load_forward_horizons_qfq_history(
+        config,
+        symbols=symbols,
+        max_sessions=max_sessions,
+        research_cutoff=research_cutoff,
+        prefetched_histories=prefetched_histories,
+        prefetched_history_sessions=prefetched_history_sessions,
+        read_batch_fn=read_baostock_price_history_batch,
+        error_cls=SourceResearchDayError,
+    )
 
     total_inserted = 0
     total_expected = 0

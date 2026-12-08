@@ -350,6 +350,61 @@ def _negated_bool_gate(
     return FieldValue(not value)
 
 
+_FORMAL_ADMISSION_HISTORY_KEYS = frozenset(
+    (
+        "source_code",
+        "source_symbol",
+        "session_date",
+        "source_capture_id",
+        "raw_source_capture_id",
+        "qfq_source_capture_id",
+        "qfq_basis_comparable",
+        "qfq_comparable",
+        "qfq_basis_id",
+        "qfq_coordinate_basis",
+        "qfq_price_basis",
+        "price_coordinate",
+        "qfq_price_coordinate",
+        "qfq_response_session_date",
+        "qfq_response_source_code",
+        "qfq_adjustflag",
+        "qfq_response_fields",
+        "bar_status",
+        "bar_reason",
+        "qfq_bar_status",
+        "qfq_bar_reason",
+        "qfq_price_quality",
+        "qfq_price_reason",
+        "qfq_open_quality",
+        "qfq_high_quality",
+        "qfq_low_quality",
+        "qfq_close_quality",
+        "qfq_tradestatus_value",
+        "qfq_tradestatus_quality",
+        "qfq_tradestatus_reason",
+        "qfq_open",
+        "qfq_high",
+        "qfq_low",
+        "qfq_close",
+        "raw_response_session_date",
+        "raw_response_source_code",
+        "raw_adjustflag",
+        "raw_response_fields",
+        "raw_amount",
+        "raw_amount_quality",
+        "raw_amount_reason",
+        "amount_quality",
+        "amount_unit_status",
+        "unit_contract_version",
+        "amount_input_unit",
+        "amount_to_cny",
+        "raw_tradestatus_value",
+        "raw_tradestatus_quality",
+        "raw_tradestatus_reason",
+    )
+)
+
+
 def _raw_history_for_candidates(
     *,
     config,
@@ -405,58 +460,7 @@ def _raw_history_for_candidates(
                         "正式准入QFQ历史会话重复。",
                     )
                 history[row["session_date"]] = {
-                    key: row.get(key)
-                    for key in (
-                        "source_code",
-                        "source_symbol",
-                        "session_date",
-                        "source_capture_id",
-                        "raw_source_capture_id",
-                        "qfq_source_capture_id",
-                        "qfq_basis_comparable",
-                        "qfq_comparable",
-                        "qfq_basis_id",
-                        "qfq_coordinate_basis",
-                        "qfq_price_basis",
-                        "price_coordinate",
-                        "qfq_price_coordinate",
-                        "qfq_response_session_date",
-                        "qfq_response_source_code",
-                        "qfq_adjustflag",
-                        "qfq_response_fields",
-                        "bar_status",
-                        "bar_reason",
-                        "qfq_bar_status",
-                        "qfq_bar_reason",
-                        "qfq_price_quality",
-                        "qfq_price_reason",
-                        "qfq_open_quality",
-                        "qfq_high_quality",
-                        "qfq_low_quality",
-                        "qfq_close_quality",
-                        "qfq_tradestatus_value",
-                        "qfq_tradestatus_quality",
-                        "qfq_tradestatus_reason",
-                        "qfq_open",
-                        "qfq_high",
-                        "qfq_low",
-                        "qfq_close",
-                        "raw_response_session_date",
-                        "raw_response_source_code",
-                        "raw_adjustflag",
-                        "raw_response_fields",
-                        "raw_amount",
-                        "raw_amount_quality",
-                        "raw_amount_reason",
-                        "amount_quality",
-                        "amount_unit_status",
-                        "unit_contract_version",
-                        "amount_input_unit",
-                        "amount_to_cny",
-                        "raw_tradestatus_value",
-                        "raw_tradestatus_quality",
-                        "raw_tradestatus_reason",
-                    )
+                    key: row.get(key) for key in _FORMAL_ADMISSION_HISTORY_KEYS
                 }
                 batch_rows += 1
             next_offset = page.get("next_offset")
@@ -715,6 +719,8 @@ def run_source_formal_admission_from_saved(
     support_anchor_id: str | None = None,
     support_lower: FieldValue | None = None,
     support_valid: FieldValue | None = None,
+    prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    prefetched_history_sessions: frozenset[date] | None = None,
 ) -> dict[str, Any]:
     """处理一个目标日；只消费该日已闭合Raw、D0、Core和Profile事实。"""
     if (
@@ -899,8 +905,26 @@ def run_source_formal_admission_from_saved(
         ):
             history_candidates.append(sym)
     history_candidates.sort()
-    histories = (
-        _raw_history_for_candidates(
+    if not history_candidates:
+        histories: dict[str, dict[date, dict[str, Any]]] = {}
+    elif (
+        prefetched_histories is not None
+        and prefetched_history_sessions is not None
+        and set(sessions).issubset(prefetched_history_sessions)
+        and all(sym in prefetched_histories for sym in history_candidates)
+    ):
+        from stock_a.application.batch_prefetch import (
+            slice_prefetched_history_by_session_map,
+        )
+
+        histories = slice_prefetched_history_by_session_map(
+            prefetched_histories,
+            symbols=history_candidates,
+            sessions=sessions,
+            allowed_keys=_FORMAL_ADMISSION_HISTORY_KEYS,
+        )
+    else:
+        histories = _raw_history_for_candidates(
             config=config,
             target_session=target_session,
             research_cutoff=research_cutoff,
@@ -908,9 +932,6 @@ def run_source_formal_admission_from_saved(
             candidates=history_candidates,
             sessions=sessions,
         )
-        if history_candidates
-        else {}
-    )
 
     window_ok = (
         d0["history_session_count"] == expected_history_session_count
@@ -1258,6 +1279,8 @@ def run_source_formal_admission_range_from_saved(
     profile_revisions_by_session: Mapping[str, str] | None = None,
     scenario: str | None = None,
     scenarios: Sequence[str] | None = None,
+    prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    prefetched_history_sessions: frozenset[date] | None = None,
 ) -> dict[str, Any]:
     """生产指定范围内PG已经完成的正式D0场景分区(默认覆盖LAUNCH_CONFIRM与RECOVERY_TURN)。"""
     valid_scenarios = ("LAUNCH_CONFIRM", "RECOVERY_TURN")
@@ -1309,6 +1332,8 @@ def run_source_formal_admission_range_from_saved(
                     ),
                     persist=True,
                     scenario=sc,
+                    prefetched_histories=prefetched_histories,
+                    prefetched_history_sessions=prefetched_history_sessions,
                 )
             )
     if not reports:

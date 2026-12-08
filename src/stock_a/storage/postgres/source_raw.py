@@ -179,6 +179,9 @@ def readonly_request_connection() -> Iterator[None]:
                 pass
 
 
+from stock_a.storage.postgres.pg_connect import connect_with_retry
+
+
 @contextmanager
 def _transaction(
     config: Mapping[str, Any], *, write: bool, statement_timeout_ms: int = 10000
@@ -229,6 +232,7 @@ def _transaction(
                 failure_code = (
                     "PG_TIMEOUT"
                     if sqlstate == "57014"
+                    or type(error).__name__ == "ConnectionTimeout"
                     else "PG_READ_PERMISSION_DENIED"
                     if sqlstate == "42501"
                     else "PG_READ_FAILED"
@@ -266,14 +270,11 @@ def _transaction(
             conn = None
         try:
             if conn is None:
-                parameters = _connection_parameters()
-                parameters.update(
-                    connect_timeout=5,
-                    options=(
-                        f"-c search_path=stock,pg_catalog -c statement_timeout={statement_timeout_ms} -c lock_timeout=1000"
-                    ),
+                conn = connect_with_retry(
+                    psycopg,
+                    base_parameters=_connection_parameters(),
+                    statement_timeout_ms=statement_timeout_ms,
                 )
-                conn = psycopg.connect(**parameters)
                 ro_holder[0] = conn
                 ro_holder[1] = False
             ro_holder[2] = 1
@@ -320,7 +321,7 @@ def _transaction(
             sqlstate = getattr(error, "sqlstate", None)
             failure_code = (
                 "PG_TIMEOUT"
-                if sqlstate == "57014"
+                if sqlstate == "57014" or type(error).__name__ == "ConnectionTimeout"
                 else "PG_READ_PERMISSION_DENIED"
                 if sqlstate == "42501"
                 else "PG_READ_FAILED"
@@ -364,15 +365,12 @@ def _transaction(
         finally:
             ro_holder[2] = 0
             ro_holder[3] = None
-    parameters = _connection_parameters()
-    parameters.update(
-        connect_timeout=5,
-        options=(
-            f"-c search_path=stock,pg_catalog -c statement_timeout={statement_timeout_ms} -c lock_timeout=1000"
-        ),
-    )
     try:
-        with psycopg.connect(**parameters) as connection:
+        with connect_with_retry(
+            psycopg,
+            base_parameters=_connection_parameters(),
+            statement_timeout_ms=statement_timeout_ms,
+        ) as connection:
             with connection.cursor() as cursor:
                 if write:
                     cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
@@ -396,7 +394,7 @@ def _transaction(
         sqlstate = getattr(error, "sqlstate", None)
         failure_code = (
             "PG_TIMEOUT"
-            if sqlstate == "57014"
+            if sqlstate == "57014" or type(error).__name__ == "ConnectionTimeout"
             else "PG_READ_PERMISSION_DENIED"
             if not write and sqlstate == "42501"
             else "PG_WRITE_FAILED"

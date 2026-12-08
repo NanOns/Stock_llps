@@ -2775,106 +2775,17 @@ def _apply_dynamic_historical_r03_snapshot_bindings(
     historical_completed_bindings: Mapping[str, Mapping[str, int]],
     historical_binding_errors: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """仅针对动态历史 R03 补算路径写入已验证原绑定，并明确标记缺证日。
-
-    - 仅作用于早于本次目标日 (target_session) 的动态历史 R03 研究日；
-    - 不修改正常 NON_PIT 初始化及本次目标日规则；
-    - 有唯一已有效完成原绑定时，强制保护并覆写可能由计划默认填充的最新快照；
-    - 无法确认合法原绑定时，清除该历史日预填默认快照并登记明确缺证原因，交由实际执行入口诚实披露。
-    """
-    target_raw = plan.get("target_session")
-    job_target_day: date | None = (
-        target_raw
-        if isinstance(target_raw, date)
-        else (
-            date.fromisoformat(target_raw)
-            if isinstance(target_raw, str) and target_raw
-            else None
-        )
+    """委托 data_jobs_exdiv 为动态历史 R03 补算路径写入已验证原绑定。"""
+    from stock_a.application.data_jobs_exdiv import (
+        apply_dynamic_historical_r03_snapshot_bindings_impl,
     )
-    dyn_hist_days = sorted(
-        {
-            d
-            for d in dynamic_r03_days
-            if isinstance(d, date) and (job_target_day is None or d < job_target_day)
-        }
+
+    return apply_dynamic_historical_r03_snapshot_bindings_impl(
+        plan,
+        dynamic_r03_days=dynamic_r03_days,
+        historical_completed_bindings=historical_completed_bindings,
+        historical_binding_errors=historical_binding_errors,
     )
-    if not dyn_hist_days:
-        return {
-            "protected_sessions": [],
-            "verified_sessions": [],
-            "missing_sessions": {},
-        }
-
-    protected_days: set[str] = set(
-        str(x) for x in (plan.get("_dynamic_historical_r03_sessions") or ()) if x
-    )
-    verified_map: dict[str, dict[str, int]] = {
-        str(k): dict(v)
-        for k, v in (
-            plan.get("_dynamic_historical_r03_verified_snapshots") or {}
-        ).items()
-        if isinstance(v, Mapping)
-    }
-    error_map: dict[str, str] = {
-        str(k): str(v)
-        for k, v in (plan.get("_dynamic_historical_r03_snapshot_errors") or {}).items()
-        if v
-    }
-    raw_snap_by_day = plan.get("sector_snapshot_ids_by_session")
-    snap_by_day_map: dict[str, dict[str, int]] | None = (
-        raw_snap_by_day
-        if isinstance(raw_snap_by_day, dict)
-        else (dict(raw_snap_by_day) if isinstance(raw_snap_by_day, Mapping) else None)
-    )
-    if snap_by_day_map is not None:
-        plan["sector_snapshot_ids_by_session"] = snap_by_day_map
-    err_src = historical_binding_errors or {}
-
-    # 同步保存全部历史日（< target_session）的已有效完成原绑定，供动态历史 R03 的 t-1 / t-3 端点安全复用
-    for day_iso, pair in historical_completed_bindings.items():
-        if job_target_day is not None and day_iso >= job_target_day.isoformat():
-            continue
-        valid_pair = _valid_snapshot_pair_ids(pair)
-        if valid_pair is not None:
-            verified_map[day_iso] = valid_pair
-
-    verified_dyn_sessions: list[str] = []
-    missing_dyn_sessions: dict[str, str] = {}
-    for d in dyn_hist_days:
-        day_iso = d.isoformat()
-        protected_days.add(day_iso)
-        valid_pair = _valid_snapshot_pair_ids(
-            historical_completed_bindings.get(day_iso)
-        )
-        if valid_pair is None and day_iso not in err_src:
-            valid_pair = _valid_snapshot_pair_ids(verified_map.get(day_iso))
-        if valid_pair is not None:
-            verified_map[day_iso] = dict(valid_pair)
-            if snap_by_day_map is not None:
-                snap_by_day_map[day_iso] = dict(valid_pair)
-            error_map.pop(day_iso, None)
-            verified_dyn_sessions.append(day_iso)
-        else:
-            verified_map.pop(day_iso, None)
-            if snap_by_day_map is not None:
-                snap_by_day_map.pop(day_iso, None)
-            reason = (
-                str(err_src.get(day_iso))
-                if err_src.get(day_iso)
-                else "DYNAMIC_R03_HISTORICAL_SNAPSHOT_UNVERIFIED"
-            )
-            error_map[day_iso] = reason
-            missing_dyn_sessions[day_iso] = reason
-
-    plan["_dynamic_historical_r03_sessions"] = sorted(protected_days)
-    plan["_dynamic_historical_r03_verified_snapshots"] = verified_map
-    plan["_dynamic_historical_r03_snapshot_errors"] = error_map
-    return {
-        "protected_sessions": sorted(protected_days),
-        "verified_sessions": verified_dyn_sessions,
-        "missing_sessions": missing_dyn_sessions,
-    }
 
 
 def _resolve_protected_dynamic_historical_snapshot_pair(
@@ -4654,41 +4565,25 @@ def build_data_job_plan(
                 error_message="用户关闭D1输出。",
             )
 
-    if (
-        operation == "FILL_MISSING"
-        and not source_will_fill_prices
-        and not bool(request.get("replace_known_incomplete_observation_successors"))
-    ):
-        for unit in units:
-            if unit.get("status") != "NOT_STARTED":
-                continue
-            stage = str(unit["stage_code"])
-            if stage not in {
-                "STATIC_RESEARCH",
-                "D0_D1",
-                "FOCUS_FORMAL",
-                "FOCUS_RESEARCH_CONTEXT",
-            }:
-                continue
-            tbl = str(unit["business_table"])
-            if stage == "STATIC_RESEARCH":
-                state_key = (
-                    "SEED" if tbl == "stock.source_pool_seed_day_facts" else "D0"
-                )
-            elif stage == "D0_D1":
-                state_key = (
-                    "D1"
-                    if tbl
-                    in {
-                        "stock.source_d1_structure_day_facts",
-                        "stock.source_d1_material_anchor_day_facts",
-                    }
-                    else "D0"
-                )
-            else:
-                state_key = stage
-            if _module_completed_for_session(state_key, unit["target_session"]):
-                unit["status"] = "NO_CHANGE"
+    from stock_a.application.data_jobs_exdiv import (
+        mark_completed_history_units_no_change,
+    )
+
+    mark_completed_history_units_no_change(
+        units,
+        operation=operation,
+        source_will_fill_prices=source_will_fill_prices,
+        fillable_price_sessions=fillable_price_sessions,
+        replace_known_incomplete_observation_successors=bool(
+            request.get("replace_known_incomplete_observation_successors")
+        ),
+        module_completed_fn=_module_completed_for_session,
+        forced_recompute_by_module=(
+            auto_daily_scope.get("fep_upstream_recompute_by_module")
+            if isinstance(auto_daily_scope, Mapping)
+            else None
+        ),
+    )
 
     if operation in _CLEANUP_OPERATIONS:
         for unit in units:
@@ -7298,6 +7193,9 @@ class DataJobCoordinator:
                 sorted(sector_transition_boundary_sessions.items())
             ),
             "module_sessions": module_sessions,
+            "fep_upstream_recompute_by_module": {
+                k: sorted(v) for k, v in fep_upstream_recompute_by_module.items() if v
+            },
             "_plan_reuse": {
                 "scope_cutoff": scope_cutoff,
                 "r05_maturity_scope": r05_scope,
@@ -18211,10 +18109,39 @@ def _execute_shared_production_chain_impl(
                 )
     # 市场宽度先绑定paired capture的QFQ历史坐标，保留既有B_fixed_source分类公式。
     if "FOCUS_FORMAL" in research_modules:
+        from stock_a.application.batch_prefetch import (
+            prefetch_focus_formal_histories,
+            slice_prefetched_history_rows,
+        )
         from stock_a.application.source_formal_admission_production import (
             run_source_formal_admission_range_from_saved,
         )
 
+        _focus_pending_days = [
+            dt
+            for dt in plan.get("module_output_sessions", {}).get("FOCUS_FORMAL", ())
+            if any(
+                item.get("stage_code") == "FOCUS_FORMAL"
+                and item.get("target_session") == date.fromisoformat(dt)
+                and item.get("business_table")
+                == "stock.source_d0_formal_admission_day_facts"
+                and item.get("status") == "NOT_STARTED"
+                for item in plan.get("stage_units", ())
+            )
+        ]
+        _focus_prefetch = prefetch_focus_formal_histories(
+            config,
+            pending_days=_focus_pending_days,
+            cutoff=cutoff,
+            plan=plan,
+            resolve_day_universe_capture_id=_day_universe_capture_id,
+        )
+        _focus_prefetched_rows = (
+            _focus_prefetch["rows_by_symbol"] if _focus_prefetch else None
+        )
+        _focus_prefetched_sessions = (
+            _focus_prefetch["sessions"] if _focus_prefetch else None
+        )
         for day_text in plan.get("module_output_sessions", {}).get("FOCUS_FORMAL", ()):
             day = date.fromisoformat(day_text)
             unit = next(
@@ -18277,6 +18204,8 @@ def _execute_shared_production_chain_impl(
                         "LAUNCH_CONFIRM",
                         "RECOVERY_TURN",
                     ),
+                    prefetched_histories=_focus_prefetched_rows,
+                    prefetched_history_sessions=_focus_prefetched_sessions,
                 )
                 reports = report.get("reports", ())
                 if report.get("status") != "PERSISTED" or not reports:
@@ -18357,6 +18286,18 @@ def _execute_shared_production_chain_impl(
                     existing_ma_syms = {str(r[0]) for r in ma_cur.fetchall()}
                 scoped_ma_syms = sorted(set(ma_events_by_sym.keys()) | existing_ma_syms)
                 if scoped_ma_syms:
+                    _ma_prefetched_rows = (
+                        slice_prefetched_history_rows(
+                            _focus_prefetched_rows,
+                            symbols=scoped_ma_syms,
+                            sessions=d1_ma_sessions,
+                        )
+                        if _focus_prefetched_rows is not None
+                        and _focus_prefetched_sessions is not None
+                        and set(d1_ma_sessions).issubset(_focus_prefetched_sessions)
+                        and all(sym in _focus_prefetched_rows for sym in scoped_ma_syms)
+                        else None
+                    )
                     ma_backfill = prepare_dynamic_ma_backfill_facts(
                         config,
                         target_session=day,
@@ -18366,6 +18307,7 @@ def _execute_shared_production_chain_impl(
                         events_by_symbol={
                             sym: ma_events_by_sym.get(sym, ()) for sym in scoped_ma_syms
                         },
+                        history_rows_by_symbol=_ma_prefetched_rows,
                         include_prior_observations=True,
                         scoped_symbols=scoped_ma_syms,
                     )
@@ -18411,6 +18353,11 @@ def _execute_shared_production_chain_impl(
                         f"Focus正式准入({day.isoformat()})未闭合：{str(error)[:300]}",
                     )
                 )
+        if _focus_prefetched_rows is not None:
+            _focus_prefetched_rows.clear()
+            _focus_prefetched_rows = None
+            _focus_prefetch = None
+            gc.collect()
 
     def paired_sector_snapshots() -> dict[str, int]:
         snapshot_pair = plan.get("sector_snapshot_pair", {})
@@ -19979,6 +19926,7 @@ def _execute_shared_production_chain_impl(
                 )
 
     if "FORWARD_PATH" in research_modules:
+        from stock_a.application.batch_prefetch import prefetch_forward_path_histories
         from stock_a.application.source_research_day import (
             persist_source_forward_horizons_from_saved,
         )
@@ -19986,6 +19934,25 @@ def _execute_shared_production_chain_impl(
 
         calendar_data, _, cal_revision, cal_sessions = _load_calendar(cutoff)
         cal_id = str(calendar_data.get("calendar_id") or "CN_A_SHARE_OFFICIAL")
+        _fp_pending_days = [
+            dt
+            for dt in plan.get("module_output_sessions", {}).get("FORWARD_PATH", ())
+            if any(
+                unit.get("stage_code") == "FORWARD_PATH"
+                and unit.get("target_session") == date.fromisoformat(dt)
+                and unit.get("status") == "NOT_STARTED"
+                for unit in plan.get("stage_units", ())
+            )
+        ]
+        _fp_prefetch = prefetch_forward_path_histories(
+            config,
+            pending_days=_fp_pending_days,
+            cutoff=cutoff,
+            cal_sessions=cal_sessions,
+            resolve_day_universe_capture_id=_day_universe_capture_id,
+        )
+        _fp_prefetched_rows = _fp_prefetch["rows_by_symbol"] if _fp_prefetch else None
+        _fp_prefetched_sessions = _fp_prefetch["sessions"] if _fp_prefetch else None
         for day_text in plan.get("module_output_sessions", {}).get("FORWARD_PATH", ()):
             day = date.fromisoformat(day_text)
             day_units = [
@@ -20012,6 +19979,8 @@ def _execute_shared_production_chain_impl(
                     research_cutoff=cutoff,
                     source_capture_id=day_cap,
                     horizons=due_horizons,
+                    prefetched_histories=_fp_prefetched_rows,
+                    prefetched_history_sessions=_fp_prefetched_sessions,
                 )
                 total_inserted = int(batch_res.get("inserted_paths", 0) or 0)
                 expected_fp_rows = int(batch_res.get("expected_paths", 0) or 0)
@@ -20059,6 +20028,11 @@ def _execute_shared_production_chain_impl(
                         f"Forward路径({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
+        if _fp_prefetched_rows is not None:
+            _fp_prefetched_rows.clear()
+            _fp_prefetched_rows = None
+            _fp_prefetch = None
+            gc.collect()
 
     if "COHORT_STATS" in research_modules:
         from stock_a.application.source_cohort_stats import persist_cohort_stats

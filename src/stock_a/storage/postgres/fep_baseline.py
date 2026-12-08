@@ -1384,22 +1384,16 @@ def _inspect_upstream_fep_keys_in_cursor(
 
     # 2. 按 qfq_source_capture_id（含单股除权换基捕获）核验 QFQ 正式板块研究总体键集合（主板+创业板+科创板，含ST/合法停牌/UNKNOWN）
     cursor.execute(
-        """SELECT r.session_date, r.qfq_source_capture_id, r.source_symbol,
-                  (c.parser_contract = 'BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1') AS is_ex_div_rebase
+        """SELECT r.session_date, r.source_symbol
            FROM stock.source_raw_daily r
-           LEFT JOIN stock.source_captures c ON c.capture_id = r.qfq_source_capture_id
            WHERE r.session_date=ANY(%s::date[])
              AND r.qfq_source_capture_id IS NOT NULL
              AND r.board IN ('MAIN_BOARD','GEM','STAR_BOARD')""",
         (sessions_list,),
     )
-    qfq_symbols_by_day_cap: dict[tuple[date, int], set[str]] = {}
-    rebase_symbols_by_day: dict[date, set[str]] = {}
-    for s_day, qfq_cap, symbol, is_ex_div_rebase in cursor.fetchall():
-        sym_str = str(symbol)
-        qfq_symbols_by_day_cap.setdefault((s_day, int(qfq_cap)), set()).add(sym_str)
-        if is_ex_div_rebase:
-            rebase_symbols_by_day.setdefault(s_day, set()).add(sym_str)
+    qfq_symbols_by_day: dict[date, set[str]] = {}
+    for s_day, symbol in cursor.fetchall():
+        qfq_symbols_by_day.setdefault(s_day, set()).add(str(symbol))
 
     # 3. 核验每个 TRUE 规则事实在 source_research_enrollments 中恰好存在 1 条登记
     enroll_counts_by_fact: dict[int, int] = {}
@@ -1414,13 +1408,11 @@ def _inspect_upstream_fep_keys_in_cursor(
         for fid, cnt in cursor.fetchall():
             enroll_counts_by_fact[int(fid)] = int(cnt)
 
-    # 4. 核验已到期 horizon 的 Forward 键集合与官方端点日及日历兼容链（合并单股除权补采捕获）
+    # 4. 核验已到期 horizon 的 Forward 键集合与官方端点日及日历兼容链（基于 0088 单一有效事实唯一键）
     cursor.execute(
-        """SELECT f.target_session, f.source_capture_id, f.horizon,
-                  f.source_symbol, f.endpoint_session, f.calendar_revision,
-                  (c.parser_contract = 'BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1') AS is_ex_div_rebase
+        """SELECT f.target_session, f.horizon,
+                  f.source_symbol, f.endpoint_session, f.calendar_revision
            FROM stock.source_forward_path_facts f
-           LEFT JOIN stock.source_captures c ON c.capture_id = f.source_capture_id
            WHERE f.target_session=ANY(%s::date[])
              AND f.horizon=ANY(%s)
              AND f.price_coordinate='FORWARD_ADJUSTED'
@@ -1429,27 +1421,11 @@ def _inspect_upstream_fep_keys_in_cursor(
              AND f.endpoint_session<=%s""",
         (sessions_list, horizons_list, PATH_VERSION, research_cutoff),
     )
-    forward_rows_by_key: dict[tuple[date, int, int], list[tuple[str, date, str]]] = {}
-    rebase_forward_rows_by_day_h: dict[
-        tuple[date, int], list[tuple[str, date, str]]
-    ] = {}
-    for (
-        t_day,
-        cap_id,
-        h_val,
-        symbol,
-        ep_day,
-        f_cal_rev,
-        is_ex_div_rebase,
-    ) in cursor.fetchall():
-        entry = (str(symbol), ep_day, str(f_cal_rev))
-        forward_rows_by_key.setdefault((t_day, int(cap_id), int(h_val)), []).append(
-            entry
+    forward_rows_by_day_h: dict[tuple[date, int], list[tuple[str, date, str]]] = {}
+    for t_day, h_val, symbol, ep_day, f_cal_rev in cursor.fetchall():
+        forward_rows_by_day_h.setdefault((t_day, int(h_val)), []).append(
+            (str(symbol), ep_day, str(f_cal_rev))
         )
-        if is_ex_div_rebase:
-            rebase_forward_rows_by_day_h.setdefault((t_day, int(h_val)), []).append(
-                entry
-            )
 
     upstream_rules: dict[tuple[date, str], list[tuple[int, str, str, str, int]]] = {}
     qfq_mismatch_contexts: list[dict[str, Any]] = []
@@ -1472,9 +1448,7 @@ def _inspect_upstream_fep_keys_in_cursor(
             meta_key, info = next(iter(scopes_map.items()))
             cap_id, _r_ver, _p_rev, c_rev = meta_key
             rule_symbols = info["symbols"]
-            qfq_symbols = qfq_symbols_by_day_cap.get(
-                (day, cap_id), set()
-            ) | rebase_symbols_by_day.get(day, set())
+            qfq_symbols = qfq_symbols_by_day.get(day, set())
             if info["duplicate_symbol"] or qfq_symbols != rule_symbols:
                 qfq_mismatch_contexts.append(
                     {
@@ -1502,13 +1476,7 @@ def _inspect_upstream_fep_keys_in_cursor(
                 if not due_by_day_horizon.get((day, h), False):
                     continue
                 expected_ep = endpoint_by_day_horizon.get((day, h))
-                raw_fwd = list(forward_rows_by_key.get((day, cap_id, h), []))
-                rebase_fwd = rebase_forward_rows_by_day_h.get((day, h), [])
-                if rebase_fwd:
-                    existing_fwd_syms = {item[0] for item in raw_fwd}
-                    for item in rebase_fwd:
-                        if item[0] not in existing_fwd_syms:
-                            raw_fwd.append(item)
+                raw_fwd = forward_rows_by_day_h.get((day, h), [])
                 compat_symbols: set[str] = set()
                 fwd_conflict = False
                 for sym, ep_day, f_cal_rev in raw_fwd:
@@ -2466,63 +2434,28 @@ def _inspect_fep_baseline_scope_lightweight(
             sc_days = sorted({d_k for (d_k, _) in single_ctx_days_caps})
             sc_cids = sorted({v[0] for v in single_ctx_days_caps.values()})
             cursor.execute(
-                """WITH rebase_caps AS MATERIALIZED (
-                       SELECT capture_id
-                       FROM stock.source_captures
-                       WHERE parser_contract='BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'
-                   ),
-                   qfq_base AS MATERIALIZED (
-                       SELECT raw.session_date, raw.qfq_source_capture_id, raw.source_symbol
-                       FROM stock.source_raw_daily raw
-                       WHERE raw.session_date=ANY(%s::date[])
-                         AND raw.qfq_source_capture_id=ANY(%s::bigint[])
-                         AND raw.board IN ('MAIN_BOARD','GEM','STAR_BOARD')
-                   ),
-                   qfq_rebase AS MATERIALIZED (
+                """WITH qfq_all AS MATERIALIZED (
                        SELECT raw.session_date, raw.source_symbol
                        FROM stock.source_raw_daily raw
-                       JOIN rebase_caps rc ON rc.capture_id=raw.qfq_source_capture_id
                        WHERE raw.session_date=ANY(%s::date[])
+                         AND raw.qfq_source_capture_id IS NOT NULL
                          AND raw.board IN ('MAIN_BOARD','GEM','STAR_BOARD')
                    ),
-                   qfq_base_cnt AS MATERIALIZED (
-                       SELECT session_date, qfq_source_capture_id, count(*)::bigint AS base_cnt
-                       FROM qfq_base
-                       GROUP BY 1, 2
-                   ),
-                   qfq_extra_rebase_cnt AS MATERIALIZED (
-                       SELECT bc.session_date, bc.qfq_source_capture_id, count(*)::bigint AS extra_cnt
-                       FROM qfq_base_cnt bc
-                       JOIN qfq_rebase qr ON qr.session_date=bc.session_date
-                       LEFT JOIN qfq_base qb
-                         ON qb.session_date=bc.session_date
-                        AND qb.qfq_source_capture_id=bc.qfq_source_capture_id
-                        AND qb.source_symbol=qr.source_symbol
-                       WHERE qb.source_symbol IS NULL
-                       GROUP BY 1, 2
-                   ),
                    qfq_total_cnt AS MATERIALIZED (
-                       SELECT bc.session_date, bc.qfq_source_capture_id,
-                              (bc.base_cnt + COALESCE(er.extra_cnt, 0))::bigint AS qfq_cnt
-                       FROM qfq_base_cnt bc
-                       LEFT JOIN qfq_extra_rebase_cnt er
-                         ON er.session_date=bc.session_date
-                        AND er.qfq_source_capture_id=bc.qfq_source_capture_id
+                       SELECT session_date, count(*)::bigint AS qfq_cnt
+                       FROM qfq_all
+                       GROUP BY 1
                    ),
                    rule_agg AS (
                        SELECT r.target_session, r.rule_id, r.source_capture_id,
                               count(*)::bigint AS rule_cnt,
                               count(*) FILTER (
-                                  WHERE qb.source_symbol IS NOT NULL OR qr.source_symbol IS NOT NULL
+                                  WHERE qa.source_symbol IS NOT NULL
                               )::bigint AS matched_cnt
                        FROM stock.source_rule_evaluations r
-                       LEFT JOIN qfq_base qb
-                         ON qb.session_date=r.target_session
-                        AND qb.qfq_source_capture_id=r.source_capture_id
-                        AND qb.source_symbol=r.source_symbol
-                       LEFT JOIN qfq_rebase qr
-                         ON qr.session_date=r.target_session
-                        AND qr.source_symbol=r.source_symbol
+                       LEFT JOIN qfq_all qa
+                         ON qa.session_date=r.target_session
+                        AND qa.source_symbol=r.source_symbol
                        WHERE r.target_session=ANY(%s::date[])
                          AND r.rule_id=ANY(%s)
                          AND r.source_capture_id=ANY(%s::bigint[])
@@ -2536,10 +2469,9 @@ def _inspect_fep_baseline_scope_lightweight(
                    FROM rule_agg ra
                    LEFT JOIN qfq_total_cnt qc
                      ON qc.session_date=ra.target_session
-                    AND qc.qfq_source_capture_id=ra.source_capture_id
                    WHERE ra.matched_cnt <> ra.rule_cnt
                       OR ra.rule_cnt <> COALESCE(qc.qfq_cnt, 0)""",
-                (sc_days, sc_cids, sc_days, sc_days, rules_list, sc_cids),
+                (sc_days, sc_days, rules_list, sc_cids),
             )
             for row in cursor.fetchall():
                 if (row[0], str(row[1])) in single_ctx_days_caps and int(
@@ -2612,136 +2544,69 @@ def _inspect_fep_baseline_scope_lightweight(
 
             if rules_by_day_cap_cal:
                 chk_days = sorted({k[0] for k in rules_by_day_cap_cal})
-                chk_cids = sorted({k[1] for k in rules_by_day_cap_cal})
                 cursor.execute(
                     """WITH due_ep AS MATERIALIZED (
                            SELECT *
                            FROM unnest(%s::date[], %s::smallint[], %s::date[])
                              AS d(target_session, horizon, expected_ep)
                        ),
-                       rebase_caps AS MATERIALIZED (
-                           SELECT capture_id
-                           FROM stock.source_captures
-                           WHERE parser_contract='BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'
-                       ),
-                       qfq_base AS MATERIALIZED (
-                           SELECT raw.session_date, raw.qfq_source_capture_id, raw.source_symbol
-                           FROM stock.source_raw_daily raw
-                           WHERE raw.session_date=ANY(%s::date[])
-                             AND raw.qfq_source_capture_id=ANY(%s::bigint[])
-                             AND raw.board IN ('MAIN_BOARD','GEM','STAR_BOARD')
-                       ),
-                       qfq_rebase AS MATERIALIZED (
+                       qfq_all AS MATERIALIZED (
                            SELECT raw.session_date, raw.source_symbol
                            FROM stock.source_raw_daily raw
-                           JOIN rebase_caps rc ON rc.capture_id=raw.qfq_source_capture_id
                            WHERE raw.session_date=ANY(%s::date[])
+                             AND raw.qfq_source_capture_id IS NOT NULL
                              AND raw.board IN ('MAIN_BOARD','GEM','STAR_BOARD')
                        ),
-                       fwd_base AS MATERIALIZED (
-                           SELECT f.target_session, f.source_capture_id, f.horizon,
-                                  f.source_symbol, f.endpoint_session, f.calendar_revision
-                           FROM stock.source_forward_path_facts f
-                           WHERE f.target_session=ANY(%s::date[])
-                             AND f.horizon=ANY(%s::smallint[])
-                             AND f.source_capture_id=ANY(%s::bigint[])
-                             AND f.price_coordinate='FORWARD_ADJUSTED'
-                             AND f.scope='NON_PIT_EXPLORATORY'
-                             AND f.path_rule_version=%s
-                             AND f.endpoint_session<=%s
-                       ),
-                       fwd_rebase AS MATERIALIZED (
-                           SELECT f.target_session, f.horizon,
-                                  f.source_symbol, f.endpoint_session, f.calendar_revision
-                           FROM stock.source_forward_path_facts f
-                           JOIN rebase_caps rc ON rc.capture_id=f.source_capture_id
-                           WHERE f.target_session=ANY(%s::date[])
-                             AND f.horizon=ANY(%s::smallint[])
-                             AND f.price_coordinate='FORWARD_ADJUSTED'
-                             AND f.scope='NON_PIT_EXPLORATORY'
-                             AND f.path_rule_version=%s
-                             AND f.endpoint_session<=%s
-                       ),
-                       fwd_cap_keys AS MATERIALIZED (
-                           SELECT DISTINCT target_session, source_capture_id, horizon
-                           FROM fwd_base
-                       ),
-                       fwd_merged AS (
-                           SELECT f.target_session, f.source_capture_id, f.horizon,
-                                  f.source_symbol, f.endpoint_session, f.calendar_revision
-                           FROM fwd_base f
-                           UNION ALL
-                           SELECT ck.target_session, ck.source_capture_id, ck.horizon,
-                                  fr.source_symbol, fr.endpoint_session, fr.calendar_revision
-                           FROM fwd_cap_keys ck
-                           JOIN fwd_rebase fr
-                             ON fr.target_session=ck.target_session
-                            AND fr.horizon=ck.horizon
-                           LEFT JOIN fwd_base fb
-                             ON fb.target_session=ck.target_session
-                            AND fb.source_capture_id=ck.source_capture_id
-                            AND fb.horizon=ck.horizon
-                            AND fb.source_symbol=fr.source_symbol
-                           WHERE fb.source_symbol IS NULL
-                       ),
                        fwd_agg AS (
-                           SELECT f.target_session, f.source_capture_id, f.horizon, f.calendar_revision,
+                           SELECT f.target_session, f.horizon, f.calendar_revision,
                                   count(*)::bigint AS total_rows,
                                   count(*) FILTER (WHERE f.endpoint_session=de.expected_ep)::bigint AS ok_ep_rows,
                                   count(*) FILTER (WHERE f.endpoint_session<>de.expected_ep)::bigint AS bad_ep_rows,
                                   count(*) FILTER (
                                       WHERE f.endpoint_session=de.expected_ep
-                                        AND (qb.source_symbol IS NOT NULL OR qr.source_symbol IS NOT NULL)
+                                        AND qa.source_symbol IS NOT NULL
                                   )::bigint AS matched_qfq_rows
-                           FROM fwd_merged f
+                           FROM stock.source_forward_path_facts f
                            JOIN due_ep de
                              ON de.target_session=f.target_session AND de.horizon=f.horizon
-                           LEFT JOIN qfq_base qb
-                             ON qb.session_date=f.target_session
-                            AND qb.qfq_source_capture_id=f.source_capture_id
-                            AND qb.source_symbol=f.source_symbol
-                           LEFT JOIN qfq_rebase qr
-                             ON qr.session_date=f.target_session
-                            AND qr.source_symbol=f.source_symbol
-                           GROUP BY 1, 2, 3, 4
+                           LEFT JOIN qfq_all qa
+                             ON qa.session_date=f.target_session
+                            AND qa.source_symbol=f.source_symbol
+                           WHERE f.target_session=ANY(%s::date[])
+                             AND f.horizon=ANY(%s::smallint[])
+                             AND f.price_coordinate='FORWARD_ADJUSTED'
+                             AND f.scope='NON_PIT_EXPLORATORY'
+                             AND f.path_rule_version=%s
+                             AND f.endpoint_session<=%s
+                           GROUP BY 1, 2, 3
                        )
-                       SELECT fa.target_session, fa.source_capture_id, fa.horizon, fa.calendar_revision,
-                              fa.total_rows, fa.ok_ep_rows, fa.bad_ep_rows, fa.matched_qfq_rows,
-                              0::bigint AS rb_rows
+                       SELECT fa.target_session, fa.horizon, fa.calendar_revision,
+                              fa.total_rows, fa.ok_ep_rows, fa.bad_ep_rows, fa.matched_qfq_rows
                        FROM fwd_agg fa""",
                     (
                         due_day_arr,
                         due_h_arr,
                         due_ep_arr,
                         chk_days,
-                        chk_cids,
-                        chk_days,
-                        chk_days,
-                        horizons_list,
-                        chk_cids,
-                        PATH_VERSION,
-                        research_cutoff,
                         chk_days,
                         horizons_list,
                         PATH_VERSION,
                         research_cutoff,
                     ),
                 )
-                fwd_agg_by_dch: dict[
-                    tuple[date, int, int], list[tuple[str, int, int, int, int]]
+                fwd_agg_by_dh: dict[
+                    tuple[date, int], list[tuple[str, int, int, int, int]]
                 ] = {}
                 for (
                     f_day,
-                    f_cap,
                     f_h,
                     f_cal,
                     tot_r,
                     ok_ep,
                     bad_ep,
                     m_qfq,
-                    _rb_r,
                 ) in cursor.fetchall():
-                    fwd_agg_by_dch.setdefault((f_day, int(f_cap), int(f_h)), []).append(
+                    fwd_agg_by_dh.setdefault((f_day, int(f_h)), []).append(
                         (
                             str(f_cal),
                             int(tot_r or 0),
@@ -2752,7 +2617,7 @@ def _inspect_fep_baseline_scope_lightweight(
                     )
 
                 cal_compat_cache: dict[tuple[str, str, date, date], bool] = {}
-                for (d_k, cap_v, cal_v), rule_items in rules_by_day_cap_cal.items():
+                for (d_k, _cap_v, cal_v), rule_items in rules_by_day_cap_cal.items():
                     for h_v in horizons:
                         if not due_by_day_horizon.get((d_k, h_v), False):
                             continue
@@ -2763,8 +2628,8 @@ def _inspect_fep_baseline_scope_lightweight(
                         ok_ep_sum = 0
                         bad_ep_sum = 0
                         m_qfq_sum = 0
-                        for f_cal, tot_r, ok_ep, bad_ep, m_qfq in fwd_agg_by_dch.get(
-                            (d_k, cap_v, h_v), ()
+                        for f_cal, tot_r, ok_ep, bad_ep, m_qfq in fwd_agg_by_dh.get(
+                            (d_k, h_v), ()
                         ):
                             ckey = (cal_v, f_cal, d_k, exp_ep)
                             if ckey not in cal_compat_cache:

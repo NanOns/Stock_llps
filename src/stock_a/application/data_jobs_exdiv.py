@@ -450,3 +450,175 @@ def find_raw_price_limit_gap_sessions(
                 pl_gap_days.add(d_iso)
                 streak_gap_days.add(d_iso)
     return pl_gap_days, streak_gap_days
+
+
+_REUSABLE_STAGE_TO_MOD_MAP: dict[str, str] = {
+    "CORE_PROFILE": "CORE_PROFILE",
+    "CROSS_SECTION": "CROSS_SECTION",
+    "PRICE_LIMITS": "PRICE_LIMITS",
+    "LIMIT_UP_LADDER": "LIMIT_UP_LADDER",
+    "MARKET_BREADTH": "MARKET_BREADTH",
+    "MARKET_PARTICIPATION": "MARKET_PARTICIPATION",
+    "FOCUS_FORMAL": "FOCUS_FORMAL",
+    "FOCUS_RESEARCH_CONTEXT": "FOCUS_RESEARCH_CONTEXT",
+}
+
+
+def mark_completed_history_units_no_change(
+    units: list[dict[str, Any]],
+    *,
+    operation: str,
+    source_will_fill_prices: bool,
+    fillable_price_sessions: set[str],
+    replace_known_incomplete_observation_successors: bool,
+    module_completed_fn: Any,
+    forced_recompute_by_module: Mapping[str, Sequence[str] | set[str]] | None = None,
+) -> None:
+    """在 FILL_MISSING 模式下对不受本次新采集影响且已完成的历史业务单元标为 NO_CHANGE。
+
+    修复盘后新增 1 天（如 12-07 -> 12-08）时因 source_will_fill_prices=True 一刀切跳过
+    历史已完成日复用，导致历史 31 天（如 r03_warmup 附带日或已完成模块）被重排为 NOT_STARTED 的缺陷。
+    """
+    if operation != "FILL_MISSING" or replace_known_incomplete_observation_successors:
+        return
+    earliest_fillable = (
+        min(fillable_price_sessions)
+        if (source_will_fill_prices and fillable_price_sessions)
+        else None
+    )
+    forced_map = forced_recompute_by_module or {}
+    for unit in units:
+        if unit.get("status") != "NOT_STARTED":
+            continue
+        target_sess = unit.get("target_session")
+        if not isinstance(target_sess, date):
+            continue
+        day_iso = target_sess.isoformat()
+        if earliest_fillable is not None and day_iso >= earliest_fillable:
+            continue
+        stage = str(unit["stage_code"])
+        tbl = str(unit["business_table"])
+        if stage in _REUSABLE_STAGE_TO_MOD_MAP:
+            state_key = _REUSABLE_STAGE_TO_MOD_MAP[stage]
+        elif stage == "STATIC_RESEARCH":
+            state_key = "SEED" if tbl == "stock.source_pool_seed_day_facts" else "D0"
+        elif stage == "D0_D1":
+            state_key = (
+                "D1"
+                if tbl
+                in {
+                    "stock.source_d1_structure_day_facts",
+                    "stock.source_d1_material_anchor_day_facts",
+                }
+                else "D0"
+            )
+        else:
+            continue
+        if day_iso in (forced_map.get(state_key) or ()):
+            continue
+        if module_completed_fn(state_key, target_sess):
+            unit["status"] = "NO_CHANGE"
+
+
+def apply_dynamic_historical_r03_snapshot_bindings_impl(
+    plan: dict[str, Any],
+    *,
+    dynamic_r03_days: Sequence[date],
+    historical_completed_bindings: Mapping[str, Mapping[str, int]],
+    historical_binding_errors: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """仅针对动态历史 R03 补算路径写入已验证原绑定，并明确标记缺证日。"""
+    from stock_a.application.data_jobs import _valid_snapshot_pair_ids
+
+    target_raw = plan.get("target_session")
+    job_target_day: date | None = (
+        target_raw
+        if isinstance(target_raw, date)
+        else (
+            date.fromisoformat(target_raw)
+            if isinstance(target_raw, str) and target_raw
+            else None
+        )
+    )
+    dyn_hist_days = sorted(
+        {
+            d
+            for d in dynamic_r03_days
+            if isinstance(d, date) and (job_target_day is None or d < job_target_day)
+        }
+    )
+    if not dyn_hist_days:
+        return {
+            "protected_sessions": [],
+            "verified_sessions": [],
+            "missing_sessions": {},
+        }
+
+    protected_days: set[str] = set(
+        str(x) for x in (plan.get("_dynamic_historical_r03_sessions") or ()) if x
+    )
+    verified_map: dict[str, dict[str, int]] = {
+        str(k): dict(v)
+        for k, v in (
+            plan.get("_dynamic_historical_r03_verified_snapshots") or {}
+        ).items()
+        if isinstance(v, Mapping)
+    }
+    error_map: dict[str, str] = {
+        str(k): str(v)
+        for k, v in (plan.get("_dynamic_historical_r03_snapshot_errors") or {}).items()
+        if v
+    }
+    raw_snap_by_day = plan.get("sector_snapshot_ids_by_session")
+    snap_by_day_map: dict[str, dict[str, int]] | None = (
+        raw_snap_by_day
+        if isinstance(raw_snap_by_day, dict)
+        else (dict(raw_snap_by_day) if isinstance(raw_snap_by_day, Mapping) else None)
+    )
+    if snap_by_day_map is not None:
+        plan["sector_snapshot_ids_by_session"] = snap_by_day_map
+    err_src = historical_binding_errors or {}
+
+    for day_iso, pair in historical_completed_bindings.items():
+        if job_target_day is not None and day_iso >= job_target_day.isoformat():
+            continue
+        valid_pair = _valid_snapshot_pair_ids(pair)
+        if valid_pair is not None:
+            verified_map[day_iso] = valid_pair
+
+    verified_dyn_sessions: list[str] = []
+    missing_dyn_sessions: dict[str, str] = {}
+    for d in dyn_hist_days:
+        day_iso = d.isoformat()
+        protected_days.add(day_iso)
+        valid_pair = _valid_snapshot_pair_ids(
+            historical_completed_bindings.get(day_iso)
+        )
+        if valid_pair is None and day_iso not in err_src:
+            valid_pair = _valid_snapshot_pair_ids(verified_map.get(day_iso))
+        if valid_pair is not None:
+            verified_map[day_iso] = dict(valid_pair)
+            if snap_by_day_map is not None:
+                snap_by_day_map[day_iso] = dict(valid_pair)
+            error_map.pop(day_iso, None)
+            verified_dyn_sessions.append(day_iso)
+        else:
+            verified_map.pop(day_iso, None)
+            if snap_by_day_map is not None:
+                snap_by_day_map.pop(day_iso, None)
+            reason = (
+                str(err_src.get(day_iso))
+                if err_src.get(day_iso)
+                else "DYNAMIC_R03_HISTORICAL_SNAPSHOT_UNVERIFIED"
+            )
+            error_map[day_iso] = reason
+            missing_dyn_sessions[day_iso] = reason
+
+    plan["_dynamic_historical_r03_sessions"] = sorted(protected_days)
+    plan["_dynamic_historical_r03_verified_snapshots"] = verified_map
+    plan["_dynamic_historical_r03_snapshot_errors"] = error_map
+    return {
+        "protected_sessions": sorted(protected_days),
+        "verified_sessions": verified_dyn_sessions,
+        "missing_sessions": missing_dyn_sessions,
+    }
