@@ -6976,8 +6976,23 @@ class DataJobCoordinator:
             )
 
         # 复用现役轻量只读核验 inspect_fep_baseline_scope_completeness 检查完整已初始化业务区间
-        # [biz_anchor, target] 的 T0 完整性、成熟更新与 EQUAL_DATE 区间闭合（不缩成单日 target）
+        # [biz_anchor, target] 的 T0 完整性、成熟更新与 EQUAL_DATE 区间闭合（不缩成单日 target），
+        # 并完整消费其返回的上游 QFQ 总体/登记/Forward 缺口，按真实依赖安排有界上游补缺。
         fep_non_mature_missing_days: set[str] = set()
+        fep_upstream_recompute_by_module: dict[str, set[str]] = {}
+
+        def _schedule_fep_upstream(mod_name: str, days_to_add: set[str]) -> None:
+            valid_days = {d for d in days_to_add if d in biz_expected_isos}
+            if not valid_days:
+                return
+            module_sessions[mod_name] = sorted(
+                set(module_sessions.get(mod_name, ())) | valid_days
+            )
+            fep_upstream_recompute_by_module.setdefault(mod_name, set()).update(
+                valid_days
+            )
+            fully_complete_biz_days.difference_update(valid_days)
+
         if biz_expected_days:
             from stock_a.storage.postgres.fep_baseline import (
                 inspect_fep_baseline_scope_completeness,
@@ -7007,6 +7022,148 @@ class DataJobCoordinator:
                     maturation_check_error or f"FEP基线完整性检查异常: {error}"
                 )
                 fep_scope_check = {"is_complete": False}
+
+            qfq_pool_gap_days: set[str] = {
+                str(item["target_session"])
+                for item in (fep_scope_check.get("incomplete_upstream_qfq_pool") or ())
+                if isinstance(item, Mapping)
+                and isinstance(item.get("target_session"), str)
+            }
+            missing_ctx_gap_days: set[str] = {
+                str(item["target_session"])
+                for item in (fep_scope_check.get("missing_upstream_contexts") or ())
+                if isinstance(item, Mapping)
+                and isinstance(item.get("target_session"), str)
+            }
+            enroll_gap_days: set[str] = {
+                str(item["target_session"])
+                for item in (
+                    fep_scope_check.get("incomplete_upstream_enrollments") or ()
+                )
+                if isinstance(item, Mapping)
+                and isinstance(item.get("target_session"), str)
+            }
+            forward_gap_days: set[str] = {
+                str(item["target_session"])
+                for item in (fep_scope_check.get("incomplete_upstream_forward") or ())
+                if isinstance(item, Mapping)
+                and isinstance(item.get("target_session"), str)
+            }
+
+            # 1) QFQ 合法研究总体与规则评价集合不一致：按真实公式窗口、横截面与状态连续性安排有界重算
+            #    不触碰 BaoStock/TDX 来源采集，不扩大到无关历史日。
+            if qfq_pool_gap_days:
+                valid_qfq_days = {
+                    d for d in qfq_pool_gap_days if d in biz_expected_isos
+                }
+                if valid_qfq_days:
+                    min_qfq_day = min(valid_qfq_days)
+                    qfq_stateful_days = {
+                        iso for iso in biz_expected_isos if iso >= min_qfq_day
+                    }
+                    qfq_adj_days = set(valid_qfq_days)
+                    for q_iso in valid_qfq_days:
+                        q_pos = eligible_pos.get(q_iso)
+                        if q_pos is not None and q_pos + 1 < len(eligible_iso_list):
+                            nxt_iso = eligible_iso_list[q_pos + 1]
+                            if nxt_iso in biz_expected_isos:
+                                qfq_adj_days.add(nxt_iso)
+                    for direct_mod in (
+                        "CORE_PROFILE",
+                        "CROSS_SECTION",
+                        "PRICE_LIMITS",
+                        "MARKET_BREADTH",
+                        "MARKET_PARTICIPATION",
+                        "SEED",
+                        "D1",
+                        "FOCUS_FORMAL",
+                        "FOCUS_RESEARCH_CONTEXT",
+                        "R03_SECTOR_OVERLAP",
+                        "R03_SECTOR_LOO",
+                        "SECTOR_PULSE",
+                    ):
+                        _schedule_fep_upstream(direct_mod, valid_qfq_days)
+                    _schedule_fep_upstream("D0", qfq_adj_days)
+                    for st_mod in (
+                        "LIMIT_UP_LADDER",
+                        "MARKET_INDICES_ENV",
+                        "R03_SECTOR_NATIVE",
+                        "R03_SECTOR_ROTATION",
+                        "D2_LIFECYCLE",
+                        "FORMAL_FOCUS",
+                        "FORMAL_COHORT",
+                        "FORMAL_BENCHMARK_M5",
+                        "OBSERVATION_SEGMENTS",
+                        "RPS_PULSE_GROUPS",
+                    ):
+                        _schedule_fep_upstream(st_mod, qfq_stateful_days)
+                    qfq_due_se_days = {
+                        iso
+                        for iso in qfq_stateful_days
+                        if eligible_pos.get(iso, -1) + 1 < len(eligible_iso_list)
+                    }
+                    if qfq_due_se_days:
+                        _schedule_fep_upstream(
+                            "FORMAL_STRUCTURE_EVENTS", qfq_due_se_days
+                        )
+                    qfq_due_fwd_days = {
+                        d.isoformat()
+                        for d in due_horizons_by_day
+                        if d.isoformat() in valid_qfq_days
+                    }
+                    if qfq_due_fwd_days:
+                        _schedule_fep_upstream("FORWARD_PATH", qfq_due_fwd_days)
+                        _schedule_fep_upstream(
+                            "COHORT_STATS", qfq_due_fwd_days | {target.isoformat()}
+                        )
+                        mature_forward_sessions.update(qfq_due_fwd_days)
+                    fep_non_mature_missing_days.update(valid_qfq_days)
+
+            # 2) 缺失规则评价上下文：仅安排受影响日的规则评价与登记，不盲目扩大到全市场重算
+            if missing_ctx_gap_days:
+                valid_ctx_days = {
+                    d for d in missing_ctx_gap_days if d in biz_expected_isos
+                }
+                if valid_ctx_days:
+                    _schedule_fep_upstream("FOCUS_RESEARCH_CONTEXT", valid_ctx_days)
+                    _schedule_fep_upstream("D0", valid_ctx_days)
+                    fep_non_mature_missing_days.update(valid_ctx_days)
+
+            # 3) TRUE 规则事实与研究登记不一致：仅安排 D0（生产 source_research_enrollments）及直接下游
+            if enroll_gap_days:
+                valid_en_days = {d for d in enroll_gap_days if d in biz_expected_isos}
+                if valid_en_days:
+                    min_en_day = min(valid_en_days)
+                    en_seg_days = {
+                        iso for iso in biz_expected_isos if iso >= min_en_day
+                    }
+                    en_rps_days = set(valid_en_days)
+                    for e_iso in valid_en_days:
+                        e_pos = eligible_pos.get(e_iso)
+                        if e_pos is not None and e_pos + 1 < len(eligible_iso_list):
+                            nxt_iso = eligible_iso_list[e_pos + 1]
+                            if nxt_iso in biz_expected_isos:
+                                en_rps_days.add(nxt_iso)
+                    _schedule_fep_upstream("D0", valid_en_days)
+                    _schedule_fep_upstream("OBSERVATION_SEGMENTS", en_seg_days)
+                    _schedule_fep_upstream("RPS_PULSE_GROUPS", en_rps_days)
+                    fep_non_mature_missing_days.update(valid_en_days)
+
+            # 4) 已到期 Forward 路径缺行或与合法总体不一致：仅安排 FORWARD_PATH 与 COHORT_STATS
+            if forward_gap_days:
+                valid_fwd_days = {
+                    d.isoformat()
+                    for d in due_horizons_by_day
+                    if d.isoformat() in forward_gap_days
+                }
+                if valid_fwd_days:
+                    _schedule_fep_upstream("FORWARD_PATH", valid_fwd_days)
+                    _schedule_fep_upstream(
+                        "COHORT_STATS", valid_fwd_days | {target.isoformat()}
+                    )
+                    mature_followup_sessions.update(valid_fwd_days)
+                    mature_forward_sessions.update(valid_fwd_days)
+
             fep_needs_run = (
                 not bool(fep_scope_check.get("is_complete"))
                 or bool(mature_forward_sessions)
@@ -7018,6 +7175,8 @@ class DataJobCoordinator:
                     *(fep_scope_check.get("missing_t0_scopes") or ()),
                     *(fep_scope_check.get("invalid_t0_scopes") or ()),
                     *(fep_scope_check.get("missing_upstream_contexts") or ()),
+                    *(fep_scope_check.get("incomplete_upstream_qfq_pool") or ()),
+                    *(fep_scope_check.get("incomplete_upstream_enrollments") or ()),
                 ):
                     day_s = (
                         item.get("target_session")
@@ -7131,6 +7290,11 @@ class DataJobCoordinator:
                 "r03_checked_days": tuple(r03_existing_check_days),
                 "fp_complete_by_day": fp_complete_by_day,
                 "sf_complete_by_day": sf_complete_by_day,
+                "fep_upstream_recompute_by_module": {
+                    k: sorted(v)
+                    for k, v in sorted(fep_upstream_recompute_by_module.items())
+                    if v
+                },
             },
         }
 
@@ -8318,16 +8482,35 @@ class DataJobCoordinator:
                 else {}
             )
         _wm_by_mod = _r03_watermarks.get("completed_sessions_by_module", {})
+        _fep_forced_by_mod: dict[str, set[str]] = (
+            {
+                str(k): {str(d) for d in v}
+                for k, v in (
+                    _reuse.get("fep_upstream_recompute_by_module") or {}
+                ).items()
+                if isinstance(v, (list, tuple, set))
+            }
+            if _reuse_same_cutoff
+            and isinstance(_reuse.get("fep_upstream_recompute_by_module"), Mapping)
+            else {}
+        )
         if request["operation"] == "FILL_MISSING":
-            _core_planned_run_days = set(
-                plan.get("module_output_sessions", {}).get("CORE_PROFILE", ())
-            ) - set(_wm_by_mod.get("CORE_PROFILE", ()))
+            _core_planned_run_days = (
+                set(plan.get("module_output_sessions", {}).get("CORE_PROFILE", ()))
+                - set(_wm_by_mod.get("CORE_PROFILE", ()))
+            ) | _fep_forced_by_mod.get("CORE_PROFILE", set())
             _cs_seed_d0_planned_run_days = (
-                set(plan.get("module_output_sessions", {}).get("CROSS_SECTION", ()))
-                - set(_wm_by_mod.get("CROSS_SECTION", ()))
-            ) | (
-                set(plan.get("module_output_sessions", {}).get("D0", ()))
-                - set(_wm_by_mod.get("D0", ()))
+                (
+                    set(plan.get("module_output_sessions", {}).get("CROSS_SECTION", ()))
+                    - set(_wm_by_mod.get("CROSS_SECTION", ()))
+                )
+                | (
+                    set(plan.get("module_output_sessions", {}).get("D0", ()))
+                    - set(_wm_by_mod.get("D0", ()))
+                )
+                | _fep_forced_by_mod.get("CROSS_SECTION", set())
+                | _fep_forced_by_mod.get("SEED", set())
+                | _fep_forced_by_mod.get("D0", set())
             )
         else:
             _core_planned_run_days = set(
@@ -8594,6 +8777,7 @@ class DataJobCoordinator:
                     status == "NOT_STARTED"
                     and request["operation"] == "FILL_MISSING"
                     and day_text in fp_completed_sessions
+                    and day_text not in _fep_forced_by_mod.get("FORWARD_PATH", set())
                 ):
                     is_fp_done = (
                         bool(reused_fp_complete[day_date])
@@ -8632,6 +8816,7 @@ class DataJobCoordinator:
                     if request["operation"] == "FILL_MISSING"
                     and day_text in cs_completed_sessions
                     and not fp_pending_sessions
+                    and day_text not in _fep_forced_by_mod.get("COHORT_STATS", set())
                     and (
                         _reuse_same_cutoff
                         or data_job_pg.read_cohort_stats_complete(
@@ -8803,6 +8988,11 @@ class DataJobCoordinator:
             "STOCK_D0_STRONG_PULLBACK",
             "STOCK_D0_TREND_CONTINUE",
         }
+        _seed_d0_cohort_rules = {
+            "STOCK_SEED",
+            "STOCK_D0_LAUNCH_CONFIRM",
+            "STOCK_D0_RECOVERY_TURN",
+        }
         _r03_native_cohort_rules = set(FORMAL_SECTOR_RULES[:3])
         _r03_rotation_cohort_rules = set(FORMAL_SECTOR_RULES[3:])
         for r05_mod, r05_tables in (
@@ -8867,6 +9057,10 @@ class DataJobCoordinator:
                             or (
                                 day_text in d2_planned_run_sessions
                                 and rule_id in _d2_cohort_rules
+                            )
+                            or (
+                                day_text in _cs_seed_d0_planned_run_days
+                                and rule_id in _seed_d0_cohort_rules
                             )
                             or (
                                 day_text in r03_native_planned_run_sessions
@@ -9218,9 +9412,14 @@ class DataJobCoordinator:
                     elif stage in {"FOCUS_FORMAL", "FOCUS_RESEARCH_CONTEXT"}:
                         mod_key = stage
                     # R03 模块已在上方完成精确水位与 t/t-1/t-3 依赖变更判定，此处不得再次无条件覆盖回 NO_CHANGE。
-                    if mod_key is not None and (
-                        day_iso in set(completed_by_mod.get(mod_key, ()))
-                        or day_iso in set(watermarks.get(mod_key, ()))
+                    # FEP 上游缺口显式安排补缺的模块日期也不得被旧完成水位覆盖回 NO_CHANGE。
+                    if (
+                        mod_key is not None
+                        and day_iso not in _fep_forced_by_mod.get(mod_key, set())
+                        and (
+                            day_iso in set(completed_by_mod.get(mod_key, ()))
+                            or day_iso in set(watermarks.get(mod_key, ()))
+                        )
                     ):
                         u["status"] = "NO_CHANGE"
         if "FEP_BASELINE" in request["selected_modules"]:
@@ -9262,7 +9461,20 @@ class DataJobCoordinator:
                                 horizons=fep_horizons,
                                 lightweight=True,
                             )
-                        if scope_check.get("is_complete"):
+                        if scope_check.get("is_complete") and not any(
+                            u.get("status") == "NOT_STARTED"
+                            and u.get("stage_code")
+                            in {
+                                "CORE_PROFILE",
+                                "CROSS_SECTION",
+                                "STATIC_RESEARCH",
+                                "D0_D1",
+                                "FOCUS_RESEARCH_CONTEXT",
+                                "FORWARD_PATH",
+                                "MARKET_BREADTH",
+                            }
+                            for u in plan["stage_units"]
+                        ):
                             fep_status = "NO_CHANGE"
                     except Exception:  # noqa: BLE001 - 上游未就绪或冲突时交由执行阶段按真实依赖处理。
                         fep_status = "NOT_STARTED"
@@ -9304,6 +9516,8 @@ class DataJobCoordinator:
                 in {
                     "CORE_PROFILE",
                     "CROSS_SECTION",
+                    "STATIC_RESEARCH",
+                    "D0_D1",
                     "D0",
                     "D1",
                     "FOCUS_FORMAL",

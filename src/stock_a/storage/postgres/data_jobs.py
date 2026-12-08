@@ -11042,7 +11042,7 @@ def _read_formal_maturation_work_scope_incremental_locked(
         bm_bench_mcnt_conflict_t0: set[date] = set()
         bm_bench_market_cov_bad_t0: set[date] = set()
         bm_bench_scopes_by_t0: dict[
-            date, list[tuple[str, str, int, int, bool, bool]]
+            date, list[tuple[str, str, int, int, bool, bool, bool]]
         ] = {}
         bm_ctrl_cnt: dict[date, int] = {}
         bm_ctrl_stats: dict[date, tuple[int, int, int, int]] = {}
@@ -11546,6 +11546,14 @@ def _read_formal_maturation_work_scope_incremental_locked(
                                   AND b.coverage_ratio_den IS NOT NULL
                                   AND b.coverage_ratio_den > 0
                                   AND b.coverage_ratio_num * 5 < b.coverage_ratio_den * 4
+                                  AND NOT (
+                                      b.benchmark_ref_id = 'MARKET_UNIVERSE'
+                                      AND COALESCE(b.basket_member_count, 0) = 0
+                                      AND b.outcome_quality IN ('UNKNOWN', 'NOT_DUE')
+                                      AND 'COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE' = ANY(
+                                          COALESCE(b.reason_codes, ARRAY[]::text[])
+                                      )
+                                  )
                               ) AS market_cov_bad
                        FROM stock.formal_forward_benchmarks b
                        JOIN stock.formal_research_observations ob
@@ -11582,6 +11590,15 @@ def _read_formal_maturation_work_scope_incremental_locked(
                                   COALESCE(b.reason_codes, ARRAY[]::text[])
                               )
                           ) AS all_confirmed_na_support,
+                          bool_and(
+                              b.benchmark_kind = 'MARKET'
+                              AND b.benchmark_ref_id = 'MARKET_UNIVERSE'
+                              AND COALESCE(b.basket_member_count, 0) = 0
+                              AND b.outcome_quality IN ('UNKNOWN', 'NOT_DUE')
+                              AND 'COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE' = ANY(
+                                  COALESCE(b.reason_codes, ARRAY[]::text[])
+                              )
+                          ) AS all_confirmed_market_cov_unknown,
                           bool_or(b.outcome_quality = 'UNKNOWN') AS has_unknown
                    FROM stock.formal_forward_benchmarks b
                    JOIN stock.formal_research_observations ob
@@ -11599,6 +11616,7 @@ def _read_formal_maturation_work_scope_incremental_locked(
                 min_mc,
                 max_mc,
                 all_na_sup,
+                all_mkt_cov_unk,
                 has_unk,
             ) in cursor.fetchall():
                 bm_bench_scopes_by_t0.setdefault(t0_d, []).append(
@@ -11608,6 +11626,7 @@ def _read_formal_maturation_work_scope_incremental_locked(
                         int(min_mc or 0),
                         int(max_mc or 0),
                         bool(all_na_sup),
+                        bool(all_mkt_cov_unk),
                         bool(has_unk),
                     )
                 )
@@ -11924,6 +11943,7 @@ def _read_formal_maturation_work_scope_incremental_locked(
                             min_mc,
                             max_mc,
                             all_na_sup,
+                            all_mkt_cov_unk,
                             has_unk,
                         ) in bm_bench_scopes_by_t0.get(t0, ()):
                             if min_mc != max_mc:
@@ -11957,6 +11977,17 @@ def _read_formal_maturation_work_scope_incremental_locked(
                                 bm_reasons.append(
                                     "BENCHMARK_FIXED_MEMBER_KEYSET_INCOMPLETE"
                                 )
+                            elif (
+                                b_kind == "MARKET"
+                                and b_ref == "MARKET_UNIVERSE"
+                                and all_mkt_cov_unk
+                                and min_mc == 0
+                                and scope_k
+                                not in bm_all_member_scopes_by_t0.get(t0, set())
+                            ):
+                                # 合法不满足市场基准资格（如 79% 覆盖率或不足 2 股）的未冻结 UNKNOWN/NOT_DUE 候选：
+                                # 交由现有严格核验器用独立 Oracle 核实总体完整且资格确实不满足，不重复实现规则。
+                                needs_strict_fallback = True
                             elif has_unk and min_mc == 0:
                                 needs_strict_fallback = True
                             else:
@@ -17716,7 +17747,6 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             """SELECT DISTINCT target_session
                FROM stock.source_symbol_price_profiles
                WHERE target_session >= %s AND target_session <= %s
-                 AND (%s::text[] IS NULL OR source_symbol = ANY(%s::text[]))
                  AND history_window_start <= %s
                  AND history_window_end >= %s
                  AND EXISTS (
@@ -17726,8 +17756,6 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             (
                 min_changed,
                 cutoff,
-                symbol_list or None,
-                symbol_list or None,
                 max_changed,
                 min_changed,
                 changed_sorted,
@@ -17752,9 +17780,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         cursor.execute(
             """SELECT DISTINCT target_session, COALESCE(d1_history_session_count, 20)
                FROM stock.source_d1_structure_day_facts
-               WHERE target_session >= %s AND target_session <= %s
-                 AND (%s::text[] IS NULL OR source_symbol = ANY(%s::text[]))""",
-            (min_changed, cutoff, symbol_list or None, symbol_list or None),
+               WHERE target_session >= %s AND target_session <= %s""",
+            (min_changed, cutoff),
         )
         d1_sessions = set(profile_sessions) | set(cs_sessions)
         for d1_day, d1_win in cursor.fetchall():
@@ -18231,6 +18258,49 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 d0_focus_sessions,
                 cursor.rowcount,
             )
+            # 删除受影响的登记与早期观察后，补清已解除外键保护的 source_rule_evaluations 残留行
+            cursor.execute(
+                """WITH protected AS (
+                       SELECT rule_fact_id AS id
+                       FROM stock.source_research_enrollments
+                       WHERE rule_fact_id IS NOT NULL
+                       UNION
+                       SELECT previous_rule_fact_id AS id
+                       FROM stock.source_research_enrollments
+                       WHERE previous_rule_fact_id IS NOT NULL
+                       UNION
+                       SELECT rule_fact_id AS id
+                       FROM stock.source_t0_early_observation_facts
+                       WHERE rule_fact_id IS NOT NULL
+                       UNION
+                       SELECT anchor_rule_fact_id AS id
+                       FROM stock.source_research_observation_segment_days
+                       WHERE anchor_rule_fact_id IS NOT NULL
+                       UNION
+                       SELECT evidence_rule_fact_id AS id
+                       FROM stock.source_research_observation_segment_days
+                       WHERE evidence_rule_fact_id IS NOT NULL
+                       UNION
+                       SELECT rule_fact_id AS id
+                       FROM stock.source_rps_pulse_t0_change_facts
+                       WHERE rule_fact_id IS NOT NULL
+                   )
+                   DELETE FROM stock.source_rule_evaluations r
+                   WHERE r.target_session = ANY(%s::date[])
+                     AND (
+                         r.target_session = ANY(%s::date[])
+                         OR %s::text[] IS NULL
+                         OR r.source_symbol = ANY(%s::text[])
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM protected p WHERE p.id = r.id
+                     )""",
+                (d0_list, cs_list, symbol_list or None, symbol_list or None),
+            )
+            if cursor.rowcount:
+                _mark(
+                    "stock.source_rule_evaluations", d0_focus_sessions, cursor.rowcount
+                )
             cursor.execute(
                 """DELETE FROM stock.source_d0_launch_day_facts d
                    WHERE d.target_session = ANY(%s::date[])
@@ -18645,14 +18715,46 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                    RETURNING f.target_session, f.horizon""",
                 (symbol_list, changed_sorted),
             )
-            fwd_rows = cursor.fetchall()
-            if fwd_rows:
+            fwd_rows = list(cursor.fetchall())
+            # 若为新补入股票（在 source_forward_path_facts 原本无行），上述 DELETE 返回 0 行；
+            # 仍需定位被补采日期覆盖的历史已有 Forward (t0, horizon) 并失效其进度与下游统计。
+            fwd_candidate_t0s: set[date] = set(changed_set)
+            for ch_d in changed_sorted:
+                ch_idx = sess_index.get(ch_d)
+                if ch_idx is None:
+                    continue
+                for off in range(1, 21):
+                    if ch_idx - off >= 0:
+                        fwd_candidate_t0s.add(official_sessions[ch_idx - off])
+            fwd_existing_pairs: set[tuple[date, int]] = set()
+            if fwd_candidate_t0s:
+                cursor.execute(
+                    """SELECT DISTINCT f.target_session, f.horizon
+                       FROM stock.source_forward_path_facts f
+                       WHERE f.target_session = ANY(%s::date[])
+                         AND EXISTS (
+                             SELECT 1
+                             FROM unnest(%s::date[]) AS ch(d)
+                             WHERE f.target_session <= ch.d
+                               AND ch.d <= f.endpoint_session
+                         )""",
+                    (sorted(fwd_candidate_t0s), changed_sorted),
+                )
+                fwd_existing_pairs = {
+                    (row[0], int(row[1]))
+                    for row in cursor.fetchall()
+                    if type(row[0]) is date
+                }
+            all_fwd_pairs = {(r[0], int(r[1])) for r in fwd_rows} | fwd_existing_pairs
+            if all_fwd_pairs:
+                fwd_affected_days = {p[0] for p in all_fwd_pairs}
                 _mark(
                     "stock.source_forward_path_facts",
-                    {r[0] for r in fwd_rows},
+                    fwd_affected_days,
                     len(fwd_rows),
+                    actual_deleted_days=fwd_affected_days,
                 )
-                for fwd_t0, fwd_h in sorted(set(fwd_rows)):
+                for fwd_t0, fwd_h in sorted(all_fwd_pairs):
                     _invalidate_downstream_stats_in_cursor(
                         cursor,
                         target_session=fwd_t0,
@@ -18791,33 +18893,14 @@ def read_forward_path_due_complete(
     target_session: date,
     due_horizons: Sequence[int],
 ) -> bool:
-    """核对T0全部已到期期限在source_forward_path_facts中是否均已完整落库。"""
+    """核对T0全部已到期期限在source_forward_path_facts中是否按合法研究总体与业务键完整落库。"""
     if not due_horizons:
         return True
-    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
-        _,
-        cursor,
-        _,
-    ):
-        cursor.execute(
-            """SELECT count(DISTINCT source_symbol)
-               FROM stock.source_pool_seed_day_facts
-               WHERE target_session=%s
-                 AND producer_version='SOURCE_POOL_SEED_CORE_PROFILE_R2'""",
-            (target_session,),
-        )
-        seed_cnt = int(cursor.fetchone()[0] or 0)
-        if seed_cnt <= 0:
-            return False
-        cursor.execute(
-            """SELECT horizon, count(DISTINCT source_symbol)
-               FROM stock.source_forward_path_facts
-               WHERE target_session=%s AND horizon=ANY(%s)
-               GROUP BY horizon""",
-            (target_session, list(due_horizons)),
-        )
-        counts = {int(row[0]): int(row[1]) for row in cursor.fetchall()}
-    return all(counts.get(int(h), 0) == seed_cnt for h in due_horizons)
+    batch = read_forward_path_due_complete_batch(
+        config,
+        due_horizons_by_session={target_session: tuple(int(h) for h in due_horizons)},
+    )
+    return bool(batch.get(target_session, False))
 
 
 def read_cohort_stats_complete(
@@ -18919,7 +19002,7 @@ def read_forward_path_due_complete_batch(
     *,
     due_horizons_by_session: Mapping[date, Sequence[int]],
 ) -> dict[date, bool]:
-    """批量核对多个T0全部已到期期限在source_forward_path_facts中是否均已完整落库。"""
+    """批量核对多个T0全部已到期期限在source_forward_path_facts中是否按合法研究总体与业务键完整落库。"""
     result: dict[date, bool] = {}
     need_check: dict[date, tuple[int, ...]] = {}
     all_horizons: set[int] = set()
@@ -18933,43 +19016,64 @@ def read_forward_path_due_complete_batch(
     if not need_check:
         return result
     sessions_list = sorted(need_check)
-    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
         _,
         cursor,
         _,
     ):
         cursor.execute(
-            """SELECT target_session, count(*)::bigint
-               FROM stock.source_pool_seed_day_facts
-               WHERE target_session=ANY(%s::date[])
-                 AND producer_version='SOURCE_POOL_SEED_CORE_PROFILE_R2'
-               GROUP BY target_session""",
-            (sessions_list,),
+            """WITH qfq_universe AS MATERIALIZED (
+                   SELECT DISTINCT raw.session_date, raw.source_symbol
+                   FROM stock.source_raw_daily raw
+                   WHERE raw.session_date = ANY(%s::date[])
+                     AND raw.qfq_source_capture_id IS NOT NULL
+                     AND raw.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
+               ),
+               qfq_cnt AS (
+                   SELECT session_date, count(*)::bigint AS expected_cnt
+                   FROM qfq_universe
+                   GROUP BY session_date
+               ),
+               fp_agg AS (
+                   SELECT f.target_session,
+                          f.horizon,
+                          count(*)::bigint AS total_cnt,
+                          count(DISTINCT f.source_symbol) FILTER (
+                              WHERE q.source_symbol IS NOT NULL
+                          )::bigint AS matched_cnt
+                   FROM stock.source_forward_path_facts f
+                   LEFT JOIN qfq_universe q
+                     ON q.session_date = f.target_session
+                    AND q.source_symbol = f.source_symbol
+                   WHERE f.target_session = ANY(%s::date[])
+                     AND f.horizon = ANY(%s::smallint[])
+                     AND f.price_coordinate = 'FORWARD_ADJUSTED'
+                     AND f.scope = 'NON_PIT_EXPLORATORY'
+                   GROUP BY f.target_session, f.horizon
+               )
+               SELECT qc.session_date,
+                      qc.expected_cnt,
+                      fa.horizon,
+                      COALESCE(fa.total_cnt, 0)::bigint,
+                      COALESCE(fa.matched_cnt, 0)::bigint
+               FROM qfq_cnt qc
+               LEFT JOIN fp_agg fa
+                 ON fa.target_session = qc.session_date""",
+            (sessions_list, sessions_list, sorted(all_horizons)),
         )
-        seed_counts = {row[0]: int(row[1] or 0) for row in cursor.fetchall()}
-        positive_sessions = [
-            sess for sess in sessions_list if seed_counts.get(sess, 0) > 0
-        ]
-        fp_counts: dict[tuple[date, int], int] = {}
-        if positive_sessions:
-            cursor.execute(
-                """SELECT target_session, horizon, count(*)::bigint
-                   FROM stock.source_forward_path_facts
-                   WHERE target_session=ANY(%s::date[])
-                     AND horizon=ANY(%s)
-                   GROUP BY target_session, horizon""",
-                (positive_sessions, sorted(all_horizons)),
-            )
-            fp_counts = {
-                (row[0], int(row[1])): int(row[2] or 0) for row in cursor.fetchall()
-            }
+        expected_by_sess: dict[date, int] = {}
+        fp_stats: dict[tuple[date, int], tuple[int, int]] = {}
+        for sess_d, exp_c, h_val, tot_c, match_c in cursor.fetchall():
+            expected_by_sess[sess_d] = int(exp_c or 0)
+            if h_val is not None:
+                fp_stats[(sess_d, int(h_val))] = (int(tot_c or 0), int(match_c or 0))
     for sess, ordered_h in need_check.items():
-        seed_cnt = seed_counts.get(sess, 0)
-        if seed_cnt <= 0:
+        exp_cnt = expected_by_sess.get(sess, 0)
+        if exp_cnt <= 0:
             result[sess] = False
         else:
             result[sess] = all(
-                fp_counts.get((sess, h), 0) == seed_cnt for h in ordered_h
+                fp_stats.get((sess, h), (0, 0)) == (exp_cnt, exp_cnt) for h in ordered_h
             )
     return result
 
