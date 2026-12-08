@@ -552,6 +552,23 @@ def register_ex_dividend_dynamic_recompute_units(
         plan.setdefault("endpoint_capture_ids_by_session", {}).update(
             dyn_px["endpoint_capture_ids_by_session"]
         )
+        # 为动态回溯的历史 CORE_PROFILE/D0 日按官方日历实际可用会话数收窄窗口，
+        # 防止较早动态历史日沿用最新日的大窗口触发 UNKNOWN_CALENDAR。
+        from stock_a.application.data_jobs import _load_official_sessions
+
+        _c_id, _c_rev, _off_sess = _load_official_sessions(cutoff_d_ex)
+        base_prof_win = int(plan.get("profile_history_session_count") or 1)
+        prof_win_map = plan.setdefault("profile_history_session_counts_by_session", {})
+        d0_win_map = plan.setdefault("d0_profile_history_session_counts_by_session", {})
+        for d_obj in all_dyn_days:
+            d_iso = d_obj.isoformat()
+            avail_cal = sum(1 for s in _off_sess if s <= d_obj)
+            if avail_cal > 0:
+                eff_win = min(base_prof_win, avail_cal)
+                if d_iso not in prof_win_map:
+                    prof_win_map[d_iso] = eff_win
+                if d_iso not in d0_win_map:
+                    d0_win_map[d_iso] = eff_win
     dyn_r03_days = sorted(
         {
             date.fromisoformat(d_iso)
@@ -605,15 +622,60 @@ def resolve_r03_upstream_cascade_preserve_bounds(
         if preserve_t0 is not None:
             preserve_ev = preserve_t0
         elif str(plan.get("mode") or "") in {"MANUAL_DAILY", "FILL_MISSING"}:
+            # 仅当 from_session 的有效 QFQ 行情确实关联该除权换基捕获，且存在未闭合的
+            # 换基保留 Episode 或 UPSTREAM_SOURCE_CHANGED 业务缺口时才推断边界，
+            # 严禁因历史上已完结的无关换基捕获误冻结后续普通补缺。
             cursor.execute(
-                """SELECT MIN(COALESCE(target_session, range_end_session))
-                   FROM stock.source_captures
-                   WHERE parser_contract = 'BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'
-                     AND unit_contract_version IS NOT NULL
-                     AND unit_contract_version <> ''
-                     AND COALESCE(target_session, range_end_session) > %s
-                     AND COALESCE(target_session, range_end_session) <= %s""",
-                (from_session, cutoff),
+                """SELECT MIN(COALESCE(c.target_session, c.range_end_session))
+                   FROM stock.source_captures c
+                   WHERE c.parser_contract = 'BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'
+                     AND c.unit_contract_version IS NOT NULL
+                     AND c.unit_contract_version <> ''
+                     AND COALESCE(c.target_session, c.range_end_session) > %s
+                     AND COALESCE(c.target_session, c.range_end_session) <= %s
+                     AND EXISTS (
+                         SELECT 1
+                         FROM stock.source_raw_daily b
+                         WHERE b.session_date = %s
+                           AND b.qfq_source_capture_id = c.capture_id
+                     )
+                     AND (
+                         EXISTS (
+                             SELECT 1
+                             FROM stock.r03_sector_rotation_episodes e
+                             WHERE e.t0_session >= %s
+                               AND e.t0_session < COALESCE(c.target_session, c.range_end_session)
+                               AND NOT EXISTS (
+                                   SELECT 1
+                                   FROM stock.r03_sector_rotation_day_states s
+                                   WHERE s.episode_id = e.id
+                               )
+                         )
+                         OR EXISTS (
+                             SELECT 1
+                             FROM stock.data_job_progress p
+                             WHERE p.target_session = %s
+                               AND p.business_table IN (
+                                   'stock.source_symbol_price_profiles',
+                                   'stock.source_cross_section_day_facts',
+                                   'stock.r03_sector_rotation_day_states',
+                                   'stock.r03_sector_rotation_episodes'
+                               )
+                               AND p.error_code = 'UPSTREAM_SOURCE_CHANGED'
+                               AND p.status IN ('NOT_COMPUTED', 'INCOMPLETE')
+                               AND NOT EXISTS (
+                                   SELECT 1
+                                   FROM stock.data_job_progress p2
+                                   WHERE p2.target_session = p.target_session
+                                     AND p2.business_table = p.business_table
+                                     AND p2.status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+                                     AND p2.completed_at IS NOT NULL
+                                     AND COALESCE(p2.updated_at, p2.completed_at)
+                                         >= COALESCE(p.updated_at, p.started_at)
+                               )
+                         )
+                     )""",
+                (from_session, cutoff, from_session, from_session, from_session),
             )
             row = cursor.fetchone()
             if row and type(row[0]) is date:

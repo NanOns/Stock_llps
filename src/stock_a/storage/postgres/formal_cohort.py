@@ -522,7 +522,8 @@ def persist_formal_cohort_day(
     ):
         changed_rules: set[str] = set()
         stock_state_changed_keys: set[tuple[str, str]] = set()
-        basket_members_invalidated = False
+        stock_universe_membership_changed = False
+        changed_stock_universe_entities: set[str] = set()
         basket_returns_invalidated = False
         cursor.execute(
             f"""SELECT {", ".join(_EVAL_COLUMNS)}
@@ -582,8 +583,11 @@ def persist_formal_cohort_day(
                     )
                     if not is_single_rule_backfill:
                         basket_returns_invalidated = True
-                        if old_row is not None or other_universe_ref is not None:
-                            basket_members_invalidated = True
+                        if time_lane == "H" and (
+                            old_row is not None or other_universe_ref is not None
+                        ):
+                            stock_universe_membership_changed = True
+                            changed_stock_universe_entities.add(str(key[2]))
                     stock_state_changed_keys.add((key[0], key[2]))
                 continue
             if any(old_row[index] != new_row[index] for index in compare_eval_fields):
@@ -592,7 +596,9 @@ def persist_formal_cohort_day(
                     old_row[index] != new_row[index] for index in (4, 5, 6, 7)
                 ):
                     basket_returns_invalidated = True
-                    basket_members_invalidated = True
+                    if time_lane == "H":
+                        stock_universe_membership_changed = True
+                        changed_stock_universe_entities.add(str(key[2]))
                 if old_row[2] == "STOCK" and old_row[8] != new_row[8]:
                     stock_state_changed_keys.add((key[0], key[2]))
 
@@ -628,12 +634,14 @@ def persist_formal_cohort_day(
             supplier_rebase_capture_ids = {int(r[0]) for r in cursor.fetchall()}
 
         effective_observations: list[tuple[Any, ...]] = []
+        rebase_preserved_obs_keys: set[tuple[str, str, str, str]] = set()
         for row in observations:
             obs_k = (str(row[2]), str(row[3]), str(row[4]), str(row[5]))
             old_row = old_obs_by_key.get(obs_k)
             if old_row is None:
                 effective_observations.append(tuple(row))
                 continue
+            old_values = old_row[1:]
             old_cap = parse_qfq_capture_id_from_coordinate(old_row[15])
             new_cap = parse_qfq_capture_id_from_coordinate(row[14])
             is_rebase_coord = (
@@ -641,9 +649,17 @@ def persist_formal_cohort_day(
                 and new_cap in supplier_rebase_capture_ids
                 and (old_cap is None or new_cap != old_cap)
             )
+            if (
+                is_rebase_coord
+                and len(old_values) >= 42
+                and old_values[28] == "OBSERVED"
+                and old_values[12] is not None
+                and old_values[13] is not None
+            ):
+                rebase_preserved_obs_keys.add(obs_k)
             effective_observations.append(
                 merge_preserved_frozen_observation_row(
-                    old_row[1:],
+                    old_values,
                     row,
                     time_lane=time_lane,
                     new_coord_is_supplier_rebase=is_rebase_coord,
@@ -673,8 +689,8 @@ def persist_formal_cohort_day(
             old_member_basis_by_symbol.keys() & new_member_basis_by_symbol.keys()
         ):
             if old_member_basis_by_symbol[symbol] != new_member_basis_by_symbol[symbol]:
+                # 局部观察价格/特征变化仅失效非冻结收益，严禁整日删除已冻结篮子成员及权重。
                 basket_returns_invalidated = True
-                basket_members_invalidated = True
         # 仅比较金融与身份实质字段；纯溯源时钟(source_available_at/first_captured_at)与说明(reason_codes)不触发后继失效。
         non_financial_obs_indexes = {25, 26, 27}
         financial_obs_indexes = tuple(
@@ -702,9 +718,20 @@ def persist_formal_cohort_day(
             for key in obs_keys_that_changed
             if key in old_obs_by_key
         }
+        # 仅允许 H 通道非换基保护的普通错值纠正/删除触发 H 后代递归清理与 M5 对照组重选；
+        # 真实 L/LATE 冻结观察及换基保护观察严禁间接删除后代观察或合法固定 M5 对照组。
+        h_non_rebase_changed_obs_ids = (
+            {
+                int(old_obs_by_key[key][0])
+                for key in obs_keys_that_changed
+                if key in old_obs_by_key and key not in rebase_preserved_obs_keys
+            }
+            if time_lane == "H"
+            else set()
+        )
         descendant_ids: set[int] = set()
         affected_session_by_id: dict[int, date] = {}
-        if changed_obs_ids:
+        if h_non_rebase_changed_obs_ids:
             current_existing_ids = {
                 int(old_obs_by_key[key][0])
                 for key in incoming_obs_by_key
@@ -714,23 +741,27 @@ def persist_formal_cohort_day(
                 """WITH RECURSIVE affected(id,t0_session) AS (
                        SELECT o.id,o.t0_session
                        FROM stock.formal_research_observations o
-                       WHERE o.id=ANY(%s::bigint[])
+                       WHERE o.id=ANY(%s::bigint[]) AND o.time_lane='H'
                        UNION
                        SELECT child.id,child.t0_session
                        FROM stock.formal_research_observations child
                        JOIN affected parent ON child.parent_observation_id=parent.id
+                       WHERE child.time_lane='H'
                    )
                    SELECT id,t0_session FROM affected ORDER BY id""",
-                (sorted(changed_obs_ids),),
+                (sorted(h_non_rebase_changed_obs_ids),),
             )
             affected_rows = cursor.fetchall()
             affected_session_by_id = {int(row[0]): row[1] for row in affected_rows}
             descendant_ids = (
-                set(affected_session_by_id) - changed_obs_ids - current_existing_ids
+                set(affected_session_by_id)
+                - h_non_rebase_changed_obs_ids
+                - current_existing_ids
             )
             if descendant_ids:
                 cursor.execute(
-                    "DELETE FROM stock.formal_research_observations WHERE id=ANY(%s::bigint[])",
+                    """DELETE FROM stock.formal_research_observations
+                       WHERE id=ANY(%s::bigint[]) AND time_lane='H'""",
                     (sorted(descendant_ids),),
                 )
         eval_id_by_key: dict[tuple[str, str, str], int] = {}
@@ -916,12 +947,39 @@ def persist_formal_cohort_day(
                     (target_session, time_lane, rule_array),
                 )
 
-        # G01：区分非冻结收益失效与冻结成员重选；不因重产 evaluations 误删已保留冻结篮子成员。
-        if basket_members_invalidated:
+        # G01/G02：仅在 H 通道且无 L/LATE 冻结观察保护、且股票总体身份/成员确实变化时，
+        # 精准清理受影响的 MARKET 或包含变更成员的行业/概念篮子；严禁整日无差别删除合法冻结成员及 SELF_BASKET 权重。
+        if stock_universe_membership_changed and time_lane == "H":
             cursor.execute(
-                "DELETE FROM stock.formal_forward_benchmark_members WHERE t0_session=%s",
+                """SELECT EXISTS (
+                       SELECT 1 FROM stock.formal_research_observations
+                       WHERE t0_session=%s AND time_lane IN ('L','LATE')
+                   )""",
                 (target_session,),
             )
+            has_pit_obs = bool(cursor.fetchone()[0])
+            if not has_pit_obs:
+                changed_entities = sorted(changed_stock_universe_entities)
+                cursor.execute(
+                    """WITH affected_groups AS (
+                           SELECT DISTINCT benchmark_kind, benchmark_ref_id
+                           FROM stock.formal_forward_benchmark_members
+                           WHERE t0_session=%s
+                             AND (
+                                 benchmark_kind='MARKET'
+                                 OR (
+                                     benchmark_kind IN ('PRIMARY_INDUSTRY','SUPPORT_CONCEPT')
+                                     AND member_entity_id=ANY(%s::text[])
+                                 )
+                             )
+                       )
+                       DELETE FROM stock.formal_forward_benchmark_members m
+                       USING affected_groups g
+                       WHERE m.t0_session=%s
+                         AND m.benchmark_kind=g.benchmark_kind
+                         AND m.benchmark_ref_id=g.benchmark_ref_id""",
+                    (target_session, changed_entities, target_session),
+                )
         if basket_returns_invalidated:
             cursor.execute(
                 "DELETE FROM stock.formal_forward_benchmarks WHERE t0_session=%s",
@@ -950,6 +1008,9 @@ def persist_formal_cohort_day(
             )
 
         affected_ids = set(changed_obs_ids) | set(descendant_ids)
+        m5_control_affected_ids = set(h_non_rebase_changed_obs_ids) | set(
+            descendant_ids
+        )
         if affected_ids:
             ids = sorted(affected_ids)
             cursor.execute(
@@ -965,12 +1026,13 @@ def persist_formal_cohort_day(
                 (ids,),
             )
             cursor.execute(
-                "DELETE FROM stock.formal_m5_matched_controls WHERE observation_id=ANY(%s::bigint[])",
-                (ids,),
-            )
-            cursor.execute(
                 "DELETE FROM stock.formal_structure_first_events WHERE observation_id=ANY(%s::bigint[])",
                 (ids,),
+            )
+        if m5_control_affected_ids:
+            cursor.execute(
+                "DELETE FROM stock.formal_m5_matched_controls WHERE observation_id=ANY(%s::bigint[])",
+                (sorted(m5_control_affected_ids),),
             )
         descendant_sessions = sorted(
             {

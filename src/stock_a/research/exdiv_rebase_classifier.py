@@ -199,7 +199,7 @@ def _qfq_trade_state(row: Mapping[str, Any]) -> str:
 
 
 def _raw_trade_state(row: Mapping[str, Any]) -> str:
-    state, _ = trade_status_state_from_pg_row(row, price_coordinate="UNADJUSTED")
+    state, _ = trade_status_state_from_pg_row(row, price_coordinate="RAW_UNADJUSTED")
     return state
 
 

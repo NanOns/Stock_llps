@@ -3334,11 +3334,13 @@ def build_data_job_plan(
                     r03_idx = eligible.index(r03_day)
                     if (
                         r03_idx >= 1
+                        and r03_idx >= CORE_MAX_ACTUAL_LOOKBACK
                         and eligible[r03_idx - 1] in available_raw_sessions_for_warmup
                     ):
                         r03_t1_warmup.add(eligible[r03_idx - 1])
                     if (
                         r03_idx >= 3
+                        and r03_idx - 2 >= CORE_MAX_ACTUAL_LOOKBACK
                         and eligible[r03_idx - 3] in available_raw_sessions_for_warmup
                     ):
                         r03_t3_warmup.add(eligible[r03_idx - 3])
@@ -3492,13 +3494,18 @@ def build_data_job_plan(
         if previous:
             d0_inputs[day] = (previous[-1], day)
             required_raw_sessions.update(d0_inputs[day])
-            try:
-                d0_profile_inputs[day] = recent_official_sessions(
-                    eligible, through=day, count=profile_history
-                )
+            if day in r03_warmup_only_profile_days and profile_inputs.get(day):
+                d0_profile_inputs[day] = profile_inputs[day]
                 required_raw_sessions.update(d0_profile_inputs[day])
-            except DataJobError:
-                d0_profile_inputs[day] = ()
+            else:
+                try:
+                    d0_profile_inputs[day] = recent_official_sessions(
+                        eligible, through=day, count=profile_history
+                    )
+                    required_raw_sessions.update(d0_profile_inputs[day])
+                except DataJobError:
+                    d0_profile_inputs[day] = profile_inputs.get(day, ())
+                    required_raw_sessions.update(d0_profile_inputs[day])
         else:
             d0_inputs[day] = ()
     if d1_sessions and current_d1_window is not None:
@@ -4309,11 +4316,16 @@ def build_data_job_plan(
         mark_completed_history_units_no_change,
     )
 
+    # 仅以本次实际缺失且将由 BAOSTOCK_PRICES 新采集的价格会话作为价格变动下界；
+    # 已完整落库的历史价格会话不得阻断已完成历史业务单元的 NO_CHANGE 复用（B01）。
+    actual_fillable_price_sessions = (
+        fillable_price_sessions & set(missing_raw) if source_will_fill_prices else set()
+    )
     mark_completed_history_units_no_change(
         units,
         operation=operation,
-        source_will_fill_prices=source_will_fill_prices,
-        fillable_price_sessions=fillable_price_sessions,
+        source_will_fill_prices=bool(actual_fillable_price_sessions),
+        fillable_price_sessions=actual_fillable_price_sessions,
         replace_known_incomplete_observation_successors=bool(
             request.get("replace_known_incomplete_observation_successors")
         ),
@@ -10298,7 +10310,22 @@ class DataJobCoordinator:
                 "BLACKLIST_STOP",
                 "BaoStock 触发风控黑名单限制（10001011），已立即长停保护；请勿短时间重复请求，建议间隔数小时或次日再试。",
             )
-        if code_u.startswith(("BLOCKED_", "NOT_AUTHORIZED", "DATA_JOB_")):
+        if code_u.startswith(("BLOCKED_", "NOT_AUTHORIZED", "DATA_JOB_")) or (
+            code_u.startswith("EX_DIVIDEND_")
+            and not any(
+                kw in msg_l
+                for kw in (
+                    "timed out",
+                    "timeout",
+                    "连接超时",
+                    "网络",
+                    "socket",
+                    "10002007",
+                    "connection reset",
+                    "temporarily unavailable",
+                )
+            )
+        ):
             return ("FATAL", error_message)
         transient_codes = (
             "BAOSTOCK_NETWORK",

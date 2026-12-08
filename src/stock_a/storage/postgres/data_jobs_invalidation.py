@@ -789,7 +789,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                      ON (e.d0_fact_id = d.id OR e.adjacent_d0_fact_id = d.id)
                    WHERE d.target_session = ANY(%s::date[])
                      AND (
-                         %s::date IS NULL
+                         d.target_session = ANY(%s::date[])
+                         OR %s::date IS NULL
                          OR d.target_session >= %s
                          OR (%s::text[] IS NOT NULL AND d.source_symbol = ANY(%s::text[]))
                      )
@@ -807,6 +808,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                SELECT id, target_session FROM seed_enrollments""",
             (
                 d0_list,
+                cs_list,
                 effective_frozen_evidence,
                 effective_frozen_evidence,
                 true_non_prop_list or None,
