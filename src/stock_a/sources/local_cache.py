@@ -1639,6 +1639,190 @@ def write_baostock_daily_cache(
 
 
 # ---------------------------------------------------------------------------
+# 1b. BaoStock 按日全市场日线（query_daily_history_k_AStock）与每日复权因子
+#     （query_daily_adjust_factor）原始响应缓存
+# ---------------------------------------------------------------------------
+
+_BAOSTOCK_MARKET_DAY_K_SCHEMA = "BAOSTOCK_MARKET_DAY_K_RAW_CACHE/R1"
+_BAOSTOCK_MARKET_DAY_ADJ_SCHEMA = "BAOSTOCK_MARKET_DAY_ADJUST_FACTOR_RAW_CACHE/R1"
+
+
+def _baostock_market_day_path(root: Path, *, kind: str, session_date: str) -> Path:
+    day_obj = date.fromisoformat(session_date)
+    ym = day_obj.strftime("%Y-%m")
+    return root / "baostock" / "market_day" / kind / ym / f"{session_date}.json.gz"
+
+
+def read_baostock_market_day_k_cache(
+    config: Mapping[str, Any] | None,
+    *,
+    session_date: str,
+) -> dict[str, Any] | None:
+    """读取指定交易日全市场未复权日线原始缓存；缺损或损坏返回 None。"""
+    root = resolve_active_cache_root(config, create_if_missing=False)
+    if root is None:
+        return None
+    _track_phase("CACHE_READ")
+    path = _baostock_market_day_path(root, kind="raw3", session_date=session_date)
+    if not path.is_file():
+        _track_inc("cache_misses", 1)
+        return None
+    payload = _read_json_gz(path)
+    if (
+        not isinstance(payload, Mapping)
+        or payload.get("cache_schema") != _BAOSTOCK_MARKET_DAY_K_SCHEMA
+        or payload.get("source") != "BAOSTOCK"
+        or payload.get("api") != "query_daily_history_k_AStock"
+        or payload.get("session_date") != session_date
+        or payload.get("complete") is not True
+        or payload.get("query_error_code") != "0"
+        or not isinstance(payload.get("response_fields"), list)
+        or not payload.get("response_fields")
+        or not isinstance(payload.get("raw_row_values"), list)
+    ):
+        _track_inc("cache_corrupt", 1)
+        return None
+    _track_inc("cache_hits", 1)
+    return {
+        "status": "RESPONSE_RECEIVED",
+        "complete": True,
+        "session_date": session_date,
+        "query_error_code": "0",
+        "query_error_message": str(payload.get("query_error_message") or ""),
+        "response_fields": tuple(str(f) for f in payload["response_fields"]),
+        "raw_row_values": [list(r) for r in payload["raw_row_values"]],
+        "request_started_at": payload.get("request_started_at"),
+        "request_completed_at": payload.get("request_completed_at"),
+        "sdk_version": payload.get("sdk_version"),
+        "cache_hit": True,
+    }
+
+
+def write_baostock_market_day_k_cache(
+    config: Mapping[str, Any] | None,
+    *,
+    session_date: str,
+    response: Mapping[str, Any],
+    sdk_version: str | None = None,
+) -> Path | None:
+    """原子写入指定交易日全市场未复权日线原始响应缓存。"""
+    if (
+        response.get("complete") is not True
+        or response.get("status") != "RESPONSE_RECEIVED"
+        or response.get("query_error_code") != "0"
+    ):
+        return None
+    root = resolve_active_cache_root(config, create_if_missing=True)
+    if root is None:
+        return None
+    target = _baostock_market_day_path(root, kind="raw3", session_date=session_date)
+    payload: dict[str, Any] = {
+        "cache_schema": _BAOSTOCK_MARKET_DAY_K_SCHEMA,
+        "source": "BAOSTOCK",
+        "api": "query_daily_history_k_AStock",
+        "session_date": session_date,
+        "query_error_code": "0",
+        "query_error_message": str(response.get("query_error_message") or ""),
+        "complete": True,
+        "sdk_version": sdk_version or response.get("sdk_version"),
+        "request_started_at": response.get("request_started_at"),
+        "request_completed_at": response.get("request_completed_at"),
+        "response_fields": list(response.get("response_fields") or ()),
+        "raw_row_values": [list(r) for r in (response.get("raw_row_values") or ())],
+    }
+    _track_phase("CACHE_WRITE")
+    _atomic_write_json_gz(target, payload)
+    _track_inc("cache_writes", 1)
+    return target
+
+
+def read_baostock_market_day_adjust_factor_cache(
+    config: Mapping[str, Any] | None,
+    *,
+    session_date: str,
+) -> dict[str, Any] | None:
+    """读取指定交易日全市场复权因子原始缓存；缺损或损坏返回 None。"""
+    root = resolve_active_cache_root(config, create_if_missing=False)
+    if root is None:
+        return None
+    _track_phase("CACHE_READ")
+    path = _baostock_market_day_path(
+        root, kind="adjust_factor", session_date=session_date
+    )
+    if not path.is_file():
+        _track_inc("cache_misses", 1)
+        return None
+    payload = _read_json_gz(path)
+    if (
+        not isinstance(payload, Mapping)
+        or payload.get("cache_schema") != _BAOSTOCK_MARKET_DAY_ADJ_SCHEMA
+        or payload.get("source") != "BAOSTOCK"
+        or payload.get("api") != "query_daily_adjust_factor"
+        or payload.get("session_date") != session_date
+        or payload.get("complete") is not True
+        or payload.get("query_error_code") != "0"
+        or not isinstance(payload.get("response_fields"), list)
+        or not isinstance(payload.get("raw_row_values"), list)
+    ):
+        _track_inc("cache_corrupt", 1)
+        return None
+    _track_inc("cache_hits", 1)
+    return {
+        "status": "RESPONSE_RECEIVED",
+        "complete": True,
+        "session_date": session_date,
+        "query_error_code": "0",
+        "query_error_message": str(payload.get("query_error_message") or ""),
+        "response_fields": tuple(str(f) for f in payload["response_fields"]),
+        "raw_row_values": [list(r) for r in payload["raw_row_values"]],
+        "request_started_at": payload.get("request_started_at"),
+        "request_completed_at": payload.get("request_completed_at"),
+        "sdk_version": payload.get("sdk_version"),
+        "cache_hit": True,
+    }
+
+
+def write_baostock_market_day_adjust_factor_cache(
+    config: Mapping[str, Any] | None,
+    *,
+    session_date: str,
+    response: Mapping[str, Any],
+    sdk_version: str | None = None,
+) -> Path | None:
+    """原子写入指定交易日全市场复权因子原始响应缓存。"""
+    if (
+        response.get("complete") is not True
+        or response.get("status") != "RESPONSE_RECEIVED"
+        or response.get("query_error_code") != "0"
+    ):
+        return None
+    root = resolve_active_cache_root(config, create_if_missing=True)
+    if root is None:
+        return None
+    target = _baostock_market_day_path(
+        root, kind="adjust_factor", session_date=session_date
+    )
+    payload: dict[str, Any] = {
+        "cache_schema": _BAOSTOCK_MARKET_DAY_ADJ_SCHEMA,
+        "source": "BAOSTOCK",
+        "api": "query_daily_adjust_factor",
+        "session_date": session_date,
+        "query_error_code": "0",
+        "query_error_message": str(response.get("query_error_message") or ""),
+        "complete": True,
+        "sdk_version": sdk_version or response.get("sdk_version"),
+        "request_started_at": response.get("request_started_at"),
+        "request_completed_at": response.get("request_completed_at"),
+        "response_fields": list(response.get("response_fields") or ()),
+        "raw_row_values": [list(r) for r in (response.get("raw_row_values") or ())],
+    }
+    _track_phase("CACHE_WRITE")
+    _atomic_write_json_gz(target, payload)
+    _track_inc("cache_writes", 1)
+    return target
+
+
+# ---------------------------------------------------------------------------
 # 2. BaoStock 证券主资料（stock_basic）
 # ---------------------------------------------------------------------------
 

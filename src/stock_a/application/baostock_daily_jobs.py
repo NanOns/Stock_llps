@@ -2932,3 +2932,496 @@ def backfill_ex_dividend_qfq_history(
         "updated_rows": updated_rows,
         "readback_verified": True,
     }
+
+
+def fetch_baostock_market_day_window(
+    *,
+    sessions: Sequence[date],
+    pending_raw_symbols: Sequence[str],
+    pending_qfq_symbols: Sequence[str],
+    eligible_sessions_by_symbol: Mapping[str, Sequence[date]],
+    cutoff: date,
+    units: BaoUnitContract,
+    config: Mapping[str, Any] | None = None,
+    official_sessions: Sequence[date] | None = None,
+    query_timeout_seconds: float = 60.0,
+    enforce_quota: bool = True,
+    bypass_cache: bool = False,
+    request_attempt_offsets: Mapping[str, Mapping[str, int]] | None = None,
+    progress_callback: Callable[[Mapping[str, Any]], None] | None = None,
+    sdk_loader: Callable[[], tuple[Any, str | None]] | None = None,
+) -> dict[str, Any]:
+    """按官方交易日调用 BaoStock query_daily_history_k_AStock 与 query_daily_adjust_factor：
+    - 未复权（adjustflag=3）：每天仅 1 次请求覆盖全市场全部股票并规范化；
+    - 前复权（adjustflag=2）：结合每日复权因子精确识别窗口内及之后发生过除权除息的股票，
+      无除权股基准因子恒为 1.0 直接等价闭合，有除权股交由调用方走 query_history_k_data_plus(adjustflag=2) 官方换基。
+    """
+    from datetime import timezone
+    from stock_a.application.trading_day_resolver import resolve_clock_latest_session
+    from stock_a.sources import local_cache
+    from stock_a.sources.baostock.client import (
+        query_daily_market_adjust_factor,
+        query_daily_market_k_astock,
+    )
+
+    started = perf_counter()
+    ordered_sessions = tuple(sorted(set(sessions)))
+    raw_syms = tuple(dict.fromkeys(str(s) for s in pending_raw_symbols))
+    qfq_syms = tuple(dict.fromkeys(str(s) for s in pending_qfq_symbols))
+    if not ordered_sessions or (not raw_syms and not qfq_syms):
+        return {
+            "status": "SKIPPED",
+            "api_calls": 0,
+            "login_batches": 0,
+            "raw_symbols": (),
+            "raw_records_by_symbol": {},
+            "raw_attempts": {},
+            "qfq_direct_symbols": (),
+            "qfq_direct_records_by_symbol": {},
+            "qfq_direct_attempts": {},
+            "qfq_ex_dividend_symbols": (),
+            "ex_dividend_symbols": (),
+            "errors": (),
+            "elapsed_seconds": 0.0,
+        }
+
+    timeout_s = max(60.0, float(query_timeout_seconds))
+    total_api_calls = 0
+    total_login_batches = 0
+    errors: list[dict[str, Any]] = []
+    # 按日缓存已规范化的全市场未复权行：{session: {symbol: (BaoDailyObservation, raw_dict, fields_tuple, captured_at, started_iso, completed_iso)}}
+    market_day_rows_by_session: dict[
+        date,
+        dict[
+            str,
+            tuple[
+                BaoDailyObservation, dict[str, str], tuple[str, ...], datetime, str, str
+            ],
+        ],
+    ] = {}
+    day_meta: dict[date, tuple[tuple[str, ...], str, str, datetime]] = {}
+
+    for day_idx, day in enumerate(ordered_sessions, start=1):
+        day_iso = day.isoformat()
+        cached_k = (
+            None
+            if bypass_cache
+            else local_cache.read_baostock_market_day_k_cache(
+                config, session_date=day_iso
+            )
+        )
+        if cached_k is not None:
+            res_k = cached_k
+        else:
+            res_k = query_daily_market_k_astock(
+                day,
+                timeout_seconds=timeout_s,
+                config=config,
+                enforce_quota=enforce_quota,
+                sdk_loader=sdk_loader,
+            )
+            total_api_calls += int(res_k.get("api_calls") or 0)
+            total_login_batches += int(res_k.get("login_batches") or 0)
+            if (
+                res_k.get("complete") is True
+                and res_k.get("status") == "RESPONSE_RECEIVED"
+                and res_k.get("query_error_code") == "0"
+                and res_k.get("raw_row_values")
+            ):
+                local_cache.write_baostock_market_day_k_cache(
+                    config,
+                    session_date=day_iso,
+                    response=res_k,
+                    sdk_version=res_k.get("sdk_version"),
+                )
+
+        if (
+            res_k.get("complete") is not True
+            or res_k.get("status") != "RESPONSE_RECEIVED"
+            or res_k.get("query_error_code") != "0"
+            or not res_k.get("raw_row_values")
+        ):
+            errors.append(
+                {
+                    "api": "query_daily_history_k_AStock",
+                    "session_date": day_iso,
+                    "status": res_k.get("status"),
+                    "error_code": res_k.get("query_error_code"),
+                    "error_message": res_k.get("query_error_message"),
+                }
+            )
+            return {
+                "status": "INCOMPLETE",
+                "api_calls": total_api_calls,
+                "login_batches": total_login_batches,
+                "raw_symbols": (),
+                "raw_records_by_symbol": {},
+                "raw_attempts": {},
+                "qfq_direct_symbols": (),
+                "qfq_direct_records_by_symbol": {},
+                "qfq_direct_attempts": {},
+                "qfq_ex_dividend_symbols": (),
+                "ex_dividend_symbols": (),
+                "errors": tuple(errors),
+                "elapsed_seconds": perf_counter() - started,
+            }
+
+        fields_k = tuple(str(f) for f in (res_k.get("response_fields") or ()))
+        started_iso = str(
+            res_k.get("request_started_at") or datetime.now(timezone.utc).isoformat()
+        )
+        completed_iso = str(res_k.get("request_completed_at") or started_iso)
+        captured_dt = _response_time(completed_iso)
+        if captured_dt is None:
+            captured_dt = datetime.now(timezone.utc)
+        day_meta[day] = (fields_k, started_iso, completed_iso, captured_dt)
+
+        day_map: dict[
+            str,
+            tuple[
+                BaoDailyObservation, dict[str, str], tuple[str, ...], datetime, str, str
+            ],
+        ] = {}
+        field_count = len(fields_k)
+        for raw_vals in res_k.get("raw_row_values") or ():
+            if len(raw_vals) != field_count:
+                continue
+            row_dict = dict(zip(fields_k, raw_vals))
+            raw_code = row_dict.get("code")
+            norm_sym = (
+                normalize_baostock_symbol(raw_code)
+                if isinstance(raw_code, str)
+                else None
+            )
+            if norm_sym is None:
+                continue
+            try:
+                obs = normalize_daily_row(
+                    row_dict,
+                    returned_fields=fields_k,
+                    field_map=_FIELD_MAP,
+                    units=units,
+                    adjustflag="3",
+                )
+            except (BaoStockResponseContractError, ContractError):
+                continue
+            if obs.session_date != day:
+                continue
+            day_map[norm_sym] = (
+                obs,
+                row_dict,
+                fields_k,
+                captured_dt,
+                started_iso,
+                completed_iso,
+            )
+        market_day_rows_by_session[day] = day_map
+
+        if callable(progress_callback):
+            try:
+                progress_callback(
+                    {
+                        "phase": "FETCHING",
+                        "coordinate": "RAW_UNADJUSTED",
+                        "batch_index": day_idx,
+                        "total_batches": len(ordered_sessions),
+                        "processed_symbols": len(raw_syms)
+                        if day_idx == len(ordered_sessions)
+                        else int(len(raw_syms) * day_idx / len(ordered_sessions)),
+                        "total_symbols": max(len(raw_syms), len(qfq_syms)),
+                        "succeeded_symbols": len(day_map),
+                        "batch_failed": 0,
+                        "retry_count": 0,
+                        "api_calls": total_api_calls,
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    # 构造未复权（RAW_UNADJUSTED）同构记录与请求尝试台账
+    raw_offsets = (
+        request_attempt_offsets.get("RAW_UNADJUSTED", {})
+        if isinstance(request_attempt_offsets, Mapping)
+        else {}
+    )
+    raw_records_by_symbol: dict[str, list[BaoStockPriceWindowRecord]] = {}
+    raw_attempts: dict[str, dict[str, Any]] = {}
+    for sym in raw_syms:
+        sym_eligible = tuple(
+            d
+            for d in eligible_sessions_by_symbol.get(sym, ())
+            if d in market_day_rows_by_session
+        )
+        sym_records: list[BaoStockPriceWindowRecord] = []
+        sym_row_cnt = 0
+        sym_started_list: list[str] = []
+        sym_completed_list: list[str] = []
+        sym_fields: tuple[str, ...] | None = None
+        for d in sym_eligible:
+            entry = market_day_rows_by_session[d].get(sym)
+            meta_fields, meta_start, meta_end, meta_dt = day_meta[d]
+            sym_started_list.append(meta_start)
+            sym_completed_list.append(meta_end)
+            if sym_fields is None:
+                sym_fields = meta_fields
+            if entry is not None:
+                obs, _rdict, f_tup, cap_dt, _s_iso, _c_iso = entry
+                sym_row_cnt += 1
+                sym_fields = f_tup
+                sym_records.append(
+                    BaoStockPriceWindowRecord(
+                        source_symbol=sym,
+                        requested_source_code=sym.lower(),
+                        source_code=obs.source_code,
+                        session_date=d,
+                        raw_observation=obs,
+                        qfq_ohlc=None,
+                        qfq_observation=None,
+                        response_fields_by_coordinate={"RAW_UNADJUSTED": f_tup},
+                        raw_captured_at=cap_dt,
+                        qfq_captured_at=None,
+                        coverage_status="QFQ_BAR_MISSING_UNKNOWN",
+                    )
+                )
+            else:
+                sym_records.append(
+                    BaoStockPriceWindowRecord(
+                        source_symbol=sym,
+                        requested_source_code=sym.lower(),
+                        source_code=sym.lower(),
+                        session_date=d,
+                        raw_observation=None,
+                        qfq_ohlc=None,
+                        qfq_observation=None,
+                        response_fields_by_coordinate={"RAW_UNADJUSTED": meta_fields},
+                        raw_captured_at=meta_dt,
+                        qfq_captured_at=None,
+                        coverage_status="NO_BAR_IN_EITHER_COORDINATE_UNKNOWN",
+                    )
+                )
+        raw_records_by_symbol[sym] = sym_records
+        raw_attempts[sym] = {
+            "request_started_at": min(sym_started_list)
+            if sym_started_list
+            else datetime.now(timezone.utc).isoformat(),
+            "request_completed_at": max(sym_completed_list)
+            if sym_completed_list
+            else datetime.now(timezone.utc).isoformat(),
+            "status": "RESPONSE_RECEIVED",
+            "response_row_count": sym_row_cnt,
+            "attempt_count": int(raw_offsets.get(sym, 0) or 0) + 1,
+            "local_error": None,
+            "returned_fields": sym_fields or (),
+        }
+
+    # 检查复权因子，识别窗口内及至最新交易日之间所有除权除息股票
+    qfq_direct_symbols: list[str] = []
+    qfq_ex_dividend_symbols: list[str] = []
+    qfq_direct_records_by_symbol: dict[str, list[BaoStockPriceWindowRecord]] = {}
+    qfq_direct_attempts: dict[str, dict[str, Any]] = {}
+    ex_dividend_set: set[str] = set()
+
+    if qfq_syms:
+        clock_latest = resolve_clock_latest_session()["calendar_latest_session"]
+        extra_tail_days: list[date] = []
+        if ordered_sessions[-1] < clock_latest:
+            if official_sessions:
+                extra_tail_days = [
+                    d
+                    for d in official_sessions
+                    if ordered_sessions[-1] < d <= clock_latest
+                ]
+            else:
+                from stock_a.application.trading_day_resolver import (
+                    _load_sessions_through,
+                )
+
+                cal_to_latest = _load_sessions_through(clock_latest)
+                extra_tail_days = [
+                    d for d in cal_to_latest if ordered_sessions[-1] < d <= clock_latest
+                ]
+
+        factor_check_ok = len(extra_tail_days) <= 30
+        if factor_check_ok:
+            factor_days = tuple(sorted(set(ordered_sessions) | set(extra_tail_days)))
+            for fd in factor_days:
+                fd_iso = fd.isoformat()
+                cached_adj = (
+                    None
+                    if bypass_cache
+                    else local_cache.read_baostock_market_day_adjust_factor_cache(
+                        config, session_date=fd_iso
+                    )
+                )
+                if cached_adj is not None:
+                    res_adj = cached_adj
+                else:
+                    res_adj = query_daily_market_adjust_factor(
+                        fd,
+                        timeout_seconds=timeout_s,
+                        config=config,
+                        enforce_quota=enforce_quota,
+                        sdk_loader=sdk_loader,
+                    )
+                    total_api_calls += int(res_adj.get("api_calls") or 0)
+                    total_login_batches += int(res_adj.get("login_batches") or 0)
+                    if (
+                        res_adj.get("complete") is True
+                        and res_adj.get("status") == "RESPONSE_RECEIVED"
+                        and res_adj.get("query_error_code") == "0"
+                    ):
+                        local_cache.write_baostock_market_day_adjust_factor_cache(
+                            config,
+                            session_date=fd_iso,
+                            response=res_adj,
+                            sdk_version=res_adj.get("sdk_version"),
+                        )
+                if (
+                    res_adj.get("complete") is not True
+                    or res_adj.get("status") != "RESPONSE_RECEIVED"
+                    or res_adj.get("query_error_code") != "0"
+                ):
+                    errors.append(
+                        {
+                            "api": "query_daily_adjust_factor",
+                            "session_date": fd_iso,
+                            "status": res_adj.get("status"),
+                            "error_code": res_adj.get("query_error_code"),
+                            "error_message": res_adj.get("query_error_message"),
+                        }
+                    )
+                    factor_check_ok = False
+                    break
+                adj_fields = tuple(
+                    str(f) for f in (res_adj.get("response_fields") or ())
+                )
+                code_idx = adj_fields.index("code") if "code" in adj_fields else 0
+                for adj_vals in res_adj.get("raw_row_values") or ():
+                    if code_idx < len(adj_vals):
+                        norm_ex = normalize_baostock_symbol(adj_vals[code_idx])
+                        if norm_ex is not None:
+                            ex_dividend_set.add(norm_ex)
+
+        if not factor_check_ok:
+            # 复权因子检查不可用或回放跨度过大时，保守退回全量逐股官方前复权
+            qfq_ex_dividend_symbols = list(qfq_syms)
+        else:
+            qfq_offsets = (
+                request_attempt_offsets.get("FORWARD_ADJUSTED", {})
+                if isinstance(request_attempt_offsets, Mapping)
+                else {}
+            )
+            for sym in qfq_syms:
+                if sym in ex_dividend_set:
+                    qfq_ex_dividend_symbols.append(sym)
+                    continue
+                sym_eligible = tuple(
+                    d
+                    for d in eligible_sessions_by_symbol.get(sym, ())
+                    if d in market_day_rows_by_session
+                )
+                sym_qfq_records: list[BaoStockPriceWindowRecord] = []
+                sym_row_cnt = 0
+                sym_started_list: list[str] = []
+                sym_completed_list: list[str] = []
+                sym_fields: tuple[str, ...] | None = None
+                all_norm_ok = True
+                for d in sym_eligible:
+                    entry = market_day_rows_by_session[d].get(sym)
+                    meta_fields, meta_start, meta_end, meta_dt = day_meta[d]
+                    sym_started_list.append(meta_start)
+                    sym_completed_list.append(meta_end)
+                    if sym_fields is None:
+                        sym_fields = meta_fields
+                    if entry is not None:
+                        _raw_obs, rdict, f_tup, cap_dt, _s_iso, _c_iso = entry
+                        qfq_dict = dict(rdict)
+                        qfq_dict["adjustflag"] = "2"
+                        try:
+                            qfq_obs = normalize_daily_row(
+                                qfq_dict,
+                                returned_fields=f_tup,
+                                field_map=_FIELD_MAP,
+                                units=units,
+                                adjustflag="2",
+                            )
+                        except (BaoStockResponseContractError, ContractError):
+                            all_norm_ok = False
+                            break
+                        sym_row_cnt += 1
+                        sym_fields = f_tup
+                        sym_qfq_records.append(
+                            BaoStockPriceWindowRecord(
+                                source_symbol=sym,
+                                requested_source_code=sym.lower(),
+                                source_code=qfq_obs.source_code,
+                                session_date=d,
+                                raw_observation=None,
+                                qfq_ohlc=BaoStockQfqOhlc(
+                                    open=qfq_obs.open,
+                                    high=qfq_obs.high,
+                                    low=qfq_obs.low,
+                                    close=qfq_obs.close,
+                                    preclose=qfq_obs.preclose,
+                                ),
+                                qfq_observation=qfq_obs,
+                                response_fields_by_coordinate={
+                                    "FORWARD_ADJUSTED": f_tup
+                                },
+                                raw_captured_at=None,
+                                qfq_captured_at=cap_dt,
+                                coverage_status="RAW_BAR_MISSING_UNKNOWN",
+                            )
+                        )
+                    else:
+                        sym_qfq_records.append(
+                            BaoStockPriceWindowRecord(
+                                source_symbol=sym,
+                                requested_source_code=sym.lower(),
+                                source_code=sym.lower(),
+                                session_date=d,
+                                raw_observation=None,
+                                qfq_ohlc=None,
+                                qfq_observation=None,
+                                response_fields_by_coordinate={
+                                    "FORWARD_ADJUSTED": meta_fields
+                                },
+                                raw_captured_at=None,
+                                qfq_captured_at=meta_dt,
+                                coverage_status="NO_BAR_IN_EITHER_COORDINATE_UNKNOWN",
+                            )
+                        )
+                if not all_norm_ok:
+                    qfq_ex_dividend_symbols.append(sym)
+                    continue
+                qfq_direct_symbols.append(sym)
+                qfq_direct_records_by_symbol[sym] = sym_qfq_records
+                qfq_direct_attempts[sym] = {
+                    "request_started_at": min(sym_started_list)
+                    if sym_started_list
+                    else datetime.now(timezone.utc).isoformat(),
+                    "request_completed_at": max(sym_completed_list)
+                    if sym_completed_list
+                    else datetime.now(timezone.utc).isoformat(),
+                    "status": "RESPONSE_RECEIVED",
+                    "response_row_count": sym_row_cnt,
+                    "attempt_count": int(qfq_offsets.get(sym, 0) or 0) + 1,
+                    "local_error": None,
+                    "returned_fields": sym_fields or (),
+                }
+
+    return {
+        "status": "COMPLETED",
+        "api_calls": total_api_calls,
+        "login_batches": total_login_batches,
+        "raw_symbols": raw_syms,
+        "raw_records_by_symbol": raw_records_by_symbol,
+        "raw_attempts": raw_attempts,
+        "qfq_direct_symbols": tuple(qfq_direct_symbols),
+        "qfq_direct_records_by_symbol": qfq_direct_records_by_symbol,
+        "qfq_direct_attempts": qfq_direct_attempts,
+        "qfq_ex_dividend_symbols": tuple(qfq_ex_dividend_symbols),
+        "ex_dividend_symbols": tuple(sorted(ex_dividend_set)),
+        "errors": tuple(errors),
+        "elapsed_seconds": perf_counter() - started,
+    }

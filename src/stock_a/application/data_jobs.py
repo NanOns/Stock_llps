@@ -14375,24 +14375,184 @@ def _execute_baostock_source_stage(
             )
         return rejected or usable is not None
 
-    for coordinate in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
-        pending_symbols = [
+    def _pending_symbols_for_coord(coord_name: str) -> list[str]:
+        return [
             symbol
             for symbol in universe
-            if symbol not in request_complete_symbols[coordinate]
+            if symbol not in request_complete_symbols[coord_name]
             and (
                 explicit_recompute
-                or persisted_attempts[coordinate].get(symbol, {}).get("status")
+                or persisted_attempts[coord_name].get(symbol, {}).get("status")
                 != "PERMANENT_FAILURE"
-                or persisted_attempts[coordinate].get(symbol, {}).get("local_error")
+                or persisted_attempts[coord_name].get(symbol, {}).get("local_error")
                 in RETRYABLE_INVALID_RESPONSE_CODES
                 or (
-                    persisted_attempts[coordinate].get(symbol, {}).get("local_error")
+                    persisted_attempts[coord_name].get(symbol, {}).get("local_error")
                     == "ROW_CONTRACT_INVALID"
-                    and legacy_invalid_cache_recoverable(symbol, coordinate)
+                    and legacy_invalid_cache_recoverable(symbol, coord_name)
                 )
             )
         ]
+
+    # 按日全市场快路径：真实 BaoStock 在线采集且待拉股数明显高于按日全市场请求数时，
+    # 优先使用 query_daily_history_k_AStock + query_daily_adjust_factor（每天 2 次请求覆盖全市场，
+    # 发生除权除息的极少数股票自动交由下方既有循环走官方 query_history_k_data_plus(adjustflag=2) 换基）。
+    pending_raw_initial = _pending_symbols_for_coord("RAW_UNADJUSTED")
+    pending_qfq_initial = _pending_symbols_for_coord("FORWARD_ADJUSTED")
+    if (
+        plan.get("_baostock_transport") is None
+        and sessions
+        and (len(pending_raw_initial) + len(pending_qfq_initial)) > len(sessions) * 2
+    ):
+        from stock_a.application.baostock_daily_jobs import (
+            fetch_baostock_market_day_window,
+        )
+
+        market_day_offsets = {
+            req_coord: {
+                sym: int(
+                    persisted_attempts[req_coord].get(sym, {}).get("attempt_count", 0)
+                    or 0
+                )
+                for sym in (
+                    pending_raw_initial
+                    if req_coord == "RAW_UNADJUSTED"
+                    else pending_qfq_initial
+                )
+            }
+            for req_coord in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED")
+        }
+        live_cb_md = plan.get("_live_progress_callback")
+
+        def _on_market_day_progress(event: Mapping[str, Any]) -> None:
+            if callable(live_cb_md):
+                live_cb_md(
+                    {
+                        "stage_code": "SOURCE_BAOSTOCK_PRICES",
+                        "stage_label": _STAGE_LABELS["SOURCE_BAOSTOCK_PRICES"],
+                        "phase": event.get("phase", "FETCHING"),
+                        "coordinate": event.get("coordinate", "RAW_UNADJUSTED"),
+                        "processed_symbols": int(event.get("processed_symbols") or 0),
+                        "total_symbols": int(
+                            event.get("total_symbols") or len(universe)
+                        ),
+                        "universe_symbols": len(universe),
+                        "batch_index": int(event.get("batch_index") or 1),
+                        "total_batches": int(event.get("total_batches") or 1),
+                        "succeeded_symbols": int(event.get("succeeded_symbols") or 0),
+                        "failed_symbols": int(event.get("batch_failed") or 0),
+                        "retry_count": int(event.get("retry_count") or 0),
+                        "api_calls": int(event.get("api_calls") or 0),
+                    }
+                )
+
+        md_result = fetch_baostock_market_day_window(
+            sessions=sessions,
+            pending_raw_symbols=pending_raw_initial,
+            pending_qfq_symbols=pending_qfq_initial,
+            eligible_sessions_by_symbol=eligible_sessions_by_symbol,
+            cutoff=cutoff,
+            units=documented_units,
+            config=config,
+            official_sessions=official_sessions,
+            query_timeout_seconds=max(60.0, float(query_timeout)),
+            enforce_quota=True,
+            bypass_cache=explicit_recompute,
+            request_attempt_offsets=market_day_offsets,
+            progress_callback=_on_market_day_progress,
+        )
+        persist_chunk_size = 500
+        if md_result.get("status") == "COMPLETED":
+            md_raw_syms = tuple(md_result.get("raw_symbols") or ())
+            md_raw_recs = md_result.get("raw_records_by_symbol") or {}
+            md_raw_att = md_result.get("raw_attempts") or {}
+            for chunk_off in range(0, len(md_raw_syms), persist_chunk_size):
+                chunk_syms = md_raw_syms[chunk_off : chunk_off + persist_chunk_size]
+                chunk_records = tuple(
+                    rec for s in chunk_syms for rec in md_raw_recs.get(s, ())
+                )
+                chunk_outcome = {
+                    "status": "COMPLETED",
+                    "completion_status": "COMPLETED",
+                    "api_calls": int(md_result.get("api_calls") or 0)
+                    if chunk_off == 0
+                    else 0,
+                    "login_batches": int(md_result.get("login_batches") or 0)
+                    if chunk_off == 0
+                    else 0,
+                    "records": chunk_records,
+                    "request_attempts": {
+                        "RAW_UNADJUSTED": {s: md_raw_att[s] for s in chunk_syms}
+                    },
+                }
+                if callable(live_cb_md):
+                    live_cb_md(
+                        {
+                            "stage_code": "SOURCE_BAOSTOCK_PRICES",
+                            "stage_label": _STAGE_LABELS["SOURCE_BAOSTOCK_PRICES"],
+                            "phase": "PERSISTING",
+                            "coordinate": "RAW_UNADJUSTED",
+                            "processed_symbols": min(
+                                len(md_raw_syms), chunk_off + len(chunk_syms)
+                            ),
+                            "total_symbols": len(md_raw_syms),
+                            "universe_symbols": len(universe),
+                        }
+                    )
+                persist_outcome(
+                    chunk_syms, chunk_outcome, count_login_batches=(chunk_off == 0)
+                )
+
+            md_qfq_syms = tuple(md_result.get("qfq_direct_symbols") or ())
+            md_qfq_recs = md_result.get("qfq_direct_records_by_symbol") or {}
+            md_qfq_att = md_result.get("qfq_direct_attempts") or {}
+            for chunk_off in range(0, len(md_qfq_syms), persist_chunk_size):
+                chunk_syms = md_qfq_syms[chunk_off : chunk_off + persist_chunk_size]
+                chunk_records = tuple(
+                    rec for s in chunk_syms for rec in md_qfq_recs.get(s, ())
+                )
+                chunk_outcome = {
+                    "status": "COMPLETED",
+                    "completion_status": "COMPLETED",
+                    "api_calls": 0,
+                    "login_batches": 0,
+                    "records": chunk_records,
+                    "request_attempts": {
+                        "FORWARD_ADJUSTED": {s: md_qfq_att[s] for s in chunk_syms}
+                    },
+                }
+                if callable(live_cb_md):
+                    live_cb_md(
+                        {
+                            "stage_code": "SOURCE_BAOSTOCK_PRICES",
+                            "stage_label": _STAGE_LABELS["SOURCE_BAOSTOCK_PRICES"],
+                            "phase": "PERSISTING",
+                            "coordinate": "FORWARD_ADJUSTED",
+                            "processed_symbols": min(
+                                len(md_qfq_syms), chunk_off + len(chunk_syms)
+                            ),
+                            "total_symbols": len(md_qfq_syms),
+                            "universe_symbols": len(universe),
+                        }
+                    )
+                persist_outcome(chunk_syms, chunk_outcome, count_login_batches=False)
+        else:
+            from stock_a.application.trading_day_resolver import (
+                _is_baostock_risk_control_10001011,
+            )
+
+            md_risk_blocked = any(
+                _is_baostock_risk_control_10001011(
+                    err.get("error_code"), err.get("error_message")
+                )
+                for err in (md_result.get("errors") or ())
+                if isinstance(err, Mapping)
+            )
+            if md_risk_blocked:
+                login_used = max_login_batches
+
+    for coordinate in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
+        pending_symbols = _pending_symbols_for_coord(coordinate)
         for offset in range(0, len(pending_symbols), max_api):
             symbols = tuple(pending_symbols[offset : offset + max_api])
             remaining_logins = max_login_batches - login_used

@@ -2008,7 +2008,12 @@ def inspect_fep_baseline_scope_completeness(
             "existing_row_count": 0,
             "expected_min_row_count": 0,
         }
-    from .data_jobs import _WATERMARK_REQUEST_CACHE
+    from .data_jobs import (
+        _FEP_SCOPE_MEM_CACHE,
+        _FEP_SCOPE_MEM_CACHE_LOCK,
+        _WATERMARK_REQUEST_CACHE,
+        _read_watermarks_mem_cache_key,
+    )
 
     req_cache = _WATERMARK_REQUEST_CACHE.get()
     fep_cache_key = (
@@ -2021,6 +2026,23 @@ def inspect_fep_baseline_scope_completeness(
     )
     if req_cache is not None and fep_cache_key in req_cache:
         return dict(req_cache[fep_cache_key])
+
+    import copy as _fep_copy
+
+    with _FEP_SCOPE_MEM_CACHE_LOCK:
+        with _transaction(config, write=False, statement_timeout_ms=10000) as (
+            _,
+            fp_cursor,
+            _,
+        ):
+            mem_fp = _read_watermarks_mem_cache_key(fp_cursor, research_cutoff, None)
+        mem_cache_key = (mem_fp, fep_cache_key)
+        cached_mem = _FEP_SCOPE_MEM_CACHE.get(mem_cache_key)
+        if cached_mem is not None:
+            copied_mem = _fep_copy.deepcopy(cached_mem)
+            if req_cache is not None:
+                req_cache[fep_cache_key] = _fep_copy.deepcopy(copied_mem)
+            return copied_mem
 
     _, _, _, cal_sessions = _load_calendar(research_cutoff)
     cal_idx_map = {s: idx for idx, s in enumerate(cal_sessions)}
@@ -2302,6 +2324,10 @@ def inspect_fep_baseline_scope_completeness(
         "existing_row_count": len(t0_rows) + len(equal_rows),
         "expected_min_row_count": expected_min_row_count,
     }
+    with _FEP_SCOPE_MEM_CACHE_LOCK:
+        if len(_FEP_SCOPE_MEM_CACHE) >= 8:
+            _FEP_SCOPE_MEM_CACHE.clear()
+        _FEP_SCOPE_MEM_CACHE[mem_cache_key] = _fep_copy.deepcopy(result_payload)
     if req_cache is not None:
-        req_cache[fep_cache_key] = dict(result_payload)
+        req_cache[fep_cache_key] = _fep_copy.deepcopy(result_payload)
     return result_payload

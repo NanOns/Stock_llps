@@ -4041,3 +4041,250 @@ def query_index_daily_range(
         enforce_quota=enforce_quota,
         action=_do,
     )
+
+
+def _query_daily_market_snapshot(
+    session_date: date,
+    *,
+    api_name: str,
+    timeout_seconds: float = 60.0,
+    config: Mapping[str, Any] | None = None,
+    enforce_quota: bool = True,
+    sdk_loader: Callable[[], tuple[Any, str | None]] | None = None,
+) -> dict[str, Any]:
+    """通用按日全市场快照查询（query_daily_history_k_AStock / query_daily_adjust_factor）。"""
+    if type(session_date) is not date:
+        raise ContractError("按日全市场查询必须提供明确交易日期")
+    day_iso = session_date.isoformat()
+
+    def _do(request_sdk_call: Any) -> dict[str, Any]:
+        from stock_a.application.trading_day_resolver import (
+            _is_baostock_risk_control_10001011,
+            record_baostock_risk_control_block,
+        )
+        from stock_a.sources.baostock import session_pool
+
+        started_at = _timestamp()
+        sdk, sdk_version = (sdk_loader or _load_sdk)()
+        if sdk is None:
+            return {
+                "status": "SOURCE_UNAVAILABLE",
+                "complete": False,
+                "session_date": day_iso,
+                "query_error_code": "SDK_MISSING",
+                "query_error_message": "BaoStock SDK 未安装或不可用",
+                "response_fields": (),
+                "raw_row_values": [],
+                "request_started_at": started_at,
+                "request_completed_at": _timestamp(),
+                "sdk_version": sdk_version,
+                "api_calls": 0,
+                "login_batches": 0,
+            }
+        use_real_sdk = session_pool.is_real_baostock_module(sdk)
+        login_batches = 0
+        calls = 0
+        try:
+            if use_real_sdk:
+                login_code, login_msg, newly_logged_in, _ = (
+                    session_pool.ensure_persistent_login(
+                        sdk,
+                        sdk_version=sdk_version,
+                        timeout_seconds=float(timeout_seconds),
+                        invoke_login=lambda fn: _invoke_sdk_call(
+                            request_sdk_call, fn, quota_counted=False
+                        ),
+                    )
+                )
+                if newly_logged_in:
+                    login_batches += 1
+            else:
+                login_res = _invoke_sdk_call(
+                    request_sdk_call, sdk.login, quota_counted=False
+                )
+                login_code = _code(login_res)
+                login_msg = _error_message(login_res)
+                login_batches += 1
+
+            if login_code != "0":
+                if _is_baostock_risk_control_10001011(login_code, login_msg):
+                    record_baostock_risk_control_block(error_message=login_msg)
+                return {
+                    "status": "LOGIN_FAILED",
+                    "complete": False,
+                    "session_date": day_iso,
+                    "query_error_code": login_code,
+                    "query_error_message": login_msg,
+                    "response_fields": (),
+                    "raw_row_values": [],
+                    "request_started_at": started_at,
+                    "request_completed_at": _timestamp(),
+                    "sdk_version": sdk_version,
+                    "api_calls": calls,
+                    "login_batches": login_batches,
+                }
+
+            api_fn = getattr(sdk, api_name, None)
+            if not callable(api_fn):
+                return {
+                    "status": "API_UNSUPPORTED",
+                    "complete": False,
+                    "session_date": day_iso,
+                    "query_error_code": "API_NOT_FOUND",
+                    "query_error_message": f"BaoStock SDK 不支持 {api_name}",
+                    "response_fields": (),
+                    "raw_row_values": [],
+                    "request_started_at": started_at,
+                    "request_completed_at": _timestamp(),
+                    "sdk_version": sdk_version,
+                    "api_calls": calls,
+                    "login_batches": login_batches,
+                }
+
+            calls += 1
+            rs = _invoke_sdk_call(
+                request_sdk_call,
+                lambda: api_fn(date=day_iso),
+                quota_counted=True,
+            )
+            code = _code(rs)
+            msg = _error_message(rs)
+            if (
+                use_real_sdk
+                and code != "0"
+                and session_pool.is_transient_session_error(code, msg)
+            ):
+                session_pool.invalidate_persistent_session()
+                re_code, re_msg, re_new, _ = session_pool.ensure_persistent_login(
+                    sdk,
+                    sdk_version=sdk_version,
+                    timeout_seconds=float(timeout_seconds),
+                    invoke_login=lambda fn: _invoke_sdk_call(
+                        request_sdk_call, fn, quota_counted=False
+                    ),
+                )
+                if re_new:
+                    login_batches += 1
+                if re_code == "0":
+                    calls += 1
+                    rs = _invoke_sdk_call(
+                        request_sdk_call,
+                        lambda: api_fn(date=day_iso),
+                        quota_counted=True,
+                    )
+                    code = _code(rs)
+                    msg = _error_message(rs)
+                else:
+                    code, msg = re_code, re_msg
+
+            if code != "0":
+                if _is_baostock_risk_control_10001011(code, msg):
+                    record_baostock_risk_control_block(error_message=msg)
+                return {
+                    "status": "QUERY_FAILED",
+                    "complete": False,
+                    "session_date": day_iso,
+                    "query_error_code": code,
+                    "query_error_message": msg,
+                    "response_fields": (),
+                    "raw_row_values": [],
+                    "request_started_at": started_at,
+                    "request_completed_at": _timestamp(),
+                    "sdk_version": sdk_version,
+                    "api_calls": calls,
+                    "login_batches": login_batches,
+                }
+
+            fields = tuple(str(f) for f in (getattr(rs, "fields", None) or ()))
+            raw_rows: list[list[str]] = []
+            while getattr(rs, "error_code", "0") == "0" and rs.next():
+                raw_rows.append([str(v) for v in rs.get_row_data()])
+            post_code = _code(rs)
+            post_msg = _error_message(rs)
+            if post_code != "0":
+                return {
+                    "status": "QUERY_FAILED",
+                    "complete": False,
+                    "session_date": day_iso,
+                    "query_error_code": post_code,
+                    "query_error_message": post_msg,
+                    "response_fields": fields,
+                    "raw_row_values": [],
+                    "request_started_at": started_at,
+                    "request_completed_at": _timestamp(),
+                    "sdk_version": sdk_version,
+                    "api_calls": calls,
+                    "login_batches": login_batches,
+                }
+            return {
+                "status": "RESPONSE_RECEIVED",
+                "complete": True,
+                "session_date": day_iso,
+                "query_error_code": "0",
+                "query_error_message": msg,
+                "response_fields": fields,
+                "raw_row_values": raw_rows,
+                "request_started_at": started_at,
+                "request_completed_at": _timestamp(),
+                "sdk_version": sdk_version,
+                "api_calls": calls,
+                "login_batches": login_batches,
+                "cache_hit": False,
+            }
+        except Exception:
+            if use_real_sdk:
+                session_pool.invalidate_persistent_session()
+            raise
+        finally:
+            if not use_real_sdk:
+                try:
+                    _invoke_sdk_call(request_sdk_call, sdk.logout, quota_counted=False)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    return _run_with_baostock_guard(
+        config=config,
+        planned_calls=2,
+        api_name=api_name,
+        injected_transport=sdk_loader is not None,
+        enforce_quota=enforce_quota,
+        action=_do,
+    )
+
+
+def query_daily_market_k_astock(
+    session_date: date,
+    *,
+    timeout_seconds: float = 60.0,
+    config: Mapping[str, Any] | None = None,
+    enforce_quota: bool = True,
+    sdk_loader: Callable[[], tuple[Any, str | None]] | None = None,
+) -> dict[str, Any]:
+    """调用 BaoStock query_daily_history_k_AStock 一次获取指定日全市场 A 股未复权日 K 线。"""
+    return _query_daily_market_snapshot(
+        session_date,
+        api_name="query_daily_history_k_AStock",
+        timeout_seconds=timeout_seconds,
+        config=config,
+        enforce_quota=enforce_quota,
+        sdk_loader=sdk_loader,
+    )
+
+
+def query_daily_market_adjust_factor(
+    session_date: date,
+    *,
+    timeout_seconds: float = 60.0,
+    config: Mapping[str, Any] | None = None,
+    enforce_quota: bool = True,
+    sdk_loader: Callable[[], tuple[Any, str | None]] | None = None,
+) -> dict[str, Any]:
+    """调用 BaoStock query_daily_adjust_factor 一次获取指定日全市场除权复权因子清单。"""
+    return _query_daily_market_snapshot(
+        session_date,
+        api_name="query_daily_adjust_factor",
+        timeout_seconds=timeout_seconds,
+        config=config,
+        enforce_quota=enforce_quota,
+        sdk_loader=sdk_loader,
+    )
