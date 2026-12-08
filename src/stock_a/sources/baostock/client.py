@@ -272,7 +272,7 @@ def _error_message(result: object) -> str | None:
     return None if value is None else _message(value)
 
 
-def _load_sdk(transport: object | None) -> tuple[object, str]:
+def _load_sdk(transport: object | None = None) -> tuple[object, str]:
     if transport is None:
         sdk = importlib.import_module("baostock")
         return sdk, metadata.version("baostock")
@@ -4065,7 +4065,7 @@ def _query_daily_market_snapshot(
         from stock_a.sources.baostock import session_pool
 
         started_at = _timestamp()
-        sdk, sdk_version = (sdk_loader or _load_sdk)()
+        sdk, sdk_version = sdk_loader() if sdk_loader is not None else _load_sdk(None)
         if sdk is None:
             return {
                 "status": "SOURCE_UNAVAILABLE",

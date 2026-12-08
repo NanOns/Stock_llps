@@ -258,6 +258,21 @@ def persist_source_price_limits_for_session(
                 )
             )
 
+        target_symbols = [rec[1] for rec in records]
+        if target_symbols:
+            cursor.execute(
+                """DELETE FROM stock.source_price_limit_day_facts
+                   WHERE target_session = %s
+                     AND NOT (source_symbol = ANY(%s::text[]))""",
+                (target_session, target_symbols),
+            )
+        else:
+            cursor.execute(
+                """DELETE FROM stock.source_price_limit_day_facts
+                   WHERE target_session = %s""",
+                (target_session,),
+            )
+
         cursor.executemany(
             """INSERT INTO stock.source_price_limit_day_facts (
                    target_session, source_symbol, market, board, research_eligible,

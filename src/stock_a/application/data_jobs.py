@@ -3421,6 +3421,9 @@ def build_data_job_plan(
                             calendar_id=calendar_id,
                             calendar_revision=calendar_revision,
                         )
+                        mat_err = auto_daily_scope.get("maturation_check_error")
+                        if mat_err:
+                            blocked["reason"] = str(mat_err)
                         blocked["daily_scope_summary"] = dict(auto_daily_scope)
                         return blocked
 
@@ -7739,7 +7742,18 @@ class DataJobCoordinator:
                         store_fp = None
                 else:
                     store_fp = None
-            if store_fp is not None:
+            result_scope = result.get("daily_scope_summary")
+            is_transient_check_error = bool(
+                result.get("status") == "BLOCKED_INPUT_UNAVAILABLE"
+                or (
+                    isinstance(result_scope, Mapping)
+                    and (
+                        result_scope.get("kind") == "MATURATION_CHECK_UNAVAILABLE"
+                        or result_scope.get("maturation_check_unavailable") is True
+                    )
+                )
+            )
+            if store_fp is not None and not is_transient_check_error:
                 # 缓存仅保存纯业务计划，剥离单次请求耗时，绝不把上一请求计时复用到下次命中
                 cache_entry = _plan_copy.deepcopy(result)
                 cache_entry.pop("plan_timing", None)
@@ -7990,9 +8004,11 @@ class DataJobCoordinator:
             plan["intraday_cutoff_adjusted"] = True
             plan["configured_research_cutoff"] = self.research_cutoff.isoformat()
         plan["daily_cutoff_resolution"] = cutoff_resolution_out
-        if plan.get("status") in {"NOT_INITIALIZED", "NO_CHANGE"} and request.get(
-            "simplified_daily"
-        ):
+        if plan.get("status") in {
+            "NOT_INITIALIZED",
+            "NO_CHANGE",
+            "BLOCKED_INPUT_UNAVAILABLE",
+        } and request.get("simplified_daily"):
             total_ms = round((_plan_time.perf_counter() - _t_plan_start) * 1000.0, 2)
             plan["plan_timing"] = {
                 "total_elapsed_ms": total_ms,
@@ -15579,6 +15595,7 @@ def _execute_shared_production_chain_impl(
     research_modules = set(plan.get("research_modules", ()))
     resolved_unit_keys: set[tuple[str, date, str]] = set()
     incomplete_stage_errors: list[tuple[str, str]] = []
+    baostock_prices_error: tuple[str, str] | None = None
     source_capture_id: int | None = None
     failed_sources: set[str] = set()
     complete_progress_statuses = {
@@ -15610,45 +15627,38 @@ def _execute_shared_production_chain_impl(
         industry_snapshot_id: int | None = None,
         concept_snapshot_id: int | None = None,
     ) -> None:
+        if not units:
+            return
         error_code = str(getattr(error, "code", type(error).__name__))
-        for unit in units:
-            unit_stage = stage_code or str(unit["stage_code"])
-            unit_session = unit["target_session"]
-            business_table = str(unit["business_table"])
-            previous = data_job_pg.read_progress_unit(
-                config,
-                job_id=job_id,
-                stage_code=unit_stage,
-                target_session=unit_session,
-                business_table=business_table,
-            )
-            if isinstance(previous, Mapping) and previous.get(
-                "status"
-            ) in complete_progress_statuses | {"INCOMPLETE"}:
-                resolved_unit_keys.add(unit_key(unit))
-                continue
-            data_job_pg.mark_progress_unavailable(
-                config,
-                job_id=job_id,
-                stage_code=unit_stage,
-                target_session=unit_session,
-                business_table=business_table,
-                status="INCOMPLETE",
-                error_code=error_code,
-                error_message=f"{message_prefix}：{str(error)[:500]}",
-                source_capture_id=unit_source_capture_id
-                if unit_source_capture_id is not None
-                else source_capture_id,
-                profile_revision=profile_revision,
-                producer_version=producer_version,
-                industry_snapshot_id=industry_snapshot_id,
-                concept_snapshot_id=concept_snapshot_id,
-                rule_ids=(
+        batch_units = [
+            {
+                "stage_code": stage_code or str(unit["stage_code"]),
+                "target_session": unit["target_session"],
+                "business_table": str(unit["business_table"]),
+                "rule_ids": (
                     (str(unit["formal_cohort_rule_id"]),)
                     if unit.get("formal_cohort_rule_id")
                     else None
                 ),
-            )
+            }
+            for unit in units
+        ]
+        data_job_pg.mark_progress_unavailable_batch(
+            config,
+            job_id=job_id,
+            units=batch_units,
+            status="INCOMPLETE",
+            error_code=error_code,
+            error_message=f"{message_prefix}：{str(error)[:500]}",
+            source_capture_id=unit_source_capture_id
+            if unit_source_capture_id is not None
+            else source_capture_id,
+            profile_revision=profile_revision,
+            producer_version=producer_version,
+            industry_snapshot_id=industry_snapshot_id,
+            concept_snapshot_id=concept_snapshot_id,
+        )
+        for unit in units:
             resolved_unit_keys.add(unit_key(unit))
 
     def _invalidate_r03_for_upstream_recompute(
@@ -16164,12 +16174,11 @@ def _execute_shared_production_chain_impl(
                 error=error,
                 message_prefix="BaoStock双坐标日线价格来源未完成",
             )
-            incomplete_stage_errors.append(
-                (
-                    str(getattr(error, "code", type(error).__name__)),
-                    f"BaoStock双坐标日线价格来源未完成：{str(error)[:300]}",
-                )
+            baostock_prices_error = (
+                str(getattr(error, "code", type(error).__name__)),
+                f"BaoStock双坐标日线价格来源未完成：{str(error)[:300]}",
             )
+            incomplete_stage_errors.append(baostock_prices_error)
     if "BAOSTOCK_PRICES" in failed_sources:
         dependent_units = [
             unit
@@ -16185,17 +16194,26 @@ def _execute_shared_production_chain_impl(
             }
         ]
         if dependent_units:
+            root_code, root_msg = (
+                baostock_prices_error
+                if baostock_prices_error is not None
+                else incomplete_stage_errors[-1]
+            )
             mark_units_incomplete(
                 dependent_units,
                 stage_code=None,
                 error=DataJobError(
                     "BAOSTOCK_SOURCE_CAPTURE_INCOMPLETE",
-                    "BaoStock双坐标日线价格来源未完成；依赖它的基础与研究阶段保持未执行。",
+                    f"前置BaoStock价格阶段异常（{root_code}：{root_msg[:260]}）；依赖它的基础与研究阶段保持未执行。",
                     status=409,
                 ),
                 message_prefix="前置BaoStock价格来源未完成",
             )
-        code, message = incomplete_stage_errors[0]
+        code, message = (
+            baostock_prices_error
+            if baostock_prices_error is not None
+            else incomplete_stage_errors[0]
+        )
         raise DataJobError(code, message, status=409)
     elif (
         source_capture_id is None

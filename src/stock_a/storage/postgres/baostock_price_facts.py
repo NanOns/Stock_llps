@@ -1808,6 +1808,46 @@ def _attempts_complete(status: str) -> bool:
     return status in {"COMPLETED", "NO_DATA"}
 
 
+_REQUIRED_COORDINATE_FIELDS = frozenset(
+    {
+        "adjustflag",
+        "amount",
+        "close",
+        "code",
+        "date",
+        "high",
+        "isST",
+        "low",
+        "open",
+        "preclose",
+        "tradestatus",
+        "turn",
+        "volume",
+    }
+)
+
+
+def _compatible_coordinate_schemas(
+    left: Sequence[str],
+    right: Sequence[str],
+) -> tuple[str, ...] | None:
+    """校验 RAW/QFQ 响应字段表头兼容性。
+
+    同一捕获中，双坐标可能分别来自 BaoStock 官方逐股接口（13 个核心字段）
+    与官方按日全市场接口（18 个字段，额外包含未消费估值/涨跌幅列）。
+    两者完全一致时原样返回；若存在差异，仅当交集完整覆盖全部正式消费的核心字段时
+    视为合法双接口兼容并返回共同字段交集，否则返回 None 拒绝混入。
+    """
+    left_set = set(left)
+    right_set = set(right)
+    if left_set == right_set:
+        return tuple(sorted(left_set))
+    common = left_set & right_set
+    if _REQUIRED_COORDINATE_FIELDS.issubset(common):
+        return tuple(sorted(common))
+    return None
+
+
 def _attempt_schema(
     record: Any,
     request_row: Mapping[str, Any],
@@ -1884,7 +1924,11 @@ def _record_keys(
         if raw_complete and qfq_complete:
             raw_fields = schemas.get((source_code, RAW_COORDINATE))
             qfq_fields = schemas.get((source_code, QFQ_COORDINATE))
-            if raw_fields is None or qfq_fields is None or raw_fields != qfq_fields:
+            if (
+                raw_fields is None
+                or qfq_fields is None
+                or _compatible_coordinate_schemas(raw_fields, qfq_fields) is None
+            ):
                 raise BaoStockPriceFactsError(
                     "RESPONSE_FIELDS_COORDINATE_MISMATCH",
                     f"{source_code}的RAW/QFQ实际响应字段schema不同",
@@ -2302,16 +2346,15 @@ def _merge_price_row(
         )
     old_fields = existing.get("returned_fields")
     new_fields = incoming.get("returned_fields")
-    if (
-        old_fields is not None
-        and new_fields is not None
-        and set(old_fields) != set(new_fields)
-    ):
-        raise BaoStockPriceFactsError(
-            "PRICE_CAPTURE_SCHEMA_CONFLICT",
-            "同一捕获的RAW/QFQ实际响应字段schema发生变化",
-        )
-    if old_fields is None and new_fields is not None:
+    if old_fields is not None and new_fields is not None:
+        compatible_fields = _compatible_coordinate_schemas(old_fields, new_fields)
+        if compatible_fields is None:
+            raise BaoStockPriceFactsError(
+                "PRICE_CAPTURE_SCHEMA_CONFLICT",
+                "同一捕获的RAW/QFQ实际响应字段schema发生变化",
+            )
+        merged["returned_fields"] = list(compatible_fields)
+    elif old_fields is None and new_fields is not None:
         merged["returned_fields"] = list(new_fields)
     if merged.get("source_code") is None:
         merged["source_code"] = source_code
@@ -2592,9 +2635,12 @@ def persist_baostock_price_batch(
                 raise BaoStockPriceFactsError(
                     "QFQ_OBSERVATION_WITH_FAILED_REQUEST", "QFQ成功Bar缺少完整请求状态"
                 )
-            returned_fields = schemas.get((source_code, RAW_COORDINATE)) or schemas.get(
-                (source_code, QFQ_COORDINATE)
-            )
+            raw_schema = schemas.get((source_code, RAW_COORDINATE))
+            qfq_schema = schemas.get((source_code, QFQ_COORDINATE))
+            if raw_schema is not None and qfq_schema is not None:
+                returned_fields = _compatible_coordinate_schemas(raw_schema, qfq_schema)
+            else:
+                returned_fields = raw_schema or qfq_schema
             if returned_fields is None:
                 raise BaoStockPriceFactsError(
                     "RESPONSE_FIELDS_MISSING", f"{source_code}缺少真实响应字段schema"

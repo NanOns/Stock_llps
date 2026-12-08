@@ -23,6 +23,23 @@ export function mount(root) {
   let progressHandle = null;
   let lastPlan = null;
   let caps = null;
+  let capsPromise = null;
+
+  function ensureCapabilities({ force = false } = {}) {
+    if (!force && caps) return Promise.resolve(caps);
+    if (!force && capsPromise) return capsPromise;
+    const pending = fetchDataJobCapabilities({ signal: ctrl.signal })
+      .then((res) => {
+        if (!destroyed) caps = res;
+        return res;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (capsPromise === pending) capsPromise = null;
+      });
+    capsPromise = pending;
+    return pending;
+  }
 
   root.innerHTML = "";
   const header = document.createElement("div");
@@ -140,17 +157,23 @@ export function mount(root) {
     );
     startBtn.disabled = true;
     try {
-      const resp = await previewDataJobPlan(
-        { mode: "MANUAL_DAILY" },
-        { signal: ctrl.signal },
-      );
+      const [resp] = await Promise.all([
+        previewDataJobPlan({ mode: "MANUAL_DAILY" }, { signal: ctrl.signal }),
+        ensureCapabilities(),
+      ]);
       if (destroyed) return;
       const plan = resp?.plan || resp || {};
       lastPlan = plan;
       planBody.innerHTML = "";
 
-      const executable =
-        Boolean(plan.executable) && Boolean(caps?.execution_authorized);
+      const planAuthorized =
+        caps != null
+          ? Boolean(caps.execution_authorized)
+          : !(
+              Array.isArray(plan.blocked_reasons) &&
+              plan.blocked_reasons.includes("DATA_EXECUTION_NOT_AUTHORIZED")
+            );
+      const executable = Boolean(plan.executable) && planAuthorized;
       startBtn.disabled = !executable;
 
       const planKind =
@@ -222,9 +245,11 @@ export function mount(root) {
             ],
             [
               "服务写授权状态",
-              caps?.execution_authorized
+              planAuthorized
                 ? "已授权"
-                : `只读保护（${caps?.execution_reason || "未开启写授权"}）`,
+                : caps == null
+                  ? "未获取到服务授权状态（请重试检查）"
+                  : `只读保护（${caps?.execution_reason || "未开启写授权"}）`,
             ],
             ["说明", summaryNote],
           ],
@@ -248,7 +273,15 @@ export function mount(root) {
 
   checkBtn.addEventListener("click", runPlanCheck);
   startBtn.addEventListener("click", () => {
-    if (!lastPlan || !caps?.execution_authorized) return;
+    const canStart =
+      Boolean(lastPlan?.executable) &&
+      (caps != null
+        ? Boolean(caps.execution_authorized)
+        : !(
+            Array.isArray(lastPlan?.blocked_reasons) &&
+            lastPlan.blocked_reasons.includes("DATA_EXECUTION_NOT_AUTHORIZED")
+          ));
+    if (!lastPlan || !canStart) return;
     openConfirmModal({
       title: "确认启动一键数据日更",
       bodyText: "将按最新只读检查计划执行全链日更（已有合法事实不重复采集）。",
@@ -362,11 +395,7 @@ export function mount(root) {
       }
     });
 
-  fetchDataJobCapabilities({ signal: ctrl.signal })
-    .then((res) => {
-      if (!destroyed) caps = res;
-    })
-    .catch(() => {});
+  ensureCapabilities();
 
   return {
     unmount() {

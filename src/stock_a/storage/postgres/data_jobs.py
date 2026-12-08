@@ -17499,6 +17499,137 @@ def mark_progress_unavailable(
     clear_watermark_caches()
 
 
+def mark_progress_unavailable_batch(
+    config: Mapping[str, Any],
+    *,
+    job_id: UUID,
+    units: Sequence[Mapping[str, Any]],
+    status: str,
+    error_code: str,
+    error_message: str,
+    source_capture_id: int | None = None,
+    profile_revision: str | None = None,
+    producer_version: str | None = None,
+    industry_snapshot_id: int | None = None,
+    concept_snapshot_id: int | None = None,
+) -> int:
+    """在单事务中批量将仍处于 NOT_STARTED/RUNNING 的进度单元标记为未完成，避免数千单元逐条开事务耗时数分钟。"""
+    if not units:
+        return 0
+    if status not in {"NOT_COMPUTED", "NOT_DUE", "BLOCKED", "INCOMPLETE"}:
+        raise DataJobPgError("DATA_JOB_STATUS_INVALID", "局部未计算状态不在允许范围")
+    if source_capture_id is not None and (
+        type(source_capture_id) is not int or source_capture_id <= 0
+    ):
+        raise DataJobPgError(
+            "DATA_JOB_SOURCE_CAPTURE_INVALID", "未计算进度的来源捕获ID无效"
+        )
+    plain_stages: list[str] = []
+    plain_sessions: list[date] = []
+    plain_tables: list[str] = []
+    ruled_params: list[tuple[Any, ...]] = []
+    for unit in units:
+        rule_ids = unit.get("rule_ids")
+        if rule_ids is not None:
+            if (
+                isinstance(rule_ids, (str, bytes))
+                or not isinstance(rule_ids, Sequence)
+                or not rule_ids
+                or any(
+                    not isinstance(rule_id, str) or not rule_id.strip()
+                    for rule_id in rule_ids
+                )
+                or len(set(rule_ids)) != len(rule_ids)
+            ):
+                raise DataJobPgError(
+                    "DATA_JOB_OUTPUT_IDENTITY_INVALID",
+                    "未计算进度规则范围必须为唯一非空规则ID集合",
+                )
+            ruled_params.append(
+                (
+                    status,
+                    error_code,
+                    error_message,
+                    source_capture_id,
+                    profile_revision,
+                    producer_version,
+                    list(rule_ids),
+                    industry_snapshot_id,
+                    concept_snapshot_id,
+                    job_id,
+                    str(unit["stage_code"]),
+                    unit["target_session"],
+                    str(unit["business_table"]),
+                )
+            )
+        else:
+            plain_stages.append(str(unit["stage_code"]))
+            plain_sessions.append(unit["target_session"])
+            plain_tables.append(str(unit["business_table"]))
+    updated_count = 0
+    with source_raw._transaction(config, write=True, statement_timeout_ms=60000) as (
+        _connection,
+        cursor,
+        _scope,
+    ):
+        if plain_stages:
+            cursor.execute(
+                """UPDATE stock.data_job_progress AS p
+                   SET status=%s,error_code=%s,error_message=%s,
+                       source_capture_id=coalesce(%s,p.source_capture_id),
+                       profile_revision=coalesce(%s,p.profile_revision),
+                       producer_version=coalesce(%s,p.producer_version),
+                       profile_history_session_count=NULL,d1_history_session_count=NULL,
+                       calendar_revision=NULL,
+                       rule_ids=NULL,
+                       industry_snapshot_id=coalesce(%s,p.industry_snapshot_id),
+                       concept_snapshot_id=coalesce(%s,p.concept_snapshot_id),
+                       updated_at=clock_timestamp(),completed_at=NULL
+                   FROM unnest(%s::text[], %s::date[], %s::text[])
+                        AS u(stage_code, target_session, business_table)
+                   WHERE p.job_id=%s
+                     AND p.stage_code=u.stage_code
+                     AND p.target_session=u.target_session
+                     AND p.business_table=u.business_table
+                     AND p.status IN ('NOT_STARTED','RUNNING')""",
+                (
+                    status,
+                    error_code,
+                    error_message,
+                    source_capture_id,
+                    profile_revision,
+                    producer_version,
+                    industry_snapshot_id,
+                    concept_snapshot_id,
+                    plain_stages,
+                    plain_sessions,
+                    plain_tables,
+                    job_id,
+                ),
+            )
+            updated_count += max(0, int(cursor.rowcount or 0))
+        for params in ruled_params:
+            cursor.execute(
+                """UPDATE stock.data_job_progress
+                   SET status=%s,error_code=%s,error_message=%s,
+                       source_capture_id=coalesce(%s,source_capture_id),
+                       profile_revision=coalesce(%s,profile_revision),
+                       producer_version=coalesce(%s,producer_version),
+                       profile_history_session_count=NULL,d1_history_session_count=NULL,
+                       calendar_revision=NULL,
+                       rule_ids=%s,
+                       industry_snapshot_id=coalesce(%s,industry_snapshot_id),
+                       concept_snapshot_id=coalesce(%s,concept_snapshot_id),
+                       updated_at=clock_timestamp(),completed_at=NULL
+                   WHERE job_id=%s AND stage_code=%s AND target_session=%s
+                     AND business_table=%s AND status IN ('NOT_STARTED','RUNNING')""",
+                params,
+            )
+            updated_count += max(0, int(cursor.rowcount or 0))
+    clear_watermark_caches()
+    return updated_count
+
+
 def finish_job(config: Mapping[str, Any], *, job_id: UUID) -> dict[str, Any]:
     with source_raw._transaction(config, write=True) as (_connection, cursor, _scope):
         cursor.execute(
@@ -17613,7 +17744,7 @@ def invalidate_derived_for_raw_price_changes(
             "invalidated_sessions": [],
             "recompute_sessions_by_table": {},
         }
-    with source_raw._transaction(config, write=True, statement_timeout_ms=120000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=300000) as (
         _conn,
         cursor,
         _scope,
@@ -17673,6 +17804,18 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     preserve_cutoff = (
         preserve_frozen_t0_before if type(preserve_frozen_t0_before) is date else None
     )
+    # 除权定向换基模式（仅 QFQ 换基、未复权未变、有明确除权股清单）：
+    # 除权日前历史区间 QFQ 同乘常数因子，收益率/相对强弱/横截面/市场宽度/板块排名在数学上不变，
+    # 严禁整日失效历史全市场；全市场类派生表仅收敛到 >= preserve_cutoff，历史跨除权日前瞻仅定向收敛至除权股。
+    ex_dividend_targeted = (
+        preserve_cutoff is not None and not raw_changed_set and bool(symbol_list)
+    )
+    ex_div_from_days: set[date] = set()
+    if ex_dividend_targeted:
+        assert preserve_cutoff is not None
+        ex_div_from_days = {d for d in changed_set if d >= preserve_cutoff}
+        if preserve_cutoff <= cutoff:
+            ex_div_from_days.add(preserve_cutoff)
 
     from stock_a.application.data_jobs import _load_official_sessions
     from stock_a.storage.postgres.research_facts import (
@@ -17698,8 +17841,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
 
     price_limit_sessions = _window_forward(raw_changed_set, 1)
     streak_min_day = min(raw_changed_set) if raw_changed_set else None
+    market_scope_base_days = ex_div_from_days if ex_dividend_targeted else changed_set
     breadth_sessions: set[date] = set()
-    for base in changed_set:
+    for base in market_scope_base_days:
         breadth_sessions.add(base)
         idx = sess_index.get(base)
         if idx is not None:
@@ -17710,7 +17854,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         breadth_sessions.add(cand)
 
     changed_sorted = sorted(changed_set)
-    cs_candidates = sorted(_window_forward(changed_set, 23))
+    market_scope_sorted = sorted(market_scope_base_days)
+    cs_candidates = sorted(_window_forward(market_scope_base_days, 23))
 
     deleted_by_table: dict[str, int] = {}
     affected_by_table_sessions: dict[str, set[date]] = {}
@@ -17743,55 +17888,87 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     if True:
         min_changed = min(changed_sorted)
         max_changed = max(changed_sorted)
-        cursor.execute(
-            """SELECT DISTINCT target_session
-               FROM stock.source_symbol_price_profiles
-               WHERE target_session >= %s AND target_session <= %s
-                 AND history_window_start <= %s
-                 AND history_window_end >= %s
-                 AND EXISTS (
-                     SELECT 1 FROM unnest(%s::date[]) AS ch(d)
-                     WHERE history_window_start <= ch.d AND ch.d <= history_window_end
-                 )""",
-            (
-                min_changed,
-                cutoff,
-                max_changed,
-                min_changed,
-                changed_sorted,
-            ),
-        )
-        profile_sessions = {row[0] for row in cursor.fetchall()} | changed_set
+        if ex_dividend_targeted:
+            # 除权定向换基：不整日失效早于 preserve_cutoff 的历史全市场画像与横截面，仅收敛到 >= preserve_cutoff。
+            profile_sessions = set(ex_div_from_days)
+            if cs_candidates:
+                cursor.execute(
+                    """SELECT target_session
+                       FROM stock.source_cross_section_day_facts
+                       WHERE target_session = ANY(%s::date[])
+                       UNION
+                       SELECT DISTINCT target_session
+                       FROM stock.source_cross_section_endpoints
+                       WHERE target_session >= %s AND target_session <= %s
+                         AND endpoint_date = ANY(%s::date[])""",
+                    (cs_candidates, preserve_cutoff, cutoff, market_scope_sorted),
+                )
+                cs_sessions = {row[0] for row in cursor.fetchall()} | ex_div_from_days
+            else:
+                cs_sessions = set(ex_div_from_days)
+            profile_sessions = profile_sessions | cs_sessions
+        else:
+            cursor.execute(
+                """SELECT DISTINCT target_session
+                   FROM stock.source_symbol_price_profiles
+                   WHERE target_session >= %s AND target_session <= %s
+                     AND history_window_start <= %s
+                     AND history_window_end >= %s
+                     AND EXISTS (
+                         SELECT 1 FROM unnest(%s::date[]) AS ch(d)
+                         WHERE history_window_start <= ch.d AND ch.d <= history_window_end
+                     )""",
+                (
+                    min_changed,
+                    cutoff,
+                    max_changed,
+                    min_changed,
+                    changed_sorted,
+                ),
+            )
+            profile_sessions = {row[0] for row in cursor.fetchall()} | changed_set
 
-        cursor.execute(
-            """SELECT target_session
-               FROM stock.source_cross_section_day_facts
-               WHERE target_session = ANY(%s::date[])
-               UNION
-               SELECT DISTINCT target_session
-               FROM stock.source_cross_section_endpoints
-               WHERE target_session <= %s
-                 AND endpoint_date = ANY(%s::date[])""",
-            (cs_candidates, cutoff, changed_sorted),
-        )
-        cs_sessions = {row[0] for row in cursor.fetchall()} | changed_set
-        profile_sessions = profile_sessions | cs_sessions
+            cursor.execute(
+                """SELECT target_session
+                   FROM stock.source_cross_section_day_facts
+                   WHERE target_session = ANY(%s::date[])
+                   UNION
+                   SELECT DISTINCT target_session
+                   FROM stock.source_cross_section_endpoints
+                   WHERE target_session <= %s
+                     AND endpoint_date = ANY(%s::date[])""",
+                (cs_candidates, cutoff, changed_sorted),
+            )
+            cs_sessions = {row[0] for row in cursor.fetchall()} | changed_set
+            profile_sessions = profile_sessions | cs_sessions
 
-        cursor.execute(
-            """SELECT DISTINCT target_session, COALESCE(d1_history_session_count, 20)
-               FROM stock.source_d1_structure_day_facts
-               WHERE target_session >= %s AND target_session <= %s""",
-            (min_changed, cutoff),
+        d1_scan_min = (
+            max(min_changed, preserve_cutoff)
+            if preserve_cutoff is not None
+            else min_changed
         )
+        d1_candidate_days = [d for d in official_sessions if d1_scan_min <= d <= cutoff]
         d1_sessions = set(profile_sessions) | set(cs_sessions)
-        for d1_day, d1_win in cursor.fetchall():
-            d1_idx = sess_index.get(d1_day)
-            if d1_idx is None:
-                continue
-            win_start_idx = max(0, d1_idx - int(d1_win) + 1)
-            win_start = official_sessions[win_start_idx]
-            if any(win_start <= ch <= d1_day for ch in changed_sorted):
-                d1_sessions.add(d1_day)
+        if d1_candidate_days:
+            cursor.execute(
+                """SELECT s.d, COALESCE(f.d1_history_session_count, 20)
+                   FROM unnest(%s::date[]) AS s(d)
+                   JOIN LATERAL (
+                       SELECT d1_history_session_count
+                       FROM stock.source_d1_structure_day_facts
+                       WHERE target_session = s.d
+                       LIMIT 1
+                   ) f ON TRUE""",
+                (d1_candidate_days,),
+            )
+            for d1_day, d1_win in cursor.fetchall():
+                d1_idx = sess_index.get(d1_day)
+                if d1_idx is None:
+                    continue
+                win_start_idx = max(0, d1_idx - int(d1_win) + 1)
+                win_start = official_sessions[win_start_idx]
+                if any(win_start <= ch <= d1_day for ch in changed_sorted):
+                    d1_sessions.add(d1_day)
 
         d0_focus_sessions = set(profile_sessions) | set(cs_sessions)
         participation_sessions = set(profile_sessions) | set(breadth_sessions)
@@ -17844,21 +18021,22 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 sum(int(row[1]) for row in cse_agg),
                 actual_deleted_days=cse_days,
             )
-            cursor.execute(
-                """WITH del AS (
-                       DELETE FROM stock.source_cross_section_day_facts
-                       WHERE target_session = ANY(%s::date[])
-                       RETURNING target_session
-                   )
-                   SELECT target_session, count(*)::bigint FROM del GROUP BY target_session""",
-                (cs_list,),
-            )
-            csd_agg = cursor.fetchall()
-            csd_days = {row[0] for row in csd_agg if type(row[0]) is date}
+            csd_days: set[date] = set()
+            csd_deleted_total = 0
+            # source_cross_section_day_facts 含大体积 TOAST 行，按单交易日分批 DELETE 避免单条 SQL 触发 statement_timeout。
+            for cs_day in cs_list:
+                cursor.execute(
+                    """DELETE FROM stock.source_cross_section_day_facts
+                       WHERE target_session = %s""",
+                    (cs_day,),
+                )
+                if cursor.rowcount:
+                    csd_days.add(cs_day)
+                    csd_deleted_total += int(cursor.rowcount)
             _mark(
                 "stock.source_cross_section_day_facts",
                 csd_days | cs_sessions,
-                sum(int(row[1]) for row in csd_agg),
+                csd_deleted_total,
                 actual_deleted_days=csd_days,
             )
 
@@ -18031,43 +18209,48 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             _mark("stock.source_rule_evaluations", d0_focus_sessions, cursor.rowcount)
 
         if d1_list:
-            cursor.execute(
-                """DELETE FROM stock.source_d1_material_anchor_day_facts a
-                   USING stock.source_d1_structure_day_facts d
-                   WHERE a.d1_structure_id = d.id AND d.target_session = ANY(%s::date[])
-                     AND (
-                         d.target_session = ANY(%s::date[])
-                         OR %s::text[] IS NULL
-                         OR d.source_symbol = ANY(%s::text[])
-                     )""",
-                (d1_list, cs_list, symbol_list or None, symbol_list or None),
-            )
+            d1_ma_deleted = 0
+            d1_struct_deleted = 0
+            for d1_day in d1_list:
+                cursor.execute(
+                    """DELETE FROM stock.source_d1_material_anchor_day_facts a
+                       USING stock.source_d1_structure_day_facts d
+                       WHERE a.d1_structure_id = d.id AND d.target_session = %s
+                         AND (
+                             d.target_session = ANY(%s::date[])
+                             OR %s::text[] IS NULL
+                             OR d.source_symbol = ANY(%s::text[])
+                         )""",
+                    (d1_day, cs_list, symbol_list or None, symbol_list or None),
+                )
+                d1_ma_deleted += int(cursor.rowcount or 0)
+                cursor.execute(
+                    """DELETE FROM stock.source_d1_structure_day_facts
+                       WHERE target_session = %s
+                         AND (
+                             target_session = ANY(%s::date[])
+                             OR %s::text[] IS NULL
+                             OR source_symbol = ANY(%s::text[])
+                         )""",
+                    (d1_day, cs_list, symbol_list or None, symbol_list or None),
+                )
+                d1_struct_deleted += int(cursor.rowcount or 0)
+                cursor.execute(
+                    """DELETE FROM stock.source_d1_anchor_day_observations
+                       WHERE target_session = %s
+                         AND (
+                             target_session = ANY(%s::date[])
+                             OR %s::text[] IS NULL
+                             OR source_symbol = ANY(%s::text[])
+                         )""",
+                    (d1_day, cs_list, symbol_list or None, symbol_list or None),
+                )
             _mark(
                 "stock.source_d1_material_anchor_day_facts",
                 d1_sessions,
-                cursor.rowcount,
+                d1_ma_deleted,
             )
-            cursor.execute(
-                """DELETE FROM stock.source_d1_structure_day_facts
-                   WHERE target_session = ANY(%s::date[])
-                     AND (
-                         target_session = ANY(%s::date[])
-                         OR %s::text[] IS NULL
-                         OR source_symbol = ANY(%s::text[])
-                     )""",
-                (d1_list, cs_list, symbol_list or None, symbol_list or None),
-            )
-            _mark("stock.source_d1_structure_day_facts", d1_sessions, cursor.rowcount)
-            cursor.execute(
-                """DELETE FROM stock.source_d1_anchor_day_observations
-                   WHERE target_session = ANY(%s::date[])
-                     AND (
-                         target_session = ANY(%s::date[])
-                         OR %s::text[] IS NULL
-                         OR source_symbol = ANY(%s::text[])
-                     )""",
-                (d1_list, cs_list, symbol_list or None, symbol_list or None),
-            )
+            _mark("stock.source_d1_structure_day_facts", d1_sessions, d1_struct_deleted)
             cursor.execute(
                 """DELETE FROM stock.source_d1_anchors a
                    WHERE a.created_session = ANY(%s::date[])
@@ -18410,26 +18593,26 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
 
         prof_list = sorted(profile_sessions)
         if prof_list:
-            cursor.execute(
-                """WITH del AS (
-                       DELETE FROM stock.source_symbol_price_profiles
-                       WHERE target_session = ANY(%s::date[])
+            prof_days: set[date] = set()
+            prof_deleted_total = 0
+            for prof_day in prof_list:
+                cursor.execute(
+                    """DELETE FROM stock.source_symbol_price_profiles
+                       WHERE target_session = %s
                          AND (
                              target_session = ANY(%s::date[])
                              OR %s::text[] IS NULL
                              OR source_symbol = ANY(%s::text[])
-                         )
-                       RETURNING target_session
-                   )
-                   SELECT target_session, count(*)::bigint FROM del GROUP BY target_session""",
-                (prof_list, cs_list, symbol_list or None, symbol_list or None),
-            )
-            prof_agg = cursor.fetchall()
-            prof_days = {row[0] for row in prof_agg if type(row[0]) is date}
+                         )""",
+                    (prof_day, cs_list, symbol_list or None, symbol_list or None),
+                )
+                if cursor.rowcount:
+                    prof_days.add(prof_day)
+                    prof_deleted_total += int(cursor.rowcount)
             _mark(
                 "stock.source_symbol_price_profiles",
                 prof_days | profile_sessions,
-                sum(int(row[1]) for row in prof_agg),
+                prof_deleted_total,
                 actual_deleted_days=prof_days,
             )
 
@@ -18609,11 +18792,18 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
 
             horizon_by_t0: dict[date, set[int]] = {}
             t0_for_endpoint_only: dict[date, set[int]] = {}
-            for changed_day in changed_sorted:
+            horizon_scan_days = (
+                market_scope_sorted if ex_dividend_targeted else changed_sorted
+            )
+            for changed_day in horizon_scan_days:
                 endpoint_index = sess_index.get(changed_day)
                 if endpoint_index is None:
                     continue
-                if preserve_cutoff is not None and changed_day < preserve_cutoff:
+                if (
+                    not ex_dividend_targeted
+                    and preserve_cutoff is not None
+                    and changed_day < preserve_cutoff
+                ):
                     # 早于除权日但自身被换基刷新了 T0 坐标：该 T0 所有已到期期限均需按供应方同新坐标重算，
                     # 严禁删除其冻结观察/成员/对照组！
                     if changed_day not in t0_changed_set:
@@ -18643,6 +18833,93 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     )
 
             for t0_session, horizons_at_t0 in horizon_by_t0.items():
+                horizons = sorted(horizons_at_t0)
+                endpoint_horizons = sorted(t0_for_endpoint_only.get(t0_session, set()))
+                if ex_dividend_targeted:
+                    # 除权定向收敛：早于 preserve_cutoff 的跨除权日 T0 仅定向清理已到期（endpoint <= cutoff）的
+                    # 除权股自身观测与含除权股的对照组，绝不误删未到期 NOT_DUE 占位行或全市场无关行。
+                    t0_idx_cur = sess_index.get(t0_session)
+                    due_cross_horizons = [
+                        h
+                        for h in horizons
+                        if t0_idx_cur is not None
+                        and t0_idx_cur + h < len(official_sessions)
+                        and official_sessions[t0_idx_cur + h] <= cutoff
+                    ]
+                    if not due_cross_horizons:
+                        continue
+                    cursor.execute(
+                        """SELECT id FROM stock.formal_research_observations
+                           WHERE t0_session=%s AND source_symbol=ANY(%s::text[])
+                           ORDER BY id""",
+                        (t0_session, symbol_list),
+                    )
+                    target_obs_ids = [int(row[0]) for row in cursor.fetchall()]
+                    cursor.execute(
+                        """SELECT DISTINCT observation_id
+                           FROM stock.formal_m5_matched_controls
+                           WHERE t0_session=%s AND control_symbol=ANY(%s::text[])""",
+                        (t0_session, symbol_list),
+                    )
+                    m5_obs_ids = sorted(
+                        set(target_obs_ids) | {int(row[0]) for row in cursor.fetchall()}
+                    )
+                    if target_obs_ids:
+                        cursor.execute(
+                            """DELETE FROM stock.formal_forward_target_outcomes
+                               WHERE observation_id=ANY(%s::bigint[])
+                                 AND horizon=ANY(%s::smallint[])""",
+                            (target_obs_ids, due_cross_horizons),
+                        )
+                        if cursor.rowcount:
+                            _mark(
+                                "stock.formal_forward_target_outcomes",
+                                [t0_session],
+                                cursor.rowcount,
+                            )
+                    if m5_obs_ids:
+                        cursor.execute(
+                            """DELETE FROM stock.formal_m5_control_outcomes
+                               WHERE observation_id=ANY(%s::bigint[])
+                                 AND horizon=ANY(%s::smallint[])""",
+                            (m5_obs_ids, due_cross_horizons),
+                        )
+                        if cursor.rowcount:
+                            _mark(
+                                "stock.formal_m5_control_outcomes",
+                                [t0_session],
+                                cursor.rowcount,
+                            )
+                    if target_obs_ids:
+                        target_keys = [
+                            f"OBS:{observation_id}" for observation_id in target_obs_ids
+                        ]
+                        cursor.execute(
+                            """DELETE FROM stock.formal_forward_benchmarks
+                               WHERE t0_session=%s AND target_key=ANY(%s::text[])
+                                 AND horizon=ANY(%s::smallint[])""",
+                            (t0_session, target_keys, due_cross_horizons),
+                        )
+                        if cursor.rowcount:
+                            _mark(
+                                "stock.formal_forward_benchmarks",
+                                [t0_session],
+                                cursor.rowcount,
+                            )
+                        cursor.execute(
+                            """DELETE FROM stock.formal_structure_first_events
+                               WHERE observation_id=ANY(%s::bigint[])
+                                 AND horizon=ANY(%s::smallint[])""",
+                            (target_obs_ids, due_cross_horizons),
+                        )
+                        if cursor.rowcount:
+                            _mark(
+                                "stock.formal_structure_first_events",
+                                [t0_session],
+                                cursor.rowcount,
+                            )
+                    continue
+
                 cursor.execute(
                     """SELECT id FROM stock.formal_research_observations
                        WHERE t0_session=%s ORDER BY id""",
@@ -18651,8 +18928,6 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 observation_ids = [int(row[0]) for row in cursor.fetchall()]
                 if not observation_ids:
                     continue
-                horizons = sorted(horizons_at_t0)
-                endpoint_horizons = sorted(t0_for_endpoint_only.get(t0_session, set()))
                 if endpoint_horizons:
                     cursor.execute(
                         """DELETE FROM stock.formal_forward_target_outcomes
@@ -18703,6 +18978,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 )
 
         if symbol_list:
+            fwd_changed_days = (
+                market_scope_sorted if ex_dividend_targeted else changed_sorted
+            )
             cursor.execute(
                 """DELETE FROM stock.source_forward_path_facts f
                    WHERE f.source_symbol = ANY(%s::text[])
@@ -18713,38 +18991,39 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                            AND ch.d <= f.endpoint_session
                      )
                    RETURNING f.target_session, f.horizon""",
-                (symbol_list, changed_sorted),
+                (symbol_list, fwd_changed_days),
             )
             fwd_rows = list(cursor.fetchall())
-            # 若为新补入股票（在 source_forward_path_facts 原本无行），上述 DELETE 返回 0 行；
-            # 仍需定位被补采日期覆盖的历史已有 Forward (t0, horizon) 并失效其进度与下游统计。
-            fwd_candidate_t0s: set[date] = set(changed_set)
-            for ch_d in changed_sorted:
-                ch_idx = sess_index.get(ch_d)
-                if ch_idx is None:
-                    continue
-                for off in range(1, 21):
-                    if ch_idx - off >= 0:
-                        fwd_candidate_t0s.add(official_sessions[ch_idx - off])
             fwd_existing_pairs: set[tuple[date, int]] = set()
-            if fwd_candidate_t0s:
-                cursor.execute(
-                    """SELECT DISTINCT f.target_session, f.horizon
-                       FROM stock.source_forward_path_facts f
-                       WHERE f.target_session = ANY(%s::date[])
-                         AND EXISTS (
-                             SELECT 1
-                             FROM unnest(%s::date[]) AS ch(d)
-                             WHERE f.target_session <= ch.d
-                               AND ch.d <= f.endpoint_session
-                         )""",
-                    (sorted(fwd_candidate_t0s), changed_sorted),
-                )
-                fwd_existing_pairs = {
-                    (row[0], int(row[1]))
-                    for row in cursor.fetchall()
-                    if type(row[0]) is date
-                }
+            if not ex_dividend_targeted:
+                # 若为新补入股票（在 source_forward_path_facts 原本无行），上述 DELETE 返回 0 行；
+                # 仍需定位被补采日期覆盖的历史已有 Forward (t0, horizon) 并失效其进度与下游统计。
+                fwd_candidate_t0s: set[date] = set(changed_set)
+                for ch_d in changed_sorted:
+                    ch_idx = sess_index.get(ch_d)
+                    if ch_idx is None:
+                        continue
+                    for off in range(1, 21):
+                        if ch_idx - off >= 0:
+                            fwd_candidate_t0s.add(official_sessions[ch_idx - off])
+                if fwd_candidate_t0s:
+                    cursor.execute(
+                        """SELECT DISTINCT f.target_session, f.horizon
+                           FROM stock.source_forward_path_facts f
+                           WHERE f.target_session = ANY(%s::date[])
+                             AND EXISTS (
+                                 SELECT 1
+                                 FROM unnest(%s::date[]) AS ch(d)
+                                 WHERE f.target_session <= ch.d
+                                   AND ch.d <= f.endpoint_session
+                             )""",
+                        (sorted(fwd_candidate_t0s), changed_sorted),
+                    )
+                    fwd_existing_pairs = {
+                        (row[0], int(row[1]))
+                        for row in cursor.fetchall()
+                        if type(row[0]) is date
+                    }
             all_fwd_pairs = {(r[0], int(r[1])) for r in fwd_rows} | fwd_existing_pairs
             if all_fwd_pairs:
                 fwd_affected_days = {p[0] for p in all_fwd_pairs}
@@ -19023,7 +19302,7 @@ def read_forward_path_due_complete_batch(
     ):
         cursor.execute(
             """WITH qfq_universe AS MATERIALIZED (
-                   SELECT DISTINCT raw.session_date, raw.source_symbol
+                   SELECT raw.session_date, raw.source_symbol
                    FROM stock.source_raw_daily raw
                    WHERE raw.session_date = ANY(%s::date[])
                      AND raw.qfq_source_capture_id IS NOT NULL
@@ -19038,7 +19317,7 @@ def read_forward_path_due_complete_batch(
                    SELECT f.target_session,
                           f.horizon,
                           count(*)::bigint AS total_cnt,
-                          count(DISTINCT f.source_symbol) FILTER (
+                          count(*) FILTER (
                               WHERE q.source_symbol IS NOT NULL
                           )::bigint AS matched_cnt
                    FROM stock.source_forward_path_facts f
