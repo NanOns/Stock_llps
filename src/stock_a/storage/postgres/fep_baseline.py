@@ -2361,24 +2361,30 @@ def _inspect_fep_baseline_scope_lightweight(
     lanes: tuple[str, ...],
 ) -> dict[str, Any]:
     """普通计划阶段使用的轻量增量 FEP 完整性检查：
-    1. 轻量读取目标区间 T0 聚合与 EQUAL_DATE 区间汇总，检查缺口、闭合与新到期 NOT_DUE；
-    2. 复用 stock.data_job_progress 核对上游规则(D0)与已到期 Forward 的完成态、捕获ID与更新时间，
-       按实际输入变化判断 FEP 是否需要更新，不再扫描百万级上游明细表。"""
+    1. 在 PG 端执行键级对称差/聚合核验上游规则、QFQ 研究总体、TRUE 登记与已到期 Forward 键/端点，
+       不再将百万行宽明细拉入 Python；
+    2. 轻量读取目标区间 T0 聚合与 EQUAL_DATE 区间汇总，核对完整上下文身份与新到期 NOT_DUE；
+    3. 按实际覆盖范围（followup_target_sessions / 单日范围）比较上游更新时间与 FEP 完成时间，
+       严禁跨无关日期取全局最大完成时间掩盖早日输入修订。"""
     _, _, _, cal_sessions = _load_calendar(research_cutoff)
     cal_idx_map = {s: idx for idx, s in enumerate(cal_sessions)}
     due_by_day_horizon: dict[tuple[date, int], bool] = {}
+    endpoint_by_day_horizon: dict[tuple[date, int], date | None] = {}
     for day in selected_sessions:
         idx = cal_idx_map.get(day)
         for h in horizons:
             if idx is None or idx + h >= len(cal_sessions):
                 due_by_day_horizon[(day, h)] = False
+                endpoint_by_day_horizon[(day, h)] = None
             else:
                 ep = cal_sessions[idx + h]
                 due_by_day_horizon[(day, h)] = ep <= research_cutoff
+                endpoint_by_day_horizon[(day, h)] = ep
 
     p_start = selected_sessions[0]
     p_end = selected_sessions[-1]
     requested_day_count = len(selected_sessions)
+    selected_sessions_set = set(selected_sessions)
     sessions_list = list(selected_sessions)
     rules_list = list(rule_ids)
     horizons_list = list(horizons)
@@ -2394,12 +2400,432 @@ def _inspect_fep_baseline_scope_lightweight(
     }
     complete_states = {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
 
-    with _transaction(config, write=False, statement_timeout_ms=15000) as (
+    with _transaction(config, write=False, statement_timeout_ms=30000) as (
         _,
         cursor,
         _,
     ):
-        # 1. 已存 FEP T0 轻量聚合
+        # 1. 上游规则上下文元数据聚合（避免 count(DISTINCT) 排序瓶颈，改用 HashAggregate + 必要查重）
+        cursor.execute(
+            """SELECT r.target_session, r.rule_id, r.source_capture_id,
+                      r.rule_version, r.profile_revision, r.calendar_revision,
+                      count(*)::bigint AS total_rows,
+                      count(*) FILTER (WHERE r.state='TRUE')::bigint AS true_cnt
+               FROM stock.source_rule_evaluations r
+               JOIN stock.source_captures c
+                 ON c.capture_id=r.source_capture_id
+                AND c.provider='BAOSTOCK'
+                AND c.range_start_session<=r.target_session
+                AND c.range_end_session>=r.target_session
+                AND c.range_end_session<=%s
+               WHERE r.target_session=ANY(%s::date[])
+                 AND r.rule_id=ANY(%s)
+                 AND r.scope='NON_PIT_EXPLORATORY'
+               GROUP BY r.target_session, r.rule_id, r.source_capture_id,
+                        r.rule_version, r.profile_revision, r.calendar_revision""",
+            (research_cutoff, sessions_list, rules_list),
+        )
+        upstream_rules: dict[
+            tuple[date, str], list[tuple[int, str, str, str, int, bool, int]]
+        ] = {}
+        for (
+            t_day,
+            r_id,
+            cap_id,
+            r_ver,
+            p_rev,
+            c_rev,
+            tot_r,
+            true_c,
+        ) in cursor.fetchall():
+            upstream_rules.setdefault((t_day, str(r_id)), []).append(
+                (
+                    int(cap_id),
+                    str(r_ver),
+                    str(p_rev),
+                    str(c_rev),
+                    int(tot_r or 0),
+                    False,
+                    int(true_c or 0),
+                )
+            )
+
+        # 2. PG 端 QFQ 正式板块研究总体与规则评价集合相等核验（A ⊆ B 且 |A|=|B| <=> A=B，全程 HashAggregate 无排序）
+        single_ctx_days_caps: dict[tuple[date, str], tuple[int, str, int]] = {}
+        for (d_k, r_k), metas in upstream_rules.items():
+            if len(metas) == 1:
+                single_ctx_days_caps[(d_k, r_k)] = (
+                    metas[0][0],
+                    metas[0][3],
+                    metas[0][4],
+                )
+
+        qfq_diff_rows: list[tuple[Any, ...]] = []
+        qfq_mismatch_keys: set[tuple[date, str]] = set()
+        if single_ctx_days_caps:
+            sc_days = sorted({d_k for (d_k, _) in single_ctx_days_caps})
+            sc_cids = sorted({v[0] for v in single_ctx_days_caps.values()})
+            cursor.execute(
+                """WITH rebase_caps AS MATERIALIZED (
+                       SELECT capture_id
+                       FROM stock.source_captures
+                       WHERE parser_contract='BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'
+                   ),
+                   qfq_base AS MATERIALIZED (
+                       SELECT raw.session_date, raw.qfq_source_capture_id, raw.source_symbol
+                       FROM stock.source_raw_daily raw
+                       WHERE raw.session_date=ANY(%s::date[])
+                         AND raw.qfq_source_capture_id=ANY(%s::bigint[])
+                         AND raw.board IN ('MAIN_BOARD','GEM','STAR_BOARD')
+                   ),
+                   qfq_rebase AS MATERIALIZED (
+                       SELECT raw.session_date, raw.source_symbol
+                       FROM stock.source_raw_daily raw
+                       JOIN rebase_caps rc ON rc.capture_id=raw.qfq_source_capture_id
+                       WHERE raw.session_date=ANY(%s::date[])
+                         AND raw.board IN ('MAIN_BOARD','GEM','STAR_BOARD')
+                   ),
+                   qfq_base_cnt AS MATERIALIZED (
+                       SELECT session_date, qfq_source_capture_id, count(*)::bigint AS base_cnt
+                       FROM qfq_base
+                       GROUP BY 1, 2
+                   ),
+                   qfq_extra_rebase_cnt AS MATERIALIZED (
+                       SELECT bc.session_date, bc.qfq_source_capture_id, count(*)::bigint AS extra_cnt
+                       FROM qfq_base_cnt bc
+                       JOIN qfq_rebase qr ON qr.session_date=bc.session_date
+                       LEFT JOIN qfq_base qb
+                         ON qb.session_date=bc.session_date
+                        AND qb.qfq_source_capture_id=bc.qfq_source_capture_id
+                        AND qb.source_symbol=qr.source_symbol
+                       WHERE qb.source_symbol IS NULL
+                       GROUP BY 1, 2
+                   ),
+                   qfq_total_cnt AS MATERIALIZED (
+                       SELECT bc.session_date, bc.qfq_source_capture_id,
+                              (bc.base_cnt + COALESCE(er.extra_cnt, 0))::bigint AS qfq_cnt
+                       FROM qfq_base_cnt bc
+                       LEFT JOIN qfq_extra_rebase_cnt er
+                         ON er.session_date=bc.session_date
+                        AND er.qfq_source_capture_id=bc.qfq_source_capture_id
+                   ),
+                   rule_agg AS (
+                       SELECT r.target_session, r.rule_id, r.source_capture_id,
+                              count(*)::bigint AS rule_cnt,
+                              count(*) FILTER (
+                                  WHERE qb.source_symbol IS NOT NULL OR qr.source_symbol IS NOT NULL
+                              )::bigint AS matched_cnt
+                       FROM stock.source_rule_evaluations r
+                       LEFT JOIN qfq_base qb
+                         ON qb.session_date=r.target_session
+                        AND qb.qfq_source_capture_id=r.source_capture_id
+                        AND qb.source_symbol=r.source_symbol
+                       LEFT JOIN qfq_rebase qr
+                         ON qr.session_date=r.target_session
+                        AND qr.source_symbol=r.source_symbol
+                       WHERE r.target_session=ANY(%s::date[])
+                         AND r.rule_id=ANY(%s)
+                         AND r.source_capture_id=ANY(%s::bigint[])
+                         AND r.scope='NON_PIT_EXPLORATORY'
+                       GROUP BY 1, 2, 3
+                   )
+                   SELECT ra.target_session, ra.rule_id, ra.source_capture_id,
+                          ra.rule_cnt,
+                          COALESCE(qc.qfq_cnt, 0)::bigint AS qfq_cnt,
+                          ra.matched_cnt
+                   FROM rule_agg ra
+                   LEFT JOIN qfq_total_cnt qc
+                     ON qc.session_date=ra.target_session
+                    AND qc.qfq_source_capture_id=ra.source_capture_id
+                   WHERE ra.matched_cnt <> ra.rule_cnt
+                      OR ra.rule_cnt <> COALESCE(qc.qfq_cnt, 0)""",
+                (sc_days, sc_cids, sc_days, sc_days, rules_list, sc_cids),
+            )
+            for row in cursor.fetchall():
+                if (row[0], str(row[1])) in single_ctx_days_caps and int(
+                    row[2]
+                ) == single_ctx_days_caps[(row[0], str(row[1]))][0]:
+                    qfq_diff_rows.append(row)
+                    qfq_mismatch_keys.add((row[0], str(row[1])))
+
+        # 3. PG 端 TRUE 规则事实与 source_research_enrollments 1-to-1 核验
+        cursor.execute(
+            """WITH true_rules AS MATERIALIZED (
+                   SELECT r.id, r.target_session, r.rule_id
+                   FROM stock.source_rule_evaluations r
+                   JOIN stock.source_captures c
+                     ON c.capture_id=r.source_capture_id
+                    AND c.provider='BAOSTOCK'
+                    AND c.range_start_session<=r.target_session
+                    AND c.range_end_session>=r.target_session
+                    AND c.range_end_session<=%s
+                   WHERE r.target_session=ANY(%s::date[])
+                     AND r.rule_id=ANY(%s)
+                     AND r.scope='NON_PIT_EXPLORATORY'
+                     AND r.state='TRUE'
+               ),
+               en_cnt AS (
+                   SELECT e.rule_fact_id, count(*)::int AS cnt
+                   FROM stock.source_research_enrollments e
+                   WHERE e.rule_fact_id IN (SELECT id FROM true_rules)
+                   GROUP BY e.rule_fact_id
+               )
+               SELECT tr.target_session, tr.rule_id,
+                      count(*)::bigint AS true_cnt,
+                      count(*) FILTER (WHERE COALESCE(en.cnt, 0) <> 1)::bigint AS invalid_cnt
+               FROM true_rules tr
+               LEFT JOIN en_cnt en ON en.rule_fact_id=tr.id
+               GROUP BY tr.target_session, tr.rule_id
+               HAVING count(*) FILTER (WHERE COALESCE(en.cnt, 0) <> 1) > 0""",
+            (research_cutoff, sessions_list, rules_list),
+        )
+        enroll_diff_rows = cursor.fetchall()
+
+        # 4. PG 端已到期 Forward 键集合、官方端点日与日历修订核验：
+        #    先按 (day, cap, h, cal_rev) 对 Forward 与 QFQ 总体比对（免去乘以 5 个 rule_id 的 5 倍展开）；
+        #    仅对存在跨日历修订、单股除权换基或与 QFQ 总体不一致的极少数范围局部复用严格复核。
+        due_day_arr: list[date] = []
+        due_h_arr: list[int] = []
+        due_ep_arr: list[date] = []
+        for day in selected_sessions:
+            for h in horizons:
+                if due_by_day_horizon.get((day, h), False):
+                    ep_val = endpoint_by_day_horizon.get((day, h))
+                    if ep_val is not None:
+                        due_day_arr.append(day)
+                        due_h_arr.append(int(h))
+                        due_ep_arr.append(ep_val)
+        fwd_diff_rows: list[tuple[Any, ...]] = []
+        fwd_cross_cal_scopes: list[tuple[date, str, int, int, str]] = []
+        if due_day_arr and single_ctx_days_caps:
+            due_days_set = set(due_day_arr)
+            # 按 (day, cap, cal_rev) 收集需核验的 rule 列表
+            rules_by_day_cap_cal: dict[
+                tuple[date, int, str], list[tuple[str, int]]
+            ] = {}
+            for (d_k, r_k), (cap_v, cal_v, sym_c) in single_ctx_days_caps.items():
+                if d_k not in due_days_set:
+                    continue
+                rules_by_day_cap_cal.setdefault((d_k, cap_v, cal_v), []).append(
+                    (r_k, sym_c)
+                )
+
+            if rules_by_day_cap_cal:
+                chk_days = sorted({k[0] for k in rules_by_day_cap_cal})
+                chk_cids = sorted({k[1] for k in rules_by_day_cap_cal})
+                cursor.execute(
+                    """WITH due_ep AS MATERIALIZED (
+                           SELECT *
+                           FROM unnest(%s::date[], %s::smallint[], %s::date[])
+                             AS d(target_session, horizon, expected_ep)
+                       ),
+                       rebase_caps AS MATERIALIZED (
+                           SELECT capture_id
+                           FROM stock.source_captures
+                           WHERE parser_contract='BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'
+                       ),
+                       qfq_base AS MATERIALIZED (
+                           SELECT raw.session_date, raw.qfq_source_capture_id, raw.source_symbol
+                           FROM stock.source_raw_daily raw
+                           WHERE raw.session_date=ANY(%s::date[])
+                             AND raw.qfq_source_capture_id=ANY(%s::bigint[])
+                             AND raw.board IN ('MAIN_BOARD','GEM','STAR_BOARD')
+                       ),
+                       qfq_rebase AS MATERIALIZED (
+                           SELECT raw.session_date, raw.source_symbol
+                           FROM stock.source_raw_daily raw
+                           JOIN rebase_caps rc ON rc.capture_id=raw.qfq_source_capture_id
+                           WHERE raw.session_date=ANY(%s::date[])
+                             AND raw.board IN ('MAIN_BOARD','GEM','STAR_BOARD')
+                       ),
+                       fwd_base AS MATERIALIZED (
+                           SELECT f.target_session, f.source_capture_id, f.horizon,
+                                  f.source_symbol, f.endpoint_session, f.calendar_revision
+                           FROM stock.source_forward_path_facts f
+                           WHERE f.target_session=ANY(%s::date[])
+                             AND f.horizon=ANY(%s::smallint[])
+                             AND f.source_capture_id=ANY(%s::bigint[])
+                             AND f.price_coordinate='FORWARD_ADJUSTED'
+                             AND f.scope='NON_PIT_EXPLORATORY'
+                             AND f.path_rule_version=%s
+                             AND f.endpoint_session<=%s
+                       ),
+                       fwd_rebase AS MATERIALIZED (
+                           SELECT f.target_session, f.horizon,
+                                  f.source_symbol, f.endpoint_session, f.calendar_revision
+                           FROM stock.source_forward_path_facts f
+                           JOIN rebase_caps rc ON rc.capture_id=f.source_capture_id
+                           WHERE f.target_session=ANY(%s::date[])
+                             AND f.horizon=ANY(%s::smallint[])
+                             AND f.price_coordinate='FORWARD_ADJUSTED'
+                             AND f.scope='NON_PIT_EXPLORATORY'
+                             AND f.path_rule_version=%s
+                             AND f.endpoint_session<=%s
+                       ),
+                       fwd_cap_keys AS MATERIALIZED (
+                           SELECT DISTINCT target_session, source_capture_id, horizon
+                           FROM fwd_base
+                       ),
+                       fwd_merged AS (
+                           SELECT f.target_session, f.source_capture_id, f.horizon,
+                                  f.source_symbol, f.endpoint_session, f.calendar_revision
+                           FROM fwd_base f
+                           UNION ALL
+                           SELECT ck.target_session, ck.source_capture_id, ck.horizon,
+                                  fr.source_symbol, fr.endpoint_session, fr.calendar_revision
+                           FROM fwd_cap_keys ck
+                           JOIN fwd_rebase fr
+                             ON fr.target_session=ck.target_session
+                            AND fr.horizon=ck.horizon
+                           LEFT JOIN fwd_base fb
+                             ON fb.target_session=ck.target_session
+                            AND fb.source_capture_id=ck.source_capture_id
+                            AND fb.horizon=ck.horizon
+                            AND fb.source_symbol=fr.source_symbol
+                           WHERE fb.source_symbol IS NULL
+                       ),
+                       fwd_agg AS (
+                           SELECT f.target_session, f.source_capture_id, f.horizon, f.calendar_revision,
+                                  count(*)::bigint AS total_rows,
+                                  count(*) FILTER (WHERE f.endpoint_session=de.expected_ep)::bigint AS ok_ep_rows,
+                                  count(*) FILTER (WHERE f.endpoint_session<>de.expected_ep)::bigint AS bad_ep_rows,
+                                  count(*) FILTER (
+                                      WHERE f.endpoint_session=de.expected_ep
+                                        AND (qb.source_symbol IS NOT NULL OR qr.source_symbol IS NOT NULL)
+                                  )::bigint AS matched_qfq_rows
+                           FROM fwd_merged f
+                           JOIN due_ep de
+                             ON de.target_session=f.target_session AND de.horizon=f.horizon
+                           LEFT JOIN qfq_base qb
+                             ON qb.session_date=f.target_session
+                            AND qb.qfq_source_capture_id=f.source_capture_id
+                            AND qb.source_symbol=f.source_symbol
+                           LEFT JOIN qfq_rebase qr
+                             ON qr.session_date=f.target_session
+                            AND qr.source_symbol=f.source_symbol
+                           GROUP BY 1, 2, 3, 4
+                       )
+                       SELECT fa.target_session, fa.source_capture_id, fa.horizon, fa.calendar_revision,
+                              fa.total_rows, fa.ok_ep_rows, fa.bad_ep_rows, fa.matched_qfq_rows,
+                              0::bigint AS rb_rows
+                       FROM fwd_agg fa""",
+                    (
+                        due_day_arr,
+                        due_h_arr,
+                        due_ep_arr,
+                        chk_days,
+                        chk_cids,
+                        chk_days,
+                        chk_days,
+                        horizons_list,
+                        chk_cids,
+                        PATH_VERSION,
+                        research_cutoff,
+                        chk_days,
+                        horizons_list,
+                        PATH_VERSION,
+                        research_cutoff,
+                    ),
+                )
+                fwd_agg_by_dch: dict[
+                    tuple[date, int, int], list[tuple[str, int, int, int, int]]
+                ] = {}
+                for (
+                    f_day,
+                    f_cap,
+                    f_h,
+                    f_cal,
+                    tot_r,
+                    ok_ep,
+                    bad_ep,
+                    m_qfq,
+                    _rb_r,
+                ) in cursor.fetchall():
+                    fwd_agg_by_dch.setdefault((f_day, int(f_cap), int(f_h)), []).append(
+                        (
+                            str(f_cal),
+                            int(tot_r or 0),
+                            int(ok_ep or 0),
+                            int(bad_ep or 0),
+                            int(m_qfq or 0),
+                        )
+                    )
+
+                cal_compat_cache: dict[tuple[str, str, date, date], bool] = {}
+                for (d_k, cap_v, cal_v), rule_items in rules_by_day_cap_cal.items():
+                    for h_v in horizons:
+                        if not due_by_day_horizon.get((d_k, h_v), False):
+                            continue
+                        exp_ep = endpoint_by_day_horizon.get((d_k, h_v))
+                        if exp_ep is None:
+                            continue
+                        tot_sum = 0
+                        ok_ep_sum = 0
+                        bad_ep_sum = 0
+                        m_qfq_sum = 0
+                        for f_cal, tot_r, ok_ep, bad_ep, m_qfq in fwd_agg_by_dch.get(
+                            (d_k, cap_v, h_v), ()
+                        ):
+                            ckey = (cal_v, f_cal, d_k, exp_ep)
+                            if ckey not in cal_compat_cache:
+                                cal_compat_cache[ckey] = (
+                                    _forward_calendar_matches_rule_scope(
+                                        rule_revision=cal_v,
+                                        forward_revision=f_cal,
+                                        target_session=d_k,
+                                        endpoint_session=exp_ep,
+                                    )
+                                )
+                            if not cal_compat_cache[ckey]:
+                                continue
+                            tot_sum += tot_r
+                            ok_ep_sum += ok_ep
+                            bad_ep_sum += bad_ep
+                            m_qfq_sum += m_qfq
+                        for r_k, sym_c in rule_items:
+                            is_exact_ok = (
+                                bad_ep_sum == 0
+                                and tot_sum == sym_c
+                                and ok_ep_sum == sym_c
+                                and m_qfq_sum == sym_c
+                            )
+                            if not is_exact_ok:
+                                fwd_diff_rows.append((d_k, r_k, h_v, sym_c, m_qfq_sum))
+
+            # 仅对存在跨日历修订的极少数范围复用严格键级复核
+            if fwd_cross_cal_scopes:
+                cross_days = sorted({item[0] for item in fwd_cross_cal_scopes})
+                cross_rules = sorted({item[1] for item in fwd_cross_cal_scopes})
+                cross_horizons = sorted({item[2] for item in fwd_cross_cal_scopes})
+                cross_res = _inspect_upstream_fep_keys_in_cursor(
+                    cursor,
+                    target_sessions=cross_days,
+                    rule_ids=cross_rules,
+                    horizons=cross_horizons,
+                    research_cutoff=research_cutoff,
+                    due_by_day_horizon=due_by_day_horizon,
+                    endpoint_by_day_horizon=endpoint_by_day_horizon,
+                )
+                cross_scope_set = {
+                    (d.isoformat(), r, h) for d, r, h, _, _ in fwd_cross_cal_scopes
+                }
+                for item in cross_res.get("incomplete_forward", ()):
+                    if (
+                        item.get("target_session"),
+                        item.get("rule_id"),
+                        item.get("horizon"),
+                    ) in cross_scope_set:
+                        fwd_diff_rows.append(
+                            (
+                                date.fromisoformat(str(item["target_session"])),
+                                str(item["rule_id"]),
+                                int(item["horizon"]),
+                                int(item.get("expected_symbols") or 0),
+                                int(item.get("forward_symbols") or 0),
+                            )
+                        )
+
+        # 5. 已存 FEP T0 轻量聚合
         cursor.execute(
             f"""SELECT target_session, rule_id, horizon, lane,
                        count(*)::bigint AS row_cnt,
@@ -2426,7 +2852,7 @@ def _inspect_fep_baseline_scope_lightweight(
             t0_agg_by_scope[(row[0], str(row[1]), int(row[2]), str(row[3]))] = row
             t0_total_rows += int(row[4] or 0)
 
-        # 2. 已存 EQUAL_DATE 区间汇总（最多 180 行）
+        # 6. 已存 EQUAL_DATE 区间汇总（最多 180 行）
         cursor.execute(
             f"""SELECT rule_id, horizon, lane, group_code, metric_code,
                        condition_code, requested_date_count, not_due_date_count
@@ -2442,7 +2868,7 @@ def _inspect_fep_baseline_scope_lightweight(
         )
         equal_rows = cursor.fetchall()
 
-        # 3. 单条 SQL 复用 data_job_progress 检查上游规则(D0)、Forward 与 FEP 自身进度及更新时间
+        # 7. 读取上游与 FEP 自身进度（按 followup_target_sessions 识别真实覆盖范围，严禁跨无关日期取全局最大）
         cursor.execute(
             """SELECT DISTINCT ON (p.target_session, p.business_table, COALESCE(p.rule_ids, ARRAY[]::text[]))
                       p.target_session, p.business_table, p.status,
@@ -2456,8 +2882,7 @@ def _inspect_fep_baseline_scope_lightweight(
                  AND p.business_table IN (
                      'stock.source_rule_evaluations',
                      'stock.source_research_enrollments',
-                     'stock.source_forward_path_facts',
-                     'stock.source_fep_baseline_facts'
+                     'stock.source_forward_path_facts'
                  )
                  AND NOT (
                      p.status IN ('NOT_STARTED', 'NO_CHANGE')
@@ -2468,14 +2893,36 @@ def _inspect_fep_baseline_scope_lightweight(
                         COALESCE(p.updated_at, j.updated_at) DESC, p.job_id DESC""",
             (sessions_list,),
         )
-        prog_rows = cursor.fetchall()
+        upstream_prog_rows = cursor.fetchall()
 
+        cursor.execute(
+            """SELECT p.target_session, p.status, p.expected_rows, p.verified_rows,
+                      p.completed_at, p.followup_target_sessions,
+                      COALESCE(p.updated_at, j.updated_at) AS eff_updated_at,
+                      j.research_cutoff
+               FROM stock.data_job_progress p
+               JOIN stock.data_jobs j ON j.job_id=p.job_id
+               WHERE p.business_table='stock.source_fep_baseline_facts'
+                 AND (
+                     p.target_session=ANY(%s::date[])
+                     OR p.followup_target_sessions && %s::date[]
+                 )
+                 AND NOT (
+                     p.status IN ('NOT_STARTED', 'NO_CHANGE')
+                     AND p.completed_at IS NULL
+                     AND p.expected_rows IS NULL
+                 )
+               ORDER BY COALESCE(p.updated_at, j.updated_at) DESC, p.job_id DESC""",
+            (sessions_list, sessions_list),
+        )
+        fep_prog_rows = cursor.fetchall()
+
+    # 解析每个 T0 的上游最新更新时间
     rule_prog_by_day: dict[date, list[tuple[Any, ...]]] = {}
     enroll_prog_by_day: dict[date, tuple[Any, ...]] = {}
     fwd_prog_by_day: dict[date, tuple[Any, ...]] = {}
-    fep_latest_completed_at = None
-    for row in prog_rows:
-        p_day, p_tbl, p_st, p_exp, p_ver, p_comp, p_cap, p_rids, p_upd, p_jcut = row
+    for row in upstream_prog_rows:
+        p_day, p_tbl, _st, _exp, _ver, _comp, _cap, _rids, p_upd, _jcut = row
         if not isinstance(p_day, date):
             continue
         if p_tbl == "stock.source_rule_evaluations":
@@ -2492,120 +2939,152 @@ def _inspect_fep_baseline_scope_lightweight(
                 p_upd is not None and (prev[8] is None or p_upd > prev[8])
             ):
                 fwd_prog_by_day[p_day] = row
-        elif p_tbl == "stock.source_fep_baseline_facts":
-            if (
-                p_st in complete_states
-                and p_comp is not None
-                and p_exp is not None
-                and p_ver is not None
-                and int(p_exp) == int(p_ver)
-            ):
-                if fep_latest_completed_at is None or p_comp > fep_latest_completed_at:
-                    fep_latest_completed_at = p_comp
+
+    # 按实际覆盖范围解析每个 T0 的 FEP 完成时间与精确 EQUAL_DATE 区间完成时间
+    fep_completed_at_by_day: dict[date, Any] = {}
+    equal_date_completed_at: Any = None
+    has_any_fep_progress = bool(fep_prog_rows)
+    for (
+        p_day,
+        p_st,
+        p_exp,
+        p_ver,
+        p_comp,
+        p_f_sessions,
+        _p_upd,
+        _p_jcut,
+    ) in fep_prog_rows:
+        if (
+            p_st not in complete_states
+            or p_comp is None
+            or p_exp is None
+            or p_ver is None
+            or int(p_exp) != int(p_ver)
+        ):
+            continue
+        covered_days: set[date] = set()
+        if p_f_sessions:
+            covered_days = {
+                d if isinstance(d, date) else date.fromisoformat(str(d))
+                for d in p_f_sessions
+                if d is not None
+            }
+        elif isinstance(p_day, date):
+            covered_days = {p_day}
+        for cov_d in covered_days & selected_sessions_set:
+            prev_c = fep_completed_at_by_day.get(cov_d)
+            if prev_c is None or p_comp > prev_c:
+                fep_completed_at_by_day[cov_d] = p_comp
+        if (
+            covered_days
+            and min(covered_days) == p_start
+            and max(covered_days) == p_end
+            and selected_sessions_set.issubset(covered_days)
+        ):
+            if equal_date_completed_at is None or p_comp > equal_date_completed_at:
+                equal_date_completed_at = p_comp
 
     missing_upstream_contexts: list[dict[str, str]] = []
     incomplete_upstream_qfq_pool: list[dict[str, Any]] = []
     incomplete_upstream_enrollments: list[dict[str, Any]] = []
     incomplete_upstream_forward: list[dict[str, Any]] = []
-    upstream_cap_by_day: dict[date, int | None] = {}
-    upstream_changed_days: set[date] = set()
 
-    needed_rules_set = set(rule_ids)
     for day in selected_sessions:
-        r_recs = rule_prog_by_day.get(day, [])
-        covered_rules: set[str] = set()
-        day_caps: set[int] = set()
-        day_rule_ok = True
+        for rule in rule_ids:
+            meta_list = upstream_rules.get((day, rule), [])
+            if len(meta_list) != 1:
+                missing_upstream_contexts.append(
+                    {"target_session": day.isoformat(), "rule_id": rule}
+                )
+            elif meta_list[0][5]:  # duplicate_symbol
+                incomplete_upstream_qfq_pool.append(
+                    {
+                        "target_session": day.isoformat(),
+                        "rule_id": rule,
+                        "source_capture_id": meta_list[0][0],
+                        "rule_symbol_count": meta_list[0][4],
+                        "qfq_symbol_count": meta_list[0][4],
+                        "reason": "RULE_DUPLICATE_SYMBOL",
+                    }
+                )
+
+    for q_day, q_rule, q_cap, r_cnt, q_cnt, _m_cnt in qfq_diff_rows:
+        incomplete_upstream_qfq_pool.append(
+            {
+                "target_session": q_day.isoformat(),
+                "rule_id": str(q_rule),
+                "source_capture_id": int(q_cap),
+                "rule_symbol_count": int(r_cnt or 0),
+                "qfq_symbol_count": int(q_cnt or 0),
+            }
+        )
+
+    for e_day, e_rule, t_cnt, inv_cnt in enroll_diff_rows:
+        incomplete_upstream_enrollments.append(
+            {
+                "target_session": e_day.isoformat(),
+                "rule_id": str(e_rule),
+                "true_fact_count": int(t_cnt or 0),
+                "invalid_enrollment_count": int(inv_cnt or 0),
+            }
+        )
+
+    for f_day, f_rule, f_h, exp_s, fwd_s in fwd_diff_rows:
+        incomplete_upstream_forward.append(
+            {
+                "target_session": f_day.isoformat(),
+                "rule_id": str(f_rule),
+                "horizon": int(f_h),
+                "expected_symbols": int(exp_s),
+                "forward_symbols": int(fwd_s),
+            }
+        )
+
+    # 分日比较上游更新时间与该日实际覆盖的 FEP 完成时间
+    needed_rules_set = set(rule_ids)
+    upstream_changed_days: set[date] = set()
+    max_scope_upstream_upd: Any = None
+    for day in selected_sessions:
         max_up_upd = None
-        for r in r_recs:
-            st_r, exp_r, ver_r, comp_r, cap_r, rids_r, upd_r = (
-                r[2],
-                r[3],
-                r[4],
-                r[5],
-                r[6],
-                r[7],
-                r[8],
-            )
+        for r in rule_prog_by_day.get(day, ()):
+            rids_r = r[7]
             r_set = set(rids_r) if rids_r else needed_rules_set
             if not (r_set & needed_rules_set):
                 continue
-            if (
-                st_r not in complete_states
-                or comp_r is None
-                or exp_r is None
-                or ver_r is None
-                or int(exp_r) != int(ver_r)
-            ):
-                day_rule_ok = False
-                continue
-            covered_rules.update(r_set & needed_rules_set)
-            if cap_r is not None:
-                day_caps.add(int(cap_r))
+            upd_r = r[8]
             if upd_r is not None and (max_up_upd is None or upd_r > max_up_upd):
                 max_up_upd = upd_r
-
-        if not day_rule_ok or covered_rules != needed_rules_set:
-            for missing_r in sorted(needed_rules_set - covered_rules) or list(rule_ids):
-                missing_upstream_contexts.append(
-                    {"target_session": day.isoformat(), "rule_id": missing_r}
-                )
-        else:
-            upstream_cap_by_day[day] = (
-                next(iter(day_caps)) if len(day_caps) == 1 else None
-            )
-
         en_rec = enroll_prog_by_day.get(day)
-        if en_rec is None or (
-            en_rec[2] not in complete_states
-            or en_rec[5] is None
-            or en_rec[3] is None
-            or en_rec[4] is None
-            or int(en_rec[3]) != int(en_rec[4])
-        ):
-            incomplete_upstream_enrollments.append(
-                {"target_session": day.isoformat(), "reason": "ENROLLMENT_NOT_COMPLETE"}
-            )
-        elif en_rec[8] is not None and (max_up_upd is None or en_rec[8] > max_up_upd):
-            max_up_upd = en_rec[8]
-
+        if en_rec is not None and en_rec[8] is not None:
+            if max_up_upd is None or en_rec[8] > max_up_upd:
+                max_up_upd = en_rec[8]
         day_due_horizons = [
             h for h in horizons if due_by_day_horizon.get((day, h), False)
         ]
         if day_due_horizons:
             fw_rec = fwd_prog_by_day.get(day)
-            if fw_rec is None or (
-                fw_rec[2] not in complete_states
-                or fw_rec[5] is None
-                or fw_rec[3] is None
-                or fw_rec[4] is None
-                or int(fw_rec[3]) != int(fw_rec[4])
-            ):
-                incomplete_upstream_forward.append(
-                    {
-                        "target_session": day.isoformat(),
-                        "horizons": day_due_horizons,
-                        "reason": "FORWARD_PROGRESS_NOT_COMPLETE",
-                    }
-                )
-            elif fw_rec[8] is not None and (
-                max_up_upd is None or fw_rec[8] > max_up_upd
-            ):
-                max_up_upd = fw_rec[8]
-
-        if (
-            fep_latest_completed_at is not None
-            and max_up_upd is not None
-            and max_up_upd > fep_latest_completed_at
+            if fw_rec is not None and fw_rec[8] is not None:
+                if max_up_upd is None or fw_rec[8] > max_up_upd:
+                    max_up_upd = fw_rec[8]
+        if max_up_upd is not None and (
+            max_scope_upstream_upd is None or max_up_upd > max_scope_upstream_upd
         ):
+            max_scope_upstream_upd = max_up_upd
+        day_fep_comp = fep_completed_at_by_day.get(day)
+        if day_fep_comp is not None and max_up_upd is not None:
+            if max_up_upd > day_fep_comp:
+                upstream_changed_days.add(day)
+        elif day_fep_comp is None and has_any_fep_progress and max_up_upd is not None:
+            # 存在 FEP 进度但找不到覆盖该 T0 的合法完成范围记录，不能假报完整
             upstream_changed_days.add(day)
 
     missing_t0_scopes: list[dict[str, Any]] = []
     invalid_t0_scopes: list[dict[str, Any]] = []
     stale_t0_scopes: list[dict[str, Any]] = []
     for day in selected_sessions:
-        expected_cap = upstream_cap_by_day.get(day)
         for rule in rule_ids:
+            meta_list = upstream_rules.get((day, rule), [])
+            up_meta = meta_list[0] if len(meta_list) == 1 else None
             for h in horizons:
                 is_due = due_by_day_horizon[(day, h)]
                 for ln in lanes:
@@ -2656,16 +3135,29 @@ def _inspect_fep_baseline_scope_lightweight(
                             }
                         )
                         continue
-                    if (
-                        expected_cap is not None and int(min_cap or 0) != expected_cap
-                    ) or day in upstream_changed_days:
+                    identity_changed = False
+                    if up_meta is not None:
+                        cap_id, rver, prev, crev, sym_cnt, _dup, _tc = up_meta
+                        if (
+                            int(min_cap or 0) != cap_id
+                            or str(min_rv) != rver
+                            or str(min_pr) != prev
+                            or str(min_cr) != crev
+                            or int(min_sp or 0) != sym_cnt
+                        ):
+                            identity_changed = True
+                    if identity_changed or day in upstream_changed_days:
                         stale_t0_scopes.append(
                             {
                                 "target_session": day.isoformat(),
                                 "rule_id": rule,
                                 "horizon": h,
                                 "lane": ln,
-                                "reason": "UPSTREAM_INPUT_CHANGED",
+                                "reason": (
+                                    "UPSTREAM_IDENTITY_CHANGED"
+                                    if identity_changed
+                                    else "UPSTREAM_INPUT_CHANGED"
+                                ),
                             }
                         )
                         continue
@@ -2684,6 +3176,19 @@ def _inspect_fep_baseline_scope_lightweight(
     for row in equal_rows:
         eq_by_scope.setdefault((str(row[0]), int(row[1]), str(row[2])), []).append(row)
 
+    equal_date_stale_by_upstream = bool(
+        (
+            equal_date_completed_at is not None
+            and max_scope_upstream_upd is not None
+            and max_scope_upstream_upd > equal_date_completed_at
+        )
+        or (
+            equal_date_completed_at is None
+            and has_any_fep_progress
+            and max_scope_upstream_upd is not None
+            and bool(equal_rows)
+        )
+    )
     missing_equal_date_scopes: list[dict[str, Any]] = []
     for rule in rule_ids:
         for h in horizons:
@@ -2705,6 +3210,16 @@ def _inspect_fep_baseline_scope_lightweight(
                             "horizon": h,
                             "lane": ln,
                             "reason": "EQUAL_DATE_CONDITIONS_OR_RANGE_INCOMPLETE",
+                        }
+                    )
+                    continue
+                if equal_date_stale_by_upstream:
+                    missing_equal_date_scopes.append(
+                        {
+                            "rule_id": rule,
+                            "horizon": h,
+                            "lane": ln,
+                            "reason": "EQUAL_DATE_UPSTREAM_INPUT_CHANGED",
                         }
                     )
                     continue

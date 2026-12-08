@@ -1022,11 +1022,14 @@ def read_raw_coverage(
                     if es_r is not None and ee_r is not None and es_r <= ee_r:
                         request_span_rows.append((cid_r, flag_r, code_r, es_r, ee_r))
                 raw_daily_agg: list[tuple[Any, ...]] = []
+                invalid_raw_req_buckets: set[tuple[date, int]] = set()
+                invalid_qfq_req_buckets: set[tuple[date, int]] = set()
                 if valid_raw_cids or valid_qfq_cids:
                     cursor.execute(
                         """SELECT d.session_date,
                                   d.raw_source_capture_id,
                                   d.qfq_source_capture_id,
+                                  d.source_capture_id,
                                   count(*)::bigint AS total_rows,
                                   count(*) FILTER (WHERE d.price_quality IS NOT NULL)::bigint AS raw_qual,
                                   count(*) FILTER (WHERE d.price_quality='OBSERVED')::bigint AS raw_obs,
@@ -1034,15 +1037,95 @@ def read_raw_coverage(
                                   count(*) FILTER (WHERE d.qfq_price_quality='OBSERVED')::bigint AS qfq_obs
                            FROM stock.source_raw_daily d
                            WHERE d.session_date<=%s
-                           GROUP BY 1, 2, 3""",
+                           GROUP BY 1, 2, 3, 4""",
                         (cutoff,),
                     )
                     raw_daily_agg = cursor.fetchall()
+                    # 同步填充 (source_capture_id, session_date) 计数缓存，供水位核验零额外扫描复用
+                    cap_sess_counts: dict[tuple[int, date], int] = {}
+                    for row_a in raw_daily_agg:
+                        s_d, _rc, _qc, sc_id, tot_c = (
+                            row_a[0],
+                            row_a[1],
+                            row_a[2],
+                            row_a[3],
+                            row_a[4],
+                        )
+                        if sc_id is not None and s_d is not None:
+                            k_cs = (int(sc_id), s_d)
+                            cap_sess_counts[k_cs] = cap_sess_counts.get(k_cs, 0) + int(
+                                tot_c or 0
+                            )
+                    if len(_RAW_DAILY_CAPTURE_COUNTS_CACHE) >= 4:
+                        _RAW_DAILY_CAPTURE_COUNTS_CACHE.clear()
+                    _RAW_DAILY_CAPTURE_COUNTS_CACHE[raw_cache_key[1]] = cap_sess_counts
+                    # 核验是否存在脱离合法请求或越界会话的 RAW / QFQ 行（与严格路径 bool_and 等价）
+                    if valid_raw_cids:
+                        cursor.execute(
+                            """SELECT DISTINCT d.session_date, d.raw_source_capture_id
+                               FROM stock.source_raw_daily d
+                               LEFT JOIN stock.source_capture_requests r
+                                 ON r.capture_id=d.raw_source_capture_id
+                                AND r.adjustment_flag='3'
+                                AND r.source_code=d.source_code
+                                AND r.range_end_session<=%s
+                               WHERE d.session_date<=%s
+                                 AND d.raw_source_capture_id=ANY(%s::bigint[])
+                                 AND NOT (
+                                     r.capture_id IS NOT NULL
+                                     AND r.request_status IN ('COMPLETED','NO_DATA')
+                                     AND (
+                                         r.request_status='NO_DATA'
+                                         OR r.completed_through_session>=r.range_end_session
+                                     )
+                                     AND r.eligible_start_session IS NOT NULL
+                                     AND r.eligible_end_session IS NOT NULL
+                                     AND d.session_date BETWEEN r.eligible_start_session
+                                                            AND r.eligible_end_session
+                                 )""",
+                            (cutoff, cutoff, valid_raw_cids),
+                        )
+                        invalid_raw_req_buckets = {
+                            (r[0], int(r[1]))
+                            for r in cursor.fetchall()
+                            if r[0] is not None and r[1] is not None
+                        }
+                    if valid_qfq_cids:
+                        cursor.execute(
+                            """SELECT DISTINCT d.session_date, d.qfq_source_capture_id
+                               FROM stock.source_raw_daily d
+                               LEFT JOIN stock.source_capture_requests r
+                                 ON r.capture_id=d.qfq_source_capture_id
+                                AND r.adjustment_flag='2'
+                                AND r.source_code=d.source_code
+                                AND r.range_end_session<=%s
+                               WHERE d.session_date<=%s
+                                 AND d.qfq_source_capture_id=ANY(%s::bigint[])
+                                 AND NOT (
+                                     r.capture_id IS NOT NULL
+                                     AND r.request_status IN ('COMPLETED','NO_DATA')
+                                     AND (
+                                         r.request_status='NO_DATA'
+                                         OR r.completed_through_session>=r.range_end_session
+                                     )
+                                     AND r.eligible_start_session IS NOT NULL
+                                     AND r.eligible_end_session IS NOT NULL
+                                     AND d.session_date BETWEEN r.eligible_start_session
+                                                            AND r.eligible_end_session
+                                 )""",
+                            (cutoff, cutoff, valid_qfq_cids),
+                        )
+                        invalid_qfq_req_buckets = {
+                            (r[0], int(r[1]))
+                            for r in cursor.fetchall()
+                            if r[0] is not None and r[1] is not None
+                        }
                 daily_bucket_rows = []
                 for (
                     sess_d,
                     rcid,
                     qcid,
+                    _scid,
                     tot_r,
                     r_qual,
                     r_obs,
@@ -1055,6 +1138,18 @@ def read_raw_coverage(
                         continue
                     r_cid_out = int(rcid) if r_valid else None
                     q_cid_out = int(qcid) if q_valid else None
+                    r_req_ok = (
+                        req_ok_by_cap_flag.get((r_cid_out, "3"), False)
+                        and (sess_d, r_cid_out) not in invalid_raw_req_buckets
+                        if r_valid and r_cid_out is not None
+                        else None
+                    )
+                    q_req_ok = (
+                        req_ok_by_cap_flag.get((q_cid_out, "2"), False)
+                        and (sess_d, q_cid_out) not in invalid_qfq_req_buckets
+                        if q_valid and q_cid_out is not None
+                        else None
+                    )
                     daily_bucket_rows.append(
                         (
                             sess_d,
@@ -1063,18 +1158,14 @@ def read_raw_coverage(
                             int(tot_r) if r_valid else 0,
                             int(r_qual) if r_valid else 0,
                             int(r_obs) if r_valid else 0,
-                            req_ok_by_cap_flag.get((r_cid_out, "3"), False)
-                            if r_valid and r_cid_out is not None
-                            else None,
+                            r_req_ok,
                             resp_sum_by_cap_flag.get((r_cid_out, "3"), 0)
                             if r_valid and r_cid_out is not None
                             else 0,
                             int(tot_r) if q_valid else 0,
                             int(q_qual) if q_valid else 0,
                             int(q_obs) if q_valid else 0,
-                            req_ok_by_cap_flag.get((q_cid_out, "2"), False)
-                            if q_valid and q_cid_out is not None
-                            else None,
+                            q_req_ok,
                             resp_sum_by_cap_flag.get((q_cid_out, "2"), 0)
                             if q_valid and q_cid_out is not None
                             else 0,
@@ -2083,14 +2174,45 @@ def _compute_module_completion_watermarks(
         scoped_fact_counts: dict[tuple[UUID, str, date], int] = {}
         pb_scen_counts_by_session: dict[date, int] = {}
         pb_adm_counts_by_session: dict[date, int] = {}
-        if not fast_plan_mode:
-            cursor.execute(
-                """SELECT 'stock.' || table_name
-                   FROM information_schema.tables
-                   WHERE table_schema='stock'"""
+        cursor.execute(
+            """SELECT 'stock.' || table_name
+               FROM information_schema.tables
+               WHERE table_schema='stock'"""
+        )
+        existing_tables = {str(r[0]) for r in cursor.fetchall()}
+        # 仅对存在已完成进度的业务表执行真实事实行数核验（fast_plan_mode 按需裁剪无关空表，绝不跳过真实事实校验）
+        completed_progress_tables: set[str] = {
+            str(r[2])
+            for r in rows
+            if r[3] in _COMPLETE_PROGRESS_STATUSES
+            and r[4] is not None
+            and r[5] is not None
+            and int(r[4]) == int(r[5])
+        }
+        d2_required_tables = set(_MODULE_PROGRESS_TABLES.get("D2_LIFECYCLE", ()))
+        d2_completed_sessions: list[date] = sorted(
+            {
+                r[1]
+                for r in rows
+                if r[2] in d2_required_tables
+                and r[3] in _COMPLETE_PROGRESS_STATUSES
+                and r[4] is not None
+                and r[5] is not None
+                and int(r[4]) == int(r[5])
+                and isinstance(r[1], date)
+            }
+        )
+        if fast_plan_mode and d2_completed_sessions:
+            completed_progress_tables.update(
+                {
+                    "stock.source_pool_seed_day_facts",
+                    "stock.source_d0_scenario_day_facts",
+                    "stock.source_d0_formal_admission_day_facts",
+                }
             )
-            existing_tables = {str(r[0]) for r in cursor.fetchall()}
-        if not fast_plan_mode and "stock.source_raw_daily" in existing_tables:
+        if "stock.source_raw_daily" in existing_tables and (
+            not fast_plan_mode or "stock.source_raw_daily" in completed_progress_tables
+        ):
             raw_cap_key = _read_raw_capture_cache_key(cursor, cutoff)
             with _RAW_DAILY_BUCKET_CACHE_LOCK:
                 cached_cap_counts = _RAW_DAILY_CAPTURE_COUNTS_CACHE.get(raw_cap_key)
@@ -2115,7 +2237,10 @@ def _compute_module_completion_watermarks(
                         raw_counts_by_capture_session
                     )
         fact_counts_by_table_session: dict[str, dict[date, int]] = {}
-        if "stock.source_raw_daily" in existing_tables:
+        if (
+            "stock.source_raw_daily" in existing_tables
+            and raw_counts_by_capture_session
+        ):
             by_day_raw: dict[date, int] = {}
             for (_cid, sess), cnt in raw_counts_by_capture_session.items():
                 by_day_raw[sess] = by_day_raw.get(sess, 0) + cnt
@@ -2126,7 +2251,9 @@ def _compute_module_completion_watermarks(
             "source_market_index_daily",
         ):
             qualified = f"stock.{table_name}"
-            if qualified not in existing_tables:
+            if qualified not in existing_tables or (
+                fast_plan_mode and qualified not in completed_progress_tables
+            ):
                 continue
             cursor.execute(
                 f"""SELECT source_capture_id,session_date,count(*)::bigint
@@ -2149,53 +2276,102 @@ def _compute_module_completion_watermarks(
             "stock.source_raw_daily",
             "stock.source_baostock_session_directory",
             "stock.source_market_index_daily",
+            "stock.source_fep_baseline_facts",
+            "stock.source_cohort_group_stats",
+            "stock.source_rule_evaluations",
+            "stock.source_research_observation_segment_days",
+            "stock.source_sector_pulse_followup_facts",
         }
         remaining_fact_queries = [
             (tbl, sql)
             for tbl, (sql, _has_param) in _FACT_DATE_COUNT_QUERIES.items()
-            if tbl not in _skip_fact_count_tables and tbl in existing_tables
+            if tbl not in _skip_fact_count_tables
+            and tbl in existing_tables
+            and (not fast_plan_mode or tbl in completed_progress_tables)
         ]
         need_pb_cont_check = {
             "stock.source_pool_seed_day_facts",
             "stock.source_d0_scenario_day_facts",
             "stock.source_d0_formal_admission_day_facts",
-        }.issubset(existing_tables)
+        }.issubset(existing_tables) and (
+            not fast_plan_mode or bool(d2_completed_sessions)
+        )
         pb_cont_incomplete_sessions: set[date] = set()
-        _pb_cont_sql = """WITH pb_s AS MATERIALIZED (
-                       SELECT id, target_session, source_symbol, scenario
-                       FROM stock.source_d0_scenario_day_facts
-                       WHERE target_session <= %s
-                         AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
-                   ),
-                   pb_a AS MATERIALIZED (
-                       SELECT raw_fact_id, target_session, source_symbol, scenario
-                       FROM stock.source_d0_formal_admission_day_facts
-                       WHERE target_session <= %s
-                         AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
-                   ),
-                   pb_ok AS MATERIALIZED (
-                       SELECT s.target_session, s.source_symbol, s.scenario
-                       FROM pb_s s
-                       JOIN pb_a a
-                         ON a.raw_fact_id = s.id
-                        AND a.target_session = s.target_session
-                        AND a.source_symbol = s.source_symbol
-                        AND a.scenario = s.scenario
-                   )
-                   SELECT DISTINCT seed.target_session
-                   FROM stock.source_pool_seed_day_facts seed
-                   CROSS JOIN (
-                       VALUES ('STRONG_PULLBACK'), ('TREND_CONTINUE')
-                   ) AS sc(scenario)
-                   LEFT JOIN pb_ok ok
-                     ON ok.target_session = seed.target_session
-                    AND ok.source_symbol = seed.source_symbol
-                    AND ok.scenario = sc.scenario
-                   WHERE seed.target_session <= %s
-                     AND ok.target_session IS NULL"""
+        if fast_plan_mode and d2_completed_sessions:
+            _pb_cont_sql = """WITH pb_s AS MATERIALIZED (
+                           SELECT id, target_session, source_symbol, scenario
+                           FROM stock.source_d0_scenario_day_facts
+                           WHERE target_session = ANY(%s::date[])
+                             AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
+                       ),
+                       pb_a AS MATERIALIZED (
+                           SELECT raw_fact_id, target_session, source_symbol, scenario
+                           FROM stock.source_d0_formal_admission_day_facts
+                           WHERE target_session = ANY(%s::date[])
+                             AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
+                       ),
+                       pb_ok AS MATERIALIZED (
+                           SELECT s.target_session, s.source_symbol, s.scenario
+                           FROM pb_s s
+                           JOIN pb_a a
+                             ON a.raw_fact_id = s.id
+                            AND a.target_session = s.target_session
+                            AND a.source_symbol = s.source_symbol
+                            AND a.scenario = s.scenario
+                       )
+                       SELECT DISTINCT seed.target_session
+                       FROM stock.source_pool_seed_day_facts seed
+                       CROSS JOIN (
+                           VALUES ('STRONG_PULLBACK'), ('TREND_CONTINUE')
+                       ) AS sc(scenario)
+                       LEFT JOIN pb_ok ok
+                         ON ok.target_session = seed.target_session
+                        AND ok.source_symbol = seed.source_symbol
+                        AND ok.scenario = sc.scenario
+                       WHERE seed.target_session = ANY(%s::date[])
+                         AND ok.target_session IS NULL"""
+            _pb_cont_params: tuple[Any, ...] = (
+                d2_completed_sessions,
+                d2_completed_sessions,
+                d2_completed_sessions,
+            )
+        else:
+            _pb_cont_sql = """WITH pb_s AS MATERIALIZED (
+                           SELECT id, target_session, source_symbol, scenario
+                           FROM stock.source_d0_scenario_day_facts
+                           WHERE target_session <= %s
+                             AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
+                       ),
+                       pb_a AS MATERIALIZED (
+                           SELECT raw_fact_id, target_session, source_symbol, scenario
+                           FROM stock.source_d0_formal_admission_day_facts
+                           WHERE target_session <= %s
+                             AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
+                       ),
+                       pb_ok AS MATERIALIZED (
+                           SELECT s.target_session, s.source_symbol, s.scenario
+                           FROM pb_s s
+                           JOIN pb_a a
+                             ON a.raw_fact_id = s.id
+                            AND a.target_session = s.target_session
+                            AND a.source_symbol = s.source_symbol
+                            AND a.scenario = s.scenario
+                       )
+                       SELECT DISTINCT seed.target_session
+                       FROM stock.source_pool_seed_day_facts seed
+                       CROSS JOIN (
+                           VALUES ('STRONG_PULLBACK'), ('TREND_CONTINUE')
+                       ) AS sc(scenario)
+                       LEFT JOIN pb_ok ok
+                         ON ok.target_session = seed.target_session
+                        AND ok.source_symbol = seed.source_symbol
+                        AND ok.scenario = sc.scenario
+                       WHERE seed.target_session <= %s
+                         AND ok.target_session IS NULL"""
+            _pb_cont_params = (cutoff, cutoff, cutoff)
 
         if len(remaining_fact_queries) >= 6:
-            num_fact_buckets = 3
+            num_fact_buckets = 4
             buckets: list[list[tuple[str, str]]] = [[] for _ in range(num_fact_buckets)]
             for idx_q, item_q in enumerate(remaining_fact_queries):
                 buckets[idx_q % num_fact_buckets].append(item_q)
@@ -2226,7 +2402,7 @@ def _compute_module_completion_watermarks(
                     config, write=False, statement_timeout_ms=90000
                 ) as (_w_conn, w_cur, _w_scope):
                     w_cur.execute("SET LOCAL work_mem = '128MB'")
-                    w_cur.execute(_pb_cont_sql, (cutoff, cutoff, cutoff))
+                    w_cur.execute(_pb_cont_sql, _pb_cont_params)
                     return {r[0] for r in w_cur.fetchall() if r[0] is not None}
 
             max_w = num_fact_buckets + (1 if need_pb_cont_check else 0)
@@ -2246,12 +2422,15 @@ def _compute_module_completion_watermarks(
                 }
             if need_pb_cont_check:
                 cursor.execute("SET LOCAL work_mem = '128MB'")
-                cursor.execute(_pb_cont_sql, (cutoff, cutoff, cutoff))
+                cursor.execute(_pb_cont_sql, _pb_cont_params)
                 pb_cont_incomplete_sessions = {
                     r[0] for r in cursor.fetchall() if r[0] is not None
                 }
         cohort_counts_by_session_cutoff: dict[tuple[date, date], int] = {}
-        if "stock.source_cohort_group_stats" in existing_tables:
+        if "stock.source_cohort_group_stats" in existing_tables and (
+            not fast_plan_mode
+            or "stock.source_cohort_group_stats" in completed_progress_tables
+        ):
             cursor.execute(
                 """SELECT target_session, research_cutoff, count(*)::bigint
                    FROM stock.source_cohort_group_stats
@@ -2265,7 +2444,10 @@ def _compute_module_completion_watermarks(
                 if r[0] is not None and r[1] is not None
             }
         basic_counts_by_capture: dict[int, int] = {}
-        if "stock.source_baostock_stock_basic" in existing_tables:
+        if "stock.source_baostock_stock_basic" in existing_tables and (
+            not fast_plan_mode
+            or "stock.source_baostock_stock_basic" in completed_progress_tables
+        ):
             cursor.execute(
                 """SELECT b.source_capture_id, count(*)::bigint
                    FROM stock.source_baostock_stock_basic b
@@ -2278,21 +2460,30 @@ def _compute_module_completion_watermarks(
                 int(r[0]): int(r[1]) for r in cursor.fetchall() if r[0] is not None
             }
         tdx_snapshot_counts: dict[str, dict[int, int]] = {}
-        if "stock.tdx_sector_source_snapshots" in existing_tables:
+        if "stock.tdx_sector_source_snapshots" in existing_tables and (
+            not fast_plan_mode
+            or "stock.tdx_sector_source_snapshots" in completed_progress_tables
+        ):
             cursor.execute(
                 "SELECT snapshot_id, count(*)::bigint FROM stock.tdx_sector_source_snapshots GROUP BY snapshot_id"
             )
             tdx_snapshot_counts["stock.tdx_sector_source_snapshots"] = {
                 int(r[0]): int(r[1]) for r in cursor.fetchall() if r[0] is not None
             }
-        if "stock.tdx_sector_catalog" in existing_tables:
+        if "stock.tdx_sector_catalog" in existing_tables and (
+            not fast_plan_mode
+            or "stock.tdx_sector_catalog" in completed_progress_tables
+        ):
             cursor.execute(
                 "SELECT snapshot_id, count(*)::bigint FROM stock.tdx_sector_catalog GROUP BY snapshot_id"
             )
             tdx_snapshot_counts["stock.tdx_sector_catalog"] = {
                 int(r[0]): int(r[1]) for r in cursor.fetchall() if r[0] is not None
             }
-        if "stock.tdx_sector_members" in existing_tables:
+        if "stock.tdx_sector_members" in existing_tables and (
+            not fast_plan_mode
+            or "stock.tdx_sector_members" in completed_progress_tables
+        ):
             cursor.execute(
                 """SELECT c.snapshot_id, count(*)::bigint
                    FROM stock.tdx_sector_members m
@@ -2302,100 +2493,203 @@ def _compute_module_completion_watermarks(
             tdx_snapshot_counts["stock.tdx_sector_members"] = {
                 int(r[0]): int(r[1]) for r in cursor.fetchall() if r[0] is not None
             }
-        if not fast_plan_mode:
-            for row in rows:
-                (
-                    job_id,
-                    target_session,
-                    business_table,
-                    status,
-                    _expected_rows,
-                    _verified_rows,
-                    _capture_id,
-                    _profile_revision,
-                    _producer_version,
-                    _profile_history_session_count,
-                    _d1_history_session_count,
-                    _calendar_revision,
-                    _industry_snapshot_id,
-                    _concept_snapshot_id,
-                    rule_ids,
-                    followup_target_sessions,
-                    _request_key,
-                    _completed_at,
-                    job_research_cutoff,
-                    _stage_code,
-                ) = row
-                if status not in _COMPLETE_PROGRESS_STATUSES:
+        # 批量聚合多切片事实表（source_rule_evaluations / source_research_observation_segment_days /
+        # source_sector_pulse_followup_facts），严格模式与快速模式共用同一套精确事实计数。
+        rule_eval_days = sorted(
+            {
+                r[1]
+                for r in rows
+                if r[2] == "stock.source_rule_evaluations"
+                and r[3] in _COMPLETE_PROGRESS_STATUSES
+                and r[14] is not None
+                and isinstance(r[1], date)
+            }
+        )
+        rule_eval_counts_by_day_rule: dict[tuple[date, str], int] = {}
+        if rule_eval_days and "stock.source_rule_evaluations" in existing_tables:
+            cursor.execute(
+                """SELECT target_session, rule_id, count(*)::bigint
+                   FROM stock.source_rule_evaluations
+                   WHERE target_session=ANY(%s::date[])
+                   GROUP BY target_session, rule_id""",
+                (rule_eval_days,),
+            )
+            rule_eval_counts_by_day_rule = {
+                (r[0], str(r[1])): int(r[2])
+                for r in cursor.fetchall()
+                if r[0] is not None and r[1] is not None
+            }
+        seg_days_std = sorted(
+            {
+                r[1]
+                for r in rows
+                if r[2] == "stock.source_research_observation_segment_days"
+                and r[3] in _COMPLETE_PROGRESS_STATUSES
+                and r[14] is not None
+                and (r[18] is None or r[18] >= cutoff)
+                and isinstance(r[1], date)
+            }
+        )
+        seg_counts_by_day_rule: dict[tuple[date, str], int] = {}
+        if (
+            seg_days_std
+            and "stock.source_research_observation_segment_days" in existing_tables
+        ):
+            cursor.execute(
+                """SELECT t0_session, rule_id, count(*)::bigint
+                   FROM stock.source_research_observation_segment_days
+                   WHERE t0_session=ANY(%s::date[]) AND observation_session<=%s
+                   GROUP BY t0_session, rule_id""",
+                (seg_days_std, cutoff),
+            )
+            seg_counts_by_day_rule = {
+                (r[0], str(r[1])): int(r[2])
+                for r in cursor.fetchall()
+                if r[0] is not None and r[1] is not None
+            }
+        sf_days_std = sorted(
+            {
+                r[1]
+                for r in rows
+                if r[2] == "stock.source_sector_pulse_followup_facts"
+                and r[3] in _COMPLETE_PROGRESS_STATUSES
+                and r[15] is not None
+                and (r[18] is None or r[1] <= r[18])
+                and isinstance(r[1], date)
+            }
+        )
+        sf_counts_by_t0_target: dict[tuple[date, date], int] = {}
+        if (
+            sf_days_std
+            and "stock.source_sector_pulse_followup_facts" in existing_tables
+            and "stock.source_sector_cross_period_pulse_facts" in existing_tables
+        ):
+            cursor.execute(
+                """SELECT p.target_session, f.target_session, count(*)::bigint
+                   FROM stock.source_sector_pulse_followup_facts f
+                   JOIN stock.source_sector_cross_period_pulse_facts p
+                     ON p.id=f.pulse_fact_id
+                   WHERE p.target_session=ANY(%s::date[])
+                   GROUP BY p.target_session, f.target_session""",
+                (sf_days_std,),
+            )
+            sf_counts_by_t0_target = {
+                (r[0], r[1]): int(r[2])
+                for r in cursor.fetchall()
+                if r[0] is not None and r[1] is not None
+            }
+        for row in rows:
+            (
+                job_id,
+                target_session,
+                business_table,
+                status,
+                _expected_rows,
+                _verified_rows,
+                _capture_id,
+                _profile_revision,
+                _producer_version,
+                _profile_history_session_count,
+                _d1_history_session_count,
+                _calendar_revision,
+                _industry_snapshot_id,
+                _concept_snapshot_id,
+                rule_ids,
+                followup_target_sessions,
+                _request_key,
+                _completed_at,
+                job_research_cutoff,
+                _stage_code,
+            ) = row
+            if status not in _COMPLETE_PROGRESS_STATUSES:
+                continue
+            scope_key = (job_id, str(business_table), target_session)
+            if business_table == "stock.source_rule_evaluations":
+                if rule_ids is None:
+                    scoped_fact_counts[scope_key] = -1
                     continue
-                scope_key = (job_id, str(business_table), target_session)
-                if business_table == "stock.source_rule_evaluations":
-                    if rule_ids is None:
-                        scoped_fact_counts[scope_key] = -1
-                        continue
-                    cursor.execute(
-                        """SELECT count(*) FROM stock.source_rule_evaluations
-                           WHERE target_session=%s AND rule_id=ANY(%s::text[])""",
-                        (target_session, list(rule_ids)),
+                scoped_fact_counts[scope_key] = sum(
+                    rule_eval_counts_by_day_rule.get((target_session, str(rid)), 0)
+                    for rid in set(rule_ids)
+                )
+            elif business_table == "stock.source_research_observation_segment_days":
+                if rule_ids is None:
+                    scoped_fact_counts[scope_key] = -1
+                    continue
+                eff_seg_cut = job_research_cutoff or cutoff
+                if eff_seg_cut >= cutoff:
+                    scoped_fact_counts[scope_key] = sum(
+                        seg_counts_by_day_rule.get((target_session, str(rid)), 0)
+                        for rid in set(rule_ids)
                     )
-                    scoped_fact_counts[scope_key] = int(cursor.fetchone()[0])
-                elif business_table == "stock.source_research_observation_segment_days":
-                    if rule_ids is None:
-                        scoped_fact_counts[scope_key] = -1
-                        continue
+                else:
                     cursor.execute(
                         """SELECT count(*)
                            FROM stock.source_research_observation_segment_days
                            WHERE t0_session=%s AND observation_session<=%s
                              AND rule_id=ANY(%s::text[])""",
-                        (
-                            target_session,
-                            job_research_cutoff or cutoff,
-                            list(rule_ids),
-                        ),
+                        (target_session, eff_seg_cut, list(rule_ids)),
                     )
                     scoped_fact_counts[scope_key] = int(cursor.fetchone()[0])
-                elif business_table == "stock.source_sector_pulse_followup_facts":
-                    if followup_target_sessions is None:
-                        scoped_fact_counts[scope_key] = -1
-                        continue
-                    cursor.execute(
-                        """SELECT count(*)
-                           FROM stock.source_sector_pulse_followup_facts f
-                           JOIN stock.source_sector_cross_period_pulse_facts p
-                             ON p.id=f.pulse_fact_id
-                           WHERE p.target_session=%s AND p.target_session<=%s
-                             AND f.target_session=ANY(%s::date[])""",
-                        (
-                            target_session,
-                            job_research_cutoff or cutoff,
-                            list(followup_target_sessions),
-                        ),
+            elif business_table == "stock.source_sector_pulse_followup_facts":
+                if followup_target_sessions is None:
+                    scoped_fact_counts[scope_key] = -1
+                    continue
+                eff_sf_cut = job_research_cutoff or cutoff
+                if target_session <= eff_sf_cut:
+                    scoped_fact_counts[scope_key] = sum(
+                        sf_counts_by_t0_target.get((target_session, ft_d), 0)
+                        for ft_d in set(followup_target_sessions)
                     )
-                    scoped_fact_counts[scope_key] = int(cursor.fetchone()[0])
+                else:
+                    scoped_fact_counts[scope_key] = 0
         pb_scen_counts_by_session: dict[date, int] = {}
         pb_adm_counts_by_session: dict[date, int] = {}
-        if "stock.source_d0_scenario_day_facts" in existing_tables:
-            cursor.execute(
-                """SELECT target_session, count(*)::bigint
-                   FROM stock.source_d0_scenario_day_facts
-                   WHERE target_session <= %s
-                     AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
-                   GROUP BY target_session""",
-                (cutoff,),
-            )
+        if "stock.source_d0_scenario_day_facts" in existing_tables and (
+            not fast_plan_mode or bool(d2_completed_sessions)
+        ):
+            if fast_plan_mode:
+                cursor.execute(
+                    """SELECT target_session, count(*)::bigint
+                       FROM stock.source_d0_scenario_day_facts
+                       WHERE target_session = ANY(%s::date[])
+                         AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
+                       GROUP BY target_session""",
+                    (d2_completed_sessions,),
+                )
+            else:
+                cursor.execute(
+                    """SELECT target_session, count(*)::bigint
+                       FROM stock.source_d0_scenario_day_facts
+                       WHERE target_session <= %s
+                         AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
+                       GROUP BY target_session""",
+                    (cutoff,),
+                )
             pb_scen_counts_by_session = {
                 r[0]: int(r[1]) for r in cursor.fetchall() if r[0] is not None
             }
-        if "stock.source_d0_formal_admission_day_facts" in existing_tables:
-            cursor.execute(
-                """SELECT target_session, count(*)::bigint
-                   FROM stock.source_d0_formal_admission_day_facts
-                   WHERE target_session <= %s
-                     AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
-                   GROUP BY target_session""",
-                (cutoff,),
-            )
+        if "stock.source_d0_formal_admission_day_facts" in existing_tables and (
+            not fast_plan_mode or bool(d2_completed_sessions)
+        ):
+            if fast_plan_mode:
+                cursor.execute(
+                    """SELECT target_session, count(*)::bigint
+                       FROM stock.source_d0_formal_admission_day_facts
+                       WHERE target_session = ANY(%s::date[])
+                         AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
+                       GROUP BY target_session""",
+                    (d2_completed_sessions,),
+                )
+            else:
+                cursor.execute(
+                    """SELECT target_session, count(*)::bigint
+                       FROM stock.source_d0_formal_admission_day_facts
+                       WHERE target_session <= %s
+                         AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
+                       GROUP BY target_session""",
+                    (cutoff,),
+                )
             pb_adm_counts_by_session = {
                 r[0]: int(r[1]) for r in cursor.fetchall() if r[0] is not None
             }
@@ -2606,115 +2900,112 @@ def _compute_module_completion_watermarks(
                     "FAILED_OR_INVALIDATED"
                 )
                 continue
-            # 核对当前PG有效业务表事实是否依然完整（普通计划模式复用现役 data_job_progress 已验证事实，
-            # 避免每次 HTTP 计划全表重扫 35 张历史业务表）
+            # 核对当前PG有效业务表事实是否依然完整（绝不单凭历史 data_job_progress 放行 NO_CHANGE）
             fact_invalidated = False
-            if not fast_plan_mode:
-                for rec in table_records:
-                    assert rec is not None
-                    tbl = rec["business_table"]
-                    if tbl not in existing_tables:
-                        continue
-                    expected_cnt = int(rec["expected_rows"])
-                    actual_cnt: int | None = None
-                    if tbl == "stock.source_fep_baseline_facts":
-                        job_cutoff = rec.get("job_research_cutoff")
-                        raw_fep_sessions = rec.get("followup_target_sessions")
-                        fep_sessions = tuple(
-                            sorted(
-                                {
-                                    d
-                                    if isinstance(d, date)
-                                    else date.fromisoformat(str(d))
-                                    for d in (raw_fep_sessions or ())
-                                    if d is not None
-                                }
-                            )
+            for rec in table_records:
+                assert rec is not None
+                tbl = rec["business_table"]
+                if tbl not in existing_tables:
+                    continue
+                expected_cnt = int(rec["expected_rows"])
+                actual_cnt: int | None = None
+                if tbl == "stock.source_fep_baseline_facts":
+                    job_cutoff = rec.get("job_research_cutoff")
+                    raw_fep_sessions = rec.get("followup_target_sessions")
+                    fep_sessions = tuple(
+                        sorted(
+                            {
+                                d if isinstance(d, date) else date.fromisoformat(str(d))
+                                for d in (raw_fep_sessions or ())
+                                if d is not None
+                            }
                         )
-                        if job_cutoff is None or not fep_sessions:
-                            # 历史旧记录未登记明确 followup_target_sessions 范围，不能以全 cutoff 聚合冒充完成。
-                            fact_invalidated = True
-                            break
-                        eff_fep_cutoff = min(cutoff, job_cutoff)
-                        from stock_a.storage.postgres.fep_baseline import (
-                            inspect_fep_baseline_scope_completeness,
-                        )
-
-                        fep_scope_check = inspect_fep_baseline_scope_completeness(
-                            config,
-                            research_cutoff=eff_fep_cutoff,
-                            target_sessions=fep_sessions,
-                            rule_ids=(
-                                "LAUNCH_CONFIRM",
-                                "RECOVERY_TURN",
-                                "s1",
-                                "s2",
-                                "seed",
-                            ),
-                            horizons=(1, 3, 5),
-                        )
-                        if not fep_scope_check.get("is_complete"):
-                            fact_invalidated = True
-                            break
-                        continue
-                    elif tbl == "stock.source_cohort_group_stats":
-                        job_cutoff = rec.get("job_research_cutoff")
-                        if job_cutoff is not None:
-                            actual_cnt = cohort_counts_by_session_cutoff.get(
-                                (target_session, job_cutoff), 0
-                            )
-                    elif tbl == "stock.source_baostock_stock_basic":
-                        cap_id = rec.get("source_capture_id")
-                        if cap_id is not None:
-                            actual_cnt = basic_counts_by_capture.get(int(cap_id), 0)
-                    elif tbl == "stock.source_raw_daily":
-                        cap_id = rec.get("source_capture_id")
-                        if cap_id is not None:
-                            actual_cnt = raw_counts_by_capture_session.get(
-                                (int(cap_id), target_session), 0
-                            )
-                    elif tbl in {
-                        "stock.source_baostock_session_directory",
-                        "stock.source_market_index_daily",
-                    }:
-                        cap_id = rec.get("source_capture_id")
-                        if cap_id is not None:
-                            by_session = cumulative_counts_by_capture.get(tbl, {}).get(
-                                int(cap_id), {}
-                            )
-                            actual_cnt = sum(
-                                count
-                                for session_date, count in by_session.items()
-                                if session_date <= target_session
-                            )
-                    elif tbl in tdx_snapshot_counts:
-                        snap_ids = {
-                            int(s)
-                            for s in (
-                                rec.get("industry_snapshot_id"),
-                                rec.get("concept_snapshot_id"),
-                            )
-                            if s is not None
-                        }
-                        if snap_ids:
-                            actual_cnt = sum(
-                                tdx_snapshot_counts[tbl].get(sid, 0) for sid in snap_ids
-                            )
-                    elif tbl in _MULTI_SLICE_FACT_TABLES:
-                        actual_cnt = scoped_fact_counts.get(
-                            (rec["job_id"], tbl, target_session)
-                        )
-                    elif tbl in fact_counts_by_table_session:
-                        actual_cnt = fact_counts_by_table_session[tbl].get(
-                            target_session, 0
-                        )
-
-                    if actual_cnt is None:
-                        continue
-                    if actual_cnt < 0 or actual_cnt != expected_cnt:
+                    )
+                    if job_cutoff is None or not fep_sessions:
+                        # 历史旧记录未登记明确 followup_target_sessions 范围，不能以全 cutoff 聚合冒充完成。
                         fact_invalidated = True
                         break
-            if not fact_invalidated and not fast_plan_mode and module == "D2_LIFECYCLE":
+                    eff_fep_cutoff = min(cutoff, job_cutoff)
+                    from stock_a.storage.postgres.fep_baseline import (
+                        inspect_fep_baseline_scope_completeness,
+                    )
+
+                    fep_scope_check = inspect_fep_baseline_scope_completeness(
+                        config,
+                        research_cutoff=eff_fep_cutoff,
+                        target_sessions=fep_sessions,
+                        rule_ids=(
+                            "LAUNCH_CONFIRM",
+                            "RECOVERY_TURN",
+                            "s1",
+                            "s2",
+                            "seed",
+                        ),
+                        horizons=(1, 3, 5),
+                        lightweight=fast_plan_mode,
+                    )
+                    if not fep_scope_check.get("is_complete"):
+                        fact_invalidated = True
+                        break
+                    continue
+                elif tbl == "stock.source_cohort_group_stats":
+                    job_cutoff = rec.get("job_research_cutoff")
+                    if job_cutoff is not None:
+                        actual_cnt = cohort_counts_by_session_cutoff.get(
+                            (target_session, job_cutoff), 0
+                        )
+                elif tbl == "stock.source_baostock_stock_basic":
+                    cap_id = rec.get("source_capture_id")
+                    if cap_id is not None:
+                        actual_cnt = basic_counts_by_capture.get(int(cap_id), 0)
+                elif tbl == "stock.source_raw_daily":
+                    cap_id = rec.get("source_capture_id")
+                    if cap_id is not None:
+                        actual_cnt = raw_counts_by_capture_session.get(
+                            (int(cap_id), target_session), 0
+                        )
+                elif tbl in {
+                    "stock.source_baostock_session_directory",
+                    "stock.source_market_index_daily",
+                }:
+                    cap_id = rec.get("source_capture_id")
+                    if cap_id is not None:
+                        by_session = cumulative_counts_by_capture.get(tbl, {}).get(
+                            int(cap_id), {}
+                        )
+                        actual_cnt = sum(
+                            count
+                            for session_date, count in by_session.items()
+                            if session_date <= target_session
+                        )
+                elif tbl in tdx_snapshot_counts:
+                    snap_ids = {
+                        int(s)
+                        for s in (
+                            rec.get("industry_snapshot_id"),
+                            rec.get("concept_snapshot_id"),
+                        )
+                        if s is not None
+                    }
+                    if snap_ids:
+                        actual_cnt = sum(
+                            tdx_snapshot_counts[tbl].get(sid, 0) for sid in snap_ids
+                        )
+                elif tbl in _MULTI_SLICE_FACT_TABLES:
+                    actual_cnt = scoped_fact_counts.get(
+                        (rec["job_id"], tbl, target_session)
+                    )
+                elif tbl in fact_counts_by_table_session:
+                    actual_cnt = fact_counts_by_table_session[tbl].get(
+                        target_session, 0
+                    )
+
+                if actual_cnt is None:
+                    continue
+                if actual_cnt < 0 or actual_cnt != expected_cnt:
+                    fact_invalidated = True
+                    break
+            if not fact_invalidated and module == "D2_LIFECYCLE":
                 pb_scen_cnt = pb_scen_counts_by_session.get(target_session, 0)
                 pb_adm_cnt = pb_adm_counts_by_session.get(target_session, 0)
                 seed_cnt = fact_counts_by_table_session.get(
@@ -2729,22 +3020,24 @@ def _compute_module_completion_watermarks(
                     )
                 ):
                     fact_invalidated = True
-            elif not fact_invalidated and fast_plan_mode and module == "D2_LIFECYCLE":
-                # 普通计划模式：利用已读入的 data_job_progress 核对 D0 上游是否仍完整有效
-                for d0_dep_tbl in (
-                    "stock.source_d0_scenario_day_facts",
-                    "stock.source_d0_formal_admission_day_facts",
-                ):
-                    d0_rec = latest_by_table_session.get((d0_dep_tbl, target_session))
-                    if (
-                        d0_rec is None
-                        or d0_rec["status"] not in _COMPLETE_PROGRESS_STATUSES
-                        or d0_rec["completed_at"] is None
-                        or d0_rec["expected_rows"] is None
-                        or d0_rec["verified_rows"] != d0_rec["expected_rows"]
+                if not fact_invalidated and fast_plan_mode:
+                    # 同步核对 D0 上游进度未失效
+                    for d0_dep_tbl in (
+                        "stock.source_d0_scenario_day_facts",
+                        "stock.source_d0_formal_admission_day_facts",
                     ):
-                        fact_invalidated = True
-                        break
+                        d0_rec = latest_by_table_session.get(
+                            (d0_dep_tbl, target_session)
+                        )
+                        if (
+                            d0_rec is None
+                            or d0_rec["status"] not in _COMPLETE_PROGRESS_STATUSES
+                            or d0_rec["completed_at"] is None
+                            or d0_rec["expected_rows"] is None
+                            or d0_rec["verified_rows"] != d0_rec["expected_rows"]
+                        ):
+                            fact_invalidated = True
+                            break
             if fact_invalidated:
                 module_session_states[module][target_session.isoformat()] = (
                     "FAILED_OR_INVALIDATED"
@@ -10725,17 +11018,46 @@ def _read_formal_maturation_work_scope_incremental_locked(
                 ):
                     se_candidate_days.append(day_c)
 
-        # 3. 轻量 SQL 按 (t0_session, horizon) 聚合，仅扫描候选闭合 T0（已明确未完成的 T0 直接跳过）
+        # 3. 轻量 SQL 按 (t0_session, horizon) 聚合键集、官方端点与 is_forward_output_complete 完成语义，
+        #    仅扫描候选闭合 T0；对无法在聚合中证明的 honest-unknown 特殊 T0 局部回退严格复核。
+        from stock_a.domain.formal_forward_benchmarks import (
+            INCOMPLETE_FORWARD_OUTPUT_REASONS,
+            _PERMANENT_UNKNOWN_REASONS_ALL,
+            frozen_benchmark_members_have_complete_p0,
+            is_forward_output_complete,
+            is_permanent_unknown_forward_reasons,
+            is_valid_frozen_benchmark_members,
+            is_valid_frozen_m5_controls,
+        )
+
+        incomplete_reasons_list = sorted(INCOMPLETE_FORWARD_OUTPUT_REASONS)
+        perm_unknown_all_list = sorted(_PERMANENT_UNKNOWN_REASONS_ALL)
+        horizons_list = list(horizons)
+
         bm_member_cnt: dict[date, int] = {}
         bm_ctrl_cnt: dict[date, int] = {}
-        bm_target_by_h: dict[tuple[date, int], tuple[int, int]] = {}
+        bm_ctrl_stats: dict[date, tuple[int, int, int]] = {}
+        bm_target_by_h: dict[tuple[date, int], tuple[int, int, int, int, int]] = {}
         bm_target_total: dict[date, int] = {}
-        bm_bench_by_h: dict[tuple[date, int], tuple[int, int]] = {}
+        bm_bench_by_h: dict[tuple[date, int], tuple[int, int, int, int, int, int]] = {}
         bm_bench_total: dict[date, int] = {}
-        bm_m5_out_by_h: dict[tuple[date, int], tuple[int, int]] = {}
+        bm_m5_out_by_h: dict[tuple[date, int], tuple[int, int, int, int, int]] = {}
         bm_m5_out_total: dict[date, int] = {}
 
         if bm_candidate_days:
+            ep_t0_arr: list[date] = []
+            ep_h_arr: list[int] = []
+            ep_d_arr: list[date | None] = []
+            ep_due_arr: list[bool] = []
+            for d_cand in bm_candidate_days:
+                cand_eps = _expected_endpoints(d_cand)
+                for h_v in horizons:
+                    ep_v = cand_eps.get(h_v)
+                    ep_t0_arr.append(d_cand)
+                    ep_h_arr.append(int(h_v))
+                    ep_d_arr.append(ep_v)
+                    ep_due_arr.append(ep_v is not None and ep_v <= cutoff)
+
             cursor.execute(
                 """SELECT t0_session, count(*)::bigint
                    FROM stock.formal_forward_benchmark_members
@@ -10746,81 +11068,408 @@ def _read_formal_maturation_work_scope_incremental_locked(
             bm_member_cnt = {r[0]: int(r[1] or 0) for r in cursor.fetchall()}
 
             cursor.execute(
-                """SELECT t0_session, count(*)::bigint
-                   FROM stock.formal_m5_matched_controls
-                   WHERE t0_session=ANY(%s::date[])
-                   GROUP BY t0_session""",
-                (bm_candidate_days,),
+                """SELECT c.t0_session,
+                          count(*)::bigint AS total_rows,
+                          count(DISTINCT c.observation_id) FILTER (
+                              WHERE ob.id IS NOT NULL
+                          )::bigint AS valid_obs_cnt,
+                          count(*) FILTER (
+                              WHERE ob.id IS NULL
+                                 OR c.match_status NOT IN ('MATCHED', 'INSUFFICIENT_MATCH')
+                          )::bigint AS invalid_cnt
+                   FROM stock.formal_m5_matched_controls c
+                   LEFT JOIN stock.formal_research_observations ob
+                     ON ob.id=c.observation_id
+                    AND ob.t0_session=c.t0_session
+                    AND ob.enrollment_kind=ANY(%s::text[])
+                    AND ob.entity_type='STOCK'
+                   WHERE c.t0_session=ANY(%s::date[])
+                   GROUP BY c.t0_session""",
+                (mature_kinds_list, bm_candidate_days),
             )
-            bm_ctrl_cnt = {r[0]: int(r[1] or 0) for r in cursor.fetchall()}
+            for t0_d, tot_v, v_obs, inv_v in cursor.fetchall():
+                bm_ctrl_cnt[t0_d] = int(tot_v or 0)
+                bm_ctrl_stats[t0_d] = (
+                    int(tot_v or 0),
+                    int(v_obs or 0),
+                    int(inv_v or 0),
+                )
 
             cursor.execute(
-                """SELECT t0_session, horizon, count(*)::bigint,
-                          count(*) FILTER (WHERE outcome_quality='NOT_DUE')::bigint
-                   FROM stock.formal_forward_target_outcomes
-                   WHERE t0_session=ANY(%s::date[])
-                   GROUP BY t0_session, horizon""",
-                (bm_candidate_days,),
+                """WITH exp_ep AS (
+                       SELECT *
+                       FROM unnest(%s::date[], %s::smallint[], %s::date[], %s::boolean[])
+                         AS e(t0_session, horizon, expected_ep, is_due)
+                   )
+                   SELECT o.t0_session,
+                          o.horizon,
+                          count(*)::bigint AS total_rows,
+                          count(DISTINCT o.observation_id) FILTER (
+                              WHERE ob.id IS NOT NULL
+                          )::bigint AS valid_obs_cnt,
+                          count(*) FILTER (
+                              WHERE ob.id IS NULL OR NOT (o.horizon = ANY(%s::smallint[]))
+                          )::bigint AS invalid_key_cnt,
+                          count(*) FILTER (
+                              WHERE ep.is_due IS TRUE
+                                AND (
+                                    o.endpoint_session IS DISTINCT FROM ep.expected_ep
+                                    OR NOT (
+                                        (
+                                            o.outcome_quality IN ('OBSERVED', 'MARKED_ESTIMATE', 'PARTIAL_UNVALUED')
+                                            AND NOT (COALESCE(o.reason_codes, ARRAY[]::text[]) && %s::text[])
+                                        )
+                                        OR (
+                                            o.outcome_quality = 'UNKNOWN'
+                                            AND COALESCE(o.reason_codes, ARRAY[]::text[]) && %s::text[]
+                                        )
+                                    )
+                                )
+                          )::bigint AS due_bad_cnt,
+                          count(*) FILTER (
+                              WHERE COALESCE(ep.is_due, FALSE) IS FALSE
+                                AND NOT (
+                                    (o.endpoint_session IS NULL AND o.outcome_quality = 'NOT_DUE')
+                                    OR (
+                                        o.endpoint_session IS NOT NULL
+                                        AND o.endpoint_session > %s
+                                        AND (
+                                            (
+                                                o.outcome_quality IN ('OBSERVED', 'MARKED_ESTIMATE', 'PARTIAL_UNVALUED')
+                                                AND NOT (COALESCE(o.reason_codes, ARRAY[]::text[]) && %s::text[])
+                                            )
+                                            OR (
+                                                o.outcome_quality = 'UNKNOWN'
+                                                AND COALESCE(o.reason_codes, ARRAY[]::text[]) && %s::text[]
+                                            )
+                                        )
+                                    )
+                                )
+                          )::bigint AS future_bad_cnt
+                   FROM stock.formal_forward_target_outcomes o
+                   LEFT JOIN stock.formal_research_observations ob
+                     ON ob.id=o.observation_id
+                    AND ob.t0_session=o.t0_session
+                    AND ob.enrollment_kind=ANY(%s::text[])
+                    AND ob.entity_type='STOCK'
+                   LEFT JOIN exp_ep ep
+                     ON ep.t0_session=o.t0_session AND ep.horizon=o.horizon
+                   WHERE o.t0_session=ANY(%s::date[])
+                   GROUP BY o.t0_session, o.horizon""",
+                (
+                    ep_t0_arr,
+                    ep_h_arr,
+                    ep_d_arr,
+                    ep_due_arr,
+                    horizons_list,
+                    incomplete_reasons_list,
+                    perm_unknown_all_list,
+                    cutoff,
+                    incomplete_reasons_list,
+                    perm_unknown_all_list,
+                    mature_kinds_list,
+                    bm_candidate_days,
+                ),
             )
-            for t0_d, h_v, cnt_v, nd_v in cursor.fetchall():
-                c_i = int(cnt_v or 0)
-                bm_target_by_h[(t0_d, int(h_v))] = (c_i, int(nd_v or 0))
+            for (
+                t0_d,
+                h_v,
+                tot_v,
+                v_obs,
+                inv_k,
+                due_bad,
+                fut_bad,
+            ) in cursor.fetchall():
+                c_i = int(tot_v or 0)
+                bm_target_by_h[(t0_d, int(h_v))] = (
+                    c_i,
+                    int(v_obs or 0),
+                    int(inv_k or 0),
+                    int(due_bad or 0),
+                    int(fut_bad or 0),
+                )
                 bm_target_total[t0_d] = bm_target_total.get(t0_d, 0) + c_i
 
             cursor.execute(
-                """SELECT t0_session, horizon, count(*)::bigint,
-                          count(*) FILTER (WHERE outcome_quality='NOT_DUE')::bigint
-                   FROM stock.formal_forward_benchmarks
-                   WHERE t0_session=ANY(%s::date[])
-                   GROUP BY t0_session, horizon""",
-                (bm_candidate_days,),
+                """WITH exp_ep AS (
+                       SELECT *
+                       FROM unnest(%s::date[], %s::smallint[], %s::date[], %s::boolean[])
+                         AS e(t0_session, horizon, expected_ep, is_due)
+                   )
+                   SELECT b.t0_session,
+                          b.horizon,
+                          count(*)::bigint AS total_rows,
+                          count(DISTINCT (ob.id, b.benchmark_kind)) FILTER (
+                              WHERE ob.id IS NOT NULL
+                                AND (
+                                    (ob.entity_type = 'STOCK'
+                                     AND b.benchmark_kind IN ('MARKET', 'PRIMARY_INDUSTRY', 'SUPPORT_CONCEPT'))
+                                    OR (ob.entity_type IN ('INDUSTRY', 'CONCEPT')
+                                     AND b.benchmark_kind = 'SELF_BASKET')
+                                )
+                          )::bigint AS valid_key_cnt,
+                          count(*) FILTER (
+                              WHERE ob.id IS NULL
+                                 OR NOT (b.horizon = ANY(%s::smallint[]))
+                                 OR NOT (
+                                     (ob.entity_type = 'STOCK'
+                                      AND b.benchmark_kind IN ('MARKET', 'PRIMARY_INDUSTRY', 'SUPPORT_CONCEPT'))
+                                     OR (ob.entity_type IN ('INDUSTRY', 'CONCEPT')
+                                      AND b.benchmark_kind = 'SELF_BASKET')
+                                 )
+                          )::bigint AS invalid_key_cnt,
+                          count(*) FILTER (
+                              WHERE ep.is_due IS TRUE
+                                AND (
+                                    b.endpoint_session IS DISTINCT FROM ep.expected_ep
+                                    OR NOT (
+                                        (
+                                            b.outcome_quality IN ('OBSERVED', 'MARKED_ESTIMATE', 'PARTIAL_UNVALUED')
+                                            AND NOT (COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
+                                        )
+                                        OR (
+                                            b.outcome_quality = 'UNKNOWN'
+                                            AND (
+                                                (b.benchmark_kind = 'SUPPORT_CONCEPT'
+                                                 AND 'T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
+                                                OR (b.benchmark_kind = 'MARKET'
+                                                 AND 'COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
+                                                OR (b.benchmark_kind NOT IN ('SUPPORT_CONCEPT', 'MARKET', 'PRIMARY_INDUSTRY', 'SELF_BASKET')
+                                                 AND COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
+                                            )
+                                        )
+                                    )
+                                )
+                                AND NOT (
+                                    b.endpoint_session = ep.expected_ep
+                                    AND b.outcome_quality = 'UNKNOWN'
+                                    AND b.benchmark_kind IN ('PRIMARY_INDUSTRY', 'SELF_BASKET')
+                                    AND COALESCE(b.reason_codes, ARRAY[]::text[]) && ARRAY[
+                                        'T0_NON_PIT_SNAPSHOT_UNAVAILABLE',
+                                        'T0_ROTATION_EPISODE_ID_MISSING_OR_AMBIGUOUS'
+                                    ]::text[]
+                                )
+                          )::bigint AS due_bad_cnt,
+                          count(*) FILTER (
+                              WHERE ep.is_due IS TRUE
+                                AND b.endpoint_session = ep.expected_ep
+                                AND b.outcome_quality = 'UNKNOWN'
+                                AND b.benchmark_kind IN ('PRIMARY_INDUSTRY', 'SELF_BASKET')
+                                AND COALESCE(b.reason_codes, ARRAY[]::text[]) && ARRAY[
+                                    'T0_NON_PIT_SNAPSHOT_UNAVAILABLE',
+                                    'T0_ROTATION_EPISODE_ID_MISSING_OR_AMBIGUOUS'
+                                ]::text[]
+                          )::bigint AS honest_unknown_suspect_cnt,
+                          count(*) FILTER (
+                              WHERE COALESCE(ep.is_due, FALSE) IS FALSE
+                                AND NOT (
+                                    (b.endpoint_session IS NULL AND b.outcome_quality = 'NOT_DUE')
+                                    OR (
+                                        b.endpoint_session IS NOT NULL
+                                        AND b.endpoint_session > %s
+                                        AND (
+                                            (
+                                                b.outcome_quality IN ('OBSERVED', 'MARKED_ESTIMATE', 'PARTIAL_UNVALUED')
+                                                AND NOT (COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
+                                            )
+                                            OR (
+                                                b.outcome_quality = 'UNKNOWN'
+                                                AND (
+                                                    (b.benchmark_kind = 'SUPPORT_CONCEPT'
+                                                     AND 'T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
+                                                    OR (b.benchmark_kind = 'MARKET'
+                                                     AND 'COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
+                                                    OR (b.benchmark_kind NOT IN ('SUPPORT_CONCEPT', 'MARKET', 'PRIMARY_INDUSTRY', 'SELF_BASKET')
+                                                     AND COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                          )::bigint AS future_bad_cnt
+                   FROM stock.formal_forward_benchmarks b
+                   LEFT JOIN stock.formal_research_observations ob
+                     ON ('OBS:' || ob.id::text) = b.target_key
+                    AND ob.t0_session = b.t0_session
+                    AND ob.enrollment_kind = ANY(%s::text[])
+                   LEFT JOIN exp_ep ep
+                     ON ep.t0_session = b.t0_session AND ep.horizon = b.horizon
+                   WHERE b.t0_session = ANY(%s::date[])
+                   GROUP BY b.t0_session, b.horizon""",
+                (
+                    ep_t0_arr,
+                    ep_h_arr,
+                    ep_d_arr,
+                    ep_due_arr,
+                    horizons_list,
+                    incomplete_reasons_list,
+                    perm_unknown_all_list,
+                    cutoff,
+                    incomplete_reasons_list,
+                    perm_unknown_all_list,
+                    mature_kinds_list,
+                    bm_candidate_days,
+                ),
             )
-            for t0_d, h_v, cnt_v, nd_v in cursor.fetchall():
-                c_i = int(cnt_v or 0)
-                bm_bench_by_h[(t0_d, int(h_v))] = (c_i, int(nd_v or 0))
+            for (
+                t0_d,
+                h_v,
+                tot_v,
+                v_key,
+                inv_k,
+                due_bad,
+                honest_susp,
+                fut_bad,
+            ) in cursor.fetchall():
+                c_i = int(tot_v or 0)
+                bm_bench_by_h[(t0_d, int(h_v))] = (
+                    c_i,
+                    int(v_key or 0),
+                    int(inv_k or 0),
+                    int(due_bad or 0),
+                    int(honest_susp or 0),
+                    int(fut_bad or 0),
+                )
                 bm_bench_total[t0_d] = bm_bench_total.get(t0_d, 0) + c_i
 
             cursor.execute(
-                """SELECT ob.t0_session, o.horizon, count(*)::bigint,
-                          count(*) FILTER (WHERE o.outcome_quality='NOT_DUE')::bigint
+                """WITH exp_ep AS (
+                       SELECT *
+                       FROM unnest(%s::date[], %s::smallint[], %s::date[], %s::boolean[])
+                         AS e(t0_session, horizon, expected_ep, is_due)
+                   )
+                   SELECT ob.t0_session,
+                          o.horizon,
+                          count(*)::bigint AS total_rows,
+                          count(DISTINCT (o.observation_id, o.variant)) FILTER (
+                              WHERE ob.enrollment_kind = ANY(%s::text[])
+                                AND ob.entity_type = 'STOCK'
+                                AND o.variant IN ('ITT', 'CLEAN_SENSITIVITY')
+                          )::bigint AS valid_key_cnt,
+                          count(*) FILTER (
+                              WHERE NOT (
+                                  ob.enrollment_kind = ANY(%s::text[])
+                                  AND ob.entity_type = 'STOCK'
+                                  AND o.variant IN ('ITT', 'CLEAN_SENSITIVITY')
+                                  AND o.horizon = ANY(%s::smallint[])
+                              )
+                          )::bigint AS invalid_key_cnt,
+                          count(*) FILTER (
+                              WHERE ep.is_due IS TRUE
+                                AND NOT (
+                                    (
+                                        o.outcome_quality IN ('OBSERVED', 'MARKED_ESTIMATE', 'PARTIAL_UNVALUED')
+                                        AND NOT (COALESCE(o.reason_codes, ARRAY[]::text[]) && %s::text[])
+                                    )
+                                    OR (
+                                        o.outcome_quality = 'UNKNOWN'
+                                        AND COALESCE(o.reason_codes, ARRAY[]::text[]) && %s::text[]
+                                    )
+                                )
+                          )::bigint AS due_bad_cnt,
+                          count(*) FILTER (
+                              WHERE COALESCE(ep.is_due, FALSE) IS FALSE
+                                AND NOT (
+                                    (
+                                        o.outcome_quality IN ('OBSERVED', 'MARKED_ESTIMATE', 'PARTIAL_UNVALUED')
+                                        AND NOT (COALESCE(o.reason_codes, ARRAY[]::text[]) && %s::text[])
+                                    )
+                                    OR (
+                                        o.outcome_quality = 'UNKNOWN'
+                                        AND COALESCE(o.reason_codes, ARRAY[]::text[]) && %s::text[]
+                                    )
+                                )
+                          )::bigint AS future_bad_cnt
                    FROM stock.formal_m5_control_outcomes o
                    JOIN stock.formal_research_observations ob ON ob.id=o.observation_id
+                   LEFT JOIN exp_ep ep
+                     ON ep.t0_session=ob.t0_session AND ep.horizon=o.horizon
                    WHERE ob.t0_session=ANY(%s::date[])
                    GROUP BY ob.t0_session, o.horizon""",
-                (bm_candidate_days,),
+                (
+                    ep_t0_arr,
+                    ep_h_arr,
+                    ep_d_arr,
+                    ep_due_arr,
+                    mature_kinds_list,
+                    mature_kinds_list,
+                    horizons_list,
+                    incomplete_reasons_list,
+                    perm_unknown_all_list,
+                    incomplete_reasons_list,
+                    perm_unknown_all_list,
+                    bm_candidate_days,
+                ),
             )
-            for t0_d, h_v, cnt_v, nd_v in cursor.fetchall():
-                c_i = int(cnt_v or 0)
-                bm_m5_out_by_h[(t0_d, int(h_v))] = (c_i, int(nd_v or 0))
+            for (
+                t0_d,
+                h_v,
+                tot_v,
+                v_key,
+                inv_k,
+                due_bad,
+                fut_bad,
+            ) in cursor.fetchall():
+                c_i = int(tot_v or 0)
+                bm_m5_out_by_h[(t0_d, int(h_v))] = (
+                    c_i,
+                    int(v_key or 0),
+                    int(inv_k or 0),
+                    int(due_bad or 0),
+                    int(fut_bad or 0),
+                )
                 bm_m5_out_total[t0_d] = bm_m5_out_total.get(t0_d, 0) + c_i
 
-        se_by_h: dict[tuple[date, int], tuple[int, int]] = {}
+        se_by_h: dict[tuple[date, int], tuple[int, int, int, int]] = {}
         se_total: dict[date, int] = {}
         if se_candidate_days:
             cursor.execute(
-                """SELECT t0_session, horizon, count(*)::bigint,
-                          count(*) FILTER (WHERE first_exit_quality='NOT_DUE')::bigint
-                   FROM stock.formal_structure_first_events
-                   WHERE t0_session=ANY(%s::date[])
-                   GROUP BY t0_session, horizon""",
-                (se_candidate_days,),
+                """SELECT e.t0_session,
+                          e.horizon,
+                          count(*)::bigint AS total_rows,
+                          count(DISTINCT e.observation_id) FILTER (
+                              WHERE ob.id IS NOT NULL
+                          )::bigint AS valid_obs_cnt,
+                          count(*) FILTER (
+                              WHERE ob.id IS NULL
+                                 OR NOT (e.horizon = ANY(%s::smallint[]))
+                          )::bigint AS invalid_key_cnt,
+                          count(*) FILTER (
+                              WHERE e.first_exit_quality = 'NOT_DUE'
+                                 OR e.first_exit_quality IS NULL
+                          )::bigint AS not_due_cnt
+                   FROM stock.formal_structure_first_events e
+                   LEFT JOIN stock.formal_research_observations ob
+                     ON ob.id=e.observation_id
+                    AND ob.t0_session=e.t0_session
+                    AND ob.enrollment_kind=ANY(%s::text[])
+                   WHERE e.t0_session=ANY(%s::date[])
+                   GROUP BY e.t0_session, e.horizon""",
+                (horizons_list, mature_kinds_list, se_candidate_days),
             )
-            for t0_d, h_v, cnt_v, nd_v in cursor.fetchall():
-                c_i = int(cnt_v or 0)
-                se_by_h[(t0_d, int(h_v))] = (c_i, int(nd_v or 0))
+            for t0_d, h_v, tot_v, v_obs, inv_k, nd_v in cursor.fetchall():
+                c_i = int(tot_v or 0)
+                se_by_h[(t0_d, int(h_v))] = (
+                    c_i,
+                    int(v_obs or 0),
+                    int(inv_k or 0),
+                    int(nd_v or 0),
+                )
                 se_total[t0_d] = se_total.get(t0_d, 0) + c_i
 
         by_session: dict[str, dict[str, Any]] = {}
         benchmark_work: list[date] = []
         structure_work: list[date] = []
+        strict_fallback_days: list[date] = []
 
         for t0 in t0_list:
             mature_cnt, stock_cnt = obs_counts_by_t0.get(t0, (0, 0))
+            non_stock_cnt = max(0, mature_cnt - stock_cnt)
+            expected_bench_per_h = stock_cnt * 3 + non_stock_cnt
             endpoints = _expected_endpoints(t0)
             due = {
                 h: ep for h, ep in endpoints.items() if ep is not None and ep <= cutoff
             }
-            max_due_ep = max(due.values()) if due else None
             c_ok, c_reason, c_upd = cohort_ok_by_t0[t0]
             cohort_status = "AVAILABLE" if c_ok else "INCOMPLETE"
 
@@ -10828,6 +11477,7 @@ def _read_formal_maturation_work_scope_incremental_locked(
             se_reasons: list[str] = []
             bm_expected = {tbl: 0 for tbl in bm_tables}
             se_expected = {se_table: 0}
+            needs_strict_fallback = False
 
             if t0 not in session_index:
                 bm_reasons.append("T0_NOT_IN_OFFICIAL_CALENDAR")
@@ -10864,9 +11514,8 @@ def _read_formal_maturation_work_scope_incremental_locked(
                         "stock.formal_m5_control_outcomes": bm_m5_out_total.get(t0, 0),
                     }
                     min_bm_comp = None
-                    min_bm_jcut = None
                     for tbl in bm_tables:
-                        st_r, exp_r, ver_r, comp_r, _crev_r, _upd_r, jcut_r = bmap[tbl]
+                        st_r, exp_r, ver_r, comp_r, _crev_r, _upd_r, _jcut_r = bmap[tbl]
                         if (
                             st_r not in complete_states
                             or exp_r is None
@@ -10884,10 +11533,6 @@ def _read_formal_maturation_work_scope_incremental_locked(
                             break
                         if min_bm_comp is None or comp_r < min_bm_comp:
                             min_bm_comp = comp_r
-                        if jcut_r is not None and (
-                            min_bm_jcut is None or jcut_r < min_bm_jcut
-                        ):
-                            min_bm_jcut = jcut_r
                     if not bm_reasons:
                         if (
                             c_upd is not None
@@ -10895,48 +11540,124 @@ def _read_formal_maturation_work_scope_incremental_locked(
                             and c_upd > min_bm_comp
                         ):
                             bm_reasons.append("FORMAL_COHORT_UPDATED_AFTER_BENCHMARK")
-                        if max_due_ep is not None and (
-                            min_bm_jcut is None or min_bm_jcut < max_due_ep
-                        ):
-                            # 新到期期限：核查是否已有到期行仍停留在 NOT_DUE 或缺失
-                            for h_due in due:
-                                if stock_cnt > 0:
-                                    t_c, t_nd = bm_target_by_h.get((t0, h_due), (0, 0))
-                                    if t_c != stock_cnt or t_nd > 0:
-                                        bm_reasons.append(
-                                            "TARGET_OUTCOME_DUE_KEY_NOT_MATURE"
-                                        )
-                                        break
-                                    m_c, m_nd = bm_m5_out_by_h.get((t0, h_due), (0, 0))
-                                    if m_c != stock_cnt * 2 or m_nd > 0:
-                                        bm_reasons.append(
-                                            "M5_OUTCOME_DUE_KEY_NOT_MATURE"
-                                        )
-                                        break
-                                b_c, b_nd = bm_bench_by_h.get((t0, h_due), (0, 0))
-                                if b_c <= 0 or b_nd > 0:
-                                    bm_reasons.append("BENCHMARK_DUE_KEY_NOT_MATURE")
-                                    break
+                    if not bm_reasons:
+                        # 核对 M5 冻结控制组覆盖全部有效 STOCK 观察
+                        ctrl_tot, ctrl_vobs, ctrl_inv = bm_ctrl_stats.get(t0, (0, 0, 0))
+                        if stock_cnt == 0:
+                            if ctrl_tot > 0:
+                                bm_reasons.append("M5_CONTROLS_STALE_FOR_EMPTY_STOCK")
+                        elif ctrl_vobs != stock_cnt or ctrl_inv > 0:
+                            bm_reasons.append("M5_CONTROLS_KEYSET_INCOMPLETE")
+
+                        # 核对 Target Outcomes 全部 5 期限键集、官方端点与 is_forward_output_complete
+                        t_extra_horizons = {
+                            h_k
+                            for (d_k, h_k) in bm_target_by_h
+                            if d_k == t0 and h_k not in horizons
+                        }
+                        if t_extra_horizons:
+                            bm_reasons.append("TARGET_OUTCOME_KEYSET_INCOMPLETE")
+                        elif stock_cnt == 0:
+                            if bm_target_total.get(t0, 0) > 0:
+                                bm_reasons.append("TARGET_OUTCOME_KEYSET_INCOMPLETE")
                         else:
-                            # 即使 cutoff 未推进，也要防表内残留已到期 NOT_DUE 或缺行
-                            for h_due in due:
-                                if stock_cnt > 0:
-                                    t_c, t_nd = bm_target_by_h.get((t0, h_due), (0, 0))
-                                    if t_c != stock_cnt or t_nd > 0:
+                            for h_val in horizons:
+                                t_tot, t_vobs, t_inv, t_dbad, t_fbad = (
+                                    bm_target_by_h.get((t0, h_val), (0, 0, 0, 0, 0))
+                                )
+                                if (
+                                    t_tot != stock_cnt
+                                    or t_vobs != stock_cnt
+                                    or t_inv > 0
+                                ):
+                                    bm_reasons.append(
+                                        "TARGET_OUTCOME_KEYSET_INCOMPLETE"
+                                    )
+                                    break
+                                if t_dbad > 0:
+                                    bm_reasons.append(
+                                        "TARGET_OUTCOME_DUE_KEY_NOT_MATURE"
+                                    )
+                                    break
+                                if t_fbad > 0:
+                                    bm_reasons.append(
+                                        "TARGET_OUTCOME_FUTURE_KEY_STATE_INVALID"
+                                    )
+                                    break
+
+                        # 核对 Benchmarks 全部 5 期限键集、官方端点与分 kind 完成语义
+                        b_extra_horizons = {
+                            h_k
+                            for (d_k, h_k) in bm_bench_by_h
+                            if d_k == t0 and h_k not in horizons
+                        }
+                        if b_extra_horizons:
+                            bm_reasons.append("BENCHMARK_KEYSET_INCOMPLETE")
+                        else:
+                            for h_val in horizons:
+                                (
+                                    b_tot,
+                                    b_vkey,
+                                    b_inv,
+                                    b_dbad,
+                                    b_hsusp,
+                                    b_fbad,
+                                ) = bm_bench_by_h.get((t0, h_val), (0, 0, 0, 0, 0, 0))
+                                if (
+                                    b_tot != expected_bench_per_h
+                                    or b_vkey != expected_bench_per_h
+                                    or b_inv > 0
+                                ):
+                                    bm_reasons.append("BENCHMARK_KEYSET_INCOMPLETE")
+                                    break
+                                if b_dbad > 0:
+                                    bm_reasons.append("BENCHMARK_DUE_KEY_NOT_MATURE")
+                                    break
+                                if b_fbad > 0:
+                                    bm_reasons.append(
+                                        "BENCHMARK_FUTURE_KEY_STATE_INVALID"
+                                    )
+                                    break
+                                if b_hsusp > 0:
+                                    needs_strict_fallback = True
+
+                        # 核对 M5 Control Outcomes 到期键集 (observation_id, ITT/CLEAN_SENSITIVITY) 与完成语义
+                        m_extra_horizons = {
+                            h_k
+                            for (d_k, h_k) in bm_m5_out_by_h
+                            if d_k == t0 and h_k not in horizons
+                        }
+                        if m_extra_horizons:
+                            bm_reasons.append("M5_OUTCOME_KEYSET_INCOMPLETE")
+                        elif stock_cnt == 0:
+                            if bm_m5_out_total.get(t0, 0) > 0:
+                                bm_reasons.append("M5_OUTCOME_KEYSET_INCOMPLETE")
+                        else:
+                            for h_val in horizons:
+                                m_tot, m_vkey, m_inv, m_dbad, m_fbad = (
+                                    bm_m5_out_by_h.get((t0, h_val), (0, 0, 0, 0, 0))
+                                )
+                                if h_val in due:
+                                    if (
+                                        m_tot != stock_cnt * 2
+                                        or m_vkey != stock_cnt * 2
+                                        or m_inv > 0
+                                    ):
                                         bm_reasons.append(
-                                            "TARGET_OUTCOME_DUE_KEY_NOT_MATURE"
+                                            "M5_OUTCOME_KEYSET_INCOMPLETE"
                                         )
                                         break
-                                    m_c, m_nd = bm_m5_out_by_h.get((t0, h_due), (0, 0))
-                                    if m_c != stock_cnt * 2 or m_nd > 0:
+                                    if m_dbad > 0:
                                         bm_reasons.append(
                                             "M5_OUTCOME_DUE_KEY_NOT_MATURE"
                                         )
                                         break
-                                b_c, b_nd = bm_bench_by_h.get((t0, h_due), (0, 0))
-                                if b_c <= 0 or b_nd > 0:
-                                    bm_reasons.append("BENCHMARK_DUE_KEY_NOT_MATURE")
-                                    break
+                                else:
+                                    if m_inv > 0 or m_fbad > 0:
+                                        bm_reasons.append(
+                                            "M5_OUTCOME_KEYSET_INCOMPLETE"
+                                        )
+                                        break
 
             # --- 判定 FORMAL_STRUCTURE_EVENTS ---
             if due:
@@ -10970,13 +11691,37 @@ def _read_formal_maturation_work_scope_incremental_locked(
                         elif c_upd is not None and c_upd > comp_s:
                             se_reasons.append("FORMAL_COHORT_UPDATED_AFTER_STRUCTURE")
                         else:
-                            for h_due in due:
-                                s_c, s_nd = se_by_h.get((t0, h_due), (0, 0))
-                                if s_c != mature_cnt or s_nd > 0:
-                                    se_reasons.append(
-                                        "FORMAL_STRUCTURE_DUE_KEY_NOT_MATURE"
+                            se_extra_horizons = {
+                                h_k
+                                for (d_k, h_k) in se_by_h
+                                if d_k == t0 and h_k not in horizons
+                            }
+                            if se_extra_horizons:
+                                se_reasons.append("STRUCTURE_DUE_KEYSET_INCOMPLETE")
+                            else:
+                                for h_val in horizons:
+                                    s_tot, s_vobs, s_inv, s_nd = se_by_h.get(
+                                        (t0, h_val), (0, 0, 0, 0)
                                     )
-                                    break
+                                    if h_val in due:
+                                        if (
+                                            s_tot != mature_cnt
+                                            or s_vobs != mature_cnt
+                                            or s_inv > 0
+                                            or s_nd > 0
+                                        ):
+                                            se_reasons.append(
+                                                "FORMAL_STRUCTURE_DUE_KEY_NOT_MATURE"
+                                            )
+                                            break
+                                    elif s_inv > 0 or s_nd > 0:
+                                        se_reasons.append(
+                                            "STRUCTURE_DUE_KEYSET_INCOMPLETE"
+                                        )
+                                        break
+
+            if not bm_reasons and needs_strict_fallback:
+                strict_fallback_days.append(t0)
 
             if bm_reasons:
                 benchmark_work.append(t0)
@@ -10997,6 +11742,45 @@ def _read_formal_maturation_work_scope_incremental_locked(
                 "empty_scope_unmapped_stock_count": 0,
                 "empty_scope_unknown_evaluation_count": 0,
             }
+
+        # 仅对含 honest-unknown 特殊原因、轻量聚合无法独立闭环的极少数 T0 局部调用严格核验
+        if strict_fallback_days:
+            from fractions import Fraction
+
+            strict_res = _read_formal_maturation_work_scope_locked(
+                config,
+                cutoff=cutoff,
+                official_sessions=official_sessions,
+                target_sessions=tuple(strict_fallback_days),
+                include_all_prior_t0=False,
+                horizons=horizons,
+                variants=("ITT", "CLEAN_SENSITIVITY"),
+                mature_kinds=mature_kinds,
+                session_index=session_index,
+                _expected_endpoints=_expected_endpoints,
+                _forward_output_is_complete=is_forward_output_complete,
+                is_permanent_unknown_forward_reasons=is_permanent_unknown_forward_reasons,
+                frozen_benchmark_members_have_complete_p0=frozen_benchmark_members_have_complete_p0,
+                is_valid_frozen_benchmark_members=is_valid_frozen_benchmark_members,
+                is_valid_frozen_m5_controls=is_valid_frozen_m5_controls,
+                Fraction=Fraction,
+            )
+            strict_bm_work = set(
+                strict_res.get("formal_benchmark_m5_work_sessions", ())
+            )
+            strict_se_work = set(
+                strict_res.get("formal_structure_events_work_sessions", ())
+            )
+            for s_day in strict_fallback_days:
+                s_iso = s_day.isoformat()
+                if s_iso in strict_res.get("by_session", {}):
+                    by_session[s_iso] = strict_res["by_session"][s_iso]
+                if s_day in strict_bm_work and s_day not in benchmark_work:
+                    benchmark_work.append(s_day)
+                if s_day in strict_se_work and s_day not in structure_work:
+                    structure_work.append(s_day)
+            benchmark_work.sort()
+            structure_work.sort()
 
         result = {
             "status": "AVAILABLE",

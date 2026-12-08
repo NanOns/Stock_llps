@@ -7179,7 +7179,9 @@ class DataJobCoordinator:
                        dj.cnt, dj.max_upd,
                        dp.cnt, dp.max_upd,
                        (SELECT coalesce(max(id), 0)::bigint FROM stock.formal_forward_benchmarks),
-                       (SELECT coalesce(max(id), 0)::bigint FROM stock.formal_m5_control_outcomes)
+                       (SELECT coalesce(max(id), 0)::bigint FROM stock.formal_m5_control_outcomes),
+                       st.sum_ins, st.sum_upd, st.sum_del, st.sum_live,
+                       cls.sum_filenode
                    FROM (
                        SELECT count(*)::bigint AS cnt,
                               coalesce(max(capture_id), 0)::bigint AS max_cid,
@@ -7209,7 +7211,21 @@ class DataJobCoordinator:
                        SELECT count(*)::bigint AS cnt,
                               max(updated_at) AS max_upd
                        FROM stock.data_job_progress
-                   ) dp"""
+                   ) dp
+                   CROSS JOIN (
+                       SELECT coalesce(sum(n_tup_ins), 0)::bigint AS sum_ins,
+                              coalesce(sum(n_tup_upd), 0)::bigint AS sum_upd,
+                              coalesce(sum(n_tup_del), 0)::bigint AS sum_del,
+                              coalesce(sum(n_live_tup), 0)::bigint AS sum_live
+                       FROM pg_stat_user_tables
+                       WHERE schemaname='stock'
+                   ) st
+                   CROSS JOIN (
+                       SELECT coalesce(sum(c.relfilenode::bigint), 0)::bigint AS sum_filenode
+                       FROM pg_class c
+                       JOIN pg_namespace n ON n.oid=c.relnamespace
+                       WHERE n.nspname='stock' AND c.relkind='r'
+                   ) cls"""
             )
             row = cursor.fetchone() or ()
         return (
@@ -7425,7 +7441,48 @@ class DataJobCoordinator:
 
     def plan(self, body: Any) -> dict[str, Any]:
         import copy as _plan_copy
+        import time as _plan_outer_time
         from stock_a.application.trading_day_resolver import get_probe_cache_snapshot
+
+        _t_req_start = _plan_outer_time.perf_counter()
+
+        def _finalize_plan_timing(
+            payload: dict[str, Any],
+            *,
+            cache_hit: bool,
+            cache_check_ms: float,
+        ) -> dict[str, Any]:
+            total_ms = round(
+                (_plan_outer_time.perf_counter() - _t_req_start) * 1000.0, 2
+            )
+            inner_timing = payload.get("plan_timing")
+            if cache_hit:
+                probe_performed = False
+                probe_ms = 0.0
+                res_info = payload.get("daily_cutoff_resolution")
+                if isinstance(res_info, dict):
+                    res_info["probe_elapsed_ms"] = 0.0
+                    res_info["probe_performed_in_request"] = False
+            elif isinstance(inner_timing, Mapping):
+                probe_performed = bool(inner_timing.get("source_probe_performed"))
+                probe_ms = (
+                    round(float(inner_timing.get("source_probe_elapsed_ms") or 0.0), 2)
+                    if probe_performed
+                    else 0.0
+                )
+            else:
+                probe_performed = False
+                probe_ms = 0.0
+            pg_ms = round(max(0.0, total_ms - probe_ms), 2)
+            payload["plan_timing"] = {
+                "total_elapsed_ms": total_ms,
+                "pg_plan_elapsed_ms": pg_ms,
+                "cache_check_elapsed_ms": round(max(0.0, cache_check_ms), 2),
+                "source_probe_elapsed_ms": probe_ms,
+                "source_probe_performed": probe_performed,
+                "plan_cache_hit": bool(cache_hit),
+            }
+            return payload
 
         force_probe = isinstance(body, Mapping) and body.get("force_probe") is True
         is_dynamic_auto_daily = bool(
@@ -7451,10 +7508,11 @@ class DataJobCoordinator:
             # 强制重探测后清空旧 plan 缓存，确保紧接着的 start() 与本次预览目标日完全一致。
             with self._plan_cache_lock:
                 self._plan_cache.clear()
-            return result
+            return _finalize_plan_timing(result, cache_hit=False, cache_check_ms=0.0)
         if not cacheable or body_key is None:
             with data_job_pg.readonly_watermark_cache():
-                return self._plan_impl(body)
+                result = self._plan_impl(body)
+            return _finalize_plan_timing(result, cache_hit=False, cache_check_ms=0.0)
 
         probe_key: tuple[Any, ...] | None = None
         probe_cache_hit = True
@@ -7479,11 +7537,19 @@ class DataJobCoordinator:
                     fp = (self._capabilities_cache_fingerprint(), body_key, probe_key)
                 except Exception:  # noqa: BLE001
                     fp = None
+            _cache_check_ms = round(
+                (_plan_outer_time.perf_counter() - _t_req_start) * 1000.0, 2
+            )
             if fp is not None:
                 with self._plan_cache_lock:
                     cached = self._plan_cache.get(fp)
                     if cached is not None:
-                        return _plan_copy.deepcopy(cached)
+                        hit_payload = _plan_copy.deepcopy(cached)
+                        return _finalize_plan_timing(
+                            hit_payload,
+                            cache_hit=True,
+                            cache_check_ms=_cache_check_ms,
+                        )
 
             result = self._plan_impl(body)
 
@@ -7510,11 +7576,20 @@ class DataJobCoordinator:
                 else:
                     store_fp = None
             if store_fp is not None:
+                # 缓存仅保存纯业务计划，剥离单次请求耗时，绝不把上一请求计时复用到下次命中
+                cache_entry = _plan_copy.deepcopy(result)
+                cache_entry.pop("plan_timing", None)
+                entry_res = cache_entry.get("daily_cutoff_resolution")
+                if isinstance(entry_res, dict):
+                    entry_res.pop("probe_elapsed_ms", None)
+                    entry_res.pop("probe_performed_in_request", None)
                 with self._plan_cache_lock:
                     if len(self._plan_cache) >= 8:
                         self._plan_cache.clear()
-                    self._plan_cache[store_fp] = _plan_copy.deepcopy(result)
-            return result
+                    self._plan_cache[store_fp] = cache_entry
+            return _finalize_plan_timing(
+                result, cache_hit=False, cache_check_ms=_cache_check_ms
+            )
 
     def _plan_impl(self, body: Any) -> dict[str, Any]:
         import time as _plan_time
@@ -7527,22 +7602,35 @@ class DataJobCoordinator:
         force_probe = bool(
             isinstance(body, Mapping) and body.get("force_probe") is True
         )
+        _probe_enabled = bool(
+            is_auto_daily
+            and getattr(self, "_pinned_research_cutoff", None) is None
+            and self.execution_authorized
+        )
         _t_probe_start = _plan_time.perf_counter()
         daily_cutoff_info = (
             self._resolve_daily_cutoff_info(
-                enable_probe=bool(
-                    is_auto_daily
-                    and getattr(self, "_pinned_research_cutoff", None) is None
-                    and self.execution_authorized
-                ),
+                enable_probe=_probe_enabled,
                 force_probe=force_probe,
             )
             if is_auto_daily
             else self._resolve_daily_cutoff_info(enable_probe=False)
         )
-        _probe_elapsed_ms = round(
+        _probe_raw_elapsed_ms = round(
             (_plan_time.perf_counter() - _t_probe_start) * 1000.0, 2
         )
+        _probe_payload = (
+            daily_cutoff_info.get("probe")
+            if isinstance(daily_cutoff_info, Mapping)
+            else None
+        )
+        _source_probe_performed = bool(
+            _probe_enabled
+            and daily_cutoff_info.get("resolution_source") != "PINNED_CUTOFF"
+            and isinstance(_probe_payload, Mapping)
+            and _probe_payload.get("cached") is not True
+        )
+        _probe_elapsed_ms = _probe_raw_elapsed_ms if _source_probe_performed else 0.0
         plan_cutoff = (
             daily_cutoff_info["effective_session"]
             if is_auto_daily
@@ -7552,6 +7640,7 @@ class DataJobCoordinator:
             k: v for k, v in daily_cutoff_info.items() if k != "effective_session"
         }
         cutoff_resolution_out["probe_elapsed_ms"] = _probe_elapsed_ms
+        cutoff_resolution_out["probe_performed_in_request"] = _source_probe_performed
 
         # 提前短路：外部来源风控黑名单或来源未就绪时立即返回，禁止先执行大规模历史研究检查。
         if is_auto_daily and daily_cutoff_info.get("auto_download_blocked") is True:
@@ -7591,6 +7680,7 @@ class DataJobCoordinator:
                 "plan_timing": {
                     "total_elapsed_ms": total_ms,
                     "source_probe_elapsed_ms": _probe_elapsed_ms,
+                    "source_probe_performed": _source_probe_performed,
                     "pg_plan_elapsed_ms": round(
                         max(0.0, total_ms - _probe_elapsed_ms), 2
                     ),
@@ -7630,6 +7720,7 @@ class DataJobCoordinator:
                 "plan_timing": {
                     "total_elapsed_ms": total_ms,
                     "source_probe_elapsed_ms": _probe_elapsed_ms,
+                    "source_probe_performed": _source_probe_performed,
                     "pg_plan_elapsed_ms": round(
                         max(0.0, total_ms - _probe_elapsed_ms), 2
                     ),
@@ -7742,6 +7833,7 @@ class DataJobCoordinator:
             plan["plan_timing"] = {
                 "total_elapsed_ms": total_ms,
                 "source_probe_elapsed_ms": _probe_elapsed_ms,
+                "source_probe_performed": _source_probe_performed,
                 "pg_plan_elapsed_ms": round(max(0.0, total_ms - _probe_elapsed_ms), 2),
             }
             plan["selected_modules"] = request["selected_modules"]
@@ -8005,6 +8097,7 @@ class DataJobCoordinator:
         completed["plan_timing"] = {
             "total_elapsed_ms": total_ms,
             "source_probe_elapsed_ms": _probe_elapsed_ms,
+            "source_probe_performed": _source_probe_performed,
             "pg_plan_elapsed_ms": round(max(0.0, total_ms - _probe_elapsed_ms), 2),
         }
         if (

@@ -185,9 +185,18 @@ export function mount(root) {
           : "—");
 
       const planTiming = plan.plan_timing || null;
-      const timingText = planTiming
-        ? `本地 PG ${Math.round(Number(planTiming.pg_plan_elapsed_ms || 0))}ms ｜ 外部来源探测 ${Math.round(Number(planTiming.source_probe_elapsed_ms || 0))}ms`
-        : "—";
+      let timingText = "—";
+      if (planTiming) {
+        const modeTag = planTiming.plan_cache_hit
+          ? "服务端缓存命中"
+          : "服务端实时检查";
+        const totalMs = Math.round(Number(planTiming.total_elapsed_ms || 0));
+        const pgMs = Math.round(Number(planTiming.pg_plan_elapsed_ms || 0));
+        const probeText = planTiming.source_probe_performed
+          ? `${Math.round(Number(planTiming.source_probe_elapsed_ms || 0))}ms`
+          : "未执行";
+        timingText = `${modeTag} ${totalMs}ms（本地 PG/缓存 ${pgMs}ms ｜ 外部来源探测 ${probeText}，不含浏览器等待）`;
+      }
 
       planBody.appendChild(
         createEvidenceBlock({
