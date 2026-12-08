@@ -184,6 +184,11 @@ export function mount(root) {
           ? `当前早于 18:30 缓冲门槛或非交易日，目标日已自动对齐至最近可用交易日 ${plan.target_session || plan.research_cutoff || "—"}`
           : "—");
 
+      const planTiming = plan.plan_timing || null;
+      const timingText = planTiming
+        ? `本地 PG ${Math.round(Number(planTiming.pg_plan_elapsed_ms || 0))}ms ｜ 外部来源探测 ${Math.round(Number(planTiming.source_probe_elapsed_ms || 0))}ms`
+        : "—";
+
       planBody.appendChild(
         createEvidenceBlock({
           summary: `计划判定：${statusLabel(planKind)}（${executable ? "可执行" : "当前只读或无需执行"}）`,
@@ -199,6 +204,7 @@ export function mount(root) {
                 "—",
             ],
             ["最新日期判定", resolutionText],
+            ["检查耗时拆分", timingText],
             [
               "计划执行单元",
               typeof plan.planned_unit_count === "number"

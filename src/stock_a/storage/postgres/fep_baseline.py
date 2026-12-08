@@ -1984,6 +1984,7 @@ def inspect_fep_baseline_scope_completeness(
     rule_ids: tuple[str, ...],
     horizons: tuple[int, ...],
     lanes: tuple[str, ...] = ("ENTRY", "DAILY_LANDMARK", "REENTRY"),
+    lightweight: bool = False,
 ) -> dict[str, Any]:
     """轻量只读核验指定请求范围的 FEP 统计完整性，不触发任何金融统计重算。
 
@@ -2017,7 +2018,7 @@ def inspect_fep_baseline_scope_completeness(
 
     req_cache = _WATERMARK_REQUEST_CACHE.get()
     fep_cache_key = (
-        "fep_baseline_scope",
+        "fep_baseline_scope_lw" if lightweight else "fep_baseline_scope",
         research_cutoff,
         selected_sessions,
         rule_ids,
@@ -2043,6 +2044,23 @@ def inspect_fep_baseline_scope_completeness(
             if req_cache is not None:
                 req_cache[fep_cache_key] = _fep_copy.deepcopy(copied_mem)
             return copied_mem
+
+    if lightweight:
+        result_payload = _inspect_fep_baseline_scope_lightweight(
+            config,
+            research_cutoff=research_cutoff,
+            selected_sessions=selected_sessions,
+            rule_ids=rule_ids,
+            horizons=horizons,
+            lanes=lanes,
+        )
+        with _FEP_SCOPE_MEM_CACHE_LOCK:
+            if len(_FEP_SCOPE_MEM_CACHE) >= 8:
+                _FEP_SCOPE_MEM_CACHE.clear()
+            _FEP_SCOPE_MEM_CACHE[mem_cache_key] = _fep_copy.deepcopy(result_payload)
+        if req_cache is not None:
+            req_cache[fep_cache_key] = _fep_copy.deepcopy(result_payload)
+        return result_payload
 
     _, _, _, cal_sessions = _load_calendar(research_cutoff)
     cal_idx_map = {s: idx for idx, s in enumerate(cal_sessions)}
@@ -2331,3 +2349,427 @@ def inspect_fep_baseline_scope_completeness(
     if req_cache is not None:
         req_cache[fep_cache_key] = _fep_copy.deepcopy(result_payload)
     return result_payload
+
+
+def _inspect_fep_baseline_scope_lightweight(
+    config: Mapping[str, Any],
+    *,
+    research_cutoff: date,
+    selected_sessions: tuple[date, ...],
+    rule_ids: tuple[str, ...],
+    horizons: tuple[int, ...],
+    lanes: tuple[str, ...],
+) -> dict[str, Any]:
+    """普通计划阶段使用的轻量增量 FEP 完整性检查：
+    1. 轻量读取目标区间 T0 聚合与 EQUAL_DATE 区间汇总，检查缺口、闭合与新到期 NOT_DUE；
+    2. 复用 stock.data_job_progress 核对上游规则(D0)与已到期 Forward 的完成态、捕获ID与更新时间，
+       按实际输入变化判断 FEP 是否需要更新，不再扫描百万级上游明细表。"""
+    _, _, _, cal_sessions = _load_calendar(research_cutoff)
+    cal_idx_map = {s: idx for idx, s in enumerate(cal_sessions)}
+    due_by_day_horizon: dict[tuple[date, int], bool] = {}
+    for day in selected_sessions:
+        idx = cal_idx_map.get(day)
+        for h in horizons:
+            if idx is None or idx + h >= len(cal_sessions):
+                due_by_day_horizon[(day, h)] = False
+            else:
+                ep = cal_sessions[idx + h]
+                due_by_day_horizon[(day, h)] = ep <= research_cutoff
+
+    p_start = selected_sessions[0]
+    p_end = selected_sessions[-1]
+    requested_day_count = len(selected_sessions)
+    sessions_list = list(selected_sessions)
+    rules_list = list(rule_ids)
+    horizons_list = list(horizons)
+    lanes_list = list(lanes)
+    expected_equal_conditions = {
+        ("MATCH_VS_NO_MATCH", "RAW_CLOSE_RETURN", cond)
+        for cond in (
+            "ALL",
+            "B_FIXED_POSITIVE",
+            "B_FIXED_NON_POSITIVE",
+            "B_FIXED_UNKNOWN",
+        )
+    }
+    complete_states = {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+
+    with _transaction(config, write=False, statement_timeout_ms=15000) as (
+        _,
+        cursor,
+        _,
+    ):
+        # 1. 已存 FEP T0 轻量聚合
+        cursor.execute(
+            f"""SELECT target_session, rule_id, horizon, lane,
+                       count(*)::bigint AS row_cnt,
+                       count(*) FILTER (
+                           WHERE status='NOT_DUE' AND COALESCE(member_count, 0) > 0
+                       )::bigint AS not_due_pos_cnt,
+                       min(source_capture_id), max(source_capture_id),
+                       min(rule_version), max(rule_version),
+                       min(profile_revision), max(profile_revision),
+                       min(calendar_revision), max(calendar_revision),
+                       min(source_pool_count), max(source_pool_count)
+                FROM {_TABLE}
+                WHERE summary_scope='T0'
+                  AND target_session=ANY(%s::date[])
+                  AND rule_id=ANY(%s)
+                  AND horizon=ANY(%s)
+                  AND lane=ANY(%s)
+                GROUP BY target_session, rule_id, horizon, lane""",
+            (sessions_list, rules_list, horizons_list, lanes_list),
+        )
+        t0_agg_by_scope: dict[tuple[date, str, int, str], tuple[Any, ...]] = {}
+        t0_total_rows = 0
+        for row in cursor.fetchall():
+            t0_agg_by_scope[(row[0], str(row[1]), int(row[2]), str(row[3]))] = row
+            t0_total_rows += int(row[4] or 0)
+
+        # 2. 已存 EQUAL_DATE 区间汇总（最多 180 行）
+        cursor.execute(
+            f"""SELECT rule_id, horizon, lane, group_code, metric_code,
+                       condition_code, requested_date_count, not_due_date_count
+                FROM {_TABLE}
+                WHERE summary_scope='EQUAL_DATE'
+                  AND source_capture_id IS NULL
+                  AND period_start_session=%s
+                  AND period_end_session=%s
+                  AND rule_id=ANY(%s)
+                  AND horizon=ANY(%s)
+                  AND lane=ANY(%s)""",
+            (p_start, p_end, rules_list, horizons_list, lanes_list),
+        )
+        equal_rows = cursor.fetchall()
+
+        # 3. 单条 SQL 复用 data_job_progress 检查上游规则(D0)、Forward 与 FEP 自身进度及更新时间
+        cursor.execute(
+            """SELECT DISTINCT ON (p.target_session, p.business_table, COALESCE(p.rule_ids, ARRAY[]::text[]))
+                      p.target_session, p.business_table, p.status,
+                      p.expected_rows, p.verified_rows, p.completed_at,
+                      p.source_capture_id, p.rule_ids,
+                      COALESCE(p.updated_at, j.updated_at) AS eff_updated_at,
+                      j.research_cutoff
+               FROM stock.data_job_progress p
+               JOIN stock.data_jobs j ON j.job_id=p.job_id
+               WHERE p.target_session=ANY(%s::date[])
+                 AND p.business_table IN (
+                     'stock.source_rule_evaluations',
+                     'stock.source_research_enrollments',
+                     'stock.source_forward_path_facts',
+                     'stock.source_fep_baseline_facts'
+                 )
+                 AND NOT (
+                     p.status IN ('NOT_STARTED', 'NO_CHANGE')
+                     AND p.completed_at IS NULL
+                     AND p.expected_rows IS NULL
+                 )
+               ORDER BY p.target_session, p.business_table, COALESCE(p.rule_ids, ARRAY[]::text[]),
+                        COALESCE(p.updated_at, j.updated_at) DESC, p.job_id DESC""",
+            (sessions_list,),
+        )
+        prog_rows = cursor.fetchall()
+
+    rule_prog_by_day: dict[date, list[tuple[Any, ...]]] = {}
+    enroll_prog_by_day: dict[date, tuple[Any, ...]] = {}
+    fwd_prog_by_day: dict[date, tuple[Any, ...]] = {}
+    fep_latest_completed_at = None
+    for row in prog_rows:
+        p_day, p_tbl, p_st, p_exp, p_ver, p_comp, p_cap, p_rids, p_upd, p_jcut = row
+        if not isinstance(p_day, date):
+            continue
+        if p_tbl == "stock.source_rule_evaluations":
+            rule_prog_by_day.setdefault(p_day, []).append(row)
+        elif p_tbl == "stock.source_research_enrollments":
+            prev = enroll_prog_by_day.get(p_day)
+            if prev is None or (
+                p_upd is not None and (prev[8] is None or p_upd > prev[8])
+            ):
+                enroll_prog_by_day[p_day] = row
+        elif p_tbl == "stock.source_forward_path_facts":
+            prev = fwd_prog_by_day.get(p_day)
+            if prev is None or (
+                p_upd is not None and (prev[8] is None or p_upd > prev[8])
+            ):
+                fwd_prog_by_day[p_day] = row
+        elif p_tbl == "stock.source_fep_baseline_facts":
+            if (
+                p_st in complete_states
+                and p_comp is not None
+                and p_exp is not None
+                and p_ver is not None
+                and int(p_exp) == int(p_ver)
+            ):
+                if fep_latest_completed_at is None or p_comp > fep_latest_completed_at:
+                    fep_latest_completed_at = p_comp
+
+    missing_upstream_contexts: list[dict[str, str]] = []
+    incomplete_upstream_qfq_pool: list[dict[str, Any]] = []
+    incomplete_upstream_enrollments: list[dict[str, Any]] = []
+    incomplete_upstream_forward: list[dict[str, Any]] = []
+    upstream_cap_by_day: dict[date, int | None] = {}
+    upstream_changed_days: set[date] = set()
+
+    needed_rules_set = set(rule_ids)
+    for day in selected_sessions:
+        r_recs = rule_prog_by_day.get(day, [])
+        covered_rules: set[str] = set()
+        day_caps: set[int] = set()
+        day_rule_ok = True
+        max_up_upd = None
+        for r in r_recs:
+            st_r, exp_r, ver_r, comp_r, cap_r, rids_r, upd_r = (
+                r[2],
+                r[3],
+                r[4],
+                r[5],
+                r[6],
+                r[7],
+                r[8],
+            )
+            r_set = set(rids_r) if rids_r else needed_rules_set
+            if not (r_set & needed_rules_set):
+                continue
+            if (
+                st_r not in complete_states
+                or comp_r is None
+                or exp_r is None
+                or ver_r is None
+                or int(exp_r) != int(ver_r)
+            ):
+                day_rule_ok = False
+                continue
+            covered_rules.update(r_set & needed_rules_set)
+            if cap_r is not None:
+                day_caps.add(int(cap_r))
+            if upd_r is not None and (max_up_upd is None or upd_r > max_up_upd):
+                max_up_upd = upd_r
+
+        if not day_rule_ok or covered_rules != needed_rules_set:
+            for missing_r in sorted(needed_rules_set - covered_rules) or list(rule_ids):
+                missing_upstream_contexts.append(
+                    {"target_session": day.isoformat(), "rule_id": missing_r}
+                )
+        else:
+            upstream_cap_by_day[day] = (
+                next(iter(day_caps)) if len(day_caps) == 1 else None
+            )
+
+        en_rec = enroll_prog_by_day.get(day)
+        if en_rec is None or (
+            en_rec[2] not in complete_states
+            or en_rec[5] is None
+            or en_rec[3] is None
+            or en_rec[4] is None
+            or int(en_rec[3]) != int(en_rec[4])
+        ):
+            incomplete_upstream_enrollments.append(
+                {"target_session": day.isoformat(), "reason": "ENROLLMENT_NOT_COMPLETE"}
+            )
+        elif en_rec[8] is not None and (max_up_upd is None or en_rec[8] > max_up_upd):
+            max_up_upd = en_rec[8]
+
+        day_due_horizons = [
+            h for h in horizons if due_by_day_horizon.get((day, h), False)
+        ]
+        if day_due_horizons:
+            fw_rec = fwd_prog_by_day.get(day)
+            if fw_rec is None or (
+                fw_rec[2] not in complete_states
+                or fw_rec[5] is None
+                or fw_rec[3] is None
+                or fw_rec[4] is None
+                or int(fw_rec[3]) != int(fw_rec[4])
+            ):
+                incomplete_upstream_forward.append(
+                    {
+                        "target_session": day.isoformat(),
+                        "horizons": day_due_horizons,
+                        "reason": "FORWARD_PROGRESS_NOT_COMPLETE",
+                    }
+                )
+            elif fw_rec[8] is not None and (
+                max_up_upd is None or fw_rec[8] > max_up_upd
+            ):
+                max_up_upd = fw_rec[8]
+
+        if (
+            fep_latest_completed_at is not None
+            and max_up_upd is not None
+            and max_up_upd > fep_latest_completed_at
+        ):
+            upstream_changed_days.add(day)
+
+    missing_t0_scopes: list[dict[str, Any]] = []
+    invalid_t0_scopes: list[dict[str, Any]] = []
+    stale_t0_scopes: list[dict[str, Any]] = []
+    for day in selected_sessions:
+        expected_cap = upstream_cap_by_day.get(day)
+        for rule in rule_ids:
+            for h in horizons:
+                is_due = due_by_day_horizon[(day, h)]
+                for ln in lanes:
+                    agg = t0_agg_by_scope.get((day, rule, h, ln))
+                    if agg is None:
+                        missing_t0_scopes.append(
+                            {
+                                "target_session": day.isoformat(),
+                                "rule_id": rule,
+                                "horizon": h,
+                                "lane": ln,
+                            }
+                        )
+                        continue
+                    (
+                        _d,
+                        _r,
+                        _h,
+                        _ln,
+                        row_cnt,
+                        nd_pos,
+                        min_cap,
+                        max_cap,
+                        min_rv,
+                        max_rv,
+                        min_pr,
+                        max_pr,
+                        min_cr,
+                        max_cr,
+                        min_sp,
+                        max_sp,
+                    ) = agg
+                    if (
+                        int(row_cnt or 0) != 13
+                        or min_cap != max_cap
+                        or min_rv != max_rv
+                        or min_pr != max_pr
+                        or min_cr != max_cr
+                        or min_sp != max_sp
+                    ):
+                        invalid_t0_scopes.append(
+                            {
+                                "target_session": day.isoformat(),
+                                "rule_id": rule,
+                                "horizon": h,
+                                "lane": ln,
+                                "reasons": ["T0_AGGREGATE_CLOSURE_MISMATCH"],
+                            }
+                        )
+                        continue
+                    if (
+                        expected_cap is not None and int(min_cap or 0) != expected_cap
+                    ) or day in upstream_changed_days:
+                        stale_t0_scopes.append(
+                            {
+                                "target_session": day.isoformat(),
+                                "rule_id": rule,
+                                "horizon": h,
+                                "lane": ln,
+                                "reason": "UPSTREAM_INPUT_CHANGED",
+                            }
+                        )
+                        continue
+                    if is_due and int(nd_pos or 0) > 0:
+                        stale_t0_scopes.append(
+                            {
+                                "target_session": day.isoformat(),
+                                "rule_id": rule,
+                                "horizon": h,
+                                "lane": ln,
+                                "reason": "HORIZON_NOW_DUE_AT_CUTOFF",
+                            }
+                        )
+
+    eq_by_scope: dict[tuple[str, int, str], list[tuple[Any, ...]]] = {}
+    for row in equal_rows:
+        eq_by_scope.setdefault((str(row[0]), int(row[1]), str(row[2])), []).append(row)
+
+    missing_equal_date_scopes: list[dict[str, Any]] = []
+    for rule in rule_ids:
+        for h in horizons:
+            due_days_for_h = sum(
+                1 for day in selected_sessions if due_by_day_horizon[(day, h)]
+            )
+            expected_not_due_days = requested_day_count - due_days_for_h
+            for ln in lanes:
+                scope_eq = eq_by_scope.get((rule, h, ln), [])
+                eq_keys = [(r[3], r[4], r[5]) for r in scope_eq]
+                if (
+                    len(eq_keys) != len(set(eq_keys))
+                    or set(eq_keys) != expected_equal_conditions
+                    or any(int(r[6] or 0) != requested_day_count for r in scope_eq)
+                ):
+                    missing_equal_date_scopes.append(
+                        {
+                            "rule_id": rule,
+                            "horizon": h,
+                            "lane": ln,
+                            "reason": "EQUAL_DATE_CONDITIONS_OR_RANGE_INCOMPLETE",
+                        }
+                    )
+                    continue
+                all_eq_row = next((r for r in scope_eq if r[5] == "ALL"), None)
+                if (
+                    all_eq_row is not None
+                    and int(all_eq_row[7] or 0) > expected_not_due_days
+                ):
+                    missing_equal_date_scopes.append(
+                        {
+                            "rule_id": rule,
+                            "horizon": h,
+                            "lane": ln,
+                            "reason": "EQUAL_DATE_STALE_NOT_DUE_AT_CUTOFF",
+                        }
+                    )
+
+    reason_codes: list[str] = []
+    if missing_upstream_contexts:
+        reason_codes.append("FEP_UPSTREAM_CONTEXTS_MISSING")
+    if incomplete_upstream_qfq_pool:
+        reason_codes.append("FEP_UPSTREAM_QFQ_POOL_MISMATCH")
+    if incomplete_upstream_enrollments:
+        reason_codes.append("FEP_UPSTREAM_ENROLLMENTS_INCOMPLETE")
+    if incomplete_upstream_forward:
+        reason_codes.append("FEP_UPSTREAM_FORWARD_INCOMPLETE")
+    if missing_t0_scopes:
+        reason_codes.append("FEP_T0_SCOPES_MISSING")
+    if invalid_t0_scopes:
+        reason_codes.append("FEP_T0_SCOPES_INVALID")
+    if stale_t0_scopes:
+        reason_codes.append("FEP_T0_SCOPES_STALE")
+    if missing_equal_date_scopes:
+        reason_codes.append("FEP_EQUAL_DATE_SCOPES_MISSING")
+
+    is_complete = not reason_codes
+    expected_min_row_count = (
+        len(selected_sessions) * len(rule_ids) * len(horizons) * len(lanes) * 13
+        + len(rule_ids) * len(horizons) * len(lanes) * 4
+    )
+    return {
+        "is_complete": is_complete,
+        "status": (
+            "COMPLETE"
+            if is_complete
+            else "UPSTREAM_INCOMPLETE"
+            if (
+                missing_upstream_contexts
+                or incomplete_upstream_qfq_pool
+                or incomplete_upstream_enrollments
+                or incomplete_upstream_forward
+            )
+            else "PARTIAL"
+            if (t0_total_rows > 0 or bool(equal_rows))
+            else "MISSING"
+        ),
+        "reason_codes": reason_codes,
+        "missing_upstream_contexts": missing_upstream_contexts,
+        "incomplete_upstream_qfq_pool": incomplete_upstream_qfq_pool,
+        "incomplete_upstream_enrollments": incomplete_upstream_enrollments,
+        "incomplete_upstream_forward": incomplete_upstream_forward,
+        "missing_t0_scopes": missing_t0_scopes,
+        "invalid_t0_scopes": invalid_t0_scopes,
+        "stale_t0_scopes": stale_t0_scopes,
+        "missing_equal_date_scopes": missing_equal_date_scopes,
+        "existing_row_count": t0_total_rows + len(equal_rows),
+        "expected_min_row_count": expected_min_row_count,
+    }

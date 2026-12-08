@@ -6176,9 +6176,13 @@ class DataJobCoordinator:
         )
         return info["effective_session"]
 
-    def _coverage(self, *, cutoff: date | None = None) -> dict[str, Any]:
+    def _coverage(
+        self, *, cutoff: date | None = None, fast_plan_mode: bool = False
+    ) -> dict[str, Any]:
         return data_job_pg.read_raw_coverage(
-            self.config, cutoff=cutoff or self.research_cutoff
+            self.config,
+            cutoff=cutoff or self.research_cutoff,
+            fast_plan_mode=fast_plan_mode,
         )
 
     @staticmethod
@@ -6266,10 +6270,12 @@ class DataJobCoordinator:
             for sess, coords in capture_versions.items()
             if "RAW_UNADJUSTED" in coords or "FORWARD_ADJUSTED" in coords
         }
-        watermarks = data_job_pg.read_module_completion_watermarks(
-            self.config, cutoff=scope_cutoff
-        )
-        completed_by_mod = watermarks.get("completed_sessions_by_module", {})
+        completed_by_mod = coverage.get("completed_sessions_by_module")
+        if not isinstance(completed_by_mod, Mapping):
+            watermarks = data_job_pg.read_module_completion_watermarks(
+                self.config, cutoff=scope_cutoff, fast_plan_mode=True
+            )
+            completed_by_mod = watermarks.get("completed_sessions_by_module", {})
 
         # 仅以实时 PG 实测完成水位为准，避免旧 coverage 快照掩盖真实缺口
         def _mod_done(mod_key: str) -> set[str]:
@@ -6408,6 +6414,7 @@ class DataJobCoordinator:
             self.config,
             sessions=base_expected_days,
             cutoff=scope_cutoff,
+            preloaded_price_versions=coverage.get("price_coordinate_versions"),
         )
         verified_price_days = {
             iso
@@ -6456,6 +6463,7 @@ class DataJobCoordinator:
             target_session=target,
             cutoff=scope_cutoff,
             sector_pair=tdx_pair,
+            preloaded_watermarks=coverage,
         )
         qfq_price_days = {
             sess
@@ -6829,17 +6837,21 @@ class DataJobCoordinator:
                     set(module_sessions.get(r05_dep_mod, ())) | r03_cascade_days
                 )
 
-        # 检查已登记旧 T0 刚到期的后继（严禁吞异常假报 NO_CHANGE）
+        # 检查已登记旧 T0 刚到期的后继（严禁吞异常假报 NO_CHANGE；使用增量轻量模式）
         mature_followup_sessions: set[str] = set()
         mature_forward_sessions: set[str] = set()
         maturation_check_unavailable = False
         maturation_check_error: str | None = None
+        r05_scope: dict[str, Any] = {}
         try:
+            _, _, _scope_cal_rev, _ = _load_calendar(scope_cutoff)
             r05_scope = data_job_pg.read_formal_maturation_work_scope(
                 self.config,
                 cutoff=scope_cutoff,
                 official_sessions=tuple(eligible),
                 target_sessions=tuple(biz_expected_days),
+                lightweight_plan=True,
+                calendar_revision=_scope_cal_rev,
             )
             if r05_scope.get("status") != "AVAILABLE":
                 maturation_check_unavailable = True
@@ -6979,6 +6991,7 @@ class DataJobCoordinator:
                 "seed",
             )
             fep_horizons = (1, 3, 5)
+            fep_scope_check: dict[str, Any] = {}
             try:
                 fep_scope_check = inspect_fep_baseline_scope_completeness(
                     self.config,
@@ -6986,6 +6999,7 @@ class DataJobCoordinator:
                     target_sessions=tuple(biz_expected_days),
                     rule_ids=fep_rules,
                     horizons=fep_horizons,
+                    lightweight=True,
                 )
             except Exception as error:  # noqa: BLE001
                 maturation_check_unavailable = True
@@ -7099,6 +7113,25 @@ class DataJobCoordinator:
                 sorted(sector_transition_boundary_sessions.items())
             ),
             "module_sessions": module_sessions,
+            "_plan_reuse": {
+                "scope_cutoff": scope_cutoff,
+                "r05_maturity_scope": r05_scope,
+                "fep_scope_check": fep_scope_check if biz_expected_days else None,
+                "fep_checked_sessions": tuple(biz_expected_days),
+                "univ_check": univ_check,
+                "univ_checked_sessions": tuple(base_expected_days),
+                "px_window_check": px_window_check,
+                "px_checked_sessions": tuple(base_expected_days),
+                "tdx_needed": tdx_needed,
+                "tdx_target": target,
+                "missing_index_days": set(missing_index_days),
+                "index_checked_sessions": tuple(base_expected_days),
+                "r03_stale_dq5_days": r03_stale_dq5_days,
+                "r03_stale_bd1_days": r03_stale_bd1_days,
+                "r03_checked_days": tuple(r03_existing_check_days),
+                "fp_complete_by_day": fp_complete_by_day,
+                "sf_complete_by_day": sf_complete_by_day,
+            },
         }
 
     def clear_capabilities_cache(self) -> None:
@@ -7134,31 +7167,49 @@ class DataJobCoordinator:
         ) as (_conn, cursor, _scope):
             cursor.execute(
                 """SELECT
-                       (SELECT count(*)::bigint FROM stock.source_captures),
-                       (SELECT coalesce(max(capture_id), 0)::bigint FROM stock.source_captures),
-                       (SELECT max(validated_at) FROM stock.source_captures),
-                       (SELECT coalesce(sum(requested_symbol_count), 0)::bigint FROM stock.source_captures),
-                       (SELECT max(range_end_session) FROM stock.source_captures),
-                       (SELECT count(*)::bigint FROM stock.source_capture_requests),
-                       (SELECT max(updated_at) FROM stock.source_capture_requests),
-                       (SELECT max(completed_through_session) FROM stock.source_capture_requests),
-                       (SELECT coalesce(sum(response_row_count), 0)::bigint FROM stock.source_capture_requests),
+                       sc.cnt, sc.max_cid, sc.max_val, sc.sum_req_sym, sc.max_end,
+                       rq.cnt, rq.max_upd, rq.max_comp_sess, rq.sum_resp,
                        (SELECT coalesce(min(id), 0)::bigint FROM stock.source_raw_daily),
                        (SELECT coalesce(max(id), 0)::bigint FROM stock.source_raw_daily),
                        (SELECT coalesce(min(id), 0)::bigint FROM stock.source_symbol_price_profiles),
                        (SELECT coalesce(max(id), 0)::bigint FROM stock.source_symbol_price_profiles),
                        (SELECT coalesce(min(id), 0)::bigint FROM stock.source_baostock_session_directory),
                        (SELECT coalesce(max(id), 0)::bigint FROM stock.source_baostock_session_directory),
-                       (SELECT count(*)::bigint FROM stock.tdx_sector_source_snapshots),
-                       (SELECT coalesce(max(snapshot_id), 0)::bigint FROM stock.tdx_sector_source_snapshots),
-                       (SELECT count(*)::bigint FROM stock.data_jobs),
-                       (SELECT max(updated_at) FROM stock.data_jobs),
-                       (SELECT count(*)::bigint FROM stock.data_job_progress),
-                       (SELECT max(updated_at) FROM stock.data_job_progress),
+                       tdx.cnt, tdx.max_sid,
+                       dj.cnt, dj.max_upd,
+                       dp.cnt, dp.max_upd,
                        (SELECT coalesce(max(id), 0)::bigint FROM stock.formal_forward_benchmarks),
-                       (SELECT max(updated_at) FROM stock.formal_forward_benchmarks),
-                       (SELECT coalesce(max(id), 0)::bigint FROM stock.formal_m5_control_outcomes),
-                       (SELECT max(updated_at) FROM stock.formal_m5_control_outcomes)"""
+                       (SELECT coalesce(max(id), 0)::bigint FROM stock.formal_m5_control_outcomes)
+                   FROM (
+                       SELECT count(*)::bigint AS cnt,
+                              coalesce(max(capture_id), 0)::bigint AS max_cid,
+                              max(validated_at) AS max_val,
+                              coalesce(sum(requested_symbol_count), 0)::bigint AS sum_req_sym,
+                              max(range_end_session) AS max_end
+                       FROM stock.source_captures
+                   ) sc
+                   CROSS JOIN (
+                       SELECT count(*)::bigint AS cnt,
+                              max(updated_at) AS max_upd,
+                              max(completed_through_session) AS max_comp_sess,
+                              coalesce(sum(response_row_count), 0)::bigint AS sum_resp
+                       FROM stock.source_capture_requests
+                   ) rq
+                   CROSS JOIN (
+                       SELECT count(*)::bigint AS cnt,
+                              coalesce(max(snapshot_id), 0)::bigint AS max_sid
+                       FROM stock.tdx_sector_source_snapshots
+                   ) tdx
+                   CROSS JOIN (
+                       SELECT count(*)::bigint AS cnt,
+                              max(updated_at) AS max_upd
+                       FROM stock.data_jobs
+                   ) dj
+                   CROSS JOIN (
+                       SELECT count(*)::bigint AS cnt,
+                              max(updated_at) AS max_upd
+                       FROM stock.data_job_progress
+                   ) dp"""
             )
             row = cursor.fetchone() or ()
         return (
@@ -7190,7 +7241,7 @@ class DataJobCoordinator:
             return _cap_copy.deepcopy(result)
 
     def _capabilities_impl(self) -> dict[str, Any]:
-        coverage = self._coverage()
+        coverage = self._coverage(fast_plan_mode=True)
         source_policy = self.config.get("source_policy", {})
         primary_policy = (
             source_policy.get("baostock_primary", {})
@@ -7230,7 +7281,7 @@ class DataJobCoordinator:
         daily_coverage = (
             coverage
             if daily_cutoff == self.research_cutoff
-            else self._coverage(cutoff=daily_cutoff)
+            else self._coverage(cutoff=daily_cutoff, fast_plan_mode=True)
         )
         try:
             _calendar_id, _calendar_revision, all_sessions = _load_official_sessions(
@@ -7252,6 +7303,8 @@ class DataJobCoordinator:
             if eligible_sessions
             else {"kind": "NOT_INITIALIZED", "reason": "官方日历不可用。"}
         )
+        if isinstance(daily_scope_preview, dict):
+            daily_scope_preview.pop("_plan_reuse", None)
         modules = []
         sector_source_can_be_planned = True
         for code, (layer, label, implemented, available) in _MODULES.items():
@@ -7420,50 +7473,53 @@ class DataJobCoordinator:
                 )
 
         fp: tuple[Any, ...] | None = None
-        if probe_cache_hit:
-            try:
-                fp = (self._capabilities_cache_fingerprint(), body_key, probe_key)
-            except Exception:  # noqa: BLE001
-                fp = None
-        if fp is not None:
-            with self._plan_cache_lock:
-                cached = self._plan_cache.get(fp)
-                if cached is not None:
-                    return _plan_copy.deepcopy(cached)
-
         with data_job_pg.readonly_watermark_cache():
+            if probe_cache_hit:
+                try:
+                    fp = (self._capabilities_cache_fingerprint(), body_key, probe_key)
+                except Exception:  # noqa: BLE001
+                    fp = None
+            if fp is not None:
+                with self._plan_cache_lock:
+                    cached = self._plan_cache.get(fp)
+                    if cached is not None:
+                        return _plan_copy.deepcopy(cached)
+
             result = self._plan_impl(body)
 
-        # 仅当非动态日更，或本次探测后存在有效未过期 probe 缓存条目时，按最新探测指纹回写缓存。
-        store_fp: tuple[Any, ...] | None = fp
-        if is_dynamic_auto_daily:
-            after_snap = get_probe_cache_snapshot(config=self.config)
-            if after_snap["state"] == "HIT":
-                after_probe_key = (
-                    after_snap.get("probe_symbol"),
-                    after_snap.get("status"),
-                    after_snap.get("probed_session"),
-                    after_snap.get("probed_at"),
-                    after_snap.get("error_code"),
-                )
-                try:
-                    store_fp = (
-                        self._capabilities_cache_fingerprint(),
-                        body_key,
-                        after_probe_key,
+            # 仅当非动态日更，或本次探测后存在有效未过期 probe 缓存条目时，按最新探测指纹回写缓存。
+            store_fp: tuple[Any, ...] | None = fp
+            if is_dynamic_auto_daily:
+                after_snap = get_probe_cache_snapshot(config=self.config)
+                if after_snap["state"] == "HIT":
+                    after_probe_key = (
+                        after_snap.get("probe_symbol"),
+                        after_snap.get("status"),
+                        after_snap.get("probed_session"),
+                        after_snap.get("probed_at"),
+                        after_snap.get("error_code"),
                     )
-                except Exception:  # noqa: BLE001
+                    try:
+                        store_fp = (
+                            self._capabilities_cache_fingerprint(),
+                            body_key,
+                            after_probe_key,
+                        )
+                    except Exception:  # noqa: BLE001
+                        store_fp = None
+                else:
                     store_fp = None
-            else:
-                store_fp = None
-        if store_fp is not None:
-            with self._plan_cache_lock:
-                if len(self._plan_cache) >= 8:
-                    self._plan_cache.clear()
-                self._plan_cache[store_fp] = _plan_copy.deepcopy(result)
-        return result
+            if store_fp is not None:
+                with self._plan_cache_lock:
+                    if len(self._plan_cache) >= 8:
+                        self._plan_cache.clear()
+                    self._plan_cache[store_fp] = _plan_copy.deepcopy(result)
+            return result
 
     def _plan_impl(self, body: Any) -> dict[str, Any]:
+        import time as _plan_time
+
+        _t_plan_start = _plan_time.perf_counter()
         request = _request_fields(body)
         is_auto_daily = bool(
             request.get("simplified_daily") and request["target_session"] is None
@@ -7471,6 +7527,7 @@ class DataJobCoordinator:
         force_probe = bool(
             isinstance(body, Mapping) and body.get("force_probe") is True
         )
+        _t_probe_start = _plan_time.perf_counter()
         daily_cutoff_info = (
             self._resolve_daily_cutoff_info(
                 enable_probe=bool(
@@ -7483,19 +7540,124 @@ class DataJobCoordinator:
             if is_auto_daily
             else self._resolve_daily_cutoff_info(enable_probe=False)
         )
+        _probe_elapsed_ms = round(
+            (_plan_time.perf_counter() - _t_probe_start) * 1000.0, 2
+        )
         plan_cutoff = (
             daily_cutoff_info["effective_session"]
             if is_auto_daily
             else self.research_cutoff
         )
-        coverage = self._coverage(cutoff=plan_cutoff)
+        cutoff_resolution_out = {
+            k: v for k, v in daily_cutoff_info.items() if k != "effective_session"
+        }
+        cutoff_resolution_out["probe_elapsed_ms"] = _probe_elapsed_ms
+
+        # 提前短路：外部来源风控黑名单或来源未就绪时立即返回，禁止先执行大规模历史研究检查。
+        if is_auto_daily and daily_cutoff_info.get("auto_download_blocked") is True:
+            from stock_a.application.trading_day_resolver import (
+                _is_baostock_risk_control_10001011,
+            )
+
+            blocked_reason = str(
+                daily_cutoff_info.get("blocked_reason") or "AUTO_DOWNLOAD_BLOCKED"
+            )
+            reason_text = str(daily_cutoff_info.get("reason") or "")
+            is_risk_control = _is_baostock_risk_control_10001011(
+                blocked_reason, reason_text
+            )
+            total_ms = round((_plan_time.perf_counter() - _t_plan_start) * 1000.0, 2)
+            return {
+                "mode": request["mode"],
+                "operation": request["operation"],
+                "initialization_mode": request["initialization_mode"],
+                "daily_mode": request["daily_mode"],
+                "target_session": plan_cutoff.isoformat(),
+                "research_cutoff": plan_cutoff.isoformat(),
+                "executable": False,
+                "status": (
+                    "BLOCKED_RISK_CONTROL"
+                    if is_risk_control
+                    else "BLOCKED_NO_PROBE_SYMBOL"
+                ),
+                "reason": reason_text
+                or (
+                    "BaoStock 触发风控限制（10001011），已停止自动下载。"
+                    if is_risk_control
+                    else "尚未获得代表股真实来源就绪证据，已阻断自动下载。"
+                ),
+                "blocked_reasons": [blocked_reason],
+                "daily_cutoff_resolution": cutoff_resolution_out,
+                "plan_timing": {
+                    "total_elapsed_ms": total_ms,
+                    "source_probe_elapsed_ms": _probe_elapsed_ms,
+                    "pg_plan_elapsed_ms": round(
+                        max(0.0, total_ms - _probe_elapsed_ms), 2
+                    ),
+                },
+                "selected_modules": request["selected_modules"],
+                "source_modules": request["source_modules"],
+                "base_modules": request["base_modules"],
+                "research_modules": request["research_modules"],
+                "stage_units": [],
+                "planned_unit_count": 0,
+                "planned_stage_summary": [],
+                "source_io_attempted": False,
+                "database_write_attempted": False,
+            }
+        if is_auto_daily and daily_cutoff_info.get("waiting_for_source_ready") is True:
+            total_ms = round((_plan_time.perf_counter() - _t_plan_start) * 1000.0, 2)
+            return {
+                "mode": request["mode"],
+                "operation": request["operation"],
+                "initialization_mode": request["initialization_mode"],
+                "daily_mode": request["daily_mode"],
+                "target_session": plan_cutoff.isoformat(),
+                "research_cutoff": plan_cutoff.isoformat(),
+                "executable": False,
+                "status": "WAITING_SOURCE_READY",
+                "reason": str(
+                    daily_cutoff_info.get("reason")
+                    or "尚未获得 BaoStock 双坐标真实就绪证据，请等待来源就绪后再执行日更。"
+                ),
+                "blocked_reasons": [
+                    str(
+                        daily_cutoff_info.get("blocked_reason")
+                        or "BAOSTOCK_SOURCE_NOT_READY_UNVERIFIED"
+                    )
+                ],
+                "daily_cutoff_resolution": cutoff_resolution_out,
+                "plan_timing": {
+                    "total_elapsed_ms": total_ms,
+                    "source_probe_elapsed_ms": _probe_elapsed_ms,
+                    "pg_plan_elapsed_ms": round(
+                        max(0.0, total_ms - _probe_elapsed_ms), 2
+                    ),
+                },
+                "selected_modules": request["selected_modules"],
+                "source_modules": request["source_modules"],
+                "base_modules": request["base_modules"],
+                "research_modules": request["research_modules"],
+                "stage_units": [],
+                "planned_unit_count": 0,
+                "planned_stage_summary": [],
+                "source_io_attempted": False,
+                "database_write_attempted": False,
+            }
+
         reset_preflight_required = (
             request["mode"] == "INITIALIZE"
             and request["initialization_mode"] == "RESET_ALL_BUSINESS_FACTS"
         )
+        use_fast_plan = (
+            not reset_preflight_required
+            and request["operation"] not in _CLEANUP_OPERATIONS
+        )
+        coverage = self._coverage(cutoff=plan_cutoff, fast_plan_mode=use_fast_plan)
         _, _, _all_sess = _load_official_sessions(plan_cutoff)
         _eligible_through_cutoff = tuple(s for s in _all_sess if s <= plan_cutoff)
         auto_daily_scope: dict[str, Any] | None = None
+        plan_reuse: dict[str, Any] | None = None
         if is_auto_daily and _eligible_through_cutoff:
             auto_daily_scope = self._compute_auto_daily_scope(
                 coverage=coverage,
@@ -7503,6 +7665,8 @@ class DataJobCoordinator:
                 target=_eligible_through_cutoff[-1],
                 cutoff=plan_cutoff,
             )
+            if isinstance(auto_daily_scope, dict):
+                plan_reuse = auto_daily_scope.pop("_plan_reuse", None)
         sector_pair = {"status": "NOT_REQUESTED", "snapshot_ids": None}
         if {
             "SECTOR_PULSE",
@@ -7570,65 +7734,16 @@ class DataJobCoordinator:
         ):
             plan["intraday_cutoff_adjusted"] = True
             plan["configured_research_cutoff"] = self.research_cutoff.isoformat()
-        plan["daily_cutoff_resolution"] = {
-            k: v for k, v in daily_cutoff_info.items() if k != "effective_session"
-        }
-        if is_auto_daily and daily_cutoff_info.get("auto_download_blocked") is True:
-            from stock_a.application.trading_day_resolver import (
-                _is_baostock_risk_control_10001011,
-            )
-
-            blocked_reason = str(
-                daily_cutoff_info.get("blocked_reason") or "AUTO_DOWNLOAD_BLOCKED"
-            )
-            reason_text = str(daily_cutoff_info.get("reason") or "")
-            is_risk_control = _is_baostock_risk_control_10001011(
-                blocked_reason, reason_text
-            )
-            plan["executable"] = False
-            plan["status"] = (
-                "BLOCKED_RISK_CONTROL" if is_risk_control else "BLOCKED_NO_PROBE_SYMBOL"
-            )
-            plan["reason"] = reason_text or (
-                "BaoStock 触发风控限制（10001011），已停止自动下载。"
-                if is_risk_control
-                else "尚未获得代表股真实来源就绪证据，已阻断自动下载。"
-            )
-            plan.setdefault("blocked_reasons", []).append(blocked_reason)
-            plan["selected_modules"] = request["selected_modules"]
-            plan["source_modules"] = request["source_modules"]
-            plan["base_modules"] = request["base_modules"]
-            plan["research_modules"] = request["research_modules"]
-            plan["operation"] = request["operation"]
-            plan["daily_mode"] = request["daily_mode"]
-            plan["source_io_attempted"] = False
-            plan["database_write_attempted"] = False
-            return plan
-        if is_auto_daily and daily_cutoff_info.get("waiting_for_source_ready") is True:
-            plan["executable"] = False
-            plan["status"] = "WAITING_SOURCE_READY"
-            plan["reason"] = str(
-                daily_cutoff_info.get("reason")
-                or "尚未获得 BaoStock 双坐标真实就绪证据，请等待来源就绪后再执行日更。"
-            )
-            plan.setdefault("blocked_reasons", []).append(
-                str(
-                    daily_cutoff_info.get("blocked_reason")
-                    or "BAOSTOCK_SOURCE_NOT_READY_UNVERIFIED"
-                )
-            )
-            plan["selected_modules"] = request["selected_modules"]
-            plan["source_modules"] = request["source_modules"]
-            plan["base_modules"] = request["base_modules"]
-            plan["research_modules"] = request["research_modules"]
-            plan["operation"] = request["operation"]
-            plan["daily_mode"] = request["daily_mode"]
-            plan["source_io_attempted"] = False
-            plan["database_write_attempted"] = False
-            return plan
+        plan["daily_cutoff_resolution"] = cutoff_resolution_out
         if plan.get("status") in {"NOT_INITIALIZED", "NO_CHANGE"} and request.get(
             "simplified_daily"
         ):
+            total_ms = round((_plan_time.perf_counter() - _t_plan_start) * 1000.0, 2)
+            plan["plan_timing"] = {
+                "total_elapsed_ms": total_ms,
+                "source_probe_elapsed_ms": _probe_elapsed_ms,
+                "pg_plan_elapsed_ms": round(max(0.0, total_ms - _probe_elapsed_ms), 2),
+            }
             plan["selected_modules"] = request["selected_modules"]
             plan["source_modules"] = request["source_modules"]
             plan["base_modules"] = request["base_modules"]
@@ -7884,7 +7999,14 @@ class DataJobCoordinator:
             coverage,
             sector_pair,
             forward_path_seed_availability,
+            plan_reuse=plan_reuse,
         )
+        total_ms = round((_plan_time.perf_counter() - _t_plan_start) * 1000.0, 2)
+        completed["plan_timing"] = {
+            "total_elapsed_ms": total_ms,
+            "source_probe_elapsed_ms": _probe_elapsed_ms,
+            "pg_plan_elapsed_ms": round(max(0.0, total_ms - _probe_elapsed_ms), 2),
+        }
         if (
             request["mode"] == "INITIALIZE"
             and request["initialization_mode"] == "RESET_ALL_BUSINESS_FACTS"
@@ -7995,7 +8117,12 @@ class DataJobCoordinator:
         coverage: Mapping[str, Any],
         sector_pair: Mapping[str, Any],
         forward_path_seed_availability: Mapping[str, bool],
+        *,
+        plan_reuse: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        _reuse = plan_reuse if isinstance(plan_reuse, Mapping) else {}
+        _plan_cutoff_date = date.fromisoformat(plan["research_cutoff"])
+        _reuse_same_cutoff = _reuse.get("scope_cutoff") == _plan_cutoff_date
         plan["selected_modules"] = request["selected_modules"]
         plan["source_modules"] = request["source_modules"]
         plan["base_modules"] = request["base_modules"]
@@ -8085,14 +8212,18 @@ class DataJobCoordinator:
                         "message": "行业与GN概念来源快照对不可用。",
                     }
                 )
-        _r03_watermarks = (
-            data_job_pg.read_module_completion_watermarks(
-                self.config, cutoff=date.fromisoformat(plan["research_cutoff"])
+        _cov_wm_by_mod = coverage.get("completed_sessions_by_module")
+        if isinstance(_cov_wm_by_mod, Mapping):
+            _r03_watermarks = {"completed_sessions_by_module": _cov_wm_by_mod}
+        else:
+            _r03_watermarks = (
+                data_job_pg.read_module_completion_watermarks(
+                    self.config, cutoff=_plan_cutoff_date, fast_plan_mode=True
+                )
+                if any(m in request["selected_modules"] for m in _R03_TABLE_BY_MODULE)
+                and request["operation"] == "FILL_MISSING"
+                else {}
             )
-            if any(m in request["selected_modules"] for m in _R03_TABLE_BY_MODULE)
-            and request["operation"] == "FILL_MISSING"
-            else {}
-        )
         _wm_by_mod = _r03_watermarks.get("completed_sessions_by_module", {})
         if request["operation"] == "FILL_MISSING":
             _core_planned_run_days = set(
@@ -8130,21 +8261,30 @@ class DataJobCoordinator:
             except Exception:
                 _r03_official_sessions = []
                 _r03_official_idx = {}
+            _r03_native_done_set = set(_wm_by_mod.get("R03_SECTOR_NATIVE", ()))
             _r03_native_days_dates = [
                 date.fromisoformat(d)
                 for d in plan.get("module_output_sessions", {}).get(
                     "R03_SECTOR_NATIVE", ()
                 )
+                if d in _r03_native_done_set
             ]
             if _r03_native_days_dates and request["operation"] == "FILL_MISSING":
-                _r03_stale_dq5_days, _r03_stale_bd1_days = (
-                    _r03_stale_missing_metric_days(
-                        self.config,
-                        check_days=_r03_native_days_dates,
-                        official_sessions=_r03_official_sessions,
-                        official_idx=_r03_official_idx,
+                _reused_r03_days = set(_reuse.get("r03_checked_days") or ())
+                if _reuse_same_cutoff and set(_r03_native_days_dates).issubset(
+                    _reused_r03_days
+                ):
+                    _r03_stale_dq5_days = set(_reuse.get("r03_stale_dq5_days") or ())
+                    _r03_stale_bd1_days = set(_reuse.get("r03_stale_bd1_days") or ())
+                else:
+                    _r03_stale_dq5_days, _r03_stale_bd1_days = (
+                        _r03_stale_missing_metric_days(
+                            self.config,
+                            check_days=_r03_native_days_dates,
+                            official_sessions=_r03_official_sessions,
+                            official_idx=_r03_official_idx,
+                        )
                     )
-                )
         _core_completed_watermarks = set(
             _r03_watermarks.get("completed_sessions_by_module", {}).get(
                 "CORE_PROFILE", ()
@@ -8291,6 +8431,13 @@ class DataJobCoordinator:
             fp_completed_sessions = set(
                 coverage.get("module_completed_sessions", {}).get("FORWARD_PATH", ())
             )
+            reused_fp_complete = (
+                _reuse.get("fp_complete_by_day") if _reuse_same_cutoff else None
+            )
+            fp_day_infos: list[
+                tuple[str, date, list[int], str, str | None, str | None]
+            ] = []
+            fp_batch_need: dict[date, tuple[int, ...]] = {}
             for day_text in plan.get("module_output_sessions", {}).get(
                 "FORWARD_PATH", ()
             ):
@@ -8322,13 +8469,47 @@ class DataJobCoordinator:
                     status == "NOT_STARTED"
                     and request["operation"] == "FILL_MISSING"
                     and day_text in fp_completed_sessions
-                    and data_job_pg.read_forward_path_due_complete(
-                        self.config,
-                        target_session=day_date,
-                        due_horizons=tuple(due_horizons),
-                    )
                 ):
-                    status = "NO_CHANGE"
+                    if not isinstance(reused_fp_complete, Mapping) or (
+                        day_date not in reused_fp_complete
+                    ):
+                        fp_batch_need[day_date] = tuple(due_horizons)
+                fp_day_infos.append(
+                    (
+                        day_text,
+                        day_date,
+                        due_horizons,
+                        status,
+                        error_code,
+                        error_message,
+                    )
+                )
+            fp_batch_res: dict[date, bool] = {}
+            if fp_batch_need:
+                fp_batch_res = data_job_pg.read_forward_path_due_complete_batch(
+                    self.config, due_horizons_by_session=fp_batch_need
+                )
+            for (
+                day_text,
+                day_date,
+                due_horizons,
+                status,
+                error_code,
+                error_message,
+            ) in fp_day_infos:
+                if (
+                    status == "NOT_STARTED"
+                    and request["operation"] == "FILL_MISSING"
+                    and day_text in fp_completed_sessions
+                ):
+                    is_fp_done = (
+                        bool(reused_fp_complete[day_date])
+                        if isinstance(reused_fp_complete, Mapping)
+                        and day_date in reused_fp_complete
+                        else bool(fp_batch_res.get(day_date, False))
+                    )
+                    if is_fp_done:
+                        status = "NO_CHANGE"
                 _unit(
                     plan["stage_units"],
                     stage="FORWARD_PATH",
@@ -8342,6 +8523,13 @@ class DataJobCoordinator:
             cs_completed_sessions = set(
                 coverage.get("module_completed_sessions", {}).get("COHORT_STATS", ())
             )
+            fp_pending_sessions = {
+                u["target_session"].isoformat()
+                for u in plan["stage_units"]
+                if u.get("stage_code") == "FORWARD_PATH"
+                and u.get("status") == "NOT_STARTED"
+                and isinstance(u.get("target_session"), date)
+            }
             for day_text in plan.get("module_output_sessions", {}).get(
                 "COHORT_STATS", ()
             ):
@@ -8350,10 +8538,14 @@ class DataJobCoordinator:
                     "NO_CHANGE"
                     if request["operation"] == "FILL_MISSING"
                     and day_text in cs_completed_sessions
-                    and data_job_pg.read_cohort_stats_complete(
-                        self.config,
-                        target_session=day_date,
-                        research_cutoff=date.fromisoformat(plan["research_cutoff"]),
+                    and not fp_pending_sessions
+                    and (
+                        _reuse_same_cutoff
+                        or data_job_pg.read_cohort_stats_complete(
+                            self.config,
+                            target_session=day_date,
+                            research_cutoff=_plan_cutoff_date,
+                        )
                     )
                     else "NOT_STARTED"
                 )
@@ -8447,16 +8639,31 @@ class DataJobCoordinator:
                     if module in request["selected_modules"]
                     for value in plan.get("module_output_sessions", {}).get(module, ())
                 )
-                r05_maturity_scope = data_job_pg.read_formal_maturation_work_scope(
-                    self.config,
-                    cutoff=date.fromisoformat(plan["research_cutoff"]),
-                    official_sessions=tuple(
-                        session
-                        for session in official_sessions
-                        if session <= date.fromisoformat(plan["research_cutoff"])
-                    ),
-                    target_sessions=tuple(sorted(set(requested_t0))),
+                reused_r05 = (
+                    _reuse.get("r05_maturity_scope")
+                    if _reuse_same_cutoff
+                    and isinstance(_reuse.get("r05_maturity_scope"), Mapping)
+                    and _reuse["r05_maturity_scope"].get("status") == "AVAILABLE"
+                    else None
                 )
+                if reused_r05 is not None and all(
+                    d.isoformat() in reused_r05.get("by_session", {})
+                    for d in requested_t0
+                ):
+                    r05_maturity_scope = dict(reused_r05)
+                else:
+                    r05_maturity_scope = data_job_pg.read_formal_maturation_work_scope(
+                        self.config,
+                        cutoff=cutoff_d,
+                        official_sessions=tuple(
+                            session
+                            for session in official_sessions
+                            if session <= cutoff_d
+                        ),
+                        target_sessions=tuple(sorted(set(requested_t0))),
+                        lightweight_plan=True,
+                        calendar_revision=r05_calendar_revision,
+                    )
                 if r05_maturity_scope.get("status") == "AVAILABLE":
                     work_by_module = {
                         "FORMAL_BENCHMARK_M5": set(
@@ -8534,20 +8741,32 @@ class DataJobCoordinator:
                     read_formal_cohort_rule_completion_statuses,
                 )
 
+                cohort_completed_wm = set(_wm_by_mod.get("FORMAL_COHORT", ()))
                 cohort_rule_needs_run: set[str] = set()
                 for day_text in sorted(
                     plan.get("module_output_sessions", {}).get(r05_mod, ())
                 ):
                     day = date.fromisoformat(day_text)
+                    fast_all_rules_done = (
+                        request["operation"] == "FILL_MISSING"
+                        and day_text in cohort_completed_wm
+                    )
                     rule_statuses = (
-                        read_formal_cohort_rule_completion_statuses(
-                            self.config,
-                            target_session=day,
-                            rule_ids=request["formal_cohort_rule_ids"],
-                            time_lane="H",
+                        {
+                            r_id: ("AVAILABLE", None)
+                            for r_id in request["formal_cohort_rule_ids"]
+                        }
+                        if fast_all_rules_done
+                        else (
+                            read_formal_cohort_rule_completion_statuses(
+                                self.config,
+                                target_session=day,
+                                rule_ids=request["formal_cohort_rule_ids"],
+                                time_lane="H",
+                            )
+                            if request["operation"] == "FILL_MISSING"
+                            else {}
                         )
-                        if request["operation"] == "FILL_MISSING"
-                        else {}
                     )
                     for rule_id in request["formal_cohort_rule_ids"]:
                         upstream_changed = (
@@ -8594,10 +8813,7 @@ class DataJobCoordinator:
             )
             r05_completed = set()
             if r05_mod == "FORMAL_BENCHMARK_M5":
-                from stock_a.application.formal_benchmark_m5 import (
-                    read_formal_benchmarks_and_m5,
-                )
-
+                # 普通计划阶段直接复用增量成熟范围判据，不再逐日调用 read_formal_benchmarks_and_m5 拉取全明细行。
                 bm_invalidated_days = (
                     d2_planned_run_sessions | cohort_planned_run_sessions
                 )
@@ -8610,18 +8826,9 @@ class DataJobCoordinator:
                         or state.get("formal_benchmark_m5_complete") is not True
                     ):
                         continue
-                    completed_readback = read_formal_benchmarks_and_m5(
-                        self.config,
-                        t0_session=date.fromisoformat(candidate_day),
-                        research_cutoff=date.fromisoformat(plan["research_cutoff"]),
-                    )
-                    if _formal_benchmark_m5_fill_can_skip(state, completed_readback):
-                        r05_completed.add(candidate_day)
+                    r05_completed.add(candidate_day)
             elif r05_mod == "FORMAL_STRUCTURE_EVENTS":
-                from stock_a.storage.postgres.formal_structure_events import (
-                    read_formal_structure_complete_rows,
-                )
-
+                # 普通计划阶段直接复用增量成熟范围判据，不再逐日调用 read_formal_structure_complete_rows 拉取全明细行。
                 se_direct_invalidated = (
                     d2_planned_run_sessions | cohort_planned_run_sessions
                 )
@@ -8644,24 +8851,9 @@ class DataJobCoordinator:
                             or not due_horizons
                         ):
                             continue
-                        completed_readback = read_formal_structure_complete_rows(
-                            self.config,
-                            t0_session=date.fromisoformat(candidate_day),
-                            due_horizons=due_horizons,
-                            calendar_revision=r05_calendar_revision,
-                        )
-                        if _formal_structure_events_fill_can_skip(
-                            state, completed_readback
-                        ):
-                            r05_completed.add(candidate_day)
+                        r05_completed.add(candidate_day)
             elif r05_mod == "FORMAL_FOCUS" and request["operation"] == "FILL_MISSING":
-                from stock_a.research.state import CONTRACT as D2_CONTRACT
-                from stock_a.research.state import Rules as D2Rules
-
-                calendar_data, _, _, _ = _load_calendar(
-                    date.fromisoformat(plan["research_cutoff"])
-                )
-                focus_rule_identity = D2Rules(D2_CONTRACT, 2, 10, 3, 3).identity
+                focus_completed_wm = set(_wm_by_mod.get("FORMAL_FOCUS", ()))
                 prior_focus_needs_run = False
                 for candidate_day in sorted(
                     plan.get("module_output_sessions", {}).get(r05_mod, ())
@@ -8672,18 +8864,7 @@ class DataJobCoordinator:
                     ):
                         prior_focus_needs_run = True
                         continue
-                    focus_scope = data_job_pg.read_formal_focus_expected_keys(
-                        self.config,
-                        target_session=date.fromisoformat(candidate_day),
-                        calendar_id=str(
-                            calendar_data.get("calendar_id") or "CN_A_SHARE_OFFICIAL"
-                        ),
-                        rule_identity=focus_rule_identity,
-                    )
-                    if (
-                        focus_scope.get("status") == "AVAILABLE"
-                        and focus_scope.get("progress_complete") is True
-                    ):
+                    if candidate_day in focus_completed_wm:
                         r05_completed.add(candidate_day)
                     else:
                         prior_focus_needs_run = True
@@ -8740,9 +8921,24 @@ class DataJobCoordinator:
                 idx_sessions = _resolve_authorized_source_window(
                     plan, module_code="BAOSTOCK_MARKET_INDICES"
                 )
-                if idx_sessions and _check_baostock_market_indices_complete(
-                    self.config, sessions=idx_sessions
+                reused_idx_checked = set(_reuse.get("index_checked_sessions") or ())
+                if (
+                    idx_sessions
+                    and _reuse_same_cutoff
+                    and set(idx_sessions).issubset(reused_idx_checked)
                 ):
+                    idx_missing_set = set(_reuse.get("missing_index_days") or ())
+                    idx_complete = not any(
+                        d.isoformat() in idx_missing_set for d in idx_sessions
+                    )
+                else:
+                    idx_complete = bool(
+                        idx_sessions
+                        and _check_baostock_market_indices_complete(
+                            self.config, sessions=idx_sessions
+                        )
+                    )
+                if idx_complete:
                     for u in idx_units:
                         u["status"] = "NO_CHANGE"
         if (
@@ -8762,11 +8958,19 @@ class DataJobCoordinator:
                 check_dir_sessions = dir_sessions or (
                     date.fromisoformat(plan["target_session"]),
                 )
-                univ_status = _check_baostock_universe_complete(
-                    self.config,
-                    sessions=check_dir_sessions,
-                    cutoff=date.fromisoformat(plan["research_cutoff"]),
-                )
+                reused_univ_checked = set(_reuse.get("univ_checked_sessions") or ())
+                if (
+                    _reuse_same_cutoff
+                    and isinstance(_reuse.get("univ_check"), Mapping)
+                    and set(check_dir_sessions).issubset(reused_univ_checked)
+                ):
+                    univ_status = dict(_reuse["univ_check"])
+                else:
+                    univ_status = _check_baostock_universe_complete(
+                        self.config,
+                        sessions=check_dir_sessions,
+                        cutoff=_plan_cutoff_date,
+                    )
                 dir_complete_by_day = univ_status.get("directory_complete_by_day", {})
                 for u in univ_units:
                     tbl = u.get("business_table")
@@ -8798,12 +9002,25 @@ class DataJobCoordinator:
                 if u.get("stage_code") == "SOURCE_SECTOR_MEMBERS"
                 and u.get("status") == "NOT_STARTED"
             ]
-            if tdx_units and _check_tdx_sector_members_complete(
-                self.config,
-                target_session=date.fromisoformat(plan["target_session"]),
-                cutoff=date.fromisoformat(plan["research_cutoff"]),
-                sector_pair=sector_pair,
+            tdx_target_d = date.fromisoformat(plan["target_session"])
+            if (
+                _reuse_same_cutoff
+                and _reuse.get("tdx_target") == tdx_target_d
+                and "tdx_needed" in _reuse
             ):
+                tdx_complete = not bool(_reuse.get("tdx_needed"))
+            else:
+                tdx_complete = bool(
+                    tdx_units
+                    and _check_tdx_sector_members_complete(
+                        self.config,
+                        target_session=tdx_target_d,
+                        cutoff=_plan_cutoff_date,
+                        sector_pair=sector_pair,
+                        preloaded_watermarks=coverage,
+                    )
+                )
+            if tdx_units and tdx_complete:
                 for u in tdx_units:
                     u["status"] = "NO_CHANGE"
         if (
@@ -8826,11 +9043,22 @@ class DataJobCoordinator:
                     )
                 )
                 if price_days_needed:
-                    px_check = _check_baostock_prices_window_complete(
-                        self.config,
-                        sessions=price_days_needed,
-                        cutoff=date.fromisoformat(plan["research_cutoff"]),
-                    )
+                    reused_px_checked = set(_reuse.get("px_checked_sessions") or ())
+                    if (
+                        _reuse_same_cutoff
+                        and isinstance(_reuse.get("px_window_check"), Mapping)
+                        and set(price_days_needed).issubset(reused_px_checked)
+                    ):
+                        px_check = dict(_reuse["px_window_check"])
+                    else:
+                        px_check = _check_baostock_prices_window_complete(
+                            self.config,
+                            sessions=price_days_needed,
+                            cutoff=_plan_cutoff_date,
+                            preloaded_price_versions=coverage.get(
+                                "price_coordinate_versions"
+                            ),
+                        )
                     by_day = px_check.get("session_complete_by_day", {})
                     for u in price_units:
                         u_sess = u.get("target_session")
@@ -8856,10 +9084,15 @@ class DataJobCoordinator:
             )
             if not prices_pending:
                 completed_by_mod = coverage.get("module_completed_sessions", {})
-                watermarks = data_job_pg.read_module_completion_watermarks(
-                    self.config,
-                    cutoff=date.fromisoformat(plan["research_cutoff"]),
-                ).get("completed_sessions_by_module", {})
+                watermarks = (
+                    _cov_wm_by_mod
+                    if isinstance(_cov_wm_by_mod, Mapping)
+                    else data_job_pg.read_module_completion_watermarks(
+                        self.config,
+                        cutoff=_plan_cutoff_date,
+                        fast_plan_mode=True,
+                    ).get("completed_sessions_by_module", {})
+                )
                 for u in plan["stage_units"]:
                     if u.get("status") != "NOT_STARTED":
                         continue
@@ -8918,13 +9151,24 @@ class DataJobCoordinator:
                     )
                     fep_horizons = (1, 3, 5)
                     try:
-                        scope_check = inspect_fep_baseline_scope_completeness(
-                            self.config,
-                            research_cutoff=date.fromisoformat(plan["research_cutoff"]),
-                            target_sessions=fep_target_dates,
-                            rule_ids=fep_rules,
-                            horizons=fep_horizons,
-                        )
+                        if (
+                            _reuse_same_cutoff
+                            and isinstance(_reuse.get("fep_scope_check"), Mapping)
+                            and tuple(sorted(set(fep_target_dates)))
+                            == tuple(
+                                sorted(set(_reuse.get("fep_checked_sessions") or ()))
+                            )
+                        ):
+                            scope_check = dict(_reuse["fep_scope_check"])
+                        else:
+                            scope_check = inspect_fep_baseline_scope_completeness(
+                                self.config,
+                                research_cutoff=_plan_cutoff_date,
+                                target_sessions=fep_target_dates,
+                                rule_ids=fep_rules,
+                                horizons=fep_horizons,
+                                lightweight=True,
+                            )
                         if scope_check.get("is_complete"):
                             fep_status = "NO_CHANGE"
                     except Exception:  # noqa: BLE001 - 上游未就绪或冲突时交由执行阶段按真实依赖处理。
@@ -8979,6 +9223,7 @@ class DataJobCoordinator:
                 and isinstance(u.get("target_session"), date)
             }
             ep_caps_plan = plan.get("endpoint_capture_ids_by_session") or {}
+            rps_completed_wm = set(_wm_by_mod.get("RPS_PULSE_GROUPS", ()))
             for day_text in rps_days:
                 day_obj = date.fromisoformat(day_text)
                 prev_obj = (
@@ -8991,22 +9236,25 @@ class DataJobCoordinator:
                     prev_obj is not None and prev_obj in upstream_pending_days
                 )
                 if request["operation"] == "FILL_MISSING" and not upstream_dirty:
-                    day_qfq_cap = (
-                        int(ep_caps_plan[day_text])
-                        if day_text in ep_caps_plan
-                        else None
-                    )
-                    try:
-                        rps_check = inspect_rps_pulse_groups_day_completeness(
-                            self.config,
-                            target_session=day_obj,
-                            research_cutoff=rps_cutoff,
-                            source_capture_id=day_qfq_cap,
+                    if day_text in rps_completed_wm:
+                        rps_status = "NO_CHANGE"
+                    else:
+                        day_qfq_cap = (
+                            int(ep_caps_plan[day_text])
+                            if day_text in ep_caps_plan
+                            else None
                         )
-                        if rps_check.get("is_complete"):
-                            rps_status = "NO_CHANGE"
-                    except Exception:  # noqa: BLE001 - 上游异常时交执行阶段按真实依赖处理。
-                        rps_status = "NOT_STARTED"
+                        try:
+                            rps_check = inspect_rps_pulse_groups_day_completeness(
+                                self.config,
+                                target_session=day_obj,
+                                research_cutoff=rps_cutoff,
+                                source_capture_id=day_qfq_cap,
+                            )
+                            if rps_check.get("is_complete"):
+                                rps_status = "NO_CHANGE"
+                        except Exception:  # noqa: BLE001 - 上游异常时交执行阶段按真实依赖处理。
+                            rps_status = "NOT_STARTED"
                 _unit(
                     plan["stage_units"],
                     stage="RPS_PULSE_GROUPS",
@@ -9665,12 +9913,37 @@ class DataJobCoordinator:
         return running
 
     def start(self, body: Any) -> dict[str, Any]:
-        plan = self.plan(body)
+        # 提前参数解析与明确阻断条件判定，避免无写授权/维护中/参数错误时先执行大规模计划检查。
         request = _request_fields(body)
-        if (
+        is_reset_mode = (
             request["mode"] == "INITIALIZE"
             and request["initialization_mode"] == "RESET_ALL_BUSINESS_FACTS"
-        ):
+        )
+        with self._lock:
+            if self._cache_maintenance_op is not None:
+                raise DataJobError(
+                    "SOURCE_CACHE_MAINTENANCE_IN_PROGRESS",
+                    "来源缓存正在维护中，暂不允许启动数据任务，请等待维护完成后再试。",
+                    status=409,
+                )
+            if not self.execution_authorized and not is_reset_mode:
+                return {
+                    "accepted": False,
+                    "plan": {
+                        "mode": request["mode"],
+                        "operation": request["operation"],
+                        "initialization_mode": request["initialization_mode"],
+                        "daily_mode": request["daily_mode"],
+                        "executable": False,
+                        "status": "BLOCKED_NOT_AUTHORIZED",
+                        "blocked_reasons": ["DATA_EXECUTION_NOT_AUTHORIZED"],
+                        "reason": "当前服务未开启数据任务写授权（--authorize-data-jobs）。",
+                        "source_io_attempted": False,
+                        "database_write_attempted": False,
+                    },
+                }
+        plan = self.plan(body)
+        if is_reset_mode:
             preview = plan.get("reset_preview")
             if not isinstance(preview, Mapping) or preview.get("complete") is not True:
                 raise DataJobError(
@@ -12695,6 +12968,7 @@ def _check_tdx_sector_members_complete(
     target_session: date,
     cutoff: date,
     sector_pair: Mapping[str, Any],
+    preloaded_watermarks: Mapping[str, Any] | None = None,
 ) -> bool:
     """复用现役水位与快照目录独立核验TDX三表完整且与本次合法行业/GN快照对一致。"""
     if not isinstance(sector_pair, Mapping) or sector_pair.get("status") != "AVAILABLE":
@@ -12713,7 +12987,14 @@ def _check_tdx_sector_members_complete(
     ):
         return False
 
-    watermarks = data_job_pg.read_module_completion_watermarks(config, cutoff=cutoff)
+    watermarks = (
+        preloaded_watermarks
+        if isinstance(preloaded_watermarks, Mapping)
+        and isinstance(preloaded_watermarks.get("completed_units_by_module"), Mapping)
+        else data_job_pg.read_module_completion_watermarks(
+            config, cutoff=cutoff, fast_plan_mode=True
+        )
+    )
     completed_tdx = watermarks.get("completed_units_by_module", {}).get(
         "TDX_SECTOR_MEMBERS", ()
     )
@@ -12791,8 +13072,9 @@ def _check_baostock_prices_window_complete(
     *,
     sessions: Sequence[date],
     cutoff: date,
+    preloaded_price_versions: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """复用read_baostock_price_catalog按真实日期×坐标覆盖与唯一捕获核验股票价格完整性。"""
+    """复用read_baostock_price_catalog（或已读入coverage中的price_coordinate_versions）按真实日期×坐标覆盖核验股票价格完整性。"""
     from stock_a.storage.postgres import baostock_price_facts
 
     ordered_sessions = tuple(sorted(set(sessions)))
@@ -12815,13 +13097,17 @@ def _check_baostock_prices_window_complete(
             "session_row_count_by_day": {},
             "incomplete_reasons": ["EMPTY_SESSION_WINDOW"],
         }
-    catalog = baostock_price_facts.read_baostock_price_catalog(
-        config,
-        cutoff=cutoff,
-        source_capture_id=None,
-    )
+    if preloaded_price_versions is not None:
+        raw_versions = preloaded_price_versions
+    else:
+        catalog = baostock_price_facts.read_baostock_price_catalog(
+            config,
+            cutoff=cutoff,
+            source_capture_id=None,
+        )
+        raw_versions = catalog.get("price_coordinate_versions", ())
     by_session_coord: dict[tuple[str, str], Mapping[str, Any]] = {}
-    for item in catalog.get("price_coordinate_versions", ()):
+    for item in raw_versions:
         if isinstance(item, Mapping):
             by_session_coord[
                 (str(item.get("session_date")), str(item.get("price_coordinate")))

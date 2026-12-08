@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import hashlib
@@ -142,6 +143,35 @@ def _connection_parameters() -> dict[str, Any]:
         ) from error
 
 
+_READONLY_REQ_CONN_HOLDER: ContextVar[list[Any] | None] = ContextVar(
+    "_READONLY_REQ_CONN_HOLDER", default=None
+)
+
+
+@contextmanager
+def readonly_request_connection() -> Iterator[None]:
+    """在单次只读请求（如 plan/capabilities）内复用同一条已核验的只读 PG 连接，
+    避免同一请求内重复 20+ 次 TCP 握手与认证；请求退出时立即关闭，不跨请求常驻。"""
+    existing = _READONLY_REQ_CONN_HOLDER.get()
+    if existing is not None:
+        yield
+        return
+    holder: list[Any] = [None, False]  # [conn, validated]
+    token = _READONLY_REQ_CONN_HOLDER.set(holder)
+    try:
+        yield
+    finally:
+        _READONLY_REQ_CONN_HOLDER.reset(token)
+        conn = holder[0]
+        holder[0] = None
+        holder[1] = False
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 @contextmanager
 def _transaction(
     config: Mapping[str, Any], *, write: bool, statement_timeout_ms: int = 10000
@@ -155,6 +185,96 @@ def _transaction(
     ):
         max_seconds = max_timeout_ms // 1000
         raise ValueError(f"PG语句超时必须在1至{max_seconds}秒之间")
+    ro_holder = None if write else _READONLY_REQ_CONN_HOLDER.get()
+    if ro_holder is not None:
+        conn = ro_holder[0]
+        if conn is not None and getattr(conn, "closed", False):
+            ro_holder[0] = None
+            ro_holder[1] = False
+            conn = None
+        try:
+            if conn is None:
+                parameters = _connection_parameters()
+                parameters.update(
+                    connect_timeout=5,
+                    options=(
+                        f"-c search_path=stock,pg_catalog -c statement_timeout={statement_timeout_ms} -c lock_timeout=1000"
+                    ),
+                )
+                conn = psycopg.connect(**parameters)
+                ro_holder[0] = conn
+                ro_holder[1] = False
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                )
+                cursor.execute("SET LOCAL search_path TO stock, pg_catalog")
+                if not ro_holder[1]:
+                    _validate_connection(cursor, conn, config)
+                    ro_holder[1] = True
+                cursor.execute(
+                    "SELECT set_config('statement_timeout', %s, true)",
+                    (str(statement_timeout_ms),),
+                )
+                yield conn, cursor, None
+            conn.commit()
+            return
+        except RawSourcePgError:
+            try:
+                if ro_holder[0] is not None:
+                    ro_holder[0].rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        except psycopg.Error as error:
+            bad = ro_holder[0]
+            ro_holder[0] = None
+            ro_holder[1] = False
+            if bad is not None:
+                try:
+                    bad.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if getattr(error, "preserve_transaction_error", False) is True:
+                raise
+            sqlstate = getattr(error, "sqlstate", None)
+            failure_code = (
+                "PG_TIMEOUT"
+                if sqlstate == "57014"
+                else "PG_READ_PERMISSION_DENIED"
+                if sqlstate == "42501"
+                else "PG_READ_FAILED"
+            )
+            origin = ""
+            frames = traceback.extract_tb(error.__traceback__)
+            if frames:
+                frame = frames[-1]
+                origin = (
+                    f"，位置={Path(frame.filename).name}:{frame.lineno} {frame.name}"
+                )
+            detail = ""
+            if (sqlstate is None and type(error).__name__ == "ProgrammingError") or (
+                sqlstate == "22P02"
+            ):
+                primary = getattr(getattr(error, "diag", None), "message_primary", None)
+                if not isinstance(primary, str) or not primary.strip():
+                    primary = str(error).splitlines()[0] if str(error) else ""
+                if primary:
+                    if sqlstate == "22P02":
+                        primary = re.sub(r'"[^"\r\n]*"', '"<已隐藏值>"', primary)
+                    detail = f"，诊断={primary[:180]}"
+            raise RawSourcePgError(
+                failure_code,
+                "固定stock_a.stock来源Raw事务失败"
+                f"（{type(error).__name__}，SQLSTATE={sqlstate or 'UNKNOWN'}{origin}{detail}）",
+            ) from error
+        except Exception:
+            try:
+                if ro_holder[0] is not None:
+                    ro_holder[0].rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
     parameters = _connection_parameters()
     parameters.update(
         connect_timeout=5,

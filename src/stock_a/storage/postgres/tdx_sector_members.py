@@ -1037,6 +1037,14 @@ ORDER BY s.source_kind""",
 
 def query_tdx_sector_source_snapshot_catalog(config: dict[str, Any]) -> dict[str, Any]:
     """读取PG内全部行业与GN概念快照身份，供用户显式选择。"""
+    import copy as _tdx_copy
+
+    from stock_a.storage.postgres.data_jobs import _WATERMARK_REQUEST_CACHE
+
+    req_cache = _WATERMARK_REQUEST_CACHE.get()
+    cache_key = ("__tdx_snapshot_catalog_pg__",)
+    if req_cache is not None and cache_key in req_cache:
+        return _tdx_copy.deepcopy(req_cache[cache_key])
     try:
         with _transaction(config, write=False) as (_connection, cursor, _scope):
             cursor.execute(
@@ -1119,12 +1127,15 @@ ORDER BY s.source_kind,s.observed_at,s.snapshot_id"""
             "OBSERVED_AT_IS_LOCAL_OBSERVATION_NOT_SOURCE_AVAILABILITY"
         )
 
-    return {
+    result = {
         "status": "AVAILABLE" if snapshots else "NO_MATCH",
         "snapshots": snapshots,
         "database_write": False,
         "ddl_executed": False,
     }
+    if req_cache is not None:
+        req_cache[cache_key] = _tdx_copy.deepcopy(result)
+    return result
 
 
 def query_tdx_sector_symbol_membership(
