@@ -14,7 +14,10 @@ from stock_a.research.limit_up_ladder import (
     evaluate_limit_up_streak_series,
     summarize_market_limit_up_ladder,
 )
-from stock_a.storage.postgres.price_limits import PRICE_LIMIT_CONTRACT_VERSION
+from stock_a.storage.postgres.price_limits import (
+    PRICE_LIMIT_CONTRACT_VERSION,
+    verify_authoritative_raw3_universe_in_cursor,
+)
 from stock_a.storage.postgres.source_raw import _transaction
 
 
@@ -172,19 +175,19 @@ def persist_limit_up_streaks_for_session(
             )
             for rec in records
         }
-        if existing == expected:
-            return {
-                "status": "NO_CHANGE",
-                "target_session": target_session.isoformat(),
-                "row_count": len(records),
-                "contiguous_session_count": len(window_sessions),
-                "calendar_revision": calendar_revision,
-                "contract_version": LIMIT_UP_LADDER_CONTRACT_VERSION,
-            }
-
         target_symbols = sorted(expected)
         if not target_symbols:
             raise ValueError("目标会话未生成任何合法连板记录，拒绝清理或覆盖现有合法行")
+        target_symbol_set = set(target_symbols)
+
+        # F03：同事务复用权威名录与 RAW3 总体核验，并核实当日限价事实集合已完整闭合；
+        # 未闭合时禁止清理旧合法连板行且不得假报 NO_CHANGE / PERSISTED 完成。
+        univ_state = verify_authoritative_raw3_universe_in_cursor(
+            cursor,
+            target_sessions=(target_session,),
+            research_cutoff=research_cutoff,
+        )[target_session]
+        expected_dir_symbols = univ_state["expected_dir_symbols"]
         cursor.execute(
             """SELECT DISTINCT source_symbol
                FROM stock.source_price_limit_day_facts
@@ -192,7 +195,27 @@ def persist_limit_up_streaks_for_session(
             (target_session,),
         )
         stored_pl_symbols = {str(r[0]) for r in cursor.fetchall() if r and r[0]}
-        if stored_pl_symbols and stored_pl_symbols.issubset(set(target_symbols)):
+        pl_universe_complete = (
+            bool(univ_state["raw_universe_complete"])
+            and bool(expected_dir_symbols)
+            and expected_dir_symbols.issubset(stored_pl_symbols)
+            and stored_pl_symbols.issubset(target_symbol_set)
+            and expected_dir_symbols.issubset(target_symbol_set)
+        )
+
+        if existing == expected and pl_universe_complete:
+            return {
+                "status": "NO_CHANGE",
+                "universe_complete": True,
+                "directory_available": bool(univ_state["directory_verified"]),
+                "target_session": target_session.isoformat(),
+                "row_count": len(records),
+                "contiguous_session_count": len(window_sessions),
+                "calendar_revision": calendar_revision,
+                "contract_version": LIMIT_UP_LADDER_CONTRACT_VERSION,
+            }
+
+        if pl_universe_complete:
             cursor.execute(
                 """DELETE FROM stock.source_limit_up_streak_day_facts
                    WHERE target_session = %s AND NOT (source_symbol = ANY(%s::text[]))""",
@@ -237,7 +260,12 @@ def persist_limit_up_streaks_for_session(
         )
 
     return {
-        "status": "PERSISTED",
+        "status": "PERSISTED" if pl_universe_complete else "PARTIAL_PERSISTED",
+        "universe_complete": pl_universe_complete,
+        "directory_available": bool(univ_state["directory_verified"]),
+        "missing_directory_symbols_count": len(
+            expected_dir_symbols - target_symbol_set
+        ),
         "target_session": target_session.isoformat(),
         "row_count": len(records),
         "contiguous_session_count": len(window_sessions),

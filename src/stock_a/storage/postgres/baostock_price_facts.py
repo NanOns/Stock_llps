@@ -4069,6 +4069,12 @@ def read_baostock_price_history_bulk(
     coverage_totals: dict[date, list[int]] = {
         s: [0, 0, 0, 0, 0, 0, 0] for s in target_sessions
     }
+    eligible_symbols_by_session: dict[date, set[str]] = {
+        s: set() for s in target_sessions
+    }
+    completed_symbols_by_session: dict[date, set[str]] = {
+        s: set() for s in target_sessions
+    }
     fetched_rows_by_session: dict[str, int] = {
         s.isoformat(): 0 for s in target_sessions
     }
@@ -4087,89 +4093,48 @@ def read_baostock_price_history_bulk(
                      AND bcap.range_end_session<=%s
                    ORDER BY b.source_symbol, b.source_capture_id DESC
                ), filtered_raw AS MATERIALIZED (
-                   SELECT session_date,
-                          source_symbol,
-                          {coordinate_capture_column} AS raw_capture_id,
-                          price_quality,
-                          qfq_price_quality
+                   SELECT session_date, source_symbol, {coordinate_capture_column} AS raw_capture_id, price_quality, qfq_price_quality
                    FROM stock.source_raw_daily
-                   WHERE source_symbol=ANY(%s::text[])
-                     AND session_date=ANY(%s::date[])
-                     AND session_date<=%s
+                   WHERE source_symbol=ANY(%s::text[]) AND session_date=ANY(%s::date[]) AND session_date<=%s
                ), raw_grid AS MATERIALIZED (
-                   SELECT d.session_date,
-                          req.source_symbol,
-                          req.source_code,
-                          rd.raw_capture_id
+                   SELECT d.session_date, req.source_symbol, req.source_code, rd.raw_capture_id
                    FROM (SELECT unnest(%s::date[]) AS session_date) d
                    CROSS JOIN requested req
-                   LEFT JOIN filtered_raw rd
-                     ON rd.source_symbol=req.source_symbol
-                    AND rd.session_date=d.session_date
+                   LEFT JOIN filtered_raw rd ON rd.source_symbol=req.source_symbol AND rd.session_date=d.session_date
                ), valid_caps AS MATERIALIZED (
-                   SELECT capture_id
-                   FROM stock.source_captures
-                   WHERE provider='BAOSTOCK'
-                     AND range_end_session<=%s
-                     AND price_coordinates @> ARRAY[%s]::text[]
+                   SELECT capture_id FROM stock.source_captures
+                   WHERE provider='BAOSTOCK' AND range_end_session<=%s AND price_coordinates @> ARRAY[%s]::text[]
                ), missing_fallback AS MATERIALIZED (
-                   SELECT rg.session_date,
-                          rg.source_code,
-                          fallback_req.capture_id
+                   SELECT rg.session_date, rg.source_code, fallback_req.capture_id
                    FROM raw_grid rg
-                   LEFT JOIN basic_life bl
-                     ON bl.source_symbol=rg.source_symbol
+                   LEFT JOIN basic_life bl ON bl.source_symbol=rg.source_symbol
                    LEFT JOIN LATERAL (
-                       SELECT req.capture_id
-                       FROM stock.source_capture_requests req
-                       JOIN valid_caps cap
-                         ON cap.capture_id=req.capture_id
-                       WHERE req.source_code=rg.source_code
-                         AND req.adjustment_flag=%s
-                         AND req.range_end_session<=%s
+                       SELECT req.capture_id FROM stock.source_capture_requests req
+                       JOIN valid_caps cap ON cap.capture_id=req.capture_id
+                       WHERE req.source_code=rg.source_code AND req.adjustment_flag=%s AND req.range_end_session<=%s
                          AND (
-                             rg.session_date BETWEEN req.range_start_session
-                                                 AND req.range_end_session
-                             OR (
-                                 bl.ipo_date IS NOT NULL
-                                 AND rg.session_date < bl.ipo_date
-                                 AND rg.session_date < req.eligible_start_session
-                             )
-                             OR (
-                                 bl.out_date IS NOT NULL
-                                 AND rg.session_date >= bl.out_date
-                                 AND rg.session_date > req.eligible_end_session
-                             )
+                             rg.session_date BETWEEN req.range_start_session AND req.range_end_session
+                             OR (bl.ipo_date IS NOT NULL AND rg.session_date < bl.ipo_date AND rg.session_date < req.eligible_start_session)
+                             OR (bl.out_date IS NOT NULL AND rg.session_date >= bl.out_date AND rg.session_date > req.eligible_end_session)
                          )
-                       ORDER BY CASE
-                                    WHEN rg.session_date BETWEEN req.range_start_session
-                                                             AND req.range_end_session
-                                    THEN 0
-                                    ELSE 1
-                                END,
+                       ORDER BY CASE WHEN rg.session_date BETWEEN req.range_start_session AND req.range_end_session THEN 0 ELSE 1 END,
                                 req.capture_id DESC
                        LIMIT 1
                    ) fallback_req ON TRUE
                    WHERE rg.raw_capture_id IS NULL
                ), session_codes AS (
-                   SELECT rg.session_date,
-                          rg.source_code,
+                   SELECT rg.session_date, rg.source_symbol, rg.source_code,
                           coalesce(rg.raw_capture_id, mf.capture_id) AS source_capture_id
                    FROM raw_grid rg
                    LEFT JOIN missing_fallback mf
                      ON rg.raw_capture_id IS NULL
-                    AND mf.session_date=rg.session_date
-                    AND mf.source_code=rg.source_code
+                    AND mf.session_date=rg.session_date AND mf.source_code=rg.source_code
                ), request_codes AS (
-                   SELECT sc.session_date,
-                          sc.source_code,
+                   SELECT sc.session_date, sc.source_symbol, sc.source_code,
                           count(request.capture_id)::bigint AS request_count,
-                          count(DISTINCT request.adjustment_flag)::bigint
-                              AS coordinate_count,
-                          count(DISTINCT request.eligible_start_session)::bigint
-                              AS start_count,
-                          count(DISTINCT request.eligible_end_session)::bigint
-                              AS end_count,
+                          count(DISTINCT request.adjustment_flag)::bigint AS coordinate_count,
+                          count(DISTINCT request.eligible_start_session)::bigint AS start_count,
+                          count(DISTINCT request.eligible_end_session)::bigint AS end_count,
                           bool_and(
                               request.request_status IN ('COMPLETED','NO_DATA')
                               AND (request.request_status='NO_DATA'
@@ -4181,9 +4146,8 @@ def read_baostock_price_history_bulk(
                    LEFT JOIN stock.source_capture_requests request
                      ON request.capture_id=sc.source_capture_id
                     AND request.source_code=sc.source_code
-                    AND request.adjustment_flag=%s
-                    AND request.range_end_session<=%s
-                   GROUP BY sc.session_date, sc.source_code
+                    AND request.adjustment_flag=%s AND request.range_end_session<=%s
+                   GROUP BY sc.session_date, sc.source_symbol, sc.source_code
                ), eligible AS (
                    SELECT r.session_date,
                           count(*) FILTER (
@@ -4200,7 +4164,18 @@ def read_baostock_price_history_bulk(
                           count(*) FILTER (
                               WHERE r.request_count<>1 OR r.coordinate_count<>1
                                 OR r.start_count<>1 OR r.end_count<>1
-                          )::bigint AS unregistered_symbols
+                          )::bigint AS unregistered_symbols,
+                          coalesce(array_agg(r.source_symbol) FILTER (
+                              WHERE r.request_count=1 AND r.coordinate_count=1
+                                AND r.start_count=1 AND r.end_count=1
+                                AND r.session_date BETWEEN r.eligible_start AND r.eligible_end
+                          ), ARRAY[]::text[]) AS eligible_symbol_list,
+                          coalesce(array_agg(r.source_symbol) FILTER (
+                              WHERE r.request_count=1 AND r.coordinate_count=1
+                                AND r.start_count=1 AND r.end_count=1
+                                AND r.session_date BETWEEN r.eligible_start AND r.eligible_end
+                                AND r.complete
+                          ), ARRAY[]::text[]) AS completed_symbol_list
                    FROM request_codes r
                    GROUP BY r.session_date
                ), stored AS (
@@ -4210,15 +4185,14 @@ def read_baostock_price_history_bulk(
                           count(*) FILTER (WHERE price_quality='OBSERVED')::bigint AS raw_observed_rows,
                           count(*) FILTER (WHERE qfq_price_quality IS NOT NULL)::bigint AS qfq_quality_rows,
                           count(*) FILTER (WHERE qfq_price_quality='OBSERVED')::bigint AS qfq_observed_rows
-                   FROM filtered_raw
-                   WHERE raw_capture_id IS NOT NULL
-                   GROUP BY session_date
+                   FROM filtered_raw WHERE raw_capture_id IS NOT NULL GROUP BY session_date
                )
                 SELECT e.session_date,e.expected_symbols,e.completed_requests,
                        e.unregistered_symbols,
                       coalesce(s.row_count,0),coalesce(s.symbol_count,0),
                       coalesce(s.raw_quality_rows,0),coalesce(s.raw_observed_rows,0),
-                      coalesce(s.qfq_quality_rows,0),coalesce(s.qfq_observed_rows,0)
+                      coalesce(s.qfq_quality_rows,0),coalesce(s.qfq_observed_rows,0),
+                      e.eligible_symbol_list,e.completed_symbol_list
                FROM eligible e LEFT JOIN stored s USING (session_date)
                ORDER BY e.session_date"""
     use_slim_qfq = bool(slim_qfq and price_coordinate == QFQ_COORDINATE)
@@ -4299,6 +4273,8 @@ def read_baostock_price_history_bulk(
                     raw_observed,
                     qfq_quality,
                     qfq_observed,
+                    elig_syms,
+                    comp_syms,
                 ) = row
                 quality_count = int(
                     raw_quality if price_coordinate == RAW_COORDINATE else qfq_quality
@@ -4314,6 +4290,10 @@ def read_baostock_price_history_bulk(
                 acc[4] += int(symbol_count)
                 acc[5] += quality_count
                 acc[6] += observed_count
+                if elig_syms:
+                    eligible_symbols_by_session[session].update(elig_syms)
+                if comp_syms:
+                    completed_symbols_by_session[session].update(comp_syms)
                 if not (
                     int(unregistered) == 0
                     and int(expected) == int(completed)
@@ -4446,12 +4426,16 @@ def read_baostock_price_history_bulk(
         )
         if not session_rows_consistent:
             rows_consistent = False
+        expected_syms_sorted = sorted(eligible_symbols_by_session[session])
+        completed_syms_sorted = sorted(completed_symbols_by_session[session])
         complete_rows = (
             unregistered == 0
             and expected == completed
             and row_count == expected
             and symbol_count == row_count
             and quality_count == row_count
+            and len(expected_syms_sorted) == expected
+            and len(completed_syms_sorted) == completed
             and session_rows_consistent
         )
         coverage.append(
@@ -4466,6 +4450,8 @@ def read_baostock_price_history_bulk(
                 "symbol_count": symbol_count,
                 "quality_row_count": quality_count,
                 "observed_value_row_count": observed_count,
+                "expected_symbols": expected_syms_sorted,
+                "completed_symbols": completed_syms_sorted,
                 "coverage_status": "COMPLETE" if complete_rows else "INCOMPLETE",
             }
         )

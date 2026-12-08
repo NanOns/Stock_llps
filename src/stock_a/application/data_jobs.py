@@ -14068,6 +14068,10 @@ def _execute_baostock_source_stage(
         QFQ_COORDINATE,
     )
 
+    from stock_a.application.data_jobs_exdiv import (
+        execute_pending_exdiv_rebase_on_complete_prices,
+    )
+
     selected_sources = set(plan.get("source_modules", ()))
     if "BAOSTOCK_PRICES" not in selected_sources:
         return None
@@ -14087,28 +14091,14 @@ def _execute_baostock_source_stage(
                 config, sessions=raw_needed, cutoff=cutoff
             )
             if raw_needed
-            else {
-                "complete": True,
-                "window_status": "NO_PRICE_SESSION_REQUIRED",
-                "endpoint_capture_ids_by_session_coordinate": {
-                    "RAW_UNADJUSTED": {},
-                    "FORWARD_ADJUSTED": {},
-                },
-                "endpoint_capture_ids_by_session": {},
-                "price_capture_inputs": [],
-                "target_capture_id": None,
-            }
+            else None
         )
-        if not px_check.get("complete"):
+        if px_check is not None and not px_check.get("complete"):
             raise DataJobError(
                 "BAOSTOCK_PRICE_WINDOW_INCOMPLETE",
                 f"BaoStock价格预热或必要会话窗口未完整（{px_check.get('incomplete_reasons', [])[:5]}）；不能判为已完成。",
                 status=409,
             )
-        from stock_a.application.data_jobs_exdiv import (
-            execute_pending_exdiv_rebase_on_complete_prices,
-        )
-
         return execute_pending_exdiv_rebase_on_complete_prices(
             config=config,
             job_id=job_id,
@@ -14118,6 +14108,7 @@ def _execute_baostock_source_stage(
             cutoff=cutoff,
             px_check=px_check,
             progress_callback=progress_callback,
+            begin_callback=begin_callback,
         )
     if (
         not sessions
@@ -14145,10 +14136,6 @@ def _execute_baostock_source_stage(
             cutoff=cutoff,
         )
         if px_check["complete"]:
-            from stock_a.application.data_jobs_exdiv import (
-                execute_pending_exdiv_rebase_on_complete_prices,
-            )
-
             return execute_pending_exdiv_rebase_on_complete_prices(
                 config=config,
                 job_id=job_id,
@@ -14158,6 +14145,7 @@ def _execute_baostock_source_stage(
                 cutoff=cutoff,
                 px_check=px_check,
                 progress_callback=progress_callback,
+                begin_callback=begin_callback,
             )
     source_policy = config.get("source_policy", {})
     primary = (
@@ -15961,7 +15949,7 @@ def _execute_shared_production_chain_impl(
                 if not report.get("universe_complete", True):
                     raise DataJobError(
                         "PRICE_LIMITS_RAW_UNIVERSE_INCOMPLETE",
-                        f"涨跌停限价({day})当日权威RAW3总体未闭合（缺名录={not report.get('directory_available')}，缺RAW股数={report.get('missing_directory_symbols_count', 0)}），已保护旧行未清理，不假报完成。",
+                        f"涨跌停限价({day})权威RAW3总体未闭合（缺名录={not report.get('directory_available')}，缺股数={report.get('missing_directory_symbols_count', 0)}），已保旧行未清理。",
                         status=409,
                     )
                 for unit in day_units:
@@ -16043,6 +16031,12 @@ def _execute_shared_production_chain_impl(
                     research_cutoff=cutoff,
                     source_capture_id=day_capture_id,
                 )
+                if not report.get("universe_complete", True):
+                    raise DataJobError(
+                        "LIMIT_UP_LADDER_UNIVERSE_INCOMPLETE",
+                        f"连板梯队({day})当日权威限价总体未闭合（缺名录={not report.get('directory_available')}，缺股数={report.get('missing_directory_symbols_count', 0)}），已保护旧行未清理，不假报完成。",
+                        status=409,
+                    )
                 for unit in day_units:
                     actual_rows = data_job_pg.read_business_table_count(
                         config,

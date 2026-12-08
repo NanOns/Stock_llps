@@ -21,7 +21,14 @@ class VerifiedPrefetchedHistoryMap(dict):
     供下游切片投影核验，严禁下游用切片后返回行数自证预期覆盖。
     """
 
-    __slots__ = ("cutoff", "sessions", "symbols", "coverage_by_session")
+    __slots__ = (
+        "cutoff",
+        "sessions",
+        "symbols",
+        "coverage_by_session",
+        "expected_symbols_by_session",
+        "completed_symbols_by_session",
+    )
 
     def __init__(
         self,
@@ -31,6 +38,8 @@ class VerifiedPrefetchedHistoryMap(dict):
         sessions: frozenset[date],
         symbols: frozenset[str],
         coverage_by_session: Mapping[str, Mapping[str, Any]],
+        expected_symbols_by_session: Mapping[str, frozenset[str]] | None = None,
+        completed_symbols_by_session: Mapping[str, frozenset[str]] | None = None,
     ) -> None:
         super().__init__(data)
         self.cutoff = cutoff
@@ -39,6 +48,16 @@ class VerifiedPrefetchedHistoryMap(dict):
         self.coverage_by_session = {
             str(k): dict(v) for k, v in coverage_by_session.items()
         }
+        self.expected_symbols_by_session: dict[str, frozenset[str]] | None = (
+            {str(k): frozenset(v) for k, v in expected_symbols_by_session.items()}
+            if expected_symbols_by_session is not None
+            else None
+        )
+        self.completed_symbols_by_session: dict[str, frozenset[str]] | None = (
+            {str(k): frozenset(v) for k, v in completed_symbols_by_session.items()}
+            if completed_symbols_by_session is not None
+            else None
+        )
 
 
 def is_verified_prefetch_covering(
@@ -64,8 +83,11 @@ def is_verified_prefetch_covering(
     if not req_symbols.issubset(prefetched_histories.symbols):
         return False
     cov_map = prefetched_histories.coverage_by_session
+    exp_sym_map = prefetched_histories.expected_symbols_by_session
+    comp_sym_map = prefetched_histories.completed_symbols_by_session
     for day in req_sessions:
-        cov = cov_map.get(day.isoformat())
+        day_iso = day.isoformat()
+        cov = cov_map.get(day_iso)
         if not isinstance(cov, Mapping):
             return False
         if not bool(cov.get("coverage_complete")):
@@ -74,6 +96,13 @@ def is_verified_prefetch_covering(
         comp_cnt = int(cov.get("completed_request_count", 0))
         if exp_cnt <= 0 or comp_cnt < exp_cnt:
             return False
+        if exp_sym_map is not None and comp_sym_map is not None:
+            day_exp = exp_sym_map.get(day_iso)
+            day_comp = comp_sym_map.get(day_iso)
+            if day_exp is None or day_comp is None:
+                return False
+            if len(day_exp) != exp_cnt or len(day_comp) != comp_cnt:
+                return False
     return True
 
 
@@ -125,6 +154,7 @@ def prefetch_qfq_history_union(
             return None
         return resp["rows_by_symbol"], list(coverage)
 
+    sym_intern = {s: s for s in unique_symbols}
     merged_rows: dict[str, list[dict[str, Any]]] = {}
     coverage_by_session: dict[str, dict[str, Any]] = {
         key: {
@@ -135,6 +165,9 @@ def prefetch_qfq_history_union(
         }
         for key in session_keys
     }
+    expected_syms_acc: dict[str, set[str]] = {key: set() for key in session_keys}
+    completed_syms_acc: dict[str, set[str]] = {key: set() for key in session_keys}
+    has_symbol_level_evidence = True
     try:
         workers = max(1, min(int(max_workers), len(chunks)))
         if workers == 1:
@@ -148,14 +181,33 @@ def prefetch_qfq_history_union(
             chunk_rows, chunk_cov = part
             merged_rows.update(chunk_rows)
             for item in chunk_cov:
-                acc = coverage_by_session[item["session_date"]]
+                day_iso = item["session_date"]
+                acc = coverage_by_session[day_iso]
+                item_exp_cnt = int(item.get("expected_symbol_count", 0))
+                item_comp_cnt = int(item.get("completed_request_count", 0))
                 acc["row_count"] += int(item.get("row_count", 0))
-                acc["expected_row_count"] += int(item.get("expected_symbol_count", 0))
-                acc["completed_request_count"] += int(
-                    item.get("completed_request_count", 0)
-                )
+                acc["expected_row_count"] += item_exp_cnt
+                acc["completed_request_count"] += item_comp_cnt
                 if item.get("coverage_status") != "COMPLETE":
                     acc["coverage_complete"] = False
+                item_exp_syms = item.get("expected_symbols")
+                item_comp_syms = item.get("completed_symbols")
+                if (
+                    isinstance(item_exp_syms, Sequence)
+                    and not isinstance(item_exp_syms, (str, bytes))
+                    and isinstance(item_comp_syms, Sequence)
+                    and not isinstance(item_comp_syms, (str, bytes))
+                    and len(item_exp_syms) == item_exp_cnt
+                    and len(item_comp_syms) == item_comp_cnt
+                ):
+                    expected_syms_acc[day_iso].update(
+                        sym_intern.get(str(s), str(s)) for s in item_exp_syms
+                    )
+                    completed_syms_acc[day_iso].update(
+                        sym_intern.get(str(s), str(s)) for s in item_comp_syms
+                    )
+                else:
+                    has_symbol_level_evidence = False
     except Exception as error:  # noqa: BLE001 - 预读失败时退回原逐日逻辑，不影响正确性
         _LOGGER.warning("%s 多日历史并集预读失败，退回逐日读取: %s", stage_label, error)
         return None
@@ -168,6 +220,16 @@ def prefetch_qfq_history_union(
         sessions=verified_sessions,
         symbols=verified_symbols,
         coverage_by_session=coverage_by_session,
+        expected_symbols_by_session=(
+            {k: frozenset(v) for k, v in expected_syms_acc.items()}
+            if has_symbol_level_evidence
+            else None
+        ),
+        completed_symbols_by_session=(
+            {k: frozenset(v) for k, v in completed_syms_acc.items()}
+            if has_symbol_level_evidence
+            else None
+        ),
     )
     return {
         "rows_by_symbol": verified_map,
@@ -233,8 +295,9 @@ def try_build_prefetched_forward_history(
 ) -> tuple[dict[str, list[Mapping[str, Any]]], dict[str, dict[str, Any]]] | None:
     """若预读历史经独立核验完整覆盖目标证券、前瞻窗口与相同截止日，投影返回切片与真实覆盖元数据。
 
-    C05：严禁拿切片后的返回行数同时充当 expected_row_count 与 completed_request_count 自证覆盖；
-    无法证明独立 bulk 覆盖与 cutoff 一致时返回 None 退回现役严格分页读。
+    C05/F02：严禁拿切片后的返回行数自证预期覆盖，亦不以整池证券数代替真实日期有效分母；
+    必须复用 read_baostock_price_history_bulk 产出的独立日期×证券适用证据按目标子集投影，
+    若仅有整批聚合证据、无法证明目标子集或切片行键集与独立适用集合不一致，安全返回 None 退回现役严格读。
     """
     if research_cutoff is None or not is_verified_prefetch_covering(
         prefetched_histories,
@@ -245,27 +308,49 @@ def try_build_prefetched_forward_history(
     ):
         return None
     assert isinstance(prefetched_histories, VerifiedPrefetchedHistoryMap)
+    exp_sym_map = prefetched_histories.expected_symbols_by_session
+    comp_sym_map = prefetched_histories.completed_symbols_by_session
+    if exp_sym_map is None or comp_sym_map is None:
+        return None
+    target_symbol_set = frozenset(symbols)
     all_rows_by_symbol = slice_prefetched_history_rows(
         prefetched_histories,
         symbols=symbols,
         sessions=max_sessions,
     )
-    unique_target_sym_count = len(set(symbols))
     per_day_counts: dict[str, int] = {day.isoformat(): 0 for day in max_sessions}
-    for sym_rows in all_rows_by_symbol.values():
+    per_day_actual_syms: dict[str, set[str]] = {
+        day.isoformat(): set() for day in max_sessions
+    }
+    for sym, sym_rows in all_rows_by_symbol.items():
         for row in sym_rows:
             day_iso = row["session_date"].isoformat()
             if day_iso in per_day_counts:
                 per_day_counts[day_iso] += 1
-    all_session_versions = {
-        day_iso: {
+                per_day_actual_syms[day_iso].add(sym)
+    all_session_versions: dict[str, dict[str, Any]] = {}
+    for day in max_sessions:
+        day_iso = day.isoformat()
+        day_exp_all = exp_sym_map.get(day_iso)
+        day_comp_all = comp_sym_map.get(day_iso)
+        if day_exp_all is None or day_comp_all is None:
+            return None
+        projected_exp = day_exp_all & target_symbol_set
+        projected_comp = day_comp_all & target_symbol_set
+        actual_syms = per_day_actual_syms[day_iso]
+        cnt = per_day_counts[day_iso]
+        if (
+            projected_comp != projected_exp
+            or actual_syms != projected_exp
+            or cnt != len(projected_exp)
+        ):
+            return None
+        all_session_versions[day_iso] = {
             "status": "CLOSED",
             "row_count": cnt,
-            "expected_row_count": unique_target_sym_count,
-            "completed_request_count": unique_target_sym_count,
+            "expected_row_count": len(projected_exp),
+            "completed_request_count": len(projected_comp),
         }
-        for day_iso, cnt in per_day_counts.items()
-    }
     return all_rows_by_symbol, all_session_versions
 
 

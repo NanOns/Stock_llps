@@ -6024,15 +6024,17 @@ def apply_r03_upstream_cascade_invalidation(
     error_code: str = "DERIVED_RESULT_CLEARED",
     error_message: str = "对应派生结果或其依赖的上游横截面/Profile/前态已清理；需按依赖重新生成。",
     preserve_frozen_t0_before: date | None = None,
+    preserve_frozen_evidence_before: date | None = None,
     return_sessions_by_table: bool = False,
 ) -> tuple[Any, ...]:
-    """根据 _resolve_r03_upstream_cascade_plan 的结果事务删除受影响 R03 事实并失效对应 data_job_progress。
-
-    当 preserve_frozen_t0_before 指定（例如除权换基）时，SQL 级硬锁保护早于该边界的历史
-    R03 板块日事实、Rotation Episode 与冻结篮子成员，仅清理 >= 边界的受影响状态。
-    """
+    """根据 _resolve_r03_upstream_cascade_plan 的结果事务删除受影响 R03 事实并失效对应 data_job_progress。"""
     preserve_cutoff = (
         preserve_frozen_t0_before if type(preserve_frozen_t0_before) is date else None
+    )
+    frozen_ev_cutoff = (
+        preserve_frozen_evidence_before
+        if type(preserve_frozen_evidence_before) is date
+        else preserve_cutoff
     )
     r03_cascade_counts: dict[str, int] = {}
     r03_cascade_sessions: set[date] = set()
@@ -6107,12 +6109,11 @@ def apply_r03_upstream_cascade_invalidation(
         cursor.execute(
             """DELETE FROM stock.r03_sector_rotation_basket_members bm
                USING stock.r03_sector_rotation_episodes e
-               WHERE bm.episode_id = e.id
-                 AND bm.episode_id = ANY(%s::bigint[])
+               WHERE bm.episode_id = e.id AND bm.episode_id = ANY(%s::bigint[])
                  AND (%s::date IS NULL OR e.t0_session >= %s)
                  AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=bm.episode_id)
                RETURNING e.t0_session""",
-            (ep_ids, preserve_cutoff, preserve_cutoff),
+            (ep_ids, frozen_ev_cutoff, frozen_ev_cutoff),
         )
         bm_del_rows = cursor.fetchall()
         if bm_del_rows:
@@ -6127,19 +6128,17 @@ def apply_r03_upstream_cascade_invalidation(
                WHERE e.parent_episode_id = ANY(%s::bigint[])
                  AND EXISTS (
                      SELECT 1 FROM stock.r03_sector_rotation_episodes pe
-                     WHERE pe.id = e.parent_episode_id
-                       AND (%s::date IS NULL OR pe.t0_session >= %s)
+                     WHERE pe.id = e.parent_episode_id AND (%s::date IS NULL OR pe.t0_session >= %s)
                  )
                  AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=e.parent_episode_id)""",
-            (ep_ids, preserve_cutoff, preserve_cutoff),
+            (ep_ids, frozen_ev_cutoff, frozen_ev_cutoff),
         )
         cursor.execute(
             """DELETE FROM stock.r03_sector_rotation_episodes e
-               WHERE e.id = ANY(%s::bigint[])
-                 AND (%s::date IS NULL OR e.t0_session >= %s)
+               WHERE e.id = ANY(%s::bigint[]) AND (%s::date IS NULL OR e.t0_session >= %s)
                  AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=e.id)
                RETURNING e.t0_session""",
-            (ep_ids, preserve_cutoff, preserve_cutoff),
+            (ep_ids, frozen_ev_cutoff, frozen_ev_cutoff),
         )
         ep_del_rows = cursor.fetchall()
         if ep_del_rows:

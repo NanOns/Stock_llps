@@ -33,6 +33,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         Mapping[str, Sequence[date]] | None
     ) = None,
     non_proportional_symbols: Sequence[str] | None = None,
+    true_non_proportional_symbols: Sequence[str] | None = None,
     non_proportional_changed_sessions: Sequence[date] | None = None,
 ) -> dict[str, Any]:
     """在既有PG写事务cursor内执行Raw/QFQ价格变化后的下游派生事实与任务进度失效。
@@ -145,6 +146,13 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     # 混合批次下，对严格早于 earliest_pure_ev 的单股过滤表仅作用于非纯比例股，保护纯比例股无关历史
     early_non_pure_symbols = (
         sorted(non_pure_sym_set) if is_mixed_rebase_batch else symbol_list
+    )
+    true_non_prop_list = sorted(
+        {
+            str(s).strip().upper()
+            for s in (true_non_proportional_symbols or ())
+            if isinstance(s, str) and s.strip()
+        }
     )
     earliest_pure_ev_opt = min(all_pure_event_days) if all_pure_event_days else None
 
@@ -655,12 +663,22 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         cursor.execute(
             """DELETE FROM stock.source_d1_anchors a
                WHERE a.created_session = ANY(%s::date[])
-                 AND (%s::date IS NULL OR a.created_session >= %s)
+                 AND (
+                     %s::date IS NULL
+                     OR a.created_session >= %s
+                     OR (%s::text[] IS NOT NULL AND a.source_symbol = ANY(%s::text[]))
+                 )
                  AND NOT EXISTS (
                      SELECT 1 FROM stock.source_d1_anchor_day_observations o
                      WHERE o.anchor_id = a.id
                  )""",
-            (d1_list, effective_frozen_evidence, effective_frozen_evidence),
+            (
+                d1_list,
+                effective_frozen_evidence,
+                effective_frozen_evidence,
+                true_non_prop_list or None,
+                true_non_prop_list or None,
+            ),
         )
 
     r04_affected = sorted(set(d0_list) | set(d1_list))
@@ -739,7 +757,15 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         cursor.execute(
             """DELETE FROM stock.d2_episodes e
                WHERE e.birth_session >= %s AND e.birth_session <= %s
-                 AND (%s::date IS NULL OR e.birth_session >= %s)
+                 AND (
+                     %s::date IS NULL
+                     OR e.birth_session >= %s
+                     OR (
+                         %s::text[] IS NOT NULL
+                         AND e.entity_type = 'STOCK'
+                         AND e.entity_id = ANY(%s::text[])
+                     )
+                 )
                  AND NOT EXISTS (
                      SELECT 1 FROM stock.d2_episode_day_states s
                      WHERE s.episode_id = e.episode_id
@@ -749,6 +775,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 r04_max_day,
                 effective_frozen_evidence,
                 effective_frozen_evidence,
+                true_non_prop_list or None,
+                true_non_prop_list or None,
             ),
         )
 
@@ -760,7 +788,11 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                    JOIN stock.source_d0_launch_day_facts d
                      ON (e.d0_fact_id = d.id OR e.adjacent_d0_fact_id = d.id)
                    WHERE d.target_session = ANY(%s::date[])
-                     AND (%s::date IS NULL OR d.target_session >= %s)
+                     AND (
+                         %s::date IS NULL
+                         OR d.target_session >= %s
+                         OR (%s::text[] IS NOT NULL AND d.source_symbol = ANY(%s::text[]))
+                     )
                      AND (
                          d.target_session = ANY(%s::date[])
                          OR %s::text[] IS NULL
@@ -777,6 +809,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 d0_list,
                 effective_frozen_evidence,
                 effective_frozen_evidence,
+                true_non_prop_list or None,
+                true_non_prop_list or None,
                 cs_list,
                 symbol_list or None,
                 symbol_list or None,
@@ -1146,10 +1180,12 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             observation_ids_by_t0.setdefault(t0_session, []).append(int(observation_id))
 
         for t0_session in t0_changed:
-            preserve_birth_only = (
+            in_frozen_window = (
                 effective_frozen_evidence is not None
                 and t0_session < effective_frozen_evidence
             )
+            preserve_birth_only = in_frozen_window and not true_non_prop_list
+            partial_preserve_birth = in_frozen_window and bool(true_non_prop_list)
             observation_ids = observation_ids_by_t0.get(t0_session, [])
             if observation_ids:
                 obs_del_tables: list[tuple[str, str]] = [
@@ -1166,7 +1202,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         "DELETE FROM stock.formal_forward_target_outcomes WHERE observation_id=ANY(%s::bigint[])",
                     ),
                 ]
-                if not preserve_birth_only:
+                if not preserve_birth_only and not partial_preserve_birth:
                     obs_del_tables.insert(
                         2,
                         (
@@ -1178,6 +1214,26 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     cursor.execute(query, (observation_ids,))
                     _mark(
                         table,
+                        [t0_session],
+                        cursor.rowcount,
+                        actual_deleted_days=[t0_session] if cursor.rowcount else [],
+                    )
+                if partial_preserve_birth:
+                    # F04：混合批次下仅删除自身为真实修订股或对照组含真实修订股的 M5 冻结对照，
+                    # 保护无关股与严格纯比例股的 T0 冻结匹配对照与固定权重。
+                    cursor.execute(
+                        """DELETE FROM stock.formal_m5_matched_controls mc
+                           USING stock.formal_research_observations o
+                           WHERE mc.observation_id = o.id
+                             AND mc.observation_id = ANY(%s::bigint[])
+                             AND (
+                                 o.source_symbol = ANY(%s::text[])
+                                 OR mc.control_symbol = ANY(%s::text[])
+                             )""",
+                        (observation_ids, true_non_prop_list, true_non_prop_list),
+                    )
+                    _mark(
+                        "stock.formal_m5_matched_controls",
                         [t0_session],
                         cursor.rowcount,
                         actual_deleted_days=[t0_session] if cursor.rowcount else [],
@@ -1229,7 +1285,26 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         deleted_cnt,
                         actual_deleted_days=[prior_t0] if deleted_cnt else [],
                     )
-            if not preserve_birth_only:
+            if partial_preserve_birth:
+                # F04：混合批次下仅删除真实非比例修订股的 T0 原观察，保护无关股/严格股真实 T0 身份
+                cursor.execute(
+                    """DELETE FROM stock.formal_research_observations
+                       WHERE t0_session=%s
+                         AND (
+                             source_symbol = ANY(%s::text[])
+                             OR (entity_type = 'STOCK' AND entity_id = ANY(%s::text[]))
+                         )
+                       RETURNING t0_session""",
+                    (t0_session, true_non_prop_list, true_non_prop_list),
+                )
+                cursor.fetchall()
+                _mark(
+                    "stock.formal_research_observations",
+                    [t0_session],
+                    cursor.rowcount,
+                    actual_deleted_days=[t0_session] if cursor.rowcount else [],
+                )
+            elif not preserve_birth_only:
                 cursor.execute(
                     """DELETE FROM stock.formal_research_observations
                        WHERE t0_session=%s RETURNING t0_session""",
@@ -1253,7 +1328,22 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 cursor.rowcount,
                 actual_deleted_days=[t0_session] if cursor.rowcount else [],
             )
-            if not preserve_birth_only:
+            if partial_preserve_birth:
+                # F04：保护早于事件日的共享基准 T0 冻结篮子成员与固定权重；仅清理真实修订股自身 SELF_BASKET
+                cursor.execute(
+                    """DELETE FROM stock.formal_forward_benchmark_members
+                       WHERE t0_session=%s
+                         AND benchmark_kind='SELF_BASKET'
+                         AND source_symbol=ANY(%s::text[])""",
+                    (t0_session, true_non_prop_list),
+                )
+                _mark(
+                    "stock.formal_forward_benchmark_members",
+                    [t0_session],
+                    cursor.rowcount,
+                    actual_deleted_days=[t0_session] if cursor.rowcount else [],
+                )
+            elif not preserve_birth_only:
                 cursor.execute(
                     """DELETE FROM stock.formal_forward_benchmark_members
                        WHERE t0_session=%s""",
@@ -1727,6 +1817,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     error_code="UPSTREAM_SOURCE_CHANGED",
                     error_message="上游Raw/QFQ价格或捕获发生业务变化，R03后继需重算。",
                     preserve_frozen_t0_before=effective_business_preserve,
+                    preserve_frozen_evidence_before=effective_frozen_evidence,
                     return_sessions_by_table=True,
                 )
             )

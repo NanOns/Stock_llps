@@ -171,6 +171,7 @@ def _empty_backfill_result(
         "extra_response_dates_by_symbol": {},
         "in_tx_invalidation_report": None,
         "updated_rows": 0,
+        "updated_rows_by_session": {},
         "readback_verified": False,
     }
     if history_start is not None:
@@ -1161,6 +1162,11 @@ def backfill_ex_dividend_qfq_history(
         data_job_pg.clear_watermark_caches()
         pg_price_profiles.clear_profile_snapshots_cache()
 
+    updated_rows_by_session: dict[str, int] = {}
+    for _sym, sdate in expected_keys_written:
+        d_iso = sdate.isoformat()
+        updated_rows_by_session[d_iso] = updated_rows_by_session.get(d_iso, 0) + 1
+
     return {
         "status": "PARTIAL_BACKFILLED" if failed_symbols else "BACKFILLED",
         "target_session": target_session.isoformat(),
@@ -1204,5 +1210,6 @@ def backfill_ex_dividend_qfq_history(
         "failed_symbols": failed_symbols,
         "per_symbol_rows": per_symbol_counts,
         "updated_rows": updated_rows,
+        "updated_rows_by_session": updated_rows_by_session,
         "readback_verified": True,
     }

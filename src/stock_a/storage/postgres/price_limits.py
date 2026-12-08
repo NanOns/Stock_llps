@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -50,6 +50,221 @@ def _compute_listing_session_ordinal(
     if end_idx <= start_idx:
         return None
     return end_idx - start_idx
+
+
+_COMPLETE_PROGRESS_STATUSES = ("COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE")
+
+
+def verify_authoritative_raw3_universe_in_cursor(
+    cursor: Any,
+    *,
+    target_sessions: Sequence[date],
+    research_cutoff: date,
+) -> dict[date, dict[str, Any]]:
+    """F03：同游标批量独立核验逐日权威名录闭合与 RAW3 请求覆盖，绝不以 max(capture_id) 或非空自证。
+
+    权威名录闭合口径与 data_jobs.py::_check_baostock_universe_complete 完全一致：
+    1. 当日 source_baostock_session_directory 须恰有唯一合法 BAOSTOCK 捕获（range 覆日且 <= cutoff）；
+    2. 须在 data_job_progress 中具备该捕获的逐日或整窗完成证据（COMPLETED/ALREADY_COMPLETE/NO_CHANGE，
+       completed_at 非空，expected_rows > 0 且 verified_rows == expected_rows == 实际行数）；
+    3. 联合 source_baostock_stock_basic 排除 CONFLICT_QUARANTINED 与已确认上市前/退市后证券，
+       并与 source_raw_daily + source_captures + source_capture_requests(adjustment_flag='3') 核对覆盖。
+    """
+    ordered_dates = sorted({d for d in target_sessions if type(d) is date})
+    result: dict[date, dict[str, Any]] = {
+        d: {
+            "directory_verified": False,
+            "directory_capture_id": None,
+            "expected_dir_symbols": set(),
+            "verified_raw_symbols": set(),
+            "stored_raw_symbols": set(),
+            "raw_universe_complete": False,
+        }
+        for d in ordered_dates
+    }
+    if not ordered_dates:
+        return result
+
+    # 1) 查各日合法 BAOSTOCK 名录捕获与实际行数（单日须唯一捕获）
+    cursor.execute(
+        """SELECT d.session_date, d.source_capture_id, count(*)::bigint
+           FROM stock.source_baostock_session_directory d
+           JOIN stock.source_captures c ON c.capture_id = d.source_capture_id
+           WHERE d.session_date = ANY(%s::date[])
+             AND c.provider = 'BAOSTOCK'
+             AND c.range_start_session <= d.session_date
+             AND c.range_end_session >= d.session_date
+             AND c.range_end_session <= %s
+           GROUP BY d.session_date, d.source_capture_id""",
+        (ordered_dates, research_cutoff),
+    )
+    by_day_caps: dict[date, list[tuple[int, int]]] = {}
+    involved_caps: set[int] = set()
+    for sess_d, cap_id_val, cnt_val in cursor.fetchall():
+        if sess_d is None or cap_id_val is None or int(cnt_val or 0) <= 0:
+            continue
+        cap_int = int(cap_id_val)
+        by_day_caps.setdefault(sess_d, []).append((cap_int, int(cnt_val)))
+        involved_caps.add(cap_int)
+
+    verified_dir_caps_by_day: dict[date, int] = {}
+    if involved_caps:
+        cursor.execute(
+            """SELECT DISTINCT ON (p.target_session, p.source_capture_id)
+                      p.target_session, p.status, p.completed_at,
+                      p.expected_rows, p.verified_rows, p.source_capture_id
+               FROM stock.data_job_progress p
+               JOIN stock.data_jobs j ON j.job_id = p.job_id
+               WHERE p.stage_code = 'SOURCE_BAOSTOCK_UNIVERSE'
+                 AND p.business_table = 'stock.source_baostock_session_directory'
+                 AND p.source_capture_id = ANY(%s::bigint[])
+                 AND p.target_session <= %s
+                 AND NOT (
+                     p.status = 'NO_CHANGE'
+                     AND p.completed_at IS NULL
+                     AND p.expected_rows IS NULL
+                 )
+               ORDER BY p.target_session, p.source_capture_id,
+                        COALESCE(p.updated_at, j.updated_at) DESC,
+                        p.job_id DESC""",
+            (sorted(involved_caps), research_cutoff),
+        )
+        valid_per_day_prog: dict[tuple[date, int], int] = {}
+        valid_window_prog_by_cap: dict[int, tuple[date, int]] = {}
+        for (
+            prog_session,
+            prog_status,
+            prog_completed_at,
+            prog_expected,
+            prog_verified,
+            prog_cap_id,
+        ) in cursor.fetchall():
+            if (
+                prog_status in _COMPLETE_PROGRESS_STATUSES
+                and prog_completed_at is not None
+                and prog_expected is not None
+                and int(prog_expected) > 0
+                and prog_verified == prog_expected
+                and prog_cap_id is not None
+            ):
+                cap_int = int(prog_cap_id)
+                exp_int = int(prog_expected)
+                valid_per_day_prog[(prog_session, cap_int)] = exp_int
+                prev = valid_window_prog_by_cap.get(cap_int)
+                if prev is None or prog_session > prev[0]:
+                    valid_window_prog_by_cap[cap_int] = (prog_session, exp_int)
+
+        cap_window_verified_cache: dict[int, bool] = {}
+        for sess_d in ordered_dates:
+            entries = by_day_caps.get(sess_d, ())
+            if len(entries) != 1:
+                continue
+            cap_int, day_actual_cnt = entries[0]
+            day_ok = False
+            day_expected = valid_per_day_prog.get((sess_d, cap_int))
+            if day_expected is not None and day_expected == day_actual_cnt:
+                day_ok = True
+            else:
+                win_info = valid_window_prog_by_cap.get(cap_int)
+                if win_info is not None and win_info[0] >= sess_d:
+                    if cap_int not in cap_window_verified_cache:
+                        prog_session, expected_total = win_info
+                        cursor.execute(
+                            """SELECT count(*)::bigint
+                               FROM stock.source_baostock_session_directory d
+                               JOIN stock.source_captures c
+                                 ON c.capture_id = d.source_capture_id
+                               WHERE d.source_capture_id = %s
+                                 AND d.session_date <= %s
+                                 AND c.provider = 'BAOSTOCK'
+                                 AND c.range_end_session <= %s""",
+                            (cap_int, prog_session, research_cutoff),
+                        )
+                        actual_total = int(cursor.fetchone()[0])
+                        cap_window_verified_cache[cap_int] = (
+                            actual_total == expected_total
+                        )
+                    day_ok = cap_window_verified_cache[cap_int]
+            if day_ok:
+                verified_dir_caps_by_day[sess_d] = cap_int
+                result[sess_d]["directory_verified"] = True
+                result[sess_d]["directory_capture_id"] = cap_int
+
+    # 2) 对已核验名录的日期批量读取日期有效权威成员
+    if verified_dir_caps_by_day:
+        ver_dates = sorted(verified_dir_caps_by_day)
+        ver_caps = [verified_dir_caps_by_day[d] for d in ver_dates]
+        cursor.execute(
+            """WITH verified_days AS (
+                   SELECT session_date, cap_id
+                   FROM unnest(%s::date[], %s::bigint[]) AS v(session_date, cap_id)
+               ),
+               basic_life AS (
+                   SELECT DISTINCT ON (b.source_symbol)
+                          b.source_symbol, b.ipo_date, b.out_date
+                   FROM stock.source_baostock_stock_basic b
+                   JOIN stock.source_captures bc ON bc.capture_id = b.source_capture_id
+                   WHERE bc.range_end_session <= %s
+                     AND b.field_quality <> 'CONFLICT_QUARANTINED'
+                   ORDER BY b.source_symbol, b.source_capture_id DESC
+               )
+               SELECT d.session_date, d.source_symbol
+               FROM stock.source_baostock_session_directory d
+               JOIN verified_days vd
+                 ON vd.session_date = d.session_date
+                AND vd.cap_id = d.source_capture_id
+               LEFT JOIN basic_life bl ON bl.source_symbol = d.source_symbol
+               WHERE d.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD', 'BEIJING_BOARD')
+                 AND (bl.ipo_date IS NULL OR d.session_date >= bl.ipo_date)
+                 AND (bl.out_date IS NULL OR d.session_date < bl.out_date)""",
+            (ver_dates, ver_caps, research_cutoff),
+        )
+        for sess_d, sym in cursor.fetchall():
+            if sess_d in result and sym:
+                result[sess_d]["expected_dir_symbols"].add(str(sym))
+
+    # 3) 批量核验各日 RAW3 事实与 source_captures / source_capture_requests(adjustment_flag='3') 覆盖
+    cursor.execute(
+        """SELECT d.session_date,
+                  d.source_symbol,
+                  (
+                      c.capture_id IS NOT NULL
+                      AND req.capture_id IS NOT NULL
+                  ) AS raw_req_verified
+           FROM stock.source_raw_daily d
+           LEFT JOIN stock.source_captures c
+             ON c.capture_id = d.raw_source_capture_id
+            AND c.provider = 'BAOSTOCK'
+            AND c.range_end_session <= %s
+           LEFT JOIN stock.source_capture_requests req
+             ON req.capture_id = d.raw_source_capture_id
+            AND req.source_code = d.source_code
+            AND req.adjustment_flag = '3'
+            AND req.request_status IN ('COMPLETED', 'NO_DATA')
+            AND (
+                req.request_status = 'NO_DATA'
+                OR req.completed_through_session >= req.range_end_session
+            )
+           WHERE d.session_date = ANY(%s::date[])
+             AND d.raw_source_capture_id IS NOT NULL""",
+        (research_cutoff, ordered_dates),
+    )
+    for sess_d, sym, raw_ok in cursor.fetchall():
+        if sess_d in result and sym:
+            sym_s = str(sym)
+            result[sess_d]["stored_raw_symbols"].add(sym_s)
+            if raw_ok:
+                result[sess_d]["verified_raw_symbols"].add(sym_s)
+
+    for sess_d, entry in result.items():
+        exp_syms = entry["expected_dir_symbols"]
+        ver_raw = entry["verified_raw_symbols"]
+        entry["raw_universe_complete"] = (
+            bool(entry["directory_verified"])
+            and bool(exp_syms)
+            and exp_syms.issubset(ver_raw)
+        )
+    return result
 
 
 def persist_source_price_limits_for_session(
@@ -263,57 +478,26 @@ def persist_source_price_limits_for_session(
             raise ValueError("目标会话未生成任何合法限价记录，拒绝清理或覆盖现有合法行")
         target_symbol_set = set(target_symbols)
 
-        # C04：严禁仅凭 source_raw_daily 现有行数自证总体；同事务核验当日权威逐日名录
-        # （剔除已确认上市前/退市后证券）与 PG 全部 RAW3 键集合，仅在严格闭合时才允许清理残留证券行。
-        cursor.execute(
-            """WITH latest_dir_cap AS (
-                   SELECT max(d.source_capture_id) AS cap_id
-                   FROM stock.source_baostock_session_directory d
-                   JOIN stock.source_captures c ON c.capture_id = d.source_capture_id
-                   WHERE d.session_date = %s
-                     AND c.provider = 'BAOSTOCK'
-                     AND c.range_end_session <= %s
-               ),
-               basic_life AS (
-                   SELECT DISTINCT ON (b.source_symbol)
-                          b.source_symbol, b.ipo_date, b.out_date
-                   FROM stock.source_baostock_stock_basic b
-                   JOIN stock.source_captures bc ON bc.capture_id = b.source_capture_id
-                   WHERE bc.range_end_session <= %s
-                     AND b.field_quality <> 'CONFLICT_QUARANTINED'
-                   ORDER BY b.source_symbol, b.source_capture_id DESC
-               )
-               SELECT d.source_symbol
-               FROM stock.source_baostock_session_directory d
-               JOIN latest_dir_cap lc ON lc.cap_id = d.source_capture_id
-               LEFT JOIN basic_life bl ON bl.source_symbol = d.source_symbol
-               WHERE d.session_date = %s
-                 AND d.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD', 'BEIJING_BOARD')
-                 AND (bl.ipo_date IS NULL OR %s >= bl.ipo_date)
-                 AND (bl.out_date IS NULL OR %s < bl.out_date)""",
-            (
-                target_session,
-                research_cutoff,
-                research_cutoff,
-                target_session,
-                target_session,
-                target_session,
-            ),
-        )
-        expected_dir_symbols = {str(r[0]) for r in cursor.fetchall() if r and r[0]}
-        cursor.execute(
-            """SELECT DISTINCT source_symbol
-               FROM stock.source_raw_daily
-               WHERE session_date = %s
-                 AND raw_source_capture_id IS NOT NULL""",
-            (target_session,),
-        )
-        stored_raw_symbols = {str(r[0]) for r in cursor.fetchall() if r and r[0]}
+        # C04/F03：严禁以 max(capture_id) 或部分名录自证总体；同事务复用权威名录进度闭合
+        # 与 RAW3 请求覆盖核验，仅在完整权威总体已证闭合时才允许清理残留证券行。
+        univ_state = verify_authoritative_raw3_universe_in_cursor(
+            cursor,
+            target_sessions=(target_session,),
+            research_cutoff=research_cutoff,
+        )[target_session]
+        directory_verified = bool(univ_state["directory_verified"])
+        expected_dir_symbols = univ_state["expected_dir_symbols"]
+        verified_raw_symbols = univ_state["verified_raw_symbols"]
+        stored_raw_symbols = univ_state["stored_raw_symbols"]
 
         missing_from_dir = sorted(expected_dir_symbols - target_symbol_set)
         missing_from_raw = sorted(stored_raw_symbols - target_symbol_set)
+        unverified_raw_from_dir = sorted(expected_dir_symbols - verified_raw_symbols)
         universe_complete = (
-            bool(expected_dir_symbols) and not missing_from_dir and not missing_from_raw
+            bool(univ_state["raw_universe_complete"])
+            and not missing_from_dir
+            and not missing_from_raw
+            and not unverified_raw_from_dir
         )
         if universe_complete:
             cursor.execute(
@@ -408,7 +592,8 @@ def persist_source_price_limits_for_session(
         "universe_complete": universe_complete,
         "missing_directory_symbols_count": len(missing_from_dir),
         "missing_raw_symbols_count": len(missing_from_raw),
-        "directory_available": bool(expected_dir_symbols),
+        "unverified_raw_symbols_count": len(unverified_raw_from_dir),
+        "directory_available": directory_verified and bool(expected_dir_symbols),
         "target_session": target_session.isoformat(),
         "source_capture_id": raw_capture_ids[0] if len(raw_capture_ids) == 1 else None,
         "raw_source_capture_ids": raw_capture_ids,
