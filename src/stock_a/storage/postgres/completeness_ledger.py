@@ -2021,7 +2021,13 @@ def calibrate_source_session_completeness(
         target_derived = tuple(derived_modules or ())
         if target_derived:
             from stock_a.application.data_jobs import _load_official_sessions
+            from stock_a.application.pg_price_profiles import (
+                SOURCE_SYMBOL_PROFILE_SCOPE,
+                _PRODUCER_CONTRACT as CORE_PROFILE_PRODUCER_CONTRACT,
+                _PRODUCER_SEMANTICS_VERSION as CORE_PROFILE_PRODUCER_VERSION,
+            )
             from stock_a.research.cross_section import CROSS_SECTION_CONTRACT_VERSION
+            from stock_a.research.entry import _load_calendar
             from stock_a.research.limit_up_ladder import (
                 LIMIT_UP_LADDER_CONTRACT_VERSION,
             )
@@ -2124,6 +2130,33 @@ def calibrate_source_session_completeness(
                 for ep_key, ep_kind, period, offset in _ENDPOINT_SPECS
             }
             profile_denom_pred = _effective_raw_denominator_predicate("r")
+            profile_cal_by_year: dict[int, tuple[str, str] | None] = {}
+
+            def _resolve_profile_calendar_identity(
+                day_v: date,
+            ) -> tuple[str, str] | None:
+                if day_v.year not in profile_cal_by_year:
+                    try:
+                        cal_payload, _cal_meta, cal_rev_chain, _cal_sessions = (
+                            _load_calendar(day_v)
+                        )
+                    except Exception:
+                        profile_cal_by_year[day_v.year] = None
+                    else:
+                        cal_id_val = cal_payload.get("calendar_id")
+                        if (
+                            isinstance(cal_id_val, str)
+                            and cal_id_val.strip()
+                            and isinstance(cal_rev_chain, str)
+                            and cal_rev_chain.strip()
+                        ):
+                            profile_cal_by_year[day_v.year] = (
+                                cal_id_val,
+                                cal_rev_chain,
+                            )
+                        else:
+                            profile_cal_by_year[day_v.year] = None
+                return profile_cal_by_year[day_v.year]
 
             def _unique_bt_meta(bts_seq: Sequence[Mapping[str, Any]], key: str) -> Any:
                 vals = {bt.get(key) for bt in bts_seq if bt.get(key) is not None}
@@ -2151,24 +2184,43 @@ def calibrate_source_session_completeness(
                 if mod_name == "CORE_PROFILE":
                     if day_v not in both_price_complete_days:
                         return False, None, None
+                    day_idx = official_sess_index.get(day_v)
+                    if day_idx is None:
+                        return False, None, None
+                    prof_cal_identity = _resolve_profile_calendar_identity(day_v)
+                    if prof_cal_identity is None:
+                        return False, None, None
+                    expected_cal_id, expected_cal_rev = prof_cal_identity
                     exp_syms = raw_complete_expected[day_v]
                     cursor.execute(
                         f"""WITH exp AS (
-                                SELECT r.id AS source_raw_id, r.source_symbol
+                                SELECT r.id AS source_raw_id,
+                                       r.source_symbol,
+                                       r.qfq_source_capture_id
                                 FROM stock.source_raw_daily r
                                 WHERE r.session_date = %s
                                   AND r.qfq_source_capture_id IS NOT NULL
+                                  AND r.qfq_price_quality IS NOT NULL
                                   AND {profile_denom_pred}
                             ), act AS (
                                 SELECT source_raw_id,
+                                       source_capture_id,
                                        source_symbol,
-                                       history_requested_session_count,
+                                       calculation_scope,
+                                       producer_contract,
+                                       producer_version,
+                                       price_coordinate,
+                                       history_calendar_id,
+                                       history_calendar_revision,
+                                       history_window_start,
                                        history_window_end,
+                                       history_requested_session_count,
                                        target_session
                                 FROM stock.source_symbol_price_profiles
                                 WHERE target_session = %s
                             )
                             SELECT (SELECT count(*)::int FROM exp) AS exp_cnt,
+                                   (SELECT count(DISTINCT source_symbol)::int FROM exp) AS exp_dist,
                                    (SELECT count(*)::int FROM act) AS act_cnt,
                                    (SELECT count(DISTINCT source_symbol)::int FROM act) AS act_dist,
                                    (SELECT count(*)::int FROM exp e
@@ -2176,43 +2228,76 @@ def calibrate_source_session_completeness(
                                         SELECT 1 FROM act a
                                         WHERE a.source_symbol = e.source_symbol
                                           AND a.source_raw_id = e.source_raw_id
+                                          AND a.source_capture_id = e.qfq_source_capture_id
                                     )) AS missing_cnt,
                                    (SELECT count(*)::int FROM act a
                                     WHERE NOT EXISTS (
                                         SELECT 1 FROM exp e
                                         WHERE e.source_symbol = a.source_symbol
                                           AND e.source_raw_id = a.source_raw_id
+                                          AND e.qfq_source_capture_id = a.source_capture_id
                                     )) AS extra_cnt,
+                                   (SELECT COALESCE(bool_and(
+                                       source_capture_id IS NOT NULL
+                                       AND price_coordinate = 'FORWARD_ADJUSTED'
+                                       AND calculation_scope = %s
+                                       AND producer_contract = %s
+                                       AND producer_version = %s
+                                       AND history_calendar_id = %s
+                                       AND history_calendar_revision = %s
+                                       AND history_window_end = target_session
+                                   ), FALSE) FROM act) AS contract_and_cal_ok,
                                    (SELECT count(DISTINCT history_requested_session_count)::int FROM act) AS dist_win,
                                    (SELECT min(history_requested_session_count)::int FROM act) AS min_win,
-                                   (SELECT COALESCE(bool_and(history_window_end = target_session), FALSE) FROM act) AS end_ok""",
-                        (day_v, day_v),
+                                   (SELECT count(DISTINCT history_window_start)::int FROM act) AS dist_start,
+                                   (SELECT min(history_window_start) FROM act) AS min_start""",
+                        (
+                            day_v,
+                            day_v,
+                            SOURCE_SYMBOL_PROFILE_SCOPE,
+                            CORE_PROFILE_PRODUCER_CONTRACT,
+                            CORE_PROFILE_PRODUCER_VERSION,
+                            expected_cal_id,
+                            expected_cal_rev,
+                        ),
                     )
                     (
                         exp_cnt,
+                        exp_dist,
                         act_cnt,
                         act_dist,
                         missing_cnt,
                         extra_cnt,
+                        contract_and_cal_ok,
                         dist_win,
                         min_win,
-                        end_ok,
+                        dist_start,
+                        min_start,
                     ) = cursor.fetchone()
                     prof_bt = bt_by_name["stock.source_symbol_price_profiles"]
                     bt_prof_win = prof_bt.get("profile_history_session_count")
-                    win_matches_bt = bt_prof_win is None or int(bt_prof_win) == int(
-                        min_win or 0
+                    req_win = int(min_win or 0)
+                    win_matches_bt = bt_prof_win is None or int(bt_prof_win) == req_win
+                    win_start_idx = day_idx - req_win + 1
+                    expected_win_start = (
+                        official_sessions[win_start_idx]
+                        if req_win > 0 and win_start_idx >= 0
+                        else None
                     )
                     if (
                         int(exp_cnt or 0) == exp_syms
+                        and int(exp_dist or 0) == exp_syms
                         and int(act_cnt or 0) == exp_syms
                         and int(act_dist or 0) == exp_syms
                         and int(missing_cnt or 0) == 0
                         and int(extra_cnt or 0) == 0
+                        and bool(contract_and_cal_ok)
                         and int(dist_win or 0) == 1
-                        and int(min_win or 0) > 0
+                        and req_win > 0
                         and win_matches_bt
-                        and bool(end_ok)
+                        and expected_win_start is not None
+                        and int(dist_start or 0) == 1
+                        and min_start == expected_win_start
                         and int(prof_bt["verified_rows"]) == exp_syms
                     ):
                         return True, exp_syms, exp_syms

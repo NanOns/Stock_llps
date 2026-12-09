@@ -17216,7 +17216,11 @@ def mark_progress_verified(
                        )
                        THEN CASE
                            WHEN %s::date[] IS NULL
-                           THEN COALESCE(followup_target_sessions, ARRAY[]::date[])
+                           THEN CASE
+                               WHEN %s IN ('COMPLETED', 'NO_CHANGE')
+                               THEN COALESCE(followup_target_sessions, ARRAY[]::date[])
+                               ELSE followup_target_sessions
+                           END
                            WHEN followup_target_sessions IS NULL
                            THEN %s::date[]
                            ELSE (
@@ -17250,6 +17254,7 @@ def mark_progress_verified(
                 concept_snapshot_id,
                 list(rule_ids) if rule_ids is not None else None,
                 followup_arr,
+                status,
                 followup_arr,
                 followup_arr,
                 followup_arr,

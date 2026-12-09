@@ -117,15 +117,22 @@ def _record_job_deleted_sessions_in_cursor(
     current_job_id: UUID | None,
     cumulative_days: set[date],
     has_progress_anchor: bool,
+    prior_evidence_reliable: bool = True,
 ) -> None:
     """同事务将整任务累计已提交清理的去重历史日持久化至既有 data_job_progress，供跨批/跨进程重启重建。
 
-    只增不减：与既有 followup_target_sessions 取去重升序并集；若本次确证 0 历史删除，
-    则将 NULL 锚点显式初始化为 ARRAY[]::date[]，避免恢复时与证据缺失（NULL）混淆。
+    严格区分三态：
+    - NULL（已完成旧来源单元缺证）：绝不通过 COALESCE 转换为空数组或伪造历史删除日期；
+    - ARRAY[]::date[]（确证零历史删除）：仅在前序证据可靠时初始化；
+    - 非空 date[]（已知累计删除日期）：只增不减，仅写入非缺证锚点行。
     """
     if current_job_id is None or not has_progress_anchor:
         return
     ordered = sorted(cumulative_days)
+    if not prior_evidence_reliable and not ordered:
+        # 前序已完成来源单元已缺证且本次 DELETE 0 行（无新的历史删除）：
+        # 绝不消除前序证据缺失，也不得将缺证转换为已证零删除。
+        return
     cursor.execute(
         """UPDATE stock.data_job_progress
            SET followup_target_sessions = (
@@ -147,6 +154,10 @@ def _record_job_deleted_sessions_in_cursor(
                          'stock.source_baostock_stock_basic',
                          'stock.source_baostock_session_directory'
                      ))
+             )
+             AND NOT (
+                 status IN ('COMPLETED', 'NO_CHANGE')
+                 AND followup_target_sessions IS NULL
              )""",
         (ordered, current_job_id),
     )
@@ -2418,6 +2429,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         current_job_id=current_job_id,
         cumulative_days=cumulative_deleted_hist_days,
         has_progress_anchor=has_progress_anchor,
+        prior_evidence_reliable=prior_evidence_reliable,
     )
 
     invalidated_job_ids: set[Any] = set(r03_invalidated_job_ids)
