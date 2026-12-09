@@ -280,6 +280,7 @@ def persist_limit_up_streaks_for_session(
             if existing.get(symbol, (None,) * 7)[5:7]
             != expected.get(symbol, (None,) * 7)[5:7]
         ]
+        limit_invalidation: dict[str, Any] | None = None
         if changed_streaks and has_applied_migration(config, 126):
             cursor.execute(
                 """
@@ -291,11 +292,25 @@ def persist_limit_up_streaks_for_session(
                 (target_session, changed_streaks),
             )
             if cursor.fetchone() is not None:
+                from stock_a.storage.postgres.data_jobs_invalidation import (
+                    finalize_limit_invalidation_in_cursor,
+                )
                 from .limit_research import invalidate_limit_day_dependencies
 
-                invalidate_limit_day_dependencies(
+                limit_rep = invalidate_limit_day_dependencies(
                     cursor, session=target_session, cutoff=research_cutoff
                 )
+                if limit_rep.get("deleted_by_table") or limit_rep.get(
+                    "invalidated_days_by_table"
+                ):
+                    limit_invalidation = finalize_limit_invalidation_in_cursor(
+                        cursor,
+                        limit_reports=(limit_rep,),
+                        cutoff=research_cutoff or target_session,
+                        current_job_id=None,
+                        max_unconfirmed_invalidation_days=None,
+                        reason_message="当日连板梯队事实发生变化，涨停专题派生结果已失效。",
+                    )
 
     return {
         "status": "PERSISTED" if pl_universe_complete else "PARTIAL_PERSISTED",
@@ -309,6 +324,7 @@ def persist_limit_up_streaks_for_session(
         "contiguous_session_count": len(window_sessions),
         "calendar_revision": calendar_revision,
         "contract_version": LIMIT_UP_LADDER_CONTRACT_VERSION,
+        "limit_invalidation": limit_invalidation,
     }
 
 

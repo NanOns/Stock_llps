@@ -3055,14 +3055,51 @@ def persist_baostock_price_batch(
         elif (
             revised_keys or revised_birth_raw_keys or revised_activity_raw_keys
         ) and limit_inval_ready:
+            from stock_a.storage.postgres.data_jobs_invalidation import (
+                finalize_limit_invalidation_in_cursor,
+            )
             from .limit_research import invalidate_limit_price_revisions
 
-            invalidate_limit_price_revisions(
+            limit_rep = invalidate_limit_price_revisions(
                 cursor,
                 changed=revised_keys,
                 raw_changed=revised_birth_raw_keys,
                 activity_changed=revised_activity_raw_keys,
             )
+            if limit_rep.get("deleted_by_table") or limit_rep.get(
+                "invalidated_days_by_table"
+            ):
+                eff_cutoff = max(
+                    (
+                        d
+                        for _, d in (
+                            *revised_keys,
+                            *revised_birth_raw_keys,
+                            *revised_activity_raw_keys,
+                        )
+                        if type(d) is date
+                    ),
+                    default=date.today(),
+                )
+                result["invalidation"] = finalize_limit_invalidation_in_cursor(
+                    cursor,
+                    limit_reports=(limit_rep,),
+                    cutoff=eff_cutoff,
+                    current_job_id=None,
+                    changed_symbols=sorted(
+                        {
+                            sym
+                            for sym, _ in (
+                                *revised_keys,
+                                *revised_birth_raw_keys,
+                                *revised_activity_raw_keys,
+                            )
+                            if sym
+                        }
+                    ),
+                    max_unconfirmed_invalidation_days=15,
+                    reason_message="股票日线价格或活跃度发生业务变化，涨停专题派生结果已失效。",
+                )
     _clear_raw_price_process_caches()
     return result
 

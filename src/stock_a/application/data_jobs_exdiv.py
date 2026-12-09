@@ -215,9 +215,12 @@ def run_ex_dividend_rebase_in_source_stage(
             else None
         )
         # 构造涨停专题精确 QFQ 变更键（绝不以全股票×全日期笛卡尔积扩大删除）：
-        # - 严格纯比例股：事件日 ev 及 >= ev 的实际变化日（精准命中跨 ev 的事件与固定篮子，保护 < ev 同侧纯比例历史）；
+        # - 严格纯比例股：
+        #   1) limit_qfq_changed_keys_set：仅事件日 ev 及 >= ev 的实际变化日（精准命中跨 ev 的事件与固定篮子，保护 < ev 同侧纯比例收益）；
+        #   2) limit_profile_qfq_changed_keys_set：< earliest_ev 侧真实改价日（N07：仅刷新受影响绝对价格画像 pre_highest_close20，不重算纯比例收益/追踪/结局）；
         # - 真实非纯比例股：该股实际变化的精确日期集合。
         limit_qfq_changed_keys_set: set[tuple[str, date]] = set()
+        limit_profile_qfq_changed_keys_set: set[tuple[str, date]] = set()
         for sym_u, evs in convergent_pure_events.items():
             if not evs:
                 continue
@@ -225,8 +228,11 @@ def run_ex_dividend_rebase_in_source_stage(
             for ev_d in evs:
                 limit_qfq_changed_keys_set.add((sym_u, ev_d))
             for ch_d in actual_changed_by_sym.get(sym_u) or ():
-                if type(ch_d) is date and ch_d >= earliest_ev:
-                    limit_qfq_changed_keys_set.add((sym_u, ch_d))
+                if type(ch_d) is date:
+                    if ch_d >= earliest_ev:
+                        limit_qfq_changed_keys_set.add((sym_u, ch_d))
+                    else:
+                        limit_profile_qfq_changed_keys_set.add((sym_u, ch_d))
         for sym_u in true_non_prop_syms:
             for ch_d in actual_changed_by_sym.get(sym_u) or aff_by_sym.get(sym_u) or ():
                 if type(ch_d) is date:
@@ -248,6 +254,10 @@ def run_ex_dividend_rebase_in_source_stage(
                 max_unconfirmed_invalidation_days=guard_days,
                 confirmed_invalidation_fingerprint=confirmed_fp,
                 limit_qfq_changed_keys=sorted(limit_qfq_changed_keys_set) or None,
+                limit_profile_qfq_changed_keys=sorted(
+                    limit_profile_qfq_changed_keys_set
+                )
+                or None,
             )
         except LargeInvalidationConfirmationRequiredError as guard_err:
             raise DataJobError(
@@ -1018,6 +1028,46 @@ def mark_completed_history_units_no_change(
 
 
 _DYNAMIC_RECOMPUTE_TABLE_TO_STAGE_MOD: dict[str, tuple[str, str, str]] = {
+    "stock.limit_research_event": (
+        "LIMIT_RESEARCH_EVENTS",
+        "LIMIT_RESEARCH_EVENTS",
+        "LIMIT_SPECIALTY",
+    ),
+    "stock.limit_research_coverage_day": (
+        "LIMIT_RESEARCH_EVENTS",
+        "LIMIT_RESEARCH_EVENTS",
+        "LIMIT_SPECIALTY",
+    ),
+    "stock.limit_research_coverage_board_day": (
+        "LIMIT_RESEARCH_EVENTS",
+        "LIMIT_RESEARCH_EVENTS",
+        "LIMIT_SPECIALTY",
+    ),
+    "stock.limit_tracking_day": (
+        "LIMIT_RESEARCH_DAY",
+        "LIMIT_RESEARCH_DAY",
+        "LIMIT_SPECIALTY",
+    ),
+    "stock.limit_event_observation": (
+        "LIMIT_RESEARCH_DAY",
+        "LIMIT_RESEARCH_DAY",
+        "LIMIT_SPECIALTY",
+    ),
+    "stock.limit_stock_day": (
+        "LIMIT_RESEARCH_DAY",
+        "LIMIT_RESEARCH_DAY",
+        "LIMIT_SPECIALTY",
+    ),
+    "stock.limit_stock_board_change": (
+        "LIMIT_RESEARCH_DAY",
+        "LIMIT_RESEARCH_DAY",
+        "LIMIT_SPECIALTY",
+    ),
+    "stock.limit_research_outcome": (
+        "LIMIT_RESEARCH_OUTCOME",
+        "LIMIT_RESEARCH_OUTCOME",
+        "LIMIT_SPECIALTY",
+    ),
     "stock.source_price_limit_day_facts": ("PRICE_LIMITS", "PRICE_LIMITS", "BASE"),
     "stock.source_limit_up_streak_day_facts": (
         "LIMIT_UP_LADDER",

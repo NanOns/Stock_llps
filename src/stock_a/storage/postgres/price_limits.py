@@ -640,17 +640,32 @@ def persist_source_price_limits_for_session(
                 None if universe_complete else "PRICE_LIMITS_UNIVERSE_INCOMPLETE"
             ),
         )
+        limit_invalidation: dict[str, Any] | None = None
         if (specialty_changed or removed_symbols) and has_applied_migration(
             config, 126
         ):
+            from stock_a.storage.postgres.data_jobs_invalidation import (
+                finalize_limit_invalidation_in_cursor,
+            )
             from .limit_research import invalidate_limit_day_dependencies
 
-            invalidate_limit_day_dependencies(
+            limit_rep = invalidate_limit_day_dependencies(
                 cursor,
                 session=target_session,
                 cutoff=research_cutoff,
                 relimit_symbols=[*relimit_symbols, *removed_symbols],
             )
+            if limit_rep.get("deleted_by_table") or limit_rep.get(
+                "invalidated_days_by_table"
+            ):
+                limit_invalidation = finalize_limit_invalidation_in_cursor(
+                    cursor,
+                    limit_reports=(limit_rep,),
+                    cutoff=research_cutoff or target_session,
+                    current_job_id=None,
+                    max_unconfirmed_invalidation_days=None,
+                    reason_message="当日涨跌停限价事实发生变化，涨停专题派生结果已失效。",
+                )
     raw_capture_ids = sorted({int(row[3]) for row in raw_rows})
     return {
         "status": "PERSISTED" if universe_complete else "PARTIAL_PERSISTED",
@@ -667,6 +682,7 @@ def persist_source_price_limits_for_session(
         "contract_version": PRICE_LIMIT_CONTRACT_VERSION,
         "row_count": len(records),
         "status_counts": status_counts,
+        "limit_invalidation": limit_invalidation,
     }
 
 

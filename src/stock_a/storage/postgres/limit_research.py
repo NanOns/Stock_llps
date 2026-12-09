@@ -80,6 +80,116 @@ def _new_limit_inval_report() -> dict[str, Any]:
     }
 
 
+def _merge_limit_inval_reports(
+    reports: Sequence[Mapping[str, Any] | None],
+) -> dict[str, Any]:
+    """合并多个涨停专题失效报告，保留每张表的真实删行数、物理删除日与受影响业务日。"""
+    merged = _new_limit_inval_report()
+    for rep in reports:
+        if not isinstance(rep, Mapping):
+            continue
+        del_counts = rep.get("deleted_by_table") or {}
+        del_days_map = rep.get("deleted_days_by_table") or {}
+        inv_days_map = rep.get("invalidated_days_by_table") or {}
+        for tbl in set(del_counts) | set(del_days_map) | set(inv_days_map):
+            _merge_limit_inval(
+                merged,
+                table=str(tbl),
+                row_count=int(del_counts.get(tbl, 0) or 0),
+                deleted_days=del_days_map.get(tbl) or (),
+                invalidated_days=inv_days_map.get(tbl) or (),
+            )
+    return merged
+
+
+def limit_schema_ready_in_cursor(cursor: Any) -> bool:
+    """检查涨停专题全部核心物理表（0121—0126）是否已齐备；合法旧 0118/0119/0120 返回 False。"""
+    cursor.execute(
+        """
+        SELECT to_regclass('stock.limit_research_outcome') IS NOT NULL
+           AND to_regclass('stock.limit_stock_board_change') IS NOT NULL
+        """
+    )
+    row = cursor.fetchone()
+    return bool(row and row[0])
+
+
+def locate_limit_basket_outcome_keys_in_cursor(
+    cursor: Any,
+    *,
+    changed: Sequence[tuple[str, date]] = (),
+    identity_periods: Sequence[tuple[str, date | None]] = (),
+) -> tuple[tuple[int, int], ...]:
+    """在上游清理 formal_forward_benchmark_members 前，精确定位受共享固定行业篮子影响的 (limit_event_id, horizon)。"""
+    keys: set[tuple[int, int]] = set()
+    if changed:
+        unique_changed = sorted(
+            {
+                (str(sym).strip().upper(), day)
+                for sym, day in changed
+                if sym and type(day) is date
+            }
+        )
+        if unique_changed:
+            symbols, days = map(list, zip(*unique_changed, strict=True))
+            cursor.execute(
+                """
+                WITH changed AS (
+                    SELECT * FROM unnest(%s::text[], %s::date[]) AS k(source_symbol, trade_date)
+                ), changed_baskets AS (
+                    SELECT DISTINCT member.t0_session, member.benchmark_ref_id, k.trade_date
+                    FROM stock.formal_forward_benchmark_members member
+                    JOIN changed k
+                      ON k.source_symbol = member.source_symbol
+                     AND k.trade_date >= member.t0_session
+                    WHERE member.benchmark_kind = 'PRIMARY_INDUSTRY'
+                )
+                SELECT DISTINCT o.limit_event_id, o.horizon
+                FROM stock.limit_research_outcome o
+                JOIN stock.limit_research_event e
+                  ON e.limit_event_id = o.limit_event_id
+                WHERE EXISTS (
+                    SELECT 1 FROM changed_baskets b
+                    WHERE b.t0_session = e.t0_session
+                      AND b.benchmark_ref_id = o.sector_benchmark_ref
+                      AND b.trade_date <= o.due_session
+                )
+                """,
+                (symbols, days),
+            )
+            keys.update((int(r[0]), int(r[1])) for r in cursor.fetchall())
+    if identity_periods:
+        valid_periods = [
+            (str(sym).strip().upper(), start)
+            for sym, start in identity_periods
+            if sym and (start is None or type(start) is date)
+        ]
+        if valid_periods:
+            symbols, starts = map(list, zip(*valid_periods, strict=True))
+            cursor.execute(
+                """
+                WITH changes AS (
+                    SELECT * FROM unnest(%s::text[], %s::date[]) AS p(symbol, changed_from)
+                )
+                SELECT DISTINCT o.limit_event_id, o.horizon
+                FROM stock.limit_research_outcome o
+                JOIN stock.limit_research_event e
+                  ON e.limit_event_id = o.limit_event_id
+                WHERE EXISTS (
+                    SELECT 1 FROM stock.formal_forward_benchmark_members m
+                    JOIN changes p ON p.symbol = m.source_symbol
+                    WHERE m.t0_session = e.t0_session
+                      AND m.benchmark_kind = 'PRIMARY_INDUSTRY'
+                      AND m.benchmark_ref_id = o.sector_benchmark_ref
+                      AND (p.changed_from IS NULL OR p.changed_from <= o.due_session)
+                )
+                """,
+                (symbols, starts),
+            )
+            keys.update((int(r[0]), int(r[1])) for r in cursor.fetchall())
+    return tuple(sorted(keys))
+
+
 def _mark_limit_coverage_needs_refresh_in_cursor(
     cursor: Any, days: Sequence[date] | Set[date], report: dict[str, Any]
 ) -> list[date]:
@@ -220,6 +330,235 @@ def limit_cleanup_observation_days(
         (cutoff, cutoff, ordered),
     )
     return tuple(row[0] for row in cursor.fetchall())
+
+
+def preview_limit_day_dependencies_in_cursor(
+    cursor: Any,
+    *,
+    sessions: Sequence[date],
+    include_outcomes: bool = True,
+) -> dict[str, Any]:
+    """只读精确预览清理指定会话（PRICE_LIMITS/LIMIT_UP_LADDER）实际影响的涨停专题表、行数与业务日（不截断晚存日）。"""
+    ordered = sorted({d for d in sessions if type(d) is date})
+    counts_by_table: dict[str, int] = {}
+    affected_sessions_by_table: dict[str, set[date]] = {}
+    affected_sessions: set[date] = set()
+    if not ordered or not limit_schema_ready_in_cursor(cursor):
+        return {
+            "counts_by_table": counts_by_table,
+            "affected_sessions_by_table": affected_sessions_by_table,
+            "affected_sessions": (),
+        }
+
+    cursor.execute(
+        """
+        SELECT trade_date
+        FROM stock.limit_research_coverage_day
+        WHERE trade_date = ANY(%s::date[])
+        """,
+        (ordered,),
+    )
+    cov_days = sorted({row[0] for row in cursor.fetchall() if type(row[0]) is date})
+    if cov_days:
+        affected_sessions_by_table.setdefault(
+            "stock.limit_research_coverage_day", set()
+        ).update(cov_days)
+        affected_sessions.update(cov_days)
+        cursor.execute(
+            """
+            SELECT trade_date, COUNT(*)
+            FROM stock.limit_research_coverage_board_day
+            WHERE trade_date = ANY(%s::date[])
+            GROUP BY trade_date
+            """,
+            (cov_days,),
+        )
+        for day, cnt in cursor.fetchall():
+            if type(day) is date and int(cnt or 0) > 0:
+                counts_by_table["stock.limit_research_coverage_board_day"] = (
+                    counts_by_table.get("stock.limit_research_coverage_board_day", 0)
+                    + int(cnt)
+                )
+                affected_sessions_by_table.setdefault(
+                    "stock.limit_research_coverage_board_day", set()
+                ).add(day)
+                affected_sessions.add(day)
+
+    obs_days = limit_cleanup_observation_days(cursor, sessions=ordered, cutoff=None)
+    if obs_days:
+        obs_list = list(obs_days)
+        for tbl in (
+            "stock.limit_stock_board_change",
+            "stock.limit_stock_day",
+            "stock.limit_event_observation",
+            "stock.limit_tracking_day",
+        ):
+            cursor.execute(
+                f"""
+                SELECT trade_date, COUNT(*)
+                FROM {tbl}
+                WHERE trade_date = ANY(%s::date[])
+                GROUP BY trade_date
+                """,
+                (obs_list,),
+            )
+            for day, cnt in cursor.fetchall():
+                if type(day) is date and int(cnt or 0) > 0:
+                    counts_by_table[tbl] = counts_by_table.get(tbl, 0) + int(cnt)
+                    affected_sessions_by_table.setdefault(tbl, set()).add(day)
+                    affected_sessions.add(day)
+
+    if include_outcomes:
+        cursor.execute(
+            """
+            SELECT o.due_session, COUNT(*)
+            FROM stock.limit_research_outcome o
+            JOIN stock.limit_research_event e
+              ON e.limit_event_id = o.limit_event_id
+            WHERE EXISTS (
+                SELECT 1 FROM unnest(%s::date[]) AS s(day)
+                WHERE e.t0_session <= s.day AND o.due_session >= s.day
+            )
+            GROUP BY o.due_session
+            """,
+            (ordered,),
+        )
+        for day, cnt in cursor.fetchall():
+            if type(day) is date and int(cnt or 0) > 0:
+                counts_by_table["stock.limit_research_outcome"] = counts_by_table.get(
+                    "stock.limit_research_outcome", 0
+                ) + int(cnt)
+                affected_sessions_by_table.setdefault(
+                    "stock.limit_research_outcome", set()
+                ).add(day)
+                affected_sessions.add(day)
+
+    return {
+        "counts_by_table": counts_by_table,
+        "affected_sessions_by_table": affected_sessions_by_table,
+        "affected_sessions": tuple(sorted(affected_sessions)),
+    }
+
+
+def preview_limit_formal_dependencies_in_cursor(
+    cursor: Any,
+    *,
+    discovery_rows: Sequence[tuple[date, str, str]],
+    industry_session: date | None = None,
+    industry_symbols: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """只读精确预览正式 Cohort/基准清理实际影响的涨停专题表、行数与业务日（不截断晚存日）。"""
+    from .formal_cohort import FORMAL_STOCK_RULES
+    from stock_a.research.entry_context.sessions import _load_calendar
+
+    counts_by_table: dict[str, int] = {}
+    affected_sessions_by_table: dict[str, set[date]] = {}
+    affected_sessions: set[date] = set()
+    if not limit_schema_ready_in_cursor(cursor):
+        return {
+            "counts_by_table": counts_by_table,
+            "affected_sessions_by_table": affected_sessions_by_table,
+            "affected_sessions": (),
+        }
+
+    changes = {
+        (day, symbol)
+        for day, symbol, rule in discovery_rows
+        if rule in FORMAL_STOCK_RULES and type(day) is date and symbol
+    }
+    if changes:
+        days, symbols = map(list, zip(*sorted(changes), strict=True))
+        cursor.execute(
+            """
+            SELECT DISTINCT e.t0_session, k.day
+            FROM unnest(%s::date[], %s::text[]) AS k(day, symbol)
+            JOIN stock.limit_research_event e ON e.source_symbol = k.symbol
+              AND e.currently_confirmed AND k.day >= e.listing_start AND k.day < e.t0_session
+              AND k.day BETWEEN e.profile_window_start AND e.profile_window_end
+            """,
+            (days, symbols),
+        )
+        by_birth: dict[date, set[date]] = {}
+        for t0, changed_day in cursor.fetchall():
+            by_birth.setdefault(t0, set()).add(changed_day)
+        pending: list[date] = []
+        for t0, changed_days in by_birth.items():
+            _, _, _, cal_sessions = _load_calendar(t0)
+            index = cal_sessions.index(t0)
+            if changed_days.intersection(
+                cal_sessions[max(0, index - ACTIVE_SESSION_COUNT) : index]
+            ):
+                pending.append(t0)
+        if pending:
+            cursor.execute(
+                """
+                SELECT trade_date
+                FROM stock.limit_research_coverage_day
+                WHERE trade_date = ANY(%s::date[])
+                """,
+                (sorted(pending),),
+            )
+            cov_days = sorted(
+                {row[0] for row in cursor.fetchall() if type(row[0]) is date}
+            )
+            if cov_days:
+                affected_sessions_by_table.setdefault(
+                    "stock.limit_research_coverage_day", set()
+                ).update(cov_days)
+                affected_sessions.update(cov_days)
+                cursor.execute(
+                    """
+                    SELECT trade_date, COUNT(*)
+                    FROM stock.limit_research_coverage_board_day
+                    WHERE trade_date = ANY(%s::date[])
+                    GROUP BY trade_date
+                    """,
+                    (cov_days,),
+                )
+                for day, cnt in cursor.fetchall():
+                    if type(day) is date and int(cnt or 0) > 0:
+                        counts_by_table["stock.limit_research_coverage_board_day"] = (
+                            counts_by_table.get(
+                                "stock.limit_research_coverage_board_day", 0
+                            )
+                            + int(cnt)
+                        )
+                        affected_sessions_by_table.setdefault(
+                            "stock.limit_research_coverage_board_day", set()
+                        ).add(day)
+                        affected_sessions.add(day)
+
+    if industry_session is not None and (
+        industry_symbols is None or bool(industry_symbols)
+    ):
+        ind_syms = list(industry_symbols) if industry_symbols is not None else None
+        cursor.execute(
+            """
+            SELECT o.due_session, COUNT(*)
+            FROM stock.limit_research_outcome o
+            JOIN stock.limit_research_event e
+              ON e.limit_event_id = o.limit_event_id
+            WHERE e.t0_session = %s
+              AND (%s::text[] IS NULL OR e.source_symbol = ANY(%s::text[]))
+            GROUP BY o.due_session
+            """,
+            (industry_session, ind_syms, ind_syms),
+        )
+        for day, cnt in cursor.fetchall():
+            if type(day) is date and int(cnt or 0) > 0:
+                counts_by_table["stock.limit_research_outcome"] = counts_by_table.get(
+                    "stock.limit_research_outcome", 0
+                ) + int(cnt)
+                affected_sessions_by_table.setdefault(
+                    "stock.limit_research_outcome", set()
+                ).add(day)
+                affected_sessions.add(day)
+
+    return {
+        "counts_by_table": counts_by_table,
+        "affected_sessions_by_table": affected_sessions_by_table,
+        "affected_sessions": tuple(sorted(affected_sessions)),
+    }
 
 
 def invalidate_limit_day_dependencies(
@@ -367,17 +706,27 @@ def invalidate_limit_industry(
 
 
 def invalidate_limit_identity_revisions(
-    cursor: Any, *, periods: Sequence[tuple[str, date | None]]
+    cursor: Any,
+    *,
+    periods: Sequence[tuple[str, date | None]],
+    prelocated_outcome_keys: Sequence[tuple[int, int]] = (),
 ) -> dict[str, Any]:
     """撤下实际使用发生变化的证券身份事实的专题可再生派生结果（统一物理删除）。"""
     report = _new_limit_inval_report()
-    if not periods:
+    if not periods and not prelocated_outcome_keys:
         return report
-    symbols, starts = map(list, zip(*periods, strict=True))
+    pre_event_ids = [int(eid) for eid, _ in prelocated_outcome_keys]
+    pre_horizons = [int(h) for _, h in prelocated_outcome_keys]
+    if periods:
+        symbols, starts = map(list, zip(*periods, strict=True))
+    else:
+        symbols, starts = [], []
     cursor.execute(
         """
         WITH changes AS (
             SELECT * FROM unnest(%s::text[], %s::date[]) AS p(symbol, changed_from)
+        ), prelocated AS (
+            SELECT * FROM unnest(%s::bigint[], %s::smallint[]) AS pr(limit_event_id, horizon)
         )
         DELETE FROM stock.limit_research_outcome o
         USING stock.limit_research_event e
@@ -396,10 +745,15 @@ def invalidate_limit_identity_revisions(
                     AND m.benchmark_ref_id = o.sector_benchmark_ref
                     AND (p.changed_from IS NULL OR p.changed_from <= o.due_session)
               )
+              OR EXISTS (
+                  SELECT 1 FROM prelocated pr
+                  WHERE pr.limit_event_id = o.limit_event_id
+                    AND pr.horizon = o.horizon
+              )
           )
         RETURNING o.due_session
         """,
-        (symbols, starts),
+        (symbols, starts, pre_event_ids, pre_horizons),
     )
     out_rows = cursor.fetchall()
     if out_rows:
@@ -409,6 +763,8 @@ def invalidate_limit_identity_revisions(
             row_count=len(out_rows),
             deleted_days=[row[0] for row in out_rows if type(row[0]) is date],
         )
+    if not periods:
+        return report
     cursor.execute(
         """
         WITH changes AS (
@@ -456,8 +812,16 @@ def invalidate_limit_price_revisions(
     changed: Sequence[tuple[str, date]] = (),
     raw_changed: Sequence[tuple[str, date]] = (),
     activity_changed: Sequence[tuple[str, date]] = (),
+    profile_changed: Sequence[tuple[str, date]] = (),
+    prelocated_outcome_keys: Sequence[tuple[int, int]] = (),
 ) -> dict[str, Any]:
-    """在来源事务内物理清理受影响的价格派生行，保护真实冻结 T0 事件、固定篮子与催化证据。"""
+    """在来源事务内物理清理受影响的价格派生行，保护真实冻结 T0 事件、固定篮子与催化证据。
+
+    - changed: 触发收益/追踪/期限结局与前置画像刷新的精确 (symbol, trade_date)；
+    - profile_changed: 严格纯比例除权同侧绝对价格坐标变更键，仅刷新受影响 T0 出生前置画像（如 pre_highest_close20），
+      绝不误删纯比例不变的收益/追踪/期限结局或固定篮子；
+    - prelocated_outcome_keys: 上游删除 formal_forward_benchmark_members 前预定位的受影响 (limit_event_id, horizon)。
+    """
     report = _new_limit_inval_report()
     cov_days: set[date] = set()
     tracking_days: set[date] = set()
@@ -481,6 +845,34 @@ def invalidate_limit_price_revisions(
         )
         cov_days.update(row[0] for row in cursor.fetchall() if type(row[0]) is date)
 
+    if profile_changed:
+        unique_profile = sorted(
+            {
+                (str(sym).strip().upper(), day)
+                for sym, day in profile_changed
+                if sym and type(day) is date
+            }
+        )
+        if unique_profile:
+            p_symbols, p_days = map(list, zip(*unique_profile, strict=True))
+            cursor.execute(
+                """
+                SELECT DISTINCT d.trade_date
+                FROM stock.limit_research_coverage_day d
+                WHERE EXISTS (
+                    SELECT 1 FROM stock.limit_research_event e
+                    JOIN unnest(%s::text[], %s::date[]) AS k(source_symbol, trade_date)
+                      ON k.source_symbol = e.source_symbol
+                     AND k.trade_date BETWEEN e.profile_window_start AND e.profile_window_end
+                     AND e.currently_confirmed
+                     AND e.pre_highest_close20 IS NOT NULL
+                    WHERE e.t0_session = d.trade_date
+                )
+                """,
+                (p_symbols, p_days),
+            )
+            cov_days.update(row[0] for row in cursor.fetchall() if type(row[0]) is date)
+
     if raw_changed:
         raw_days = sorted({day for _, day in raw_changed if type(day) is date})
         if raw_days:
@@ -489,14 +881,16 @@ def invalidate_limit_price_revisions(
                 limit_cleanup_observation_days(cursor, sessions=raw_days, cutoff=None)
             )
 
-    if changed:
-        unique_changed = sorted(
-            {
-                (str(sym).strip().upper(), day)
-                for sym, day in changed
-                if sym and type(day) is date
-            }
-        )
+    unique_changed = sorted(
+        {
+            (str(sym).strip().upper(), day)
+            for sym, day in changed
+            if sym and type(day) is date
+        }
+    )
+    pre_event_ids = [int(eid) for eid, _ in prelocated_outcome_keys]
+    pre_horizons = [int(h) for _, h in prelocated_outcome_keys]
+    if unique_changed or pre_event_ids:
         if unique_changed:
             symbols, days = map(list, zip(*unique_changed, strict=True))
             params = (symbols, days)
@@ -516,48 +910,59 @@ def invalidate_limit_price_revisions(
                 params,
             )
             cov_days.update(row[0] for row in cursor.fetchall() if type(row[0]) is date)
+        else:
+            symbols, days = [], []
+            params = (symbols, days)
 
-            cursor.execute(
-                """
-                WITH changed AS (
-                    SELECT * FROM unnest(%s::text[], %s::date[]) AS k(source_symbol, trade_date)
-                ), changed_baskets AS (
-                    SELECT DISTINCT member.t0_session, member.benchmark_ref_id, k.trade_date
-                    FROM stock.formal_forward_benchmark_members member
-                    JOIN changed k
-                      ON k.source_symbol = member.source_symbol
-                     AND k.trade_date >= member.t0_session
-                    WHERE member.benchmark_kind = 'PRIMARY_INDUSTRY'
-                )
-                DELETE FROM stock.limit_research_outcome o
-                USING stock.limit_research_event e
-                WHERE o.limit_event_id = e.limit_event_id
-                  AND (
-                      EXISTS (
-                          SELECT 1 FROM changed k
-                          WHERE k.source_symbol = e.source_symbol
-                            AND k.trade_date BETWEEN e.t0_session AND o.due_session
-                      )
-                      OR EXISTS (
-                          SELECT 1 FROM changed_baskets b
-                          WHERE b.t0_session = e.t0_session
-                            AND b.benchmark_ref_id = o.sector_benchmark_ref
-                            AND b.trade_date <= o.due_session
-                      )
-                  )
-                RETURNING o.due_session
-                """,
-                params,
+        cursor.execute(
+            """
+            WITH changed AS (
+                SELECT * FROM unnest(%s::text[], %s::date[]) AS k(source_symbol, trade_date)
+            ), changed_baskets AS (
+                SELECT DISTINCT member.t0_session, member.benchmark_ref_id, k.trade_date
+                FROM stock.formal_forward_benchmark_members member
+                JOIN changed k
+                  ON k.source_symbol = member.source_symbol
+                 AND k.trade_date >= member.t0_session
+                WHERE member.benchmark_kind = 'PRIMARY_INDUSTRY'
+            ), prelocated AS (
+                SELECT * FROM unnest(%s::bigint[], %s::smallint[]) AS pr(limit_event_id, horizon)
             )
-            out_rows = cursor.fetchall()
-            if out_rows:
-                _merge_limit_inval(
-                    report,
-                    table="stock.limit_research_outcome",
-                    row_count=len(out_rows),
-                    deleted_days=[row[0] for row in out_rows if type(row[0]) is date],
-                )
+            DELETE FROM stock.limit_research_outcome o
+            USING stock.limit_research_event e
+            WHERE o.limit_event_id = e.limit_event_id
+              AND (
+                  EXISTS (
+                      SELECT 1 FROM changed k
+                      WHERE k.source_symbol = e.source_symbol
+                        AND k.trade_date BETWEEN e.t0_session AND o.due_session
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM changed_baskets b
+                      WHERE b.t0_session = e.t0_session
+                        AND b.benchmark_ref_id = o.sector_benchmark_ref
+                        AND b.trade_date <= o.due_session
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM prelocated pr
+                      WHERE pr.limit_event_id = o.limit_event_id
+                        AND pr.horizon = o.horizon
+                  )
+              )
+            RETURNING o.due_session
+            """,
+            (symbols, days, pre_event_ids, pre_horizons),
+        )
+        out_rows = cursor.fetchall()
+        if out_rows:
+            _merge_limit_inval(
+                report,
+                table="stock.limit_research_outcome",
+                row_count=len(out_rows),
+                deleted_days=[row[0] for row in out_rows if type(row[0]) is date],
+            )
 
+        if unique_changed:
             cursor.execute(
                 """
                 WITH changed AS (
@@ -782,8 +1187,13 @@ def read_limit_refresh_days(
     candidates: Sequence[date],
     sessions: Sequence[date],
     repair_scope: Sequence[date] | None = None,
-) -> tuple[set[date], set[date]]:
-    """读取已失效日期和本批尚未完成的候选观察。"""
+    split_outcomes: bool = False,
+) -> tuple[set[date], set[date]] | tuple[set[date], set[date], set[date]]:
+    """读取已失效日期和本批尚未完成的候选观察与期限结果。
+
+    N02 契约：历史 data_job_progress 中 NOT_COMPUTED/UPSTREAM_SOURCE_CHANGED 记录仅作待核候选日，
+    绝不绕过当前真实业务键与完整度核验直接触发重复补算；历史任务记录原样保留。
+    """
     restricted = list(repair_scope) if repair_scope is not None else None
     with _transaction(config, write=False) as (_, cursor, _):
         cursor.execute(
@@ -818,7 +1228,7 @@ def read_limit_refresh_days(
             SELECT wanted.day
             FROM unnest(%s::date[]) AS wanted(day)
             LEFT JOIN stock.limit_tracking_day t ON t.trade_date = wanted.day
-            WHERE t.trade_date IS NULL OR NOT ({_TRACKING_KEYS_COMPLETE})
+            WHERE t.trade_date IS NULL OR NOT ({_TRACKING_KEYS_COMPLETE}) OR NOT ({_TRACKING_BIRTHS_CURRENT})
             UNION
             SELECT DISTINCT p.target_session
             FROM stock.data_job_progress p
@@ -827,7 +1237,7 @@ def read_limit_refresh_days(
               AND p.status = 'NOT_COMPUTED'
               AND p.error_code = 'UPSTREAM_SOURCE_CHANGED'
               AND p.target_session <= %s
-              AND (t.trade_date IS NULL OR t.needs_refresh)
+              AND (t.trade_date IS NULL OR NOT ({_TRACKING_KEYS_COMPLETE}) OR NOT ({_TRACKING_BIRTHS_CURRENT}))
               AND (%s::date[] IS NULL OR p.target_session = ANY(%s::date[]))
             """,
             (
@@ -852,7 +1262,13 @@ def read_limit_refresh_days(
                   SELECT 1 FROM unnest(%s::date[]) AS changed(day)
                   WHERE changed.day BETWEEN e.t0_session AND o.due_session
               ))
-            UNION
+            """,
+            (through, restricted, restricted),
+        )
+        outcomes = {row[0] for row in cursor.fetchall()}
+        # 历史任务 progress 失效记录仅提供待核候选日，是否补算严格依据当前真实到期事件×期限键核验。
+        cursor.execute(
+            """
             SELECT DISTINCT p.target_session
             FROM stock.data_job_progress p
             WHERE p.business_table = 'stock.limit_research_outcome'
@@ -861,9 +1277,9 @@ def read_limit_refresh_days(
               AND p.target_session <= %s
               AND (%s::date[] IS NULL OR p.target_session = ANY(%s::date[]))
             """,
-            (through, restricted, restricted, through, restricted, restricted),
+            (through, restricted, restricted),
         )
-        tracking.update(row[0] for row in cursor.fetchall())
+        outcome_progress_candidates = {row[0] for row in cursor.fetchall()}
         cursor.execute(
             """
             SELECT trade_date FROM stock.limit_tracking_day
@@ -873,9 +1289,18 @@ def read_limit_refresh_days(
             (through, restricted, restricted),
         )
         existing_tracking_days = {row[0] for row in cursor.fetchall()}
-        tracking.intersection_update(sessions)
+        session_set = set(sessions)
+        tracking.intersection_update(session_set)
+        outcomes.intersection_update(session_set)
         due_check_days = sorted(
-            (set(candidates) | tracking | existing_tracking_days) & set(sessions)
+            (
+                set(candidates)
+                | tracking
+                | outcomes
+                | existing_tracking_days
+                | outcome_progress_candidates
+            )
+            & session_set
         )
         expected = [
             (birth, horizon, due)
@@ -900,8 +1325,10 @@ def read_limit_refresh_days(
                 """,
                 (birth_days, horizons, due_days, cutoff),
             )
-            tracking.update(row[0] for row in cursor.fetchall())
-    return births, tracking
+            outcomes.update(row[0] for row in cursor.fetchall())
+    if split_outcomes:
+        return births, tracking, outcomes
+    return births, tracking | outcomes
 
 
 def read_limit_birth_warmup_days(
@@ -2717,6 +3144,8 @@ def persist_limit_birth_from_source(
     directory_capture_id: int | None,
     stock_basic_capture_id: int | None,
     directory_reconciled: bool,
+    current_job_id: Any = None,
+    invalidation_out: dict[str, Any] | None = None,
 ) -> LimitDayCoverage:
     """用已选名录与同日现役限价事实生产出生样本。"""
     if session > cutoff:
@@ -2900,7 +3329,7 @@ def persist_limit_birth_from_source(
         births = {symbol: birth_candidates[symbol] for symbol in coverage.confirmed}
         cursor.execute("SELECT CURRENT_TIMESTAMP")
         (computed_at,) = cursor.fetchone()
-        replace_limit_birth_day(
+        birth_inval_report = replace_limit_birth_day(
             cursor,
             session=session,
             coverage=coverage,
@@ -2911,6 +3340,23 @@ def persist_limit_birth_from_source(
             source_scope_quality="NON_PIT" if roster is not None else "UNKNOWN",
             computed_at=computed_at,
         )
+        if birth_inval_report.get("deleted_by_table") or birth_inval_report.get(
+            "invalidated_days_by_table"
+        ):
+            from stock_a.storage.postgres.data_jobs_invalidation import (
+                finalize_limit_invalidation_in_cursor,
+            )
+
+            finalized = finalize_limit_invalidation_in_cursor(
+                cursor,
+                limit_reports=(birth_inval_report,),
+                cutoff=cutoff,
+                current_job_id=current_job_id,
+                max_unconfirmed_invalidation_days=None,
+                reason_message="涨停专题出生分类或成员纠错，受影响观察与期限结果已失效。",
+            )
+            if invalidation_out is not None:
+                invalidation_out.update(finalized)
         index = sessions.index(session)
         pre_window = sessions[max(0, index - 31) : index]
         discovery_window = pre_window[-ACTIVE_SESSION_COUNT:]
@@ -4559,8 +5005,9 @@ def replace_limit_birth_day(
     stock_basic_capture_id: int | None,
     source_scope_quality: str,
     computed_at: datetime,
-) -> None:
-    """原子替换本日分类，保住重复样本ID和暂时缺证的历史。"""
+) -> dict[str, Any]:
+    """原子替换本日分类，保住重复样本ID和暂时缺证的历史，并返回真实物理删除报告。"""
+    report = _new_limit_inval_report()
     confirmed = coverage.confirmed
     if confirmed != births.keys() or confirmed & disproven:
         raise ValueError("涨停确认、出生证据和纠错业务键不一致")
@@ -4588,9 +5035,7 @@ def replace_limit_birth_day(
             cursor, sessions=(session,), cutoff=None
         )
         if affected_obs_days:
-            _delete_limit_tracking_days_in_cursor(
-                cursor, affected_obs_days, _new_limit_inval_report()
-            )
+            _delete_limit_tracking_days_in_cursor(cursor, affected_obs_days, report)
     if disproven:
         cursor.execute(
             """
@@ -4599,9 +5044,18 @@ def replace_limit_birth_day(
             WHERE o.limit_event_id = e.limit_event_id
               AND e.t0_session = %s
               AND e.source_symbol = ANY(%s::text[])
+            RETURNING o.due_session
             """,
             (session, sorted(disproven)),
         )
+        out_rows = cursor.fetchall()
+        if out_rows:
+            _merge_limit_inval(
+                report,
+                table="stock.limit_research_outcome",
+                row_count=len(out_rows),
+                deleted_days=[row[0] for row in out_rows if type(row[0]) is date],
+            )
     columns = (
         "directory_capture_id",
         "stock_basic_capture_id",
@@ -4671,16 +5125,74 @@ def replace_limit_birth_day(
             (computed_at, session, sorted(disproven)),
         )
         withdrawn_ids = [row[0] for row in cursor.fetchall()]
-        for table, key in (
-            ("limit_catalyst_assessment", "limit_event_id"),
-            ("limit_research_outcome", "limit_event_id"),
-            ("limit_event_observation", "limit_event_id"),
-            ("limit_stock_day", "latest_t0_event_id"),
-        ):
+        if withdrawn_ids:
+            # 仅对确实证伪撤销的父事件按严格子表优先顺序清理其关联派生子行，不以 CASCADE 隐去子行影响，
+            # 绝不触碰独立催化事实表 catalyst_event/catalyst_evidence。
             cursor.execute(
-                f"DELETE FROM stock.{table} WHERE {key} = ANY(%s::bigint[])",
-                (withdrawn_ids,),
+                "SELECT to_regclass('stock.limit_catalyst_link') IS NOT NULL"
             )
+            if bool(cursor.fetchone()[0]):
+                cursor.execute(
+                    """
+                    DELETE FROM stock.limit_catalyst_link
+                    WHERE limit_event_id = ANY(%s::bigint[])
+                    RETURNING research_date
+                    """,
+                    (withdrawn_ids,),
+                )
+                link_rows = cursor.fetchall()
+                if link_rows:
+                    _merge_limit_inval(
+                        report,
+                        table="stock.limit_catalyst_link",
+                        row_count=len(link_rows),
+                        deleted_days=[
+                            row[0] for row in link_rows if type(row[0]) is date
+                        ],
+                    )
+            cursor.execute(
+                "SELECT to_regclass('stock.limit_stock_board_change') IS NOT NULL"
+            )
+            if bool(cursor.fetchone()[0]):
+                cursor.execute(
+                    """
+                    DELETE FROM stock.limit_stock_board_change bc
+                    USING stock.limit_stock_day s
+                    WHERE bc.source_symbol = s.source_symbol
+                      AND bc.trade_date = s.trade_date
+                      AND s.latest_t0_event_id = ANY(%s::bigint[])
+                    RETURNING bc.trade_date
+                    """,
+                    (withdrawn_ids,),
+                )
+                bc_rows = cursor.fetchall()
+                if bc_rows:
+                    _merge_limit_inval(
+                        report,
+                        table="stock.limit_stock_board_change",
+                        row_count=len(bc_rows),
+                        deleted_days=[
+                            row[0] for row in bc_rows if type(row[0]) is date
+                        ],
+                    )
+            for table, key, date_col in (
+                ("limit_catalyst_assessment", "limit_event_id", "research_date"),
+                ("limit_research_outcome", "limit_event_id", "due_session"),
+                ("limit_event_observation", "limit_event_id", "trade_date"),
+                ("limit_stock_day", "latest_t0_event_id", "trade_date"),
+            ):
+                cursor.execute(
+                    f"DELETE FROM stock.{table} WHERE {key} = ANY(%s::bigint[]) RETURNING {date_col}",
+                    (withdrawn_ids,),
+                )
+                w_rows = cursor.fetchall()
+                if w_rows:
+                    _merge_limit_inval(
+                        report,
+                        table=f"stock.{table}",
+                        row_count=len(w_rows),
+                        deleted_days=[row[0] for row in w_rows if type(row[0]) is date],
+                    )
     cursor.execute(
         """
         UPDATE stock.limit_research_event
@@ -4691,7 +5203,7 @@ def replace_limit_birth_day(
         (computed_at, session, sorted(confirmed)),
     )
     if not births:
-        return
+        return report
     cursor.executemany(
         """
         INSERT INTO stock.limit_research_event AS prior
@@ -4751,3 +5263,4 @@ def replace_limit_birth_day(
             for symbol, birth in sorted(births.items())
         ],
     )
+    return report

@@ -3851,14 +3851,12 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 if row[3] == "PRIMARY_INDUSTRY" and row[5] is not None
             ]
             if industry_updates:
-                cursor.execute(
-                    "SELECT to_regclass('stock.limit_research_outcome') IS NOT NULL"
+                from stock_a.storage.postgres.limit_research import (
+                    invalidate_limit_industry,
+                    limit_schema_ready_in_cursor,
                 )
-                if cursor.fetchone()[0]:
-                    from stock_a.storage.postgres.limit_research import (
-                        invalidate_limit_industry,
-                    )
 
+                if limit_schema_ready_in_cursor(cursor):
                     observed_symbols = {
                         f"OBS:{row[0]}": row[4]
                         for row in obs_rows
@@ -3880,12 +3878,30 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             else horizon
                         )
                         affected_industry.setdefault(scope, set()).add(symbol)
+                    m5_limit_reports: list[dict[str, Any]] = []
                     for horizon, symbols in affected_industry.items():
-                        invalidate_limit_industry(
+                        rep = invalidate_limit_industry(
                             cursor,
                             session=t0_session,
                             symbols=sorted(symbols),
                             horizon=horizon,
+                        )
+                        if rep.get("deleted_by_table") or rep.get(
+                            "invalidated_days_by_table"
+                        ):
+                            m5_limit_reports.append(rep)
+                    if m5_limit_reports:
+                        from stock_a.storage.postgres.data_jobs_invalidation import (
+                            finalize_limit_invalidation_in_cursor,
+                        )
+
+                        finalize_limit_invalidation_in_cursor(
+                            cursor,
+                            limit_reports=m5_limit_reports,
+                            cutoff=research_cutoff,
+                            current_job_id=None,
+                            max_unconfirmed_invalidation_days=None,
+                            reason_message="正式行业基准结果发生变化，涨停专题期限结果已失效。",
                         )
         if m5_outcome_rows:
             cursor.executemany(

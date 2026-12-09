@@ -84,6 +84,8 @@ def _read_job_prior_deleted_sessions_in_cursor(
                          'stock.source_baostock_stock_basic',
                          'stock.source_baostock_session_directory'
                      ))
+                 OR (stage_code = 'SOURCE_BAOSTOCK_MARKET_INDICES'
+                     AND business_table = 'stock.source_market_index_daily')
              )
            ORDER BY target_session
            FOR UPDATE""",
@@ -154,6 +156,8 @@ def _record_job_deleted_sessions_in_cursor(
                          'stock.source_baostock_stock_basic',
                          'stock.source_baostock_session_directory'
                      ))
+                 OR (stage_code = 'SOURCE_BAOSTOCK_MARKET_INDICES'
+                     AND business_table = 'stock.source_market_index_daily')
              )
              AND NOT (
                  status IN ('COMPLETED', 'NO_CHANGE')
@@ -194,6 +198,275 @@ class LargeInvalidationConfirmationRequiredError(RuntimeError):
         self.evidence_uncertain = bool(evidence_uncertain)
 
 
+_LIMIT_TABLE_TO_STAGE_MOD: dict[str, set[str]] = {
+    "stock.limit_research_event": {"LIMIT_RESEARCH_EVENTS"},
+    "stock.limit_research_coverage_day": {"LIMIT_RESEARCH_EVENTS"},
+    "stock.limit_research_coverage_board_day": {"LIMIT_RESEARCH_EVENTS"},
+    "stock.limit_tracking_day": {"LIMIT_RESEARCH_DAY"},
+    "stock.limit_event_observation": {"LIMIT_RESEARCH_DAY"},
+    "stock.limit_stock_day": {"LIMIT_RESEARCH_DAY"},
+    "stock.limit_stock_board_change": {"LIMIT_RESEARCH_DAY"},
+    "stock.limit_research_outcome": {"LIMIT_RESEARCH_OUTCOME"},
+}
+
+_LIMIT_TABLE_TO_PROGRESS_TABLE: dict[str, str] = {
+    "stock.limit_research_event": "stock.limit_research_event",
+    "stock.limit_research_coverage_day": "stock.limit_research_event",
+    "stock.limit_research_coverage_board_day": "stock.limit_research_event",
+    "stock.limit_tracking_day": "stock.limit_tracking_day",
+    "stock.limit_event_observation": "stock.limit_tracking_day",
+    "stock.limit_stock_day": "stock.limit_tracking_day",
+    "stock.limit_stock_board_change": "stock.limit_tracking_day",
+    "stock.limit_research_outcome": "stock.limit_research_outcome",
+}
+
+
+def finalize_limit_invalidation_in_cursor(
+    cursor: Any,
+    *,
+    limit_reports: Sequence[Mapping[str, Any] | None],
+    cutoff: date,
+    current_job_id: UUID | None = None,
+    changed_symbols: Sequence[str] | set[str] = (),
+    max_unconfirmed_invalidation_days: int | None = None,
+    confirmed_invalidation_fingerprint: str | None = None,
+    prior_deleted_sessions: Sequence[date] | set[date] | None = None,
+    reason_message: str = "上游来源或依赖事实发生业务变化，涨停专题派生结果已失效。",
+) -> dict[str, Any]:
+    """在原写事务内统一处理仅有涨停专题依赖失效的物理删除报告、熔断保护、跨批累计与旧进度失效。
+
+    - 复用同一套安全熔断、确认指纹与跨批累计逻辑，不虚构股票价格变化或无关核心清理；
+    - 物理子表统一映射到现役 _LIMIT_RESEARCH_STAGE_TABLES 进度业务表（event/tracking_day/outcome）；
+    - 本次 0 删除不计累计、不覆盖前序缺证锚点。
+    """
+    deleted_by_table: dict[str, int] = {}
+    physical_deleted_days_by_table: dict[str, set[date]] = {}
+    affected_by_table_sessions: dict[str, set[date]] = {}
+    recompute_sessions_by_table: dict[str, set[date]] = {}
+
+    for rep in limit_reports:
+        if not isinstance(rep, Mapping):
+            continue
+        del_counts = rep.get("deleted_by_table") or {}
+        del_days_map = rep.get("deleted_days_by_table") or {}
+        inv_days_map = rep.get("invalidated_days_by_table") or {}
+        for tbl in set(del_counts) | set(del_days_map) | set(inv_days_map):
+            tbl_name = str(tbl)
+            cnt = int(del_counts.get(tbl, 0) or 0)
+            d_days = {d for d in (del_days_map.get(tbl) or ()) if type(d) is date}
+            i_days = {
+                d for d in (inv_days_map.get(tbl) or ()) if type(d) is date
+            } | d_days
+            if cnt > 0:
+                deleted_by_table[tbl_name] = deleted_by_table.get(tbl_name, 0) + cnt
+            if d_days:
+                physical_deleted_days_by_table.setdefault(tbl_name, set()).update(
+                    d_days
+                )
+            if i_days:
+                affected_by_table_sessions.setdefault(tbl_name, set()).update(i_days)
+                valid_rec = {d for d in i_days if d <= cutoff}
+                if valid_rec:
+                    recompute_sessions_by_table.setdefault(tbl_name, set()).update(
+                        valid_rec
+                    )
+
+    symbol_list = sorted({str(s).strip().upper() for s in (changed_symbols or ()) if s})
+    guard_active = (
+        max_unconfirmed_invalidation_days is not None
+        and max_unconfirmed_invalidation_days > 0
+    )
+    confirmed_fp = (
+        str(confirmed_invalidation_fingerprint).strip()
+        if isinstance(confirmed_invalidation_fingerprint, str)
+        and confirmed_invalidation_fingerprint.strip()
+        else None
+    )
+
+    actual_deleted_hist_days: set[date] = set()
+    actual_deleted_tables: set[str] = set()
+    actual_deleted_days_by_table: dict[str, set[date]] = {}
+    actual_deleted_modules: set[str] = set()
+    for tbl, days_set in physical_deleted_days_by_table.items():
+        if deleted_by_table.get(tbl, 0) > 0:
+            hist_for_tbl = {d for d in days_set if type(d) is date and d != cutoff}
+            if hist_for_tbl:
+                actual_deleted_hist_days.update(hist_for_tbl)
+                actual_deleted_tables.add(tbl)
+                actual_deleted_days_by_table[tbl] = hist_for_tbl
+                actual_deleted_modules.update(_LIMIT_TABLE_TO_STAGE_MOD.get(tbl, ()))
+
+    prior_hist_days: set[date] = set()
+    has_progress_anchor = False
+    prior_evidence_reliable = True
+    if guard_active or actual_deleted_hist_days or current_job_id is not None:
+        prior_hist_days, has_progress_anchor, prior_evidence_reliable = (
+            _read_job_prior_deleted_sessions_in_cursor(
+                cursor,
+                current_job_id=current_job_id,
+                cutoff=cutoff,
+                prior_deleted_sessions=prior_deleted_sessions,
+            )
+        )
+
+    if guard_active and actual_deleted_hist_days:
+        cumulative_days = sorted(prior_hist_days | actual_deleted_hist_days)
+        must_confirm = not prior_evidence_reliable or len(cumulative_days) >= int(
+            max_unconfirmed_invalidation_days or 0
+        )
+        if must_confirm:
+            fp = compute_large_invalidation_fingerprint(
+                cutoff=cutoff,
+                affected_sessions=cumulative_days,
+                affected_tables=actual_deleted_tables,
+                changed_symbols=symbol_list,
+                deleted_days_by_table=actual_deleted_days_by_table,
+                affected_modules=actual_deleted_modules,
+            )
+            if confirmed_fp is None or confirmed_fp != fp:
+                sample_syms = symbol_list[:6]
+                sym_note = (
+                    f"（涉及证券/指数 {len(symbol_list)} 个，样例：{', '.join(sample_syms)}）"
+                    if sample_syms
+                    else ""
+                )
+                prior_note = (
+                    f"（其中本任务前序批次已提交清理 {len(prior_hist_days)} 天）"
+                    if prior_hist_days
+                    else ""
+                )
+                uncertain_note = (
+                    "（跨进程重启恢复证据不足以精确重建此前已执行清理集合，须重新核准剩余范围）"
+                    if not prior_evidence_reliable
+                    else ""
+                )
+                mismatch_note = (
+                    "（提供的确认指纹与当前事务内实际拟删除范围/对象不一致，须按最新范围重新确认）"
+                    if confirmed_fp is not None and confirmed_fp != fp
+                    else ""
+                )
+                raise LargeInvalidationConfirmationRequiredError(
+                    f"安全熔断保护：本次上游变更整任务累计拟物理清空 {len(cumulative_days)} 个已存在历史交易日"
+                    f"（{cumulative_days[0].isoformat()} ～ {cumulative_days[-1].isoformat()}，涉及 {len(actual_deleted_tables)} 张派生表）"
+                    f"{sym_note}{prior_note}{uncertain_note}{mismatch_note}，"
+                    f"已超过免确认阈值（{max_unconfirmed_invalidation_days} 天）。"
+                    f"已回滚本批写入并保留原有历史数据，请核实后确认是否继续。[确认指纹: {fp}]",
+                    affected_day_count=len(cumulative_days),
+                    first_session=cumulative_days[0],
+                    last_session=cumulative_days[-1],
+                    sample_symbols=sample_syms,
+                    ex_dividend_targeted=False,
+                    confirmation_fingerprint=fp,
+                    affected_sessions=cumulative_days,
+                    affected_tables=sorted(actual_deleted_tables),
+                    prior_deleted_sessions=sorted(prior_hist_days),
+                    evidence_uncertain=not prior_evidence_reliable,
+                )
+
+    cumulative_deleted_hist_days = prior_hist_days | actual_deleted_hist_days
+    if actual_deleted_hist_days or (has_progress_anchor and prior_evidence_reliable):
+        _record_job_deleted_sessions_in_cursor(
+            cursor,
+            current_job_id=current_job_id,
+            cumulative_days=cumulative_deleted_hist_days,
+            has_progress_anchor=has_progress_anchor,
+            prior_evidence_reliable=prior_evidence_reliable,
+        )
+
+    _all_inval_table_days: dict[str, set[date]] = {}
+    for src_map in (
+        affected_by_table_sessions,
+        physical_deleted_days_by_table,
+        recompute_sessions_by_table,
+    ):
+        for tbl, days_set in src_map.items():
+            if days_set:
+                _all_inval_table_days.setdefault(tbl, set()).update(days_set)
+
+    progress_days_by_table: dict[str, set[date]] = {}
+    for tbl, days_set in _all_inval_table_days.items():
+        if not days_set:
+            continue
+        progress_tbl = _LIMIT_TABLE_TO_PROGRESS_TABLE.get(tbl, tbl)
+        progress_days_by_table.setdefault(progress_tbl, set()).update(days_set)
+
+    invalidated_job_ids: set[Any] = set()
+    for progress_tbl, days_set in progress_days_by_table.items():
+        cursor.execute(
+            """UPDATE stock.data_job_progress AS p
+               SET status='NOT_COMPUTED', completed_units=0, expected_rows=NULL,
+                   verified_rows=NULL, inserted_rows=0, updated_rows=0,
+                   quality_status=NULL, error_code='UPSTREAM_SOURCE_CHANGED',
+                   error_message=%s,
+                   deleted_rows=0, updated_at=clock_timestamp(),
+                   completed_at=NULL, verified_at=NULL
+               WHERE p.business_table=%s
+                 AND p.target_session = ANY(%s::date[])
+                 AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                 AND (%s::uuid IS NULL OR p.job_id<>%s)
+               RETURNING p.job_id, p.target_session""",
+            (
+                reason_message,
+                progress_tbl,
+                sorted(days_set),
+                current_job_id,
+                current_job_id,
+            ),
+        )
+        for jid_v, ts_v in cursor.fetchall():
+            invalidated_job_ids.add(jid_v)
+            if type(ts_v) is date and ts_v <= cutoff:
+                recompute_sessions_by_table.setdefault(progress_tbl, set()).add(ts_v)
+
+    for jid in invalidated_job_ids:
+        cursor.execute(
+            """UPDATE stock.data_jobs j
+               SET status='INCOMPLETE',
+                   completed_units=(
+                       SELECT count(*) FROM stock.data_job_progress p
+                       WHERE p.job_id=j.job_id
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE','CLEARED',
+                                          'SKIPPED_BY_USER','SKIPPED_NOT_IMPLEMENTED')
+                   ),
+                   last_error_code='UPSTREAM_SOURCE_CHANGED',
+                   last_error_message=%s,
+                   updated_at=clock_timestamp(), completed_at=clock_timestamp()
+               WHERE job_id=%s AND status IN ('COMPLETED','NO_CHANGE')""",
+            (reason_message, jid),
+        )
+
+    return {
+        "deleted_by_table": deleted_by_table,
+        "cleared_settlement_by_table": {},
+        "invalidated_tables": sorted(_all_inval_table_days),
+        "invalidated_sessions": sorted(
+            {d.isoformat() for days in _all_inval_table_days.values() for d in days}
+        ),
+        "invalidated_sessions_by_table": {
+            tbl: sorted(d.isoformat() for d in days)
+            for tbl, days in sorted(_all_inval_table_days.items())
+            if days
+        },
+        "actual_deleted_days_by_table": {
+            tbl: sorted(d.isoformat() for d in days)
+            for tbl, days in sorted(physical_deleted_days_by_table.items())
+            if days
+        },
+        "recompute_sessions_by_table": {
+            tbl: sorted(d.isoformat() for d in days)
+            for tbl, days in sorted(recompute_sessions_by_table.items())
+            if days
+        },
+        "ex_dividend_targeted": False,
+        "actual_deleted_historical_sessions": sorted(
+            d.isoformat() for d in actual_deleted_hist_days
+        ),
+        "cumulative_deleted_historical_sessions": sorted(
+            d.isoformat() for d in cumulative_deleted_hist_days
+        ),
+    }
+
+
 def invalidate_derived_for_raw_price_changes_in_cursor(
     cursor: Any,
     *,
@@ -215,6 +488,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     prior_deleted_sessions: Sequence[date] | set[date] | None = None,
     physical_retention_mode: bool = False,
     limit_qfq_changed_keys: Sequence[tuple[str, date]] | None = None,
+    limit_profile_qfq_changed_keys: Sequence[tuple[str, date]] | None = None,
     limit_raw_changed_keys: Sequence[tuple[str, date]] | None = None,
     limit_activity_changed_keys: Sequence[tuple[str, date]] | None = None,
     limit_identity_periods: Sequence[tuple[str, date | None]] | None = None,
@@ -505,6 +779,30 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         raise ValueError(
             "SYSTEM_POLICY_PHYSICAL_DELETE_ONLY: 系统仅保留物理删除模式，不支持逻辑删除或物理保留旧行模式。"
         )
+
+    # N05：在任何主线 DELETE（尤其是 formal_forward_benchmark_members）执行前，
+    # 先依据尚存固定行业篮子成员精确定位受影响的涨停专题 (limit_event_id, horizon)。
+    prelocated_limit_price_outcomes: tuple[tuple[int, int], ...] = ()
+    prelocated_limit_identity_outcomes: tuple[tuple[int, int], ...] = ()
+    if limit_qfq_changed_keys or limit_identity_periods:
+        from stock_a.storage.postgres.limit_research import (
+            limit_schema_ready_in_cursor,
+            locate_limit_basket_outcome_keys_in_cursor,
+        )
+
+        if limit_schema_ready_in_cursor(cursor):
+            if limit_qfq_changed_keys:
+                prelocated_limit_price_outcomes = (
+                    locate_limit_basket_outcome_keys_in_cursor(
+                        cursor, changed=limit_qfq_changed_keys
+                    )
+                )
+            if limit_identity_periods:
+                prelocated_limit_identity_outcomes = (
+                    locate_limit_basket_outcome_keys_in_cursor(
+                        cursor, identity_periods=limit_identity_periods
+                    )
+                )
 
     deleted_by_table: dict[str, int] = {}
     cleared_settlement_by_table: dict[str, int] = {}
@@ -2410,33 +2708,28 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         for tbl_name in tbl_set:
             _tbl_to_mods.setdefault(tbl_name, set()).add(mod_code)
 
-    # M02/M03：在同一来源写事务内接通涨停专题依赖物理删除，并纳入统一安全熔断、跨批累计与进度失效。
-    _limit_tbl_to_mods = {
-        "stock.limit_research_coverage_day": {"LIMIT_RESEARCH_BIRTH"},
-        "stock.limit_research_coverage_board_day": {"LIMIT_RESEARCH_BIRTH"},
-        "stock.limit_tracking_day": {"LIMIT_RESEARCH_DAY"},
-        "stock.limit_event_observation": {"LIMIT_RESEARCH_DAY"},
-        "stock.limit_stock_day": {"LIMIT_RESEARCH_DAY"},
-        "stock.limit_stock_board_change": {"LIMIT_RESEARCH_DAY"},
-        "stock.limit_research_outcome": {"LIMIT_RESEARCH_OUTCOME"},
-    }
+    # M02/M03/N01/N05/N06/N07：在同一来源写事务内接通涨停专题依赖物理删除，并纳入统一安全熔断、跨批累计与进度失效。
     has_limit_work = bool(
         limit_qfq_changed_keys
+        or limit_profile_qfq_changed_keys
         or limit_raw_changed_keys
         or limit_activity_changed_keys
         or limit_identity_periods
         or limit_directory_sessions
         or limit_pl_deleted_days
+        or prelocated_limit_price_outcomes
+        or prelocated_limit_identity_outcomes
     )
     if has_limit_work:
-        cursor.execute("SELECT to_regclass('stock.limit_research_outcome') IS NOT NULL")
-        if bool(cursor.fetchone()[0]):
-            from stock_a.storage.postgres.limit_research import (
-                invalidate_limit_day_dependencies,
-                invalidate_limit_directory_session,
-                invalidate_limit_identity_revisions,
-                invalidate_limit_price_revisions,
-            )
+        from stock_a.storage.postgres.limit_research import (
+            invalidate_limit_day_dependencies,
+            invalidate_limit_directory_session,
+            invalidate_limit_identity_revisions,
+            invalidate_limit_price_revisions,
+            limit_schema_ready_in_cursor,
+        )
+
+        if limit_schema_ready_in_cursor(cursor):
 
             def _absorb_limit_report(rep: Mapping[str, Any] | None) -> None:
                 if not isinstance(rep, Mapping):
@@ -2469,8 +2762,10 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
 
             if (
                 limit_qfq_changed_keys
+                or limit_profile_qfq_changed_keys
                 or limit_raw_changed_keys
                 or limit_activity_changed_keys
+                or prelocated_limit_price_outcomes
             ):
                 _absorb_limit_report(
                     invalidate_limit_price_revisions(
@@ -2478,12 +2773,16 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         changed=limit_qfq_changed_keys or (),
                         raw_changed=limit_raw_changed_keys or (),
                         activity_changed=limit_activity_changed_keys or (),
+                        profile_changed=limit_profile_qfq_changed_keys or (),
+                        prelocated_outcome_keys=prelocated_limit_price_outcomes,
                     )
                 )
-            if limit_identity_periods:
+            if limit_identity_periods or prelocated_limit_identity_outcomes:
                 _absorb_limit_report(
                     invalidate_limit_identity_revisions(
-                        cursor, periods=limit_identity_periods
+                        cursor,
+                        periods=limit_identity_periods or (),
+                        prelocated_outcome_keys=prelocated_limit_identity_outcomes,
                     )
                 )
             for dir_day in sorted(
@@ -2517,7 +2816,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 actual_deleted_tables.add(tbl)
                 actual_deleted_days_by_table[tbl] = hist_for_tbl
                 actual_deleted_modules.update(
-                    _tbl_to_mods.get(tbl, ()) or _limit_tbl_to_mods.get(tbl, ())
+                    _tbl_to_mods.get(tbl, ()) or _LIMIT_TABLE_TO_STAGE_MOD.get(tbl, ())
                 )
     if guard_active and actual_deleted_hist_days:
         _raise_if_large_invalidation_blocked(
@@ -2570,9 +2869,13 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             status="STALE",
             invalidated_reason="UPSTREAM_SOURCE_CHANGED",
         )
+    _progress_inval_table_days: dict[str, set[date]] = {}
     for tbl, days_set in _all_inval_table_days.items():
         if not days_set:
             continue
+        progress_tbl = _LIMIT_TABLE_TO_PROGRESS_TABLE.get(tbl, tbl)
+        _progress_inval_table_days.setdefault(progress_tbl, set()).update(days_set)
+    for tbl, days_set in _progress_inval_table_days.items():
         cursor.execute(
             """UPDATE stock.data_job_progress AS p
                SET status='NOT_COMPUTED', completed_units=0, expected_rows=NULL,

@@ -7401,23 +7401,80 @@ def _cleanup_preview_in_cursor(
         spec.get("cleanup_tables", (spec["child_table"], spec["parent_table"]))
     )
     affected_sessions = set(sessions)
-    limit_observation_days: tuple[date, ...] = ()
-    if (
-        module_code
-        in {
-            "PRICE_LIMITS",
-            "LIMIT_UP_LADDER",
-        }
-        and specialty_ready
-    ):
+    limit_preview_counts: dict[str, int] = {}
+    limit_preview_cov_days: set[date] = set()
+    if specialty_ready:
         from stock_a.storage.postgres.limit_research import (
-            limit_cleanup_observation_days,
+            limit_schema_ready_in_cursor,
+            preview_limit_day_dependencies_in_cursor,
+            preview_limit_formal_dependencies_in_cursor,
         )
 
-        limit_observation_days = limit_cleanup_observation_days(
-            cursor, sessions=sessions, cutoff=cutoff
-        )
-        affected_sessions.update(limit_observation_days)
+        if limit_schema_ready_in_cursor(cursor):
+            if module_code in {"PRICE_LIMITS", "LIMIT_UP_LADDER"}:
+                lp = preview_limit_day_dependencies_in_cursor(
+                    cursor,
+                    sessions=sessions,
+                    include_outcomes=(module_code == "PRICE_LIMITS"),
+                )
+                for ltbl, lcnt in lp["counts_by_table"].items():
+                    if int(lcnt or 0) > 0:
+                        limit_preview_counts[ltbl] = limit_preview_counts.get(
+                            ltbl, 0
+                        ) + int(lcnt)
+                limit_preview_cov_days.update(
+                    lp["affected_sessions_by_table"].get(
+                        "stock.limit_research_coverage_day", ()
+                    )
+                )
+                affected_sessions.update(lp["affected_sessions"])
+            elif module_code in {"FORMAL_COHORT", "FORMAL_BENCHMARK_M5"}:
+                from stock_a.storage.postgres.formal_cohort import (
+                    ALL_FORMAL_COHORT_RULES,
+                )
+
+                scoped_preview_clear = (
+                    module_code == "FORMAL_COHORT"
+                    and cohort_rules is not None
+                    and cohort_rules != tuple(sorted(ALL_FORMAL_COHORT_RULES))
+                )
+                for version in versions:
+                    v_session = version["target_session"]
+                    dep_ids = version.get("dependent_ids", {})
+                    if module_code == "FORMAL_BENCHMARK_M5":
+                        lp = preview_limit_formal_dependencies_in_cursor(
+                            cursor,
+                            discovery_rows=(),
+                            industry_session=v_session,
+                            industry_symbols=None,
+                        )
+                    else:
+                        disc_rows, ind_syms = _resolve_limit_formal_cleanup_inputs(
+                            cursor,
+                            session=v_session,
+                            observation_ids=list(dep_ids.get("observation_ids", ())),
+                            evaluation_ids=list(dep_ids.get("evaluation_ids", ())),
+                            benchmark_only=False,
+                        )
+                        lp = preview_limit_formal_dependencies_in_cursor(
+                            cursor,
+                            discovery_rows=disc_rows,
+                            industry_session=v_session,
+                            industry_symbols=None
+                            if not scoped_preview_clear
+                            else ind_syms,
+                        )
+                    for ltbl, lcnt in lp["counts_by_table"].items():
+                        if int(lcnt or 0) > 0:
+                            limit_preview_counts[ltbl] = limit_preview_counts.get(
+                                ltbl, 0
+                            ) + int(lcnt)
+                    limit_preview_cov_days.update(
+                        lp["affected_sessions_by_table"].get(
+                            "stock.limit_research_coverage_day", ()
+                        )
+                    )
+                    affected_sessions.update(lp["affected_sessions"])
     for version in versions:
         affected_sessions.update(
             session
@@ -7444,6 +7501,11 @@ def _cleanup_preview_in_cursor(
     if r03_cascade_preview["affected_sessions"]:
         affected_sessions.update(r03_cascade_preview["affected_sessions"])
         ordered_affected_sessions = tuple(sorted(affected_sessions))
+    for ltbl, lcnt in limit_preview_counts.items():
+        if lcnt > 0:
+            if ltbl not in tables:
+                tables.append(ltbl)
+            rows_by_table[ltbl] = rows_by_table.get(ltbl, 0) + int(lcnt)
     affected_rows = sum(rows_by_table.values())
     source_versions = sorted(
         {
@@ -7456,7 +7518,11 @@ def _cleanup_preview_in_cursor(
         *[
             {
                 "table": table,
-                "relation": "纳入本次精确模块清理顺序",
+                "relation": (
+                    "依赖清理会话的涨停专题可再生子行同步物理清理"
+                    if table in limit_preview_counts
+                    else "纳入本次精确模块清理顺序"
+                ),
                 "rows": rows_by_table[table],
                 "handled": True,
             }
@@ -7473,12 +7539,12 @@ def _cleanup_preview_in_cursor(
             for blocker in blockers
         ],
     ]
-    if limit_observation_days:
+    if limit_preview_cov_days:
         dependency_rows.append(
             {
-                "table": "stock.limit_tracking_day",
-                "relation": "依赖清理会话的涨停专题观察转为待补",
-                "rows": len(limit_observation_days),
+                "table": "stock.limit_research_coverage_day",
+                "relation": "保护真实T0事件，对应出生覆盖日标记为待重核",
+                "rows": len(limit_preview_cov_days),
                 "handled": True,
             }
         )
@@ -7508,6 +7574,10 @@ def _cleanup_preview_in_cursor(
         "target_sessions": [session.isoformat() for session in sessions],
         "affected_target_sessions": [
             session.isoformat() for session in ordered_affected_sessions
+        ],
+        "limit_preview_counts": dict(sorted(limit_preview_counts.items())),
+        "limit_preview_cov_days": [
+            d.isoformat() for d in sorted(limit_preview_cov_days)
         ],
         "cutoff": cutoff.isoformat(),
         "versions": versions_for_key,
@@ -7591,22 +7661,19 @@ def _cleanup_preview_date(value: Any) -> date:
     )
 
 
-def _invalidate_limit_before_formal_cleanup(
+def _resolve_limit_formal_cleanup_inputs(
     cursor: Any,
     *,
     session: date,
     observation_ids: Sequence[int] | None = None,
     evaluation_ids: Sequence[int] | None = None,
-    all_industry: bool = True,
     benchmark_only: bool = False,
-) -> None:
-    from .formal_cohort import (
-        FORMAL_STOCK_RULES,
-        invalidate_limit_from_cohort_changes,
-    )
+) -> tuple[list[tuple[date, str, str]], list[str]]:
+    """预览与执行共用：在删除 formal 行前定位实际关联的涨停专题发现记录与行业受影响股票。"""
+    from .formal_cohort import FORMAL_STOCK_RULES
 
-    discovery_rows = []
-    industry_symbols = []
+    discovery_rows: list[tuple[date, str, str]] = []
+    industry_symbols: list[str] = []
     if not benchmark_only:
         cursor.execute(
             """
@@ -7638,7 +7705,28 @@ def _invalidate_limit_before_formal_cleanup(
             (session, list(FORMAL_STOCK_RULES), evaluation_ids, evaluation_ids),
         )
         discovery_rows.extend(cursor.fetchall())
-    invalidate_limit_from_cohort_changes(
+    return discovery_rows, industry_symbols
+
+
+def _invalidate_limit_before_formal_cleanup(
+    cursor: Any,
+    *,
+    session: date,
+    observation_ids: Sequence[int] | None = None,
+    evaluation_ids: Sequence[int] | None = None,
+    all_industry: bool = True,
+    benchmark_only: bool = False,
+) -> dict[str, Any]:
+    from .formal_cohort import invalidate_limit_from_cohort_changes
+
+    discovery_rows, industry_symbols = _resolve_limit_formal_cleanup_inputs(
+        cursor,
+        session=session,
+        observation_ids=observation_ids,
+        evaluation_ids=evaluation_ids,
+        benchmark_only=benchmark_only,
+    )
+    return invalidate_limit_from_cohort_changes(
         cursor,
         discovery_rows=discovery_rows,
         industry_session=session,
@@ -7760,6 +7848,38 @@ def clear_derived_module(
                 )
                 session_rows[table] = session_rows.get(table, 0) + 1
 
+        limit_cleanup_reports: list[dict[str, Any]] = []
+
+        def record_limit_cleanup_report(rep: Mapping[str, Any] | None) -> None:
+            if not isinstance(rep, Mapping):
+                return
+            del_counts = rep.get("deleted_by_table") or {}
+            del_days_map = rep.get("deleted_days_by_table") or {}
+            inv_days_map = rep.get("invalidated_days_by_table") or {}
+            if not (del_counts or del_days_map or inv_days_map):
+                return
+            limit_cleanup_reports.append(dict(rep))
+            for tbl, cnt in del_counts.items():
+                c_int = int(cnt or 0)
+                if c_int <= 0:
+                    continue
+                deleted_rows[str(tbl)] = deleted_rows.get(str(tbl), 0) + c_int
+                d_days = sorted(
+                    {d for d in (del_days_map.get(tbl) or ()) if type(d) is date}
+                )
+                if len(d_days) == 1:
+                    s_iso = d_days[0].isoformat()
+                    day_counts = deleted_by_session.setdefault(
+                        s_iso, {name: 0 for name in cleanup_count_tables}
+                    )
+                    day_counts[str(tbl)] = day_counts.get(str(tbl), 0) + c_int
+                elif d_days:
+                    for d_obj in d_days:
+                        deleted_by_session.setdefault(
+                            d_obj.isoformat(),
+                            {name: 0 for name in cleanup_count_tables},
+                        )
+
         d2_cleanup_started = False
         for version in preview["versions"]:
             target_session = date.fromisoformat(version["target_session"])
@@ -7780,12 +7900,14 @@ def clear_derived_module(
                 observation_ids = list(dependent_ids.get("observation_ids", ()))
                 evaluation_ids = list(dependent_ids.get("evaluation_ids", ()))
                 target_keys = [f"OBS:{item}" for item in observation_ids]
-                _invalidate_limit_before_formal_cleanup(
-                    cursor,
-                    session=target_session,
-                    observation_ids=observation_ids,
-                    evaluation_ids=evaluation_ids,
-                    all_industry=not scoped_cohort_clear,
+                record_limit_cleanup_report(
+                    _invalidate_limit_before_formal_cleanup(
+                        cursor,
+                        session=target_session,
+                        observation_ids=observation_ids,
+                        evaluation_ids=evaluation_ids,
+                        all_industry=not scoped_cohort_clear,
+                    )
                 )
                 for table, query, params in (
                     (
@@ -7895,10 +8017,12 @@ def clear_derived_module(
             elif module_code == "FORMAL_BENCHMARK_M5":
                 dependent_ids = version.get("dependent_ids", {})
                 observation_ids = list(dependent_ids.get("observation_ids", ()))
-                _invalidate_limit_before_formal_cleanup(
-                    cursor,
-                    session=target_session,
-                    benchmark_only=True,
+                record_limit_cleanup_report(
+                    _invalidate_limit_before_formal_cleanup(
+                        cursor,
+                        session=target_session,
+                        benchmark_only=True,
+                    )
                 )
                 for table, query, params in (
                     (
@@ -8426,11 +8550,13 @@ def clear_derived_module(
                 )
 
                 if source_raw.has_applied_migration(config, 126):
-                    invalidate_limit_day_dependencies(
-                        cursor,
-                        session=target_session,
-                        cutoff=cutoff,
-                        relimit_symbols=None,
+                    record_limit_cleanup_report(
+                        invalidate_limit_day_dependencies(
+                            cursor,
+                            session=target_session,
+                            cutoff=cutoff,
+                            relimit_symbols=None,
+                        )
                     )
             elif module_code == "LIMIT_UP_LADDER":
                 cursor.execute(
@@ -8449,8 +8575,10 @@ def clear_derived_module(
                 )
 
                 if source_raw.has_applied_migration(config, 126):
-                    invalidate_limit_day_dependencies(
-                        cursor, session=target_session, cutoff=cutoff
+                    record_limit_cleanup_report(
+                        invalidate_limit_day_dependencies(
+                            cursor, session=target_session, cutoff=cutoff
+                        )
                     )
             elif module_code == "CROSS_SECTION":
                 cursor.execute(
@@ -8649,7 +8777,9 @@ def clear_derived_module(
             )
             r05_t0_sessions = [row[0] for row in cursor.fetchall()]
             for t0_session in r05_t0_sessions:
-                _invalidate_limit_before_formal_cleanup(cursor, session=t0_session)
+                record_limit_cleanup_report(
+                    _invalidate_limit_before_formal_cleanup(cursor, session=t0_session)
+                )
                 for table, query in (
                     (
                         "stock.formal_structure_first_events",
@@ -9556,7 +9686,11 @@ def clear_derived_module(
                 )
 
             for target_session in reversed(r05_invalidated_sessions):
-                _invalidate_limit_before_formal_cleanup(cursor, session=target_session)
+                record_limit_cleanup_report(
+                    _invalidate_limit_before_formal_cleanup(
+                        cursor, session=target_session
+                    )
+                )
                 cursor.execute(
                     """SELECT id FROM stock.formal_cohort_evaluations
                        WHERE target_session=%s ORDER BY id""",
@@ -9882,10 +10016,30 @@ def clear_derived_module(
                     invalidated_reason="DERIVED_RESULT_CLEARED",
                 )
 
+        limit_invalidation_report: dict[str, Any] | None = None
+        if limit_cleanup_reports:
+            from stock_a.storage.postgres.data_jobs_invalidation import (
+                finalize_limit_invalidation_in_cursor,
+            )
+
+            limit_invalidation_report = finalize_limit_invalidation_in_cursor(
+                cursor,
+                limit_reports=limit_cleanup_reports,
+                cutoff=cutoff,
+                current_job_id=current_job_id,
+                max_unconfirmed_invalidation_days=None,
+                reason_message="上游派生模块已显式清理，受影响涨停专题结果已同步清理并失效。",
+            )
+
         result = {
             **preview,
             "status": "CLEARED"
-            if preview["affected_rows"] or r05_cascade_changed
+            if preview["affected_rows"]
+            or r05_cascade_changed
+            or bool(
+                limit_invalidation_report
+                and limit_invalidation_report.get("deleted_by_table")
+            )
             else "NO_CHANGE",
             "deleted_rows_by_table": deleted_rows,
             "deleted_rows_by_session": deleted_by_session,
@@ -9900,6 +10054,7 @@ def clear_derived_module(
             if module_code in r05_upstream_clear_modules
             else [],
             "invalidated_progress_units": len(invalidated_rows),
+            "limit_invalidation": limit_invalidation_report,
             "database_write_attempted": True,
             "source_io_attempted": False,
         }

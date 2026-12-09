@@ -577,6 +577,10 @@ def persist_market_index_daily_bars(
     captured_at: datetime | None = None,
     pit_status: str = "NON_PIT_RETROSPECTIVE",
     primary_market_symbol: str | None = None,
+    cutoff: date | None = None,
+    current_job_id: Any = None,
+    max_unconfirmed_invalidation_days: int | None = None,
+    confirmed_invalidation_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """单事务幂等写入通用参考指数日线表（INDEX_POINT/RAW_UNADJUSTED）；同键异内容拒绝回滚。"""
     if type(source_capture_id) is not int or source_capture_id <= 0:
@@ -634,6 +638,9 @@ def persist_market_index_daily_bars(
         inserted = 0
         unchanged = 0
         changed_sessions = set()
+        limit_inval_reports: list[dict[str, Any]] = []
+        limit_changed_index_symbols: set[str] = set()
+        invalidation_report: dict[str, Any] | None = None
         for item in normalized:
             vals = (
                 item["official_code"],
@@ -729,12 +736,15 @@ def persist_market_index_daily_bars(
             ):
                 from .limit_research import invalidate_limit_market_benchmark
 
-                invalidate_limit_market_benchmark(
+                rep = invalidate_limit_market_benchmark(
                     cursor,
                     symbol=item["source_symbol"],
                     is_primary_market=(item["source_symbol"] == primary_market_symbol),
                     session=item["session_date"],
                 )
+                if rep.get("deleted_by_table") or rep.get("invalidated_days_by_table"):
+                    limit_inval_reports.append(rep)
+                    limit_changed_index_symbols.add(item["source_symbol"])
         touched_sessions = sorted(
             {
                 item["session_date"]
@@ -742,6 +752,33 @@ def persist_market_index_daily_bars(
                 if type(item["session_date"]) is date
             }
         )
+        if limit_inval_reports:
+            from stock_a.storage.postgres.data_jobs_invalidation import (
+                finalize_limit_invalidation_in_cursor,
+            )
+
+            eff_cutoff = (
+                cutoff
+                if type(cutoff) is date
+                else (touched_sessions[-1] if touched_sessions else date.today())
+            )
+            effective_guard_days = (
+                15
+                if (
+                    current_job_id is None and max_unconfirmed_invalidation_days is None
+                )
+                else max_unconfirmed_invalidation_days
+            )
+            invalidation_report = finalize_limit_invalidation_in_cursor(
+                cursor,
+                limit_reports=limit_inval_reports,
+                cutoff=eff_cutoff,
+                current_job_id=current_job_id,
+                changed_symbols=sorted(limit_changed_index_symbols),
+                max_unconfirmed_invalidation_days=effective_guard_days,
+                confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
+                reason_message="参考指数日线基准发生业务变化，涨停专题期限结果已失效。",
+            )
         if changed_sessions:
             # 环境展示前态递推依赖此前指数趋势轴。先失效已经持久化的实际连续后继。
             cursor.execute(
@@ -797,6 +834,7 @@ def persist_market_index_daily_bars(
         "inserted_count": inserted,
         "unchanged_count": unchanged,
         "row_count": len(normalized),
+        "invalidation": invalidation_report,
     }
 
 

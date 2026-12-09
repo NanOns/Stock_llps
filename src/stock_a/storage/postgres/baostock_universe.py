@@ -597,9 +597,42 @@ def persist_baostock_stock_basic(
                     )
                 )
             if changed_periods and has_applied_migration(config, 126):
+                from stock_a.storage.postgres.data_jobs_invalidation import (
+                    finalize_limit_invalidation_in_cursor,
+                )
                 from .limit_research import invalidate_limit_identity_revisions
 
-                invalidate_limit_identity_revisions(cursor, periods=changed_periods)
+                limit_rep = invalidate_limit_identity_revisions(
+                    cursor, periods=changed_periods
+                )
+                if limit_rep.get("deleted_by_table") or limit_rep.get(
+                    "invalidated_days_by_table"
+                ):
+                    eff_cutoff = (
+                        cutoff
+                        if type(cutoff) is date
+                        else max(
+                            (
+                                d
+                                for days in (
+                                    limit_rep.get("invalidated_days_by_table") or {}
+                                ).values()
+                                for d in days
+                                if type(d) is date
+                            ),
+                            default=date.today(),
+                        )
+                    )
+                    invalidation_report = finalize_limit_invalidation_in_cursor(
+                        cursor,
+                        limit_reports=(limit_rep,),
+                        cutoff=eff_cutoff,
+                        current_job_id=current_job_id,
+                        changed_symbols=sorted({sym for sym, _ in changed_periods}),
+                        max_unconfirmed_invalidation_days=effective_guard_days,
+                        confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
+                        reason_message="证券主资料身份发生业务变化，涨停专题派生结果已失效。",
+                    )
 
     return {
         "status": "PERSISTED",
@@ -932,9 +965,28 @@ def persist_baostock_session_directory(
                 )
                 limit_dir_handled = limit_dir_ready
             if limit_dir_ready and not limit_dir_handled:
+                from stock_a.storage.postgres.data_jobs_invalidation import (
+                    finalize_limit_invalidation_in_cursor,
+                )
                 from .limit_research import invalidate_limit_directory_session
 
-                invalidate_limit_directory_session(cursor, session=session_date)
+                limit_rep = invalidate_limit_directory_session(
+                    cursor, session=session_date
+                )
+                if limit_rep.get("deleted_by_table") or limit_rep.get(
+                    "invalidated_days_by_table"
+                ):
+                    eff_cutoff = cutoff if type(cutoff) is date else session_date
+                    invalidation_report = finalize_limit_invalidation_in_cursor(
+                        cursor,
+                        limit_reports=(limit_rep,),
+                        cutoff=eff_cutoff,
+                        current_job_id=current_job_id,
+                        changed_symbols=affected,
+                        max_unconfirmed_invalidation_days=effective_guard_days,
+                        confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
+                        reason_message="逐日全A名录发生业务变化，涨停专题派生结果已失效。",
+                    )
 
     return {
         "status": "PERSISTED",

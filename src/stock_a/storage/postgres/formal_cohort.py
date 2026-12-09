@@ -494,25 +494,36 @@ def invalidate_limit_from_cohort_changes(
     discovery_rows: Sequence[tuple[date, str, str]],
     industry_session: date | None = None,
     industry_symbols: Sequence[str] | None = None,
-) -> None:
-    """衔接已部署专题，使用上游实际变更的股票与日期。"""
-    cursor.execute("SELECT to_regclass('stock.limit_research_outcome') IS NOT NULL")
-    if not cursor.fetchone()[0]:
-        return
-    from .limit_research import invalidate_limit_discovery, invalidate_limit_industry
+) -> dict[str, Any]:
+    """衔接已部署专题，使用上游实际变更的股票与日期，返回合并后的真实失效报告。"""
+    from .limit_research import (
+        _merge_limit_inval_reports,
+        _new_limit_inval_report,
+        invalidate_limit_discovery,
+        invalidate_limit_industry,
+        limit_schema_ready_in_cursor,
+    )
 
-    invalidate_limit_discovery(
-        cursor,
-        changes={
-            (day, symbol)
-            for day, symbol, rule in discovery_rows
-            if rule in FORMAL_STOCK_RULES
-        },
+    if not limit_schema_ready_in_cursor(cursor):
+        return _new_limit_inval_report()
+    reports: list[dict[str, Any]] = []
+    reports.append(
+        invalidate_limit_discovery(
+            cursor,
+            changes={
+                (day, symbol)
+                for day, symbol, rule in discovery_rows
+                if rule in FORMAL_STOCK_RULES
+            },
+        )
     )
     if industry_session is not None:
-        invalidate_limit_industry(
-            cursor, session=industry_session, symbols=industry_symbols
+        reports.append(
+            invalidate_limit_industry(
+                cursor, session=industry_session, symbols=industry_symbols
+            )
         )
+    return _merge_limit_inval_reports(reports)
 
 
 def persist_formal_cohort_day(
@@ -848,26 +859,29 @@ def persist_formal_cohort_day(
                 - h_non_rebase_changed_obs_ids
                 - current_existing_ids
             )
-            if descendant_ids:
-                cursor.execute(
-                    """DELETE FROM stock.formal_research_observations
+            cohort_limit_reports: list[dict[str, Any]] = []
+        if descendant_ids:
+            cursor.execute(
+                """DELETE FROM stock.formal_research_observations
                        WHERE id=ANY(%s::bigint[]) AND time_lane='H'
                        RETURNING t0_session, source_symbol, rule_id, entity_type, enrollment_kind""",
-                    (sorted(descendant_ids),),
+                (sorted(descendant_ids),),
+            )
+            descendant_industry: dict[date, set[str]] = {}
+            for day, symbol, rule, entity_type, kind in cursor.fetchall():
+                if symbol and entity_type == "STOCK":
+                    if kind in {"ENTRY", "REENTRY"}:
+                        discovery_rows.append((day, symbol, rule))
+                    descendant_industry.setdefault(day, set()).add(symbol)
+            for day, symbols in descendant_industry.items():
+                rep = invalidate_limit_from_cohort_changes(
+                    cursor,
+                    discovery_rows=(),
+                    industry_session=day,
+                    industry_symbols=sorted(symbols),
                 )
-                descendant_industry: dict[date, set[str]] = {}
-                for day, symbol, rule, entity_type, kind in cursor.fetchall():
-                    if symbol and entity_type == "STOCK":
-                        if kind in {"ENTRY", "REENTRY"}:
-                            discovery_rows.append((day, symbol, rule))
-                        descendant_industry.setdefault(day, set()).add(symbol)
-                for day, symbols in descendant_industry.items():
-                    invalidate_limit_from_cohort_changes(
-                        cursor,
-                        discovery_rows=(),
-                        industry_session=day,
-                        industry_symbols=sorted(symbols),
-                    )
+                if rep.get("deleted_by_table") or rep.get("invalidated_days_by_table"):
+                    cohort_limit_reports.append(rep)
         eval_id_by_key: dict[tuple[str, str, str], int] = {}
         eval_placeholders = ", ".join(["%s"] * len(_EVAL_COLUMNS))
         eval_cols_sql = ", ".join(_EVAL_COLUMNS)
@@ -1222,8 +1236,10 @@ def persist_formal_cohort_day(
                 expected_row_count=counts,
             )
 
+        limit_invalidation: dict[str, Any] | None = None
+        final_limit_reports: list[dict[str, Any]] = list(cohort_limit_reports)
         if discovery_rows or basket_inputs_changed or industry_symbols:
-            invalidate_limit_from_cohort_changes(
+            rep = invalidate_limit_from_cohort_changes(
                 cursor,
                 discovery_rows=discovery_rows,
                 industry_session=target_session
@@ -1232,6 +1248,21 @@ def persist_formal_cohort_day(
                 industry_symbols=None
                 if basket_inputs_changed
                 else sorted(industry_symbols),
+            )
+            if rep.get("deleted_by_table") or rep.get("invalidated_days_by_table"):
+                final_limit_reports.append(rep)
+        if final_limit_reports:
+            from stock_a.storage.postgres.data_jobs_invalidation import (
+                finalize_limit_invalidation_in_cursor,
+            )
+
+            limit_invalidation = finalize_limit_invalidation_in_cursor(
+                cursor,
+                limit_reports=final_limit_reports,
+                cutoff=target_session,
+                current_job_id=None,
+                max_unconfirmed_invalidation_days=None,
+                reason_message="正式 Cohort 成员或行业基准引用发生变化，涨停专题派生结果已失效。",
             )
 
     return {
@@ -1242,6 +1273,7 @@ def persist_formal_cohort_day(
         "inserted_subrows": subrow_count,
         "inserted_observations": obs_count,
         "status": "PERSISTED",
+        "limit_invalidation": limit_invalidation,
     }
 
 
