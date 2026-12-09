@@ -1,6 +1,7 @@
 """涨停专题覆盖与独立样本的 PostgreSQL 写入。"""
 
 from bisect import bisect_left
+from collections import Counter
 from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -56,16 +57,47 @@ def _merge_limit_inval(
     row_count: int = 0,
     deleted_days: Sequence[date] | Set[date] = (),
     invalidated_days: Sequence[date] | Set[date] = (),
+    deleted_counts_by_day: Mapping[date, int] | None = None,
 ) -> None:
     if row_count > 0:
         target["deleted_by_table"][table] = target["deleted_by_table"].get(
             table, 0
         ) + int(row_count)
-    if deleted_days:
-        valid = {d for d in deleted_days if type(d) is date}
+    if deleted_counts_by_day:
+        day_counts_map = target.setdefault(
+            "deleted_counts_by_table_session", {}
+        ).setdefault(table, {})
+        valid_days: set[date] = set()
+        for d, cnt in deleted_counts_by_day.items():
+            c_int = int(cnt or 0)
+            if type(d) is date and c_int > 0:
+                day_counts_map[d] = day_counts_map.get(d, 0) + c_int
+                valid_days.add(d)
+        if valid_days:
+            target["deleted_days_by_table"].setdefault(table, set()).update(valid_days)
+            target["invalidated_days_by_table"].setdefault(table, set()).update(
+                valid_days
+            )
+    elif deleted_days:
+        valid_list = [d for d in deleted_days if type(d) is date]
+        valid = set(valid_list)
         if valid:
             target["deleted_days_by_table"].setdefault(table, set()).update(valid)
             target["invalidated_days_by_table"].setdefault(table, set()).update(valid)
+            if row_count > 0:
+                day_counts_map = target.setdefault(
+                    "deleted_counts_by_table_session", {}
+                ).setdefault(table, {})
+                if isinstance(deleted_days, Sequence) and len(valid_list) == int(
+                    row_count
+                ):
+                    for d, c_int in Counter(valid_list).items():
+                        day_counts_map[d] = day_counts_map.get(d, 0) + c_int
+                elif len(valid) == 1:
+                    only_day = next(iter(valid))
+                    day_counts_map[only_day] = day_counts_map.get(only_day, 0) + int(
+                        row_count
+                    )
     if invalidated_days:
         valid = {d for d in invalidated_days if type(d) is date}
         if valid:
@@ -76,28 +108,42 @@ def _new_limit_inval_report() -> dict[str, Any]:
     return {
         "deleted_by_table": {},
         "deleted_days_by_table": {},
+        "deleted_counts_by_table_session": {},
         "invalidated_days_by_table": {},
+        "changed_symbols": set(),
     }
 
 
 def _merge_limit_inval_reports(
     reports: Sequence[Mapping[str, Any] | None],
 ) -> dict[str, Any]:
-    """合并多个涨停专题失效报告，保留每张表的真实删行数、物理删除日与受影响业务日。"""
+    """合并多个涨停专题失效报告，保留每张表的真实删行数、逐日删行数、物理删除日与受影响业务日。"""
     merged = _new_limit_inval_report()
     for rep in reports:
         if not isinstance(rep, Mapping):
             continue
         del_counts = rep.get("deleted_by_table") or {}
         del_days_map = rep.get("deleted_days_by_table") or {}
+        del_counts_by_day_map = rep.get("deleted_counts_by_table_session") or {}
         inv_days_map = rep.get("invalidated_days_by_table") or {}
-        for tbl in set(del_counts) | set(del_days_map) | set(inv_days_map):
+        changed_syms = rep.get("changed_symbols") or ()
+        if changed_syms:
+            merged["changed_symbols"].update(
+                str(s).strip().upper() for s in changed_syms if s
+            )
+        for tbl in (
+            set(del_counts)
+            | set(del_days_map)
+            | set(del_counts_by_day_map)
+            | set(inv_days_map)
+        ):
             _merge_limit_inval(
                 merged,
                 table=str(tbl),
                 row_count=int(del_counts.get(tbl, 0) or 0),
                 deleted_days=del_days_map.get(tbl) or (),
                 invalidated_days=inv_days_map.get(tbl) or (),
+                deleted_counts_by_day=del_counts_by_day_map.get(tbl) or None,
             )
     return merged
 
@@ -299,13 +345,14 @@ def _delete_limit_tracking_days_in_cursor(
         (ordered,),
     )
     td_rows = cursor.fetchall()
-    td_days = sorted({row[0] for row in td_rows if type(row[0]) is date})
+    td_raw_days = [row[0] for row in td_rows if type(row[0]) is date]
+    td_days = sorted(set(td_raw_days))
     if td_rows:
         _merge_limit_inval(
             report,
             table="stock.limit_tracking_day",
             row_count=len(td_rows),
-            deleted_days=td_days,
+            deleted_days=td_raw_days,
         )
     return td_days
 
@@ -341,11 +388,13 @@ def preview_limit_day_dependencies_in_cursor(
     """只读精确预览清理指定会话（PRICE_LIMITS/LIMIT_UP_LADDER）实际影响的涨停专题表、行数与业务日（不截断晚存日）。"""
     ordered = sorted({d for d in sessions if type(d) is date})
     counts_by_table: dict[str, int] = {}
+    counts_by_table_session: dict[str, dict[str, int]] = {}
     affected_sessions_by_table: dict[str, set[date]] = {}
     affected_sessions: set[date] = set()
     if not ordered or not limit_schema_ready_in_cursor(cursor):
         return {
             "counts_by_table": counts_by_table,
+            "counts_by_table_session": counts_by_table_session,
             "affected_sessions_by_table": affected_sessions_by_table,
             "affected_sessions": (),
         }
@@ -374,14 +423,13 @@ def preview_limit_day_dependencies_in_cursor(
             (cov_days,),
         )
         for day, cnt in cursor.fetchall():
-            if type(day) is date and int(cnt or 0) > 0:
-                counts_by_table["stock.limit_research_coverage_board_day"] = (
-                    counts_by_table.get("stock.limit_research_coverage_board_day", 0)
-                    + int(cnt)
-                )
-                affected_sessions_by_table.setdefault(
-                    "stock.limit_research_coverage_board_day", set()
-                ).add(day)
+            c_int = int(cnt or 0)
+            if type(day) is date and c_int > 0:
+                tbl_b = "stock.limit_research_coverage_board_day"
+                counts_by_table[tbl_b] = counts_by_table.get(tbl_b, 0) + c_int
+                day_map = counts_by_table_session.setdefault(tbl_b, {})
+                day_map[day.isoformat()] = day_map.get(day.isoformat(), 0) + c_int
+                affected_sessions_by_table.setdefault(tbl_b, set()).add(day)
                 affected_sessions.add(day)
 
     obs_days = limit_cleanup_observation_days(cursor, sessions=ordered, cutoff=None)
@@ -403,8 +451,11 @@ def preview_limit_day_dependencies_in_cursor(
                 (obs_list,),
             )
             for day, cnt in cursor.fetchall():
-                if type(day) is date and int(cnt or 0) > 0:
-                    counts_by_table[tbl] = counts_by_table.get(tbl, 0) + int(cnt)
+                c_int = int(cnt or 0)
+                if type(day) is date and c_int > 0:
+                    counts_by_table[tbl] = counts_by_table.get(tbl, 0) + c_int
+                    day_map = counts_by_table_session.setdefault(tbl, {})
+                    day_map[day.isoformat()] = day_map.get(day.isoformat(), 0) + c_int
                     affected_sessions_by_table.setdefault(tbl, set()).add(day)
                     affected_sessions.add(day)
 
@@ -424,17 +475,18 @@ def preview_limit_day_dependencies_in_cursor(
             (ordered,),
         )
         for day, cnt in cursor.fetchall():
-            if type(day) is date and int(cnt or 0) > 0:
-                counts_by_table["stock.limit_research_outcome"] = counts_by_table.get(
-                    "stock.limit_research_outcome", 0
-                ) + int(cnt)
-                affected_sessions_by_table.setdefault(
-                    "stock.limit_research_outcome", set()
-                ).add(day)
+            c_int = int(cnt or 0)
+            if type(day) is date and c_int > 0:
+                tbl_o = "stock.limit_research_outcome"
+                counts_by_table[tbl_o] = counts_by_table.get(tbl_o, 0) + c_int
+                day_map = counts_by_table_session.setdefault(tbl_o, {})
+                day_map[day.isoformat()] = day_map.get(day.isoformat(), 0) + c_int
+                affected_sessions_by_table.setdefault(tbl_o, set()).add(day)
                 affected_sessions.add(day)
 
     return {
         "counts_by_table": counts_by_table,
+        "counts_by_table_session": counts_by_table_session,
         "affected_sessions_by_table": affected_sessions_by_table,
         "affected_sessions": tuple(sorted(affected_sessions)),
     }
@@ -446,17 +498,20 @@ def preview_limit_formal_dependencies_in_cursor(
     discovery_rows: Sequence[tuple[date, str, str]],
     industry_session: date | None = None,
     industry_symbols: Sequence[str] | None = None,
+    industry_scopes: Sequence[tuple[date, Sequence[str] | None]] = (),
 ) -> dict[str, Any]:
-    """只读精确预览正式 Cohort/基准清理实际影响的涨停专题表、行数与业务日（不截断晚存日）。"""
+    """只读精确预览正式 Cohort/基准清理实际影响的涨停专题表、行数与业务日（多日按物理行键去重，不截断晚存日）。"""
     from .formal_cohort import FORMAL_STOCK_RULES
     from stock_a.research.entry_context.sessions import _load_calendar
 
     counts_by_table: dict[str, int] = {}
+    counts_by_table_session: dict[str, dict[str, int]] = {}
     affected_sessions_by_table: dict[str, set[date]] = {}
     affected_sessions: set[date] = set()
     if not limit_schema_ready_in_cursor(cursor):
         return {
             "counts_by_table": counts_by_table,
+            "counts_by_table_session": counts_by_table_session,
             "affected_sessions_by_table": affected_sessions_by_table,
             "affected_sessions": (),
         }
@@ -481,14 +536,14 @@ def preview_limit_formal_dependencies_in_cursor(
         by_birth: dict[date, set[date]] = {}
         for t0, changed_day in cursor.fetchall():
             by_birth.setdefault(t0, set()).add(changed_day)
-        pending: list[date] = []
+        pending: set[date] = set()
         for t0, changed_days in by_birth.items():
             _, _, _, cal_sessions = _load_calendar(t0)
             index = cal_sessions.index(t0)
             if changed_days.intersection(
                 cal_sessions[max(0, index - ACTIVE_SESSION_COUNT) : index]
             ):
-                pending.append(t0)
+                pending.add(t0)
         if pending:
             cursor.execute(
                 """
@@ -516,46 +571,72 @@ def preview_limit_formal_dependencies_in_cursor(
                     (cov_days,),
                 )
                 for day, cnt in cursor.fetchall():
-                    if type(day) is date and int(cnt or 0) > 0:
-                        counts_by_table["stock.limit_research_coverage_board_day"] = (
-                            counts_by_table.get(
-                                "stock.limit_research_coverage_board_day", 0
-                            )
-                            + int(cnt)
+                    c_int = int(cnt or 0)
+                    if type(day) is date and c_int > 0:
+                        tbl_b = "stock.limit_research_coverage_board_day"
+                        counts_by_table[tbl_b] = counts_by_table.get(tbl_b, 0) + c_int
+                        day_map = counts_by_table_session.setdefault(tbl_b, {})
+                        day_map[day.isoformat()] = (
+                            day_map.get(day.isoformat(), 0) + c_int
                         )
-                        affected_sessions_by_table.setdefault(
-                            "stock.limit_research_coverage_board_day", set()
-                        ).add(day)
+                        affected_sessions_by_table.setdefault(tbl_b, set()).add(day)
                         affected_sessions.add(day)
 
-    if industry_session is not None and (
-        industry_symbols is None or bool(industry_symbols)
-    ):
-        ind_syms = list(industry_symbols) if industry_symbols is not None else None
+    all_scopes: list[tuple[date, Sequence[str] | None]] = list(industry_scopes)
+    if industry_session is not None:
+        all_scopes.append((industry_session, industry_symbols))
+    all_day_sessions: set[date] = set()
+    scoped_pairs: set[tuple[date, str]] = set()
+    for sc_session, sc_symbols in all_scopes:
+        if type(sc_session) is not date:
+            continue
+        if sc_symbols is None:
+            all_day_sessions.add(sc_session)
+        else:
+            for sym in sc_symbols:
+                if sym:
+                    scoped_pairs.add((sc_session, str(sym)))
+    scoped_pairs = {
+        (sc_day, sc_sym)
+        for sc_day, sc_sym in scoped_pairs
+        if sc_day not in all_day_sessions
+    }
+    if all_day_sessions or scoped_pairs:
+        pair_days = [p[0] for p in sorted(scoped_pairs)]
+        pair_syms = [p[1] for p in sorted(scoped_pairs)]
         cursor.execute(
             """
-            SELECT o.due_session, COUNT(*)
-            FROM stock.limit_research_outcome o
-            JOIN stock.limit_research_event e
-              ON e.limit_event_id = o.limit_event_id
-            WHERE e.t0_session = %s
-              AND (%s::text[] IS NULL OR e.source_symbol = ANY(%s::text[]))
-            GROUP BY o.due_session
+            SELECT matched.due_session, COUNT(*)
+            FROM (
+                SELECT DISTINCT o.limit_event_id, o.horizon, o.due_session
+                FROM stock.limit_research_outcome o
+                JOIN stock.limit_research_event e
+                  ON e.limit_event_id = o.limit_event_id
+                WHERE e.t0_session = ANY(%s::date[])
+                   OR EXISTS (
+                       SELECT 1
+                       FROM unnest(%s::date[], %s::text[]) AS p(t0_day, sym)
+                       WHERE e.t0_session = p.t0_day
+                         AND e.source_symbol = p.sym
+                   )
+            ) AS matched
+            GROUP BY matched.due_session
             """,
-            (industry_session, ind_syms, ind_syms),
+            (sorted(all_day_sessions), pair_days, pair_syms),
         )
         for day, cnt in cursor.fetchall():
-            if type(day) is date and int(cnt or 0) > 0:
-                counts_by_table["stock.limit_research_outcome"] = counts_by_table.get(
-                    "stock.limit_research_outcome", 0
-                ) + int(cnt)
-                affected_sessions_by_table.setdefault(
-                    "stock.limit_research_outcome", set()
-                ).add(day)
+            c_int = int(cnt or 0)
+            if type(day) is date and c_int > 0:
+                tbl_o = "stock.limit_research_outcome"
+                counts_by_table[tbl_o] = counts_by_table.get(tbl_o, 0) + c_int
+                day_map = counts_by_table_session.setdefault(tbl_o, {})
+                day_map[day.isoformat()] = day_map.get(day.isoformat(), 0) + c_int
+                affected_sessions_by_table.setdefault(tbl_o, set()).add(day)
                 affected_sessions.add(day)
 
     return {
         "counts_by_table": counts_by_table,
+        "counts_by_table_session": counts_by_table_session,
         "affected_sessions_by_table": affected_sessions_by_table,
         "affected_sessions": tuple(sorted(affected_sessions)),
     }
@@ -1289,6 +1370,33 @@ def read_limit_refresh_days(
             (through, restricted, restricted),
         )
         existing_tracking_days = {row[0] for row in cursor.fetchall()}
+        # P05：物理删除后的缺失期限不依赖旧 progress 或已存 tracking_day；
+        # 直接按已确认出生覆盖与官方期限推导 <= through 的到期候选日，仅在真实缺键时补算。
+        cursor.execute(
+            """
+            SELECT DISTINCT e.t0_session
+            FROM stock.limit_research_event e
+            JOIN stock.limit_research_coverage_day d
+              ON d.trade_date = e.t0_session AND NOT d.needs_refresh
+            WHERE e.currently_confirmed
+              AND e.t0_session < %s
+              AND (%s::date[] IS NULL OR e.t0_session = ANY(%s::date[]))
+            """,
+            (through, restricted, restricted),
+        )
+        confirmed_birth_days = [
+            row[0] for row in cursor.fetchall() if type(row[0]) is date
+        ]
+        birth_due_candidates: set[date] = set()
+        if confirmed_birth_days:
+            session_idx_map = {s: i for i, s in enumerate(sessions)}
+            for b_day in confirmed_birth_days:
+                b_idx = session_idx_map.get(b_day)
+                if b_idx is None:
+                    continue
+                for h in OUTCOME_HORIZONS:
+                    if b_idx + h < len(sessions) and sessions[b_idx + h] <= through:
+                        birth_due_candidates.add(sessions[b_idx + h])
         session_set = set(sessions)
         tracking.intersection_update(session_set)
         outcomes.intersection_update(session_set)
@@ -1299,6 +1407,7 @@ def read_limit_refresh_days(
                 | outcomes
                 | existing_tracking_days
                 | outcome_progress_candidates
+                | birth_due_candidates
             )
             & session_set
         )
@@ -3146,10 +3255,17 @@ def persist_limit_birth_from_source(
     directory_reconciled: bool,
     current_job_id: Any = None,
     invalidation_out: dict[str, Any] | None = None,
+    max_unconfirmed_invalidation_days: int | None = None,
+    confirmed_invalidation_fingerprint: str | None = None,
 ) -> LimitDayCoverage:
     """用已选名录与同日现役限价事实生产出生样本。"""
     if session > cutoff:
         raise ValueError("涨停专题目标日超过研究截止")
+    effective_guard_days = (
+        max_unconfirmed_invalidation_days
+        if max_unconfirmed_invalidation_days is not None or current_job_id is not None
+        else 15
+    )
     with _transaction(config, write=True) as (_, cursor, _):
         cursor.execute(
             """
@@ -3347,12 +3463,23 @@ def persist_limit_birth_from_source(
                 finalize_limit_invalidation_in_cursor,
             )
 
+            birth_changed_symbols = sorted(
+                {
+                    str(sym).strip().upper()
+                    for sym in (birth_inval_report.get("changed_symbols") or ())
+                    if sym
+                }
+            )
+            if not birth_changed_symbols:
+                birth_changed_symbols = [f"LIMIT_BIRTH:{session.isoformat()}"]
             finalized = finalize_limit_invalidation_in_cursor(
                 cursor,
                 limit_reports=(birth_inval_report,),
                 cutoff=cutoff,
                 current_job_id=current_job_id,
-                max_unconfirmed_invalidation_days=None,
+                changed_symbols=birth_changed_symbols,
+                max_unconfirmed_invalidation_days=effective_guard_days,
+                confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
                 reason_message="涨停专题出生分类或成员纠错，受影响观察与期限结果已失效。",
             )
             if invalidation_out is not None:
@@ -5022,6 +5149,11 @@ def replace_limit_birth_day(
     membership_changed = previous_births != {
         symbol: birth.listing_start for symbol, birth in births.items()
     }
+    report["changed_symbols"].update(
+        str(sym).strip().upper()
+        for sym in (set(previous_births) ^ set(confirmed) | set(disproven))
+        if sym
+    )
     cursor.execute(
         """
         SELECT assessment_status = 'COMPLETE' FROM stock.limit_research_coverage_day

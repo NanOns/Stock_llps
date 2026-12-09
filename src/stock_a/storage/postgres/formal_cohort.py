@@ -6,6 +6,7 @@ from datetime import date
 from fractions import Fraction
 from statistics import median
 from typing import Any, Mapping, Sequence
+from uuid import UUID
 
 from stock_a.domain.formal_cohort_registration import (
     ObservationBusinessKey,
@@ -535,8 +536,20 @@ def persist_formal_cohort_day(
     observations: Sequence[tuple[Any, ...]],
     time_lane: str = "H",
     selected_rules: Sequence[str] | None = None,
+    research_cutoff: date | None = None,
+    current_job_id: UUID | None = None,
+    max_unconfirmed_invalidation_days: int | None = None,
+    confirmed_invalidation_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """按短业务键幂等替换指定规则，复用评价和T0观察的稳定ID。"""
+    effective_cutoff = (
+        research_cutoff if research_cutoff is not None else target_session
+    )
+    effective_guard_days = (
+        max_unconfirmed_invalidation_days
+        if max_unconfirmed_invalidation_days is not None or current_job_id is not None
+        else 15
+    )
     supplied_rules = (
         tuple(selected_rules)
         if selected_rules is not None
@@ -1256,12 +1269,23 @@ def persist_formal_cohort_day(
                 finalize_limit_invalidation_in_cursor,
             )
 
+            cohort_changed_symbols = sorted(
+                {str(sym).strip().upper() for _, sym, _ in discovery_rows if sym}
+                | {str(sym).strip().upper() for sym in industry_symbols if sym}
+            )
+            if not cohort_changed_symbols:
+                cohort_changed_symbols = [
+                    f"COHORT:{target_session.isoformat()}:{rule}"
+                    for rule in sorted(set(rules))
+                ]
             limit_invalidation = finalize_limit_invalidation_in_cursor(
                 cursor,
                 limit_reports=final_limit_reports,
-                cutoff=target_session,
-                current_job_id=None,
-                max_unconfirmed_invalidation_days=None,
+                cutoff=effective_cutoff,
+                current_job_id=current_job_id,
+                changed_symbols=cohort_changed_symbols,
+                max_unconfirmed_invalidation_days=effective_guard_days,
+                confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
                 reason_message="正式 Cohort 成员或行业基准引用发生变化，涨停专题派生结果已失效。",
             )
 

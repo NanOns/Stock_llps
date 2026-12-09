@@ -8,6 +8,7 @@ from datetime import date
 from decimal import Decimal, localcontext
 from fractions import Fraction
 from typing import Any
+from uuid import UUID
 
 from stock_a.research.entry_context.sessions import _load_calendar
 from stock_a.research.price_limits import (
@@ -274,10 +275,18 @@ def persist_source_price_limits_for_session(
     research_cutoff: date,
     source_capture_id: int | None = None,
     stock_basic_capture_id: int | None = None,
+    current_job_id: UUID | None = None,
+    max_unconfirmed_invalidation_days: int | None = None,
+    confirmed_invalidation_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """在单事务内计算并幂等写入目标交易日的日线涨跌停限价事实。"""
     if target_session > research_cutoff:
         raise ValueError("限价目标会话不得晚于研究截止日")
+    effective_guard_days = (
+        max_unconfirmed_invalidation_days
+        if max_unconfirmed_invalidation_days is not None or current_job_id is not None
+        else 15
+    )
     calendar_data, _, calendar_revision, calendar_sessions = _load_calendar(
         research_cutoff
     )
@@ -389,6 +398,7 @@ def persist_source_price_limits_for_session(
         )
         prior_specialty_inputs = {row[0]: tuple(row[1:]) for row in cursor.fetchall()}
         specialty_changed = False
+        specialty_changed_symbols: list[str] = []
         relimit_symbols = []
         records = []
         status_counts: dict[str, int] = {
@@ -467,6 +477,7 @@ def persist_source_price_limits_for_session(
             )
             if prior != current:
                 specialty_changed = True
+                specialty_changed_symbols.append(fact["source_symbol"])
                 if (prior[0] if prior is not None else "UNKNOWN") != current[0]:
                     relimit_symbols.append(fact["source_symbol"])
             records.append(
@@ -658,12 +669,25 @@ def persist_source_price_limits_for_session(
             if limit_rep.get("deleted_by_table") or limit_rep.get(
                 "invalidated_days_by_table"
             ):
+                changed_syms = sorted(
+                    {
+                        str(sym).strip().upper()
+                        for sym in (
+                            *specialty_changed_symbols,
+                            *relimit_symbols,
+                            *removed_symbols,
+                        )
+                        if sym
+                    }
+                )
                 limit_invalidation = finalize_limit_invalidation_in_cursor(
                     cursor,
                     limit_reports=(limit_rep,),
                     cutoff=research_cutoff or target_session,
-                    current_job_id=None,
-                    max_unconfirmed_invalidation_days=None,
+                    current_job_id=current_job_id,
+                    changed_symbols=changed_syms,
+                    max_unconfirmed_invalidation_days=effective_guard_days,
+                    confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
                     reason_message="当日涨跌停限价事实发生变化，涨停专题派生结果已失效。",
                 )
     raw_capture_ids = sorted({int(row[3]) for row in raw_rows})

@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 from datetime import date
 from typing import Any
+from uuid import UUID
 
 from stock_a.research.entry_context.sessions import _load_calendar
 from stock_a.research.limit_up_ladder import (
@@ -27,10 +28,18 @@ def persist_limit_up_streaks_for_session(
     target_session: date,
     research_cutoff: date,
     source_capture_id: int | None = None,
+    current_job_id: UUID | None = None,
+    max_unconfirmed_invalidation_days: int | None = None,
+    confirmed_invalidation_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """在单事务内基于已存相邻官方会话限价事实计算并幂等写入目标日连板事实。"""
     if target_session > research_cutoff:
         raise ValueError("连板目标会话不得晚于研究截止日")
+    effective_guard_days = (
+        max_unconfirmed_invalidation_days
+        if max_unconfirmed_invalidation_days is not None or current_job_id is not None
+        else 15
+    )
     calendar_data, _, calendar_revision, calendar_sessions = _load_calendar(
         research_cutoff
     )
@@ -307,8 +316,12 @@ def persist_limit_up_streaks_for_session(
                         cursor,
                         limit_reports=(limit_rep,),
                         cutoff=research_cutoff or target_session,
-                        current_job_id=None,
-                        max_unconfirmed_invalidation_days=None,
+                        current_job_id=current_job_id,
+                        changed_symbols=sorted(
+                            {str(sym).strip().upper() for sym in changed_streaks if sym}
+                        ),
+                        max_unconfirmed_invalidation_days=effective_guard_days,
+                        confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
                         reason_message="当日连板梯队事实发生变化，涨停专题派生结果已失效。",
                     )
 

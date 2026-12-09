@@ -7402,6 +7402,8 @@ def _cleanup_preview_in_cursor(
     )
     affected_sessions = set(sessions)
     limit_preview_counts: dict[str, int] = {}
+    limit_preview_counts_by_table_session: dict[str, dict[str, int]] = {}
+    limit_preview_affected_sessions_by_table: dict[str, set[date]] = {}
     limit_preview_cov_days: set[date] = set()
     if specialty_ready:
         from stock_a.storage.postgres.limit_research import (
@@ -7411,23 +7413,13 @@ def _cleanup_preview_in_cursor(
         )
 
         if limit_schema_ready_in_cursor(cursor):
+            lp: dict[str, Any] | None = None
             if module_code in {"PRICE_LIMITS", "LIMIT_UP_LADDER"}:
                 lp = preview_limit_day_dependencies_in_cursor(
                     cursor,
                     sessions=sessions,
                     include_outcomes=(module_code == "PRICE_LIMITS"),
                 )
-                for ltbl, lcnt in lp["counts_by_table"].items():
-                    if int(lcnt or 0) > 0:
-                        limit_preview_counts[ltbl] = limit_preview_counts.get(
-                            ltbl, 0
-                        ) + int(lcnt)
-                limit_preview_cov_days.update(
-                    lp["affected_sessions_by_table"].get(
-                        "stock.limit_research_coverage_day", ()
-                    )
-                )
-                affected_sessions.update(lp["affected_sessions"])
             elif module_code in {"FORMAL_COHORT", "FORMAL_BENCHMARK_M5"}:
                 from stock_a.storage.postgres.formal_cohort import (
                     ALL_FORMAL_COHORT_RULES,
@@ -7438,16 +7430,13 @@ def _cleanup_preview_in_cursor(
                     and cohort_rules is not None
                     and cohort_rules != tuple(sorted(ALL_FORMAL_COHORT_RULES))
                 )
+                all_disc_rows: list[tuple[date, str, str]] = []
+                all_industry_scopes: list[tuple[date, Sequence[str] | None]] = []
                 for version in versions:
                     v_session = version["target_session"]
                     dep_ids = version.get("dependent_ids", {})
                     if module_code == "FORMAL_BENCHMARK_M5":
-                        lp = preview_limit_formal_dependencies_in_cursor(
-                            cursor,
-                            discovery_rows=(),
-                            industry_session=v_session,
-                            industry_symbols=None,
-                        )
+                        all_industry_scopes.append((v_session, None))
                     else:
                         disc_rows, ind_syms = _resolve_limit_formal_cleanup_inputs(
                             cursor,
@@ -7456,25 +7445,45 @@ def _cleanup_preview_in_cursor(
                             evaluation_ids=list(dep_ids.get("evaluation_ids", ())),
                             benchmark_only=False,
                         )
-                        lp = preview_limit_formal_dependencies_in_cursor(
-                            cursor,
-                            discovery_rows=disc_rows,
-                            industry_session=v_session,
-                            industry_symbols=None
-                            if not scoped_preview_clear
-                            else ind_syms,
+                        all_disc_rows.extend(disc_rows)
+                        all_industry_scopes.append(
+                            (
+                                v_session,
+                                None if not scoped_preview_clear else ind_syms,
+                            )
                         )
-                    for ltbl, lcnt in lp["counts_by_table"].items():
-                        if int(lcnt or 0) > 0:
-                            limit_preview_counts[ltbl] = limit_preview_counts.get(
-                                ltbl, 0
-                            ) + int(lcnt)
-                    limit_preview_cov_days.update(
-                        lp["affected_sessions_by_table"].get(
-                            "stock.limit_research_coverage_day", ()
-                        )
+                lp = preview_limit_formal_dependencies_in_cursor(
+                    cursor,
+                    discovery_rows=all_disc_rows,
+                    industry_scopes=all_industry_scopes,
+                )
+            if lp is not None:
+                for ltbl, lcnt in lp["counts_by_table"].items():
+                    if int(lcnt or 0) > 0:
+                        limit_preview_counts[ltbl] = limit_preview_counts.get(
+                            ltbl, 0
+                        ) + int(lcnt)
+                for ltbl, day_map in (lp.get("counts_by_table_session") or {}).items():
+                    target_day_map = limit_preview_counts_by_table_session.setdefault(
+                        str(ltbl), {}
                     )
-                    affected_sessions.update(lp["affected_sessions"])
+                    for d_iso, d_cnt in day_map.items():
+                        if int(d_cnt or 0) > 0:
+                            target_day_map[str(d_iso)] = target_day_map.get(
+                                str(d_iso), 0
+                            ) + int(d_cnt)
+                for ltbl, d_set in (lp.get("affected_sessions_by_table") or {}).items():
+                    valid_d = {d for d in d_set if type(d) is date}
+                    if valid_d:
+                        limit_preview_affected_sessions_by_table.setdefault(
+                            str(ltbl), set()
+                        ).update(valid_d)
+                limit_preview_cov_days.update(
+                    lp["affected_sessions_by_table"].get(
+                        "stock.limit_research_coverage_day", ()
+                    )
+                )
+                affected_sessions.update(lp["affected_sessions"])
     for version in versions:
         affected_sessions.update(
             session
@@ -7576,6 +7585,16 @@ def _cleanup_preview_in_cursor(
             session.isoformat() for session in ordered_affected_sessions
         ],
         "limit_preview_counts": dict(sorted(limit_preview_counts.items())),
+        "limit_preview_counts_by_table_session": {
+            tbl: dict(sorted(day_map.items()))
+            for tbl, day_map in sorted(limit_preview_counts_by_table_session.items())
+            if day_map
+        },
+        "limit_preview_affected_sessions_by_table": {
+            tbl: [d.isoformat() for d in sorted(days)]
+            for tbl, days in sorted(limit_preview_affected_sessions_by_table.items())
+            if days
+        },
         "limit_preview_cov_days": [
             d.isoformat() for d in sorted(limit_preview_cov_days)
         ],
@@ -7855,15 +7874,33 @@ def clear_derived_module(
                 return
             del_counts = rep.get("deleted_by_table") or {}
             del_days_map = rep.get("deleted_days_by_table") or {}
+            del_counts_by_day_map = rep.get("deleted_counts_by_table_session") or {}
             inv_days_map = rep.get("invalidated_days_by_table") or {}
-            if not (del_counts or del_days_map or inv_days_map):
+            if not (
+                del_counts or del_days_map or del_counts_by_day_map or inv_days_map
+            ):
                 return
             limit_cleanup_reports.append(dict(rep))
             for tbl, cnt in del_counts.items():
                 c_int = int(cnt or 0)
                 if c_int <= 0:
                     continue
-                deleted_rows[str(tbl)] = deleted_rows.get(str(tbl), 0) + c_int
+                tbl_str = str(tbl)
+                deleted_rows[tbl_str] = deleted_rows.get(tbl_str, 0) + c_int
+                per_day = del_counts_by_day_map.get(tbl)
+                if isinstance(per_day, Mapping) and per_day:
+                    for d_obj, d_cnt in sorted(per_day.items()):
+                        d_int = int(d_cnt or 0)
+                        if d_int <= 0:
+                            continue
+                        s_iso = (
+                            d_obj.isoformat() if isinstance(d_obj, date) else str(d_obj)
+                        )
+                        day_counts = deleted_by_session.setdefault(
+                            s_iso, {name: 0 for name in cleanup_count_tables}
+                        )
+                        day_counts[tbl_str] = day_counts.get(tbl_str, 0) + d_int
+                    continue
                 d_days = sorted(
                     {d for d in (del_days_map.get(tbl) or ()) if type(d) is date}
                 )
@@ -7872,13 +7909,7 @@ def clear_derived_module(
                     day_counts = deleted_by_session.setdefault(
                         s_iso, {name: 0 for name in cleanup_count_tables}
                     )
-                    day_counts[str(tbl)] = day_counts.get(str(tbl), 0) + c_int
-                elif d_days:
-                    for d_obj in d_days:
-                        deleted_by_session.setdefault(
-                            d_obj.isoformat(),
-                            {name: 0 for name in cleanup_count_tables},
-                        )
+                    day_counts[tbl_str] = day_counts.get(tbl_str, 0) + c_int
 
         d2_cleanup_started = False
         for version in preview["versions"]:

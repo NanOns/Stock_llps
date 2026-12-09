@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from fractions import Fraction
 from typing import Any, Mapping
+from uuid import UUID
 
 from stock_a.domain.formal_cohort_registration import (
     ObservationBusinessKey,
@@ -497,6 +498,9 @@ def produce_formal_cohort_day(
     first_captured_at: datetime | None = None,
     source_available_at: datetime | None = None,
     selected_rules: tuple[str, ...] | None = None,
+    current_job_id: UUID | None = None,
+    max_unconfirmed_invalidation_days: int | None = None,
+    confirmed_invalidation_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """基于 PG 已存 R02/R03/R04 正式上游生产 13 类正式 Cohort 评价与 T0 冻结登记。"""
     if target_session > research_cutoff:
@@ -2774,6 +2778,7 @@ def produce_formal_cohort_day(
                 },
             },
             "observation_key_manifest": {},
+            "limit_invalidation": None,
         }
     persist_res = persist_formal_cohort_day(
         config,
@@ -2783,6 +2788,10 @@ def produce_formal_cohort_day(
         observations=observations,
         time_lane=time_lane,
         selected_rules=rules_to_write,
+        research_cutoff=research_cutoff,
+        current_job_id=current_job_id,
+        max_unconfirmed_invalidation_days=max_unconfirmed_invalidation_days,
+        confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
     )
     scoped_incomplete_rules = sorted(
         rule for rule in incomplete_rules if rule in target_rules

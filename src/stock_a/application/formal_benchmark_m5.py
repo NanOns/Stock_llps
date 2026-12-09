@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
 from typing import Any, Mapping, Sequence
+from uuid import UUID
 
 from stock_a.domain.formal_forward_benchmarks import (
     M5Candidate,
@@ -1323,6 +1324,9 @@ def produce_formal_benchmarks_and_m5_for_t0(
     t0_session: date,
     research_cutoff: date,
     terminal_value_facts: Mapping[str, Mapping[str, Any]] | None = None,
+    current_job_id: UUID | None = None,
+    max_unconfirmed_invalidation_days: int | None = None,
+    confirmed_invalidation_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """为真实T0观察冻结成员/权重，只结算已到期会话，并保存独立估值质量。
 
@@ -1332,6 +1336,11 @@ def produce_formal_benchmarks_and_m5_for_t0(
     """
     if t0_session > research_cutoff:
         raise ValueError("T0不得晚于研究截止日")
+    effective_guard_days = (
+        max_unconfirmed_invalidation_days
+        if max_unconfirmed_invalidation_days is not None or current_job_id is not None
+        else 15
+    )
     _, _, revision, sessions = _load_calendar(research_cutoff)
     if t0_session not in sessions:
         raise ValueError("T0不在官方交易日历中")
@@ -3850,8 +3859,11 @@ def produce_formal_benchmarks_and_m5_for_t0(
                 for row in benchmark_rows
                 if row[3] == "PRIMARY_INDUSTRY" and row[5] is not None
             ]
+            m5_limit_invalidation: dict[str, Any] | None = None
+            industry_benchmark_due_sessions: list[str] = []
             if industry_updates:
                 from stock_a.storage.postgres.limit_research import (
+                    OUTCOME_HORIZONS as _LIMIT_OUTCOME_HORIZONS,
                     invalidate_limit_industry,
                     limit_schema_ready_in_cursor,
                 )
@@ -3863,6 +3875,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         if row[4] and row[2] == "STOCK"
                     }
                     affected_industry: dict[int | None, set[str]] = {}
+                    affected_due_days: set[date] = set()
                     for row in industry_updates:
                         _, target, horizon, kind, ref, _, count = row[:7]
                         symbol = observed_symbols.get(target)
@@ -3878,6 +3891,22 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             else horizon
                         )
                         affected_industry.setdefault(scope, set()).add(symbol)
+                        if scope is None:
+                            for lh in _LIMIT_OUTCOME_HORIZONS:
+                                if (
+                                    t0_idx + lh < len(sessions)
+                                    and sessions[t0_idx + lh] <= research_cutoff
+                                ):
+                                    affected_due_days.add(sessions[t0_idx + lh])
+                        elif (
+                            scope in _LIMIT_OUTCOME_HORIZONS
+                            and t0_idx + scope < len(sessions)
+                            and sessions[t0_idx + scope] <= research_cutoff
+                        ):
+                            affected_due_days.add(sessions[t0_idx + scope])
+                    industry_benchmark_due_sessions = sorted(
+                        d.isoformat() for d in affected_due_days
+                    )
                     m5_limit_reports: list[dict[str, Any]] = []
                     for horizon, symbols in affected_industry.items():
                         rep = invalidate_limit_industry(
@@ -3895,14 +3924,27 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             finalize_limit_invalidation_in_cursor,
                         )
 
-                        finalize_limit_invalidation_in_cursor(
+                        m5_changed_symbols = sorted(
+                            {
+                                str(sym).strip().upper()
+                                for syms in affected_industry.values()
+                                for sym in syms
+                                if sym
+                            }
+                        )
+                        m5_limit_invalidation = finalize_limit_invalidation_in_cursor(
                             cursor,
                             limit_reports=m5_limit_reports,
                             cutoff=research_cutoff,
-                            current_job_id=None,
-                            max_unconfirmed_invalidation_days=None,
+                            current_job_id=current_job_id,
+                            changed_symbols=m5_changed_symbols,
+                            max_unconfirmed_invalidation_days=effective_guard_days,
+                            confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
                             reason_message="正式行业基准结果发生变化，涨停专题期限结果已失效。",
                         )
+        else:
+            m5_limit_invalidation = None
+            industry_benchmark_due_sessions = []
         if m5_outcome_rows:
             cursor.executemany(
                 """INSERT INTO stock.formal_m5_control_outcomes (
@@ -3959,6 +4001,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
         "members_frozen": members_frozen,
         "members_p0_updated": members_p0_updated,
         "controls_p0_updated": controls_p0_updated,
+        "limit_invalidation": m5_limit_invalidation,
+        "industry_benchmark_due_sessions": industry_benchmark_due_sessions,
     }
 
 
