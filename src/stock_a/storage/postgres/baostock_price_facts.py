@@ -2923,6 +2923,7 @@ def persist_baostock_price_batch(
                         for r in desired_rows.values()
                         if type(r.get("session_date")) is date
                     ),
+                    *qfq_exdiv_marked_pending_sessions,
                     *(day for _, days in eligible_codes.values() for day in days),
                 )
                 if type(row_d) is date
@@ -5450,6 +5451,11 @@ def read_baostock_basic_names_for_capture(
         "source_network_called": False,
         "database_write_attempted": False,
     }
+
+
+def clear_baostock_price_catalog_cache() -> None:
+    """进程级行情目录缓存已移除，保留无副作用兼容入口。"""
+    return None
 
 
 def _clear_raw_price_process_caches() -> None:

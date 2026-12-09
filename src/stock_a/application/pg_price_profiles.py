@@ -1285,6 +1285,11 @@ def run_source_symbol_price_profile(
         raise PgPriceProfileError(code, f"{error}{detail}") from error
 
 
+def clear_profile_snapshots_cache() -> None:
+    """进程级画像快照目录缓存已移除，保留无副作用兼容入口。"""
+    return None
+
+
 def source_symbol_price_profile_snapshots(
     config: Mapping[str, Any], *, max_target_session: date
 ) -> dict[str, Any]:

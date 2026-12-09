@@ -7002,6 +7002,10 @@ class DataJobCoordinator:
             },
         }
 
+    def clear_capabilities_cache(self) -> None:
+        """进程级 capabilities/plan 缓存已由台账替代并移除，保留无副作用兼容入口。"""
+        return None
+
     def _clear_all_process_caches(self) -> None:
         data_job_pg.clear_raw_coverage_caches()
 
@@ -7193,8 +7197,32 @@ class DataJobCoordinator:
         }
 
     def plan(self, body: Any) -> dict[str, Any]:
+        import time as _plan_outer_time
+
+        _t_req_start = _plan_outer_time.perf_counter()
         with data_job_pg.readonly_watermark_cache(self.config):
-            return self._plan_impl(body)
+            payload = self._plan_impl(body)
+        total_ms = round((_plan_outer_time.perf_counter() - _t_req_start) * 1000.0, 2)
+        inner_timing = payload.get("plan_timing")
+        if isinstance(inner_timing, Mapping):
+            probe_performed = bool(inner_timing.get("source_probe_performed"))
+            probe_ms = (
+                round(float(inner_timing.get("source_probe_elapsed_ms") or 0.0), 2)
+                if probe_performed
+                else 0.0
+            )
+        else:
+            probe_performed = False
+            probe_ms = 0.0
+        payload["plan_timing"] = {
+            "total_elapsed_ms": total_ms,
+            "pg_plan_elapsed_ms": round(max(0.0, total_ms - probe_ms), 2),
+            "cache_check_elapsed_ms": 0.0,
+            "source_probe_elapsed_ms": probe_ms,
+            "source_probe_performed": probe_performed,
+            "plan_cache_hit": False,
+        }
+        return payload
 
     def _plan_impl(self, body: Any, *, for_execution: bool = False) -> dict[str, Any]:
         import time as _plan_time

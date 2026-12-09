@@ -157,6 +157,7 @@ def complete_module_write_in_cursor(
     row_count: int = 0,
     expected_row_count: int | None = None,
     completeness_status: str = "COMPLETE",
+    verified_tables: Sequence[str] | None = None,
     calendar_revision: str | None = None,
     profile_history_session_count: int | None = None,
     d1_history_session_count: int | None = None,
@@ -1002,27 +1003,36 @@ def read_all_module_completeness_by_cutoff_in_cursor(
     return grouped
 
 
+_LEDGER_CALIBRATION_LOCK_KEY = "STOCK_A_COMPLETENESS_LEDGER_WRITER"
+
+
 def acquire_ledger_writer_lock_in_cursor(
     cursor: Any,
     *,
     allow_within_running_job_id: Any | None = None,
+    check_active_data_job: bool = False,
 ) -> None:
-    """沿既有 data_jobs 唯一写者入口协调离线校准与任务内复核。"""
-    cursor.execute("LOCK TABLE stock.data_jobs IN SHARE ROW EXCLUSIVE MODE")
-    owner = (
-        str(allow_within_running_job_id)
-        if allow_within_running_job_id is not None
-        else None
-    )
-    cursor.execute(
-        """SELECT job_id FROM stock.data_jobs
-           WHERE status='RUNNING' AND job_id IS DISTINCT FROM %s::uuid LIMIT 1""",
-        (owner,),
-    )
-    if cursor.fetchone() is not None:
-        raise RuntimeError(
-            "ACTIVE_DATA_JOB_RUNNING：存在其他活跃数据任务，完整度核验未执行。"
+    """获取完整度台账唯一写者事务级锁，沿既有 data_jobs 唯一写者入口协调离线校准与任务内复核。"""
+    if check_active_data_job:
+        cursor.execute("LOCK TABLE stock.data_jobs IN SHARE ROW EXCLUSIVE MODE")
+        owner = (
+            str(allow_within_running_job_id)
+            if allow_within_running_job_id is not None
+            else None
         )
+        cursor.execute(
+            """SELECT job_id FROM stock.data_jobs
+               WHERE status='RUNNING' AND job_id IS DISTINCT FROM %s::uuid LIMIT 1""",
+            (owner,),
+        )
+        if cursor.fetchone() is not None:
+            raise RuntimeError(
+                "ACTIVE_DATA_JOB_RUNNING：存在其他活跃数据任务，完整度核验未执行。"
+            )
+    cursor.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        (_LEDGER_CALIBRATION_LOCK_KEY,),
+    )
 
 
 def refresh_price_domain_completeness_in_cursor(
@@ -1244,6 +1254,7 @@ def calibrate_source_session_completeness(
         acquire_ledger_writer_lock_in_cursor(
             cursor,
             allow_within_running_job_id=allow_within_running_job_id,
+            check_active_data_job=True,
         )
 
         # 1. BAOSTOCK_RAW / BAOSTOCK_QFQ（在持锁写事务内直接核验，严禁锁外读取旧快照）

@@ -88,19 +88,25 @@ _WATERMARK_REQUEST_CACHE: ContextVar[dict[tuple[Any, ...], dict[str, Any]] | Non
 
 
 @contextmanager
-def readonly_watermark_cache(config: Mapping[str, Any]) -> Iterator[None]:
+def readonly_watermark_cache(
+    config: Mapping[str, Any] | None = None,
+) -> Iterator[None]:
     """仅在单次 capabilities/plan 只读请求内复用同参水位查询与只读连接，请求结束立即失效。"""
     token = _WATERMARK_REQUEST_CACHE.set({})
     try:
-        with (
-            source_raw.readonly_request_connection(),
-            source_raw._transaction(
-                config,
-                write=False,
-                statement_timeout_ms=90000,
-            ),
-        ):
-            yield
+        if config is not None:
+            with (
+                source_raw.readonly_request_connection(),
+                source_raw._transaction(
+                    config,
+                    write=False,
+                    statement_timeout_ms=90000,
+                ),
+            ):
+                yield
+        else:
+            with source_raw.readonly_request_connection():
+                yield
     finally:
         _WATERMARK_REQUEST_CACHE.reset(token)
 
@@ -922,168 +928,362 @@ def read_raw_coverage(
                 } <= set(fully_recorded)
 
         if needs_legacy:
-            cursor.execute("SET LOCAL work_mem = '128MB'")
-            cursor.execute(
-                """WITH valid_cr AS MATERIALIZED (
-                      SELECT capture_id
-                      FROM stock.source_captures
-                      WHERE provider='BAOSTOCK'
-                        AND range_end_session<=%s
-                        AND price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[]
-                  ),
-                  valid_cq AS MATERIALIZED (
-                      SELECT capture_id
-                      FROM stock.source_captures
-                      WHERE provider='BAOSTOCK'
-                        AND range_end_session<=%s
-                        AND price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]
-                  ),
-                  req_raw AS MATERIALIZED (
-                      SELECT r.capture_id,
-                             r.source_code,
-                             (
-                                 r.request_status IN ('COMPLETED','NO_DATA')
-                                 AND (
-                                     r.request_status='NO_DATA'
-                                     OR r.completed_through_session>=r.range_end_session
-                                 )
-                                 AND r.eligible_start_session IS NOT NULL
-                                 AND r.eligible_end_session IS NOT NULL
-                             ) AS base_ok,
-                             r.eligible_start_session,
-                             r.eligible_end_session,
-                             r.response_row_count
-                      FROM stock.source_capture_requests r
-                      JOIN valid_cr c ON c.capture_id=r.capture_id
-                      WHERE r.adjustment_flag='3'
-                        AND r.range_end_session<=%s
-                  ),
-                  req_qfq AS MATERIALIZED (
-                      SELECT r.capture_id,
-                             r.source_code,
-                             (
-                                 r.request_status IN ('COMPLETED','NO_DATA')
-                                 AND (
-                                     r.request_status='NO_DATA'
-                                     OR r.completed_through_session>=r.range_end_session
-                                 )
-                                 AND r.eligible_start_session IS NOT NULL
-                                 AND r.eligible_end_session IS NOT NULL
-                             ) AS base_ok,
-                             r.eligible_start_session,
-                             r.eligible_end_session,
-                             r.response_row_count
-                      FROM stock.source_capture_requests r
-                      JOIN valid_cq c ON c.capture_id=r.capture_id
-                      WHERE r.adjustment_flag='2'
-                        AND r.range_end_session<=%s
-                  )
-                  SELECT d.session_date,
-                  CASE WHEN cr.capture_id IS NOT NULL
-                       THEN d.raw_source_capture_id END AS raw_capture_id,
-                  CASE WHEN cq.capture_id IS NOT NULL
-                       THEN d.qfq_source_capture_id END AS qfq_capture_id,
-                  count(*) FILTER (WHERE cr.capture_id IS NOT NULL)::bigint
-                      AS raw_rows,
-                  count(*) FILTER (
-                      WHERE cr.capture_id IS NOT NULL
-                        AND d.price_quality IS NOT NULL
-                  )::bigint AS raw_qual,
-                  count(*) FILTER (
-                      WHERE cr.capture_id IS NOT NULL
-                        AND d.price_quality='OBSERVED'
-                  )::bigint AS raw_obs,
-                  bool_and(
-                      rr.capture_id IS NOT NULL
-                      AND rr.base_ok
-                      AND d.session_date BETWEEN rr.eligible_start_session
-                                             AND rr.eligible_end_session
-                  ) FILTER (
-                      WHERE cr.capture_id IS NOT NULL
-                  ) AS raw_req_ok,
-                  coalesce(
-                      sum(
-                          CASE WHEN rr.eligible_start_session IS NOT NULL
-                                AND rr.eligible_end_session IS NOT NULL
-                                AND d.session_date
-                                    BETWEEN rr.eligible_start_session
-                                        AND rr.eligible_end_session
-                               THEN rr.response_row_count
-                               ELSE 0 END
+            if fast_plan_mode:
+                # 未校准存量回退时保留单表聚合优化（仅扫描未闭环日期），消除百万行 × 十万行双 HASH JOIN。
+                cursor.execute(
+                    """SELECT capture_id,
+                              (price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[]) AS has_raw,
+                              (price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]) AS has_qfq
+                       FROM stock.source_captures
+                       WHERE provider='BAOSTOCK' AND range_end_session<=%s""",
+                    (cutoff,),
+                )
+                valid_raw_cids: list[int] = []
+                valid_qfq_cids: list[int] = []
+                for cid_v, has_raw, has_qfq in cursor.fetchall():
+                    if has_raw:
+                        valid_raw_cids.append(int(cid_v))
+                    if has_qfq:
+                        valid_qfq_cids.append(int(cid_v))
+                valid_raw_set = set(valid_raw_cids)
+                valid_qfq_set = set(valid_qfq_cids)
+                cursor.execute(
+                    """SELECT r.capture_id, r.adjustment_flag, r.source_code,
+                              r.eligible_start_session, r.eligible_end_session,
+                              (
+                                  r.request_status IN ('COMPLETED','NO_DATA')
+                                  AND (
+                                      r.request_status='NO_DATA'
+                                      OR r.completed_through_session>=r.range_end_session
+                                  )
+                                  AND r.eligible_start_session IS NOT NULL
+                                  AND r.eligible_end_session IS NOT NULL
+                              ) AS base_ok,
+                              COALESCE(r.response_row_count, 0)::bigint
+                       FROM stock.source_capture_requests r
+                       WHERE r.range_end_session<=%s
+                         AND (
+                             (r.adjustment_flag='3' AND r.capture_id=ANY(%s::bigint[]))
+                             OR (r.adjustment_flag='2' AND r.capture_id=ANY(%s::bigint[]))
+                         )""",
+                    (cutoff, valid_raw_cids, valid_qfq_cids),
+                )
+                req_ok_by_cap_flag: dict[tuple[int, str], bool] = {}
+                resp_sum_by_cap_flag: dict[tuple[int, str], int] = {}
+                request_span_rows = []
+                for (
+                    cid_r,
+                    flag_r,
+                    code_r,
+                    es_r,
+                    ee_r,
+                    base_ok_r,
+                    resp_r,
+                ) in cursor.fetchall():
+                    cf_k = (int(cid_r), str(flag_r))
+                    req_ok_by_cap_flag[cf_k] = req_ok_by_cap_flag.get(
+                        cf_k, True
+                    ) and bool(base_ok_r)
+                    resp_sum_by_cap_flag[cf_k] = resp_sum_by_cap_flag.get(
+                        cf_k, 0
+                    ) + int(resp_r or 0)
+                    if es_r is not None and ee_r is not None and es_r <= ee_r:
+                        request_span_rows.append((cid_r, flag_r, code_r, es_r, ee_r))
+                raw_daily_agg: list[tuple[Any, ...]] = []
+                invalid_raw_req_buckets: set[tuple[date, int]] = set()
+                invalid_qfq_req_buckets: set[tuple[date, int]] = set()
+                if valid_raw_cids or valid_qfq_cids:
+                    cursor.execute(
+                        """SELECT d.session_date,
+                                  d.raw_source_capture_id,
+                                  d.qfq_source_capture_id,
+                                  count(*)::bigint AS total_rows,
+                                  count(*) FILTER (WHERE d.price_quality IS NOT NULL)::bigint AS raw_qual,
+                                  count(*) FILTER (WHERE d.price_quality='OBSERVED')::bigint AS raw_obs,
+                                  count(*) FILTER (WHERE d.qfq_price_quality IS NOT NULL)::bigint AS qfq_qual,
+                                  count(*) FILTER (WHERE d.qfq_price_quality='OBSERVED')::bigint AS qfq_obs
+                           FROM stock.source_raw_daily d
+                           WHERE d.session_date<=%s
+                             AND NOT (d.session_date=ANY(%s::date[]))
+                           GROUP BY 1, 2, 3""",
+                        (cutoff, fully_recorded),
+                    )
+                    raw_daily_agg = cursor.fetchall()
+                    if valid_raw_cids:
+                        cursor.execute(
+                            """SELECT DISTINCT d.session_date, d.raw_source_capture_id
+                               FROM stock.source_raw_daily d
+                               LEFT JOIN stock.source_capture_requests r
+                                 ON r.capture_id=d.raw_source_capture_id
+                                AND r.adjustment_flag='3'
+                                AND r.source_code=d.source_code
+                                AND r.range_end_session<=%s
+                               WHERE d.session_date<=%s
+                                 AND NOT (d.session_date=ANY(%s::date[]))
+                                 AND d.raw_source_capture_id=ANY(%s::bigint[])
+                                 AND NOT (
+                                     r.capture_id IS NOT NULL
+                                     AND r.request_status IN ('COMPLETED','NO_DATA')
+                                     AND (
+                                         r.request_status='NO_DATA'
+                                         OR r.completed_through_session>=r.range_end_session
+                                     )
+                                     AND r.eligible_start_session IS NOT NULL
+                                     AND r.eligible_end_session IS NOT NULL
+                                     AND d.session_date BETWEEN r.eligible_start_session
+                                                            AND r.eligible_end_session
+                                 )""",
+                            (cutoff, cutoff, fully_recorded, valid_raw_cids),
+                        )
+                        invalid_raw_req_buckets = {
+                            (r[0], int(r[1]))
+                            for r in cursor.fetchall()
+                            if r[0] is not None and r[1] is not None
+                        }
+                    if valid_qfq_cids:
+                        cursor.execute(
+                            """SELECT DISTINCT d.session_date, d.qfq_source_capture_id
+                               FROM stock.source_raw_daily d
+                               LEFT JOIN stock.source_capture_requests r
+                                 ON r.capture_id=d.qfq_source_capture_id
+                                AND r.adjustment_flag='2'
+                                AND r.source_code=d.source_code
+                                AND r.range_end_session<=%s
+                               WHERE d.session_date<=%s
+                                 AND NOT (d.session_date=ANY(%s::date[]))
+                                 AND d.qfq_source_capture_id=ANY(%s::bigint[])
+                                 AND NOT (
+                                     r.capture_id IS NOT NULL
+                                     AND r.request_status IN ('COMPLETED','NO_DATA')
+                                     AND (
+                                         r.request_status='NO_DATA'
+                                         OR r.completed_through_session>=r.range_end_session
+                                     )
+                                     AND r.eligible_start_session IS NOT NULL
+                                     AND r.eligible_end_session IS NOT NULL
+                                     AND d.session_date BETWEEN r.eligible_start_session
+                                                            AND r.eligible_end_session
+                                 )""",
+                            (cutoff, cutoff, fully_recorded, valid_qfq_cids),
+                        )
+                        invalid_qfq_req_buckets = {
+                            (r[0], int(r[1]))
+                            for r in cursor.fetchall()
+                            if r[0] is not None and r[1] is not None
+                        }
+                daily_bucket_rows = []
+                for (
+                    sess_d,
+                    rcid,
+                    qcid,
+                    tot_r,
+                    r_qual,
+                    r_obs,
+                    q_qual,
+                    q_obs,
+                ) in raw_daily_agg:
+                    r_valid = rcid is not None and int(rcid) in valid_raw_set
+                    q_valid = qcid is not None and int(qcid) in valid_qfq_set
+                    if not r_valid and not q_valid:
+                        continue
+                    r_cid_out = int(rcid) if r_valid else None
+                    q_cid_out = int(qcid) if q_valid else None
+                    r_req_ok = (
+                        req_ok_by_cap_flag.get((r_cid_out, "3"), False)
+                        and (sess_d, r_cid_out) not in invalid_raw_req_buckets
+                        if r_valid and r_cid_out is not None
+                        else None
+                    )
+                    q_req_ok = (
+                        req_ok_by_cap_flag.get((q_cid_out, "2"), False)
+                        and (sess_d, q_cid_out) not in invalid_qfq_req_buckets
+                        if q_valid and q_cid_out is not None
+                        else None
+                    )
+                    daily_bucket_rows.append(
+                        (
+                            sess_d,
+                            r_cid_out,
+                            q_cid_out,
+                            int(tot_r) if r_valid else 0,
+                            int(r_qual) if r_valid else 0,
+                            int(r_obs) if r_valid else 0,
+                            r_req_ok,
+                            resp_sum_by_cap_flag.get((r_cid_out, "3"), 0)
+                            if r_valid and r_cid_out is not None
+                            else 0,
+                            int(tot_r) if q_valid else 0,
+                            int(q_qual) if q_valid else 0,
+                            int(q_obs) if q_valid else 0,
+                            q_req_ok,
+                            resp_sum_by_cap_flag.get((q_cid_out, "2"), 0)
+                            if q_valid and q_cid_out is not None
+                            else 0,
+                        )
+                    )
+            else:
+                cursor.execute("SET LOCAL work_mem = '128MB'")
+                cursor.execute(
+                    """WITH valid_cr AS MATERIALIZED (
+                          SELECT capture_id
+                          FROM stock.source_captures
+                          WHERE provider='BAOSTOCK'
+                            AND range_end_session<=%s
+                            AND price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[]
+                      ),
+                      valid_cq AS MATERIALIZED (
+                          SELECT capture_id
+                          FROM stock.source_captures
+                          WHERE provider='BAOSTOCK'
+                            AND range_end_session<=%s
+                            AND price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]
+                      ),
+                      req_raw AS MATERIALIZED (
+                          SELECT r.capture_id,
+                                 r.source_code,
+                                 (
+                                     r.request_status IN ('COMPLETED','NO_DATA')
+                                     AND (
+                                         r.request_status='NO_DATA'
+                                         OR r.completed_through_session>=r.range_end_session
+                                     )
+                                     AND r.eligible_start_session IS NOT NULL
+                                     AND r.eligible_end_session IS NOT NULL
+                                 ) AS base_ok,
+                                 r.eligible_start_session,
+                                 r.eligible_end_session,
+                                 r.response_row_count
+                          FROM stock.source_capture_requests r
+                          JOIN valid_cr c ON c.capture_id=r.capture_id
+                          WHERE r.adjustment_flag='3'
+                            AND r.range_end_session<=%s
+                      ),
+                      req_qfq AS MATERIALIZED (
+                          SELECT r.capture_id,
+                                 r.source_code,
+                                 (
+                                     r.request_status IN ('COMPLETED','NO_DATA')
+                                     AND (
+                                         r.request_status='NO_DATA'
+                                         OR r.completed_through_session>=r.range_end_session
+                                     )
+                                     AND r.eligible_start_session IS NOT NULL
+                                     AND r.eligible_end_session IS NOT NULL
+                                 ) AS base_ok,
+                                 r.eligible_start_session,
+                                 r.eligible_end_session,
+                                 r.response_row_count
+                          FROM stock.source_capture_requests r
+                          JOIN valid_cq c ON c.capture_id=r.capture_id
+                          WHERE r.adjustment_flag='2'
+                            AND r.range_end_session<=%s
+                      )
+                      SELECT d.session_date,
+                      CASE WHEN cr.capture_id IS NOT NULL
+                           THEN d.raw_source_capture_id END AS raw_capture_id,
+                      CASE WHEN cq.capture_id IS NOT NULL
+                           THEN d.qfq_source_capture_id END AS qfq_capture_id,
+                      count(*) FILTER (WHERE cr.capture_id IS NOT NULL)::bigint
+                          AS raw_rows,
+                      count(*) FILTER (
+                          WHERE cr.capture_id IS NOT NULL
+                            AND d.price_quality IS NOT NULL
+                      )::bigint AS raw_qual,
+                      count(*) FILTER (
+                          WHERE cr.capture_id IS NOT NULL
+                            AND d.price_quality='OBSERVED'
+                      )::bigint AS raw_obs,
+                      bool_and(
+                          rr.capture_id IS NOT NULL
+                          AND rr.base_ok
+                          AND d.session_date BETWEEN rr.eligible_start_session
+                                                 AND rr.eligible_end_session
                       ) FILTER (
                           WHERE cr.capture_id IS NOT NULL
-                      ),
-                      0
-                  )::bigint AS raw_resp_rows,
-                  count(*) FILTER (WHERE cq.capture_id IS NOT NULL)::bigint
-                      AS qfq_rows,
-                  count(*) FILTER (
-                      WHERE cq.capture_id IS NOT NULL
-                        AND d.qfq_price_quality IS NOT NULL
-                  )::bigint AS qfq_qual,
-                  count(*) FILTER (
-                      WHERE cq.capture_id IS NOT NULL
-                        AND d.qfq_price_quality='OBSERVED'
-                  )::bigint AS qfq_obs,
-                  bool_and(
-                      rq.capture_id IS NOT NULL
-                      AND rq.base_ok
-                      AND d.session_date BETWEEN rq.eligible_start_session
-                                             AND rq.eligible_end_session
-                  ) FILTER (
-                      WHERE cq.capture_id IS NOT NULL
-                  ) AS qfq_req_ok,
-                  coalesce(
-                      sum(
-                          CASE WHEN rq.eligible_start_session IS NOT NULL
-                                AND rq.eligible_end_session IS NOT NULL
-                                AND d.session_date
-                                    BETWEEN rq.eligible_start_session
-                                        AND rq.eligible_end_session
-                               THEN rq.response_row_count
-                               ELSE 0 END
+                      ) AS raw_req_ok,
+                      coalesce(
+                          sum(
+                              CASE WHEN rr.eligible_start_session IS NOT NULL
+                                    AND rr.eligible_end_session IS NOT NULL
+                                    AND d.session_date
+                                        BETWEEN rr.eligible_start_session
+                                            AND rr.eligible_end_session
+                                   THEN rr.response_row_count
+                                   ELSE 0 END
+                          ) FILTER (
+                              WHERE cr.capture_id IS NOT NULL
+                          ),
+                          0
+                      )::bigint AS raw_resp_rows,
+                      count(*) FILTER (WHERE cq.capture_id IS NOT NULL)::bigint
+                          AS qfq_rows,
+                      count(*) FILTER (
+                          WHERE cq.capture_id IS NOT NULL
+                            AND d.qfq_price_quality IS NOT NULL
+                      )::bigint AS qfq_qual,
+                      count(*) FILTER (
+                          WHERE cq.capture_id IS NOT NULL
+                            AND d.qfq_price_quality='OBSERVED'
+                      )::bigint AS qfq_obs,
+                      bool_and(
+                          rq.capture_id IS NOT NULL
+                          AND rq.base_ok
+                          AND d.session_date BETWEEN rq.eligible_start_session
+                                                 AND rq.eligible_end_session
                       ) FILTER (
                           WHERE cq.capture_id IS NOT NULL
-                      ),
-                      0
-                  )::bigint AS qfq_resp_rows
-             FROM stock.source_raw_daily d
-             LEFT JOIN valid_cr cr
-               ON cr.capture_id=d.raw_source_capture_id
-             LEFT JOIN valid_cq cq
-               ON cq.capture_id=d.qfq_source_capture_id
-             LEFT JOIN req_raw rr
-               ON rr.capture_id=d.raw_source_capture_id
-              AND rr.source_code=d.source_code
-             LEFT JOIN req_qfq rq
-               ON rq.capture_id=d.qfq_source_capture_id
-              AND rq.source_code=d.source_code
-            WHERE d.session_date<=%s AND NOT (d.session_date=ANY(%s::date[]))
-              AND (cr.capture_id IS NOT NULL OR cq.capture_id IS NOT NULL)
-            GROUP BY 1,2,3""",
-                (cutoff, cutoff, cutoff, cutoff, cutoff, fully_recorded),
-            )
-            daily_bucket_rows = cursor.fetchall()
-            cursor.execute(
-                """SELECT r.capture_id,r.adjustment_flag,r.source_code,
-                  r.eligible_start_session,r.eligible_end_session
-             FROM stock.source_capture_requests r
-             JOIN stock.source_captures c ON c.capture_id=r.capture_id
-            WHERE c.provider='BAOSTOCK'
-              AND c.range_end_session<=%s
-              AND r.range_end_session<=%s
-              AND r.eligible_start_session IS NOT NULL
-              AND r.eligible_end_session IS NOT NULL
-              AND r.eligible_start_session<=r.eligible_end_session
-              AND (
-                  (r.adjustment_flag='3'
-                   AND c.price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[])
-                  OR (r.adjustment_flag='2'
-                      AND c.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[])
-              )""",
-                (cutoff, cutoff),
-            )
-            request_span_rows = cursor.fetchall()
+                      ) AS qfq_req_ok,
+                      coalesce(
+                          sum(
+                              CASE WHEN rq.eligible_start_session IS NOT NULL
+                                    AND rq.eligible_end_session IS NOT NULL
+                                    AND d.session_date
+                                        BETWEEN rq.eligible_start_session
+                                            AND rq.eligible_end_session
+                                   THEN rq.response_row_count
+                                   ELSE 0 END
+                          ) FILTER (
+                              WHERE cq.capture_id IS NOT NULL
+                          ),
+                          0
+                      )::bigint AS qfq_resp_rows
+                 FROM stock.source_raw_daily d
+                 LEFT JOIN valid_cr cr
+                   ON cr.capture_id=d.raw_source_capture_id
+                 LEFT JOIN valid_cq cq
+                   ON cq.capture_id=d.qfq_source_capture_id
+                 LEFT JOIN req_raw rr
+                   ON rr.capture_id=d.raw_source_capture_id
+                  AND rr.source_code=d.source_code
+                 LEFT JOIN req_qfq rq
+                   ON rq.capture_id=d.qfq_source_capture_id
+                  AND rq.source_code=d.source_code
+                WHERE d.session_date<=%s AND NOT (d.session_date=ANY(%s::date[]))
+                  AND (cr.capture_id IS NOT NULL OR cq.capture_id IS NOT NULL)
+                GROUP BY 1,2,3""",
+                    (cutoff, cutoff, cutoff, cutoff, cutoff, fully_recorded),
+                )
+                daily_bucket_rows = cursor.fetchall()
+                cursor.execute(
+                    """SELECT r.capture_id,r.adjustment_flag,r.source_code,
+                      r.eligible_start_session,r.eligible_end_session
+                 FROM stock.source_capture_requests r
+                 JOIN stock.source_captures c ON c.capture_id=r.capture_id
+                WHERE c.provider='BAOSTOCK'
+                  AND c.range_end_session<=%s
+                  AND r.range_end_session<=%s
+                  AND r.eligible_start_session IS NOT NULL
+                  AND r.eligible_end_session IS NOT NULL
+                  AND r.eligible_start_session<=r.eligible_end_session
+                  AND (
+                      (r.adjustment_flag='3'
+                       AND c.price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[])
+                      OR (r.adjustment_flag='2'
+                          AND c.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[])
+                  )""",
+                    (cutoff, cutoff),
+                )
+                request_span_rows = cursor.fetchall()
 
             bucket_map: dict[tuple[date, str], dict[str, Any]] = {}
             for (
@@ -17694,6 +17894,52 @@ def read_cohort_stats_complete(
         actual_rows = int(row[0] or 0)
         actual_rules = int(row[1] or 0)
     return actual_rows == expected_rows and actual_rules == len(rules)
+
+
+def read_forward_path_due_complete(
+    config: Mapping[str, Any],
+    *,
+    target_session: date,
+    due_horizons: Sequence[int],
+    research_cutoff: date | None = None,
+) -> bool:
+    """核对单日 T0 全部已到期期限在 Forward 中是否完整落库（公开单日兼容入口）。"""
+    ordered_h = tuple(sorted({int(h) for h in due_horizons if int(h) > 0}))
+    if not ordered_h:
+        return True
+    eff_cutoff = research_cutoff
+    if eff_cutoff is None:
+        from stock_a.research.entry_context.sessions import _load_calendar
+
+        _, _, _, cal = _load_calendar(date(target_session.year + 1, 12, 31))
+        pos = cal.index(target_session)
+        eff_cutoff = cal[pos + max(ordered_h)]
+    batch = read_forward_path_due_complete_batch(
+        config,
+        due_horizons_by_session={target_session: ordered_h},
+        research_cutoff=eff_cutoff,
+    )
+    return bool(batch.get(target_session, False))
+
+
+def read_sector_followup_due_complete(
+    config: Mapping[str, Any],
+    *,
+    t0_session: date,
+    due_target_sessions: Sequence[date],
+    research_cutoff: date | None = None,
+) -> bool:
+    """核对单日 T0 板块脉冲在全部已到期跟踪目标日是否完整落库（公开单日兼容入口）。"""
+    ordered_due = tuple(sorted(set(due_target_sessions)))
+    if not ordered_due:
+        return True
+    eff_cutoff = research_cutoff or max(ordered_due)
+    batch = read_sector_followup_due_complete_batch(
+        config,
+        due_targets_by_t0={t0_session: ordered_due},
+        research_cutoff=eff_cutoff,
+    )
+    return bool(batch.get(t0_session, False))
 
 
 def read_forward_path_due_complete_batch(

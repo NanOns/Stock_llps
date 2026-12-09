@@ -468,6 +468,7 @@ def persist_baostock_session_directory(
     complete_response: bool,
     captured_at: datetime | None = None,
     expected_members: Iterable[tuple[str, str]] | None = None,
+    expected_symbols: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """以完整的逐日供应方响应原子替换名录；不完整响应不触碰既有集合。"""
     if type(source_capture_id) is not int or source_capture_id <= 0:
@@ -499,6 +500,13 @@ def persist_baostock_session_directory(
     }
     if response_members is not None and normalized_members != response_members:
         raise ValueError("名录规范化成员与已验证响应不一致")
+    if response_members is None and expected_symbols is not None:
+        expected_sym_set = {
+            str(s).strip().upper() for s in expected_symbols if str(s or "").strip()
+        }
+        if expected_sym_set != {sym for sym, _ in normalized_members}:
+            raise ValueError("名录规范化代码集合与已验证预期代码不一致")
+        response_members = normalized_members
 
     def _verify_directory(cur: Any) -> None:
         cur.execute(
