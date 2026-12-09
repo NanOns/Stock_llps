@@ -515,18 +515,16 @@ def persist_baostock_stock_basic(
                     )
 
                     eff_cutoff = cutoff if type(cutoff) is date else ordered_days[-1]
-                    inv_changed_days = [d for d in ordered_days if d <= eff_cutoff]
-                    if inv_changed_days:
-                        invalidation_report = invalidate_derived_for_raw_price_changes_in_cursor(
-                            cursor,
-                            changed_sessions=inv_changed_days,
-                            raw_changed_sessions=inv_changed_days,
-                            changed_symbols=sorted(affected_syms) or structural_changed,
-                            cutoff=eff_cutoff,
-                            current_job_id=current_job_id,
-                            max_unconfirmed_invalidation_days=effective_guard_days,
-                            confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
-                        )
+                    invalidation_report = invalidate_derived_for_raw_price_changes_in_cursor(
+                        cursor,
+                        changed_sessions=ordered_days,
+                        raw_changed_sessions=ordered_days,
+                        changed_symbols=sorted(affected_syms) or structural_changed,
+                        cutoff=eff_cutoff,
+                        current_job_id=current_job_id,
+                        max_unconfirmed_invalidation_days=effective_guard_days,
+                        confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
+                    )
 
     return {
         "status": "PERSISTED",
@@ -842,17 +840,16 @@ def persist_baostock_session_directory(
                 )
 
                 eff_cutoff = cutoff if type(cutoff) is date else session_date
-                if session_date <= eff_cutoff:
-                    invalidation_report = invalidate_derived_for_raw_price_changes_in_cursor(
-                        cursor,
-                        changed_sessions=(session_date,),
-                        raw_changed_sessions=(session_date,),
-                        changed_symbols=affected,
-                        cutoff=eff_cutoff,
-                        current_job_id=current_job_id,
-                        max_unconfirmed_invalidation_days=effective_guard_days,
-                        confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
-                    )
+                invalidation_report = invalidate_derived_for_raw_price_changes_in_cursor(
+                    cursor,
+                    changed_sessions=(session_date,),
+                    raw_changed_sessions=(session_date,),
+                    changed_symbols=affected,
+                    cutoff=eff_cutoff,
+                    current_job_id=current_job_id,
+                    max_unconfirmed_invalidation_days=effective_guard_days,
+                    confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
+                )
 
     return {
         "status": "PERSISTED",

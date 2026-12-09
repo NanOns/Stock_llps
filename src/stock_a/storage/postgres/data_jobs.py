@@ -5866,14 +5866,20 @@ def _resolve_r03_upstream_cascade_plan(
     versions: Sequence[Mapping[str, Any]],
     cutoff: date,
     preserve_frozen_t0_before: date | None = None,
+    scan_ceiling: date | None = None,
 ) -> dict[str, Any]:
     """按官方日历窗口偏移与状态机后继解析受影响的 R03 板块日期与正式市场宽度日期。
 
     当 preserve_frozen_t0_before 指定（例如除权换基）时，严禁将早于该边界的
     历史 R03 板块状态、Rotation Episode 与冻结篮子纳入清理计划，仅清理 >= 边界的受影响后继。
+    当 scan_ceiling 指定且晚于 cutoff 时，允许按官方日历定位晚于 cutoff 的已存受影响 R03 事实，
+    仅用于物理删除与失效，不提升本次研究计算 cutoff。
     """
     preserve_cutoff = (
         preserve_frozen_t0_before if type(preserve_frozen_t0_before) is date else None
+    )
+    eff_scan_ceiling = (
+        max(cutoff, scan_ceiling) if type(scan_ceiling) is date else cutoff
     )
     empty: dict[str, Any] = {
         "sector_sessions": set(),
@@ -5890,7 +5896,7 @@ def _resolve_r03_upstream_cascade_plan(
 
     from stock_a.application.data_jobs import _load_official_sessions
 
-    _cal_id, _cal_rev, official_sessions = _load_official_sessions(cutoff)
+    _cal_id, _cal_rev, official_sessions = _load_official_sessions(eff_scan_ceiling)
     sess_index = {d: idx for idx, d in enumerate(official_sessions)}
 
     sector_sessions: set[date] = set()
@@ -5900,7 +5906,7 @@ def _resolve_r03_upstream_cascade_plan(
     def _add_offset_days(
         base_day: date, offsets: tuple[int, ...], dest: set[date]
     ) -> None:
-        if base_day <= cutoff:
+        if base_day <= eff_scan_ceiling:
             dest.add(base_day)
         idx = sess_index.get(base_day)
         if idx is None:
@@ -5908,7 +5914,7 @@ def _resolve_r03_upstream_cascade_plan(
         for off in offsets:
             if idx + off < len(official_sessions):
                 cand = official_sessions[idx + off]
-                if cand <= cutoff:
+                if cand <= eff_scan_ceiling:
                     dest.add(cand)
 
     for v in versions:
@@ -5934,7 +5940,7 @@ def _resolve_r03_upstream_cascade_plan(
                     _add_offset_days(dp_day, (1, 3), sector_sessions)
         elif module_code == "TDX_SECTOR_MEMBERS":
             for s in official_sessions:
-                if v_day <= s <= cutoff:
+                if v_day <= s <= eff_scan_ceiling:
                     sector_sessions.add(s)
 
     if preserve_cutoff is not None and sector_sessions:
@@ -17183,6 +17189,9 @@ def mark_progress_verified(
     )
     if expected_rows is not None and verified_rows != expected_rows:
         status = "INCOMPLETE"
+    followup_arr = (
+        list(followup_target_sessions) if followup_target_sessions is not None else None
+    )
     with source_raw._transaction(config, write=True) as (_connection, cursor, _scope):
         cursor.execute(
             """UPDATE stock.data_job_progress
@@ -17194,10 +17203,30 @@ def mark_progress_verified(
                    calendar_revision=%s,industry_snapshot_id=%s,concept_snapshot_id=%s,
                    rule_ids=%s,
                    followup_target_sessions=CASE
-                       WHEN stage_code='SOURCE_BAOSTOCK_PRICES'
-                        AND business_table='stock.source_raw_daily'
-                        AND %s::date[] IS NULL
-                       THEN followup_target_sessions
+                       WHEN (
+                           (stage_code='SOURCE_BAOSTOCK_PRICES'
+                            AND business_table='stock.source_raw_daily')
+                           OR (
+                               stage_code='SOURCE_BAOSTOCK_UNIVERSE'
+                               AND business_table IN (
+                                   'stock.source_baostock_stock_basic',
+                                   'stock.source_baostock_session_directory'
+                               )
+                           )
+                       )
+                       THEN CASE
+                           WHEN %s::date[] IS NULL
+                           THEN COALESCE(followup_target_sessions, ARRAY[]::date[])
+                           WHEN followup_target_sessions IS NULL
+                           THEN %s::date[]
+                           ELSE (
+                               SELECT ARRAY(
+                                   SELECT DISTINCT d
+                                   FROM unnest(followup_target_sessions || %s::date[]) AS u(d)
+                                   ORDER BY d
+                               )
+                           )
+                       END
                        ELSE %s::date[]
                    END,
                    quality_status=%s,error_code=%s,error_message=%s,
@@ -17220,12 +17249,10 @@ def mark_progress_verified(
                 industry_snapshot_id,
                 concept_snapshot_id,
                 list(rule_ids) if rule_ids is not None else None,
-                list(followup_target_sessions)
-                if followup_target_sessions is not None
-                else None,
-                list(followup_target_sessions)
-                if followup_target_sessions is not None
-                else None,
+                followup_arr,
+                followup_arr,
+                followup_arr,
+                followup_arr,
                 quality_status,
                 warning_code,
                 warning_message,

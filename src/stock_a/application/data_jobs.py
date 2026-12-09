@@ -13324,9 +13324,15 @@ def _execute_baostock_universe_stage(
         if isinstance(rec_map, Mapping):
             for tbl_k, days_v in rec_map.items():
                 if days_v:
-                    universe_recompute_by_tbl.setdefault(str(tbl_k), set()).update(
-                        str(d) for d in days_v if d
-                    )
+                    eligible_days = [
+                        str(d)
+                        for d in days_v
+                        if d and date.fromisoformat(str(d)) <= cutoff
+                    ]
+                    if eligible_days:
+                        universe_recompute_by_tbl.setdefault(str(tbl_k), set()).update(
+                            eligible_days
+                        )
         del_map = inv_report.get("deleted_by_table")
         if isinstance(del_map, Mapping):
             for tbl_k, cnt_v in del_map.items():
