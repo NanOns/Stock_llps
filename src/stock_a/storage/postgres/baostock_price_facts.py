@@ -2893,6 +2893,40 @@ def persist_baostock_price_batch(
                     reason="BAOSTOCK_PRICE_BATCH_EDGE_CHANGED",
                 )
             )
+        # 同事务按独立逐日名录与闭合请求刷新本批触及日期的 RAW / QFQ 完整度状态；
+        # 严禁仅凭某次 500 股分批成功就标整日 COMPLETE。
+        touched_price_sessions = sorted(
+            {
+                row_d
+                for row_d in (
+                    *(
+                        r["session_date"]
+                        for r in desired_rows.values()
+                        if type(r.get("session_date")) is date
+                    ),
+                    *qfq_exdiv_marked_pending_sessions,
+                )
+                if type(row_d) is date
+            }
+        )
+        touched_price_domains: list[str] = []
+        if any(
+            str(req.get("adjustment_flag") or "") == "3"
+            for req in written_requests.values()
+        ):
+            touched_price_domains.append("BAOSTOCK_RAW")
+        if any(
+            str(req.get("adjustment_flag") or "") == "2"
+            for req in written_requests.values()
+        ):
+            touched_price_domains.append("BAOSTOCK_QFQ")
+        if touched_price_sessions and touched_price_domains:
+            completeness_ledger.refresh_price_domain_completeness_in_cursor(
+                cursor,
+                sessions=touched_price_sessions,
+                domains=touched_price_domains,
+                dirty_qfq_sessions=qfq_exdiv_marked_pending_sessions,
+            )
         all_requests_complete = bool(written_requests) and all(
             row["request_status"] in {"COMPLETED", "NO_DATA"}
             for row in written_requests.values()
@@ -5264,7 +5298,7 @@ def persist_baostock_basic_names(
             )
         # 展示名同步闭合后，同事务重核 BAOSTOCK_STOCK_BASIC 台账状态（按真实最新捕获日，不逐日复制）
         cursor.execute(
-            """SELECT max(captured_at::date),
+            """SELECT max((captured_at AT TIME ZONE 'Asia/Shanghai')::date),
                       count(*),
                       count(*) FILTER (
                           WHERE EXISTS (

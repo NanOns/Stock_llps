@@ -3879,6 +3879,55 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     max_quote_age_sessions=EXCLUDED.max_quote_age_sessions,updated_at=now()""",
                 m5_outcome_rows,
             )
+        from stock_a.storage.postgres import completeness_ledger
+
+        cursor.execute(
+            """SELECT DISTINCT horizon
+               FROM stock.formal_forward_target_outcomes
+               WHERE t0_session = %s
+                 AND outcome_quality <> 'NOT_DUE'""",
+            (t0_session,),
+        )
+        _m5_done_h = [int(r[0]) for r in cursor.fetchall() if r[0] is not None]
+        _m5_cal = ()
+        try:
+            from stock_a.research.entry_context.sessions import _load_calendar
+
+            _m5_cal = _load_calendar(research_cutoff)[3]
+        except Exception:
+            _m5_cal = ()
+        _m5_due, _m5_holes, _ = (
+            completeness_ledger.compute_verified_due_cutoff_for_horizons(
+                t0_session=t0_session,
+                research_cutoff=research_cutoff,
+                official_sessions=_m5_cal,
+                applicable_horizons=(1, 3, 5, 10, 20),
+                completed_horizons=_m5_done_h,
+            )
+            if _m5_cal
+            else (None, False, False)
+        )
+        _m5_status = (
+            "NOT_DUE"
+            if (_m5_due is None and not _m5_holes and not _m5_done_h)
+            else ("COMPLETE" if not _m5_holes else "INCOMPLETE")
+        )
+        completeness_ledger.complete_module_write_in_cursor(
+            cursor,
+            module_code="FORMAL_BENCHMARK_M5",
+            target_session=t0_session,
+            row_count=len(benchmark_rows) + len(m5_outcome_rows) + len(target_rows),
+            completeness_status=_m5_status,
+            verified_tables=(
+                "stock.formal_forward_benchmark_members",
+                "stock.formal_forward_benchmarks",
+                "stock.formal_forward_target_outcomes",
+                "stock.formal_m5_control_outcomes",
+                "stock.formal_m5_matched_controls",
+            ),
+            due_cutoff_session=_m5_due,
+            has_due_holes=_m5_holes,
+        )
 
     changed = bool(
         benchmark_rows

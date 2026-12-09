@@ -86,6 +86,15 @@ def persist_formal_focus_day_facts(
                 (target_session,),
             )
         deleted = cursor.rowcount
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.complete_module_write_in_cursor(
+            cursor,
+            module_code="FORMAL_FOCUS",
+            target_session=target_session,
+            row_count=len(rows),
+            expected_row_count=len(rows),
+        )
     return {
         "target_session": target_session.isoformat(),
         "inserted_rows": inserted,

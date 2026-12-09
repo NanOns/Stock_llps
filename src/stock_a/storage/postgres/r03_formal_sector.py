@@ -349,6 +349,15 @@ def write_r03_native_day_facts(
                 updated += 1
             else:
                 inserted += 1
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.complete_module_write_in_cursor(
+            cur,
+            module_code="R03_SECTOR_NATIVE",
+            target_session=trade_date,
+            row_count=len(rows),
+            expected_row_count=len(rows),
+        )
     return {
         "inserted": inserted,
         "updated": updated,
@@ -977,6 +986,15 @@ def write_r03_rotation_day(
                            WHERE trade_date=%s AND board_kind=%s AND board_id=%s""",
                         (trade_date, str(bk), str(bid)),
                     )
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.complete_module_write_in_cursor(
+            cur,
+            module_code="R03_SECTOR_ROTATION",
+            target_session=trade_date,
+            row_count=len(records),
+            expected_row_count=len(records),
+        )
     return {
         "episodes_inserted": episodes_inserted,
         "states_inserted": states_inserted,
@@ -1725,6 +1743,16 @@ def write_r03_overlap_results(
                 """,
                 tuple(v for row in batch for v in row),
             )
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.complete_module_write_in_cursor(
+            cur,
+            module_code="R03_SECTOR_OVERLAP",
+            target_session=trade_date,
+            row_count=len(overlap.get("clusters", ()))
+            if isinstance(overlap, Mapping)
+            else 0,
+        )
     return {
         "clusters_inserted": c_ins,
         "clusters_updated": c_upd,
@@ -2171,6 +2199,15 @@ def write_r03_loo_day_batch(
                 """,
                 tuple(v for row in batch for v in row),
             )
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.complete_module_write_in_cursor(
+            cur,
+            module_code="R03_SECTOR_LOO",
+            target_session=trade_date,
+            row_count=len(targets_and_results),
+            expected_row_count=len(targets_and_results),
+        )
     return {"inserted": inserted, "updated": updated, "skipped": skipped}
 
 
@@ -2797,6 +2834,31 @@ def write_r03_formal_market_breadth(
                 recorded_at=now()
             """,
             (trade_date,) + vals,
+        )
+        from stock_a.storage.postgres import completeness_ledger
+
+        cur.execute(
+            """SELECT EXISTS (
+                   SELECT 1 FROM stock.source_market_breadth_days WHERE target_session=%s
+               ),
+               EXISTS (
+                   SELECT 1 FROM stock.source_market_breadth_symbols WHERE target_session=%s
+               )""",
+            (trade_date, trade_date),
+        )
+        has_mb_days, has_mb_syms = cur.fetchone()
+        mb_tbls = ["stock.r03_formal_market_breadth_facts"]
+        if has_mb_days:
+            mb_tbls.append("stock.source_market_breadth_days")
+            mb_tbls.append("stock.source_market_breadth_change_days")
+        if has_mb_syms:
+            mb_tbls.append("stock.source_market_breadth_symbols")
+        completeness_ledger.complete_module_write_in_cursor(
+            cur,
+            module_code="MARKET_BREADTH",
+            target_session=trade_date,
+            row_count=1,
+            verified_tables=tuple(mb_tbls),
         )
         if existing is not None:
             return {"inserted": 0, "updated": 1, "skipped": 0}

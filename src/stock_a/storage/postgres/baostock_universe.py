@@ -303,11 +303,14 @@ def persist_baostock_stock_basic(
         )
         # 同事务按真实刷新业务日记录 BAOSTOCK_STOCK_BASIC（绝不为每个交易日无意义复制）；
         # 同步核对 source_symbol_display_names 覆盖情况，缺展示名则标 INCOMPLETE。
+        from datetime import timedelta as _td
+
+        _cn_tz = timezone(_td(hours=8))
         basic_dates = sorted(
             {
-                item["captured_at"].date()
+                item["captured_at"].astimezone(_cn_tz).date()
                 for item in normalized
-                if hasattr(item.get("captured_at"), "date")
+                if hasattr(item.get("captured_at"), "astimezone")
             }
         )
         if basic_dates:
@@ -409,6 +412,7 @@ def persist_baostock_session_directory(
     rows: Iterable[Mapping[str, Any]],
     complete_response: bool,
     captured_at: datetime | None = None,
+    expected_symbols: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """以完整的逐日供应方响应原子替换名录；不完整响应不触碰既有集合。"""
     if type(source_capture_id) is not int or source_capture_id <= 0:
@@ -434,6 +438,41 @@ def persist_baostock_session_directory(
     if not normalized:
         raise ValueError("BAOSTOCK_SESSION_DIRECTORY_ROWS_EMPTY")
 
+    expected_sym_set: set[str] | None = None
+    if expected_symbols is not None:
+        expected_sym_set = {
+            str(s).strip().upper() for s in expected_symbols if str(s or "").strip()
+        }
+
+    def _upsert_universe_ledger(cur: Any, actual_syms: set[str]) -> None:
+        if expected_sym_set is not None:
+            exp_cnt: int | None = len(expected_sym_set)
+            matched_cnt = len(actual_syms & expected_sym_set)
+            univ_ok = bool(expected_sym_set) and actual_syms == expected_sym_set
+            reason = None if univ_ok else "UNIVERSE_EXPECTED_SET_MISMATCH"
+        else:
+            # complete_response=True 表示供应方返回完整逐日名录，先独立读回核验落库集合与响应一致
+            cur.execute(
+                """SELECT source_symbol
+                   FROM stock.source_baostock_session_directory
+                   WHERE session_date = %s""",
+                (session_date,),
+            )
+            stored_syms = {str(r[0]) for r in cur.fetchall()}
+            exp_cnt = len(actual_syms) if actual_syms else None
+            matched_cnt = len(stored_syms)
+            univ_ok = bool(actual_syms) and stored_syms == actual_syms
+            reason = None if univ_ok else "UNIVERSE_READBACK_SET_MISMATCH"
+        completeness_ledger.upsert_source_session_completeness_in_cursor(
+            cur,
+            source_domain="BAOSTOCK_UNIVERSE",
+            session_date=session_date,
+            completeness_status="COMPLETE" if univ_ok else "INCOMPLETE",
+            expected_entity_count=exp_cnt,
+            actual_entity_count=matched_cnt,
+            invalidated_reason=reason,
+        )
+
     with _transaction(config, write=True, statement_timeout_ms=30000) as (_, cursor, _):
         cursor.execute(
             """SELECT source_symbol, market, board, session_code_name, trade_status
@@ -451,6 +490,7 @@ def persist_baostock_session_directory(
             )
             for item in normalized
         }
+        actual_sym_set = set(expected.keys())
         if existing_rows:
             existing = {row[0]: tuple(row[1:]) for row in existing_rows}
             if existing == expected:
@@ -468,6 +508,7 @@ def persist_baostock_session_directory(
                         for item in normalized
                     ],
                 )
+                _upsert_universe_ledger(cursor, actual_sym_set)
                 return {
                     "status": "NO_CHANGE",
                     "source_capture_id": source_capture_id,
@@ -508,15 +549,7 @@ def persist_baostock_session_directory(
                 for item in normalized
             ],
         )
-        completeness_ledger.upsert_source_session_completeness_in_cursor(
-            cursor,
-            source_domain="BAOSTOCK_UNIVERSE",
-            session_date=session_date,
-            completeness_status="COMPLETE" if len(normalized) > 0 else "INCOMPLETE",
-            expected_entity_count=len(normalized) if len(normalized) > 0 else None,
-            actual_entity_count=len(normalized),
-            invalidated_reason=None if len(normalized) > 0 else "UNIVERSE_EMPTY",
-        )
+        _upsert_universe_ledger(cursor, actual_sym_set)
 
     return {
         "status": "PERSISTED",

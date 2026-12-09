@@ -283,6 +283,19 @@ def persist_formal_structure_first_events(
                    updated_at=clock_timestamp()""",
                 rows,
             )
+        from stock_a.storage.postgres import completeness_ledger
+
+        _fse_days = sorted({r[1] for r in rows if len(r) > 1 and type(r[1]) is date})
+        for _fse_day in _fse_days:
+            _day_cnt = sum(1 for r in rows if len(r) > 1 and r[1] == _fse_day)
+            completeness_ledger.complete_module_write_in_cursor(
+                cursor,
+                module_code="FORMAL_STRUCTURE_EVENTS",
+                target_session=_fse_day,
+                row_count=_day_cnt,
+                expected_row_count=_day_cnt,
+                due_cutoff_session=_fse_day,
+            )
     return {"upserted_rows": len(rows), "deleted_rows": deleted}
 
 

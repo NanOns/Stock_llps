@@ -852,6 +852,59 @@ def persist_source_sector_pulse_followups(
             reason_rows=cohort_reason_rows,
             calendar_identity=calendar_identity,
         )
+        from stock_a.storage.postgres import completeness_ledger
+
+        _sf_t0 = context.get("t0_session") if isinstance(context, Mapping) else None
+        _sf_cutoff = (
+            context.get("research_cutoff") if isinstance(context, Mapping) else None
+        )
+        if type(_sf_t0) is date:
+            cursor.execute(
+                """SELECT DISTINCT f.horizon_sessions
+                   FROM stock.source_sector_pulse_followup_facts f
+                   JOIN stock.source_sector_cross_period_pulse_facts p ON p.id = f.pulse_fact_id
+                   WHERE p.target_session = %s
+                     AND f.outcome_status <> 'NOT_DUE'""",
+                (_sf_t0,),
+            )
+            _sf_done_h = [int(r[0]) for r in cursor.fetchall() if r[0] is not None]
+            _sf_cal = (
+                calendar_identity.get("sessions", ())
+                if isinstance(calendar_identity, Mapping)
+                else ()
+            )
+            _sf_eff_cutoff = _sf_cutoff if type(_sf_cutoff) is date else _sf_t0
+            _sf_due, _sf_holes, _ = (
+                completeness_ledger.compute_verified_due_cutoff_for_horizons(
+                    t0_session=_sf_t0,
+                    research_cutoff=_sf_eff_cutoff,
+                    official_sessions=_sf_cal,
+                    applicable_horizons=_HORIZONS,
+                    completed_horizons=_sf_done_h,
+                )
+                if _sf_cal
+                else (None, False, False)
+            )
+            _sf_status = (
+                "NOT_DUE"
+                if (_sf_due is None and not _sf_holes and not _sf_done_h)
+                else ("COMPLETE" if not _sf_holes else "INCOMPLETE")
+            )
+            completeness_ledger.complete_module_write_in_cursor(
+                cursor,
+                module_code="SECTOR_FOLLOWUP",
+                target_session=_sf_t0,
+                row_count=len(rows),
+                expected_row_count=len(rows),
+                completeness_status=_sf_status,
+                verified_tables=(
+                    "stock.source_sector_pulse_cohort_group_facts",
+                    "stock.source_sector_pulse_cohort_reason_facts",
+                    "stock.source_sector_pulse_followup_facts",
+                ),
+                due_cutoff_session=_sf_due,
+                has_due_holes=_sf_holes,
+            )
     base_same = not rows or (bool(already) and all(already))
     same = base_same and cohort_persistence["same_input_retry"]
     any_inserted = (

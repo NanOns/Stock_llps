@@ -723,6 +723,39 @@ ORDER BY o.enrollment_id,o.hypothesis_version COLLATE "C",o.board_context_key CO
                     "T0_EARLY_READBACK_MISMATCH",
                     "T0板内观察事实纠错后同事务读回与期望内容不一致；事务已回滚",
                 )
+            from stock_a.storage.postgres import completeness_ledger
+
+            _t0_early_days = sorted(
+                {
+                    r.get("target_session")
+                    for r in rows
+                    if isinstance(r, Mapping) and type(r.get("target_session")) is date
+                }
+            )
+            for _t0_d in _t0_early_days:
+                cursor.execute(
+                    """SELECT EXISTS (
+                           SELECT 1 FROM stock.source_rule_evaluations
+                           WHERE target_session=%s
+                       )""",
+                    (_t0_d,),
+                )
+                has_rule_eval = bool(cursor.fetchone()[0])
+                ctx_tbls = ["stock.source_t0_early_observation_facts"]
+                if has_rule_eval:
+                    ctx_tbls.append("stock.source_rule_evaluations")
+                _day_cnt = sum(
+                    1
+                    for r in rows
+                    if isinstance(r, Mapping) and r.get("target_session") == _t0_d
+                )
+                completeness_ledger.complete_module_write_in_cursor(
+                    cursor,
+                    module_code="FOCUS_RESEARCH_CONTEXT",
+                    target_session=_t0_d,
+                    row_count=_day_cnt,
+                    verified_tables=tuple(ctx_tbls),
+                )
 
     return {
         "status": "PERSISTED",

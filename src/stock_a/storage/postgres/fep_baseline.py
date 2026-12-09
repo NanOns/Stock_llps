@@ -906,6 +906,47 @@ def persist_fep_baseline_rows(
                      AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')""",
                 (sorted(invalidated_equal_cutoffs),),
             )
+        # TASK-05/06：按真实 T0 与 EQUAL_DATE 区间业务键登记 FEP_BASELINE，绝不通过后继日期数猜测；
+        # 同一 T0 水位推进仅更新唯一有效业务键的 due_cutoff_session，不生成多版本。
+        from stock_a.storage.postgres import completeness_ledger
+
+        _fep_cutoff = cutoffs[0]
+        if invalidated_equal_cutoffs:
+            completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                cursor,
+                module_code="FEP_BASELINE",
+                target_sessions=sorted(invalidated_equal_cutoffs),
+                invalidated_reason="FEP_SINGLE_DAY_RESTATED_STALE_EQUAL_DATE",
+            )
+        _fep_t0_counts: dict[date, int] = {}
+        _fep_eq_counts: dict[tuple[date, date], int] = {}
+        for _v in values:
+            _sc = _v[summary_scope_index]
+            if _sc == "T0" and type(_v[2]) is date:
+                _fep_t0_counts[_v[2]] = _fep_t0_counts.get(_v[2], 0) + 1
+            elif _sc == "EQUAL_DATE" and type(_v[3]) is date and type(_v[4]) is date:
+                _eq_k = (_v[3], _v[4])
+                _fep_eq_counts[_eq_k] = _fep_eq_counts.get(_eq_k, 0) + 1
+        for _t0_d, _cnt in sorted(_fep_t0_counts.items()):
+            completeness_ledger.complete_module_write_in_cursor(
+                cursor,
+                module_code="FEP_BASELINE",
+                target_session=_t0_d,
+                scope_key=f"T0:{_t0_d.isoformat()}",
+                row_count=_cnt,
+                expected_row_count=_cnt,
+                due_cutoff_session=_fep_cutoff,
+            )
+        for (_p_start, _p_end), _cnt in sorted(_fep_eq_counts.items()):
+            completeness_ledger.complete_module_write_in_cursor(
+                cursor,
+                module_code="FEP_BASELINE",
+                target_session=_p_end,
+                scope_key=f"EQUAL_DATE:{_p_start.isoformat()}..{_p_end.isoformat()}",
+                row_count=_cnt,
+                expected_row_count=_cnt,
+                due_cutoff_session=_fep_cutoff,
+            )
     return {
         "inserted_row_count": inserted,
         "verified_row_count": len(expected_by_key),
@@ -2018,6 +2059,80 @@ def inspect_fep_baseline_scope_completeness(
             fp_cursor,
             _,
         ):
+            # TASK-07：优先按真实 T0 与 EQUAL_DATE 区间业务键消费 module_session_completeness 台账；
+            # 台账存在 STALE / INCOMPLETE 时立即返回不可用（绝不回退读旧物理表）。
+            from stock_a.storage.postgres import completeness_ledger as _fep_ledger
+
+            fep_ledger_map = _fep_ledger.read_module_session_completeness_in_cursor(
+                fp_cursor,
+                module_code="FEP_BASELINE",
+                sessions=selected_sessions,
+            )
+            if fep_ledger_map:
+                eq_scope_key = f"EQUAL_DATE:{selected_sessions[0].isoformat()}..{selected_sessions[-1].isoformat()}"
+                eq_rec = fep_ledger_map.get((eq_scope_key, selected_sessions[-1]))
+                t0_recs = [
+                    fep_ledger_map.get((f"T0:{d.isoformat()}", d))
+                    for d in selected_sessions
+                ]
+                stale_t0s = [
+                    d.isoformat()
+                    for d, r in zip(selected_sessions, t0_recs)
+                    if r is not None
+                    and r.get("completeness_status") in {"STALE", "INCOMPLETE"}
+                ]
+                eq_invalid = eq_rec is not None and eq_rec.get(
+                    "completeness_status"
+                ) in {
+                    "STALE",
+                    "INCOMPLETE",
+                }
+                if stale_t0s or eq_invalid:
+                    return {
+                        "is_complete": False,
+                        "status": "STALE_LEDGER_INVALIDATED",
+                        "reason_codes": ["FEP_LEDGER_STALE_OR_INCOMPLETE"],
+                        "missing_upstream_contexts": [],
+                        "incomplete_upstream_forward": [],
+                        "missing_t0_scopes": [],
+                        "invalid_t0_scopes": [],
+                        "stale_t0_scopes": stale_t0s,
+                        "missing_equal_date_scopes": [eq_scope_key]
+                        if eq_invalid
+                        else [],
+                        "existing_row_count": 0,
+                        "expected_min_row_count": 0,
+                    }
+                if (
+                    lightweight
+                    and eq_rec is not None
+                    and eq_rec.get("completeness_status") == "COMPLETE"
+                    and type(eq_rec.get("due_cutoff_session")) is date
+                    and eq_rec["due_cutoff_session"] >= research_cutoff
+                    and all(
+                        r is not None
+                        and r.get("completeness_status") == "COMPLETE"
+                        and type(r.get("due_cutoff_session")) is date
+                        and r["due_cutoff_session"] >= research_cutoff
+                        for r in t0_recs
+                    )
+                ):
+                    total_rows = int(eq_rec.get("row_count") or 0) + sum(
+                        int(r.get("row_count") or 0) for r in t0_recs if r is not None
+                    )
+                    return {
+                        "is_complete": True,
+                        "status": "COMPLETE_FROM_LEDGER",
+                        "reason_codes": [],
+                        "missing_upstream_contexts": [],
+                        "incomplete_upstream_forward": [],
+                        "missing_t0_scopes": [],
+                        "invalid_t0_scopes": [],
+                        "stale_t0_scopes": [],
+                        "missing_equal_date_scopes": [],
+                        "existing_row_count": total_rows,
+                        "expected_min_row_count": total_rows,
+                    }
             mem_fp = _read_watermarks_mem_cache_key(fp_cursor, research_cutoff, None)
         mem_cache_key = (mem_fp, fep_cache_key)
         cached_mem = _FEP_SCOPE_MEM_CACHE.get(mem_cache_key)

@@ -586,6 +586,22 @@ def persist_source_price_limits_for_session(
                )""",
             records,
         )
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.complete_module_write_in_cursor(
+            cursor,
+            module_code="PRICE_LIMITS",
+            target_session=target_session,
+            row_count=len(records),
+            expected_row_count=(
+                len(expected_dir_symbols) if expected_dir_symbols else None
+            ),
+            completeness_status="COMPLETE" if universe_complete else "INCOMPLETE",
+            calendar_revision=calendar_revision,
+            invalidated_reason=(
+                None if universe_complete else "PRICE_LIMITS_UNIVERSE_INCOMPLETE"
+            ),
+        )
     raw_capture_ids = sorted({int(row[3]) for row in raw_rows})
     return {
         "status": "PERSISTED" if universe_complete else "PARTIAL_PERSISTED",
@@ -618,6 +634,23 @@ def read_market_pressure_summary(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres import completeness_ledger
+
+        _pl_state = completeness_ledger.get_module_session_read_state_in_cursor(
+            cursor, module_code="PRICE_LIMITS", target_session=target_session
+        )
+        if _pl_state["blocked"]:
+            return {
+                "status": _pl_state["status"],
+                "target_session": target_session.isoformat(),
+                "total_count": 0,
+                "assessable_count": 0,
+                "invalidated_reason": (
+                    _pl_state["record"].get("invalidated_reason")
+                    if _pl_state["record"]
+                    else None
+                ),
+            }
         cursor.execute(
             """SELECT
                    count(*)::bigint AS total_count,

@@ -1462,6 +1462,15 @@ def persist_source_rps_pulse_t0_change_facts(
         expected_sorted = sorted(expected_rows, key=lambda row: row[0])
         if readback != expected_sorted:
             raise ValueError("RPS×PULSE关系事实异事务前同事务读回不一致，事务回滚")
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.complete_module_write_in_cursor(
+            cursor,
+            module_code="RPS_PULSE_GROUPS",
+            target_session=target_session,
+            row_count=len(expected_rows),
+            expected_row_count=len(expected_rows),
+        )
 
     return {
         "status": "PERSISTED",

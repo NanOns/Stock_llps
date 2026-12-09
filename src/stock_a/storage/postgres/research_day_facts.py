@@ -1275,6 +1275,49 @@ def _persist_source_research_day_once(
                 "RESEARCH_DAY_CROSS_TABLE_PARTIAL_SCOPE",
                 "所选D0或D1事实表的既存范围不完整，拒绝跨表补写",
             )
+        from stock_a.storage.postgres import completeness_ledger
+
+        if include_d0:
+            completeness_ledger.complete_module_write_in_cursor(
+                cursor,
+                module_code="D0",
+                target_session=facts.target_session,
+                row_count=expected_rows.get("source_d0_launch_day_facts", 0),
+                expected_row_count=expected_rows.get("source_d0_launch_day_facts", 0),
+                verified_tables=(
+                    "stock.source_d0_launch_day_facts",
+                    "stock.source_d0_scenario_day_facts",
+                    "stock.source_pool_seed_day_facts",
+                    "stock.source_research_enrollments",
+                ),
+                calendar_revision=facts.calendar_revision,
+            )
+            completeness_ledger.complete_module_write_in_cursor(
+                cursor,
+                module_code="SEED",
+                target_session=facts.target_session,
+                row_count=expected_rows.get("source_pool_seed_day_facts", 0),
+                expected_row_count=expected_rows.get("source_pool_seed_day_facts", 0),
+                calendar_revision=facts.calendar_revision,
+            )
+        if include_d1:
+            completeness_ledger.complete_module_write_in_cursor(
+                cursor,
+                module_code="D1",
+                target_session=facts.target_session,
+                row_count=expected_rows.get("source_d1_structure_day_facts", 0),
+                expected_row_count=expected_rows.get(
+                    "source_d1_structure_day_facts", 0
+                ),
+                verified_tables=(
+                    "stock.source_d1_material_anchor_day_facts",
+                    "stock.source_d1_structure_day_facts",
+                ),
+                calendar_revision=facts.calendar_revision,
+                d1_history_session_count=getattr(
+                    facts, "d1_history_session_count", None
+                ),
+            )
     return {
         "status": "IDEMPOTENT_ALREADY_PRESENT"
         if existing_scopes and all(existing_scopes) and enrollment["inserted"] == 0

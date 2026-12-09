@@ -141,23 +141,42 @@ def run_ex_dividend_rebase_in_source_stage(
         )
         aff_by_sym = rebase_tx_summary.get("affected_sessions_by_symbol") or {}
 
-        # C01/F04 + 用户明确批准的半 ULP 舍入相容稳定策略：
-        # - STRICT_PROPORTIONAL 与 ROUNDING_COMPATIBLE_PROPORTIONAL（在真实保存字段精度半 ULP 误差界内
-        #   严格证明纯比例换基，且无 RAW/状态/质量/量额变化）统一走除权定向收敛（仅失效 >= 除权日 +
-        #   跨除权日前瞻/共享基准/M5 对照组），避免任意分红除权股因 BaoStock 小数舍入触发全市场 30+ 天重算；
-        # - 仅真实非比例修订（true_non_prop_syms，即 NON_PROPORTIONAL_OR_UNPROVEN）按其实际变化日期走
-        #   非纯比例/混合批次失效路径，绝不放行真实异常数据。
-        true_non_prop_syms = tuple(
-            sorted(
-                {
-                    str(s).strip().upper()
-                    for s in non_pure_syms
-                    if str(s).strip().upper() not in rounding_syms
-                }
-            )
+        # TASK-06 要求 7/8（R5 保守有效性策略）：
+        # 半 ULP 稳定政策尚未获用户明确批准前，严禁将 ROUNDING_COMPATIBLE_PROPORTIONAL 直接并入
+        # 比例收敛；仅 STRICT_PROPORTIONAL（pure_events）走除权定向收敛，ROUNDING_COMPATIBLE_PROPORTIONAL
+        # 与 NON_PROPORTIONAL_OR_UNPROVEN 均保留在保守失效集合中，绝不以舍入相容名义放行旧绝对价格或未证结果。
+        allow_half_ulp_policy = bool(
+            isinstance(plan, Mapping)
+            and plan.get("_allow_half_ulp_rounding_policy") is True
         )
+        if allow_half_ulp_policy:
+            true_non_prop_syms = tuple(
+                sorted(
+                    {
+                        str(s).strip().upper()
+                        for s in non_pure_syms
+                        if str(s).strip().upper() not in rounding_syms
+                    }
+                )
+            )
+            convergent_sources: tuple[Mapping[str, Any], ...] = (
+                pure_events,
+                rounding_events,
+            )
+        else:
+            true_non_prop_syms = tuple(
+                sorted(
+                    {
+                        str(s).strip().upper()
+                        for s in (*non_pure_syms, *rounding_syms)
+                        if str(s).strip()
+                    }
+                )
+            )
+            convergent_sources = (pure_events,)
+
         convergent_pure_events: dict[str, tuple[date, ...]] = {}
-        for src_map in (pure_events, rounding_events):
+        for src_map in convergent_sources:
             if not isinstance(src_map, Mapping):
                 continue
             for raw_sym, raw_evs in src_map.items():
@@ -265,21 +284,45 @@ def run_ex_dividend_rebase_in_source_stage(
             final_px_check.get("target_capture_id") or resolved_target_capture
         )
 
-    # E05：显式分流无换基需求、完整成功、部分失败、整批失败与换基后窗口复核未通过
+    # E05 + TASK-02：显式分流无换基需求、完整成功、部分失败、整批失败与换基后窗口/除权状态复核未通过
     if status == "NO_EX_DIVIDEND_SYMBOLS":
         from stock_a.storage.postgres import completeness_ledger
 
-        completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
+        verify_res = completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
             config, target_sessions=sessions
         )
+        ex_div_backfill["post_verify_exdiv_status"] = verify_res
+        if verify_res.get("rebase_required_sessions"):
+            return (
+                ex_div_backfill,
+                final_px_check,
+                resolved_target_capture,
+                "EX_DIVIDEND_POST_VERIFY_REBASE_REQUIRED",
+                (
+                    "除权复核仍检出未对齐断口日："
+                    + ",".join(verify_res["rebase_required_sessions"])
+                ),
+            )
+        if verify_res.get("pending_sessions"):
+            return (
+                ex_div_backfill,
+                final_px_check,
+                resolved_target_capture,
+                "EX_DIVIDEND_POST_VERIFY_PENDING",
+                (
+                    "除权复核存在缺必要输入或覆盖未完整日，拒绝宣称完整："
+                    + ",".join(verify_res["pending_sessions"])
+                ),
+            )
         return ex_div_backfill, final_px_check, resolved_target_capture, None, None
 
     if status == "PARTIAL_BACKFILLED":
         from stock_a.storage.postgres import completeness_ledger
 
-        completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
+        verify_res = completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
             config, target_sessions=sessions
         )
+        ex_div_backfill["post_verify_exdiv_status"] = verify_res
         failed_map = ex_div_backfill.get("failed_symbols") or {}
         sample = "; ".join(f"{k}:{v}" for k, v in list(failed_map.items())[:5])
         return (
@@ -318,9 +361,32 @@ def run_ex_dividend_rebase_in_source_stage(
 
     from stock_a.storage.postgres import completeness_ledger
 
-    completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
+    verify_res = completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
         config, target_sessions=sessions
     )
+    ex_div_backfill["post_verify_exdiv_status"] = verify_res
+    if verify_res.get("rebase_required_sessions"):
+        return (
+            ex_div_backfill,
+            final_px_check,
+            resolved_target_capture,
+            "EX_DIVIDEND_POST_VERIFY_REBASE_REQUIRED",
+            (
+                "除权换基后复核仍检出需换基日期："
+                + ",".join(verify_res["rebase_required_sessions"])
+            ),
+        )
+    if verify_res.get("pending_sessions"):
+        return (
+            ex_div_backfill,
+            final_px_check,
+            resolved_target_capture,
+            "EX_DIVIDEND_POST_VERIFY_PENDING",
+            (
+                "除权换基后复核仍有待检/缺输入日期，拒绝宣称完整："
+                + ",".join(verify_res["pending_sessions"])
+            ),
+        )
     return ex_div_backfill, final_px_check, resolved_target_capture, None, None
 
 
@@ -770,34 +836,80 @@ def find_raw_price_limit_gap_sessions(
         cursor,
         _scope,
     ):
+        # TASK-07：优先消费第一层 BAOSTOCK_RAW 与第二层 PRICE_LIMITS/LIMIT_UP_LADDER 台账；
+        # STALE / INCOMPLETE 直接判缺口不回退读旧物理表，已双端 COMPLETE 直接跳过大表扫描。
+        from stock_a.storage.postgres import completeness_ledger
+
+        raw_ledger = completeness_ledger.read_source_session_completeness_in_cursor(
+            cursor, source_domain="BAOSTOCK_RAW", sessions=target_dates
+        )
+        pl_ledger = completeness_ledger.read_module_session_completeness_in_cursor(
+            cursor,
+            module_code="PRICE_LIMITS",
+            sessions=target_dates,
+            scope_key="DEFAULT",
+        )
+        st_ledger = completeness_ledger.read_module_session_completeness_in_cursor(
+            cursor,
+            module_code="LIMIT_UP_LADDER",
+            sessions=target_dates,
+            scope_key="DEFAULT",
+        )
+        fallback_dates: list[date] = []
+        for d in target_dates:
+            d_iso = d.isoformat()
+            raw_rec = raw_ledger.get(d)
+            pl_rec = pl_ledger.get(("DEFAULT", d))
+            st_rec = st_ledger.get(("DEFAULT", d))
+            if raw_rec is not None and raw_rec.get("completeness_status") != "COMPLETE":
+                pl_gap_days.add(d_iso)
+                streak_gap_days.add(d_iso)
+                continue
+            pl_resolved = False
+            st_resolved = False
+            if raw_rec is not None and raw_rec.get("completeness_status") == "COMPLETE":
+                if pl_rec is not None:
+                    pl_resolved = True
+                    if pl_rec.get("completeness_status") != "COMPLETE":
+                        pl_gap_days.add(d_iso)
+                if st_rec is not None:
+                    st_resolved = True
+                    if st_rec.get("completeness_status") != "COMPLETE":
+                        streak_gap_days.add(d_iso)
+            if not (pl_resolved and st_resolved):
+                fallback_dates.append(d)
+
+        if not fallback_dates:
+            return pl_gap_days, streak_gap_days
+
         univ_by_day = verify_authoritative_raw3_universe_in_cursor(
             cursor,
-            target_sessions=target_dates,
+            target_sessions=fallback_dates,
             research_cutoff=eff_cutoff,
         )
-        pl_syms_by_day: dict[date, set[str]] = {d: set() for d in target_dates}
+        pl_syms_by_day: dict[date, set[str]] = {d: set() for d in fallback_dates}
         cursor.execute(
             """SELECT target_session, source_symbol
                FROM stock.source_price_limit_day_facts
                WHERE target_session = ANY(%s::date[])""",
-            (target_dates,),
+            (fallback_dates,),
         )
         for sess_d, sym in cursor.fetchall():
             if sess_d in pl_syms_by_day and sym:
                 pl_syms_by_day[sess_d].add(str(sym))
 
-        st_syms_by_day: dict[date, set[str]] = {d: set() for d in target_dates}
+        st_syms_by_day: dict[date, set[str]] = {d: set() for d in fallback_dates}
         cursor.execute(
             """SELECT target_session, source_symbol
                FROM stock.source_limit_up_streak_day_facts
                WHERE target_session = ANY(%s::date[])""",
-            (target_dates,),
+            (fallback_dates,),
         )
         for sess_d, sym in cursor.fetchall():
             if sess_d in st_syms_by_day and sym:
                 st_syms_by_day[sess_d].add(str(sym))
 
-        for d in target_dates:
+        for d in fallback_dates:
             d_iso = d.isoformat()
             u = univ_by_day[d]
             verified_raw = u["verified_raw_symbols"]
@@ -1079,10 +1191,7 @@ def detect_pending_exdiv_sessions_for_scope(
     *,
     sessions: Sequence[date],
 ) -> tuple[list[str], list[str]]:
-    """C02 + R3-02：优先只读完整度台账过滤已证 CLEAN 日期（零大表扫描），仅对 PENDING/REBASE_REQUIRED/未校准日执行有界检测。"""
-    from stock_a.application.baostock_exdiv_rebase import (
-        detect_ex_dividend_events_for_sessions,
-    )
+    """TASK-02 要求 9：普通 plan 只读取台账待检状态（零历史大表扫描），实际除权检测在执行阶段进行。"""
     from stock_a.storage.postgres import completeness_ledger
 
     ordered = sorted({d for d in sessions if type(d) is date})
@@ -1091,28 +1200,13 @@ def detect_pending_exdiv_sessions_for_scope(
     ledger_rows = completeness_ledger.read_source_session_completeness(
         config, source_domain="BAOSTOCK_QFQ", sessions=ordered
     )
-    # 仅对未校准、PENDING 或 REBASE_REQUIRED 的日期执行有界检测；已证 CLEAN 日期直接跳过零大表扫描
-    to_check = [
-        d
+    # 仅读取日级待检状态（PENDING / REBASE_REQUIRED 或台账尚未覆盖的日期），不在 plan 阶段扫 source_raw_daily
+    pending_days = [
+        d.isoformat()
         for d in ordered
         if (d not in ledger_rows) or ledger_rows[d].get("exdiv_check_status") != "CLEAN"
     ]
-    if not to_check:
-        return [], []
-    events_by_sym = detect_ex_dividend_events_for_sessions(
-        config, target_sessions=to_check
-    )
-    if not events_by_sym:
-        return [], []
-    pending_days = sorted(
-        {
-            d.isoformat()
-            for evs in events_by_sym.values()
-            for d in evs
-            if type(d) is date
-        }
-    )
-    return pending_days, sorted(events_by_sym.keys())
+    return pending_days, []
 
 
 def apply_dynamic_historical_r03_snapshot_bindings_impl(

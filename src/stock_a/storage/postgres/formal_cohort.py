@@ -170,6 +170,14 @@ def invalidate_prior_m5_clean_outcomes_in_cursor(
                  AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')""",
             (sorted(deleted_by_t0),),
         )
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.invalidate_module_session_completeness_in_cursor(
+            cursor,
+            module_code="FORMAL_BENCHMARK_M5",
+            target_sessions=sorted(deleted_by_t0),
+            invalidated_reason="M5_CLEAN_UPSTREAM_EVALUATION_CHANGED",
+        )
     return deleted_by_t0
 
 
@@ -1075,6 +1083,43 @@ def persist_formal_cohort_day(
             cursor.execute(
                 "DELETE FROM stock.formal_forward_benchmarks WHERE t0_session=%s",
                 (target_session,),
+            )
+        from stock_a.storage.postgres import completeness_ledger
+
+        _written_rules = sorted(
+            {
+                str(r).strip()
+                for r in (
+                    selected_rules
+                    if selected_rules
+                    else {
+                        ev.get("rule_id")
+                        for ev in evaluations
+                        if isinstance(ev, Mapping)
+                    }
+                )
+                if r and str(r).strip() != "DEFAULT"
+            }
+        )
+        for _fc_rule in _written_rules:
+            _rule_eval_cnt = sum(
+                1
+                for ev in evaluations
+                if isinstance(ev, Mapping) and str(ev.get("rule_id") or "") == _fc_rule
+            )
+            completeness_ledger.complete_module_write_in_cursor(
+                cursor,
+                module_code="FORMAL_COHORT",
+                target_session=target_session,
+                scope_key=_fc_rule,
+                row_count=_rule_eval_cnt,
+                expected_row_count=_rule_eval_cnt,
+                verified_tables=(
+                    "stock.formal_cohort_evaluations",
+                    "stock.formal_cohort_event_subrows",
+                    "stock.formal_research_observations",
+                ),
+                due_cutoff_session=target_session,
             )
 
     return {

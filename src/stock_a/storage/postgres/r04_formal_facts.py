@@ -1062,6 +1062,23 @@ def persist_d2_and_downstream_day_bundle(
             near_miss_rows=near_miss_rows,
         )
         d2_report["pb_continue"] = pb_cont_report
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.complete_module_write_in_cursor(
+            cursor,
+            module_code="D2_LIFECYCLE",
+            target_session=session_date,
+            row_count=len(day_states) + len(primary_projections),
+            verified_tables=(
+                "stock.d0_parent_scenario_detail_facts",
+                "stock.d2_episode_day_states",
+                "stock.d2_primary_episode_day_facts",
+                "stock.stock_near_miss_day_facts",
+                "stock.stock_priority_day_facts",
+                "stock.stock_radar_day_events",
+                "stock.stock_risk_day_facts",
+            ),
+        )
         return d2_report, proj_report
 
 

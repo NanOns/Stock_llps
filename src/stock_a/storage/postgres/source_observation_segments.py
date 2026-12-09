@@ -904,6 +904,16 @@ def persist_source_observation_segments(
             raise ObservationSegmentConflict(
                 "观察段事务插入数量与差异键数不一致，事务已回滚"
             )
+        from stock_a.storage.postgres import completeness_ledger
+
+        for _seg_iso, _seg_cnt in sorted(expected_by_session.items()):
+            completeness_ledger.complete_module_write_in_cursor(
+                cursor,
+                module_code="OBSERVATION_SEGMENTS",
+                target_session=date.fromisoformat(_seg_iso),
+                row_count=int(_seg_cnt),
+                expected_row_count=int(_seg_cnt),
+            )
         return {
             "status": "PERSISTED",
             "source_capture_id": source_capture_id,

@@ -397,6 +397,36 @@ def persist_source_sector_pulse_transitions(
                             "PULSE_TRANSITION_READBACK_MISMATCH",
                             f"{kind}变化事实事务内读回不一致",
                         )
+            from stock_a.storage.postgres import completeness_ledger
+
+            _tr_day_raw = (
+                target_result.get("target_session")
+                if isinstance(target_result, Mapping)
+                else None
+            )
+            _tr_day = (
+                _tr_day_raw
+                if type(_tr_day_raw) is date
+                else (
+                    date.fromisoformat(str(_tr_day_raw))
+                    if isinstance(_tr_day_raw, str) and _tr_day_raw
+                    else None
+                )
+            )
+            _tr_cal_rev = (
+                calendar_identity.get("calendar_revision")
+                if isinstance(calendar_identity, Mapping)
+                else None
+            )
+            if type(_tr_day) is date:
+                completeness_ledger.complete_module_write_in_cursor(
+                    cursor,
+                    module_code="SECTOR_TRANSITION",
+                    target_session=_tr_day,
+                    row_count=sum(len(rows) for rows in rows_by_kind.values()),
+                    expected_row_count=sum(len(rows) for rows in rows_by_kind.values()),
+                    calendar_revision=str(_tr_cal_rev) if _tr_cal_rev else None,
+                )
             already_present = all(scopes.values())
             return {
                 "status": "IDEMPOTENT_ALREADY_PRESENT"

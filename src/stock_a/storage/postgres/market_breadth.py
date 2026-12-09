@@ -398,6 +398,32 @@ def _persist_market_breadth_once(
         change_persistence = _persist_market_breadth_change(
             cursor, breadth_change=breadth_change
         )
+        from stock_a.storage.postgres import completeness_ledger
+
+        cursor.execute(
+            """SELECT EXISTS (
+                   SELECT 1 FROM stock.r03_formal_market_breadth_facts
+                   WHERE target_session = %s
+               )""",
+            (target_session,),
+        )
+        has_r03_breadth = bool(cursor.fetchone()[0])
+        breadth_verified_tables = [
+            "stock.source_market_breadth_days",
+            "stock.source_market_breadth_symbols",
+            "stock.source_market_breadth_change_days",
+        ]
+        if has_r03_breadth:
+            breadth_verified_tables.append("stock.r03_formal_market_breadth_facts")
+        completeness_ledger.complete_module_write_in_cursor(
+            cursor,
+            module_code="MARKET_BREADTH",
+            target_session=target_session,
+            row_count=len(rows),
+            expected_row_count=result.n_source,
+            verified_tables=tuple(breadth_verified_tables),
+            calendar_revision=str(key[3]) if len(key) > 3 else None,
+        )
     return {
         "status": "WRITTEN" if inserted else "IDEMPOTENT_ALREADY_PRESENT",
         "target_session": target_session.isoformat(),

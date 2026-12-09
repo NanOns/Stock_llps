@@ -923,7 +923,7 @@ export function mountJobProgressPanel(container, { mode }) {
           "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
         ) ||
         String(errorText).includes("安全熔断保护");
-      if (isLargeInvalidationGuard && job.mode === "MANUAL_DAILY") {
+      if (isLargeInvalidationGuard) {
         const msgSpan = document.createElement("span");
         msgSpan.textContent = `⚠️ ${errorText}`;
         const confirmBtn = document.createElement("button");
@@ -936,15 +936,33 @@ export function mountJobProgressPanel(container, { mode }) {
         confirmBtn.addEventListener("click", () => {
           openConfirmModal({
             title: "⚠️ 确认继续执行大范围历史清空与重算",
-            bodyText: `${errorText}\n\n点击「确认继续」将按以上确认指纹放行本次大范围历史下游清空并继续执行日更（若实际范围或对象变化将自动重新拦截）；若怀疑存在异常，请点击「取消」先排查。`,
+            bodyText: `${errorText}\n\n点击「确认继续」将按以上确认指纹放行本次大范围历史下游清空并继续恢复原任务范围（若实际范围或对象变化将自动重新拦截）；若怀疑存在异常，请点击「取消」先排查。`,
             confirmLabel: "确认继续",
             cancelLabel: "取消（先排查）",
             danger: true,
             onConfirm: async () => {
               const payload = {
-                mode: "MANUAL_DAILY",
+                mode: job.mode || "MANUAL_DAILY",
                 confirm_large_invalidation: true,
               };
+              if (job.target_session) {
+                payload.target_session = job.target_session;
+              }
+              if (job.research_cutoff) {
+                payload.research_cutoff = job.research_cutoff;
+              }
+              if (job.operation) {
+                payload.operation = job.operation;
+              }
+              if (job.daily_mode) {
+                payload.daily_mode = job.daily_mode;
+              }
+              if (
+                Array.isArray(job.selected_modules) &&
+                job.selected_modules.length > 0
+              ) {
+                payload.selected_modules = job.selected_modules;
+              }
               if (invalidationFingerprint) {
                 payload.large_invalidation_fingerprint =
                   invalidationFingerprint;

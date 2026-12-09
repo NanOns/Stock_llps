@@ -408,6 +408,16 @@ def persist_source_formal_admission_rows(
                 "FORMAL_ADMISSION_PARTITION_NOT_CLOSED",
                 "准入状态分区未闭合到唯一来源代码分母，事务将回滚",
             )
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.complete_module_write_in_cursor(
+            cursor,
+            module_code="FOCUS_FORMAL",
+            target_session=target_session,
+            row_count=int(stored),
+            expected_row_count=expected_source_count,
+            calendar_revision=str(rows[0].get("calendar_revision") or "") or None,
+        )
     inserted_rows = int(stored) - before_count
     return {
         "status": "PERSISTED",

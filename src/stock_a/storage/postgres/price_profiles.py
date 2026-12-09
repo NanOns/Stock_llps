@@ -867,6 +867,26 @@ ORDER BY source_symbol""",
             raise PriceProfilePgError(
                 "PROFILE_INSERT_READBACK_MISMATCH", "画像完整typed行事务读回不一致"
             )
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.complete_module_write_in_cursor(
+            cursor,
+            module_code="CORE_PROFILE",
+            target_session=target_session,
+            row_count=len(actual_rows),
+            expected_row_count=len(prepared),
+            calendar_revision=(
+                str(prepared[0].get("calendar_revision") or "") or None
+                if prepared
+                else None
+            ),
+            profile_history_session_count=(
+                int(prepared[0]["history_requested_session_count"])
+                if prepared
+                and prepared[0].get("history_requested_session_count") is not None
+                else None
+            ),
+        )
     if inserted or obsolete_symbols:
         from stock_a.application import pg_price_profiles
 

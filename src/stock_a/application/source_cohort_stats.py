@@ -236,4 +236,14 @@ def persist_cohort_stats(
                         ),
                     )
                     total += 1
+        from datetime import date as _date
+        from stock_a.storage.postgres import completeness_ledger
+
+        for _cs_day in sorted({k[0] for k in keys if type(k[0]) is _date}):
+            completeness_ledger.complete_module_write_in_cursor(
+                cursor,
+                module_code="COHORT_STATS",
+                target_session=_cs_day,
+                row_count=total,
+            )
     return {"status": "PERSISTED", "groups": total, "rule_keys": len(keys)}

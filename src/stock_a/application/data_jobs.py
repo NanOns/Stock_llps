@@ -13120,6 +13120,35 @@ def _check_tdx_sector_members_complete(
     ):
         return False
 
+    from stock_a.storage.postgres import completeness_ledger as _tdx_ledger
+    from stock_a.storage.postgres.tdx_sector_members import (
+        TDX_CONCEPT_SOURCE_KIND,
+        TDX_INDUSTRY_SOURCE_KIND,
+        is_tdx_snapshot_side_complete,
+    )
+
+    # 优先读取第一层来源完整度台账：台账已有该日记录时，与写入/校准采用同一完成判断
+    ledger_tdx = _tdx_ledger.read_source_session_completeness(
+        config,
+        source_domain="TDX_SECTOR_MEMBERS",
+        sessions=(target_session,),
+    ).get(target_session)
+    if ledger_tdx is not None:
+        if (
+            ledger_tdx.get("completeness_status") == "COMPLETE"
+            and ledger_tdx.get("industry_snapshot_id") == ind_id
+            and ledger_tdx.get("concept_snapshot_id") == con_id
+            and ledger_tdx.get("industry_completeness_status") == "COMPLETE"
+            and ledger_tdx.get("concept_completeness_status") == "COMPLETE"
+        ):
+            return True
+        if (
+            ledger_tdx.get("completeness_status") in {"STALE", "INCOMPLETE"}
+            and ledger_tdx.get("industry_snapshot_id") == ind_id
+            and ledger_tdx.get("concept_snapshot_id") == con_id
+        ):
+            return False
+
     watermarks = (
         preloaded_watermarks
         if isinstance(preloaded_watermarks, Mapping)
@@ -13182,14 +13211,26 @@ def _check_tdx_sector_members_complete(
     if (
         not isinstance(ind_snap, Mapping)
         or not isinstance(con_snap, Mapping)
-        or ind_snap.get("source_kind") != "TDX_TDXHY_CFG"
-        or con_snap.get("source_kind") != "TDX_INFOHARBOR_BLOCK_DAT"
-        or int(ind_snap.get("catalog_rows", 0)) <= 0
-        or int(ind_snap.get("member_rows", 0)) <= 0
-        or int(ind_snap.get("invalid_membership_quality_rows", 0)) != 0
-        or int(con_snap.get("catalog_rows", 0)) <= 0
-        or int(con_snap.get("member_rows", 0)) <= 0
-        or int(con_snap.get("invalid_membership_quality_rows", 0)) != 0
+        or ind_snap.get("source_kind") != TDX_INDUSTRY_SOURCE_KIND
+        or con_snap.get("source_kind") != TDX_CONCEPT_SOURCE_KIND
+        or not is_tdx_snapshot_side_complete(
+            ind_snap.get("source_quality"),
+            clock_quality=ind_snap.get("clock_quality"),
+            catalog_rows=int(ind_snap.get("catalog_rows", 0)),
+            member_rows=int(ind_snap.get("member_rows", 0)),
+            invalid_membership_quality_rows=int(
+                ind_snap.get("invalid_membership_quality_rows", 0)
+            ),
+        )
+        or not is_tdx_snapshot_side_complete(
+            con_snap.get("source_quality"),
+            clock_quality=con_snap.get("clock_quality"),
+            catalog_rows=int(con_snap.get("catalog_rows", 0)),
+            member_rows=int(con_snap.get("member_rows", 0)),
+            invalid_membership_quality_rows=int(
+                con_snap.get("invalid_membership_quality_rows", 0)
+            ),
+        )
         or ind_snap.get("observed_at") != con_snap.get("observed_at")
     ):
         return False

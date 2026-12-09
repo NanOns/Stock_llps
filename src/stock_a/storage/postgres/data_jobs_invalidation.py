@@ -66,11 +66,12 @@ def _read_job_prior_deleted_sessions_in_cursor(
            WHERE job_id = %s
              AND stage_code = 'SOURCE_BAOSTOCK_PRICES'
              AND business_table = 'stock.source_raw_daily'
+           ORDER BY target_session
            FOR UPDATE""",
         (current_job_id,),
     )
-    row = cursor.fetchone()
-    if row is None:
+    rows = cursor.fetchall()
+    if not rows:
         # 若同任务已存在其它进度行却缺失价格锚点行，恢复证据不足以精确重建已执行集合
         cursor.execute(
             "SELECT EXISTS (SELECT 1 FROM stock.data_job_progress WHERE job_id = %s)",
@@ -78,10 +79,10 @@ def _read_job_prior_deleted_sessions_in_cursor(
         )
         has_any_progress = bool(cursor.fetchone()[0])
         return prior_set, False, (not has_any_progress)
-    persisted = row[0] or ()
-    for d in persisted:
-        if type(d) is date and d < cutoff:
-            prior_set.add(d)
+    for (persisted,) in rows:
+        for d in persisted or ():
+            if type(d) is date and d < cutoff:
+                prior_set.add(d)
     return prior_set, True, True
 
 
@@ -500,24 +501,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             evidence_uncertain=not prior_evidence_reliable,
         )
 
-    if guard_active:
-        probed_hist_days, probed_tables = (
-            _probe_existing_historical_derived_days_in_cursor(
-                cursor,
-                cutoff=cutoff,
-                changed_sessions=changed_sorted,
-                market_scope_days=market_scope_sorted,
-                price_limit_days=sorted(price_limit_sessions),
-                breadth_days=sorted(breadth_sessions),
-                cs_candidates=cs_candidates,
-                ex_dividend_targeted=ex_dividend_targeted,
-                effective_business_preserve=effective_business_preserve,
-            )
-        )
-        _raise_if_large_invalidation_blocked(
-            candidate_hist_days=probed_hist_days,
-            candidate_tables=probed_tables,
-        )
+    # TASK-04：统一使用后置基于 RETURNING 的唯一精确范围与确认指纹；
+    # 取消删除前仅探测部分派生表并抛出不同指纹的逻辑，彻底消除前后两套不可同时满足的确认指纹死循环。
+    # 本函数位于单个 PG 写事务内：若后置精确重验触发熔断，抛出异常自动原子回滚本批价格写入与全部物理删除。
 
     deleted_by_table: dict[str, int] = {}
     affected_by_table_sessions: dict[str, set[date]] = {}

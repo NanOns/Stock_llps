@@ -767,13 +767,17 @@ def persist_sector_source_snapshots(
             for snapshot in to_insert:
                 snapshot_ids[snapshot.source_kind] = _insert_snapshot(cursor, snapshot)
                 new_source_kinds.add(snapshot.source_kind)
-            # 同事务维护 TDX_SECTOR_MEMBERS 双侧独立快照绑定与质量核证，严禁单侧推出双侧完成
+            # 同事务维护 TDX_SECTOR_MEMBERS 双侧独立快照绑定与质量核证：
+            # 1. 使用现役真实来源枚举 TDX_TDXHY_CFG / TDX_INFOHARBOR_BLOCK_DAT 与分号质量格式；
+            # 2. 单侧刷新不得无依据覆盖另一侧既有合法绑定，亦不得将不同观察时点快照拼装为合法配对。
             by_day: dict[date, dict[str, Any]] = {}
             for snapshot in snapshots:
-                snap_day = getattr(snapshot, "effective_trade_date", None)
-                if type(snap_day) is not date:
-                    obs_ts = getattr(snapshot, "observed_at", None)
-                    snap_day = obs_ts.date() if hasattr(obs_ts, "date") else None
+                snap_day = resolve_tdx_snapshot_session_date(
+                    source_valid_on=getattr(snapshot, "source_valid_on", None),
+                    observed_at=getattr(snapshot, "observed_at", None),
+                    clock_quality=getattr(snapshot, "clock_quality", None),
+                    source_available_at=getattr(snapshot, "source_available_at", None),
+                )
                 if type(snap_day) is not date:
                     continue
                 bucket = by_day.setdefault(
@@ -783,44 +787,118 @@ def persist_sector_source_snapshots(
                         "con_id": None,
                         "ind_st": None,
                         "con_st": None,
-                        "members": 0,
+                        "ind_obs": None,
+                        "con_obs": None,
+                        "ind_members": 0,
+                        "con_members": 0,
                     },
                 )
                 sid = snapshot_ids.get(snapshot.source_kind)
-                q_ok = (
-                    str(getattr(snapshot, "source_quality", "") or "").upper()
-                    == "COMPLETE"
+                q_ok = is_tdx_snapshot_side_complete(
+                    getattr(snapshot, "source_quality", None),
+                    clock_quality=getattr(snapshot, "clock_quality", None),
+                    catalog_rows=len(snapshot.catalog_rows),
+                    member_rows=len(snapshot.member_rows),
+                    invalid_membership_quality_rows=0,
                 )
                 side_st = "COMPLETE" if (sid is not None and q_ok) else "INCOMPLETE"
-                if snapshot.source_kind == "TDX_INDUSTRY":
+                if snapshot.source_kind == TDX_INDUSTRY_SOURCE_KIND:
                     bucket["ind_id"] = sid
                     bucket["ind_st"] = side_st
-                elif snapshot.source_kind == "TDX_CONCEPT":
+                    bucket["ind_obs"] = getattr(snapshot, "observed_at", None)
+                    bucket["ind_members"] = len(snapshot.member_rows)
+                elif snapshot.source_kind == TDX_CONCEPT_SOURCE_KIND:
                     bucket["con_id"] = sid
                     bucket["con_st"] = side_st
-                bucket["members"] += len(snapshot.member_rows)
-            for s_day, info in sorted(by_day.items()):
-                both_ok = (
-                    info["ind_id"] is not None
-                    and info["con_id"] is not None
-                    and info["ind_st"] == "COMPLETE"
-                    and info["con_st"] == "COMPLETE"
+                    bucket["con_obs"] = getattr(snapshot, "observed_at", None)
+                    bucket["con_members"] = len(snapshot.member_rows)
+
+            if by_day:
+                existing_tdx = (
+                    completeness_ledger.read_source_session_completeness_in_cursor(
+                        cursor,
+                        source_domain="TDX_SECTOR_MEMBERS",
+                        sessions=tuple(by_day.keys()),
+                    )
                 )
-                completeness_ledger.upsert_source_session_completeness_in_cursor(
-                    cursor,
-                    source_domain="TDX_SECTOR_MEMBERS",
-                    session_date=s_day,
-                    completeness_status="COMPLETE" if both_ok else "INCOMPLETE",
-                    expected_entity_count=None,
-                    actual_entity_count=int(info["members"]),
-                    industry_snapshot_id=info["ind_id"],
-                    concept_snapshot_id=info["con_id"],
-                    industry_completeness_status=info["ind_st"],
-                    concept_completeness_status=info["con_st"],
-                    invalidated_reason=(
-                        None if both_ok else "TDX_PAIR_SIDE_INCOMPLETE"
-                    ),
-                )
+                for s_day, info in sorted(by_day.items()):
+                    prev = existing_tdx.get(s_day)
+                    if prev is not None:
+                        if (
+                            info["ind_id"] is None
+                            and prev.get("industry_snapshot_id") is not None
+                        ):
+                            prev_ind_id = int(prev["industry_snapshot_id"])
+                            cursor.execute(
+                                """SELECT s.observed_at,
+                                          (SELECT count(*) FROM stock.tdx_sector_members m
+                                           JOIN stock.tdx_sector_catalog c ON c.id = m.catalog_id
+                                           WHERE c.snapshot_id = s.snapshot_id)
+                                   FROM stock.tdx_sector_source_snapshots s
+                                   WHERE s.snapshot_id = %s""",
+                                (prev_ind_id,),
+                            )
+                            row_prev = cursor.fetchone()
+                            if row_prev is not None:
+                                info["ind_id"] = prev_ind_id
+                                info["ind_st"] = prev.get(
+                                    "industry_completeness_status"
+                                )
+                                info["ind_obs"] = row_prev[0]
+                                info["ind_members"] = int(row_prev[1] or 0)
+                        if (
+                            info["con_id"] is None
+                            and prev.get("concept_snapshot_id") is not None
+                        ):
+                            prev_con_id = int(prev["concept_snapshot_id"])
+                            cursor.execute(
+                                """SELECT s.observed_at,
+                                          (SELECT count(*) FROM stock.tdx_sector_members m
+                                           JOIN stock.tdx_sector_catalog c ON c.id = m.catalog_id
+                                           WHERE c.snapshot_id = s.snapshot_id)
+                                   FROM stock.tdx_sector_source_snapshots s
+                                   WHERE s.snapshot_id = %s""",
+                                (prev_con_id,),
+                            )
+                            row_prev = cursor.fetchone()
+                            if row_prev is not None:
+                                info["con_id"] = prev_con_id
+                                info["con_st"] = prev.get("concept_completeness_status")
+                                info["con_obs"] = row_prev[0]
+                                info["con_members"] = int(row_prev[1] or 0)
+
+                    obs_matched = (
+                        info["ind_obs"] is not None
+                        and info["con_obs"] is not None
+                        and info["ind_obs"] == info["con_obs"]
+                    )
+                    both_sides_ok = (
+                        info["ind_id"] is not None
+                        and info["con_id"] is not None
+                        and info["ind_st"] == "COMPLETE"
+                        and info["con_st"] == "COMPLETE"
+                    )
+                    both_ok = both_sides_ok and obs_matched
+                    inv_reason = None
+                    if not both_ok:
+                        if both_sides_ok and not obs_matched:
+                            inv_reason = "TDX_PAIR_OBSERVED_AT_MISMATCH"
+                        else:
+                            inv_reason = "TDX_PAIR_SIDE_INCOMPLETE"
+                    completeness_ledger.upsert_source_session_completeness_in_cursor(
+                        cursor,
+                        source_domain="TDX_SECTOR_MEMBERS",
+                        session_date=s_day,
+                        completeness_status="COMPLETE" if both_ok else "INCOMPLETE",
+                        expected_entity_count=None,
+                        actual_entity_count=int(info["ind_members"])
+                        + int(info["con_members"]),
+                        industry_snapshot_id=info["ind_id"],
+                        concept_snapshot_id=info["con_id"],
+                        industry_completeness_status=info["ind_st"],
+                        concept_completeness_status=info["con_st"],
+                        invalidated_reason=inv_reason,
+                    )
             if new_source_kinds and on_inserted_in_transaction is not None:
                 invalidation_result = on_inserted_in_transaction(cursor)
     except TdxSectorMembersPgError:
@@ -931,6 +1009,66 @@ def _snapshot_payload(row: Sequence[Any]) -> dict[str, Any]:
         if payload[name] is not None:
             payload[name] = payload[name].isoformat()
     return payload
+
+
+TDX_INDUSTRY_SOURCE_KIND = "TDX_TDXHY_CFG"
+TDX_CONCEPT_SOURCE_KIND = "TDX_INFOHARBOR_BLOCK_DAT"
+_TDX_CN_TZ = None
+
+
+def resolve_tdx_snapshot_session_date(
+    *,
+    source_valid_on: date | None,
+    observed_at: datetime | None,
+    clock_quality: str | None = None,
+    source_available_at: datetime | None = None,
+) -> date | None:
+    """按现役 PIT/NON_PIT 合同解析 TDX 快照所属业务日（严禁虚构不存在的日期列）。"""
+    from datetime import timedelta, timezone
+
+    cn_tz = timezone(timedelta(hours=8))
+    if (
+        type(source_valid_on) is date
+        and str(clock_quality or "").upper() == "VERIFIED_SOURCE_TIME"
+        and isinstance(source_available_at, datetime)
+        and source_available_at.tzinfo is not None
+    ):
+        next_day_cn = datetime(
+            source_valid_on.year,
+            source_valid_on.month,
+            source_valid_on.day,
+            tzinfo=cn_tz,
+        ) + timedelta(days=1)
+        if source_available_at.astimezone(cn_tz) < next_day_cn:
+            return source_valid_on
+    if isinstance(observed_at, datetime):
+        if observed_at.tzinfo is not None:
+            return observed_at.astimezone(cn_tz).date()
+        return observed_at.date()
+    return None
+
+
+def is_tdx_snapshot_side_complete(
+    source_quality: str | None,
+    *,
+    clock_quality: str | None,
+    catalog_rows: int,
+    member_rows: int,
+    invalid_membership_quality_rows: int = 0,
+) -> bool:
+    """统一判断单侧 TDX 行业/GN 快照是否满足完整度合同（兼容分号统计格式与 NON_PIT 语义）。"""
+    if (
+        int(catalog_rows or 0) <= 0
+        or int(member_rows or 0) <= 0
+        or int(invalid_membership_quality_rows or 0) != 0
+    ):
+        return False
+    parsed = _source_quality_counts(str(source_quality or ""))
+    prefix = str(parsed.get("quality") or "").strip().upper()
+    unmapped = int(parsed.get("unmapped_source_rows", 0) or 0)
+    if str(clock_quality or "").upper() == "VERIFIED_SOURCE_TIME":
+        return prefix.startswith("COMPLETE") and unmapped == 0
+    return prefix in {"COMPLETE", "COMPLETE_NON_PIT", "PARTIAL_NON_PIT"}
 
 
 def _source_quality_counts(value: str) -> dict[str, int | str]:

@@ -300,13 +300,33 @@ def persist_cross_section_day_facts(
             expected = {r[1]: r for r in rows_to_insert}
             expected_eps = {r[6]: r for r in endpoint_rows}
 
+            from stock_a.storage.postgres import completeness_ledger
+
             if existing == expected and existing_eps == expected_eps:
+                completeness_ledger.complete_module_write_in_cursor(
+                    cursor,
+                    module_code="CROSS_SECTION",
+                    target_session=target_session,
+                    row_count=len(rows_to_insert),
+                    expected_row_count=len(rows_to_insert),
+                    verified_tables=(
+                        "stock.source_cross_section_day_facts",
+                        "stock.source_cross_section_endpoints",
+                    ),
+                    calendar_revision=calendar_revision,
+                )
                 return {
                     "status": "NO_CHANGE",
                     "target_session": target_session.isoformat(),
                     "row_count": len(rows_to_insert),
                     "endpoint_count": len(endpoint_rows),
                 }
+
+            completeness_ledger.begin_module_write_in_cursor(
+                cursor,
+                module_code="CROSS_SECTION",
+                target_sessions=(target_session,),
+            )
 
             target_symbols = sorted(expected)
             if target_symbols:
@@ -361,6 +381,18 @@ def persist_cross_section_day_facts(
                     ON CONFLICT (target_session, endpoint_key) DO UPDATE SET {ep_updates}""",
                 endpoint_rows,
             )
+            completeness_ledger.complete_module_write_in_cursor(
+                cursor,
+                module_code="CROSS_SECTION",
+                target_session=target_session,
+                row_count=len(rows_to_insert),
+                expected_row_count=len(rows_to_insert),
+                verified_tables=(
+                    "stock.source_cross_section_day_facts",
+                    "stock.source_cross_section_endpoints",
+                ),
+                calendar_revision=calendar_revision,
+            )
     except RawSourcePgError as exc:
         if isinstance(exc.__cause__, ValueError):
             raise exc.__cause__ from None
@@ -395,6 +427,24 @@ def read_cross_section_day_bundle(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres import completeness_ledger
+
+        _cs_state = completeness_ledger.get_module_session_read_state_in_cursor(
+            cursor, module_code="CROSS_SECTION", target_session=target_session
+        )
+        if _cs_state["blocked"]:
+            return {
+                "status": _cs_state["status"],
+                "target_session": target_session.isoformat(),
+                "rows": {},
+                "endpoints": {},
+                "row_count": 0,
+                "invalidated_reason": (
+                    _cs_state["record"].get("invalidated_reason")
+                    if _cs_state["record"]
+                    else None
+                ),
+            }
         cursor.execute(
             """SELECT source_symbol,
                       rps5, rps5_exact, rps5_quality, rps5_reason,

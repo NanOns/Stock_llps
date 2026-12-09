@@ -278,6 +278,20 @@ WHERE participation_day_id=%s ORDER BY reason_code""",
                     "MARKET_PARTICIPATION_REASON_READBACK_MISMATCH",
                     "成交参与UNKNOWN原因事务内读回不一致",
                 )
+            from stock_a.storage.postgres import completeness_ledger
+
+            completeness_ledger.complete_module_write_in_cursor(
+                cursor,
+                module_code="MARKET_PARTICIPATION",
+                target_session=target_session,
+                row_count=1,
+                expected_row_count=1,
+                verified_tables=(
+                    "stock.source_market_participation_days",
+                    "stock.source_market_participation_unknown_reasons",
+                ),
+                calendar_revision=str(day.get("calendar_revision") or "") or None,
+            )
     except MarketParticipationPgError as error:
         error.database_write_attempted = True
         raise

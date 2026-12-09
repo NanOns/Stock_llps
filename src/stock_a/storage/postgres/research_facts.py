@@ -777,6 +777,50 @@ def write_forward_path_rows(
                 horizon=horizon,
                 invalidate_s2_t1=False,
             )
+        from stock_a.storage.postgres import completeness_ledger
+
+        cursor.execute(
+            """SELECT DISTINCT horizon
+               FROM stock.source_forward_path_facts
+               WHERE target_session = %s
+                 AND path_status <> 'NOT_DUE'""",
+            (target,),
+        )
+        _done_horizons = [int(r[0]) for r in cursor.fetchall() if r[0] is not None]
+        _fp_cutoff = research_cutoff if type(research_cutoff) is date else target
+        _cal_sessions = ()
+        try:
+            from stock_a.research.entry_context.sessions import _load_calendar
+
+            _cal_sessions = _load_calendar(_fp_cutoff)[3]
+        except Exception:
+            _cal_sessions = ()
+        _due_cut, _has_holes, _ = (
+            completeness_ledger.compute_verified_due_cutoff_for_horizons(
+                t0_session=target,
+                research_cutoff=_fp_cutoff,
+                official_sessions=_cal_sessions,
+                applicable_horizons=(1, 3, 5),
+                completed_horizons=_done_horizons,
+            )
+            if _cal_sessions
+            else (None, False, False)
+        )
+        _fp_status = (
+            "NOT_DUE"
+            if (_due_cut is None and not _has_holes and not _done_horizons)
+            else ("COMPLETE" if not _has_holes else "INCOMPLETE")
+        )
+        completeness_ledger.complete_module_write_in_cursor(
+            cursor,
+            module_code="FORWARD_PATH",
+            target_session=target,
+            row_count=len(paths),
+            expected_row_count=len(paths),
+            completeness_status=_fp_status,
+            due_cutoff_session=_due_cut,
+            has_due_holes=_has_holes,
+        )
     return {
         "target_session": target.isoformat(),
         "endpoint_session": endpoint_session.isoformat(),
@@ -1092,6 +1136,27 @@ def write_computed_rule_rows(
                 calendar_revision=metadata[7],
                 rule_ids=enrollment_rules,
             )
+        from stock_a.storage.postgres import completeness_ledger
+
+        cursor.execute(
+            """SELECT EXISTS (
+                   SELECT 1 FROM stock.source_t0_early_observation_facts
+                   WHERE target_session = %s
+               )""",
+            (target,),
+        )
+        _has_t0_early = bool(cursor.fetchone()[0])
+        _ctx_tbls = ["stock.source_rule_evaluations"]
+        if _has_t0_early:
+            _ctx_tbls.append("stock.source_t0_early_observation_facts")
+        completeness_ledger.complete_module_write_in_cursor(
+            cursor,
+            module_code="FOCUS_RESEARCH_CONTEXT",
+            target_session=target,
+            row_count=len(rules),
+            verified_tables=tuple(_ctx_tbls),
+            calendar_revision=str(metadata[7]) if metadata[7] else None,
+        )
     return {
         "status": "PERSISTED"
         if inserted or (enrollment and enrollment.get("inserted"))

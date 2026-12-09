@@ -28,6 +28,100 @@ from stock_a.sources.baostock.client import query_daily_range_rows
 from stock_a.storage.postgres import baostock_price_facts, source_raw
 
 
+def detect_ex_dividend_events_in_cursor(
+    cursor: Any,
+    *,
+    target_sessions: Sequence[date],
+) -> dict[str, tuple[date, ...]]:
+    """在既有 PG 事务内执行有界 LATERAL 除权断口检测（保留原合同 0.0001 阈值）。"""
+    ordered_sessions = sorted({d for d in target_sessions if type(d) is date})
+    if not ordered_sessions:
+        return {}
+    # P1-C：按目标日有界查找每股紧邻有效前序 Bar（利用 source_symbol+session_date 索引），
+    # 彻底消除 <= max_session 全历史 LAG() 扫描；除权断口阈值严格遵循原合同 0.0001。
+    cursor.execute(
+        """
+        WITH target_bars AS (
+            SELECT source_symbol,
+                   session_date,
+                   raw_close,
+                   raw_preclose,
+                   raw_preclose_quality,
+                   qfq_close,
+                   qfq_preclose,
+                   qfq_preclose_quality,
+                   qfq_source_capture_id
+            FROM stock.source_raw_daily
+            WHERE session_date = ANY(%s::date[])
+              AND bar_status = 'TARGET_PRESENT'
+              AND qfq_bar_status = 'TARGET_PRESENT'
+              AND raw_close_quality = 'OBSERVED'
+              AND qfq_close_quality = 'OBSERVED'
+              AND raw_close > 0
+              AND qfq_close > 0
+              AND raw_preclose_quality = 'OBSERVED'
+              AND qfq_preclose_quality = 'OBSERVED'
+              AND raw_preclose > 0
+              AND qfq_preclose > 0
+              AND (
+                  qfq_tradestatus_value IS NULL
+                  OR qfq_tradestatus_value::text <> '0'
+              )
+        )
+        SELECT t.source_symbol,
+               ARRAY_AGG(DISTINCT t.session_date ORDER BY t.session_date) AS ex_div_sessions
+        FROM target_bars t
+        CROSS JOIN LATERAL (
+            SELECT p.raw_close AS prev_raw_close,
+                   p.qfq_close AS prev_qfq_close,
+                   p.qfq_source_capture_id AS prev_qfq_source_capture_id
+            FROM stock.source_raw_daily p
+            WHERE p.source_symbol = t.source_symbol
+              AND p.session_date < t.session_date
+              AND p.bar_status = 'TARGET_PRESENT'
+              AND p.qfq_bar_status = 'TARGET_PRESENT'
+              AND p.raw_close_quality = 'OBSERVED'
+              AND p.qfq_close_quality = 'OBSERVED'
+              AND p.raw_close > 0
+              AND p.qfq_close > 0
+              AND (
+                  p.qfq_tradestatus_value IS NULL
+                  OR p.qfq_tradestatus_value::text <> '0'
+              )
+            ORDER BY p.session_date DESC
+            LIMIT 1
+        ) prev
+        WHERE (
+            abs(t.qfq_preclose - prev.prev_qfq_close) > 0.0001
+            OR (
+                t.raw_preclose <> prev.prev_raw_close
+                AND t.qfq_source_capture_id IS DISTINCT FROM prev.prev_qfq_source_capture_id
+                AND prev.prev_qfq_close = prev.prev_raw_close
+            )
+            OR (
+                t.raw_preclose = prev.prev_raw_close
+                AND t.qfq_source_capture_id IS DISTINCT FROM prev.prev_qfq_source_capture_id
+                AND abs(
+                    (prev.prev_qfq_close / prev.prev_raw_close)
+                    - (t.qfq_close / t.raw_close)
+                ) > 0.0001
+            )
+        )
+        GROUP BY t.source_symbol
+        ORDER BY t.source_symbol
+        """,
+        (ordered_sessions,),
+    )
+    out: dict[str, tuple[date, ...]] = {}
+    for row in cursor.fetchall():
+        sym = str(row[0]).upper()
+        raw_days = row[1] or ()
+        days_tuple = tuple(sorted({d for d in raw_days if type(d) is date}))
+        if days_tuple:
+            out[sym] = days_tuple
+    return out
+
+
 def detect_ex_dividend_events_for_sessions(
     config: Mapping[str, Any],
     *,
@@ -46,89 +140,9 @@ def detect_ex_dividend_events_for_sessions(
         cursor,
         _scope,
     ):
-        # P1-C：按目标日有界查找每股紧邻有效前序 Bar（利用 source_symbol+session_date 索引），
-        # 彻底消除 <= max_session 全历史 LAG() 扫描；除权断口阈值严格遵循原合同 0.0001。
-        cursor.execute(
-            """
-            WITH target_bars AS (
-                SELECT source_symbol,
-                       session_date,
-                       raw_close,
-                       raw_preclose,
-                       raw_preclose_quality,
-                       qfq_close,
-                       qfq_preclose,
-                       qfq_preclose_quality,
-                       qfq_source_capture_id
-                FROM stock.source_raw_daily
-                WHERE session_date = ANY(%s::date[])
-                  AND bar_status = 'TARGET_PRESENT'
-                  AND qfq_bar_status = 'TARGET_PRESENT'
-                  AND raw_close_quality = 'OBSERVED'
-                  AND qfq_close_quality = 'OBSERVED'
-                  AND raw_close > 0
-                  AND qfq_close > 0
-                  AND raw_preclose_quality = 'OBSERVED'
-                  AND qfq_preclose_quality = 'OBSERVED'
-                  AND raw_preclose > 0
-                  AND qfq_preclose > 0
-                  AND (
-                      qfq_tradestatus_value IS NULL
-                      OR qfq_tradestatus_value::text <> '0'
-                  )
-            )
-            SELECT t.source_symbol,
-                   ARRAY_AGG(DISTINCT t.session_date ORDER BY t.session_date) AS ex_div_sessions
-            FROM target_bars t
-            CROSS JOIN LATERAL (
-                SELECT p.raw_close AS prev_raw_close,
-                       p.qfq_close AS prev_qfq_close,
-                       p.qfq_source_capture_id AS prev_qfq_source_capture_id
-                FROM stock.source_raw_daily p
-                WHERE p.source_symbol = t.source_symbol
-                  AND p.session_date < t.session_date
-                  AND p.bar_status = 'TARGET_PRESENT'
-                  AND p.qfq_bar_status = 'TARGET_PRESENT'
-                  AND p.raw_close_quality = 'OBSERVED'
-                  AND p.qfq_close_quality = 'OBSERVED'
-                  AND p.raw_close > 0
-                  AND p.qfq_close > 0
-                  AND (
-                      p.qfq_tradestatus_value IS NULL
-                      OR p.qfq_tradestatus_value::text <> '0'
-                  )
-                ORDER BY p.session_date DESC
-                LIMIT 1
-            ) prev
-            WHERE (
-                abs(t.qfq_preclose - prev.prev_qfq_close) > 0.0001
-                OR (
-                    t.raw_preclose <> prev.prev_raw_close
-                    AND t.qfq_source_capture_id IS DISTINCT FROM prev.prev_qfq_source_capture_id
-                    AND prev.prev_qfq_close = prev.prev_raw_close
-                )
-                OR (
-                    t.raw_preclose = prev.prev_raw_close
-                    AND t.qfq_source_capture_id IS DISTINCT FROM prev.prev_qfq_source_capture_id
-                    AND abs(
-                        (prev.prev_qfq_close / prev.prev_raw_close)
-                        - (t.qfq_close / t.raw_close)
-                    ) > 0.0001
-                )
-            )
-            GROUP BY t.source_symbol
-            ORDER BY t.source_symbol
-            """,
-            (ordered_sessions,),
+        return detect_ex_dividend_events_in_cursor(
+            cursor, target_sessions=ordered_sessions
         )
-        out: dict[str, tuple[date, ...]] = {}
-        for row in cursor.fetchall():
-            sym = str(row[0]).upper()
-            raw_days = row[1] or ()
-            days_tuple = tuple(sorted({d for d in raw_days if type(d) is date}))
-            if days_tuple:
-                out[sym] = days_tuple
-        return out
 
 
 def detect_ex_dividend_symbols_for_sessions(
@@ -1025,6 +1039,16 @@ def backfill_ex_dividend_qfq_history(
             """,
             (updated_rows, datetime.now(_tz.utc), new_qfq_capture_id),
         )
+
+        # 同事务按真实换基证券与日期标记受影响本日及跨停牌后继有效 Bar 为 PENDING，防换基回写遗漏脏边
+        if expected_keys_written:
+            from stock_a.storage.postgres import completeness_ledger
+
+            completeness_ledger.mark_qfq_exdiv_dirty_edges_in_cursor(
+                cursor,
+                dirty_symbol_dates=sorted(expected_keys_written.keys()),
+                reason="EXDIV_REBASE_WRITTEN",
+            )
 
         # E03：在同一写事务内执行派生失效回调；若回调抛异常，本批换基与派生失效一起原子回滚
         if on_rebased_in_tx is not None:

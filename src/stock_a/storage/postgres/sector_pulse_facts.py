@@ -679,6 +679,15 @@ def _persist_once(
                 "SECTOR_PULSE_READBACK_MISMATCH",
                 f"同一事务内目标日PULSE总行数{total_day_rows}不等于本批唯一快照预期{len(rows)}",
             )
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.complete_module_write_in_cursor(
+            cursor,
+            module_code="SECTOR_PULSE",
+            target_session=target_session,
+            row_count=total_day_rows,
+            expected_row_count=len(rows),
+        )
     already_present = (not stale_pulse_ids) and all(scope[2] for scope in scopes)
     return {
         "status": "IDEMPOTENT_ALREADY_PRESENT"

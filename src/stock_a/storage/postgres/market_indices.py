@@ -1019,6 +1019,20 @@ def persist_market_indices_and_environment_for_session(
             initial_state=prior_env_state,
             cursor=write_cursor,
         )
+        _env_tables = ["stock.source_market_environment_day_facts"]
+        if index_capture_id is not None:
+            _env_tables.append("stock.source_market_index_day_facts")
+        completeness_ledger.complete_module_write_in_cursor(
+            write_cursor,
+            module_code="MARKET_INDICES_ENV",
+            target_session=target_session,
+            row_count=int(idx_report.get("inserted_count", 0))
+            + int(idx_report.get("unchanged_count", 0))
+            + int(env_report.get("inserted_count", 0))
+            + int(env_report.get("unchanged_count", 0)),
+            verified_tables=tuple(_env_tables),
+            calendar_revision=calendar_revision,
+        )
     return {
         "status": "PERSISTED"
         if (
