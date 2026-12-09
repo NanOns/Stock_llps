@@ -1831,12 +1831,13 @@ def _apply_dynamic_recompute_units_to_plan(
                     if uk in unit_index_by_key:
                         idx = unit_index_by_key[uk]
                         existing_u = dict(stage_units_list[idx])
-                        if existing_u.get("status") != "NOT_STARTED":
-                            existing_u["status"] = "NOT_STARTED"
-                            existing_u["error_code"] = None
-                            existing_u["error_message"] = None
-                            stage_units_list[idx] = existing_u
-                            dyn_units_to_register.append(existing_u)
+                        # Q02：不依赖内存旧 status（同任务已完成单元在内存可能仍为 NOT_STARTED 或 PG 已同事务失效为 NOT_COMPUTED），
+                        # 凡进入失效报告的受影响专题单元均须复位为 NOT_STARTED 并交 PG register_dynamic_progress_units 同步（PG 侧保护 RUNNING）。
+                        existing_u["status"] = "NOT_STARTED"
+                        existing_u["error_code"] = None
+                        existing_u["error_message"] = None
+                        stage_units_list[idx] = existing_u
+                        dyn_units_to_register.append(existing_u)
                     else:
                         _unit(
                             stage_units_list,
@@ -16919,7 +16920,9 @@ def _execute_shared_production_chain_impl(
     def _begin_limit_stage_shared(stage: str, day: date) -> None:
         key = (stage, day)
         unit = limit_units.get(key)
-        if unit is None:
+        if unit is None or (
+            key not in started_limit_units and unit.get("status") != "NOT_STARTED"
+        ):
             new_units: list[dict[str, Any]] = []
             _unit(
                 new_units,
@@ -16940,6 +16943,7 @@ def _execute_shared_production_chain_impl(
             limit_units[key] = unit
         if key not in started_limit_units:
             begin_callback(job_id=job_id, units=(unit,))
+            unit["status"] = "RUNNING"
             started_limit_units.add(key)
 
     def _record_limit_stage_shared(
@@ -16968,7 +16972,38 @@ def _execute_shared_production_chain_impl(
             no_change=no_change,
             calendar_revision=cal_revision,
         )
-        resolved_unit_keys.add(unit_key(unit))
+        final_status = "NO_CHANGE" if no_change else "COMPLETED"
+        unit["status"] = final_status
+        uk = unit_key(unit)
+        for row in plan.get("stage_units", ()):
+            if unit_key(row) == uk:
+                row["status"] = final_status
+        started_limit_units.discard((stage, day))
+        resolved_unit_keys.add(uk)
+
+    def _mark_limit_stage_failed(
+        stage: str,
+        day: date,
+        *,
+        error: Exception,
+        message_prefix: str,
+    ) -> None:
+        key = (stage, day)
+        unit = limit_units.get(key)
+        if unit is not None:
+            mark_units_incomplete(
+                (unit,),
+                stage_code=stage,
+                error=error,
+                message_prefix=message_prefix,
+            )
+            unit["status"] = "INCOMPLETE"
+            uk = unit_key(unit)
+            for row in plan.get("stage_units", ()):
+                if unit_key(row) == uk:
+                    row["status"] = "INCOMPLETE"
+            resolved_unit_keys.discard(uk)
+        started_limit_units.discard(key)
 
     def _absorb_limit_invalidation(
         inv_report: Any,
@@ -16977,6 +17012,7 @@ def _execute_shared_production_chain_impl(
         births_target: set[date] | None = None,
         tracking_target: set[date] | None = None,
         outcomes_target: set[date] | None = None,
+        exclude_active_keys: set[tuple[str, date]] | None = None,
     ) -> None:
         """消费真实 Writer 返回的涨停专题失效报告，直接登记动态计划并撤销已失效单元的内存完成态。"""
         if not specialty_ready or not isinstance(inv_report, Mapping):
@@ -16984,6 +17020,7 @@ def _execute_shared_production_chain_impl(
         rec_raw = inv_report.get("recompute_sessions_by_table")
         if not isinstance(rec_raw, Mapping) or not rec_raw:
             return
+        active_exclude = exclude_active_keys or set()
         filtered_rec: dict[str, list[str]] = {}
         for ltbl, d_list in rec_raw.items():
             valid_isos: list[str] = []
@@ -16994,8 +17031,10 @@ def _execute_shared_production_chain_impl(
                     continue
                 if d_obj > cutoff or d_obj not in session_set_cal:
                     continue
-                valid_isos.append(d_obj.isoformat())
                 if ltbl in _LIMIT_BIRTH_TABLES:
+                    if ("LIMIT_RESEARCH_EVENTS", d_obj) in active_exclude:
+                        continue
+                    valid_isos.append(d_obj.isoformat())
                     post_limit_births.add(d_obj)
                     if into_planned:
                         planned_limit_birth_days.add(d_obj)
@@ -17005,6 +17044,9 @@ def _execute_shared_production_chain_impl(
                     resolved_unit_keys.discard(uk)
                     started_limit_units.discard(("LIMIT_RESEARCH_EVENTS", d_obj))
                 elif ltbl in _LIMIT_DAY_TABLES:
+                    if ("LIMIT_RESEARCH_DAY", d_obj) in active_exclude:
+                        continue
+                    valid_isos.append(d_obj.isoformat())
                     post_limit_tracking.add(d_obj)
                     if into_planned:
                         planned_limit_day_days.add(d_obj)
@@ -17015,6 +17057,9 @@ def _execute_shared_production_chain_impl(
                     resolved_unit_keys.discard(uk)
                     started_limit_units.discard(("LIMIT_RESEARCH_DAY", d_obj))
                 elif ltbl == "stock.limit_research_outcome":
+                    if ("LIMIT_RESEARCH_OUTCOME", d_obj) in active_exclude:
+                        continue
+                    valid_isos.append(d_obj.isoformat())
                     post_limit_outcomes.add(d_obj)
                     if into_planned:
                         planned_limit_outcome_days.add(d_obj)
@@ -17028,6 +17073,8 @@ def _execute_shared_production_chain_impl(
                     )
                     resolved_unit_keys.discard(uk)
                     started_limit_units.discard(("LIMIT_RESEARCH_OUTCOME", d_obj))
+                else:
+                    valid_isos.append(d_obj.isoformat())
             if valid_isos:
                 filtered_rec[str(ltbl)] = sorted(set(valid_isos))
         if not filtered_rec or not isinstance(plan, dict):
@@ -17317,6 +17364,9 @@ def _execute_shared_production_chain_impl(
                 sessions=calendar_sessions,
                 repair_scope=repair_scope,
                 split_outcomes=True,
+                outcome_candidates=tuple(
+                    sorted(planned_limit_outcome_days & session_set_cal)
+                ),
             )
             if specialty_ready
             else (set(), set(), set())
@@ -17391,10 +17441,17 @@ def _execute_shared_production_chain_impl(
                         births_target=refresh_births,
                         tracking_target=refresh_tracking,
                         outcomes_target=refresh_outcomes,
+                        exclude_active_keys={("LIMIT_RESEARCH_EVENTS", day)},
                     )
                     produced_warmup_limits.add(day)
                 except LargeInvalidationConfirmationRequiredError as guard_err:
                     failed_birth_days.add(day)
+                    _mark_limit_stage_failed(
+                        "LIMIT_RESEARCH_EVENTS",
+                        day,
+                        error=guard_err,
+                        message_prefix=f"涨停专题前置限价({day})触发安全熔断保护",
+                    )
                     raise DataJobError(
                         "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
                         str(guard_err),
@@ -17402,6 +17459,12 @@ def _execute_shared_production_chain_impl(
                     ) from guard_err
                 except Exception as error:  # noqa: BLE001
                     failed_birth_days.add(day)
+                    _mark_limit_stage_failed(
+                        "LIMIT_RESEARCH_EVENTS",
+                        day,
+                        error=error,
+                        message_prefix=f"涨停专题前置限价({day})未闭合",
+                    )
                     incomplete_stage_errors.append(
                         (
                             str(getattr(error, "code", type(error).__name__)),
@@ -17434,6 +17497,7 @@ def _execute_shared_production_chain_impl(
                             births_target=refresh_births,
                             tracking_target=refresh_tracking,
                             outcomes_target=refresh_outcomes,
+                            exclude_active_keys={("LIMIT_RESEARCH_EVENTS", day)},
                         )
                         refreshed_ladder_days.add(day)
                     existing = read_limit_birth_keys(config, session=day, cutoff=cutoff)
@@ -17468,12 +17532,13 @@ def _execute_shared_production_chain_impl(
                         max_unconfirmed_invalidation_days=derived_guard_days,
                         confirmed_invalidation_fingerprint=derived_confirmed_fp,
                     )
-                    # N04/P05：出生纠错产生的真实物理删除日期（即使不在正式输出窗内）须立即纳入本次合法补算。
+                    # N04/P05/Q02：出生纠错产生的真实物理删除日期立即纳入本次合法补算，同时排除当前正在生产的自身单元。
                     _absorb_limit_invalidation(
                         birth_inv_out,
                         births_target=refresh_births,
                         tracking_target=refresh_tracking,
                         outcomes_target=refresh_outcomes,
+                        exclude_active_keys={("LIMIT_RESEARCH_EVENTS", day)},
                     )
                     if read_limit_birth_keys(config, session=day, cutoff=cutoff) != (
                         coverage.assessment_status,
@@ -17493,6 +17558,12 @@ def _execute_shared_production_chain_impl(
                     post_limit_births.discard(day)
                 except LargeInvalidationConfirmationRequiredError as guard_err:
                     failed_birth_days.add(day)
+                    _mark_limit_stage_failed(
+                        "LIMIT_RESEARCH_EVENTS",
+                        day,
+                        error=guard_err,
+                        message_prefix=f"涨停专题出生事实({day})触发安全熔断保护",
+                    )
                     raise DataJobError(
                         "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
                         str(guard_err),
@@ -17500,6 +17571,12 @@ def _execute_shared_production_chain_impl(
                     ) from guard_err
                 except Exception as error:  # noqa: BLE001
                     failed_birth_days.add(day)
+                    _mark_limit_stage_failed(
+                        "LIMIT_RESEARCH_EVENTS",
+                        day,
+                        error=error,
+                        message_prefix=f"涨停专题出生事实({day})未闭合",
+                    )
                     incomplete_stage_errors.append(
                         (
                             str(getattr(error, "code", type(error).__name__)),
@@ -17540,21 +17617,21 @@ def _execute_shared_production_chain_impl(
             return
         from stock_a.research.limit_research import ACTIVE_SESSION_COUNT
         from stock_a.storage.postgres.limit_research import (
-            _limit_birth_horizons,
             mark_limit_tracking_current,
             persist_limit_birth_from_source,
             persist_limit_outcomes,
             persist_limit_stock_day,
             read_limit_birth_keys,
-            read_limit_birth_warmup_days,
             read_limit_refresh_days,
             read_limit_stage_coverage,
         )
 
-        # P02/P03：捕获后置 FORMAL_COHORT / FORMAL_BENCHMARK_M5 触发的真实待核出生与期限缺口
-        scan_candidates = tuple(
+        # P02/P03/Q03：严格分离正式输出候选（candidates）与纯期限到期检查日（outcome_candidates），
+        # M5 期限检查日绝不进入 candidates，不触发无关 due 日出生生成或无关 DAY 重建。
+        scan_candidates = tuple(sorted(limit_candidate_day_set & session_set_cal))
+        scan_outcome_candidates = tuple(
             sorted(
-                (limit_candidate_day_set | post_limit_m5_due_check_days)
+                (planned_limit_outcome_days | post_limit_m5_due_check_days)
                 & session_set_cal
             )
         )
@@ -17580,64 +17657,19 @@ def _execute_shared_production_chain_impl(
                 sessions=calendar_sessions,
                 repair_scope=effective_post_scope,
                 split_outcomes=True,
+                outcome_candidates=scan_outcome_candidates,
             )
         )
-        # M5 仅检查实际写入基准对应的期限日，不借 scan_candidates 触发无关 DAY 重建
-        post_scan_tracking_filtered = {
-            d
-            for d in post_scan_tracking
-            if d not in post_limit_m5_due_check_days
-            or d in limit_candidate_day_set
-            or d in limit_refresh_tracking
-            or d in post_limit_tracking
-        }
         effective_refresh_tracking = (
-            limit_refresh_tracking | post_limit_tracking | post_scan_tracking_filtered
+            limit_refresh_tracking | post_limit_tracking | post_scan_tracking
         ) - limit_failed_birth_days
         effective_refresh_outcomes = (
             limit_refresh_outcomes | post_limit_outcomes | post_scan_outcomes
         ) - limit_failed_birth_days
+        # Q03：后置出生仅限明确失效/待核出生，绝不从历史到期日或 M5 检查日反推 1/3/5/10/20/30 扩大历史出生范围。
         post_births_to_run = (
             (post_limit_births | post_scan_births) & session_set_cal
         ) - limit_failed_birth_days
-
-        # P03 OUTCOME-only：检查仅需生产 OUTCOME 的到期日其官方 1/3/5/10/20/30 对应出生是否齐备
-        preliminary_day_stage = (
-            limit_candidate_day_set | effective_refresh_tracking
-        ) - limit_failed_birth_days
-        outcome_only_days = (
-            (
-                planned_limit_outcome_days
-                | effective_refresh_outcomes
-                | post_limit_m5_due_check_days
-            )
-            - preliminary_day_stage
-            - limit_failed_birth_days
-        ) & session_set_cal
-        if outcome_only_days:
-            needed_outcome_births: set[date] = set()
-            for due_d, bh_map in _limit_birth_horizons(
-                calendar_sessions, sorted(outcome_only_days)
-            ).items():
-                if due_d <= cutoff:
-                    needed_outcome_births.update(bh_map.keys())
-            missing_outcome_births = {
-                b_d
-                for b_d in needed_outcome_births
-                if b_d <= cutoff
-                and b_d not in post_births_to_run
-                and b_d not in limit_failed_birth_days
-                and read_limit_birth_keys(config, session=b_d, cutoff=cutoff) is None
-            }
-            if missing_outcome_births:
-                warmup_for_outcomes = read_limit_birth_warmup_days(
-                    config,
-                    candidates=tuple(sorted(missing_outcome_births)),
-                    cutoff=cutoff,
-                )
-                for b_d, has_lim in warmup_for_outcomes.items():
-                    if has_lim:
-                        post_births_to_run.add(b_d)
 
         # 阶段 A：先刷新真实待核出生（共享同一 persist_limit_birth_from_source 逻辑，绝不无条件重算全历史）
         basic_capture_id = limit_scope_basic_capture_id
@@ -17670,6 +17702,7 @@ def _execute_shared_production_chain_impl(
                         b_inv_out,
                         tracking_target=effective_refresh_tracking,
                         outcomes_target=effective_refresh_outcomes,
+                        exclude_active_keys={("LIMIT_RESEARCH_EVENTS", b_day)},
                     )
                     if read_limit_birth_keys(config, session=b_day, cutoff=cutoff) != (
                         coverage.assessment_status,
@@ -17688,6 +17721,12 @@ def _execute_shared_production_chain_impl(
                     )
                 except LargeInvalidationConfirmationRequiredError as guard_err:
                     limit_failed_birth_days.add(b_day)
+                    _mark_limit_stage_failed(
+                        "LIMIT_RESEARCH_EVENTS",
+                        b_day,
+                        error=guard_err,
+                        message_prefix=f"涨停专题后置出生事实({b_day})触发安全熔断保护",
+                    )
                     raise DataJobError(
                         "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
                         str(guard_err),
@@ -17695,6 +17734,12 @@ def _execute_shared_production_chain_impl(
                     ) from guard_err
                 except Exception as error:  # noqa: BLE001
                     limit_failed_birth_days.add(b_day)
+                    _mark_limit_stage_failed(
+                        "LIMIT_RESEARCH_EVENTS",
+                        b_day,
+                        error=error,
+                        message_prefix=f"涨停专题后置出生事实({b_day})未闭合",
+                    )
                     incomplete_stage_errors.append(
                         (
                             str(getattr(error, "code", type(error).__name__)),
@@ -17714,15 +17759,9 @@ def _execute_shared_production_chain_impl(
                 if effective_post_scope is not None
                 else None,
                 split_outcomes=True,
+                outcome_candidates=scan_outcome_candidates,
             )
-            effective_refresh_tracking.update(
-                d
-                for d in post_track_after
-                if d not in post_limit_m5_due_check_days
-                or d in limit_candidate_day_set
-                or d in limit_refresh_tracking
-                or d in post_limit_tracking
-            )
+            effective_refresh_tracking.update(post_track_after)
             effective_refresh_outcomes.update(post_out_after)
 
         # 阶段 B：统一刷新受影响 DAY 与 OUTCOME 并独立读回核验
@@ -17779,6 +17818,12 @@ def _execute_shared_production_chain_impl(
                     mark_limit_tracking_current(config, session=day)
                 except Exception as error:  # noqa: BLE001
                     failed_stages.add("LIMIT_RESEARCH_DAY")
+                    _mark_limit_stage_failed(
+                        "LIMIT_RESEARCH_DAY",
+                        day,
+                        error=error,
+                        message_prefix=f"涨停专题 LIMIT_RESEARCH_DAY({day})未闭合",
+                    )
                     incomplete_stage_errors.append(
                         (
                             str(getattr(error, "code", type(error).__name__)),
@@ -17797,6 +17842,12 @@ def _execute_shared_production_chain_impl(
                     )
                 except Exception as error:  # noqa: BLE001
                     failed_stages.add("LIMIT_RESEARCH_OUTCOME")
+                    _mark_limit_stage_failed(
+                        "LIMIT_RESEARCH_OUTCOME",
+                        day,
+                        error=error,
+                        message_prefix=f"涨停专题 LIMIT_RESEARCH_OUTCOME({day})未闭合",
+                    )
                     incomplete_stage_errors.append(
                         (
                             str(getattr(error, "code", type(error).__name__)),
@@ -17818,10 +17869,33 @@ def _execute_shared_production_chain_impl(
                     )
                 )
             if day in outcome_stage_days:
+                if day in day_stage_days:
+                    outcome_ready_for_day = bool(saved["outcome_ready"])
+                else:
+                    # Q03：历史已登记 T0 到期补算日或单期限补算日仅要求已存在有效出生覆盖的期限全部闭合，
+                    # 绝不为了凑齐正式输出窗外未计划的出生日而向前递归扩张，同时缺任何有效出生或存在脏出生时诚实判未闭合。
+                    active_terms = [
+                        term
+                        for term in saved["outcomes"]
+                        if term["confirmed_due"] is not None
+                    ]
+                    has_stale_birth = any(
+                        term.get("birth_needs_refresh") for term in saved["outcomes"]
+                    )
+                    outcome_ready_for_day = (
+                        bool(active_terms)
+                        and not has_stale_birth
+                        and all(
+                            term["status"] != "NOT_COMPUTED"
+                            and term["generated"] == term["confirmed_due"]
+                            and term["pending_refresh"] == 0
+                            for term in active_terms
+                        )
+                    )
                 stages_to_verify.append(
                     (
                         "LIMIT_RESEARCH_OUTCOME",
-                        saved["outcome_ready"],
+                        outcome_ready_for_day,
                         saved["outcome_status"],
                         sum(term["generated"] or 0 for term in saved["outcomes"]),
                         rebuild_outcome,
@@ -17831,6 +17905,17 @@ def _execute_shared_production_chain_impl(
                 if stage in failed_stages:
                     continue
                 if not ready:
+                    readback_err = DataJobError(
+                        "LIMIT_RESEARCH_STAGE_READBACK_INCOMPLETE",
+                        f"涨停专题 {stage}({day})仍有未生产或待补的业务键。",
+                        status=409,
+                    )
+                    _mark_limit_stage_failed(
+                        stage,
+                        day,
+                        error=readback_err,
+                        message_prefix=f"涨停专题 {stage}({day})独立读回未闭合",
+                    )
                     incomplete_stage_errors.append(
                         (
                             "LIMIT_RESEARCH_STAGE_READBACK_INCOMPLETE",

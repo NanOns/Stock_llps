@@ -56,6 +56,30 @@ def compute_large_invalidation_fingerprint(
     return f"invfp:{digest}"
 
 
+_SOURCE_DELETION_ANCHOR_SQL = """(
+    (stage_code = 'SOURCE_BAOSTOCK_PRICES'
+     AND business_table = 'stock.source_raw_daily')
+    OR (stage_code = 'SOURCE_BAOSTOCK_UNIVERSE'
+        AND business_table IN (
+            'stock.source_baostock_stock_basic',
+            'stock.source_baostock_session_directory'
+        ))
+    OR (stage_code = 'SOURCE_BAOSTOCK_MARKET_INDICES'
+        AND business_table = 'stock.source_market_index_daily')
+)"""
+
+# 仅在合法计划无任何来源锚点的纯业务/派生任务中回退复用（均不使用 followup_target_sessions 正常语义）。
+_BUSINESS_ONLY_FALLBACK_ANCHOR_SQL = """(
+    stage_code IN (
+        'PRICE_LIMITS',
+        'LIMIT_UP_LADDER',
+        'FORMAL_COHORT',
+        'FORMAL_BENCHMARK_M5',
+        'LIMIT_RESEARCH_EVENTS'
+    )
+)"""
+
+
 def _read_job_prior_deleted_sessions_in_cursor(
     cursor: Any,
     *,
@@ -73,27 +97,47 @@ def _read_job_prior_deleted_sessions_in_cursor(
     if current_job_id is None:
         return prior_set, False, True
     cursor.execute(
-        """SELECT followup_target_sessions, status
-           FROM stock.data_job_progress
-           WHERE job_id = %s
-             AND (
-                 (stage_code = 'SOURCE_BAOSTOCK_PRICES'
-                  AND business_table = 'stock.source_raw_daily')
-                 OR (stage_code = 'SOURCE_BAOSTOCK_UNIVERSE'
-                     AND business_table IN (
-                         'stock.source_baostock_stock_basic',
-                         'stock.source_baostock_session_directory'
-                     ))
-                 OR (stage_code = 'SOURCE_BAOSTOCK_MARKET_INDICES'
-                     AND business_table = 'stock.source_market_index_daily')
-             )
-           ORDER BY target_session
-           FOR UPDATE""",
+        f"""SELECT followup_target_sessions, status
+            FROM stock.data_job_progress
+            WHERE job_id = %s
+              AND {_SOURCE_DELETION_ANCHOR_SQL}
+            ORDER BY target_session
+            FOR UPDATE""",
         (current_job_id,),
     )
     rows = cursor.fetchall()
     if not rows:
-        # 若同任务已存在其它进度行却缺失价格/名录锚点行，恢复证据不足以精确重建已执行集合
+        # 区分「本次任务合法计划无来源（纯业务/派生补算）」与「异常丢失已有来源锚点」
+        cursor.execute(
+            "SELECT source_capture_id FROM stock.data_jobs WHERE job_id = %s",
+            (current_job_id,),
+        )
+        job_row = cursor.fetchone()
+        if job_row is not None and job_row[0] is not None:
+            # 任务已绑定来源捕获却缺失来源进度锚点，属于异常缺证，绝不静默放行
+            return prior_set, False, False
+        if job_row is not None and job_row[0] is None:
+            cursor.execute(
+                f"""SELECT followup_target_sessions, status
+                    FROM stock.data_job_progress
+                    WHERE job_id = %s
+                      AND {_BUSINESS_ONLY_FALLBACK_ANCHOR_SQL}
+                    ORDER BY stage_order, target_session
+                    FOR UPDATE""",
+                (current_job_id,),
+            )
+            fallback_rows = cursor.fetchall()
+            if fallback_rows:
+                evidence_reliable = True
+                for persisted, row_status in fallback_rows:
+                    if persisted is None:
+                        if str(row_status or "") in {"COMPLETED", "NO_CHANGE"}:
+                            evidence_reliable = False
+                        continue
+                    for d in persisted:
+                        if type(d) is date and d != cutoff:
+                            prior_set.add(d)
+                return prior_set, True, evidence_reliable
         cursor.execute(
             "SELECT EXISTS (SELECT 1 FROM stock.data_job_progress WHERE job_id = %s)",
             (current_job_id,),
@@ -136,33 +180,36 @@ def _record_job_deleted_sessions_in_cursor(
         # 绝不消除前序证据缺失，也不得将缺证转换为已证零删除。
         return
     cursor.execute(
-        """UPDATE stock.data_job_progress
-           SET followup_target_sessions = (
-                   SELECT ARRAY(
-                       SELECT DISTINCT d
-                       FROM unnest(
-                           COALESCE(followup_target_sessions, ARRAY[]::date[]) || %s::date[]
-                       ) AS u(d)
-                       ORDER BY d
-                   )
-               ),
-               updated_at = clock_timestamp()
-           WHERE job_id = %s
-             AND (
-                 (stage_code = 'SOURCE_BAOSTOCK_PRICES'
-                  AND business_table = 'stock.source_raw_daily')
-                 OR (stage_code = 'SOURCE_BAOSTOCK_UNIVERSE'
-                     AND business_table IN (
-                         'stock.source_baostock_stock_basic',
-                         'stock.source_baostock_session_directory'
-                     ))
-                 OR (stage_code = 'SOURCE_BAOSTOCK_MARKET_INDICES'
-                     AND business_table = 'stock.source_market_index_daily')
-             )
-             AND NOT (
-                 status IN ('COMPLETED', 'NO_CHANGE')
-                 AND followup_target_sessions IS NULL
-             )""",
+        f"""SELECT EXISTS (
+                SELECT 1 FROM stock.data_job_progress
+                WHERE job_id = %s AND {_SOURCE_DELETION_ANCHOR_SQL}
+            )""",
+        (current_job_id,),
+    )
+    has_source_anchor = bool(cursor.fetchone()[0])
+    anchor_sql = (
+        _SOURCE_DELETION_ANCHOR_SQL
+        if has_source_anchor
+        else _BUSINESS_ONLY_FALLBACK_ANCHOR_SQL
+    )
+    cursor.execute(
+        f"""UPDATE stock.data_job_progress
+            SET followup_target_sessions = (
+                    SELECT ARRAY(
+                        SELECT DISTINCT d
+                        FROM unnest(
+                            COALESCE(followup_target_sessions, ARRAY[]::date[]) || %s::date[]
+                        ) AS u(d)
+                        ORDER BY d
+                    )
+                ),
+                updated_at = clock_timestamp()
+            WHERE job_id = %s
+              AND {anchor_sql}
+              AND NOT (
+                  status IN ('COMPLETED', 'NO_CHANGE')
+                  AND followup_target_sessions IS NULL
+              )""",
         (ordered, current_job_id),
     )
 
@@ -391,7 +438,10 @@ def finalize_limit_invalidation_in_cursor(
         progress_days_by_table.setdefault(progress_tbl, set()).update(days_set)
 
     invalidated_job_ids: set[Any] = set()
+    current_job_progress_invalidated = False
     for progress_tbl, days_set in progress_days_by_table.items():
+        # Q02：同事务失效其它任务与当前任务中已完成的受影响单元（WHERE 限定已完成状态，绝不重置 RUNNING 单元），
+        # 确保即使失效事务提交后在 Coordinator 消费报告前中断，PG 进度也不继续假报完成。
         cursor.execute(
             """UPDATE stock.data_job_progress AS p
                SET status='NOT_COMPUTED', completed_units=0, expected_rows=NULL,
@@ -403,20 +453,34 @@ def finalize_limit_invalidation_in_cursor(
                WHERE p.business_table=%s
                  AND p.target_session = ANY(%s::date[])
                  AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                 AND (%s::uuid IS NULL OR p.job_id<>%s)
                RETURNING p.job_id, p.target_session""",
             (
                 reason_message,
                 progress_tbl,
                 sorted(days_set),
-                current_job_id,
-                current_job_id,
             ),
         )
         for jid_v, ts_v in cursor.fetchall():
-            invalidated_job_ids.add(jid_v)
+            if current_job_id is not None and jid_v == current_job_id:
+                current_job_progress_invalidated = True
+            else:
+                invalidated_job_ids.add(jid_v)
             if type(ts_v) is date and ts_v <= cutoff:
                 recompute_sessions_by_table.setdefault(progress_tbl, set()).add(ts_v)
+
+    if current_job_progress_invalidated and current_job_id is not None:
+        cursor.execute(
+            """UPDATE stock.data_jobs j
+               SET completed_units=(
+                       SELECT count(*) FROM stock.data_job_progress p
+                       WHERE p.job_id=j.job_id
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE','CLEARED',
+                                          'SKIPPED_BY_USER','SKIPPED_NOT_IMPLEMENTED')
+                   ),
+                   updated_at=clock_timestamp()
+               WHERE job_id=%s""",
+            (current_job_id,),
+        )
 
     for jid in invalidated_job_ids:
         cursor.execute(
@@ -2875,6 +2939,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             continue
         progress_tbl = _LIMIT_TABLE_TO_PROGRESS_TABLE.get(tbl, tbl)
         _progress_inval_table_days.setdefault(progress_tbl, set()).update(days_set)
+    current_job_progress_invalidated = False
     for tbl, days_set in _progress_inval_table_days.items():
         cursor.execute(
             """UPDATE stock.data_job_progress AS p
@@ -2887,14 +2952,30 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                WHERE p.business_table=%s
                  AND p.target_session = ANY(%s::date[])
                  AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                 AND (%s::uuid IS NULL OR p.job_id<>%s)
                RETURNING p.job_id, p.target_session""",
-            (tbl, sorted(days_set), current_job_id, current_job_id),
+            (tbl, sorted(days_set)),
         )
         for jid_v, ts_v in cursor.fetchall():
-            invalidated_job_ids.add(jid_v)
+            if current_job_id is not None and jid_v == current_job_id:
+                current_job_progress_invalidated = True
+            else:
+                invalidated_job_ids.add(jid_v)
             if type(ts_v) is date and ts_v <= cutoff:
                 recompute_sessions_by_table.setdefault(tbl, set()).add(ts_v)
+
+    if current_job_progress_invalidated and current_job_id is not None:
+        cursor.execute(
+            """UPDATE stock.data_jobs j
+               SET completed_units=(
+                       SELECT count(*) FROM stock.data_job_progress p
+                       WHERE p.job_id=j.job_id
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE','CLEARED',
+                                          'SKIPPED_BY_USER','SKIPPED_NOT_IMPLEMENTED')
+                   ),
+                   updated_at=clock_timestamp()
+               WHERE job_id=%s""",
+            (current_job_id,),
+        )
 
     for jid in invalidated_job_ids:
         cursor.execute(

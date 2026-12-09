@@ -17219,7 +17219,8 @@ def register_dynamic_progress_units(
                        error_message=NULL,
                        updated_at=clock_timestamp(),
                        completed_at=NULL,
-                       verified_at=NULL""",
+                       verified_at=NULL
+                   WHERE stock.data_job_progress.status <> 'RUNNING'""",
                 (
                     job_id,
                     int(unit["stage_order"]),
@@ -17559,6 +17560,17 @@ def mark_progress_verified(
                                    'stock.source_baostock_stock_basic',
                                    'stock.source_baostock_session_directory'
                                )
+                           )
+                           OR (
+                               stage_code='SOURCE_BAOSTOCK_MARKET_INDICES'
+                               AND business_table='stock.source_market_index_daily'
+                           )
+                           OR stage_code IN (
+                               'PRICE_LIMITS',
+                               'LIMIT_UP_LADDER',
+                               'FORMAL_COHORT',
+                               'FORMAL_BENCHMARK_M5',
+                               'LIMIT_RESEARCH_EVENTS'
                            )
                        )
                        THEN CASE

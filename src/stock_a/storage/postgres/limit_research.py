@@ -1269,11 +1269,13 @@ def read_limit_refresh_days(
     sessions: Sequence[date],
     repair_scope: Sequence[date] | None = None,
     split_outcomes: bool = False,
+    outcome_candidates: Sequence[date] = (),
 ) -> tuple[set[date], set[date]] | tuple[set[date], set[date], set[date]]:
     """读取已失效日期和本批尚未完成的候选观察与期限结果。
 
     N02 契约：历史 data_job_progress 中 NOT_COMPUTED/UPSTREAM_SOURCE_CHANGED 记录仅作待核候选日，
     绝不绕过当前真实业务键与完整度核验直接触发重复补算；历史任务记录原样保留。
+    Q03 契约：outcome_candidates 仅参与到期期限缺键检查（due_check_days），绝不混入出生或 DAY 候选。
     """
     restricted = list(repair_scope) if repair_scope is not None else None
     with _transaction(config, write=False) as (_, cursor, _):
@@ -1403,6 +1405,7 @@ def read_limit_refresh_days(
         due_check_days = sorted(
             (
                 set(candidates)
+                | set(outcome_candidates)
                 | tracking
                 | outcomes
                 | existing_tracking_days
@@ -1586,6 +1589,7 @@ def read_limit_stage_coverage(
                 "pending_refresh": pending
                 if status is not None and not stale
                 else None,
+                "birth_needs_refresh": bool(status is not None and stale),
             }
             for birth, horizon, status, stale, expected, generated, pending, with_issues in cursor.fetchall()
         ]
