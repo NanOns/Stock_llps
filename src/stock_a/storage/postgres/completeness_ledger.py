@@ -1319,75 +1319,173 @@ def refresh_price_domain_completeness_in_cursor(
                    JOIN stock.source_capture_requests r ON r.capture_id=s.capture_id
                      AND r.adjustment_flag=%s
                      AND s.day BETWEEN r.eligible_start_session AND r.eligible_end_session
-               ), basic_present AS (
-                   SELECT EXISTS (
-                       SELECT 1 FROM stock.source_baostock_stock_basic
-                   ) AS has_basic
-               ), dir_present AS (
+               ), basic_evidence AS (
+                   SELECT (
+                       EXISTS (
+                           SELECT 1 FROM stock.source_session_completeness bsc
+                           WHERE bsc.source_domain = 'BAOSTOCK_STOCK_BASIC'
+                             AND bsc.completeness_status = 'COMPLETE'
+                             AND bsc.scope_capture_id IS NOT NULL
+                       )
+                       AND EXISTS (
+                           SELECT 1 FROM stock.source_baostock_stock_basic b
+                           WHERE b.source_capture_id = (
+                               SELECT bsc.scope_capture_id
+                               FROM stock.source_session_completeness bsc
+                               WHERE bsc.source_domain = 'BAOSTOCK_STOCK_BASIC'
+                                 AND bsc.completeness_status = 'COMPLETE'
+                                 AND bsc.scope_capture_id IS NOT NULL
+                               ORDER BY bsc.session_date DESC
+                               LIMIT 1
+                           )
+                       )
+                   ) AS has_basic,
+                   (
+                       SELECT bsc.scope_capture_id
+                       FROM stock.source_session_completeness bsc
+                       WHERE bsc.source_domain = 'BAOSTOCK_STOCK_BASIC'
+                         AND bsc.completeness_status = 'COMPLETE'
+                         AND bsc.scope_capture_id IS NOT NULL
+                       ORDER BY bsc.session_date DESC
+                       LIMIT 1
+                   ) AS basic_capture_id
+               ), dir_evidence AS (
                    SELECT d.day,
-                          EXISTS (
-                              SELECT 1 FROM stock.source_baostock_session_directory dir
-                              WHERE dir.session_date = d.day
-                          ) AS has_dir
+                          (
+                              u.scope_capture_id IS NOT NULL
+                              AND EXISTS (
+                                  SELECT 1 FROM stock.source_baostock_session_directory dir
+                                  WHERE dir.session_date = d.day
+                                    AND dir.source_capture_id = u.scope_capture_id
+                              )
+                          ) AS has_dir,
+                          u.scope_capture_id AS dir_capture_id
                    FROM unnest(%s::date[]) d(day)
-               ), universe_expected AS (
+                   LEFT JOIN stock.source_session_completeness u
+                     ON u.source_domain = 'BAOSTOCK_UNIVERSE'
+                    AND u.session_date = d.day
+                    AND u.completeness_status = 'COMPLETE'
+                    AND u.scope_capture_id IS NOT NULL
+               ), basic_expected AS (
                    SELECT s.day, b.source_symbol
                    FROM roster s
-                   JOIN basic_present bp ON bp.has_basic
+                   CROSS JOIN basic_evidence be
                    JOIN stock.source_baostock_stock_basic b
-                     ON b.security_type = 'STOCK'
+                     ON be.has_basic
+                    AND b.source_capture_id = be.basic_capture_id
+                    AND b.security_type = 'STOCK'
                     AND b.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD', 'BEIJING_BOARD')
                     AND b.field_quality <> 'CONFLICT_QUARANTINED'
                     AND b.ipo_date IS NOT NULL
                     AND s.day >= b.ipo_date
                     AND (b.out_date IS NULL OR s.day < b.out_date)
-                   UNION
+               ), dir_expected AS (
                    SELECT s.day, dir.source_symbol
                    FROM roster s
-                   JOIN dir_present dp ON dp.day = s.day AND dp.has_dir
+                   JOIN dir_evidence de ON de.day = s.day AND de.has_dir
                    JOIN stock.source_baostock_session_directory dir
                      ON dir.session_date = s.day
+                    AND dir.source_capture_id = de.dir_capture_id
                     AND dir.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD', 'BEIJING_BOARD')
+                   LEFT JOIN basic_evidence be ON TRUE
                    LEFT JOIN stock.source_baostock_stock_basic b
-                     ON b.source_symbol = dir.source_symbol
+                     ON be.has_basic
+                    AND b.source_capture_id = be.basic_capture_id
+                    AND b.source_symbol = dir.source_symbol
                    WHERE b.source_symbol IS NULL
-                      OR (
-                          b.security_type = 'STOCK'
-                          AND b.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD', 'BEIJING_BOARD')
-                          AND (b.ipo_date IS NULL OR s.day >= b.ipo_date)
-                          AND (b.out_date IS NULL OR s.day < b.out_date)
-                      )
-               ), universe_mismatch AS (
+                      OR b.security_type = 'STOCK'
+               ), universe_conflict AS (
                    SELECT r.day,
                           (
-                              (bp.has_basic OR dp.has_dir)
-                              AND (
-                                  EXISTS (
-                                      SELECT 1 FROM universe_expected ue
-                                      WHERE ue.day = r.day
-                                        AND NOT EXISTS (
-                                            SELECT 1 FROM eligible e
-                                            WHERE e.day = r.day
-                                              AND upper(e.source_code) = ue.source_symbol
-                                        )
-                                  )
-                                  OR (
-                                      bp.has_basic
-                                      AND EXISTS (
-                                          SELECT 1 FROM eligible e
-                                          WHERE e.day = r.day
+                              (
+                                  be.has_basic AND de.has_dir AND (
+                                      EXISTS (
+                                          SELECT 1 FROM dir_expected dx
+                                          WHERE dx.day = r.day
                                             AND NOT EXISTS (
-                                                SELECT 1 FROM universe_expected ue
-                                                WHERE ue.day = r.day
-                                                  AND ue.source_symbol = upper(e.source_code)
+                                                SELECT 1 FROM basic_expected bx
+                                                WHERE bx.day = r.day
+                                                  AND bx.source_symbol = dx.source_symbol
+                                            )
+                                      )
+                                      OR EXISTS (
+                                          SELECT 1 FROM basic_expected bx
+                                          WHERE bx.day = r.day
+                                            AND NOT EXISTS (
+                                                SELECT 1 FROM dir_expected dx
+                                                WHERE dx.day = r.day
+                                                  AND dx.source_symbol = bx.source_symbol
                                             )
                                       )
                                   )
                               )
+                              OR (
+                                  be.has_basic AND EXISTS (
+                                      SELECT 1 FROM stock.source_baostock_stock_basic bq
+                                      WHERE bq.source_capture_id = be.basic_capture_id
+                                        AND bq.field_quality = 'CONFLICT_QUARANTINED'
+                                        AND (
+                                            EXISTS (
+                                                SELECT 1 FROM eligible e
+                                                WHERE e.day = r.day
+                                                  AND upper(e.source_code) = bq.source_symbol
+                                            )
+                                            OR (
+                                                de.has_dir AND EXISTS (
+                                                    SELECT 1 FROM stock.source_baostock_session_directory dir
+                                                    WHERE dir.session_date = r.day
+                                                      AND dir.source_capture_id = de.dir_capture_id
+                                                      AND dir.source_symbol = bq.source_symbol
+                                                )
+                                            )
+                                        )
+                                  )
+                              )
+                          ) AS has_conflict
+                   FROM roster r
+                   CROSS JOIN basic_evidence be
+                   JOIN dir_evidence de ON de.day = r.day
+               ), authoritative_expected AS (
+                   SELECT dx.day, dx.source_symbol
+                   FROM dir_expected dx
+                   JOIN universe_conflict uc ON uc.day = dx.day AND NOT uc.has_conflict
+                   UNION ALL
+                   SELECT bx.day, bx.source_symbol
+                   FROM basic_expected bx
+                   JOIN dir_evidence de ON de.day = bx.day AND NOT de.has_dir
+                   JOIN universe_conflict uc ON uc.day = bx.day AND NOT uc.has_conflict
+               ), universe_check AS (
+                   SELECT r.day,
+                          (be.has_basic OR de.has_dir) AS has_evidence,
+                          uc.has_conflict AS source_conflict,
+                          (
+                              (be.has_basic OR de.has_dir)
+                              AND NOT uc.has_conflict
+                              AND (
+                                  EXISTS (
+                                      SELECT 1 FROM authoritative_expected ae
+                                      WHERE ae.day = r.day
+                                        AND NOT EXISTS (
+                                            SELECT 1 FROM eligible e
+                                            WHERE e.day = r.day
+                                              AND upper(e.source_code) = ae.source_symbol
+                                        )
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM eligible e
+                                      WHERE e.day = r.day
+                                        AND NOT EXISTS (
+                                            SELECT 1 FROM authoritative_expected ae
+                                            WHERE ae.day = r.day
+                                              AND ae.source_symbol = upper(e.source_code)
+                                        )
+                                  )
+                              )
                           ) AS scope_mismatch
                    FROM roster r
-                   CROSS JOIN basic_present bp
-                   JOIN dir_present dp ON dp.day = r.day
+                   CROSS JOIN basic_evidence be
+                   JOIN dir_evidence de ON de.day = r.day
+                   JOIN universe_conflict uc ON uc.day = r.day
                ), verified AS (
                    SELECT e.day,count(*) AS actual,max(c.range_end_session) AS input_through
                    FROM eligible e
@@ -1437,11 +1535,13 @@ def refresh_price_domain_completeness_in_cursor(
                             AND NOT EXISTS (SELECT 1 FROM eligible e
                                             WHERE e.day=s.day AND upper(e.source_code)=extra.source_symbol)
                       ) AS extra,
-                      COALESCE(um.scope_mismatch, FALSE) AS scope_mismatch
+                      COALESCE(uc.has_evidence, FALSE) AS has_evidence,
+                      COALESCE(uc.source_conflict, FALSE) AS source_conflict,
+                      COALESCE(uc.scope_mismatch, FALSE) AS scope_mismatch
                FROM scope s
                LEFT JOIN roster r ON r.day=s.day
                LEFT JOIN verified v ON v.day=s.day
-               LEFT JOIN universe_mismatch um ON um.day=s.day""",
+               LEFT JOIN universe_check uc ON uc.day=s.day""",
             (scope_capture_id, days, domain, trusted, flag, flag, days, coord, flag),
         )
         records = cursor.fetchall()
@@ -1453,17 +1553,27 @@ def refresh_price_domain_completeness_in_cursor(
             actual,
             through,
             extra,
+            has_evidence,
+            source_conflict,
             scope_mismatch,
         ) in records:
             complete = (
                 expected is not None
                 and expected == actual
                 and not extra
-                and not scope_mismatch
+                and bool(has_evidence)
+                and not bool(source_conflict)
+                and not bool(scope_mismatch)
             )
             if scope_mismatch:
                 state = "STALE"
                 reason = "PRICE_SCOPE_UNIVERSE_MISMATCH"
+            elif source_conflict:
+                state = "INCOMPLETE"
+                reason = "PRICE_UNIVERSE_SOURCE_CONFLICT"
+            elif not has_evidence and expected is not None:
+                state = "INCOMPLETE"
+                reason = "PRICE_UNIVERSE_EVIDENCE_MISSING"
             elif complete:
                 state = "COMPLETE"
                 reason = None
@@ -1575,7 +1685,9 @@ def calibrate_source_session_completeness(
                     else "qfq_source_capture_id"
                 )
                 flag = "3" if domain == "BAOSTOCK_RAW" else "2"
-                # 支持合法单捕获及单股除权换基后的混合多捕获：按当日引用行数降序筛选全范围已验证主捕获。
+                # D04：支持合法单捕获及单股除权换基后的混合多捕获；
+                # 校准候选捕获按当日 eligible 覆盖股票数优先（确保选出全范围主捕获而非单股/子集捕获），
+                # 其次按当日引用行数与 capture_id 降序筛选。
                 cursor.execute(
                     f"""WITH day_caps AS (
                             SELECT p.session_date, c.capture_id, count(*) AS used_rows
@@ -1601,13 +1713,26 @@ def calibrate_source_session_completeness(
                             WHERE c.capture_id IN (SELECT DISTINCT capture_id FROM day_caps)
                             GROUP BY c.capture_id
                             HAVING count(*) = c.requested_symbol_count
+                        ), cap_day_coverage AS (
+                            SELECT dc.session_date,
+                                   dc.capture_id,
+                                   count(r.source_code) FILTER (
+                                       WHERE dc.session_date BETWEEN r.eligible_start_session AND r.eligible_end_session
+                                   ) AS eligible_sym_count
+                            FROM day_caps dc
+                            JOIN stock.source_capture_requests r
+                              ON r.capture_id = dc.capture_id AND r.adjustment_flag = %s
+                            GROUP BY dc.session_date, dc.capture_id
                         )
                         SELECT dc.session_date, dc.capture_id, dc.used_rows,
                                fc.capture_uuid, fc.range_start_session, fc.range_end_session, fc.syms
                         FROM day_caps dc
                         JOIN full_caps fc ON fc.capture_id = dc.capture_id
-                        ORDER BY dc.session_date, dc.used_rows DESC, dc.capture_id DESC""",
-                    (price_sessions, cutoff, flag),
+                        JOIN cap_day_coverage cov
+                          ON cov.session_date = dc.session_date
+                         AND cov.capture_id = dc.capture_id
+                        ORDER BY dc.session_date, cov.eligible_sym_count DESC, dc.used_rows DESC, dc.capture_id DESC""",
+                    (price_sessions, cutoff, flag, flag),
                 )
                 candidates: dict[date, int] = {}
                 uuid_cache: dict[int, bool] = {}
@@ -1903,7 +2028,49 @@ def calibrate_source_session_completeness(
                 read_formal_cohort_rule_completion_statuses_in_cursor,
             )
 
-            # 同事务持锁下复用现役严格业务读回核验（单游标零重连、同事务快照、不重算公式、不以旧进度/行数相等自证）
+            # D05 严格存量认证：同事务持锁下先读取已认证的第一层来源台账，作为派生独立预期的前置证据；
+            # 绝不以旧进度 COMPLETED、当前行数相等或旧 AVAILABLE 单独冒充正式 COMPLETE；
+            # 绝不覆盖既有 COMPLETE / STALE / INCOMPLETE 记录及其原因；证据不足诚实留作待证。
+            raw_ledger = read_source_session_completeness_in_cursor(
+                cursor,
+                source_domain="BAOSTOCK_RAW",
+                cutoff=cutoff,
+                sessions=session_filter,
+            )
+            qfq_ledger = read_source_session_completeness_in_cursor(
+                cursor,
+                source_domain="BAOSTOCK_QFQ",
+                cutoff=cutoff,
+                sessions=session_filter,
+            )
+            idx_ledger = read_source_session_completeness_in_cursor(
+                cursor,
+                source_domain="BAOSTOCK_MARKET_INDICES",
+                cutoff=cutoff,
+                sessions=session_filter,
+            )
+            raw_complete_expected: dict[date, int] = {
+                d: int(r["expected_entity_count"])
+                for d, r in raw_ledger.items()
+                if r.get("completeness_status") == "COMPLETE"
+                and r.get("expected_entity_count") is not None
+                and int(r["expected_entity_count"]) > 0
+            }
+            qfq_complete_days: set[date] = {
+                d
+                for d, r in qfq_ledger.items()
+                if r.get("completeness_status") == "COMPLETE"
+                and r.get("expected_entity_count") is not None
+                and int(r["expected_entity_count"]) > 0
+            }
+            idx_complete_days: set[date] = {
+                d
+                for d, r in idx_ledger.items()
+                if r.get("completeness_status") == "COMPLETE"
+                and r.get("expected_entity_count") == len(official_index_codes)
+            }
+            both_price_complete_days = set(raw_complete_expected) & qfq_complete_days
+
             strict_wm = _compute_module_completion_watermarks_in_cursor(
                 cursor,
                 config=None,
@@ -1912,6 +2079,18 @@ def calibrate_source_session_completeness(
                 single_cursor_only=True,
             )
             strict_units_by_mod = strict_wm.get("completed_units_by_module", {})
+            # 仅以下模块可通过同游标真实独立预期键直接认证（不重算公式、不以旧进度行数自证）；
+            # 其余到期/区间/规则/状态机/跨日算法模块若缺独立证据则诚实保持未校准待证。
+            directly_certifiable_plain = frozenset(
+                {
+                    "CORE_PROFILE",
+                    "PRICE_LIMITS",
+                    "LIMIT_UP_LADDER",
+                    "CROSS_SECTION",
+                    "MARKET_PARTICIPATION",
+                    "MARKET_INDICES_ENV",
+                }
+            )
             due_or_scoped_only = frozenset(
                 {
                     "FORWARD_PATH",
@@ -1924,6 +2103,190 @@ def calibrate_source_session_completeness(
                     "OBSERVATION_SEGMENTS",
                 }
             )
+
+            def _unique_bt_meta(bts_seq: Sequence[Mapping[str, Any]], key: str) -> Any:
+                vals = {bt.get(key) for bt in bts_seq if bt.get(key) is not None}
+                return next(iter(vals)) if len(vals) == 1 else None
+
+            def _verify_plain_module_independent_keys_in_cursor(
+                mod_name: str, day_v: date, bts_seq: Sequence[Mapping[str, Any]]
+            ) -> tuple[bool, int | None, int | None]:
+                req_tables = DERIVED_MODULE_REQUIRED_TABLES[mod_name]
+                bt_by_name = {
+                    str(bt.get("business_table")): bt
+                    for bt in bts_seq
+                    if isinstance(bt, Mapping)
+                }
+                if set(bt_by_name) != set(req_tables):
+                    return False, None, None
+                if any(
+                    bt.get("expected_rows") is None
+                    or bt.get("verified_rows") is None
+                    or int(bt["verified_rows"]) != int(bt["expected_rows"])
+                    or int(bt["expected_rows"]) < 0
+                    for bt in bt_by_name.values()
+                ):
+                    return False, None, None
+                if mod_name == "CORE_PROFILE":
+                    if day_v not in both_price_complete_days:
+                        return False, None, None
+                    exp_syms = raw_complete_expected[day_v]
+                    cursor.execute(
+                        """SELECT count(*)::int,
+                                  count(DISTINCT source_symbol)::int,
+                                  count(DISTINCT history_session_count)::int,
+                                  min(history_session_count)::int
+                           FROM stock.source_symbol_price_profiles
+                           WHERE target_session = %s""",
+                        (day_v,),
+                    )
+                    tot, dist_s, dist_win, min_win = cursor.fetchone()
+                    if (
+                        int(tot or 0) == exp_syms
+                        and int(dist_s or 0) == exp_syms
+                        and int(dist_win or 0) == 1
+                        and int(min_win or 0) > 0
+                        and int(
+                            bt_by_name["stock.source_symbol_price_profiles"][
+                                "verified_rows"
+                            ]
+                        )
+                        == exp_syms
+                    ):
+                        return True, exp_syms, exp_syms
+                    return False, None, None
+                if mod_name in ("PRICE_LIMITS", "LIMIT_UP_LADDER"):
+                    if day_v not in raw_complete_expected:
+                        return False, None, None
+                    exp_syms = raw_complete_expected[day_v]
+                    tbl_q = (
+                        "stock.source_price_limit_day_facts"
+                        if mod_name == "PRICE_LIMITS"
+                        else "stock.source_limit_up_streak_day_facts"
+                    )
+                    cursor.execute(
+                        f"""SELECT count(*)::int, count(DISTINCT source_symbol)::int
+                            FROM {tbl_q}
+                            WHERE target_session = %s""",
+                        (day_v,),
+                    )
+                    tot, dist_s = cursor.fetchone()
+                    if (
+                        int(tot or 0) == exp_syms
+                        and int(dist_s or 0) == exp_syms
+                        and int(bt_by_name[tbl_q]["verified_rows"]) == exp_syms
+                    ):
+                        return True, exp_syms, exp_syms
+                    return False, None, None
+                if mod_name == "CROSS_SECTION":
+                    if day_v not in both_price_complete_days:
+                        return False, None, None
+                    cursor.execute(
+                        "SELECT count(*)::int FROM stock.source_cross_section_day_facts WHERE target_session = %s",
+                        (day_v,),
+                    )
+                    day_cnt = int(cursor.fetchone()[0] or 0)
+                    cursor.execute(
+                        "SELECT count(*)::int FROM stock.source_cross_section_endpoints WHERE target_session = %s",
+                        (day_v,),
+                    )
+                    ep_cnt = int(cursor.fetchone()[0] or 0)
+                    if (
+                        day_cnt == 1
+                        and ep_cnt > 0
+                        and int(
+                            bt_by_name["stock.source_cross_section_day_facts"][
+                                "verified_rows"
+                            ]
+                        )
+                        == 1
+                        and int(
+                            bt_by_name["stock.source_cross_section_endpoints"][
+                                "verified_rows"
+                            ]
+                        )
+                        == ep_cnt
+                    ):
+                        total = day_cnt + ep_cnt
+                        return True, total, total
+                    return False, None, None
+                if mod_name == "MARKET_PARTICIPATION":
+                    if day_v not in both_price_complete_days:
+                        return False, None, None
+                    cursor.execute(
+                        "SELECT count(*)::int FROM stock.source_market_participation_days WHERE target_session = %s",
+                        (day_v,),
+                    )
+                    day_cnt = int(cursor.fetchone()[0] or 0)
+                    cursor.execute(
+                        """SELECT count(*)::int
+                           FROM stock.source_market_participation_unknown_reasons r
+                           JOIN stock.source_market_participation_days d ON d.id = r.participation_day_id
+                           WHERE d.target_session = %s""",
+                        (day_v,),
+                    )
+                    rsn_cnt = int(cursor.fetchone()[0] or 0)
+                    if (
+                        day_cnt == 1
+                        and int(
+                            bt_by_name["stock.source_market_participation_days"][
+                                "verified_rows"
+                            ]
+                        )
+                        == 1
+                        and int(
+                            bt_by_name[
+                                "stock.source_market_participation_unknown_reasons"
+                            ]["verified_rows"]
+                        )
+                        == rsn_cnt
+                    ):
+                        total = day_cnt + rsn_cnt
+                        return True, total, total
+                    return False, None, None
+                if mod_name == "MARKET_INDICES_ENV":
+                    if (
+                        not official_index_codes
+                        or day_v not in idx_complete_days
+                        or day_v not in both_price_complete_days
+                    ):
+                        return False, None, None
+                    cursor.execute(
+                        """SELECT count(*)::int, count(DISTINCT source_symbol)::int
+                           FROM stock.source_market_index_day_facts
+                           WHERE target_session = %s
+                             AND source_symbol = ANY(%s::text[])""",
+                        (day_v, official_index_codes),
+                    )
+                    idx_tot, idx_dist = cursor.fetchone()
+                    cursor.execute(
+                        "SELECT count(*)::int FROM stock.source_market_environment_day_facts WHERE target_session = %s",
+                        (day_v,),
+                    )
+                    env_cnt = int(cursor.fetchone()[0] or 0)
+                    exp_idx = len(official_index_codes)
+                    if (
+                        int(idx_tot or 0) == exp_idx
+                        and int(idx_dist or 0) == exp_idx
+                        and env_cnt == 1
+                        and int(
+                            bt_by_name["stock.source_market_index_day_facts"][
+                                "verified_rows"
+                            ]
+                        )
+                        == exp_idx
+                        and int(
+                            bt_by_name["stock.source_market_environment_day_facts"][
+                                "verified_rows"
+                            ]
+                        )
+                        == 1
+                    ):
+                        total = exp_idx + 1
+                        return True, total, total
+                    return False, None, None
+                return False, None, None
+
             for module in target_derived:
                 mod_existing = derived.get(module, {})
                 newly_calibrated = 0
@@ -1935,42 +2298,69 @@ def calibrate_source_session_completeness(
                             and day not in session_filter_set
                         ):
                             continue
+                        if day not in both_price_complete_days:
+                            continue
+                        exp_syms = raw_complete_expected[day]
                         bt_map = {
                             bt["business_table"]: bt
                             for bt in unit.get("business_tables", ())
                         }
                         src_bt = bt_map.get("stock.source_market_breadth_days")
-                        if src_bt is not None and mod_existing.get(
-                            ("SOURCE", day), {}
-                        ).get("completeness_status") not in ("COMPLETE", "STALE"):
-                            rc = int(src_bt.get("verified_rows") or 0)
-                            upsert_module_session_completeness_in_cursor(
-                                cursor,
-                                module_code="MARKET_BREADTH",
-                                target_session=day,
-                                scope_key="SOURCE",
-                                completeness_status="COMPLETE",
-                                row_count=rc,
-                                expected_row_count=rc,
-                                calendar_revision=src_bt.get("calendar_revision"),
+                        if src_bt is not None and ("SOURCE", day) not in mod_existing:
+                            cursor.execute(
+                                "SELECT count(*)::int FROM stock.source_market_breadth_days WHERE target_session = %s",
+                                (day,),
                             )
-                            newly_calibrated += 1
+                            bd_cnt = int(cursor.fetchone()[0] or 0)
+                            cursor.execute(
+                                """SELECT count(*)::int, count(DISTINCT s.source_symbol)::int
+                                   FROM stock.source_market_breadth_symbols s
+                                   JOIN stock.source_market_breadth_days d ON d.id = s.breadth_day_id
+                                   WHERE d.target_session = %s""",
+                                (day,),
+                            )
+                            sym_tot, sym_dist = cursor.fetchone()
+                            if (
+                                bd_cnt == 1
+                                and int(sym_tot or 0) == exp_syms
+                                and int(sym_dist or 0) == exp_syms
+                            ):
+                                upsert_module_session_completeness_in_cursor(
+                                    cursor,
+                                    module_code="MARKET_BREADTH",
+                                    target_session=day,
+                                    scope_key="SOURCE",
+                                    completeness_status="COMPLETE",
+                                    row_count=bd_cnt + exp_syms,
+                                    expected_row_count=bd_cnt + exp_syms,
+                                    calendar_revision=src_bt.get("calendar_revision"),
+                                )
+                                newly_calibrated += 1
                         r03_bt = bt_map.get("stock.r03_formal_market_breadth_facts")
-                        if r03_bt is not None and mod_existing.get(
-                            ("FORMAL_R03", day), {}
-                        ).get("completeness_status") not in ("COMPLETE", "STALE"):
-                            rc = int(r03_bt.get("verified_rows") or 0)
-                            upsert_module_session_completeness_in_cursor(
-                                cursor,
-                                module_code="MARKET_BREADTH",
-                                target_session=day,
-                                scope_key="FORMAL_R03",
-                                completeness_status="COMPLETE",
-                                row_count=rc,
-                                expected_row_count=rc,
-                                calendar_revision=r03_bt.get("calendar_revision"),
+                        if (
+                            r03_bt is not None
+                            and ("FORMAL_R03", day) not in mod_existing
+                        ):
+                            cursor.execute(
+                                "SELECT count(*)::int FROM stock.r03_formal_market_breadth_facts WHERE trade_date = %s",
+                                (day,),
                             )
-                            newly_calibrated += 1
+                            r03_cnt = int(cursor.fetchone()[0] or 0)
+                            if (
+                                r03_cnt == 1
+                                and int(r03_bt.get("verified_rows") or 0) == 1
+                            ):
+                                upsert_module_session_completeness_in_cursor(
+                                    cursor,
+                                    module_code="MARKET_BREADTH",
+                                    target_session=day,
+                                    scope_key="FORMAL_R03",
+                                    completeness_status="COMPLETE",
+                                    row_count=1,
+                                    expected_row_count=1,
+                                    calendar_revision=r03_bt.get("calendar_revision"),
+                                )
+                                newly_calibrated += 1
                 elif module == "FORMAL_COHORT":
                     cursor.execute(
                         """SELECT DISTINCT target_session
@@ -1990,6 +2380,8 @@ def calibrate_source_session_completeness(
                         r[0] for r in cursor.fetchall() if type(r[0]) is date
                     ]
                     for day in cohort_days:
+                        if day not in both_price_complete_days:
+                            continue
                         rule_statuses = (
                             read_formal_cohort_rule_completion_statuses_in_cursor(
                                 cursor,
@@ -2001,11 +2393,7 @@ def calibrate_source_session_completeness(
                         avail_rules = [
                             r_id
                             for r_id, (st, _rsn) in rule_statuses.items()
-                            if st == "AVAILABLE"
-                            and mod_existing.get((r_id, day), {}).get(
-                                "completeness_status"
-                            )
-                            not in ("COMPLETE", "STALE")
+                            if st == "AVAILABLE" and (r_id, day) not in mod_existing
                         ]
                         if not avail_rules:
                             continue
@@ -2035,7 +2423,7 @@ def calibrate_source_session_completeness(
                                 expected_row_count=rc,
                             )
                             newly_calibrated += 1
-                elif module not in due_or_scoped_only:
+                elif module in directly_certifiable_plain:
                     for unit in strict_units_by_mod.get(module, ()):
                         day = date.fromisoformat(unit["target_session"])
                         if (
@@ -2043,46 +2431,27 @@ def calibrate_source_session_completeness(
                             and day not in session_filter_set
                         ):
                             continue
-                        if mod_existing.get(("DEFAULT", day), {}).get(
-                            "completeness_status"
-                        ) in ("COMPLETE", "STALE"):
+                        if ("DEFAULT", day) in mod_existing:
                             continue
                         bts = unit.get("business_tables", ())
-                        total_rows = sum(
-                            int(bt.get("verified_rows") or 0) for bt in bts
+                        ok_cert, actual_rc, expected_rc = (
+                            _verify_plain_module_independent_keys_in_cursor(
+                                module, day, bts
+                            )
                         )
-                        cal_rev = next(
-                            (
-                                bt.get("calendar_revision")
-                                for bt in bts
-                                if bt.get("calendar_revision") is not None
-                            ),
-                            None,
-                        )
-                        prof_win = next(
-                            (
-                                bt.get("profile_history_session_count")
-                                for bt in bts
-                                if bt.get("profile_history_session_count") is not None
-                            ),
-                            None,
-                        )
-                        d1_win = next(
-                            (
-                                bt.get("d1_history_session_count")
-                                for bt in bts
-                                if bt.get("d1_history_session_count") is not None
-                            ),
-                            None,
-                        )
+                        if not ok_cert or actual_rc is None or expected_rc is None:
+                            continue
+                        cal_rev = _unique_bt_meta(bts, "calendar_revision")
+                        prof_win = _unique_bt_meta(bts, "profile_history_session_count")
+                        d1_win = _unique_bt_meta(bts, "d1_history_session_count")
                         upsert_module_session_completeness_in_cursor(
                             cursor,
                             module_code=module,
                             target_session=day,
                             scope_key="DEFAULT",
                             completeness_status="COMPLETE",
-                            row_count=total_rows,
-                            expected_row_count=total_rows,
+                            row_count=actual_rc,
+                            expected_row_count=expected_rc,
                             calendar_revision=cal_rev,
                             profile_history_session_count=prof_win,
                             d1_history_session_count=d1_win,
@@ -2091,7 +2460,7 @@ def calibrate_source_session_completeness(
                         )
                         newly_calibrated += 1
 
-                # 重新读取该模块当前台账，汇报真实分层状态
+                # 重新读取该模块当前台账，按真实必需 scope 汇报分层状态（不把任意单一 scope 当成全日已校准）
                 refreshed_mod = read_module_session_completeness_in_cursor(
                     cursor,
                     module_code=module,
@@ -2109,13 +2478,49 @@ def calibrate_source_session_completeness(
                         session_filter,
                     ),
                 )
-                known_days = {day for _sk, day in refreshed_mod}
                 existing_days = {
                     row[0] for row in cursor.fetchall() if type(row[0]) is date
                 }
+                scopes_by_day: dict[date, set[str]] = {}
+                for sk_k, day_k in refreshed_mod:
+                    scopes_by_day.setdefault(day_k, set()).add(sk_k)
+                if module == "MARKET_BREADTH":
+                    required_day_scopes = {"SOURCE", "FORMAL_R03"}
+                    known_days = {
+                        d
+                        for d, sks in scopes_by_day.items()
+                        if required_day_scopes.issubset(sks)
+                    }
+                elif module == "FORMAL_COHORT":
+                    required_cohort_scopes = set(ALL_FORMAL_COHORT_RULES)
+                    known_days = {
+                        d
+                        for d, sks in scopes_by_day.items()
+                        if required_cohort_scopes.issubset(sks)
+                    }
+                else:
+                    known_days = {
+                        d for d, sks in scopes_by_day.items() if "DEFAULT" in sks
+                    }
                 uncalibrated = sorted(
                     day.isoformat() for day in existing_days - known_days
                 )
+                if uncalibrated:
+                    if module in due_or_scoped_only:
+                        uncal_reason: str | None = (
+                            "LEGACY_DUE_OR_RULE_EVIDENCE_INSUFFICIENT"
+                        )
+                    elif module not in directly_certifiable_plain and module not in (
+                        "MARKET_BREADTH",
+                        "FORMAL_COHORT",
+                    ):
+                        uncal_reason = (
+                            "LEGACY_DERIVED_INDEPENDENT_EVIDENCE_INSUFFICIENT"
+                        )
+                    else:
+                        uncal_reason = "STRICT_READBACK_OR_UPSTREAM_UNVERIFIED"
+                else:
+                    uncal_reason = None
                 derived_status[module] = {
                     "calibrated_complete_scopes": newly_calibrated,
                     "verified_scopes": sum(
@@ -2135,11 +2540,7 @@ def calibrate_source_session_completeness(
                         for row in refreshed_mod.values()
                     ),
                     "uncalibrated_sessions": uncalibrated,
-                    "uncalibrated_reason": (
-                        "LEGACY_DUE_OR_RULE_EVIDENCE_INSUFFICIENT"
-                        if uncalibrated and module in due_or_scoped_only
-                        else ("STRICT_READBACK_UNVERIFIED" if uncalibrated else None)
-                    ),
+                    "uncalibrated_reason": uncal_reason,
                 }
 
     return {
@@ -2216,7 +2617,7 @@ def verify_and_mark_qfq_exdiv_sessions(
         )
         min_stored_day = cursor.fetchone()[0]
         cursor.execute(
-            """WITH expected AS (
+            """WITH qfq_expected AS (
                    SELECT q.session_date, upper(r.source_code) AS source_symbol
                    FROM stock.source_session_completeness q
                    JOIN stock.source_session_completeness raw
@@ -2224,14 +2625,51 @@ def verify_and_mark_qfq_exdiv_sessions(
                     AND raw.session_date=q.session_date
                     AND raw.completeness_status='COMPLETE'
                     AND raw.input_through_session IS NOT NULL
-                    AND raw.scope_capture_id=q.scope_capture_id
+                    AND raw.scope_capture_id IS NOT NULL
                    JOIN stock.source_capture_requests r ON r.capture_id=q.scope_capture_id
                      AND r.adjustment_flag='2'
                      AND q.session_date BETWEEN r.eligible_start_session AND r.eligible_end_session
                    WHERE q.source_domain='BAOSTOCK_QFQ'
                      AND q.completeness_status='COMPLETE'
                      AND q.input_through_session IS NOT NULL
+                     AND q.scope_capture_id IS NOT NULL
                      AND q.session_date=ANY(%s::date[])
+               ), raw_expected AS (
+                   SELECT raw.session_date, upper(r.source_code) AS source_symbol
+                   FROM stock.source_session_completeness raw
+                   JOIN stock.source_session_completeness q
+                     ON q.source_domain='BAOSTOCK_QFQ'
+                    AND q.session_date=raw.session_date
+                    AND q.completeness_status='COMPLETE'
+                    AND q.input_through_session IS NOT NULL
+                    AND q.scope_capture_id IS NOT NULL
+                   JOIN stock.source_capture_requests r ON r.capture_id=raw.scope_capture_id
+                     AND r.adjustment_flag='3'
+                     AND raw.session_date BETWEEN r.eligible_start_session AND r.eligible_end_session
+                   WHERE raw.source_domain='BAOSTOCK_RAW'
+                     AND raw.completeness_status='COMPLETE'
+                     AND raw.input_through_session IS NOT NULL
+                     AND raw.scope_capture_id IS NOT NULL
+                     AND raw.session_date=ANY(%s::date[])
+               ), scope_set_mismatch AS (
+                   SELECT session_date
+                   FROM (
+                       SELECT session_date, source_symbol FROM qfq_expected
+                       EXCEPT
+                       SELECT session_date, source_symbol FROM raw_expected
+                       UNION
+                       SELECT session_date, source_symbol FROM raw_expected
+                       EXCEPT
+                       SELECT session_date, source_symbol FROM qfq_expected
+                   ) diff
+                   GROUP BY session_date
+               ), expected AS (
+                   SELECT qe.session_date, qe.source_symbol
+                   FROM qfq_expected qe
+                   WHERE NOT EXISTS (
+                       SELECT 1 FROM scope_set_mismatch sm
+                       WHERE sm.session_date = qe.session_date
+                   )
                ), checks AS (
                    SELECT e.session_date,
                        (b.ipo_date=e.session_date AND prev.session_date IS NULL) IS TRUE AS first_bar,
@@ -2281,7 +2719,7 @@ def verify_and_mark_qfq_exdiv_sessions(
                           )
                       )
                FROM checks GROUP BY session_date""",
-            (ordered, min_stored_day, min_stored_day),
+            (ordered, ordered, min_stored_day, min_stored_day),
         )
         counts_by_day = {}
         unverified_cnt_by_day = {}
@@ -2314,7 +2752,6 @@ def verify_and_mark_qfq_exdiv_sessions(
                 or raw.get("completeness_status") != "COMPLETE"
                 or rec["input_through_session"] is None
                 or raw.get("input_through_session") is None
-                or rec["scope_capture_id"] != raw.get("scope_capture_id")
                 or rec["expected_entity_count"] != counts_by_day.get(d, 0)
                 or rec["expected_entity_count"] != raw.get("expected_entity_count")
             ):

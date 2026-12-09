@@ -68,7 +68,7 @@ def _read_job_prior_deleted_sessions_in_cursor(
     返回 (已清理历史日集合, 进度锚点行是否存在, 恢复证据是否可靠)。
     """
     prior_set: set[date] = {
-        d for d in (prior_deleted_sessions or ()) if type(d) is date and d < cutoff
+        d for d in (prior_deleted_sessions or ()) if type(d) is date and d != cutoff
     }
     if current_job_id is None:
         return prior_set, False, True
@@ -76,15 +76,22 @@ def _read_job_prior_deleted_sessions_in_cursor(
         """SELECT followup_target_sessions
            FROM stock.data_job_progress
            WHERE job_id = %s
-             AND stage_code = 'SOURCE_BAOSTOCK_PRICES'
-             AND business_table = 'stock.source_raw_daily'
+             AND (
+                 (stage_code = 'SOURCE_BAOSTOCK_PRICES'
+                  AND business_table = 'stock.source_raw_daily')
+                 OR (stage_code = 'SOURCE_BAOSTOCK_UNIVERSE'
+                     AND business_table IN (
+                         'stock.source_baostock_stock_basic',
+                         'stock.source_baostock_session_directory'
+                     ))
+             )
            ORDER BY target_session
            FOR UPDATE""",
         (current_job_id,),
     )
     rows = cursor.fetchall()
     if not rows:
-        # 若同任务已存在其它进度行却缺失价格锚点行，恢复证据不足以精确重建已执行集合
+        # 若同任务已存在其它进度行却缺失价格/名录锚点行，恢复证据不足以精确重建已执行集合
         cursor.execute(
             "SELECT EXISTS (SELECT 1 FROM stock.data_job_progress WHERE job_id = %s)",
             (current_job_id,),
@@ -93,7 +100,7 @@ def _read_job_prior_deleted_sessions_in_cursor(
         return prior_set, False, (not has_any_progress)
     for (persisted,) in rows:
         for d in persisted or ():
-            if type(d) is date and d < cutoff:
+            if type(d) is date and d != cutoff:
                 prior_set.add(d)
     return prior_set, True, True
 
@@ -114,8 +121,15 @@ def _record_job_deleted_sessions_in_cursor(
            SET followup_target_sessions = %s::date[],
                updated_at = clock_timestamp()
            WHERE job_id = %s
-             AND stage_code = 'SOURCE_BAOSTOCK_PRICES'
-             AND business_table = 'stock.source_raw_daily'""",
+             AND (
+                 (stage_code = 'SOURCE_BAOSTOCK_PRICES'
+                  AND business_table = 'stock.source_raw_daily')
+                 OR (stage_code = 'SOURCE_BAOSTOCK_UNIVERSE'
+                     AND business_table IN (
+                         'stock.source_baostock_stock_basic',
+                         'stock.source_baostock_session_directory'
+                     ))
+             )""",
         (ordered, current_job_id),
     )
 
@@ -433,6 +447,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         )
 
     deleted_by_table: dict[str, int] = {}
+    cleared_settlement_by_table: dict[str, int] = {}
+    physical_deleted_days_by_table: dict[str, set[date]] = {}
     affected_by_table_sessions: dict[str, set[date]] = {}
     recompute_sessions_by_table: dict[str, set[date]] = {}
 
@@ -442,36 +458,57 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         count: int = 0,
         *,
         actual_deleted_days: Sequence[date] | set[date] | None = None,
+        is_physical_delete: bool = True,
     ) -> None:
-        if count:
-            deleted_by_table[tbl] = deleted_by_table.get(tbl, 0) + int(count)
-        # E04：纯比例定向模式下，若某表在候选日实际删行为 0，不向 affected/recompute 注入幽灵历史日；
-        # 非纯比例模式保留候选日登记，确保新增合法股原无行时仍可失效旧进度并安排总体补缺（保护 8120025）。
+        """分离登记真实物理删除日、全部有效性失效日（不截断 cutoff）与本次合法重算日（仅 <= cutoff）。"""
+        cnt_int = int(count or 0)
+        if cnt_int > 0:
+            if is_physical_delete:
+                deleted_by_table[tbl] = deleted_by_table.get(tbl, 0) + cnt_int
+                phys_src = (
+                    actual_deleted_days if actual_deleted_days is not None else days
+                )
+                phys_days = {d for d in phys_src if type(d) is date}
+                if phys_days:
+                    physical_deleted_days_by_table.setdefault(tbl, set()).update(
+                        phys_days
+                    )
+            else:
+                cleared_settlement_by_table[tbl] = (
+                    cleared_settlement_by_table.get(tbl, 0) + cnt_int
+                )
+
+        # E04：纯比例定向模式下，若某表在候选日实际影响行为 0，不向 affected/recompute 注入幽灵历史日；
+        # 非纯比例模式保留候选日登记，确保新增合法股原无行/合法零证明仍可失效旧台账与进度（保护 8120025）。
         if ex_dividend_targeted:
             eff_days = (
                 actual_deleted_days
                 if actual_deleted_days is not None
-                else (days if count > 0 else ())
+                else (days if cnt_int > 0 else ())
             )
             if eff_days:
                 bucket = affected_by_table_sessions.setdefault(tbl, set())
                 rec_bucket = recompute_sessions_by_table.setdefault(tbl, set())
                 for d in eff_days:
-                    if type(d) is date and d <= cutoff:
+                    if type(d) is date:
                         bucket.add(d)
-                        rec_bucket.add(d)
+                        if d <= cutoff:
+                            rec_bucket.add(d)
             return
 
         bucket = affected_by_table_sessions.setdefault(tbl, set())
         for d in days:
-            if type(d) is date and d <= cutoff:
+            if type(d) is date:
                 bucket.add(d)
         if actual_deleted_days is not None:
+            for d in actual_deleted_days:
+                if type(d) is date:
+                    bucket.add(d)
             rec_bucket = recompute_sessions_by_table.setdefault(tbl, set())
             for d in actual_deleted_days:
                 if type(d) is date and d <= cutoff:
                     rec_bucket.add(d)
-        elif count > 0:
+        elif cnt_int > 0:
             rec_bucket = recompute_sessions_by_table.setdefault(tbl, set())
             for d in days:
                 if type(d) is date and d <= cutoff:
@@ -565,12 +602,13 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     participation_sessions = set(profile_sessions) | set(breadth_sessions)
 
     if raw_changed_set and streak_min_day is not None:
+        # 连板天数为跨日递推状态机：仅凭已存业务键清理 >= streak_min_day 的全部已存行（含晚于 cutoff），不读截止外行情。
         cursor.execute(
             """DELETE FROM stock.source_limit_up_streak_day_facts
-               WHERE target_session >= %s AND target_session <= %s
+               WHERE target_session >= %s
                  AND (%s::text[] IS NULL OR source_symbol = ANY(%s::text[]))
                RETURNING target_session""",
-            (streak_min_day, cutoff, symbol_list or None, symbol_list or None),
+            (streak_min_day, symbol_list or None, symbol_list or None),
         )
         streak_rows = cursor.fetchall()
         streak_days = {row[0] for row in streak_rows if type(row[0]) is date}
@@ -580,7 +618,18 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             len(streak_rows),
             actual_deleted_days=streak_days,
         )
-        pl_list = sorted(price_limit_sessions)
+        pl_target_days = set(price_limit_sessions)
+        if cutoff in raw_changed_set:
+            cursor.execute(
+                """SELECT min(target_session)
+                   FROM stock.source_price_limit_day_facts
+                   WHERE target_session > %s""",
+                (cutoff,),
+            )
+            next_pl_row = cursor.fetchone()
+            if next_pl_row is not None and type(next_pl_row[0]) is date:
+                pl_target_days.add(next_pl_row[0])
+        pl_list = sorted(pl_target_days)
         cursor.execute(
             """DELETE FROM stock.source_price_limit_day_facts
                WHERE target_session = ANY(%s::date[])
@@ -592,7 +641,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         pl_days = {row[0] for row in pl_rows if type(row[0]) is date}
         _mark(
             "stock.source_price_limit_day_facts",
-            pl_days | price_limit_sessions,
+            pl_days | pl_target_days,
             len(pl_rows),
             actual_deleted_days=pl_days,
         )
@@ -708,13 +757,12 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 )
             )
             if env_del:
-                deleted_by_table["stock.source_market_environment_day_facts"] = (
-                    deleted_by_table.get("stock.source_market_environment_day_facts", 0)
-                    + env_del
+                _mark(
+                    "stock.source_market_environment_day_facts",
+                    deleted_env_days,
+                    env_del,
+                    actual_deleted_days=deleted_env_days,
                 )
-                recompute_sessions_by_table.setdefault(
-                    "stock.source_market_environment_day_facts", set()
-                ).update(d for d in deleted_env_days if type(d) is date and d <= cutoff)
 
     part_list = sorted(participation_sessions)
     if part_list:
@@ -969,19 +1017,6 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         d2_existing_days = {row[0] for row in cursor.fetchall()}
         r04_max_day = max(d2_existing_days | {cutoff})
         d2_del_days = sorted(d2_existing_days | set(r04_affected))
-        d2_post_cutoff_days = sorted(d for d in d2_del_days if d > cutoff)
-        if d2_post_cutoff_days:
-            cursor.execute(
-                """UPDATE stock.module_session_completeness
-                   SET completeness_status='STALE',
-                       due_cutoff_session=NULL,
-                       verified_research_cutoff=NULL,
-                       invalidated_reason='UPSTREAM_SOURCE_CHANGED',
-                       updated_at=clock_timestamp()
-                   WHERE module_code IN ('D2_LIFECYCLE', 'FORMAL_FOCUS', 'FOCUS_FORMAL', 'D0')
-                     AND target_session = ANY(%s::date[])""",
-                (d2_post_cutoff_days,),
-            )
         for tbl, date_col in (
             ("stock.d0_parent_scenario_detail_facts", "target_session"),
             ("stock.stock_near_miss_day_facts", "target_session"),
@@ -998,29 +1033,28 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             )
             del_rows_d2 = cursor.fetchall()
             del_days_d2 = {row[0] for row in del_rows_d2 if type(row[0]) is date}
-            if tbl in (
-                "stock.d2_episode_day_states",
-                "stock.d2_primary_episode_day_facts",
-                "stock.stock_risk_day_facts",
-                "stock.stock_priority_day_facts",
-                "stock.stock_radar_day_events",
-                "stock.stock_near_miss_day_facts",
-                "stock.d0_parent_scenario_detail_facts",
-            ):
-                _mark(
-                    tbl,
-                    d2_del_days,
-                    len(del_rows_d2),
-                    actual_deleted_days=del_days_d2,
-                )
-            elif del_rows_d2:
-                deleted_by_table[tbl] = deleted_by_table.get(tbl, 0) + len(del_rows_d2)
+            _mark(
+                tbl,
+                d2_del_days if tbl != "stock.d2_parent_peak_events" else del_days_d2,
+                len(del_rows_d2),
+                actual_deleted_days=del_days_d2,
+            )
         cursor.execute(
             """DELETE FROM stock.source_d0_formal_admission_day_facts
                WHERE target_session >= %s AND target_session <= %s
-                 AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')""",
+                 AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
+               RETURNING target_session""",
             (r04_min_day, r04_max_day),
         )
+        d0_adm_r04_rows = cursor.fetchall()
+        d0_adm_r04_days = {r[0] for r in d0_adm_r04_rows if type(r[0]) is date}
+        if d0_adm_r04_rows or d2_del_days:
+            _mark(
+                "stock.source_d0_formal_admission_day_facts",
+                d0_adm_r04_days | set(d2_del_days),
+                len(d0_adm_r04_rows),
+                actual_deleted_days=d0_adm_r04_days,
+            )
         cursor.execute(
             """DELETE FROM stock.formal_focus_episode_day_facts
                WHERE target_session=ANY(%s::date[])
@@ -1037,9 +1071,19 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         cursor.execute(
             """DELETE FROM stock.source_d0_scenario_day_facts
                WHERE target_session >= %s AND target_session <= %s
-                 AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')""",
+                 AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')
+               RETURNING target_session""",
             (r04_min_day, r04_max_day),
         )
+        d0_scen_r04_rows = cursor.fetchall()
+        d0_scen_r04_days = {r[0] for r in d0_scen_r04_rows if type(r[0]) is date}
+        if d0_scen_r04_rows or d2_del_days:
+            _mark(
+                "stock.source_d0_scenario_day_facts",
+                d0_scen_r04_days | set(d2_del_days),
+                len(d0_scen_r04_rows),
+                actual_deleted_days=d0_scen_r04_days,
+            )
         cursor.execute(
             """DELETE FROM stock.d2_episodes e
                WHERE e.birth_session >= %s AND e.birth_session <= %s
@@ -1055,7 +1099,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                  AND NOT EXISTS (
                      SELECT 1 FROM stock.d2_episode_day_states s
                      WHERE s.episode_id = e.episode_id
-                 )""",
+                 )
+               RETURNING e.birth_session""",
             (
                 r04_min_day,
                 r04_max_day,
@@ -1065,6 +1110,15 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 true_non_prop_list or None,
             ),
         )
+        d2_ep_rows = cursor.fetchall()
+        if d2_ep_rows:
+            d2_ep_days = {r[0] for r in d2_ep_rows if type(r[0]) is date}
+            _mark(
+                "stock.d2_episodes",
+                d2_ep_days,
+                len(d2_ep_rows),
+                actual_deleted_days=d2_ep_days,
+            )
 
     if d0_list:
         cursor.execute(
@@ -1589,18 +1643,25 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     + " WHERE b.t0_session=%s AND b.outcome_quality<>'NOT_DUE'",
                     (t0_session,),
                 )
+                _mark(
+                    "stock.formal_forward_benchmarks",
+                    [t0_session],
+                    cursor.rowcount,
+                    actual_deleted_days=[t0_session] if cursor.rowcount else [],
+                    is_physical_delete=False,
+                )
             else:
                 cursor.execute(
                     """DELETE FROM stock.formal_forward_benchmarks
                        WHERE t0_session=%s""",
                     (t0_session,),
                 )
-            _mark(
-                "stock.formal_forward_benchmarks",
-                [t0_session],
-                cursor.rowcount,
-                actual_deleted_days=[t0_session] if cursor.rowcount else [],
-            )
+                _mark(
+                    "stock.formal_forward_benchmarks",
+                    [t0_session],
+                    cursor.rowcount,
+                    actual_deleted_days=[t0_session] if cursor.rowcount else [],
+                )
             if not preserve_birth_only and not partial_preserve_birth:
                 # G02：冻结窗口内及存在 L/LATE 真实冻结观察时保护全部共享基准及板块/轮动 SELF_BASKET 的完整冻结成员与固定权重；
                 # 严禁按成分股 source_symbol 挖删 SELF_BASKET 单行成员破坏板块/轮动固定篮子。
@@ -1808,6 +1869,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         ffb_days,
                         len(ffb_del),
                         actual_deleted_days=ffb_days,
+                        is_physical_delete=False,
                     )
                     downstream_stats_pairs.update(
                         (r[0], int(r[1])) for r in ffb_del if type(r[0]) is date
@@ -1869,31 +1931,35 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     cursor.execute(
                         """DELETE FROM stock.formal_forward_target_outcomes
                            WHERE observation_id=ANY(%s::bigint[])
-                             AND horizon=ANY(%s::smallint[])""",
+                             AND horizon=ANY(%s::smallint[])
+                           RETURNING horizon""",
                         (observation_ids, endpoint_horizons),
                     )
+                    fto_np_rows = cursor.fetchall()
                     _mark(
                         "stock.formal_forward_target_outcomes",
                         [t0_session],
-                        cursor.rowcount,
+                        len(fto_np_rows),
+                        actual_deleted_days=[t0_session] if fto_np_rows else [],
                     )
-                    if cursor.rowcount:
-                        for h in endpoint_horizons:
-                            downstream_stats_pairs.add((t0_session, int(h)))
+                    for (h_val,) in fto_np_rows:
+                        downstream_stats_pairs.add((t0_session, int(h_val)))
                     cursor.execute(
                         """DELETE FROM stock.formal_m5_control_outcomes
                            WHERE observation_id=ANY(%s::bigint[])
-                             AND horizon=ANY(%s::smallint[])""",
+                             AND horizon=ANY(%s::smallint[])
+                           RETURNING horizon""",
                         (observation_ids, endpoint_horizons),
                     )
+                    m5_np_rows = cursor.fetchall()
                     _mark(
                         "stock.formal_m5_control_outcomes",
                         [t0_session],
-                        cursor.rowcount,
+                        len(m5_np_rows),
+                        actual_deleted_days=[t0_session] if m5_np_rows else [],
                     )
-                    if cursor.rowcount:
-                        for h in endpoint_horizons:
-                            downstream_stats_pairs.add((t0_session, int(h)))
+                    for (h_val,) in m5_np_rows:
+                        downstream_stats_pairs.add((t0_session, int(h_val)))
                 target_keys = [
                     f"OBS:{observation_id}" for observation_id in observation_ids
                 ]
@@ -1904,31 +1970,36 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 cursor.execute(
                     INVALIDATE_BENCHMARK_VALUES
                     + """ WHERE b.t0_session=%s AND b.target_key=ANY(%s::text[])
-                      AND b.horizon=ANY(%s::smallint[]) AND b.outcome_quality<>'NOT_DUE'""",
+                      AND b.horizon=ANY(%s::smallint[]) AND b.outcome_quality<>'NOT_DUE'
+                      RETURNING b.horizon""",
                     (t0_session, target_keys, horizons),
                 )
+                ffb_np_rows = cursor.fetchall()
                 _mark(
                     "stock.formal_forward_benchmarks",
                     [t0_session],
-                    cursor.rowcount,
+                    len(ffb_np_rows),
+                    actual_deleted_days=[t0_session] if ffb_np_rows else [],
+                    is_physical_delete=False,
                 )
-                if cursor.rowcount:
-                    for h in horizons:
-                        downstream_stats_pairs.add((t0_session, int(h)))
+                for (h_val,) in ffb_np_rows:
+                    downstream_stats_pairs.add((t0_session, int(h_val)))
                 cursor.execute(
                     """DELETE FROM stock.formal_structure_first_events
                        WHERE observation_id=ANY(%s::bigint[])
-                         AND horizon=ANY(%s::smallint[])""",
+                         AND horizon=ANY(%s::smallint[])
+                       RETURNING horizon""",
                     (observation_ids, horizons),
                 )
+                fsf_np_rows = cursor.fetchall()
                 _mark(
                     "stock.formal_structure_first_events",
                     [t0_session],
-                    cursor.rowcount,
+                    len(fsf_np_rows),
+                    actual_deleted_days=[t0_session] if fsf_np_rows else [],
                 )
-                if cursor.rowcount:
-                    for h in horizons:
-                        downstream_stats_pairs.add((t0_session, int(h)))
+                for (h_val,) in fsf_np_rows:
+                    downstream_stats_pairs.add((t0_session, int(h_val)))
 
     if symbol_list:
         fwd_rows: list[Any] = []
@@ -2003,19 +2074,22 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         for row in cursor.fetchall()
                         if type(row[0]) is date
                     }
-        all_fwd_pairs = {(r[0], int(r[1])) for r in fwd_rows} | fwd_existing_pairs
+        fwd_deleted_pairs = {(r[0], int(r[1])) for r in fwd_rows if type(r[0]) is date}
+        all_fwd_pairs = fwd_deleted_pairs | fwd_existing_pairs
         if all_fwd_pairs:
             fwd_affected_days = {p[0] for p in all_fwd_pairs}
+            fwd_deleted_days = {p[0] for p in fwd_deleted_pairs}
             _mark(
                 "stock.source_forward_path_facts",
                 fwd_affected_days,
                 len(fwd_rows),
-                actual_deleted_days=fwd_affected_days,
+                actual_deleted_days=fwd_deleted_days,
             )
             downstream_stats_pairs.update(all_fwd_pairs)
 
         # 精确处理变化日之前已冻结板块脉冲的 SECTOR_FOLLOWUP 跨期结果（含板块固定成员匹配与晚于 cutoff 的已存端点）
-        sf_affected_t0s: set[date] = set()
+        # 按真实 (t0_session, board_kind, horizon_sessions) 精确清理 Cohort group/reason，不误伤无关板块/期限。
+        sf_affected_triples: set[tuple[date, str, int]] = set()
         sf_deleted_cnt = 0
         if ex_dividend_targeted or is_mixed_rebase_batch:
             sf_ev_syms: list[str] = []
@@ -2038,12 +2112,16 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                          AND m.source_symbol = ep.sym
                          AND p.target_session <= ep.ev_day
                          AND ep.ev_day <= f.target_session
-                       RETURNING p.target_session""",
+                       RETURNING p.target_session, p.board_kind, f.horizon_sessions""",
                     (sf_ev_syms, sf_ev_days),
                 )
                 sf_rows_p = cursor.fetchall()
                 sf_deleted_cnt += len(sf_rows_p)
-                sf_affected_t0s.update(r[0] for r in sf_rows_p if type(r[0]) is date)
+                sf_affected_triples.update(
+                    (r[0], str(r[1]), int(r[2]))
+                    for r in sf_rows_p
+                    if type(r[0]) is date
+                )
         if not ex_dividend_targeted:
             sf_non_pure_syms = (
                 sorted(non_pure_sym_set) if is_mixed_rebase_batch else symbol_list
@@ -2071,7 +2149,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                                  WHERE p.target_session <= ch.d
                                    AND ch.d <= f.target_session
                              )
-                           RETURNING p.target_session""",
+                           RETURNING p.target_session, p.board_kind, f.horizon_sessions""",
                         (sf_non_pure_syms, sf_non_pure_days),
                     )
                 else:
@@ -2085,14 +2163,22 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                                  WHERE p.target_session <= ch.d
                                    AND ch.d <= f.target_session
                              )
-                           RETURNING p.target_session""",
+                           RETURNING p.target_session, p.board_kind, f.horizon_sessions""",
                         (sf_non_pure_days,),
                     )
                 sf_rows_np = cursor.fetchall()
                 sf_deleted_cnt += len(sf_rows_np)
-                sf_affected_t0s.update(r[0] for r in sf_rows_np if type(r[0]) is date)
-        if sf_affected_t0s:
-            sf_t0_list = sorted(sf_affected_t0s)
+                sf_affected_triples.update(
+                    (r[0], str(r[1]), int(r[2]))
+                    for r in sf_rows_np
+                    if type(r[0]) is date
+                )
+        if sf_affected_triples:
+            sf_sorted_triples = sorted(sf_affected_triples)
+            sf_t0_list = sorted({t[0] for t in sf_sorted_triples})
+            sf_tri_t0s = [t[0] for t in sf_sorted_triples]
+            sf_tri_kinds = [t[1] for t in sf_sorted_triples]
+            sf_tri_hs = [t[2] for t in sf_sorted_triples]
             _mark(
                 "stock.source_sector_pulse_followup_facts",
                 sf_t0_list,
@@ -2100,30 +2186,47 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 actual_deleted_days=sf_t0_list,
             )
             cursor.execute(
-                """DELETE FROM stock.source_sector_pulse_cohort_reason_facts r
-                   USING stock.source_sector_pulse_cohort_group_facts g
+                """WITH aff(t0_day, b_kind, h_sess) AS (
+                       SELECT * FROM unnest(%s::date[], %s::text[], %s::smallint[])
+                   )
+                   DELETE FROM stock.source_sector_pulse_cohort_reason_facts r
+                   USING stock.source_sector_pulse_cohort_group_facts g, aff
                    WHERE r.cohort_group_fact_id = g.id
-                     AND g.t0_session = ANY(%s::date[])""",
-                (sf_t0_list,),
+                     AND g.t0_session = aff.t0_day
+                     AND g.board_kind = aff.b_kind
+                     AND g.horizon_sessions = aff.h_sess
+                   RETURNING g.t0_session""",
+                (sf_tri_t0s, sf_tri_kinds, sf_tri_hs),
             )
-            if cursor.rowcount:
+            sf_cr_rows = cursor.fetchall()
+            if sf_cr_rows:
+                sf_cr_days = {r[0] for r in sf_cr_rows if type(r[0]) is date}
                 _mark(
                     "stock.source_sector_pulse_cohort_reason_facts",
-                    sf_t0_list,
-                    cursor.rowcount,
-                    actual_deleted_days=sf_t0_list,
+                    sf_cr_days,
+                    len(sf_cr_rows),
+                    actual_deleted_days=sf_cr_days,
                 )
             cursor.execute(
-                """DELETE FROM stock.source_sector_pulse_cohort_group_facts
-                   WHERE t0_session = ANY(%s::date[])""",
-                (sf_t0_list,),
+                """WITH aff(t0_day, b_kind, h_sess) AS (
+                       SELECT * FROM unnest(%s::date[], %s::text[], %s::smallint[])
+                   )
+                   DELETE FROM stock.source_sector_pulse_cohort_group_facts g
+                   USING aff
+                   WHERE g.t0_session = aff.t0_day
+                     AND g.board_kind = aff.b_kind
+                     AND g.horizon_sessions = aff.h_sess
+                   RETURNING g.t0_session""",
+                (sf_tri_t0s, sf_tri_kinds, sf_tri_hs),
             )
-            if cursor.rowcount:
+            sf_cg_rows = cursor.fetchall()
+            if sf_cg_rows:
+                sf_cg_days = {r[0] for r in sf_cg_rows if type(r[0]) is date}
                 _mark(
                     "stock.source_sector_pulse_cohort_group_facts",
-                    sf_t0_list,
-                    cursor.rowcount,
-                    actual_deleted_days=sf_t0_list,
+                    sf_cg_days,
+                    len(sf_cg_rows),
+                    actual_deleted_days=sf_cg_days,
                 )
 
     for fwd_t0, fwd_h in sorted(downstream_stats_pairs):
@@ -2211,9 +2314,17 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 if v:
                     deleted_by_table[k] = deleted_by_table.get(k, 0) + int(v)
             for k, d_set in sess_by_tbl.items():
-                valid_days = {d for d in d_set if type(d) is date and d <= cutoff}
-                if valid_days:
-                    recompute_sessions_by_table.setdefault(k, set()).update(valid_days)
+                all_days = {d for d in d_set if type(d) is date}
+                if not all_days:
+                    continue
+                affected_by_table_sessions.setdefault(k, set()).update(all_days)
+                if cnts.get(k, 0) > 0:
+                    physical_deleted_days_by_table.setdefault(k, set()).update(all_days)
+                valid_recompute_days = {d for d in all_days if d <= cutoff}
+                if valid_recompute_days:
+                    recompute_sessions_by_table.setdefault(k, set()).update(
+                        valid_recompute_days
+                    )
             for jid, _tbl in inv_rows:
                 r03_invalidated_job_ids.add(jid)
 
@@ -2235,15 +2346,16 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         for tbl_name in tbl_set:
             _tbl_to_mods.setdefault(tbl_name, set()).add(mod_code)
 
-    # 后置精确核验：基于 RETURNING 实际物理删除的全部历史业务日（< cutoff）、逐表实际日期与模块范围重验；
+    # 后置精确核验（D02）：严格基于 RETURNING 真实物理删除日（physical_deleted_days_by_table，不截断 cutoff）重验；
+    # 任何非当期 cutoff 的已存历史/晚存业务日（d != cutoff）均计入累计物理删除范围；真实 DELETE 0 行绝不计入；
     # 若超限或确认指纹不匹配，抛出异常触发整笔 PG 事务（含源写入与本次删除）原子回滚。
     actual_deleted_hist_days: set[date] = set()
     actual_deleted_tables: set[str] = set()
     actual_deleted_days_by_table: dict[str, set[date]] = {}
     actual_deleted_modules: set[str] = set()
-    for tbl, days_set in recompute_sessions_by_table.items():
+    for tbl, days_set in physical_deleted_days_by_table.items():
         if deleted_by_table.get(tbl, 0) > 0:
-            hist_for_tbl = {d for d in days_set if type(d) is date and d < cutoff}
+            hist_for_tbl = {d for d in days_set if type(d) is date and d != cutoff}
             if hist_for_tbl:
                 actual_deleted_hist_days.update(hist_for_tbl)
                 actual_deleted_tables.add(tbl)
@@ -2267,12 +2379,14 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
 
     invalidated_job_ids: set[Any] = set(r03_invalidated_job_ids)
     _all_inval_table_days: dict[str, set[date]] = {}
-    for tbl, days_set in affected_by_table_sessions.items():
-        if days_set:
-            _all_inval_table_days.setdefault(tbl, set()).update(days_set)
-    for tbl, days_set in recompute_sessions_by_table.items():
-        if days_set:
-            _all_inval_table_days.setdefault(tbl, set()).update(days_set)
+    for src_map in (
+        affected_by_table_sessions,
+        physical_deleted_days_by_table,
+        recompute_sessions_by_table,
+    ):
+        for tbl, days_set in src_map.items():
+            if days_set:
+                _all_inval_table_days.setdefault(tbl, set()).update(days_set)
     completeness_ledger.invalidate_derived_tables_completeness_in_cursor(
         cursor,
         sessions_by_table=_all_inval_table_days,
@@ -2297,7 +2411,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             status="STALE",
             invalidated_reason="UPSTREAM_SOURCE_CHANGED",
         )
-    for tbl, days_set in affected_by_table_sessions.items():
+    for tbl, days_set in _all_inval_table_days.items():
         if not days_set:
             continue
         cursor.execute(
@@ -2339,10 +2453,21 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
 
     return {
         "deleted_by_table": deleted_by_table,
-        "invalidated_tables": sorted(affected_by_table_sessions),
+        "cleared_settlement_by_table": cleared_settlement_by_table,
+        "invalidated_tables": sorted(_all_inval_table_days),
         "invalidated_sessions": sorted(
-            d.isoformat() for days in affected_by_table_sessions.values() for d in days
+            {d.isoformat() for days in _all_inval_table_days.values() for d in days}
         ),
+        "invalidated_sessions_by_table": {
+            tbl: sorted(d.isoformat() for d in days)
+            for tbl, days in sorted(_all_inval_table_days.items())
+            if days
+        },
+        "actual_deleted_days_by_table": {
+            tbl: sorted(d.isoformat() for d in days)
+            for tbl, days in sorted(physical_deleted_days_by_table.items())
+            if days
+        },
         "recompute_sessions_by_table": {
             tbl: sorted(d.isoformat() for d in days)
             for tbl, days in sorted(recompute_sessions_by_table.items())

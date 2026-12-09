@@ -13308,6 +13308,32 @@ def _execute_baostock_universe_stage(
     basic_write: dict[str, Any] | None = None
     basic_row_count: int | None = None
     basic_source_capture_id: int | None = None
+    universe_recompute_by_tbl: dict[str, set[str]] = {}
+    universe_deleted_by_tbl: dict[str, int] = {}
+    guard_days = 15 if plan.get("mode") == "MANUAL_DAILY" else None
+    confirmed_fp = (
+        plan.get("_large_invalidation_fingerprint")
+        if isinstance(plan.get("_large_invalidation_fingerprint"), str)
+        else None
+    )
+
+    def _merge_universe_invalidation(inv_report: Any) -> None:
+        if not isinstance(inv_report, Mapping):
+            return
+        rec_map = inv_report.get("recompute_sessions_by_table")
+        if isinstance(rec_map, Mapping):
+            for tbl_k, days_v in rec_map.items():
+                if days_v:
+                    universe_recompute_by_tbl.setdefault(str(tbl_k), set()).update(
+                        str(d) for d in days_v if d
+                    )
+        del_map = inv_report.get("deleted_by_table")
+        if isinstance(del_map, Mapping):
+            for tbl_k, cnt_v in del_map.items():
+                if int(cnt_v or 0) > 0:
+                    universe_deleted_by_tbl[str(tbl_k)] = universe_deleted_by_tbl.get(
+                        str(tbl_k), 0
+                    ) + int(cnt_v)
 
     if basic_unit is not None and basic_names_only_repair:
         from stock_a.storage.postgres import baostock_price_facts
@@ -13351,13 +13377,31 @@ def _execute_baostock_universe_stage(
                 status=502,
             )
         expected_basic_symbols = _validate_basic_catalog_response(basic_res.get("rows"))
-        basic_write = persist_baostock_stock_basic(
-            config,
-            source_capture_id=capture_id,
-            rows=basic_res.get("rows", ()),
-            expected_symbols=expected_basic_symbols,
-            captured_at=datetime.fromisoformat(basic_res["request_completed_at"]),
+        from stock_a.storage.postgres.data_jobs_invalidation import (
+            LargeInvalidationConfirmationRequiredError,
         )
+
+        try:
+            basic_write = persist_baostock_stock_basic(
+                config,
+                source_capture_id=capture_id,
+                rows=basic_res.get("rows", ()),
+                expected_symbols=expected_basic_symbols,
+                captured_at=datetime.fromisoformat(basic_res["request_completed_at"]),
+                cutoff=cutoff,
+                current_job_id=job_id,
+                max_unconfirmed_invalidation_days=guard_days,
+                confirmed_invalidation_fingerprint=confirmed_fp,
+            )
+        except LargeInvalidationConfirmationRequiredError as guard_err:
+            raise DataJobError(
+                "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
+                str(guard_err),
+                status=409,
+            ) from guard_err
+        _merge_universe_invalidation(basic_write.get("invalidation"))
+        if basic_write.get("invalidation"):
+            data_job_pg.clear_watermark_caches()
         actual_basic_rows = read_baostock_stock_basic_scope(
             config, source_capture_id=capture_id, cutoff=cutoff
         )
@@ -13471,6 +13515,12 @@ def _execute_baostock_universe_stage(
                 int(existing_dir_count) if type(existing_dir_count) is int else 0
             ),
             "directory_sessions": [],
+            "invalidation_recompute_sessions_by_table": {
+                tbl: sorted(days)
+                for tbl, days in sorted(universe_recompute_by_tbl.items())
+                if days
+            },
+            "invalidation_deleted_by_table": dict(universe_deleted_by_tbl),
         }
 
     pending_dir_sessions = tuple(
@@ -13587,14 +13637,32 @@ def _execute_baostock_universe_stage(
     for verified_count, sess in enumerate(pending_dir_sessions, start=1):
         day_rows = received_rows[sess.isoformat()]
         expected_members = expected_directory_members[sess]
-        write_res = persist_baostock_session_directory(
-            config,
-            source_capture_id=capture_id,
-            session_date=sess,
-            rows=day_rows,
-            complete_response=True,
-            expected_members=expected_members,
+        from stock_a.storage.postgres.data_jobs_invalidation import (
+            LargeInvalidationConfirmationRequiredError,
         )
+
+        try:
+            write_res = persist_baostock_session_directory(
+                config,
+                source_capture_id=capture_id,
+                session_date=sess,
+                rows=day_rows,
+                complete_response=True,
+                expected_members=expected_members,
+                cutoff=cutoff,
+                current_job_id=job_id,
+                max_unconfirmed_invalidation_days=guard_days,
+                confirmed_invalidation_fingerprint=confirmed_fp,
+            )
+        except LargeInvalidationConfirmationRequiredError as guard_err:
+            raise DataJobError(
+                "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
+                str(guard_err),
+                status=409,
+            ) from guard_err
+        _merge_universe_invalidation(write_res.get("invalidation"))
+        if write_res.get("invalidation"):
+            data_job_pg.clear_watermark_caches()
         expected_symbols = {symbol for symbol, _ in expected_members}
         actual_members = read_baostock_session_directory_scope(
             config,
@@ -13659,6 +13727,12 @@ def _execute_baostock_universe_stage(
         "basic_row_count": basic_row_count,
         "directory_row_count": total_dir_rows,
         "directory_sessions": [d.isoformat() for d in pending_dir_sessions],
+        "invalidation_recompute_sessions_by_table": {
+            tbl: sorted(days)
+            for tbl, days in sorted(universe_recompute_by_tbl.items())
+            if days
+        },
+        "invalidation_deleted_by_table": dict(universe_deleted_by_tbl),
     }
 
 
@@ -14565,16 +14639,29 @@ def _execute_baostock_source_stage(
                     else None
                 )
                 try:
-                    data_job_pg.invalidate_derived_for_raw_price_changes_in_cursor(
-                        cursor,
-                        changed_sessions=changed_dates,
-                        raw_changed_sessions=raw_changed_dates,
-                        changed_symbols=changed_syms,
-                        cutoff=cutoff,
-                        current_job_id=job_id,
-                        max_unconfirmed_invalidation_days=guard_days,
-                        confirmed_invalidation_fingerprint=confirmed_fp,
+                    inv_res = (
+                        data_job_pg.invalidate_derived_for_raw_price_changes_in_cursor(
+                            cursor,
+                            changed_sessions=changed_dates,
+                            raw_changed_sessions=raw_changed_dates,
+                            changed_symbols=changed_syms,
+                            cutoff=cutoff,
+                            current_job_id=job_id,
+                            max_unconfirmed_invalidation_days=guard_days,
+                            confirmed_invalidation_fingerprint=confirmed_fp,
+                        )
                     )
+                    if isinstance(inv_res, Mapping) and isinstance(plan, dict):
+                        rec_tbls = inv_res.get("recompute_sessions_by_table")
+                        if isinstance(rec_tbls, Mapping):
+                            acc_rec = plan.setdefault(
+                                "_price_revision_invalidation_recompute", {}
+                            )
+                            for tbl_k, d_vals in rec_tbls.items():
+                                if d_vals:
+                                    acc_rec.setdefault(str(tbl_k), set()).update(
+                                        str(d) for d in d_vals if d
+                                    )
                 except LargeInvalidationConfirmationRequiredError as guard_err:
                     raise DataJobError(
                         "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
@@ -15551,7 +15638,60 @@ def _execute_shared_production_chain_impl(
                 plan["_universe_basic_source_capture_id"] = (
                     int(basic_cap_val) if type(basic_cap_val) is int else None
                 )
-        except Exception as error:  # noqa: BLE001 - 独立来源失败隔离，不阻断其他无依赖来源。
+                univ_recompute = universe_result.get(
+                    "invalidation_recompute_sessions_by_table"
+                )
+                if isinstance(univ_recompute, Mapping) and univ_recompute:
+                    (
+                        univ_dyn_units,
+                        univ_dyn_days,
+                        _univ_extra_stage_mod,
+                    ) = _apply_dynamic_recompute_units_to_plan(
+                        plan,
+                        recompute_sessions_by_table=univ_recompute,
+                        base_modules=base_modules,
+                        research_modules=research_modules,
+                    )
+                    if univ_dyn_units:
+                        data_job_pg.register_dynamic_progress_units(
+                            config,
+                            job_id=job_id,
+                            units=univ_dyn_units,
+                        )
+                    if univ_dyn_days:
+                        univ_cutoff_d = date.fromisoformat(plan["research_cutoff"])
+                        univ_dyn_px = _check_baostock_prices_window_complete(
+                            config,
+                            sessions=univ_dyn_days,
+                            cutoff=univ_cutoff_d,
+                        )
+                        for ck, smap in univ_dyn_px[
+                            "endpoint_capture_ids_by_session_coordinate"
+                        ].items():
+                            plan.setdefault(
+                                "endpoint_capture_ids_by_session_coordinate",
+                                {},
+                            ).setdefault(ck, {}).update(smap)
+                        plan.setdefault("endpoint_capture_ids_by_session", {}).update(
+                            univ_dyn_px["endpoint_capture_ids_by_session"]
+                        )
+                        base_prof_win = int(
+                            plan.get("profile_history_session_count") or 1
+                        )
+                        prof_win_map = plan.setdefault(
+                            "profile_history_session_counts_by_session", {}
+                        )
+                        off_idx_map = {
+                            d: idx
+                            for idx, d in enumerate(official_sessions_for_sources)
+                        }
+                        for d_obj in univ_dyn_days:
+                            d_iso = d_obj.isoformat()
+                            if d_iso not in prof_win_map and d_obj in off_idx_map:
+                                prof_win_map[d_iso] = min(
+                                    base_prof_win, off_idx_map[d_obj] + 1
+                                )
+        except Exception as error:  # noqa: BLE001 - 独立来源失败隔离，不阻断其他无依赖来源；熔断保护须完整保留确认指纹并立即中断。
             failed_sources.add("BAOSTOCK_UNIVERSE")
             universe_units = [
                 unit
@@ -15559,15 +15699,41 @@ def _execute_shared_production_chain_impl(
                 if unit.get("stage_code") == "SOURCE_BAOSTOCK_UNIVERSE"
                 and unit.get("status") == "NOT_STARTED"
             ]
+            err_code = str(getattr(error, "code", type(error).__name__))
+            is_guard_err = err_code == "LARGE_INVALIDATION_CONFIRMATION_REQUIRED"
             mark_units_incomplete(
                 universe_units,
                 stage_code="SOURCE_BAOSTOCK_UNIVERSE",
                 error=error,
                 message_prefix="BaoStock全A名录与交易状态来源未完成",
             )
+            if is_guard_err:
+                guard_msg = str(error)
+                dep_units = [
+                    unit
+                    for unit in plan.get("stage_units", ())
+                    if unit.get("status") == "NOT_STARTED"
+                    and unit.get("stage_code") != "SOURCE_BAOSTOCK_UNIVERSE"
+                ]
+                if dep_units:
+                    mark_units_incomplete(
+                        dep_units,
+                        stage_code=None,
+                        error=DataJobError(
+                            "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
+                            guard_msg,
+                            status=409,
+                        ),
+                        message_prefix="前置BaoStock名录/基础资料触发大范围清空熔断保护",
+                    )
+                raise DataJobError(
+                    "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
+                    guard_msg,
+                    status=409,
+                ) from error
             incomplete_stage_errors.append(
                 (
-                    str(getattr(error, "code", type(error).__name__)),
+                    err_code,
                     f"BaoStock名录来源未完成：{str(error)[:300]}",
                 )
             )
@@ -15725,15 +15891,57 @@ def _execute_shared_production_chain_impl(
                 error=error,
                 message_prefix="BaoStock双坐标日线价格来源未完成",
             )
+            err_code_px = str(getattr(error, "code", type(error).__name__))
             baostock_prices_error = (
-                str(getattr(error, "code", type(error).__name__)),
-                f"BaoStock双坐标日线价格来源未完成：{str(error)[:300]}",
+                err_code_px,
+                str(error)
+                if err_code_px == "LARGE_INVALIDATION_CONFIRMATION_REQUIRED"
+                else f"BaoStock双坐标日线价格来源未完成：{str(error)[:300]}",
             )
             incomplete_stage_errors.append(baostock_prices_error)
-        # E05：来源本身独立提交成功后，在独立 try 中完成除权换基动态单元登记，
+        # E05：来源本身独立提交成功后，在独立 try 中完成价格修订与除权换基动态单元登记，
         # 绝不将派生失效/动态登记异常误归类为 BAOSTOCK_SOURCE_CAPTURE_INCOMPLETE。
         if "BAOSTOCK_PRICES" not in failed_sources and isinstance(plan, dict):
             try:
+                px_rev_recompute = plan.get("_price_revision_invalidation_recompute")
+                if isinstance(px_rev_recompute, Mapping) and px_rev_recompute:
+                    px_rev_map = {
+                        str(k): sorted(v) for k, v in px_rev_recompute.items() if v
+                    }
+                    if px_rev_map:
+                        (
+                            px_dyn_units,
+                            px_dyn_days,
+                            _px_extra_stage_mod,
+                        ) = _apply_dynamic_recompute_units_to_plan(
+                            plan,
+                            recompute_sessions_by_table=px_rev_map,
+                            base_modules=base_modules,
+                            research_modules=research_modules,
+                        )
+                        if px_dyn_units:
+                            data_job_pg.register_dynamic_progress_units(
+                                config,
+                                job_id=job_id,
+                                units=px_dyn_units,
+                            )
+                        if px_dyn_days:
+                            px_cutoff_d = date.fromisoformat(plan["research_cutoff"])
+                            px_dyn_cov = _check_baostock_prices_window_complete(
+                                config,
+                                sessions=px_dyn_days,
+                                cutoff=px_cutoff_d,
+                            )
+                            for ck, smap in px_dyn_cov[
+                                "endpoint_capture_ids_by_session_coordinate"
+                            ].items():
+                                plan.setdefault(
+                                    "endpoint_capture_ids_by_session_coordinate",
+                                    {},
+                                ).setdefault(ck, {}).update(smap)
+                            plan.setdefault(
+                                "endpoint_capture_ids_by_session", {}
+                            ).update(px_dyn_cov["endpoint_capture_ids_by_session"])
                 from stock_a.application.data_jobs_exdiv import (
                     register_ex_dividend_dynamic_recompute_units,
                 )

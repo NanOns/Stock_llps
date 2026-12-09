@@ -868,9 +868,18 @@ def read_raw_coverage(
                 source_domain=domain,
                 cutoff=cutoff,
             ).items():
+                # D04：区分真实缺行情/冲突/失效与“仅缺独立总体证据的未校准旧日”：
+                # STALE、冲突或真实请求不完整必须进入 plan_records 阻止旧进度回退；
+                # 仅因旧历史缺少独立总体证据（PRICE_UNIVERSE_EVIDENCE_MISSING）且未标 STALE 时，
+                # 不直接触发不必要全量下载，仍走未校准旧覆盖核验。
                 if (
-                    rec["expected_entity_count"] is not None
-                    or rec["completeness_status"] == "STALE"
+                    rec["completeness_status"] == "STALE"
+                    or rec["invalidated_reason"] == "PRICE_UNIVERSE_SOURCE_CONFLICT"
+                    or (
+                        rec["expected_entity_count"] is not None
+                        and rec["invalidated_reason"]
+                        != "PRICE_UNIVERSE_EVIDENCE_MISSING"
+                    )
                 ):
                     plan_records[(day.isoformat(), coordinate)] = rec
         if fast_plan_mode:
@@ -1549,6 +1558,7 @@ def read_raw_coverage(
             "source_capture_ids": [],
             "capture_count": None,
             "coverage_status": status,
+            "invalidated_reason": record.get("invalidated_reason"),
             "requests_complete": status == "COMPLETE",
             "expected_row_count": record["expected_entity_count"],
             "row_count": record["actual_entity_count"],
@@ -2995,6 +3005,9 @@ def _compute_module_completion_watermarks_in_cursor(
                 assert rec is not None
                 tbl = rec["business_table"]
                 if tbl not in existing_tables:
+                    if not fast_plan_mode:
+                        fact_invalidated = True
+                        break
                     continue
                 expected_cnt = int(rec["expected_rows"])
                 actual_cnt: int | None = None
@@ -3093,6 +3106,9 @@ def _compute_module_completion_watermarks_in_cursor(
                     )
 
                 if actual_cnt is None:
+                    if not fast_plan_mode:
+                        fact_invalidated = True
+                        break
                     continue
                 if actual_cnt < 0 or actual_cnt != expected_cnt:
                     fact_invalidated = True
@@ -3236,53 +3252,78 @@ def _compute_module_completion_watermarks_in_cursor(
                             for (_sk, d), rec in mod_ledger.items()
                             if d == day and rec["completeness_status"] == "COMPLETE"
                         ]
-                        rep_l = day_recs[0] if day_recs else {}
-                        cal_rev = next(
-                            (
-                                r.get("calendar_revision")
+
+                        def _unique_ledger_meta(field: str) -> Any:
+                            vals = {
+                                r.get(field)
                                 for r in day_recs
-                                if r.get("calendar_revision") is not None
-                            ),
-                            None,
-                        )
-                        prof_win = next(
-                            (
-                                r.get("profile_history_session_count")
-                                for r in day_recs
-                                if r.get("profile_history_session_count") is not None
-                            ),
-                            None,
-                        )
-                        d1_win = next(
-                            (
-                                r.get("d1_history_session_count")
-                                for r in day_recs
-                                if r.get("d1_history_session_count") is not None
-                            ),
-                            None,
-                        )
-                        ind_snap = next(
-                            (
-                                r.get("industry_snapshot_id")
-                                for r in day_recs
-                                if r.get("industry_snapshot_id") is not None
-                            ),
-                            None,
-                        )
-                        con_snap = next(
-                            (
-                                r.get("concept_snapshot_id")
-                                for r in day_recs
-                                if r.get("concept_snapshot_id") is not None
-                            ),
-                            None,
-                        )
+                                if r.get(field) is not None
+                            }
+                            return next(iter(vals)) if len(vals) == 1 else None
+
+                        cal_rev = _unique_ledger_meta("calendar_revision")
+                        prof_win = _unique_ledger_meta("profile_history_session_count")
+                        d1_win = _unique_ledger_meta("d1_history_session_count")
+                        ind_snap = _unique_ledger_meta("industry_snapshot_id")
+                        con_snap = _unique_ledger_meta("concept_snapshot_id")
                         req_tbls = sorted(_MODULE_PROGRESS_TABLES.get(module, ()))
+                        # D05：绝不将模块总行数复制到每张分表，也不拼接任意第一条非空记录的元数据；
+                        # 单表模块直接填真实行数，多表模块优先取同日已验证且未失效的真实分表进度计数，缺证明确 None。
+                        prog_tbl_recs = [
+                            latest_by_table_session.get((tbl_name, day))
+                            for tbl_name in req_tbls
+                        ]
+                        prog_tbl_valid = (
+                            len(req_tbls) > 1
+                            and all(
+                                r is not None
+                                and r["status"] in _COMPLETE_PROGRESS_STATUSES
+                                and r["completed_at"] is not None
+                                and r["expected_rows"] is not None
+                                and r["verified_rows"] == r["expected_rows"]
+                                for r in prog_tbl_recs
+                            )
+                            and sum(
+                                int(r["verified_rows"])
+                                for r in prog_tbl_recs
+                                if r is not None
+                            )
+                            == int(count)
+                        )
+                        bt_entries: list[dict[str, Any]] = []
+                        for tbl_name, p_rec in zip(req_tbls, prog_tbl_recs):
+                            if len(req_tbls) == 1:
+                                tbl_exp: int | None = int(count)
+                                tbl_ver: int | None = int(count)
+                            elif prog_tbl_valid and p_rec is not None:
+                                tbl_exp = int(p_rec["expected_rows"])
+                                tbl_ver = int(p_rec["verified_rows"])
+                            else:
+                                tbl_exp = None
+                                tbl_ver = None
+                            bt_entries.append(
+                                {
+                                    "business_table": tbl_name,
+                                    "expected_rows": tbl_exp,
+                                    "verified_rows": tbl_ver,
+                                    "source_capture_id": None,
+                                    "source_capture_ids_by_coordinate": {},
+                                    "profile_revision": None,
+                                    "producer_version": None,
+                                    "profile_history_session_count": prof_win,
+                                    "d1_history_session_count": d1_win,
+                                    "calendar_revision": cal_rev,
+                                    "industry_snapshot_id": ind_snap,
+                                    "concept_snapshot_id": con_snap,
+                                    "request_key": None,
+                                }
+                            )
                         completed_units_by_module[module].append(
                             {
                                 "job_id": None,
                                 "target_session": day_iso,
                                 "completion_state": comp_state,
+                                "module_row_count": int(count),
                                 "source_capture_id": None,
                                 "source_capture_ids_by_coordinate": {},
                                 "industry_snapshot_id": ind_snap,
@@ -3291,24 +3332,7 @@ def _compute_module_completion_watermarks_in_cursor(
                                 "producer_version": None,
                                 "request_key": None,
                                 "from_completeness_ledger": True,
-                                "business_tables": [
-                                    {
-                                        "business_table": tbl_name,
-                                        "expected_rows": int(count),
-                                        "verified_rows": int(count),
-                                        "source_capture_id": None,
-                                        "source_capture_ids_by_coordinate": {},
-                                        "profile_revision": None,
-                                        "producer_version": None,
-                                        "profile_history_session_count": prof_win,
-                                        "d1_history_session_count": d1_win,
-                                        "calendar_revision": cal_rev,
-                                        "industry_snapshot_id": ind_snap,
-                                        "concept_snapshot_id": con_snap,
-                                        "request_key": None,
-                                    }
-                                    for tbl_name in req_tbls
-                                ],
+                                "business_tables": bt_entries,
                             }
                         )
                         existing_unit_days.add(day_iso)
@@ -5960,42 +5984,38 @@ def _resolve_r03_upstream_cascade_plan(
         hit_min_row = cursor.fetchone()
         hit_min_day = hit_min_row[0] if hit_min_row is not None else None
         if hit_min_day is not None:
+            # R03 板块轮动为跨日状态机：仅凭已存业务键向后清理全部已存后继（含晚于本次 cutoff 的已存结果），
+            # 不读取截止外行情，避免较早 cutoff 修订遗留陈旧后继。
             cursor.execute(
                 """SELECT DISTINCT d FROM (
                        SELECT trade_date AS d FROM stock.r03_sector_native_day_facts
-                       WHERE trade_date >= %s AND trade_date <= %s
+                       WHERE trade_date >= %s
                        UNION
                        SELECT trade_date AS d FROM stock.r03_sector_loo_support_facts
-                       WHERE trade_date >= %s AND trade_date <= %s
+                       WHERE trade_date >= %s
                        UNION
                        SELECT trade_date AS d FROM stock.r03_sector_overlap_clusters
-                       WHERE trade_date >= %s AND trade_date <= %s
+                       WHERE trade_date >= %s
                        UNION
                        SELECT trade_date AS d FROM stock.r03_sector_rotation_board_day_facts
-                       WHERE trade_date >= %s AND trade_date <= %s
+                       WHERE trade_date >= %s
                        UNION
                        SELECT trade_date AS d FROM stock.r03_sector_rotation_day_states
-                       WHERE trade_date >= %s AND trade_date <= %s
+                       WHERE trade_date >= %s
                        UNION
                        SELECT target_session AS d FROM stock.data_job_progress
-                       WHERE target_session >= %s AND target_session <= %s
+                       WHERE target_session >= %s
                          AND business_table = ANY(%s)
                          AND status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
                    ) sub
                    ORDER BY d""",
                 (
                     hit_min_day,
-                    cutoff,
                     hit_min_day,
-                    cutoff,
                     hit_min_day,
-                    cutoff,
                     hit_min_day,
-                    cutoff,
                     hit_min_day,
-                    cutoff,
                     hit_min_day,
-                    cutoff,
                     [
                         "stock.r03_sector_native_day_facts",
                         "stock.r03_sector_rotation_board_day_facts",
@@ -6031,16 +6051,15 @@ def _resolve_r03_upstream_cascade_plan(
                     """SELECT id, t0_session
                        FROM stock.r03_sector_rotation_episodes
                        WHERE parent_episode_id = ANY(%s)
-                         AND t0_session >= %s
-                         AND t0_session <= %s""",
-                    (sorted(ep_frontier), preserve_cutoff, cutoff),
+                         AND t0_session >= %s""",
+                    (sorted(ep_frontier), preserve_cutoff),
                 )
             else:
                 cursor.execute(
                     """SELECT id, t0_session
                        FROM stock.r03_sector_rotation_episodes
-                       WHERE parent_episode_id = ANY(%s) AND t0_session <= %s""",
-                    (sorted(ep_frontier), cutoff),
+                       WHERE parent_episode_id = ANY(%s)""",
+                    (sorted(ep_frontier),),
                 )
             new_children = set()
             for ch_id, ch_t0 in cursor.fetchall():
@@ -6062,8 +6081,8 @@ def _resolve_r03_upstream_cascade_plan(
             cursor.execute(
                 """SELECT DISTINCT trade_date
                    FROM stock.r03_sector_rotation_board_day_facts
-                   WHERE episode_id = %s AND trade_date >= %s AND trade_date <= %s""",
-                (ep_i, min_ep_d, cutoff),
+                   WHERE episode_id = %s AND trade_date >= %s""",
+                (ep_i, min_ep_d),
             )
             for (td,) in cursor.fetchall():
                 if preserve_cutoff is None or td >= preserve_cutoff:
@@ -6108,8 +6127,8 @@ def _resolve_r03_upstream_cascade_plan(
                FROM stock.r03_sector_rotation_day_states s
                JOIN unnest(%s::bigint[], %s::date[]) AS ep(eid, min_d)
                  ON s.episode_id = ep.eid
-               WHERE s.trade_date >= ep.min_d AND s.trade_date <= %s""",
-            (ep_ids, ep_dates, cutoff),
+               WHERE s.trade_date >= ep.min_d""",
+            (ep_ids, ep_dates),
         )
         cnt_ds = int(cursor.fetchone()[0])
         if cnt_ds:
@@ -6125,9 +6144,9 @@ def _resolve_r03_upstream_cascade_plan(
                      LEFT JOIN unnest(%s::bigint[], %s::date[]) AS ep(eid, min_d)
                        ON s.episode_id = ep.eid
                      WHERE s.episode_id = bm.episode_id
-                       AND (ep.eid IS NULL OR s.trade_date < ep.min_d OR s.trade_date > %s)
+                       AND (ep.eid IS NULL OR s.trade_date < ep.min_d)
                  )""",
-            (ep_ids, preserve_cutoff, preserve_cutoff, ep_ids, ep_dates, cutoff),
+            (ep_ids, preserve_cutoff, preserve_cutoff, ep_ids, ep_dates),
         )
         cnt_bm = int(cursor.fetchone()[0])
         if cnt_bm:
@@ -6142,9 +6161,9 @@ def _resolve_r03_upstream_cascade_plan(
                      LEFT JOIN unnest(%s::bigint[], %s::date[]) AS ep(eid, min_d)
                        ON s.episode_id = ep.eid
                      WHERE s.episode_id = e.id
-                       AND (ep.eid IS NULL OR s.trade_date < ep.min_d OR s.trade_date > %s)
+                       AND (ep.eid IS NULL OR s.trade_date < ep.min_d)
                  )""",
-            (ep_ids, preserve_cutoff, preserve_cutoff, ep_ids, ep_dates, cutoff),
+            (ep_ids, preserve_cutoff, preserve_cutoff, ep_ids, ep_dates),
         )
         cnt_ep = int(cursor.fetchone()[0])
         if cnt_ep:
@@ -6306,10 +6325,9 @@ def apply_r03_upstream_cascade_invalidation(
                USING unnest(%s::bigint[], %s::date[]) AS ep(eid, min_d)
                WHERE s.episode_id=ep.eid
                  AND s.trade_date>=ep.min_d
-                 AND s.trade_date<=%s
                  AND (%s::date IS NULL OR s.trade_date>=%s)
                RETURNING s.trade_date""",
-            (ep_ids, ep_dates, cutoff, preserve_cutoff, preserve_cutoff),
+            (ep_ids, ep_dates, preserve_cutoff, preserve_cutoff),
         )
         for row in cursor.fetchall():
             r03_cascade_counts["stock.r03_sector_rotation_day_states"] = (
@@ -6454,7 +6472,7 @@ def apply_r03_upstream_cascade_invalidation(
         )
         for inv_jid, inv_tbl, inv_ts in cursor.fetchall():
             invalidated_rows.append((inv_jid, inv_tbl))
-            if type(inv_ts) is date and inv_ts <= cutoff:
+            if type(inv_ts) is date:
                 r03_sessions_by_table.setdefault(str(inv_tbl), set()).add(inv_ts)
 
     if market_sessions:
@@ -6475,7 +6493,7 @@ def apply_r03_upstream_cascade_invalidation(
         )
         for inv_jid, inv_tbl, inv_ts in cursor.fetchall():
             invalidated_rows.append((inv_jid, inv_tbl))
-            if type(inv_ts) is date and inv_ts <= cutoff:
+            if type(inv_ts) is date:
                 r03_sessions_by_table.setdefault(str(inv_tbl), set()).add(inv_ts)
 
     from stock_a.storage.postgres import completeness_ledger
