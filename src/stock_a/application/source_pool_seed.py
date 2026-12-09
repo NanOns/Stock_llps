@@ -1165,24 +1165,23 @@ def compute_source_pool_seed(
             for sym, rs in bulk_resp["rows_by_symbol"].items()
         }
         del bulk_resp
-    with ExitStack() as stack:
-        using_shared_pool = shared_compute_pool is not None and worker_count > 1
-        pool = (
-            shared_compute_pool
-            if using_shared_pool
-            else (
-                stack.enter_context(
-                    ProcessPoolExecutor(
-                        max_workers=worker_count,
-                        mp_context=multiprocessing.get_context("spawn"),
-                        initializer=_seed_preview_init,
-                        initargs=(context,),
-                    )
-                )
-                if worker_count > 1
-                else None
+    using_shared_pool = shared_compute_pool is not None and worker_count > 1
+    pool = (
+        shared_compute_pool
+        if using_shared_pool
+        else (
+            ProcessPoolExecutor(
+                max_workers=worker_count,
+                mp_context=multiprocessing.get_context("spawn"),
+                initializer=_seed_preview_init,
+                initargs=(context,),
             )
+            if worker_count > 1
+            else None
         )
+    )
+    pool_faulted = False
+    try:
         page_limit = 500 if bulk_histories is not None else 100
         while True:
             target_page = read_baostock_price_page(
@@ -1270,22 +1269,74 @@ def compute_source_pool_seed(
                 for symbol in page_symbols
             ]
             if pool is not None and using_shared_pool:
+                from stock_a.application.pg_price_profiles import (
+                    DEFAULT_COMPUTE_WORKER_TIMEOUT_SECONDS as _SEED_WORKER_TIMEOUT,
+                    await_compute_future as _await_seed_future,
+                )
+
                 chunk_len = max(1, (len(candidates) + worker_count - 1) // worker_count)
                 chunks = [
                     (candidates[i : i + chunk_len], context)
                     for i in range(0, len(candidates), chunk_len)
                 ]
-                previews = [
-                    item
-                    for part in pool.map(_seed_preview_batch_worker, chunks)
-                    for item in part
+                seed_futs = [
+                    pool.submit(_seed_preview_batch_worker, ch) for ch in chunks
                 ]
+                previews = []
+                try:
+                    for sf in seed_futs:
+                        part = _await_seed_future(
+                            sf,
+                            timeout_seconds=_SEED_WORKER_TIMEOUT,
+                            timeout_error_factory=lambda err: ResearchEntryError(
+                                "SEED_COMPUTE_WORKER_TIMEOUT",
+                                f"Seed工作进程在{_SEED_WORKER_TIMEOUT:.1f}s内无响应（target={target_session.isoformat()}）",
+                            ),
+                            broken_error_factory=lambda err: ResearchEntryError(
+                                "SEED_COMPUTE_WORKER_BROKEN",
+                                f"Seed工作进程异常退出（target={target_session.isoformat()}）：{err}",
+                            ),
+                        )
+                        previews.extend(part)
+                except Exception:
+                    for sf in seed_futs:
+                        sf.cancel()
+                    raise
             elif pool is not None:
-                previews = pool.map(
-                    _seed_preview_worker,
-                    candidates,
-                    chunksize=25 if len(candidates) >= 200 else 5,
+                from stock_a.application.pg_price_profiles import (
+                    DEFAULT_COMPUTE_WORKER_TIMEOUT_SECONDS as _SEED_WORKER_TIMEOUT,
+                    await_compute_future as _await_seed_future,
                 )
+
+                chunk_len = max(1, (len(candidates) + worker_count - 1) // worker_count)
+                chunks = [
+                    candidates[i : i + chunk_len]
+                    for i in range(0, len(candidates), chunk_len)
+                ]
+                seed_futs = [
+                    pool.submit(_seed_preview_batch_worker, (ch, context))
+                    for ch in chunks
+                ]
+                previews = []
+                try:
+                    for sf in seed_futs:
+                        part = _await_seed_future(
+                            sf,
+                            timeout_seconds=_SEED_WORKER_TIMEOUT,
+                            timeout_error_factory=lambda err: ResearchEntryError(
+                                "SEED_COMPUTE_WORKER_TIMEOUT",
+                                f"Seed工作进程在{_SEED_WORKER_TIMEOUT:.1f}s内无响应（target={target_session.isoformat()}）",
+                            ),
+                            broken_error_factory=lambda err: ResearchEntryError(
+                                "SEED_COMPUTE_WORKER_BROKEN",
+                                f"Seed工作进程异常退出（target={target_session.isoformat()}）：{err}",
+                            ),
+                        )
+                        previews.extend(part)
+                except Exception:
+                    for sf in seed_futs:
+                        sf.cancel()
+                    raise
             else:
                 previews = (
                     _seed_preview(candidate, context) for candidate in candidates
@@ -1458,6 +1509,23 @@ def compute_source_pool_seed(
             offset = target_page["next_offset"]
             if offset is None:
                 break
+    except Exception:
+        pool_faulted = True
+        if pool is not None:
+            from stock_a.application.pg_price_profiles import (
+                shutdown_process_pool_safely as _shutdown_seed_pool,
+            )
+
+            _shutdown_seed_pool(pool, force_terminate=True)
+            pool = None
+        raise
+    finally:
+        if pool is not None and not using_shared_pool:
+            from stock_a.application.pg_price_profiles import (
+                shutdown_process_pool_safely as _shutdown_seed_pool,
+            )
+
+            _shutdown_seed_pool(pool, force_terminate=pool_faulted)
     if bulk_histories is not None:
         bulk_histories.clear()
         bulk_histories = None

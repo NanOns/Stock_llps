@@ -3022,8 +3022,26 @@ def discover_source_d1_structures(
                     )
                 )
                 # 有界背压：按提交页顺序及时消费并释放，避免全池页堆积撑爆 IPC 与内存。
+                from stock_a.application.pg_price_profiles import (
+                    DEFAULT_COMPUTE_WORKER_TIMEOUT_SECONDS as _D1_WORKER_TIMEOUT,
+                    await_compute_future as _await_d1_future,
+                )
+
                 while len(compute_futures) >= d1_compute_workers:
-                    _consume_computed_page(compute_futures.popleft().result())
+                    _consume_computed_page(
+                        _await_d1_future(
+                            compute_futures.popleft(),
+                            timeout_seconds=_D1_WORKER_TIMEOUT,
+                            timeout_error_factory=lambda err: PgResearchBindingError(
+                                "D1_COMPUTE_WORKER_TIMEOUT",
+                                f"D1工作进程在{_D1_WORKER_TIMEOUT:.1f}s内无响应（target={target_session.isoformat()}）",
+                            ),
+                            broken_error_factory=lambda err: PgResearchBindingError(
+                                "D1_COMPUTE_WORKER_BROKEN",
+                                f"D1工作进程异常退出（target={target_session.isoformat()}）：{err}",
+                            ),
+                        )
+                    )
             elif candidates:
                 _consume_computed_page(
                     _compute_d1_candidates_batch(candidates, local_worker_ctx)
@@ -3048,11 +3066,45 @@ def discover_source_d1_structures(
                 )
             source_offset = page["next_offset"]
 
-        while compute_futures:
-            _consume_computed_page(compute_futures.popleft().result())
+        if compute_futures:
+            from stock_a.application.pg_price_profiles import (
+                DEFAULT_COMPUTE_WORKER_TIMEOUT_SECONDS as _D1_WORKER_TIMEOUT,
+                await_compute_future as _await_d1_future,
+            )
+
+            while compute_futures:
+                _consume_computed_page(
+                    _await_d1_future(
+                        compute_futures.popleft(),
+                        timeout_seconds=_D1_WORKER_TIMEOUT,
+                        timeout_error_factory=lambda err: PgResearchBindingError(
+                            "D1_COMPUTE_WORKER_TIMEOUT",
+                            f"D1工作进程在{_D1_WORKER_TIMEOUT:.1f}s内无响应（target={target_session.isoformat()}）",
+                        ),
+                        broken_error_factory=lambda err: PgResearchBindingError(
+                            "D1_COMPUTE_WORKER_BROKEN",
+                            f"D1工作进程异常退出（target={target_session.isoformat()}）：{err}",
+                        ),
+                    )
+                )
+    except Exception:
+        for _pending_fut in compute_futures:
+            _pending_fut.cancel()
+        if compute_pool is not None:
+            from stock_a.application.pg_price_profiles import (
+                shutdown_process_pool_safely as _shutdown_d1_pool,
+            )
+
+            _shutdown_d1_pool(compute_pool, force_terminate=True)
+            compute_pool = None
+        raise
     finally:
         if compute_pool is not None and owns_compute_pool:
-            compute_pool.shutdown(wait=True, cancel_futures=True)
+            from stock_a.application.pg_price_profiles import (
+                shutdown_process_pool_safely as _shutdown_d1_pool,
+            )
+
+            _shutdown_d1_pool(compute_pool, force_terminate=False)
 
     if (
         source_context is None

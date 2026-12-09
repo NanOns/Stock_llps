@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from datetime import date, datetime
 from decimal import Decimal
 from fractions import Fraction
 import os
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from stock_a.canonical.adjustment_periods import PERIOD_AGGREGATION_VERSION
 from stock_a.application.pg_research import (
@@ -851,6 +852,60 @@ def _read_baostock_profile_page(
     }
 
 
+DEFAULT_COMPUTE_WORKER_TIMEOUT_SECONDS = 300.0
+
+
+def shutdown_process_pool_safely(
+    pool: Any,
+    *,
+    force_terminate: bool = False,
+    terminate_grace_seconds: float = 2.0,
+) -> None:
+    """安全回收进程池：正常完成时优雅等待，异常或无响应时取消并强收卡死子进程。"""
+    if pool is None:
+        return
+    if not force_terminate:
+        pool.shutdown(wait=True, cancel_futures=True)
+        return
+    raw_processes = getattr(pool, "_processes", None)
+    processes = list(raw_processes.values()) if isinstance(raw_processes, dict) else []
+    try:
+        pool.shutdown(wait=False, cancel_futures=True)
+    except Exception:  # noqa: BLE001 - 异常回收阶段优先确保子进程终止。
+        pass
+    for proc in processes:
+        try:
+            if proc is not None and proc.is_alive():
+                proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+    for proc in processes:
+        try:
+            if proc is not None and proc.is_alive():
+                proc.join(timeout=terminate_grace_seconds)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=1.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def await_compute_future(
+    future: Any,
+    *,
+    timeout_seconds: float,
+    timeout_error_factory: Callable[[TimeoutError], Exception],
+    broken_error_factory: Callable[[Exception], Exception],
+) -> Any:
+    """带有限超时等待工作进程 Future，超时或进程池崩溃时显式抛业务异常。"""
+    try:
+        return future.result(timeout=timeout_seconds)
+    except TimeoutError as error:
+        raise timeout_error_factory(error) from error
+    except BrokenProcessPool as error:
+        raise broken_error_factory(error) from error
+
+
 def run_source_symbol_price_profile(
     config: Mapping[str, Any],
     *,
@@ -865,6 +920,7 @@ def run_source_symbol_price_profile(
     cross_section_universe_capture_id: int | None = None,
     compute_pool: ProcessPoolExecutor | None = None,
     prefetched_histories: Mapping[str, Sequence[dict[str, Any]]] | None = None,
+    worker_timeout_seconds: float = DEFAULT_COMPUTE_WORKER_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """按精确Raw包和捕获读取价格，复用Core43/Profile11并保存typed画像。"""
     if scope != SOURCE_SYMBOL_PROFILE_SCOPE:
@@ -1088,32 +1144,60 @@ def run_source_symbol_price_profile(
 
             # 有界背压流式提交：限制同时在途页数，避免 53 页全量堆积撑爆主进程 IPC 与内存。
             max_in_flight = max(4, compute_workers * 2)
+            timeout_s = max(0.05, float(worker_timeout_seconds))
+
+            def _await_profile_page(fut: Any) -> tuple[list[dict[str, Any]], int]:
+                return await_compute_future(
+                    fut,
+                    timeout_seconds=timeout_s,
+                    timeout_error_factory=lambda err: PgPriceProfileError(
+                        "PROFILE_COMPUTE_WORKER_TIMEOUT",
+                        f"Core/Profile工作进程在{timeout_s:.1f}s内无响应（target={target_session.isoformat()}）",
+                    ),
+                    broken_error_factory=lambda err: PgPriceProfileError(
+                        "PROFILE_COMPUTE_WORKER_BROKEN",
+                        f"Core/Profile工作进程异常退出（target={target_session.isoformat()}）：{err}",
+                    ),
+                )
+
             if compute_pool is not None:
                 in_flight: deque[Any] = deque()
-                for page in _iter_profile_pages():
-                    in_flight.append(
-                        compute_pool.submit(
-                            _profile_page_worker_compute_with_day,
-                            (
-                                page,
-                                target_session,
-                                sessions_tuple,
-                                _slice_cross_section_bundle(cross_section_bundle, page),
-                                source_capture_id,
-                                source_context,
-                            ),
+                try:
+                    for page in _iter_profile_pages():
+                        in_flight.append(
+                            compute_pool.submit(
+                                _profile_page_worker_compute_with_day,
+                                (
+                                    page,
+                                    target_session,
+                                    sessions_tuple,
+                                    _slice_cross_section_bundle(
+                                        cross_section_bundle, page
+                                    ),
+                                    source_capture_id,
+                                    source_context,
+                                ),
+                            )
                         )
-                    )
-                    while len(in_flight) >= max_in_flight:
-                        page_records, page_failures = in_flight.popleft().result()
+                        while len(in_flight) >= max_in_flight:
+                            page_records, page_failures = _await_profile_page(
+                                in_flight.popleft()
+                            )
+                            consumer_failures += page_failures
+                            records.extend(page_records)
+                    while in_flight:
+                        page_records, page_failures = _await_profile_page(
+                            in_flight.popleft()
+                        )
                         consumer_failures += page_failures
                         records.extend(page_records)
-                while in_flight:
-                    page_records, page_failures = in_flight.popleft().result()
-                    consumer_failures += page_failures
-                    records.extend(page_records)
+                except Exception:
+                    for pending in in_flight:
+                        pending.cancel()
+                    shutdown_process_pool_safely(compute_pool, force_terminate=True)
+                    raise
             else:
-                with ProcessPoolExecutor(
+                local_pool = ProcessPoolExecutor(
                     max_workers=compute_workers,
                     initializer=_profile_page_worker_init,
                     initargs=(
@@ -1124,20 +1208,35 @@ def run_source_symbol_price_profile(
                         source_capture_id,
                         source_context,
                     ),
-                ) as local_pool:
-                    in_flight = deque()
+                )
+                local_pool_faulted = False
+                in_flight = deque()
+                try:
                     for page in _iter_profile_pages():
                         in_flight.append(
                             local_pool.submit(_profile_page_worker_compute, page)
                         )
                         while len(in_flight) >= max_in_flight:
-                            page_records, page_failures = in_flight.popleft().result()
+                            page_records, page_failures = _await_profile_page(
+                                in_flight.popleft()
+                            )
                             consumer_failures += page_failures
                             records.extend(page_records)
                     while in_flight:
-                        page_records, page_failures = in_flight.popleft().result()
+                        page_records, page_failures = _await_profile_page(
+                            in_flight.popleft()
+                        )
                         consumer_failures += page_failures
                         records.extend(page_records)
+                except Exception:
+                    local_pool_faulted = True
+                    for pending in in_flight:
+                        pending.cancel()
+                    raise
+                finally:
+                    shutdown_process_pool_safely(
+                        local_pool, force_terminate=local_pool_faulted
+                    )
         if (
             len(records) != raw_total
             or len({item["source_symbol"] for item in records}) != raw_total

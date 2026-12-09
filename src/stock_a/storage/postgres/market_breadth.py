@@ -443,7 +443,16 @@ def _change_row(
         and (type(target_capture) is not int or target_capture <= 0)
         or (
             status == "COMPARABLE"
-            and (reason is not None or before_capture != target_capture)
+            and (
+                reason is not None
+                or value.get("before_price_coordinate") != "FORWARD_ADJUSTED"
+                or value.get("target_price_coordinate") != "FORWARD_ADJUSTED"
+                or value.get("before_calendar_id") != value.get("target_calendar_id")
+                or value.get("before_calendar_revision")
+                != value.get("target_calendar_revision")
+                or value.get("before_contract_version")
+                != value.get("target_contract_version")
+            )
         )
         or (status != "COMPARABLE" and (not isinstance(reason, str) or not reason))
     ):
@@ -794,8 +803,7 @@ def read_market_breadth_change(
         delta_num = int(change["breadth_delta_numerator"])
         delta_den = int(change["breadth_delta_denominator"])
         if (
-            change["before_source_capture_id"] != source_capture_id
-            or change["before_calendar_id"] != change["target_calendar_id"]
+            change["before_calendar_id"] != change["target_calendar_id"]
             or change["before_calendar_revision"] != calendar_revision
             or change["before_contract_version"] != contract_version
             or change["before_price_coordinate"] != "FORWARD_ADJUSTED"

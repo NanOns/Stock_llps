@@ -16707,6 +16707,7 @@ def _execute_shared_production_chain_impl(
             for item in plan.get("stage_units", ())
         )
     ]
+    pending_profile_days_set = set(pending_profile_days)
     shared_profile_pool = None
     prefetched_profile_histories: dict[str, list[dict[str, Any]]] | None = None
     if len(pending_profile_days) >= 2:
@@ -16813,6 +16814,7 @@ def _execute_shared_production_chain_impl(
                 initializer=_profile_contract_worker_init,
                 initargs=(profile_contract,),
             )
+    shared_profile_pool_faulted = False
     try:
         for day_text in sorted(profile_days):
             day = date.fromisoformat(day_text)
@@ -16880,13 +16882,80 @@ def _execute_shared_production_chain_impl(
                     upstream_module="CORE_PROFILE",
                     profile_revision_filter=profile.get("profile_revision"),
                 )
+    except Exception:
+        shared_profile_pool_faulted = True
+        raise
     finally:
         if shared_profile_pool is not None:
-            shared_profile_pool.shutdown(wait=True, cancel_futures=True)
+            from stock_a.application.pg_price_profiles import (
+                shutdown_process_pool_safely as _shutdown_prof_pool,
+            )
+
+            _shutdown_prof_pool(
+                shared_profile_pool, force_terminate=shared_profile_pool_faulted
+            )
+            shared_profile_pool = None
         if prefetched_profile_histories is not None:
             prefetched_profile_histories.clear()
             prefetched_profile_histories = None
         gc.collect()
+
+    def _resolve_unique_complete_profile_snapshot(
+        day: date,
+        *,
+        fallback_window: int | None = None,
+        catalog: Mapping[str, Any] | None = None,
+        error_code: str = "SECTOR_PROFILE_REVISION_AMBIGUOUS",
+        error_message: str | None = None,
+    ) -> tuple[list[Mapping[str, Any]], int]:
+        from stock_a.application.pg_price_profiles import (
+            source_symbol_price_profile_snapshots,
+        )
+
+        day_text = day.isoformat()
+        snap_catalog = (
+            catalog
+            if isinstance(catalog, Mapping)
+            else source_symbol_price_profile_snapshots(config, max_target_session=day)
+        )
+        is_recomputed = (
+            day_text in pending_profile_days_set
+            or day_text in profile_revision_by_session
+            or plan.get("operation") == "RECOMPUTE"
+        )
+        expected_window = fallback_window if is_recomputed else None
+        candidates = [
+            item
+            for item in snap_catalog.get("snapshots", ())
+            if item.get("target_session") == day_text
+            and item.get("price_coordinate") == "FORWARD_ADJUSTED"
+            and item.get("complete") is True
+            and (
+                expected_window is None
+                or item.get("history_session_count") == expected_window
+            )
+        ]
+        candidate_scopes = {
+            (
+                item.get("history_session_count"),
+                item.get("history_calendar_id"),
+                item.get("history_calendar_revision"),
+                item.get("price_coordinate"),
+            )
+            for item in candidates
+        }
+        if (
+            not candidates
+            or len(candidate_scopes) != 1
+            or any(item.get("complete") is not True for item in candidates)
+        ):
+            raise DataJobError(
+                error_code,
+                error_message or f"{day_text}没有唯一完整的Core/Profile与窗口。",
+                status=409,
+            )
+        resolved_window = int(next(iter(candidate_scopes))[0])
+        return candidates, resolved_window
 
     # Core/Profile 重算会按实际后继窗口失效正式市场宽度。市场宽度首次生产
     # 在前面的 MARKET_BREADTH 段；在同一任务内完成画像后，重产本请求选择的
@@ -17078,14 +17147,13 @@ def _execute_shared_production_chain_impl(
                     shared_mp_profile_catalog = source_symbol_price_profile_snapshots(
                         config, max_target_session=max(target_days)
                     )
-                profile_catalog = shared_mp_profile_catalog
-                day_profile_all = [
-                    item
-                    for item in profile_catalog.get("snapshots", ())
-                    if item.get("target_session") == day.isoformat()
-                    and item.get("history_session_count") == expected_profile_window
-                    and item.get("complete") is True
-                ]
+                day_profile_all, _ = _resolve_unique_complete_profile_snapshot(
+                    day,
+                    fallback_window=expected_profile_window,
+                    catalog=shared_mp_profile_catalog,
+                    error_code="MARKET_PARTICIPATION_PROFILE_SCOPE_AMBIGUOUS",
+                    error_message="成交参与没有唯一绑定同日、同捕获、同窗口的完整Core/Profile。",
+                )
                 if len(day_profile_all) > 1 and source_capture_id is not None:
                     matched_same_cap = [
                         item
@@ -17385,6 +17453,7 @@ def _execute_shared_production_chain_impl(
                 mp_context=_mp.get_context("spawn"),
             )
         prev_day_launch_page: dict[str, Any] | None = None
+        _d0_d1_pool_faulted = False
         for day_text in sorted(d0_days | d1_days):
             day = date.fromisoformat(day_text)
             include_d0 = day_text in d0_days
@@ -17395,26 +17464,45 @@ def _execute_shared_production_chain_impl(
                 if isinstance(ep_by_day_d0, Mapping) and day_text in ep_by_day_d0
                 else source_capture_id
             )
-            if day_source_capture_id is None and include_d0:
-                day_profile_window = d0_history_windows.get(
+            day_profile_fallback_window = int(
+                d0_history_windows.get(
                     day_text,
                     profile_windows.get(
                         day_text, plan.get("profile_history_session_count") or 1
                     ),
                 )
-                profile_snapshots = source_symbol_price_profile_snapshots(
-                    config, max_target_session=day
-                )
-                exact_profiles = [
-                    item
-                    for item in profile_snapshots.get("snapshots", ())
-                    if item.get("target_session") == day_text
-                    and item.get("history_session_count") == day_profile_window
-                    and item.get("complete") is True
-                    and type(item.get("source_capture_id")) is int
-                ]
+            )
+            resolved_d0_profile_window = day_profile_fallback_window
+            if include_d0 and day_text not in pending_profile_days_set:
+                try:
+                    exact_profiles, resolved_d0_profile_window = (
+                        _resolve_unique_complete_profile_snapshot(
+                            day,
+                            fallback_window=day_profile_fallback_window,
+                        )
+                    )
+                except DataJobError:
+                    exact_profiles = []
+            else:
+                exact_profiles = []
+            if day_source_capture_id is None and include_d0:
+                if not exact_profiles:
+                    profile_snapshots = source_symbol_price_profile_snapshots(
+                        config, max_target_session=day
+                    )
+                    exact_profiles = [
+                        item
+                        for item in profile_snapshots.get("snapshots", ())
+                        if item.get("target_session") == day_text
+                        and item.get("history_session_count")
+                        == resolved_d0_profile_window
+                        and item.get("complete") is True
+                        and type(item.get("source_capture_id")) is int
+                    ]
                 profile_capture_ids = {
-                    item["source_capture_id"] for item in exact_profiles
+                    item["source_capture_id"]
+                    for item in exact_profiles
+                    if type(item.get("source_capture_id")) is int
                 }
                 if len(profile_capture_ids) == 1:
                     # Recover the real target-day provenance from the already
@@ -17448,14 +17536,7 @@ def _execute_shared_production_chain_impl(
             ]
             if not day_units:
                 continue
-            profile_history_count = int(
-                d0_history_windows.get(
-                    day_text,
-                    profile_windows.get(
-                        day_text, plan.get("profile_history_session_count") or 1
-                    ),
-                )
-            )
+            profile_history_count = int(resolved_d0_profile_window)
             d1_history_count = int(
                 d1_history_windows.get(
                     day_text, plan.get("d1_calculation_session_count") or 2
@@ -17758,6 +17839,20 @@ def _execute_shared_production_chain_impl(
                     error=error,
                     message_prefix="D0/D1计算、typed写入或读回未闭合",
                 )
+                if str(getattr(error, "code", "")) in {
+                    "D1_COMPUTE_WORKER_TIMEOUT",
+                    "D1_COMPUTE_WORKER_BROKEN",
+                    "SEED_COMPUTE_WORKER_TIMEOUT",
+                    "SEED_COMPUTE_WORKER_BROKEN",
+                }:
+                    _d0_d1_pool_faulted = True
+                    if _d0_d1_shared_pool is not None:
+                        from stock_a.application.pg_price_profiles import (
+                            shutdown_process_pool_safely as _shutdown_d0d1_pool,
+                        )
+
+                        _shutdown_d0d1_pool(_d0_d1_shared_pool, force_terminate=True)
+                        _d0_d1_shared_pool = None
                 incomplete_stage_errors.append(
                     (
                         str(getattr(error, "code", type(error).__name__)),
@@ -17770,7 +17865,11 @@ def _execute_shared_production_chain_impl(
                 gc.collect()
         prev_day_launch_page = None
         if _d0_d1_shared_pool is not None:
-            _d0_d1_shared_pool.shutdown(wait=True, cancel_futures=True)
+            from stock_a.application.pg_price_profiles import (
+                shutdown_process_pool_safely as _shutdown_d0d1_pool,
+            )
+
+            _shutdown_d0d1_pool(_d0_d1_shared_pool, force_terminate=_d0_d1_pool_faulted)
             _d0_d1_shared_pool = None
         if d0_d1_prefetched_rel_market_1 is not None:
             d0_d1_prefetched_rel_market_1.clear()
@@ -17987,18 +18086,11 @@ def _execute_shared_production_chain_impl(
                 continue
             begin_callback(job_id=job_id, units=[unit])
             try:
-                from stock_a.application.pg_price_profiles import (
-                    source_symbol_price_profile_snapshots,
-                )
-
                 expected_profile_window = int(
                     profile_windows.get(
                         day_text,
                         plan.get("profile_history_session_count") or 1,
                     )
-                )
-                profile_catalog = source_symbol_price_profile_snapshots(
-                    config, max_target_session=day
                 )
                 cap_by_day_ff = plan.get("endpoint_capture_ids_by_session")
                 day_ff_cap = (
@@ -18006,20 +18098,12 @@ def _execute_shared_production_chain_impl(
                     if isinstance(cap_by_day_ff, Mapping) and day_text in cap_by_day_ff
                     else source_capture_id
                 )
-                profile_snapshots = [
-                    item
-                    for item in profile_catalog.get("snapshots", ())
-                    if item.get("target_session") == day_text
-                    and item.get("history_session_count") == expected_profile_window
-                    and item.get("price_coordinate") == "FORWARD_ADJUSTED"
-                    and item.get("complete") is True
-                ]
-                if len(profile_snapshots) != 1:
-                    raise DataJobError(
-                        "FOCUS_PROFILE_REVISION_AMBIGUOUS",
-                        f"{day_text}没有唯一完整的Core/Profile事实。",
-                        status=409,
-                    )
+                _resolve_unique_complete_profile_snapshot(
+                    day,
+                    fallback_window=expected_profile_window,
+                    error_code="FOCUS_PROFILE_REVISION_AMBIGUOUS",
+                    error_message=f"{day_text}没有唯一完整的Core/Profile事实。",
+                )
                 report = run_source_formal_admission_range_from_saved(
                     config,
                     start_session=day,
@@ -18251,48 +18335,17 @@ def _execute_shared_production_chain_impl(
             else None
         )
         if expected_revision is None:
-            from stock_a.application.pg_price_profiles import (
-                source_symbol_price_profile_snapshots,
-            )
-
             expected_window = profile_windows.get(day_text)
             if expected_window is None and day_text in set(
                 plan.get("profile_output_sessions", ())
             ):
                 expected_window = plan.get("profile_history_session_count") or 1
-            profile_catalog = source_symbol_price_profile_snapshots(
-                config, max_target_session=day
+            _resolve_unique_complete_profile_snapshot(
+                day,
+                fallback_window=expected_window,
+                error_code="SECTOR_PROFILE_REVISION_AMBIGUOUS",
+                error_message=f"{day_text}(capture={ep_cap})没有唯一完整的Core/Profile与窗口。",
             )
-            profile_candidates = [
-                item
-                for item in profile_catalog.get("snapshots", ())
-                if item.get("target_session") == day_text
-                and (
-                    expected_window is None
-                    or item.get("history_session_count") == expected_window
-                )
-                and item.get("price_coordinate") == "FORWARD_ADJUSTED"
-                and item.get("complete") is True
-            ]
-            candidate_scopes = {
-                (
-                    item.get("history_session_count"),
-                    item.get("history_calendar_id"),
-                    item.get("history_calendar_revision"),
-                    item.get("price_coordinate"),
-                )
-                for item in profile_candidates
-            }
-            if (
-                not profile_candidates
-                or len(candidate_scopes) != 1
-                or any(item.get("complete") is not True for item in profile_candidates)
-            ):
-                raise DataJobError(
-                    "SECTOR_PROFILE_REVISION_AMBIGUOUS",
-                    f"{day_text}(capture={ep_cap})没有唯一完整的Core/Profile与窗口。",
-                    status=409,
-                )
             # 当前短键下capture只作溯源；多行捕获元数据可折叠为同一
             # 日期/窗口/日历Profile scope。Seed Reader按该唯一scope读回。
             expected_revision = None
@@ -19418,10 +19471,15 @@ def _execute_shared_production_chain_impl(
                     else:
                         raise
                 profile_revision = profile_revision_for_session(day, capture_id=day_cap)
-                history_count = int(
-                    profile_windows.get(
-                        day_text, plan.get("profile_history_session_count") or 1
-                    )
+                _, history_count = _resolve_unique_complete_profile_snapshot(
+                    day,
+                    fallback_window=int(
+                        profile_windows.get(
+                            day_text, plan.get("profile_history_session_count") or 1
+                        )
+                    ),
+                    error_code="SECTOR_PROFILE_REVISION_AMBIGUOUS",
+                    error_message=f"{day_text}(capture={day_cap})没有唯一完整的Core/Profile与窗口。",
                 )
                 report = persist_source_computable_rules_from_saved(
                     config,
