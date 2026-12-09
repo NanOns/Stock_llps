@@ -1186,7 +1186,7 @@ def persist_source_rps_pulse_t0_change_facts(
                 (target_session,),
             )
             deleted_stale = int(cursor.rowcount)
-            if deleted_stale and source_raw.has_applied_migration(config, 122):
+            if deleted_stale and source_raw.has_applied_migration(config, 126):
                 from .limit_research import refresh_limit_rps_changes
 
                 refresh_limit_rps_changes(cursor, session=target_session)
@@ -1477,7 +1477,7 @@ def persist_source_rps_pulse_t0_change_facts(
         )
         from .limit_research import refresh_limit_rps_changes
 
-        if source_raw.has_applied_migration(config, 122):
+        if source_raw.has_applied_migration(config, 126):
             refresh_limit_rps_changes(cursor, session=target_session)
 
     return {

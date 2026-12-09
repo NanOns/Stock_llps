@@ -4399,22 +4399,26 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     {"ok": True, **self.preview_server.state.data_jobs.capabilities()},
                 )
                 return
-            if (
-                parsed.path.startswith(
-                    (
-                        "/api/product/catalysts/",
-                        "/api/product/limit-up/",
-                        "/api/product/research-auto/",
-                        "/api/product/fundamental/",
-                    )
-                )
-                or parsed.path == "/api/product/data-jobs/valuation-coverage"
-            ):
-                if not has_applied_migration(self.preview_server.state.config, 125):
+            if parsed.path == "/api/product/data-jobs/valuation-coverage":
+                if not has_applied_migration(self.preview_server.state.config, 120):
                     raise PreviewHttpError(
                         409,
                         "EXTENSION_SCHEMA_NOT_APPLIED",
-                        "事件催化、涨停专题与共享基本面尚未部署迁移。",
+                        "共享日频估值扩展迁移（0120）尚未部署。",
+                    )
+            if parsed.path.startswith(
+                (
+                    "/api/product/catalysts/",
+                    "/api/product/limit-up/",
+                    "/api/product/research-auto/",
+                    "/api/product/fundamental/",
+                )
+            ):
+                if not has_applied_migration(self.preview_server.state.config, 127):
+                    raise PreviewHttpError(
+                        409,
+                        "EXTENSION_SCHEMA_NOT_APPLIED",
+                        "事件催化、涨停专题与共享基本面扩展迁移（0120-0127）尚未完整部署。",
                     )
             if parsed.path in {
                 "/api/product/catalysts/discoveries",
@@ -7498,7 +7502,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 }
                             )
                         board_limit_coverage = None
-                        if has_applied_migration(config, 121):
+                        if has_applied_migration(config, 127):
                             from stock_a.storage.postgres.limit_research import (
                                 read_board_limit_feedback_in_cursor,
                             )

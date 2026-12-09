@@ -786,7 +786,7 @@ def persist_downstream_projections_day(
     ):
         return _persist_downstream_projections_in_cursor(
             cursor,
-            specialty_ready=source_raw.has_applied_migration(config, 122),
+            specialty_ready=source_raw.has_applied_migration(config, 126),
             session_date=session_date,
             risk_rows=risk_rows,
             priority_rows=priority_rows,
@@ -1080,7 +1080,7 @@ def persist_d2_and_downstream_day_bundle(
         )
         proj_report = _persist_downstream_projections_in_cursor(
             cursor,
-            specialty_ready=source_raw.has_applied_migration(config, 122),
+            specialty_ready=source_raw.has_applied_migration(config, 126),
             session_date=session_date,
             risk_rows=risk_rows,
             priority_rows=priority_rows,

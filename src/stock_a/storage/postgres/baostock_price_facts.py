@@ -3038,9 +3038,23 @@ def persist_baostock_price_batch(
         }
         if source_raw.has_applied_migration(config, 120):
             persist_raw_valuations(cursor, records)
-        if (
+        limit_inval_ready = source_raw.has_applied_migration(config, 126)
+        if on_persisted_in_tx is not None:
+            if limit_inval_ready:
+                result["_limit_revised_qfq_keys"] = list(revised_keys)
+                result["_limit_revised_birth_raw_keys"] = list(revised_birth_raw_keys)
+                result["_limit_revised_activity_raw_keys"] = list(
+                    revised_activity_raw_keys
+                )
+            extra = on_persisted_in_tx(cursor, result)
+            result.pop("_limit_revised_qfq_keys", None)
+            result.pop("_limit_revised_birth_raw_keys", None)
+            result.pop("_limit_revised_activity_raw_keys", None)
+            if isinstance(extra, Mapping):
+                result["invalidation"] = dict(extra)
+        elif (
             revised_keys or revised_birth_raw_keys or revised_activity_raw_keys
-        ) and source_raw.has_applied_migration(config, 123):
+        ) and limit_inval_ready:
             from .limit_research import invalidate_limit_price_revisions
 
             invalidate_limit_price_revisions(
@@ -3049,10 +3063,6 @@ def persist_baostock_price_batch(
                 raw_changed=revised_birth_raw_keys,
                 activity_changed=revised_activity_raw_keys,
             )
-        if on_persisted_in_tx is not None:
-            extra = on_persisted_in_tx(cursor, result)
-            if isinstance(extra, Mapping):
-                result["invalidation"] = dict(extra)
     _clear_raw_price_process_caches()
     return result
 

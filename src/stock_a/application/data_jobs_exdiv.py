@@ -214,6 +214,23 @@ def run_ex_dividend_rebase_in_source_stage(
             and isinstance(plan.get("_large_invalidation_fingerprint"), str)
             else None
         )
+        # 构造涨停专题精确 QFQ 变更键（绝不以全股票×全日期笛卡尔积扩大删除）：
+        # - 严格纯比例股：事件日 ev 及 >= ev 的实际变化日（精准命中跨 ev 的事件与固定篮子，保护 < ev 同侧纯比例历史）；
+        # - 真实非纯比例股：该股实际变化的精确日期集合。
+        limit_qfq_changed_keys_set: set[tuple[str, date]] = set()
+        for sym_u, evs in convergent_pure_events.items():
+            if not evs:
+                continue
+            earliest_ev = min(evs)
+            for ev_d in evs:
+                limit_qfq_changed_keys_set.add((sym_u, ev_d))
+            for ch_d in actual_changed_by_sym.get(sym_u) or ():
+                if type(ch_d) is date and ch_d >= earliest_ev:
+                    limit_qfq_changed_keys_set.add((sym_u, ch_d))
+        for sym_u in true_non_prop_syms:
+            for ch_d in actual_changed_by_sym.get(sym_u) or aff_by_sym.get(sym_u) or ():
+                if type(ch_d) is date:
+                    limit_qfq_changed_keys_set.add((sym_u, ch_d))
         try:
             return data_job_pg.invalidate_derived_for_raw_price_changes_in_cursor(
                 cursor,
@@ -230,6 +247,7 @@ def run_ex_dividend_rebase_in_source_stage(
                 non_proportional_changed_sessions=non_pure_changed or None,
                 max_unconfirmed_invalidation_days=guard_days,
                 confirmed_invalidation_fingerprint=confirmed_fp,
+                limit_qfq_changed_keys=sorted(limit_qfq_changed_keys_set) or None,
             )
         except LargeInvalidationConfirmationRequiredError as guard_err:
             raise DataJobError(

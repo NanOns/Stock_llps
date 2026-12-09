@@ -1265,7 +1265,7 @@ def _persist_source_research_day_once(
                         "RESEARCH_DAY_TYPED_READBACK_MISMATCH",
                         "D1 typed事实事务内读回不一致，拒绝提交",
                     )
-            if not d1_matches and source_raw.has_applied_migration(config, 122):
+            if not d1_matches and source_raw.has_applied_migration(config, 126):
                 from .limit_research import refresh_limit_structure_changes
 
                 symbol_index = _D1_COLUMNS.index("source_symbol")
@@ -3314,7 +3314,7 @@ def persist_d1_active_anchors_and_observations(
     ):
         return persist_d1_active_anchors_and_observations_in_cursor(
             cursor,
-            specialty_ready=source_raw.has_applied_migration(config, 122),
+            specialty_ready=source_raw.has_applied_migration(config, 126),
             target_session=target_session,
             active_anchors=active_anchors,
             active_observations=active_observations,

@@ -214,6 +214,11 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     confirmed_invalidation_fingerprint: str | None = None,
     prior_deleted_sessions: Sequence[date] | set[date] | None = None,
     physical_retention_mode: bool = False,
+    limit_qfq_changed_keys: Sequence[tuple[str, date]] | None = None,
+    limit_raw_changed_keys: Sequence[tuple[str, date]] | None = None,
+    limit_activity_changed_keys: Sequence[tuple[str, date]] | None = None,
+    limit_identity_periods: Sequence[tuple[str, date | None]] | None = None,
+    limit_directory_sessions: Sequence[date] | None = None,
 ) -> dict[str, Any]:
     """在既有PG写事务cursor内执行Raw/QFQ价格变化后的下游派生事实与任务进度失效。
 
@@ -656,6 +661,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     d0_focus_sessions = set(profile_sessions) | set(cs_sessions)
     participation_sessions = set(profile_sessions) | set(breadth_sessions)
 
+    limit_pl_deleted_days: set[date] = set()
     if raw_changed_set and streak_min_day is not None:
         # 连板天数为跨日递推状态机：仅凭已存业务键清理 >= streak_min_day 的全部已存行（含晚于 cutoff），不读截止外行情。
         cursor.execute(
@@ -667,6 +673,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         )
         streak_rows = cursor.fetchall()
         streak_days = {row[0] for row in streak_rows if type(row[0]) is date}
+        if streak_days:
+            limit_pl_deleted_days.update(streak_days)
         _mark(
             "stock.source_limit_up_streak_day_facts",
             streak_days | raw_changed_set,
@@ -695,6 +703,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         )
         pl_rows = cursor.fetchall()
         pl_days = {row[0] for row in pl_rows if type(row[0]) is date}
+        if pl_days:
+            limit_pl_deleted_days.update(pl_days)
         _mark(
             "stock.source_price_limit_day_facts",
             pl_days | pl_target_days,
@@ -2400,6 +2410,98 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         for tbl_name in tbl_set:
             _tbl_to_mods.setdefault(tbl_name, set()).add(mod_code)
 
+    # M02/M03：在同一来源写事务内接通涨停专题依赖物理删除，并纳入统一安全熔断、跨批累计与进度失效。
+    _limit_tbl_to_mods = {
+        "stock.limit_research_coverage_day": {"LIMIT_RESEARCH_BIRTH"},
+        "stock.limit_research_coverage_board_day": {"LIMIT_RESEARCH_BIRTH"},
+        "stock.limit_tracking_day": {"LIMIT_RESEARCH_DAY"},
+        "stock.limit_event_observation": {"LIMIT_RESEARCH_DAY"},
+        "stock.limit_stock_day": {"LIMIT_RESEARCH_DAY"},
+        "stock.limit_stock_board_change": {"LIMIT_RESEARCH_DAY"},
+        "stock.limit_research_outcome": {"LIMIT_RESEARCH_OUTCOME"},
+    }
+    has_limit_work = bool(
+        limit_qfq_changed_keys
+        or limit_raw_changed_keys
+        or limit_activity_changed_keys
+        or limit_identity_periods
+        or limit_directory_sessions
+        or limit_pl_deleted_days
+    )
+    if has_limit_work:
+        cursor.execute("SELECT to_regclass('stock.limit_research_outcome') IS NOT NULL")
+        if bool(cursor.fetchone()[0]):
+            from stock_a.storage.postgres.limit_research import (
+                invalidate_limit_day_dependencies,
+                invalidate_limit_directory_session,
+                invalidate_limit_identity_revisions,
+                invalidate_limit_price_revisions,
+            )
+
+            def _absorb_limit_report(rep: Mapping[str, Any] | None) -> None:
+                if not isinstance(rep, Mapping):
+                    return
+                del_counts = rep.get("deleted_by_table") or {}
+                del_days_map = rep.get("deleted_days_by_table") or {}
+                inv_days_map = rep.get("invalidated_days_by_table") or {}
+                all_tbls = set(del_counts) | set(del_days_map) | set(inv_days_map)
+                for tbl in all_tbls:
+                    cnt = int(del_counts.get(tbl, 0) or 0)
+                    d_days = {
+                        d for d in (del_days_map.get(tbl) or ()) if type(d) is date
+                    }
+                    i_days = {
+                        d for d in (inv_days_map.get(tbl) or ()) if type(d) is date
+                    } | d_days
+                    if cnt > 0:
+                        deleted_by_table[tbl] = deleted_by_table.get(tbl, 0) + cnt
+                    if d_days:
+                        physical_deleted_days_by_table.setdefault(tbl, set()).update(
+                            d_days
+                        )
+                    if i_days:
+                        affected_by_table_sessions.setdefault(tbl, set()).update(i_days)
+                        valid_rec = {d for d in i_days if d <= cutoff}
+                        if valid_rec:
+                            recompute_sessions_by_table.setdefault(tbl, set()).update(
+                                valid_rec
+                            )
+
+            if (
+                limit_qfq_changed_keys
+                or limit_raw_changed_keys
+                or limit_activity_changed_keys
+            ):
+                _absorb_limit_report(
+                    invalidate_limit_price_revisions(
+                        cursor,
+                        changed=limit_qfq_changed_keys or (),
+                        raw_changed=limit_raw_changed_keys or (),
+                        activity_changed=limit_activity_changed_keys or (),
+                    )
+                )
+            if limit_identity_periods:
+                _absorb_limit_report(
+                    invalidate_limit_identity_revisions(
+                        cursor, periods=limit_identity_periods
+                    )
+                )
+            for dir_day in sorted(
+                {d for d in (limit_directory_sessions or ()) if type(d) is date}
+            ):
+                _absorb_limit_report(
+                    invalidate_limit_directory_session(cursor, session=dir_day)
+                )
+            for pl_day in sorted(limit_pl_deleted_days):
+                _absorb_limit_report(
+                    invalidate_limit_day_dependencies(
+                        cursor,
+                        session=pl_day,
+                        cutoff=None,
+                        relimit_symbols=symbol_list or None,
+                    )
+                )
+
     # 后置精确核验（D02）：严格基于 RETURNING 真实物理删除日（physical_deleted_days_by_table，不截断 cutoff）重验；
     # 任何非当期 cutoff 的已存历史/晚存业务日（d != cutoff）均计入累计物理删除范围；真实 DELETE 0 行绝不计入；
     # 若超限或确认指纹不匹配，抛出异常触发整笔 PG 事务（含源写入与本次删除）原子回滚。
@@ -2414,7 +2516,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 actual_deleted_hist_days.update(hist_for_tbl)
                 actual_deleted_tables.add(tbl)
                 actual_deleted_days_by_table[tbl] = hist_for_tbl
-                actual_deleted_modules.update(_tbl_to_mods.get(tbl, ()))
+                actual_deleted_modules.update(
+                    _tbl_to_mods.get(tbl, ()) or _limit_tbl_to_mods.get(tbl, ())
+                )
     if guard_active and actual_deleted_hist_days:
         _raise_if_large_invalidation_blocked(
             candidate_hist_days=actual_deleted_hist_days,

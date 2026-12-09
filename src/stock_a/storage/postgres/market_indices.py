@@ -723,31 +723,17 @@ def persist_market_index_daily_bars(
                 item["close_points"],
                 item["price_quality"],
             )
-            if has_applied_migration(config, 123) and (
+            if has_applied_migration(config, 126) and (
                 existing is None
                 or (existing[1], existing[2], existing[6], existing[11]) != endpoint
             ):
-                cursor.execute(
-                    """
-                    WITH revised AS (
-                        UPDATE stock.limit_research_outcome o
-                           SET market_return = NULL, market_excess = NULL, market_quality = 'NOT_COMPUTED',
-                               invalidated_at = CURRENT_TIMESTAMP
-                          FROM stock.limit_research_event e
-                         WHERE o.limit_event_id = e.limit_event_id
-                           AND (o.market_benchmark_symbol = %s OR %s)
-                           AND (e.t0_session = %s OR o.due_session = %s)
-                        RETURNING o.due_session
-                    )
-                    UPDATE stock.limit_tracking_day d SET needs_refresh = TRUE
-                    WHERE d.trade_date IN (SELECT due_session FROM revised)
-                    """,
-                    (
-                        item["source_symbol"],
-                        item["source_symbol"] == primary_market_symbol,
-                        item["session_date"],
-                        item["session_date"],
-                    ),
+                from .limit_research import invalidate_limit_market_benchmark
+
+                invalidate_limit_market_benchmark(
+                    cursor,
+                    symbol=item["source_symbol"],
+                    is_primary_market=(item["source_symbol"] == primary_market_symbol),
+                    session=item["session_date"],
                 )
         touched_sessions = sorted(
             {

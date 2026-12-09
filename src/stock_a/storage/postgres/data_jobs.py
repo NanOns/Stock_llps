@@ -7564,7 +7564,7 @@ def preview_derived_cleanup(
     ):
         preview = _cleanup_preview_in_cursor(
             cursor,
-            specialty_ready=source_raw.has_applied_migration(config, 123),
+            specialty_ready=source_raw.has_applied_migration(config, 126),
             module_code=module_code,
             target_sessions=sessions,
             cutoff=cutoff,
@@ -7675,7 +7675,7 @@ def clear_derived_module(
     ):
         preview = _cleanup_preview_in_cursor(
             cursor,
-            specialty_ready=source_raw.has_applied_migration(config, 123),
+            specialty_ready=source_raw.has_applied_migration(config, 126),
             module_code=module_code,
             target_sessions=sessions,
             cutoff=cutoff,
@@ -8090,7 +8090,7 @@ def clear_derived_module(
                     refresh_limit_structure_dependencies,
                 )
 
-                if source_raw.has_applied_migration(config, 122):
+                if source_raw.has_applied_migration(config, 126):
                     refresh_limit_structure_dependencies(
                         cursor, changes=removed_d1_observations, cutoff=cutoff
                     )
@@ -8245,7 +8245,7 @@ def clear_derived_module(
                         "stock.stock_risk_day_facts",
                     }:
                         radar_days.update(day for (day,) in removed_rows)
-                if radar_days and source_raw.has_applied_migration(config, 122):
+                if radar_days and source_raw.has_applied_migration(config, 126):
                     from .limit_research import refresh_limit_radar_changes
 
                     for day in sorted(radar_days):
@@ -8425,7 +8425,7 @@ def clear_derived_module(
                     invalidate_limit_day_dependencies,
                 )
 
-                if source_raw.has_applied_migration(config, 123):
+                if source_raw.has_applied_migration(config, 126):
                     invalidate_limit_day_dependencies(
                         cursor,
                         session=target_session,
@@ -8448,7 +8448,7 @@ def clear_derived_module(
                     invalidate_limit_day_dependencies,
                 )
 
-                if source_raw.has_applied_migration(config, 123):
+                if source_raw.has_applied_migration(config, 126):
                     invalidate_limit_day_dependencies(
                         cursor, session=target_session, cutoff=cutoff
                     )
@@ -8579,7 +8579,7 @@ def clear_derived_module(
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_rps_pulse_t0_change_facts"
                 ] += cursor.rowcount
-                if cursor.rowcount and source_raw.has_applied_migration(config, 122):
+                if cursor.rowcount and source_raw.has_applied_migration(config, 126):
                     from .limit_research import refresh_limit_rps_changes
 
                     refresh_limit_rps_changes(cursor, session=target_session)
@@ -17455,7 +17455,7 @@ def mark_progress_verified(
                WHERE j.job_id=%s AND j.status='RUNNING'""",
             (business_table, source_capture_id, job_id),
         )
-        if source_raw.has_applied_migration(config, 122):
+        if source_raw.has_applied_migration(config, 126):
             if business_table in {
                 "stock.r03_sector_native_day_facts",
                 "stock.r03_sector_rotation_board_day_facts",
@@ -17816,7 +17816,7 @@ def mark_progress_cleared(
                WHERE j.job_id=%s AND j.status='RUNNING'""",
             (job_id,),
         )
-        if source_raw.has_applied_migration(config, 122):
+        if source_raw.has_applied_migration(config, 126):
             if business_table in {
                 "stock.r03_sector_native_day_facts",
                 "stock.r03_sector_rotation_board_day_facts",

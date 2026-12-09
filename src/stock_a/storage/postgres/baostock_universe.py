@@ -515,6 +515,43 @@ def persist_baostock_stock_basic(
                     )
 
                     eff_cutoff = cutoff if type(cutoff) is date else ordered_days[-1]
+                    identity_columns = (0, 1, 3, 4, 5, 6, 7)
+                    early_changed_periods = []
+                    for symbol, values in expected.items():
+                        prior = existing.get(symbol)
+                        if prior is None:
+                            early_changed_periods.append((symbol, values[5]))
+                            continue
+                        differences = {
+                            index
+                            for index in identity_columns
+                            if values[index] != prior[index]
+                        }
+                        if not differences:
+                            continue
+                        if differences <= {4, 6} and prior[6] != values[6]:
+                            starts = (prior[6], values[6])
+                        elif (
+                            prior[5] != values[5]
+                            and prior[6]
+                            and values[5]
+                            and prior[6] <= values[5]
+                        ):
+                            starts = (prior[6],)
+                        else:
+                            starts = (prior[5], values[5])
+                        early_changed_periods.append(
+                            (
+                                symbol,
+                                min(
+                                    (day for day in starts if day is not None),
+                                    default=None,
+                                ),
+                            )
+                        )
+                    limit_identity_ready = bool(
+                        early_changed_periods
+                    ) and has_applied_migration(config, 126)
                     invalidation_report = invalidate_derived_for_raw_price_changes_in_cursor(
                         cursor,
                         changed_sessions=ordered_days,
@@ -524,38 +561,45 @@ def persist_baostock_stock_basic(
                         current_job_id=current_job_id,
                         max_unconfirmed_invalidation_days=effective_guard_days,
                         confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
+                        limit_identity_periods=early_changed_periods
+                        if limit_identity_ready
+                        else None,
                     )
 
-        identity_columns = (0, 1, 3, 4, 5, 6, 7)
-        changed_periods = []
-        for symbol, values in expected.items():
-            prior = existing.get(symbol)
-            if prior is None:
-                changed_periods.append((symbol, values[5]))
-                continue
-            differences = {
-                index for index in identity_columns if values[index] != prior[index]
-            }
-            if not differences:
-                continue
-            if differences <= {4, 6} and prior[6] != values[6]:
-                starts = (prior[6], values[6])
-            elif (
-                prior[5] != values[5]
-                and prior[6]
-                and values[5]
-                and prior[6] <= values[5]
-            ):
-                starts = (prior[6],)
-            else:
-                starts = (prior[5], values[5])
-            changed_periods.append(
-                (symbol, min((day for day in starts if day is not None), default=None))
-            )
-        if changed_periods and has_applied_migration(config, 123):
-            from .limit_research import invalidate_limit_identity_revisions
+        if invalidation_report is None:
+            identity_columns = (0, 1, 3, 4, 5, 6, 7)
+            changed_periods = []
+            for symbol, values in expected.items():
+                prior = existing.get(symbol)
+                if prior is None:
+                    changed_periods.append((symbol, values[5]))
+                    continue
+                differences = {
+                    index for index in identity_columns if values[index] != prior[index]
+                }
+                if not differences:
+                    continue
+                if differences <= {4, 6} and prior[6] != values[6]:
+                    starts = (prior[6], values[6])
+                elif (
+                    prior[5] != values[5]
+                    and prior[6]
+                    and values[5]
+                    and prior[6] <= values[5]
+                ):
+                    starts = (prior[6],)
+                else:
+                    starts = (prior[5], values[5])
+                changed_periods.append(
+                    (
+                        symbol,
+                        min((day for day in starts if day is not None), default=None),
+                    )
+                )
+            if changed_periods and has_applied_migration(config, 126):
+                from .limit_research import invalidate_limit_identity_revisions
 
-            invalidate_limit_identity_revisions(cursor, periods=changed_periods)
+                invalidate_limit_identity_revisions(cursor, periods=changed_periods)
 
     return {
         "status": "PERSISTED",
@@ -865,6 +909,8 @@ def persist_baostock_session_directory(
                     (session_date, session_date),
                 )
                 should_invalidate_derived = bool(cursor.fetchone()[0])
+            limit_dir_ready = has_applied_migration(config, 126)
+            limit_dir_handled = False
             if should_invalidate_derived:
                 from stock_a.storage.postgres.data_jobs_invalidation import (
                     invalidate_derived_for_raw_price_changes_in_cursor,
@@ -880,20 +926,15 @@ def persist_baostock_session_directory(
                     current_job_id=current_job_id,
                     max_unconfirmed_invalidation_days=effective_guard_days,
                     confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
+                    limit_directory_sessions=(session_date,)
+                    if limit_dir_ready
+                    else None,
                 )
+                limit_dir_handled = limit_dir_ready
+            if limit_dir_ready and not limit_dir_handled:
+                from .limit_research import invalidate_limit_directory_session
 
-        if has_applied_migration(config, 122):
-            cursor.execute(
-                "UPDATE stock.limit_research_coverage_day SET needs_refresh = TRUE WHERE trade_date = %s",
-                (session_date,),
-            )
-            cursor.execute(
-                """
-                UPDATE stock.limit_tracking_day SET needs_refresh = TRUE
-                WHERE %s BETWEEN window_start AND trade_date
-                """,
-                (session_date,),
-            )
+                invalidate_limit_directory_session(cursor, session=session_date)
 
     return {
         "status": "PERSISTED",

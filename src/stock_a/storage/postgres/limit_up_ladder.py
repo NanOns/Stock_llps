@@ -280,7 +280,7 @@ def persist_limit_up_streaks_for_session(
             if existing.get(symbol, (None,) * 7)[5:7]
             != expected.get(symbol, (None,) * 7)[5:7]
         ]
-        if changed_streaks and has_applied_migration(config, 123):
+        if changed_streaks and has_applied_migration(config, 126):
             cursor.execute(
                 """
                 SELECT 1 FROM stock.limit_research_event

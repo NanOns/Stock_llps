@@ -23,10 +23,12 @@ _ASSET_TYPES = {
     "core/format.js": "text/javascript; charset=utf-8",
     "core/labels.js": "text/javascript; charset=utf-8",
     "core/search.js": "text/javascript; charset=utf-8",
+    "core/financial-display.js": "text/javascript; charset=utf-8",
     # 公共 UI 组件
     "components/data-table.js": "text/javascript; charset=utf-8",
     "components/status-view.js": "text/javascript; charset=utf-8",
     "components/evidence.js": "text/javascript; charset=utf-8",
+    "components/catalyst-evidence.js": "text/javascript; charset=utf-8",
     "components/tabs.js": "text/javascript; charset=utf-8",
     "components/modal.js": "text/javascript; charset=utf-8",
     # 金融图表层

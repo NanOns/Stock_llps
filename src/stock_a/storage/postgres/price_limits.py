@@ -641,7 +641,7 @@ def persist_source_price_limits_for_session(
             ),
         )
         if (specialty_changed or removed_symbols) and has_applied_migration(
-            config, 123
+            config, 126
         ):
             from .limit_research import invalidate_limit_day_dependencies
 
