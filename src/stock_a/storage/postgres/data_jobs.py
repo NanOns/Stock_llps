@@ -17568,10 +17568,10 @@ def mark_progress_verified(
                            OR stage_code IN (
                                'PRICE_LIMITS',
                                'LIMIT_UP_LADDER',
-                               'FORMAL_COHORT',
                                'FORMAL_BENCHMARK_M5',
                                'LIMIT_RESEARCH_EVENTS'
                            )
+                           OR LEFT(stage_code, 14) = 'FORMAL_COHORT:'
                        )
                        THEN CASE
                            WHEN %s::date[] IS NULL

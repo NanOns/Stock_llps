@@ -73,11 +73,20 @@ _BUSINESS_ONLY_FALLBACK_ANCHOR_SQL = """(
     stage_code IN (
         'PRICE_LIMITS',
         'LIMIT_UP_LADDER',
-        'FORMAL_COHORT',
         'FORMAL_BENCHMARK_M5',
         'LIMIT_RESEARCH_EVENTS'
     )
+    OR LEFT(stage_code, 14) = 'FORMAL_COHORT:'
 )"""
+
+_ANCHORED_SOURCE_MODULES = frozenset(
+    {
+        "BAOSTOCK_PRICES",
+        "BAOSTOCK_UNIVERSE",
+        "BAOSTOCK_MARKET_INDICES",
+    }
+)
+_CLEANUP_OPERATIONS = frozenset({"CLEAR_ONLY", "CLEAR_AND_REGENERATE"})
 
 
 def _read_job_prior_deleted_sessions_in_cursor(
@@ -86,6 +95,7 @@ def _read_job_prior_deleted_sessions_in_cursor(
     current_job_id: UUID | None,
     cutoff: date,
     prior_deleted_sessions: Sequence[date] | set[date] | None = None,
+    require_source_anchor: bool = False,
 ) -> tuple[set[date], bool, bool]:
     """读取同任务已提交物理清理的去重历史业务日集合（复用既有 data_job_progress，支持跨进程重启恢复）。
 
@@ -107,16 +117,54 @@ def _read_job_prior_deleted_sessions_in_cursor(
     )
     rows = cursor.fetchall()
     if not rows:
-        # 区分「本次任务合法计划无来源（纯业务/派生补算）」与「异常丢失已有来源锚点」
+        if require_source_anchor:
+            # 来源阶段本身触发失效却缺失三类来源进度锚点，属于异常缺证，绝不静默放行
+            return prior_set, False, False
+        # 复用持久化任务请求与进度总数区分「合法无来源的纯业务/派生补算」与「异常丢失来源锚点」；
+        # 严禁以 stock.data_jobs.source_capture_id IS NOT NULL 代替计划证据（派生单元正常完成会绑定已有历史捕获）。
         cursor.execute(
-            "SELECT source_capture_id FROM stock.data_jobs WHERE job_id = %s",
+            """SELECT mode, initialization_mode, daily_mode, operation,
+                      selected_modules, planned_units
+               FROM stock.data_jobs
+               WHERE job_id = %s""",
             (current_job_id,),
         )
         job_row = cursor.fetchone()
-        if job_row is not None and job_row[0] is not None:
-            # 任务已绑定来源捕获却缺失来源进度锚点，属于异常缺证，绝不静默放行
-            return prior_set, False, False
-        if job_row is not None and job_row[0] is None:
+        cursor.execute(
+            "SELECT count(*) FROM stock.data_job_progress WHERE job_id = %s",
+            (current_job_id,),
+        )
+        actual_progress_count = int(cursor.fetchone()[0] or 0)
+        if job_row is not None:
+            (
+                job_mode,
+                init_mode,
+                daily_mode,
+                operation,
+                selected_modules,
+                planned_units,
+            ) = job_row
+            selected_set = {str(m) for m in (selected_modules or ()) if m}
+            has_selected_source = bool(selected_set & _ANCHORED_SOURCE_MODULES)
+            expected_source_anchor = (
+                str(daily_mode or "") == "SOURCE_ONLY"
+                or (
+                    str(job_mode or "") == "INITIALIZE"
+                    and str(init_mode or "") != "REUSE_RAW"
+                    and has_selected_source
+                )
+                or (
+                    str(job_mode or "") == "MANUAL_DAILY"
+                    and str(daily_mode or "") != "FULL_THREE_LAYERS"
+                    and str(operation or "") not in _CLEANUP_OPERATIONS
+                    and has_selected_source
+                )
+            )
+            if (
+                actual_progress_count < int(planned_units or 0)
+                or expected_source_anchor
+            ):
+                return prior_set, False, False
             cursor.execute(
                 f"""SELECT followup_target_sessions, status
                     FROM stock.data_job_progress
@@ -138,12 +186,7 @@ def _read_job_prior_deleted_sessions_in_cursor(
                         if type(d) is date and d != cutoff:
                             prior_set.add(d)
                 return prior_set, True, evidence_reliable
-        cursor.execute(
-            "SELECT EXISTS (SELECT 1 FROM stock.data_job_progress WHERE job_id = %s)",
-            (current_job_id,),
-        )
-        has_any_progress = bool(cursor.fetchone()[0])
-        return prior_set, False, (not has_any_progress)
+        return prior_set, False, (actual_progress_count == 0)
     evidence_reliable = True
     for persisted, row_status in rows:
         if persisted is None:
@@ -279,6 +322,7 @@ def finalize_limit_invalidation_in_cursor(
     confirmed_invalidation_fingerprint: str | None = None,
     prior_deleted_sessions: Sequence[date] | set[date] | None = None,
     reason_message: str = "上游来源或依赖事实发生业务变化，涨停专题派生结果已失效。",
+    require_source_anchor: bool = False,
 ) -> dict[str, Any]:
     """在原写事务内统一处理仅有涨停专题依赖失效的物理删除报告、熔断保护、跨批累计与旧进度失效。
 
@@ -353,6 +397,7 @@ def finalize_limit_invalidation_in_cursor(
                 current_job_id=current_job_id,
                 cutoff=cutoff,
                 prior_deleted_sessions=prior_deleted_sessions,
+                require_source_anchor=require_source_anchor,
             )
         )
 
@@ -767,6 +812,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             current_job_id=current_job_id,
             cutoff=cutoff,
             prior_deleted_sessions=prior_deleted_sessions,
+            require_source_anchor=True,
         )
     )
 

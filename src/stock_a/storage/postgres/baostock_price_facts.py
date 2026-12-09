@@ -3099,6 +3099,7 @@ def persist_baostock_price_batch(
                     ),
                     max_unconfirmed_invalidation_days=15,
                     reason_message="股票日线价格或活跃度发生业务变化，涨停专题派生结果已失效。",
+                    require_source_anchor=True,
                 )
     _clear_raw_price_process_caches()
     return result

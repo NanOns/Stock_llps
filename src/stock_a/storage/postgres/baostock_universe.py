@@ -632,6 +632,7 @@ def persist_baostock_stock_basic(
                         max_unconfirmed_invalidation_days=effective_guard_days,
                         confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
                         reason_message="证券主资料身份发生业务变化，涨停专题派生结果已失效。",
+                        require_source_anchor=True,
                     )
 
     return {
@@ -986,6 +987,7 @@ def persist_baostock_session_directory(
                         max_unconfirmed_invalidation_days=effective_guard_days,
                         confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
                         reason_message="逐日全A名录发生业务变化，涨停专题派生结果已失效。",
+                        require_source_anchor=True,
                     )
 
     return {

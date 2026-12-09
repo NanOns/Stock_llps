@@ -7108,7 +7108,11 @@ class DataJobCoordinator:
         )
         limit_scope_error = None
         if limit_candidate_days and has_applied_migration(self.config, 127):
-            from stock_a.storage.postgres.limit_research import read_limit_refresh_days
+            from stock_a.research.limit_research import OUTCOME_HORIZONS
+            from stock_a.storage.postgres.limit_research import (
+                read_limit_birth_warmup_days,
+                read_limit_refresh_days,
+            )
 
             try:
                 (
@@ -7123,10 +7127,43 @@ class DataJobCoordinator:
                     sessions=official_sessions,
                     split_outcomes=True,
                 )
+                candidate_set = set(limit_candidate_days)
+                official_index = {
+                    sess: idx for idx, sess in enumerate(official_sessions)
+                }
+                formal_required_birth_days = (
+                    {
+                        official_sessions[official_index[day] - horizon]
+                        for day in limit_candidate_days
+                        if day in official_index
+                        for horizon in OUTCOME_HORIZONS
+                        if horizon <= official_index[day]
+                    }
+                    - candidate_set
+                    - missing_births
+                )
+                if formal_required_birth_days:
+                    fillable_required_births = set(
+                        read_limit_birth_warmup_days(
+                            self.config,
+                            candidates=tuple(sorted(formal_required_birth_days)),
+                            cutoff=scope_cutoff,
+                        ).keys()
+                    )
+                    if fillable_required_births:
+                        missing_births.update(fillable_required_births)
+                        missing_outcomes.update(
+                            official_sessions[official_index[b_day] + horizon]
+                            for b_day in fillable_required_births
+                            if b_day in official_index
+                            for horizon in OUTCOME_HORIZONS
+                            if official_index[b_day] + horizon < len(official_sessions)
+                            and official_sessions[official_index[b_day] + horizon]
+                            in candidate_set
+                        )
             except Exception as error:  # noqa: BLE001
                 limit_scope_error = f"涨停专题完整性检查异常: {error}"
             else:
-                candidate_set = set(limit_candidate_days)
                 pending_in_scope = {
                     day.isoformat()
                     for day in (missing_births & candidate_set)
@@ -7321,6 +7358,9 @@ class DataJobCoordinator:
                 | set(biz_cov["internal_gap_sessions"])
             ),
             "mature_followup_sessions": sorted(mature_followup_sessions),
+            "limit_formal_output_sessions": [
+                day.isoformat() for day in limit_candidate_days
+            ],
             "limit_research_only_sessions": limit_research_only_sessions,
             "limit_outcome_only_sessions": limit_outcome_only_sessions,
             "limit_birth_only_sessions": limit_birth_only_sessions,
@@ -15172,6 +15212,7 @@ def _execute_baostock_source_stage(
                         max_unconfirmed_invalidation_days=guard_days,
                         confirmed_invalidation_fingerprint=confirmed_fp,
                         reason_message="股票日线价格或活跃度发生业务变化，涨停专题派生结果已失效。",
+                        require_source_anchor=True,
                     )
                     if isinstance(inv_res, Mapping) and isinstance(plan, dict):
                         rec_tbls = inv_res.get("recompute_sessions_by_table")
@@ -17212,6 +17253,49 @@ def _execute_shared_production_chain_impl(
                     )
                 )
     limit_candidate_day_set: set[date] = set()
+    formal_limit_output_days: set[date] = set()
+    if specialty_ready and plan.get("daily_mode") != "SOURCE_ONLY":
+        formal_limit_output_days.update(
+            date.fromisoformat(day) if isinstance(day, str) else day
+            for day in plan.get("module_output_sessions", {}).get("LIMIT_UP_LADDER", ())
+        )
+        formal_limit_output_days.update(planned_limit_day_days)
+        if isinstance(daily_scope, Mapping):
+            raw_formal_sessions = daily_scope.get("limit_formal_output_sessions")
+            if isinstance(raw_formal_sessions, Sequence) and not isinstance(
+                raw_formal_sessions, (str, bytes)
+            ):
+                for item in raw_formal_sessions:
+                    try:
+                        d_obj = (
+                            item
+                            if type(item) is date
+                            else date.fromisoformat(str(item))
+                        )
+                    except ValueError:
+                        continue
+                    if d_obj <= cutoff and d_obj in session_set_cal:
+                        formal_limit_output_days.add(d_obj)
+            else:
+                biz_cov = daily_scope.get("business_coverage")
+                anchor_raw = (
+                    biz_cov.get("anchor_start")
+                    if isinstance(biz_cov, Mapping)
+                    else None
+                )
+                target_raw = daily_scope.get("target_session")
+                if isinstance(anchor_raw, str) and isinstance(target_raw, str):
+                    try:
+                        anchor_d = date.fromisoformat(anchor_raw)
+                        target_d = min(date.fromisoformat(target_raw), cutoff)
+                    except ValueError:
+                        anchor_d = None
+                        target_d = None
+                    if anchor_d is not None and target_d is not None:
+                        formal_limit_output_days.update(
+                            s for s in calendar_sessions if anchor_d <= s <= target_d
+                        )
+        formal_limit_output_days &= session_set_cal
     limit_refresh_tracking: set[date] = set()
     limit_refresh_outcomes: set[date] = set()
     limit_failed_birth_days: set[date] = set()
@@ -17391,15 +17475,18 @@ def _execute_shared_production_chain_impl(
         refresh_tracking.update(forced_days)
         refresh_outcomes.update(forced_days)
         output_days = candidate_day_set | refresh_tracking
+        formal_active_limit_days = output_days | (
+            (planned_limit_outcome_days | refresh_outcomes) & formal_limit_output_days
+        )
         session_index = session_index_cal
         warmup_candidates = {
             pre
-            for day in output_days
+            for day in formal_active_limit_days
             if day in session_index
             for pre in calendar_sessions[
                 max(0, session_index[day] - ACTIVE_SESSION_COUNT) : session_index[day]
             ]
-        } - output_days
+        } - candidate_day_set
         warmup_days = (
             read_limit_birth_warmup_days(
                 config, candidates=tuple(sorted(warmup_candidates)), cutoff=cutoff
@@ -17593,6 +17680,9 @@ def _execute_shared_production_chain_impl(
                 if explicit_limit_recompute
                 else None,
                 split_outcomes=True,
+                outcome_candidates=tuple(
+                    sorted(planned_limit_outcome_days & session_set_cal)
+                ),
             )
             refresh_tracking.update(dependent_tracking)
             refresh_outcomes.update(dependent_outcomes)
@@ -17869,10 +17959,10 @@ def _execute_shared_production_chain_impl(
                     )
                 )
             if day in outcome_stage_days:
-                if day in day_stage_days:
+                if day in formal_limit_output_days:
                     outcome_ready_for_day = bool(saved["outcome_ready"])
                 else:
-                    # Q03：历史已登记 T0 到期补算日或单期限补算日仅要求已存在有效出生覆盖的期限全部闭合，
+                    # Q03/S02：正式输出窗外已登记真实 T0 到期补算日或 M5 单期限补算日仅要求已存在有效出生覆盖的期限全部闭合，
                     # 绝不为了凑齐正式输出窗外未计划的出生日而向前递归扩张，同时缺任何有效出生或存在脏出生时诚实判未闭合。
                     active_terms = [
                         term

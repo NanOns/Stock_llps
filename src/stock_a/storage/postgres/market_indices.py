@@ -778,6 +778,7 @@ def persist_market_index_daily_bars(
                 max_unconfirmed_invalidation_days=effective_guard_days,
                 confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
                 reason_message="参考指数日线基准发生业务变化，涨停专题期限结果已失效。",
+                require_source_anchor=True,
             )
         if changed_sessions:
             # 环境展示前态递推依赖此前指数趋势轴。先失效已经持久化的实际连续后继。
