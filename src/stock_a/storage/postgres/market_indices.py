@@ -22,6 +22,7 @@ from stock_a.research.market_indices import (
     compute_style_spreads,
     evaluate_index_day_factors,
 )
+from stock_a.storage.postgres import completeness_ledger
 from stock_a.storage.postgres.source_raw import RawSourcePgError, _transaction
 
 
@@ -633,6 +634,54 @@ def persist_market_index_daily_bars(
                 ),
             )
             inserted += 1
+        touched_sessions = sorted(
+            {
+                item["session_date"]
+                for item in normalized
+                if type(item["session_date"]) is date
+            }
+        )
+        if touched_sessions:
+            from stock_a.contracts.loader import (
+                load_market_reference_indices_contract,
+            )
+
+            idx_contract = load_market_reference_indices_contract(
+                Path(config["paths"]["configuration_root"])
+            )
+            official_codes = sorted(
+                str(item["source_symbol"]).strip().upper()
+                for item in idx_contract.get("indices", ())
+                if item.get("enabled") and item.get("source_symbol")
+            )
+            cursor.execute(
+                """SELECT session_date,
+                          count(DISTINCT source_symbol) FILTER (
+                              WHERE bar_status = 'TARGET_PRESENT'
+                                AND price_quality = 'OBSERVED'
+                                AND source_symbol = ANY(%s::text[])
+                          )
+                   FROM stock.source_market_index_daily
+                   WHERE session_date = ANY(%s::date[])
+                   GROUP BY session_date""",
+                (official_codes, touched_sessions),
+            )
+            obs_by_day = {r[0]: int(r[1] or 0) for r in cursor.fetchall()}
+            expected_idx_cnt = len(official_codes)
+            for s_day in touched_sessions:
+                actual_cnt = obs_by_day.get(s_day, 0)
+                idx_ok = actual_cnt >= expected_idx_cnt and expected_idx_cnt > 0
+                completeness_ledger.upsert_source_session_completeness_in_cursor(
+                    cursor,
+                    source_domain="BAOSTOCK_MARKET_INDICES",
+                    session_date=s_day,
+                    completeness_status="COMPLETE" if idx_ok else "INCOMPLETE",
+                    expected_entity_count=expected_idx_cnt,
+                    actual_entity_count=actual_cnt,
+                    invalidated_reason=(
+                        None if idx_ok else "MARKET_INDICES_INCOMPLETE"
+                    ),
+                )
     return {
         "status": "NO_CHANGE" if inserted == 0 else "PERSISTED",
         "source_capture_id": source_capture_id,

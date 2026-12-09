@@ -25,7 +25,7 @@ from stock_a.storage.postgres.source_raw import (
     _transaction,
 )
 
-from . import source_raw
+from . import completeness_ledger, source_raw
 from .d0_raw import MAX_SOURCE_SYMBOLS
 from .price_profiles import (
     PriceProfilePgError,
@@ -767,6 +767,60 @@ def persist_sector_source_snapshots(
             for snapshot in to_insert:
                 snapshot_ids[snapshot.source_kind] = _insert_snapshot(cursor, snapshot)
                 new_source_kinds.add(snapshot.source_kind)
+            # 同事务维护 TDX_SECTOR_MEMBERS 双侧独立快照绑定与质量核证，严禁单侧推出双侧完成
+            by_day: dict[date, dict[str, Any]] = {}
+            for snapshot in snapshots:
+                snap_day = getattr(snapshot, "effective_trade_date", None)
+                if type(snap_day) is not date:
+                    obs_ts = getattr(snapshot, "observed_at", None)
+                    snap_day = obs_ts.date() if hasattr(obs_ts, "date") else None
+                if type(snap_day) is not date:
+                    continue
+                bucket = by_day.setdefault(
+                    snap_day,
+                    {
+                        "ind_id": None,
+                        "con_id": None,
+                        "ind_st": None,
+                        "con_st": None,
+                        "members": 0,
+                    },
+                )
+                sid = snapshot_ids.get(snapshot.source_kind)
+                q_ok = (
+                    str(getattr(snapshot, "source_quality", "") or "").upper()
+                    == "COMPLETE"
+                )
+                side_st = "COMPLETE" if (sid is not None and q_ok) else "INCOMPLETE"
+                if snapshot.source_kind == "TDX_INDUSTRY":
+                    bucket["ind_id"] = sid
+                    bucket["ind_st"] = side_st
+                elif snapshot.source_kind == "TDX_CONCEPT":
+                    bucket["con_id"] = sid
+                    bucket["con_st"] = side_st
+                bucket["members"] += len(snapshot.member_rows)
+            for s_day, info in sorted(by_day.items()):
+                both_ok = (
+                    info["ind_id"] is not None
+                    and info["con_id"] is not None
+                    and info["ind_st"] == "COMPLETE"
+                    and info["con_st"] == "COMPLETE"
+                )
+                completeness_ledger.upsert_source_session_completeness_in_cursor(
+                    cursor,
+                    source_domain="TDX_SECTOR_MEMBERS",
+                    session_date=s_day,
+                    completeness_status="COMPLETE" if both_ok else "INCOMPLETE",
+                    expected_entity_count=None,
+                    actual_entity_count=int(info["members"]),
+                    industry_snapshot_id=info["ind_id"],
+                    concept_snapshot_id=info["con_id"],
+                    industry_completeness_status=info["ind_st"],
+                    concept_completeness_status=info["con_st"],
+                    invalidated_reason=(
+                        None if both_ok else "TDX_PAIR_SIDE_INCOMPLETE"
+                    ),
+                )
             if new_source_kinds and on_inserted_in_transaction is not None:
                 invalidation_result = on_inserted_in_transaction(cursor)
     except TdxSectorMembersPgError:

@@ -15,12 +15,196 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import date
+import hashlib
+import json
 from typing import Any
 from uuid import UUID
 
 
+def compute_large_invalidation_fingerprint(
+    *,
+    cutoff: date,
+    affected_sessions: Sequence[date] | set[date],
+    affected_tables: Sequence[str] | set[str],
+    changed_symbols: Sequence[str] | set[str] = (),
+) -> str:
+    """生成大范围历史物理清空确认指纹，绑定截止日、拟删历史日、受影响表与变更证券集合。"""
+    payload = {
+        "cutoff": cutoff.isoformat(),
+        "sessions": sorted(
+            {d.isoformat() for d in affected_sessions if type(d) is date}
+        ),
+        "tables": sorted({str(t).strip() for t in affected_tables if str(t).strip()}),
+        "symbols": sorted(
+            {str(s).strip().upper() for s in changed_symbols if str(s).strip()}
+        ),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return f"invfp:{digest}"
+
+
+def _read_job_prior_deleted_sessions_in_cursor(
+    cursor: Any,
+    *,
+    current_job_id: UUID | None,
+    cutoff: date,
+    prior_deleted_sessions: Sequence[date] | set[date] | None = None,
+) -> tuple[set[date], bool, bool]:
+    """读取同任务已提交物理清理的去重历史业务日集合（复用既有 data_job_progress，支持跨进程重启恢复）。
+
+    返回 (已清理历史日集合, 进度锚点行是否存在, 恢复证据是否可靠)。
+    """
+    prior_set: set[date] = {
+        d for d in (prior_deleted_sessions or ()) if type(d) is date and d < cutoff
+    }
+    if current_job_id is None:
+        return prior_set, False, True
+    cursor.execute(
+        """SELECT followup_target_sessions
+           FROM stock.data_job_progress
+           WHERE job_id = %s
+             AND stage_code = 'SOURCE_BAOSTOCK_PRICES'
+             AND business_table = 'stock.source_raw_daily'
+           FOR UPDATE""",
+        (current_job_id,),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        # 若同任务已存在其它进度行却缺失价格锚点行，恢复证据不足以精确重建已执行集合
+        cursor.execute(
+            "SELECT EXISTS (SELECT 1 FROM stock.data_job_progress WHERE job_id = %s)",
+            (current_job_id,),
+        )
+        has_any_progress = bool(cursor.fetchone()[0])
+        return prior_set, False, (not has_any_progress)
+    persisted = row[0] or ()
+    for d in persisted:
+        if type(d) is date and d < cutoff:
+            prior_set.add(d)
+    return prior_set, True, True
+
+
+def _record_job_deleted_sessions_in_cursor(
+    cursor: Any,
+    *,
+    current_job_id: UUID | None,
+    cumulative_days: set[date],
+    has_progress_anchor: bool,
+) -> None:
+    """同事务将整任务累计已提交清理的去重历史日持久化至既有 data_job_progress，供跨批/跨进程重启重建。"""
+    if current_job_id is None or not has_progress_anchor or not cumulative_days:
+        return
+    ordered = sorted(cumulative_days)
+    cursor.execute(
+        """UPDATE stock.data_job_progress
+           SET followup_target_sessions = %s::date[],
+               updated_at = clock_timestamp()
+           WHERE job_id = %s
+             AND stage_code = 'SOURCE_BAOSTOCK_PRICES'
+             AND business_table = 'stock.source_raw_daily'""",
+        (ordered, current_job_id),
+    )
+
+
+def _probe_existing_historical_derived_days_in_cursor(
+    cursor: Any,
+    *,
+    cutoff: date,
+    changed_sessions: Sequence[date],
+    market_scope_days: Sequence[date],
+    price_limit_days: Sequence[date],
+    breadth_days: Sequence[date],
+    cs_candidates: Sequence[date],
+    ex_dividend_targeted: bool,
+    effective_business_preserve: date | None,
+) -> tuple[set[date], set[str]]:
+    """物理 DELETE 前快速探测实际已存在的受影响历史业务日（< cutoff），避免无物理删除的新增缺口误触熔断。"""
+    hist_days: set[date] = set()
+    hit_tables: set[str] = set()
+
+    def _collect(tbl: str, sql_text: str, params: tuple[Any, ...]) -> None:
+        cursor.execute(sql_text, params)
+        found = {
+            r[0] for r in cursor.fetchall() if type(r[0]) is date and r[0] < cutoff
+        }
+        if found:
+            hist_days.update(found)
+            hit_tables.add(tbl)
+
+    if changed_sessions:
+        min_c = min(changed_sessions)
+        max_c = max(changed_sessions)
+        if ex_dividend_targeted:
+            if market_scope_days:
+                _collect(
+                    "stock.source_symbol_price_profiles",
+                    """SELECT DISTINCT target_session
+                       FROM stock.source_symbol_price_profiles
+                       WHERE target_session = ANY(%s::date[]) AND target_session < %s""",
+                    (list(market_scope_days), cutoff),
+                )
+        else:
+            _collect(
+                "stock.source_symbol_price_profiles",
+                """SELECT DISTINCT target_session
+                   FROM stock.source_symbol_price_profiles
+                   WHERE target_session >= %s AND target_session < %s
+                     AND history_window_start <= %s AND history_window_end >= %s""",
+                (min_c, cutoff, max_c, min_c),
+            )
+
+    if cs_candidates:
+        if ex_dividend_targeted and effective_business_preserve is not None:
+            _collect(
+                "stock.source_cross_section_day_facts",
+                """SELECT DISTINCT target_session
+                   FROM stock.source_cross_section_day_facts
+                   WHERE target_session = ANY(%s::date[])
+                     AND target_session >= %s AND target_session < %s""",
+                (list(cs_candidates), effective_business_preserve, cutoff),
+            )
+        else:
+            _collect(
+                "stock.source_cross_section_day_facts",
+                """SELECT DISTINCT target_session
+                   FROM stock.source_cross_section_day_facts
+                   WHERE target_session = ANY(%s::date[]) AND target_session < %s""",
+                (list(cs_candidates), cutoff),
+            )
+
+    if price_limit_days:
+        _collect(
+            "stock.source_price_limit_day_facts",
+            """SELECT DISTINCT target_session
+               FROM stock.source_price_limit_day_facts
+               WHERE target_session = ANY(%s::date[]) AND target_session < %s""",
+            (list(price_limit_days), cutoff),
+        )
+
+    if breadth_days:
+        _collect(
+            "stock.source_market_breadth_days",
+            """SELECT DISTINCT target_session
+               FROM stock.source_market_breadth_days
+               WHERE target_session = ANY(%s::date[]) AND target_session < %s""",
+            (list(breadth_days), cutoff),
+        )
+
+    if market_scope_days:
+        _collect(
+            "stock.r03_sector_native_day_facts",
+            """SELECT DISTINCT trade_date
+               FROM stock.r03_sector_native_day_facts
+               WHERE trade_date = ANY(%s::date[]) AND trade_date < %s""",
+            (list(market_scope_days), cutoff),
+        )
+
+    return hist_days, hit_tables
+
+
 class LargeInvalidationConfirmationRequiredError(RuntimeError):
-    """大范围历史下游清空触发安全熔断保护，需用户明确二次确认后方可继续。"""
+    """大范围历史下游清空触发安全熔断保护，需用户核对范围与确认指纹后方可继续。"""
 
     def __init__(
         self,
@@ -31,6 +215,11 @@ class LargeInvalidationConfirmationRequiredError(RuntimeError):
         last_session: date,
         sample_symbols: Sequence[str] = (),
         ex_dividend_targeted: bool = False,
+        confirmation_fingerprint: str = "",
+        affected_sessions: Sequence[date] = (),
+        affected_tables: Sequence[str] = (),
+        prior_deleted_sessions: Sequence[date] = (),
+        evidence_uncertain: bool = False,
     ) -> None:
         super().__init__(message)
         self.affected_day_count = int(affected_day_count)
@@ -38,6 +227,11 @@ class LargeInvalidationConfirmationRequiredError(RuntimeError):
         self.last_session = last_session
         self.sample_symbols = tuple(sample_symbols)
         self.ex_dividend_targeted = bool(ex_dividend_targeted)
+        self.confirmation_fingerprint = str(confirmation_fingerprint or "")
+        self.affected_sessions = tuple(sorted(set(affected_sessions)))
+        self.affected_tables = tuple(sorted(set(affected_tables)))
+        self.prior_deleted_sessions = tuple(sorted(set(prior_deleted_sessions)))
+        self.evidence_uncertain = bool(evidence_uncertain)
 
 
 def invalidate_derived_for_raw_price_changes_in_cursor(
@@ -57,6 +251,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     true_non_proportional_symbols: Sequence[str] | None = None,
     non_proportional_changed_sessions: Sequence[date] | None = None,
     max_unconfirmed_invalidation_days: int | None = None,
+    confirmed_invalidation_fingerprint: str | None = None,
+    prior_deleted_sessions: Sequence[date] | set[date] | None = None,
 ) -> dict[str, Any]:
     """在既有PG写事务cursor内执行Raw/QFQ价格变化后的下游派生事实与任务进度失效。
 
@@ -208,29 +404,6 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     price_limit_sessions = _window_forward(raw_changed_set, 1)
     streak_min_day = min(raw_changed_set) if raw_changed_set else None
     market_scope_base_days = ex_div_from_days if ex_dividend_targeted else changed_set
-    if (
-        max_unconfirmed_invalidation_days is not None
-        and max_unconfirmed_invalidation_days > 0
-    ):
-        historical_inv_days = sorted(d for d in market_scope_base_days if d < cutoff)
-        if len(historical_inv_days) >= max_unconfirmed_invalidation_days:
-            sample_syms = symbol_list[:6]
-            sym_note = (
-                f"（涉及股票 {len(symbol_list)} 只，样例：{', '.join(sample_syms)}）"
-                if sample_syms
-                else ""
-            )
-            raise LargeInvalidationConfirmationRequiredError(
-                f"安全熔断保护：本次价格变更/除权换基将触发清空并重算 {len(historical_inv_days)} 个历史交易日"
-                f"（{historical_inv_days[0].isoformat()} ～ {historical_inv_days[-1].isoformat()}）的下游派生事实"
-                f"{sym_note}，已超过单次免确认阈值（{max_unconfirmed_invalidation_days} 天）。"
-                "已中止清空并保留原有历史数据，请核实后在日更界面确认是否继续。",
-                affected_day_count=len(historical_inv_days),
-                first_session=historical_inv_days[0],
-                last_session=historical_inv_days[-1],
-                sample_symbols=sample_syms,
-                ex_dividend_targeted=ex_dividend_targeted,
-            )
     breadth_sessions: set[date] = set()
     for base in market_scope_base_days:
         breadth_sessions.add(base)
@@ -245,6 +418,106 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     changed_sorted = sorted(changed_set)
     market_scope_sorted = sorted(market_scope_base_days)
     cs_candidates = sorted(_window_forward(market_scope_base_days, 23))
+
+    # P0-B（Codex P0-2 + R4-五）：在写锁事务内读取本任务累计已清理历史日并前置探测拟物理删除的历史业务日；
+    # 阈值仅针对实际拟物理删除的已存在历史日（< cutoff），普通新增缺口（0 拟删）绝不误触发。
+    guard_active = (
+        max_unconfirmed_invalidation_days is not None
+        and max_unconfirmed_invalidation_days > 0
+    )
+    confirmed_fp = (
+        str(confirmed_invalidation_fingerprint).strip()
+        if isinstance(confirmed_invalidation_fingerprint, str)
+        and confirmed_invalidation_fingerprint.strip()
+        else None
+    )
+    prior_hist_days, has_progress_anchor, prior_evidence_reliable = (
+        _read_job_prior_deleted_sessions_in_cursor(
+            cursor,
+            current_job_id=current_job_id,
+            cutoff=cutoff,
+            prior_deleted_sessions=prior_deleted_sessions,
+        )
+    )
+
+    def _raise_if_large_invalidation_blocked(
+        *,
+        candidate_hist_days: set[date],
+        candidate_tables: set[str],
+    ) -> None:
+        if not guard_active or not candidate_hist_days:
+            return
+        cumulative_days = sorted(prior_hist_days | candidate_hist_days)
+        must_confirm = not prior_evidence_reliable or len(cumulative_days) >= int(
+            max_unconfirmed_invalidation_days or 0
+        )
+        if not must_confirm:
+            return
+        fp = compute_large_invalidation_fingerprint(
+            cutoff=cutoff,
+            affected_sessions=cumulative_days,
+            affected_tables=candidate_tables,
+            changed_symbols=symbol_list,
+        )
+        if confirmed_fp is not None and confirmed_fp == fp:
+            return
+        sample_syms = symbol_list[:6]
+        sym_note = (
+            f"（涉及股票 {len(symbol_list)} 只，样例：{', '.join(sample_syms)}）"
+            if sample_syms
+            else ""
+        )
+        prior_note = (
+            f"（其中本任务前序批次已提交清理 {len(prior_hist_days)} 天）"
+            if prior_hist_days
+            else ""
+        )
+        uncertain_note = (
+            "（跨进程重启恢复证据不足以精确重建此前已执行清理集合，须重新核准剩余范围）"
+            if not prior_evidence_reliable
+            else ""
+        )
+        mismatch_note = (
+            "（提供的确认指纹与当前事务内实际拟删除范围/对象不一致，须按最新范围重新确认）"
+            if confirmed_fp is not None and confirmed_fp != fp
+            else ""
+        )
+        raise LargeInvalidationConfirmationRequiredError(
+            f"安全熔断保护：本次价格变更/除权换基整任务累计拟物理清空 {len(cumulative_days)} 个已存在历史交易日"
+            f"（{cumulative_days[0].isoformat()} ～ {cumulative_days[-1].isoformat()}，涉及 {len(candidate_tables)} 张派生表）"
+            f"{sym_note}{prior_note}{uncertain_note}{mismatch_note}，"
+            f"已超过免确认阈值（{max_unconfirmed_invalidation_days} 天）。"
+            f"已回滚本批写入并保留原有历史数据，请核实后确认是否继续。[确认指纹: {fp}]",
+            affected_day_count=len(cumulative_days),
+            first_session=cumulative_days[0],
+            last_session=cumulative_days[-1],
+            sample_symbols=sample_syms,
+            ex_dividend_targeted=ex_dividend_targeted,
+            confirmation_fingerprint=fp,
+            affected_sessions=cumulative_days,
+            affected_tables=sorted(candidate_tables),
+            prior_deleted_sessions=sorted(prior_hist_days),
+            evidence_uncertain=not prior_evidence_reliable,
+        )
+
+    if guard_active:
+        probed_hist_days, probed_tables = (
+            _probe_existing_historical_derived_days_in_cursor(
+                cursor,
+                cutoff=cutoff,
+                changed_sessions=changed_sorted,
+                market_scope_days=market_scope_sorted,
+                price_limit_days=sorted(price_limit_sessions),
+                breadth_days=sorted(breadth_sessions),
+                cs_candidates=cs_candidates,
+                ex_dividend_targeted=ex_dividend_targeted,
+                effective_business_preserve=effective_business_preserve,
+            )
+        )
+        _raise_if_large_invalidation_blocked(
+            candidate_hist_days=probed_hist_days,
+            candidate_tables=probed_tables,
+        )
 
     deleted_by_table: dict[str, int] = {}
     affected_by_table_sessions: dict[str, set[date]] = {}
@@ -1881,7 +2154,65 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             for jid, _tbl in inv_rows:
                 r03_invalidated_job_ids.add(jid)
 
+    # 后置精确核验：基于 RETURNING 实际物理删除的全部历史业务日（< cutoff）与前序批次去重累计重验；
+    # 若超限或确认指纹不匹配，抛出异常触发整笔 PG 事务（含源写入与本次删除）原子回滚。
+    actual_deleted_hist_days: set[date] = set()
+    actual_deleted_tables: set[str] = set()
+    for tbl, days_set in recompute_sessions_by_table.items():
+        if deleted_by_table.get(tbl, 0) > 0:
+            hist_for_tbl = {d for d in days_set if type(d) is date and d < cutoff}
+            if hist_for_tbl:
+                actual_deleted_hist_days.update(hist_for_tbl)
+                actual_deleted_tables.add(tbl)
+    if guard_active and actual_deleted_hist_days:
+        _raise_if_large_invalidation_blocked(
+            candidate_hist_days=actual_deleted_hist_days,
+            candidate_tables=actual_deleted_tables,
+        )
+
+    cumulative_deleted_hist_days = prior_hist_days | actual_deleted_hist_days
+    _record_job_deleted_sessions_in_cursor(
+        cursor,
+        current_job_id=current_job_id,
+        cumulative_days=cumulative_deleted_hist_days,
+        has_progress_anchor=has_progress_anchor,
+    )
+
+    from stock_a.storage.postgres import completeness_ledger
+    from stock_a.storage.postgres.data_jobs import _MODULE_PROGRESS_TABLES
+
+    _source_mods = frozenset(
+        {
+            "BAOSTOCK_PRICES",
+            "BAOSTOCK_UNIVERSE",
+            "BAOSTOCK_MARKET_INDICES",
+            "TDX_SECTOR_MEMBERS",
+        }
+    )
+    _tbl_to_mods: dict[str, set[str]] = {}
+    for mod_code, tbl_set in _MODULE_PROGRESS_TABLES.items():
+        if mod_code in _source_mods:
+            continue
+        for tbl_name in tbl_set:
+            _tbl_to_mods.setdefault(tbl_name, set()).add(mod_code)
+
     invalidated_job_ids: set[Any] = set(r03_invalidated_job_ids)
+    _all_inval_table_days: dict[str, set[date]] = {}
+    for tbl, days_set in affected_by_table_sessions.items():
+        if days_set:
+            _all_inval_table_days.setdefault(tbl, set()).update(days_set)
+    for tbl, days_set in recompute_sessions_by_table.items():
+        if days_set:
+            _all_inval_table_days.setdefault(tbl, set()).update(days_set)
+    for tbl, days_set in _all_inval_table_days.items():
+        for mod_code in sorted(_tbl_to_mods.get(tbl, ())):
+            completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                cursor,
+                module_code=mod_code,
+                target_sessions=sorted(days_set),
+                status="STALE",
+                invalidated_reason="UPSTREAM_SOURCE_CHANGED",
+            )
     for tbl, days_set in affected_by_table_sessions.items():
         if not days_set:
             continue
@@ -1943,5 +2274,11 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             effective_frozen_evidence.isoformat()
             if effective_frozen_evidence is not None
             else None
+        ),
+        "actual_deleted_historical_sessions": sorted(
+            d.isoformat() for d in actual_deleted_hist_days
+        ),
+        "cumulative_deleted_historical_sessions": sorted(
+            d.isoformat() for d in cumulative_deleted_hist_days
         ),
     }

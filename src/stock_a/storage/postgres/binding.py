@@ -129,6 +129,7 @@ _MIGRATION_FILES = (
     "0115_source_raw_daily_qfq_universe_cover_idx.sql",
     "0116_overview_d2_and_daily_plan_watermark_indexes.sql",
     "0117_forward_path_and_qfq_universe_cover_indexes.sql",
+    "0118_completeness_ledger_tables.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -227,6 +228,7 @@ _TASK_SCOPE_MIGRATIONS = {
     "T25_QFQ_UNIVERSE_COVER_INDEX_20261209": frozenset({115}),
     "T26_OVERVIEW_D2_AND_WATERMARK_INDEXES_20261209": frozenset({116}),
     "T27_FORWARD_PATH_AND_QFQ_UNIVERSE_COVER_IDX_20261209": frozenset({117}),
+    "T28_COMPLETENESS_LEDGER_TABLES_20261209": frozenset({118}),
 }
 _BASE_TABLES = {
     "installation_identity",
@@ -535,6 +537,10 @@ _RELATIONS_BY_MIGRATION_COUNT[114] = _RELATIONS_BY_MIGRATION_COUNT[113]
 _RELATIONS_BY_MIGRATION_COUNT[115] = _RELATIONS_BY_MIGRATION_COUNT[114]
 _RELATIONS_BY_MIGRATION_COUNT[116] = _RELATIONS_BY_MIGRATION_COUNT[115]
 _RELATIONS_BY_MIGRATION_COUNT[117] = _RELATIONS_BY_MIGRATION_COUNT[116]
+_RELATIONS_BY_MIGRATION_COUNT[118] = _RELATIONS_BY_MIGRATION_COUNT[117] | {
+    "source_session_completeness",
+    "module_session_completeness",
+}
 
 
 class BindingRefused(Exception):

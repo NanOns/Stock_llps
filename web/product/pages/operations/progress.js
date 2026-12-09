@@ -931,18 +931,25 @@ export function mountJobProgressPanel(container, { mode }) {
         confirmBtn.className = "btn btn-sm btn-danger";
         confirmBtn.style.marginLeft = "12px";
         confirmBtn.textContent = "确认大范围清空并继续";
+        const fpMatch = String(errorText).match(/invfp:[0-9a-f]{16}/i);
+        const invalidationFingerprint = fpMatch ? fpMatch[0] : null;
         confirmBtn.addEventListener("click", () => {
           openConfirmModal({
             title: "⚠️ 确认继续执行大范围历史清空与重算",
-            bodyText: `${errorText}\n\n点击「确认继续」将放行本次大范围历史下游清空并继续执行日更；若怀疑存在异常，请点击「取消」先排查。`,
+            bodyText: `${errorText}\n\n点击「确认继续」将按以上确认指纹放行本次大范围历史下游清空并继续执行日更（若实际范围或对象变化将自动重新拦截）；若怀疑存在异常，请点击「取消」先排查。`,
             confirmLabel: "确认继续",
             cancelLabel: "取消（先排查）",
             danger: true,
             onConfirm: async () => {
-              await startDataJob({
+              const payload = {
                 mode: "MANUAL_DAILY",
                 confirm_large_invalidation: true,
-              });
+              };
+              if (invalidationFingerprint) {
+                payload.large_invalidation_fingerprint =
+                  invalidationFingerprint;
+              }
+              await startDataJob(payload);
               pollOnce();
             },
           });

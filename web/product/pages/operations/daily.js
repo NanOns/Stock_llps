@@ -349,7 +349,6 @@ export function mount(root) {
         onConfirm: async () => {
           await startDataJob({
             mode: "MANUAL_DAILY",
-            confirm_large_invalidation: true,
           });
           progressHandle?.refresh();
         },

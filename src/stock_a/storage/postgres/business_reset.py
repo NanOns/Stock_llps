@@ -113,6 +113,12 @@ _BASE_BUSINESS_FACT_TABLES = frozenset(
         "tdx_sector_source_snapshots",
     }
 )
+_COMPLETENESS_LEDGER_TABLES = frozenset(
+    {
+        "source_session_completeness",
+        "module_session_completeness",
+    }
+)
 _SOURCE_SWITCH_RETIRED_TABLES = frozenset(
     {
         "source_packages",
@@ -137,11 +143,11 @@ def _business_fact_tables(config: Mapping[str, Any]) -> frozenset[str]:
             "RESET_MIGRATION_VERSION_UNAVAILABLE",
             "重置前必须绑定有效的PG迁移版本；不能猜测旧或新表清单。",
         )
-    return (
-        _BASE_BUSINESS_FACT_TABLES | _SOURCE_SWITCH_RETIRED_TABLES
-        if migration_version < 55
-        else _BASE_BUSINESS_FACT_TABLES
-    )
+    if migration_version < 55:
+        return _BASE_BUSINESS_FACT_TABLES | _SOURCE_SWITCH_RETIRED_TABLES
+    if migration_version >= 118:
+        return _BASE_BUSINESS_FACT_TABLES | _COMPLETENESS_LEDGER_TABLES
+    return _BASE_BUSINESS_FACT_TABLES
 
 
 _RESET_CONTRACT = "STOCK_A_BIZ10_BUSINESS_FACT_RESET_R1"

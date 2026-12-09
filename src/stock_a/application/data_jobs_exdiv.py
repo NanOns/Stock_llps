@@ -208,11 +208,13 @@ def run_ex_dividend_rebase_in_source_stage(
 
         guard_days = (
             15
-            if (
-                isinstance(plan, Mapping)
-                and plan.get("mode") == "MANUAL_DAILY"
-                and not bool(plan.get("_confirm_large_invalidation"))
-            )
+            if (isinstance(plan, Mapping) and plan.get("mode") == "MANUAL_DAILY")
+            else None
+        )
+        confirmed_fp = (
+            plan.get("_large_invalidation_fingerprint")
+            if isinstance(plan, Mapping)
+            and isinstance(plan.get("_large_invalidation_fingerprint"), str)
             else None
         )
         try:
@@ -230,6 +232,7 @@ def run_ex_dividend_rebase_in_source_stage(
                 true_non_proportional_symbols=true_non_prop_syms or None,
                 non_proportional_changed_sessions=non_pure_changed or None,
                 max_unconfirmed_invalidation_days=guard_days,
+                confirmed_invalidation_fingerprint=confirmed_fp,
             )
         except LargeInvalidationConfirmationRequiredError as guard_err:
             raise DataJobError(
@@ -264,9 +267,19 @@ def run_ex_dividend_rebase_in_source_stage(
 
     # E05：显式分流无换基需求、完整成功、部分失败、整批失败与换基后窗口复核未通过
     if status == "NO_EX_DIVIDEND_SYMBOLS":
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
+            config, target_sessions=sessions
+        )
         return ex_div_backfill, final_px_check, resolved_target_capture, None, None
 
     if status == "PARTIAL_BACKFILLED":
+        from stock_a.storage.postgres import completeness_ledger
+
+        completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
+            config, target_sessions=sessions
+        )
         failed_map = ex_div_backfill.get("failed_symbols") or {}
         sample = "; ".join(f"{k}:{v}" for k, v in list(failed_map.items())[:5])
         return (
@@ -303,6 +316,11 @@ def run_ex_dividend_rebase_in_source_stage(
             f"除权换基后双坐标价格窗口复核未通过：{reasons or '存在覆盖不完整或捕获冲突'}。",
         )
 
+    from stock_a.storage.postgres import completeness_ledger
+
+    completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
+        config, target_sessions=sessions
+    )
     return ex_div_backfill, final_px_check, resolved_target_capture, None, None
 
 
@@ -1061,16 +1079,28 @@ def detect_pending_exdiv_sessions_for_scope(
     *,
     sessions: Sequence[date],
 ) -> tuple[list[str], list[str]]:
-    """C02：有界检测已存双坐标价格会话中尚未换基对齐的除权断口日期与股票列表（只读，不扫无关200日）。"""
+    """C02 + R3-02：优先只读完整度台账过滤已证 CLEAN 日期（零大表扫描），仅对 PENDING/REBASE_REQUIRED/未校准日执行有界检测。"""
     from stock_a.application.baostock_exdiv_rebase import (
         detect_ex_dividend_events_for_sessions,
     )
+    from stock_a.storage.postgres import completeness_ledger
 
     ordered = sorted({d for d in sessions if type(d) is date})
     if not ordered:
         return [], []
+    ledger_rows = completeness_ledger.read_source_session_completeness(
+        config, source_domain="BAOSTOCK_QFQ", sessions=ordered
+    )
+    # 仅对未校准、PENDING 或 REBASE_REQUIRED 的日期执行有界检测；已证 CLEAN 日期直接跳过零大表扫描
+    to_check = [
+        d
+        for d in ordered
+        if (d not in ledger_rows) or ledger_rows[d].get("exdiv_check_status") != "CLEAN"
+    ]
+    if not to_check:
+        return [], []
     events_by_sym = detect_ex_dividend_events_for_sessions(
-        config, target_sessions=ordered
+        config, target_sessions=to_check
     )
     if not events_by_sym:
         return [], []

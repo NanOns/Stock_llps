@@ -41,15 +41,16 @@ def detect_ex_dividend_events_for_sessions(
     if not ordered_sessions:
         return {}
 
-    max_session = max(ordered_sessions)
     with source_raw._transaction(config, write=False, statement_timeout_ms=45000) as (
         _conn,
         cursor,
         _scope,
     ):
+        # P1-C：按目标日有界查找每股紧邻有效前序 Bar（利用 source_symbol+session_date 索引），
+        # 彻底消除 <= max_session 全历史 LAG() 扫描；除权断口阈值严格遵循原合同 0.0001。
         cursor.execute(
             """
-            WITH valid_bars AS (
+            WITH target_bars AS (
                 SELECT source_symbol,
                        session_date,
                        raw_close,
@@ -58,59 +59,67 @@ def detect_ex_dividend_events_for_sessions(
                        qfq_close,
                        qfq_preclose,
                        qfq_preclose_quality,
-                       qfq_source_capture_id,
-                       LAG(raw_close) OVER (
-                           PARTITION BY source_symbol ORDER BY session_date
-                       ) AS prev_raw_close,
-                       LAG(qfq_close) OVER (
-                           PARTITION BY source_symbol ORDER BY session_date
-                       ) AS prev_qfq_close,
-                       LAG(qfq_source_capture_id) OVER (
-                           PARTITION BY source_symbol ORDER BY session_date
-                       ) AS prev_qfq_source_capture_id
+                       qfq_source_capture_id
                 FROM stock.source_raw_daily
-                WHERE session_date <= %s
+                WHERE session_date = ANY(%s::date[])
                   AND bar_status = 'TARGET_PRESENT'
                   AND qfq_bar_status = 'TARGET_PRESENT'
                   AND raw_close_quality = 'OBSERVED'
                   AND qfq_close_quality = 'OBSERVED'
                   AND raw_close > 0
                   AND qfq_close > 0
+                  AND raw_preclose_quality = 'OBSERVED'
+                  AND qfq_preclose_quality = 'OBSERVED'
+                  AND raw_preclose > 0
+                  AND qfq_preclose > 0
                   AND (
                       qfq_tradestatus_value IS NULL
                       OR qfq_tradestatus_value::text <> '0'
                   )
             )
-            SELECT source_symbol,
-                   ARRAY_AGG(DISTINCT session_date ORDER BY session_date) AS ex_div_sessions
-            FROM valid_bars
-            WHERE session_date = ANY(%s::date[])
-              AND prev_raw_close IS NOT NULL
-              AND raw_preclose_quality = 'OBSERVED'
-              AND qfq_preclose_quality = 'OBSERVED'
-              AND raw_preclose > 0
-              AND qfq_preclose > 0
-              AND (
-                  abs(qfq_preclose - prev_qfq_close)
-                      > GREATEST(0.0001, prev_qfq_close * 0.00001)
-                  OR (
-                      raw_preclose <> prev_raw_close
-                      AND qfq_source_capture_id IS DISTINCT FROM prev_qfq_source_capture_id
-                      AND prev_qfq_close = prev_raw_close
+            SELECT t.source_symbol,
+                   ARRAY_AGG(DISTINCT t.session_date ORDER BY t.session_date) AS ex_div_sessions
+            FROM target_bars t
+            CROSS JOIN LATERAL (
+                SELECT p.raw_close AS prev_raw_close,
+                       p.qfq_close AS prev_qfq_close,
+                       p.qfq_source_capture_id AS prev_qfq_source_capture_id
+                FROM stock.source_raw_daily p
+                WHERE p.source_symbol = t.source_symbol
+                  AND p.session_date < t.session_date
+                  AND p.bar_status = 'TARGET_PRESENT'
+                  AND p.qfq_bar_status = 'TARGET_PRESENT'
+                  AND p.raw_close_quality = 'OBSERVED'
+                  AND p.qfq_close_quality = 'OBSERVED'
+                  AND p.raw_close > 0
+                  AND p.qfq_close > 0
+                  AND (
+                      p.qfq_tradestatus_value IS NULL
+                      OR p.qfq_tradestatus_value::text <> '0'
                   )
-                  OR (
-                      raw_preclose = prev_raw_close
-                      AND qfq_source_capture_id IS DISTINCT FROM prev_qfq_source_capture_id
-                      AND abs(
-                          (prev_qfq_close / prev_raw_close)
-                          - (qfq_close / raw_close)
-                      ) > 0.0001
-                  )
-              )
-            GROUP BY source_symbol
-            ORDER BY source_symbol
+                ORDER BY p.session_date DESC
+                LIMIT 1
+            ) prev
+            WHERE (
+                abs(t.qfq_preclose - prev.prev_qfq_close) > 0.0001
+                OR (
+                    t.raw_preclose <> prev.prev_raw_close
+                    AND t.qfq_source_capture_id IS DISTINCT FROM prev.prev_qfq_source_capture_id
+                    AND prev.prev_qfq_close = prev.prev_raw_close
+                )
+                OR (
+                    t.raw_preclose = prev.prev_raw_close
+                    AND t.qfq_source_capture_id IS DISTINCT FROM prev.prev_qfq_source_capture_id
+                    AND abs(
+                        (prev.prev_qfq_close / prev.prev_raw_close)
+                        - (t.qfq_close / t.raw_close)
+                    ) > 0.0001
+                )
+            )
+            GROUP BY t.source_symbol
+            ORDER BY t.source_symbol
             """,
-            (max_session, ordered_sessions),
+            (ordered_sessions,),
         )
         out: dict[str, tuple[date, ...]] = {}
         for row in cursor.fetchall():

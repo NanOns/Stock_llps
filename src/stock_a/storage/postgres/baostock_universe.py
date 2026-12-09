@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 import re
 from typing import Any
 
+from stock_a.storage.postgres import completeness_ledger
 from stock_a.storage.postgres.source_raw import _transaction
 
 
@@ -300,6 +301,44 @@ def persist_baostock_stock_basic(
                 for item in normalized
             ],
         )
+        # 同事务按真实刷新业务日记录 BAOSTOCK_STOCK_BASIC（绝不为每个交易日无意义复制）；
+        # 同步核对 source_symbol_display_names 覆盖情况，缺展示名则标 INCOMPLETE。
+        basic_dates = sorted(
+            {
+                item["captured_at"].date()
+                for item in normalized
+                if hasattr(item.get("captured_at"), "date")
+            }
+        )
+        if basic_dates:
+            refresh_day = basic_dates[-1]
+            cursor.execute(
+                """SELECT count(*),
+                          count(*) FILTER (
+                              WHERE EXISTS (
+                                  SELECT 1
+                                  FROM stock.source_symbol_display_names n
+                                  WHERE n.source_symbol = b.source_symbol
+                                    AND length(trim(COALESCE(n.display_name, ''))) > 0
+                              )
+                          )
+                   FROM stock.source_baostock_stock_basic b"""
+            )
+            tot_basic, with_name = cursor.fetchone()
+            tot_basic_i = int(tot_basic or 0)
+            with_name_i = int(with_name or 0)
+            basic_ok = tot_basic_i > 0 and with_name_i == tot_basic_i
+            completeness_ledger.upsert_source_session_completeness_in_cursor(
+                cursor,
+                source_domain="BAOSTOCK_STOCK_BASIC",
+                session_date=refresh_day,
+                completeness_status="COMPLETE" if basic_ok else "INCOMPLETE",
+                expected_entity_count=tot_basic_i if tot_basic_i > 0 else None,
+                actual_entity_count=with_name_i,
+                invalidated_reason=(
+                    None if basic_ok else "STOCK_BASIC_OR_DISPLAY_NAMES_INCOMPLETE"
+                ),
+            )
 
     return {
         "status": "PERSISTED",
@@ -468,6 +507,15 @@ def persist_baostock_session_directory(
                 )
                 for item in normalized
             ],
+        )
+        completeness_ledger.upsert_source_session_completeness_in_cursor(
+            cursor,
+            source_domain="BAOSTOCK_UNIVERSE",
+            session_date=session_date,
+            completeness_status="COMPLETE" if len(normalized) > 0 else "INCOMPLETE",
+            expected_entity_count=len(normalized) if len(normalized) > 0 else None,
+            actual_entity_count=len(normalized),
+            invalidated_reason=None if len(normalized) > 0 else "UNIVERSE_EMPTY",
         )
 
     return {

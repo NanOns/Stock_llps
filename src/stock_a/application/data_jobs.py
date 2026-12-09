@@ -1100,6 +1100,7 @@ def _request_fields(body: Any) -> dict[str, Any]:
         "include_downstream",
         "force_probe",
         "confirm_large_invalidation",
+        "large_invalidation_fingerprint",
     }
     if set(body) - allowed:
         raise DataJobError("DATA_JOB_INPUT_INVALID", "任务参数包含未登记字段。")
@@ -1501,6 +1502,12 @@ def _request_fields(body: Any) -> dict[str, Any]:
         "reset_confirmed": body.get("reset_confirmed") is True,
         "reset_preview_fingerprint": body.get("reset_preview_fingerprint"),
         "confirm_large_invalidation": body.get("confirm_large_invalidation") is True,
+        "large_invalidation_fingerprint": (
+            str(body.get("large_invalidation_fingerprint")).strip()
+            if isinstance(body.get("large_invalidation_fingerprint"), str)
+            and str(body.get("large_invalidation_fingerprint")).strip()
+            else None
+        ),
         "has_module_selection": has_module_selection
         or simplified_init
         or simplified_daily,
@@ -10331,6 +10338,13 @@ class DataJobCoordinator:
             self._clear_all_process_caches()
             if request.get("confirm_large_invalidation") is True:
                 plan = {**plan, "_confirm_large_invalidation": True}
+            if request.get("large_invalidation_fingerprint"):
+                plan = {
+                    **plan,
+                    "_large_invalidation_fingerprint": request[
+                        "large_invalidation_fingerprint"
+                    ],
+                }
             self._thread = threading.Thread(
                 target=self._execute_job,
                 args=(result["job_id"], plan),
@@ -14715,25 +14729,14 @@ def _execute_baostock_source_stage(
                     for d, v in raw_changed_by_day.items()
                     if isinstance(raw_changed_by_day, Mapping) and int(v) > 0
                 ]
-                if defer_invalidation_bucket is not None:
-                    defer_invalidation_bucket["changed_dates"].update(changed_dates)
-                    defer_invalidation_bucket["raw_changed_dates"].update(
-                        raw_changed_dates
-                    )
-                    defer_invalidation_bucket["changed_symbols"].update(
-                        str(s) for s in (changed_syms or ()) if s
-                    )
-                    return
                 from stock_a.storage.postgres.data_jobs_invalidation import (
                     LargeInvalidationConfirmationRequiredError,
                 )
 
-                guard_days = (
-                    15
-                    if (
-                        plan.get("mode") == "MANUAL_DAILY"
-                        and not bool(plan.get("_confirm_large_invalidation"))
-                    )
+                guard_days = 15 if plan.get("mode") == "MANUAL_DAILY" else None
+                confirmed_fp = (
+                    plan.get("_large_invalidation_fingerprint")
+                    if isinstance(plan.get("_large_invalidation_fingerprint"), str)
                     else None
                 )
                 try:
@@ -14745,6 +14748,7 @@ def _execute_baostock_source_stage(
                         cutoff=cutoff,
                         current_job_id=job_id,
                         max_unconfirmed_invalidation_days=guard_days,
+                        confirmed_invalidation_fingerprint=confirmed_fp,
                     )
                 except LargeInvalidationConfirmationRequiredError as guard_err:
                     raise DataJobError(
@@ -14900,144 +14904,97 @@ def _execute_baostock_source_stage(
         persist_chunk_size = 500
         if md_result.get("status") == "COMPLETED":
             budget_accounted = False
-            md_deferred_inv: dict[str, set[Any]] = {
-                "changed_dates": set(),
-                "raw_changed_dates": set(),
-                "changed_symbols": set(),
-            }
-            try:
-                md_raw_syms = tuple(md_result.get("raw_symbols") or ())
-                md_raw_recs = md_result.get("raw_records_by_symbol") or {}
-                md_raw_att = md_result.get("raw_attempts") or {}
-                for chunk_off in range(0, len(md_raw_syms), persist_chunk_size):
-                    chunk_syms = md_raw_syms[chunk_off : chunk_off + persist_chunk_size]
-                    chunk_records = tuple(
-                        rec for s in chunk_syms for rec in md_raw_recs.get(s, ())
-                    )
-                    count_now = not budget_accounted
-                    chunk_outcome = {
-                        "status": "COMPLETED",
-                        "completion_status": "COMPLETED",
-                        "api_calls": int(md_result.get("api_calls") or 0)
-                        if count_now
-                        else 0,
-                        "login_batches": int(md_result.get("login_batches") or 0)
-                        if count_now
-                        else 0,
-                        "records": chunk_records,
-                        "request_attempts": {
-                            "RAW_UNADJUSTED": {s: md_raw_att[s] for s in chunk_syms}
-                        },
-                    }
-                    if callable(live_cb_md):
-                        live_cb_md(
-                            {
-                                "stage_code": "SOURCE_BAOSTOCK_PRICES",
-                                "stage_label": _STAGE_LABELS["SOURCE_BAOSTOCK_PRICES"],
-                                "phase": "PERSISTING",
-                                "coordinate": "RAW_UNADJUSTED",
-                                "processed_symbols": min(
-                                    len(md_raw_syms), chunk_off + len(chunk_syms)
-                                ),
-                                "total_symbols": len(md_raw_syms),
-                                "universe_symbols": len(universe),
-                            }
-                        )
-                    persist_outcome(
-                        chunk_syms,
-                        chunk_outcome,
-                        count_login_batches=count_now,
-                        defer_invalidation_bucket=md_deferred_inv,
-                    )
-                    budget_accounted = True
-
-                md_qfq_syms = tuple(md_result.get("qfq_direct_symbols") or ())
-                md_qfq_recs = md_result.get("qfq_direct_records_by_symbol") or {}
-                md_qfq_att = md_result.get("qfq_direct_attempts") or {}
-                for chunk_off in range(0, len(md_qfq_syms), persist_chunk_size):
-                    chunk_syms = md_qfq_syms[chunk_off : chunk_off + persist_chunk_size]
-                    chunk_records = tuple(
-                        rec for s in chunk_syms for rec in md_qfq_recs.get(s, ())
-                    )
-                    count_now = not budget_accounted
-                    chunk_outcome = {
-                        "status": "COMPLETED",
-                        "completion_status": "COMPLETED",
-                        "api_calls": int(md_result.get("api_calls") or 0)
-                        if count_now
-                        else 0,
-                        "login_batches": int(md_result.get("login_batches") or 0)
-                        if count_now
-                        else 0,
-                        "records": chunk_records,
-                        "request_attempts": {
-                            "FORWARD_ADJUSTED": {s: md_qfq_att[s] for s in chunk_syms}
-                        },
-                    }
-                    if callable(live_cb_md):
-                        live_cb_md(
-                            {
-                                "stage_code": "SOURCE_BAOSTOCK_PRICES",
-                                "stage_label": _STAGE_LABELS["SOURCE_BAOSTOCK_PRICES"],
-                                "phase": "PERSISTING",
-                                "coordinate": "FORWARD_ADJUSTED",
-                                "processed_symbols": min(
-                                    len(md_qfq_syms), chunk_off + len(chunk_syms)
-                                ),
-                                "total_symbols": len(md_qfq_syms),
-                                "universe_symbols": len(universe),
-                            }
-                        )
-                    persist_outcome(
-                        chunk_syms,
-                        chunk_outcome,
-                        count_login_batches=count_now,
-                        defer_invalidation_bucket=md_deferred_inv,
-                    )
-                    budget_accounted = True
-                if not budget_accounted:
-                    login_used += int(md_result.get("login_batches") or 0)
-            finally:
-                if md_deferred_inv["changed_dates"]:
-                    if callable(live_cb_md):
-                        live_cb_md(
-                            {
-                                "stage_code": "SOURCE_BAOSTOCK_PRICES",
-                                "stage_label": _STAGE_LABELS["SOURCE_BAOSTOCK_PRICES"],
-                                "phase": "INVALIDATING_DOWNSTREAM",
-                                "universe_symbols": len(universe),
-                            }
-                        )
-                    from stock_a.storage.postgres.data_jobs_invalidation import (
-                        LargeInvalidationConfirmationRequiredError,
-                    )
-
-                    guard_days = (
-                        15
-                        if (
-                            plan.get("mode") == "MANUAL_DAILY"
-                            and not bool(plan.get("_confirm_large_invalidation"))
-                        )
-                        else None
-                    )
-                    try:
-                        data_job_pg.invalidate_derived_for_raw_price_changes(
-                            dict(config),
-                            changed_sessions=sorted(md_deferred_inv["changed_dates"]),
-                            raw_changed_sessions=sorted(
-                                md_deferred_inv["raw_changed_dates"]
+            # P0-A：严禁将分批价格写入与下游失效拆分为跨事务延后执行；
+            # 每个 500 股 chunk 均在 persist_baostock_price_batch 的同事务 on_persisted_in_tx 内完成失效与熔断重验。
+            md_raw_syms = tuple(md_result.get("raw_symbols") or ())
+            md_raw_recs = md_result.get("raw_records_by_symbol") or {}
+            md_raw_att = md_result.get("raw_attempts") or {}
+            for chunk_off in range(0, len(md_raw_syms), persist_chunk_size):
+                chunk_syms = md_raw_syms[chunk_off : chunk_off + persist_chunk_size]
+                chunk_records = tuple(
+                    rec for s in chunk_syms for rec in md_raw_recs.get(s, ())
+                )
+                count_now = not budget_accounted
+                chunk_outcome = {
+                    "status": "COMPLETED",
+                    "completion_status": "COMPLETED",
+                    "api_calls": int(md_result.get("api_calls") or 0)
+                    if count_now
+                    else 0,
+                    "login_batches": int(md_result.get("login_batches") or 0)
+                    if count_now
+                    else 0,
+                    "records": chunk_records,
+                    "request_attempts": {
+                        "RAW_UNADJUSTED": {s: md_raw_att[s] for s in chunk_syms}
+                    },
+                }
+                if callable(live_cb_md):
+                    live_cb_md(
+                        {
+                            "stage_code": "SOURCE_BAOSTOCK_PRICES",
+                            "stage_label": _STAGE_LABELS["SOURCE_BAOSTOCK_PRICES"],
+                            "phase": "PERSISTING",
+                            "coordinate": "RAW_UNADJUSTED",
+                            "processed_symbols": min(
+                                len(md_raw_syms), chunk_off + len(chunk_syms)
                             ),
-                            changed_symbols=sorted(md_deferred_inv["changed_symbols"]),
-                            cutoff=cutoff,
-                            current_job_id=job_id,
-                            max_unconfirmed_invalidation_days=guard_days,
-                        )
-                    except LargeInvalidationConfirmationRequiredError as guard_err:
-                        raise DataJobError(
-                            "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
-                            str(guard_err),
-                            status=409,
-                        ) from guard_err
+                            "total_symbols": len(md_raw_syms),
+                            "universe_symbols": len(universe),
+                        }
+                    )
+                persist_outcome(
+                    chunk_syms,
+                    chunk_outcome,
+                    count_login_batches=count_now,
+                )
+                budget_accounted = True
+
+            md_qfq_syms = tuple(md_result.get("qfq_direct_symbols") or ())
+            md_qfq_recs = md_result.get("qfq_direct_records_by_symbol") or {}
+            md_qfq_att = md_result.get("qfq_direct_attempts") or {}
+            for chunk_off in range(0, len(md_qfq_syms), persist_chunk_size):
+                chunk_syms = md_qfq_syms[chunk_off : chunk_off + persist_chunk_size]
+                chunk_records = tuple(
+                    rec for s in chunk_syms for rec in md_qfq_recs.get(s, ())
+                )
+                count_now = not budget_accounted
+                chunk_outcome = {
+                    "status": "COMPLETED",
+                    "completion_status": "COMPLETED",
+                    "api_calls": int(md_result.get("api_calls") or 0)
+                    if count_now
+                    else 0,
+                    "login_batches": int(md_result.get("login_batches") or 0)
+                    if count_now
+                    else 0,
+                    "records": chunk_records,
+                    "request_attempts": {
+                        "FORWARD_ADJUSTED": {s: md_qfq_att[s] for s in chunk_syms}
+                    },
+                }
+                if callable(live_cb_md):
+                    live_cb_md(
+                        {
+                            "stage_code": "SOURCE_BAOSTOCK_PRICES",
+                            "stage_label": _STAGE_LABELS["SOURCE_BAOSTOCK_PRICES"],
+                            "phase": "PERSISTING",
+                            "coordinate": "FORWARD_ADJUSTED",
+                            "processed_symbols": min(
+                                len(md_qfq_syms), chunk_off + len(chunk_syms)
+                            ),
+                            "total_symbols": len(md_qfq_syms),
+                            "universe_symbols": len(universe),
+                        }
+                    )
+                persist_outcome(
+                    chunk_syms,
+                    chunk_outcome,
+                    count_login_batches=count_now,
+                )
+                budget_accounted = True
+            if not budget_accounted:
+                login_used += int(md_result.get("login_batches") or 0)
         else:
             from stock_a.application.trading_day_resolver import (
                 _is_baostock_risk_control_10001011,

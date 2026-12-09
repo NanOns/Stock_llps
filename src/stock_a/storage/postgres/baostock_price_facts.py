@@ -19,7 +19,7 @@ from stock_a.sources.baostock.identity import (
     normalize_baostock_symbol,
 )
 
-from . import source_raw
+from . import completeness_ledger, source_raw
 from .typed import _finite_decimal
 
 
@@ -2584,6 +2584,7 @@ def persist_baostock_price_batch(
         price_rows_business_changed_by_session: dict[date, int] = {}
         raw_business_changed_by_session: dict[date, int] = {}
         business_changed_symbols: set[str] = set()
+        qfq_exdiv_dirty_edges: set[tuple[str, date]] = set()
         price_rows_inserted_by_session: dict[date, int] = {}
         price_rows_updated_business_by_session: dict[date, int] = {}
         for key, record in record_by_key.items():
@@ -2676,6 +2677,8 @@ def persist_baostock_price_batch(
                 allow_revision=allow_revision,
             )
             desired_rows[key] = merged
+            if _exdiv_comparison_basis_changed(existing, merged):
+                qfq_exdiv_dirty_edges.add((source_symbol, session))
             if _price_row_business_changed(existing, merged):
                 price_rows_business_changed += 1
                 price_rows_business_changed_by_session[session] = (
@@ -2881,6 +2884,15 @@ def persist_baostock_price_batch(
                 "CAPTURE_REQUEST_READBACK_MISMATCH",
                 "BaoStock请求状态或字段schema未完整读回",
             )
+        qfq_exdiv_marked_pending_sessions: tuple[date, ...] = ()
+        if qfq_exdiv_dirty_edges:
+            qfq_exdiv_marked_pending_sessions = (
+                completeness_ledger.mark_qfq_exdiv_dirty_edges_in_cursor(
+                    cursor,
+                    dirty_symbol_dates=sorted(qfq_exdiv_dirty_edges),
+                    reason="BAOSTOCK_PRICE_BATCH_EDGE_CHANGED",
+                )
+            )
         all_requests_complete = bool(written_requests) and all(
             row["request_status"] in {"COMPLETED", "NO_DATA"}
             for row in written_requests.values()
@@ -2904,6 +2916,12 @@ def persist_baostock_price_batch(
                 for session, count in sorted(raw_business_changed_by_session.items())
             },
             "business_changed_symbols": sorted(business_changed_symbols),
+            "qfq_exdiv_dirty_edges": [
+                (sym, d.isoformat()) for sym, d in sorted(qfq_exdiv_dirty_edges)
+            ],
+            "qfq_exdiv_marked_pending_sessions": [
+                d.isoformat() for d in qfq_exdiv_marked_pending_sessions
+            ],
             "price_rows_inserted_by_session": {
                 session.isoformat(): count
                 for session, count in sorted(price_rows_inserted_by_session.items())
@@ -3222,6 +3240,32 @@ def _coordinate_capture_alias(price_coordinate: str) -> str:
         return "qfq_capture"
     raise BaoStockPriceFactsError(
         "PRICE_COORDINATE_INVALID", "价格坐标必须为RAW或FORWARD_ADJUSTED"
+    )
+
+
+_EXDIV_COMPARISON_BASIS_COLUMNS = (
+    "bar_status",
+    "qfq_bar_status",
+    "raw_close",
+    "raw_close_quality",
+    "raw_preclose",
+    "raw_preclose_quality",
+    "qfq_close",
+    "qfq_close_quality",
+    "qfq_preclose",
+    "qfq_preclose_quality",
+    "qfq_tradestatus_value",
+    "qfq_source_capture_id",
+)
+
+
+def _exdiv_comparison_basis_changed(
+    existing: Mapping[str, Any] | None, desired: Mapping[str, Any]
+) -> bool:
+    """判断单行写入是否改变了除权比较依据（含相邻 qfq_source_capture_id、质量、停复牌与插删变化）。"""
+    return existing is None or any(
+        not _same_row_value(existing.get(name), desired.get(name))
+        for name in _EXDIV_COMPARISON_BASIS_COLUMNS
     )
 
 
@@ -5217,6 +5261,36 @@ def persist_baostock_basic_names(
         ):
             raise BaoStockPriceFactsError(
                 "BASIC_NAMES_READBACK_MISMATCH", "BaoStock code_name快照未完整读回"
+            )
+        # 展示名同步闭合后，同事务重核 BAOSTOCK_STOCK_BASIC 台账状态（按真实最新捕获日，不逐日复制）
+        cursor.execute(
+            """SELECT max(captured_at::date),
+                      count(*),
+                      count(*) FILTER (
+                          WHERE EXISTS (
+                              SELECT 1
+                              FROM stock.source_symbol_display_names n
+                              WHERE n.source_symbol = b.source_symbol
+                                AND length(trim(COALESCE(n.display_name, ''))) > 0
+                          )
+                      )
+               FROM stock.source_baostock_stock_basic b"""
+        )
+        max_b_day, tot_b, with_n = cursor.fetchone()
+        if type(max_b_day) is date:
+            tot_i = int(tot_b or 0)
+            with_i = int(with_n or 0)
+            b_ok = tot_i > 0 and with_i == tot_i
+            completeness_ledger.upsert_source_session_completeness_in_cursor(
+                cursor,
+                source_domain="BAOSTOCK_STOCK_BASIC",
+                session_date=max_b_day,
+                completeness_status="COMPLETE" if b_ok else "INCOMPLETE",
+                expected_entity_count=tot_i if tot_i > 0 else None,
+                actual_entity_count=with_i,
+                invalidated_reason=(
+                    None if b_ok else "STOCK_BASIC_OR_DISPLAY_NAMES_INCOMPLETE"
+                ),
             )
     return {
         "status": "COMPLETED",

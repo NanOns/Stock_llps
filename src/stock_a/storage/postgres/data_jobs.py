@@ -16861,6 +16861,117 @@ def mark_progress_verified(
             raise DataJobPgError(
                 "DATA_JOB_PROGRESS_CONFLICT", "提交读回进度更新与任务单元状态不一致"
             )
+        # 同事务将独立读回核验通过的派生模块状态写入 stock.module_session_completeness
+        from stock_a.storage.postgres import completeness_ledger
+
+        _src_only_mods = frozenset(
+            {
+                "BAOSTOCK_PRICES",
+                "BAOSTOCK_UNIVERSE",
+                "BAOSTOCK_MARKET_INDICES",
+                "TDX_SECTOR_MEMBERS",
+            }
+        )
+        _ledger_status = (
+            "COMPLETE"
+            if status in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+            else ("NOT_DUE" if status == "NOT_DUE" else "INCOMPLETE")
+        )
+        _matched_mods = [
+            mod_c
+            for mod_c, tbl_s in _MODULE_PROGRESS_TABLES.items()
+            if mod_c not in _src_only_mods and business_table in tbl_s
+        ]
+        # 优先精确匹配 stage_code 对应模块（避免多表共享模块重复错写）
+        _stage_prefix = str(stage_code or "").split(":", 1)[0].strip().upper()
+        if _stage_prefix in _matched_mods:
+            _matched_mods = [_stage_prefix]
+        for _mod_c in _matched_mods:
+            if _mod_c == "FORMAL_COHORT":
+                _rids = list(rule_ids or ())
+                if not _rids and ":" in str(stage_code or ""):
+                    _rids = [str(stage_code).split(":", 1)[1].strip()]
+                for _rid in _rids:
+                    if _rid and _rid != "DEFAULT":
+                        completeness_ledger.upsert_module_session_completeness_in_cursor(
+                            cursor,
+                            module_code=_mod_c,
+                            scope_key=_rid,
+                            target_session=target_session,
+                            completeness_status=_ledger_status,
+                            row_count=verified_rows,
+                            expected_row_count=expected_rows,
+                            calendar_revision=calendar_revision,
+                            profile_history_session_count=profile_history_session_count,
+                            d1_history_session_count=d1_history_session_count,
+                            industry_snapshot_id=industry_snapshot_id,
+                            concept_snapshot_id=concept_snapshot_id,
+                            due_cutoff_session=(
+                                max(followup_target_sessions)
+                                if _ledger_status == "COMPLETE"
+                                and followup_target_sessions
+                                else None
+                            ),
+                            invalidated_reason=warning_code
+                            if _ledger_status != "COMPLETE"
+                            else None,
+                        )
+            elif _mod_c == "FEP_BASELINE":
+                if followup_target_sessions and len(followup_target_sessions) >= 2:
+                    _fep_start = min(followup_target_sessions)
+                    _fep_end = max(followup_target_sessions)
+                    _fep_scope = (
+                        f"EQUAL_DATE:{_fep_start.isoformat()}..{_fep_end.isoformat()}"
+                    )
+                    _fep_target = _fep_end
+                else:
+                    _fep_scope = "T0_ALL"
+                    _fep_target = target_session
+                completeness_ledger.upsert_module_session_completeness_in_cursor(
+                    cursor,
+                    module_code=_mod_c,
+                    scope_key=_fep_scope,
+                    target_session=_fep_target,
+                    completeness_status=_ledger_status,
+                    row_count=verified_rows,
+                    expected_row_count=expected_rows,
+                    calendar_revision=calendar_revision,
+                    due_cutoff_session=(
+                        target_session if _ledger_status == "COMPLETE" else None
+                    ),
+                    invalidated_reason=warning_code
+                    if _ledger_status != "COMPLETE"
+                    else None,
+                )
+            else:
+                _due_cutoff = (
+                    (
+                        max(followup_target_sessions)
+                        if followup_target_sessions
+                        else target_session
+                    )
+                    if _ledger_status == "COMPLETE"
+                    and _mod_c in completeness_ledger.DUE_CUTOFF_MODULES
+                    else None
+                )
+                completeness_ledger.upsert_module_session_completeness_in_cursor(
+                    cursor,
+                    module_code=_mod_c,
+                    scope_key="DEFAULT",
+                    target_session=target_session,
+                    completeness_status=_ledger_status,
+                    row_count=verified_rows,
+                    expected_row_count=expected_rows,
+                    calendar_revision=calendar_revision,
+                    profile_history_session_count=profile_history_session_count,
+                    d1_history_session_count=d1_history_session_count,
+                    industry_snapshot_id=industry_snapshot_id,
+                    concept_snapshot_id=concept_snapshot_id,
+                    due_cutoff_session=_due_cutoff,
+                    invalidated_reason=warning_code
+                    if _ledger_status != "COMPLETE"
+                    else None,
+                )
         cursor.execute(
             """UPDATE stock.data_jobs j
                SET completed_units=(
