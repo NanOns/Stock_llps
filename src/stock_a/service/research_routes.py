@@ -1,0 +1,416 @@
+"""事件催化与涨停专题扩展路由参数解析与分发子模块（从 preview_http.py 迁出）。"""
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+
+_ALLOWED_VIEWS = frozenset({"AS_KNOWN", "RETROSPECTIVE"})
+_ALLOWED_DIRECTIONS = frozenset({"POSITIVE", "NEGATIVE", "MIXED", "UNKNOWN"})
+_ALLOWED_DOMAINS = frozenset({"POLICY", "INDUSTRY", "COMPANY_DISCLOSURE", "OVERSEAS"})
+_ALLOWED_RELATION_KINDS = frozenset({"DIRECT", "INDIRECT", "CONCEPT", "UNKNOWN"})
+_ALLOWED_STREAKS = frozenset({"FIRST", "MULTI", "UNKNOWN"})
+_ALLOWED_ONE_WORD = frozenset({"TRUE", "FALSE", "UNKNOWN"})
+_ALLOWED_REVIEW_STATUSES = frozenset(
+    {"PENDING", "PARTIAL", "FAILED", "REVIEWED", "SHARED_REVIEW", "NO_FINDING"}
+)
+_ALLOWED_CHANGES = frozenset(
+    {
+        "BOARD_CHANGE",
+        "NEW_LIMIT",
+        "RE_LIMIT",
+        "TOUCH_NOT_CLOSE",
+        "LIMIT_DOWN",
+        "STRUCTURE_BREAK",
+        "RECOVERY",
+        "PULLBACK",
+        "RESTART_CANDIDATE",
+        "PLATFORM_BREAKOUT",
+        "RPS_IMPROVE",
+        "RPS_WEAKEN",
+        "RISK_WORSENED",
+        "RISK_IMPROVED",
+        "PRIMARY_EPISODE_INVALIDATED",
+    }
+)
+
+
+def handle_catalyst_get(
+    *,
+    kind: str,
+    raw_path: str,
+    config: Any,
+    research_cutoff: Any,
+    helpers: dict[str, Any],
+) -> dict[str, Any]:
+    """处理 /api/product/catalysts/* GET 请求并返回业务 payload。"""
+    from stock_a.sources.baostock.identity import normalize_baostock_symbol
+    from stock_a.storage.postgres.catalysts import (
+        read_catalyst_board,
+        read_catalyst_company_candidates,
+        read_catalyst_discoveries,
+        read_catalyst_market_feedback,
+        read_catalyst_stock,
+        read_catalyst_theme,
+        read_catalyst_themes,
+    )
+
+    err = helpers["PreviewHttpError"]
+    _query = helpers["_query"]
+    _iso_date = helpers["_iso_date"]
+    _nonnegative_int = helpers["_nonnegative_int"]
+    _positive_int = helpers["_positive_int"]
+    _positive_id = helpers["_positive_id"]
+    _official_calendar = helpers["_official_calendar"]
+
+    parameters = {
+        "discoveries": {
+            "event_type",
+            "verification",
+            "direction",
+            "source_domain",
+            "view",
+            "offset",
+            "limit",
+        },
+        "history": {
+            "event_type",
+            "verification",
+            "direction",
+            "source_domain",
+            "offset",
+            "limit",
+            "view",
+        },
+        "company-candidates": {"offset", "limit", "query"},
+        "market-feedback": {"event_id", "view", "offset", "limit"},
+        "themes": {"state", "query", "offset", "limit", "material_only", "view"},
+        "theme": {
+            "theme_id",
+            "timeline_offset",
+            "research_offset",
+            "stock_offset",
+            "board_offset",
+            "limit",
+            "view",
+        },
+        "stock": {"symbol", "offset", "limit", "view", "relation_kind", "report_end"},
+        "board": {"board_kind", "board_native_id"},
+    }
+    values = _query(raw_path, {"research_date"} | parameters[kind])
+    research_date = _iso_date(values.get("research_date"), "research_date")
+    if research_date > datetime.now(timezone(timedelta(hours=8))).date():
+        raise err(400, "CATALYST_RESEARCH_DATE_INVALID", "研究自然日不得晚于今天。")
+
+    if kind in {"discoveries", "history", "themes", "company-candidates"}:
+        offset = _nonnegative_int(values.get("offset", "0"), "offset")
+        limit = _nonnegative_int(values.get("limit", "24"), "limit", 100)
+        options = {
+            key: values.get(key) for key in parameters[kind] - {"offset", "limit"}
+        }
+        if any(value and len(value) > 120 for value in options.values()):
+            raise err(400, "CATALYST_FILTER_INVALID", "事件或主题筛选超出长度限制。")
+        if kind in {"discoveries", "history"}:
+            direction = options.get("direction")
+            if direction is not None and direction not in _ALLOWED_DIRECTIONS:
+                raise err(400, "CATALYST_FILTER_INVALID", "事件传导方向筛选无效。")
+            domain = options.get("source_domain")
+            if domain is not None and domain not in _ALLOWED_DOMAINS:
+                raise err(400, "CATALYST_FILTER_INVALID", "事件来源域筛选无效。")
+            view = options.get("view")
+            if kind == "history":
+                view = view or "AS_KNOWN"
+            if view is not None and view not in _ALLOWED_VIEWS:
+                raise err(400, "CATALYST_VIEW_INVALID", "事件历史研究视图无效。")
+            options["view"] = view
+            options["market_cutoff"] = research_cutoff
+        if kind == "themes":
+            material = options.get("material_only")
+            if material not in {None, "1", "0"}:
+                raise err(400, "CATALYST_FILTER_INVALID", "主题变化筛选参数无效。")
+            options["material_only"] = material == "1"
+            view = options.get("view") or "AS_KNOWN"
+            if view not in _ALLOWED_VIEWS:
+                raise err(400, "CATALYST_VIEW_INVALID", "主题研究视图无效。")
+            options["view"] = view
+        reader = {
+            "discoveries": read_catalyst_discoveries,
+            "history": read_catalyst_discoveries,
+            "themes": read_catalyst_themes,
+            "company-candidates": read_catalyst_company_candidates,
+        }[kind]
+        return reader(
+            config,
+            research_date=research_date,
+            offset=offset,
+            limit=_positive_int(limit, "limit", 100),
+            **options,
+        )
+
+    if kind == "market-feedback":
+        view = values.get("view", "RETROSPECTIVE")
+        if view not in _ALLOWED_VIEWS:
+            raise err(400, "CATALYST_VIEW_INVALID", "事件市场反馈视图无效。")
+        return read_catalyst_market_feedback(
+            config,
+            event_id=_positive_id(
+                values.get("event_id"), "CATALYST_EVENT_INVALID", "事件ID"
+            ),
+            research_date=research_date,
+            market_cutoff=research_cutoff,
+            sessions=_official_calendar(min(research_cutoff, research_date))[
+                "sessions"
+            ],
+            view=view,
+            offset=_nonnegative_int(values.get("offset", "0"), "offset"),
+            limit=_positive_int(
+                _nonnegative_int(values.get("limit", "24"), "limit", 100),
+                "limit",
+                100,
+            ),
+        )
+
+    if kind == "theme":
+        view = values.get("view", "AS_KNOWN")
+        if view not in _ALLOWED_VIEWS:
+            raise err(400, "CATALYST_VIEW_INVALID", "主题详情研究视图无效。")
+        clock = datetime.now(timezone(timedelta(hours=8)))
+        through = min(research_cutoff, research_date, clock.date())
+        calendar_days = _official_calendar(through)["sessions"]
+        market_session = max(
+            (
+                session
+                for session in calendar_days
+                if session <= through and (session < clock.date() or clock.hour >= 15)
+            ),
+            default=None,
+        )
+        return read_catalyst_theme(
+            config,
+            research_date=research_date,
+            market_cutoff=research_cutoff,
+            market_session=market_session,
+            theme_id=_positive_id(
+                values.get("theme_id"), "CATALYST_THEME_ID_INVALID", "主题ID"
+            ),
+            timeline_offset=_nonnegative_int(
+                values.get("timeline_offset", "0"), "timeline_offset"
+            ),
+            research_offset=_nonnegative_int(
+                values.get("research_offset", "0"), "research_offset"
+            ),
+            stock_offset=_nonnegative_int(
+                values.get("stock_offset", "0"), "stock_offset"
+            ),
+            board_offset=_nonnegative_int(
+                values.get("board_offset", "0"), "board_offset"
+            ),
+            limit=_positive_int(
+                _nonnegative_int(values.get("limit", "24"), "limit", 100),
+                "limit",
+                100,
+            ),
+            view=view,
+        )
+
+    if kind == "board":
+        board_kind = values.get("board_kind")
+        board_id = values.get("board_native_id", "")
+        if board_kind not in {"INDUSTRY", "CONCEPT"} or not 1 <= len(board_id) <= 64:
+            raise err(400, "CATALYST_BOARD_INVALID", "须提供有效板别和板块键。")
+        return read_catalyst_board(
+            config,
+            research_date=research_date,
+            board_kind=board_kind,
+            board_native_id=board_id,
+        )
+
+    symbol = normalize_baostock_symbol(values.get("symbol"))
+    if symbol is None:
+        raise err(400, "CATALYST_STOCK_INVALID", "须提供有效的来源证券代码。")
+    view = values.get("view", "AS_KNOWN")
+    if view not in _ALLOWED_VIEWS:
+        raise err(400, "CATALYST_VIEW_INVALID", "个股事件研究视图无效。")
+    relation_kind = values.get("relation_kind")
+    if relation_kind is not None and relation_kind not in _ALLOWED_RELATION_KINDS:
+        raise err(400, "CATALYST_FILTER_INVALID", "公司关系类别筛选无效。")
+    report_end = (
+        _iso_date(values.get("report_end"), "report_end")
+        if values.get("report_end")
+        else None
+    )
+    return read_catalyst_stock(
+        config,
+        research_date=research_date,
+        symbol=symbol,
+        market_cutoff=research_cutoff,
+        offset=_nonnegative_int(values.get("offset", "0"), "offset"),
+        limit=_positive_int(
+            _nonnegative_int(values.get("limit", "24"), "limit", 100),
+            "limit",
+            100,
+        ),
+        view=view,
+        relation_kind=relation_kind,
+        report_end=report_end,
+    )
+
+
+def handle_limit_tracking_get(
+    *,
+    changes_only: bool,
+    raw_path: str,
+    config: Any,
+    research_cutoff: Any,
+    helpers: dict[str, Any],
+) -> dict[str, Any]:
+    """处理 /api/product/limit-up/tracking 与 /changes GET 请求。"""
+    from stock_a.sources.baostock.identity import normalize_baostock_symbol
+    from stock_a.storage.postgres.limit_research import (
+        LIMIT_TRACKING_SORTS,
+        read_limit_tracking,
+    )
+
+    err = helpers["PreviewHttpError"]
+    _query = helpers["_query"]
+    _iso_date = helpers["_iso_date"]
+    _nonnegative_int = helpers["_nonnegative_int"]
+    _positive_int = helpers["_positive_int"]
+    _positive_id = helpers["_positive_id"]
+    _official_calendar = helpers["_official_calendar"]
+    _require_research_cutoff = helpers["_require_research_cutoff"]
+
+    allowed = {
+        "target_session",
+        "offset",
+        "limit",
+        "symbol",
+        "sort",
+        "age_min",
+        "age_max",
+        "theme_id",
+    }
+    if changes_only:
+        allowed.add("change")
+    else:
+        allowed.add("unresolved")
+    values = _query(raw_path, allowed)
+    original_symbol = values.get("symbol")
+    symbol = normalize_baostock_symbol(original_symbol) if original_symbol else None
+    if original_symbol and symbol is None:
+        raise err(400, "LIMIT_RESEARCH_SYMBOL_INVALID", "涨停样本证券代码无效。")
+    change = values.get("change")
+    if change is not None and change not in _ALLOWED_CHANGES:
+        raise err(400, "LIMIT_CHANGE_INVALID", "涨停专题变化类别无效。")
+    age_min = (
+        _nonnegative_int(values["age_min"], "age_min", 30)
+        if values.get("age_min") is not None
+        else None
+    )
+    age_max = (
+        _nonnegative_int(values["age_max"], "age_max", 30)
+        if values.get("age_max") is not None
+        else None
+    )
+    if age_min is not None and age_max is not None and age_min > age_max:
+        raise err(400, "LIMIT_AGE_RANGE_INVALID", "日龄下限不得大于上限。")
+    theme_id = (
+        _positive_id(values.get("theme_id"), "CATALYST_THEME_ID_INVALID", "主题ID")
+        if values.get("theme_id") is not None
+        else None
+    )
+    target = _iso_date(values.get("target_session"))
+    _require_research_cutoff(target, research_cutoff)
+    limit = _nonnegative_int(values.get("limit", "50"), "limit", 100)
+    sort = values.get("sort", "LATEST")
+    if sort not in LIMIT_TRACKING_SORTS:
+        raise err(400, "LIMIT_SORT_INVALID", "涨停追踪排序无效。")
+    return read_limit_tracking(
+        config,
+        session=target,
+        sessions=_official_calendar(target)["sessions"],
+        cutoff=research_cutoff,
+        offset=_nonnegative_int(values.get("offset", "0"), "offset"),
+        limit=_positive_int(limit, "limit", 100),
+        changes_only=changes_only,
+        change_kind=change,
+        symbol=symbol,
+        unresolved_only=values.get("unresolved") == "1",
+        sort=sort,
+        age_min=age_min,
+        age_max=age_max,
+        theme_id=theme_id,
+    )
+
+
+def handle_limit_daily_get(
+    *,
+    raw_path: str,
+    config: Any,
+    research_cutoff: Any,
+    helpers: dict[str, Any],
+) -> dict[str, Any]:
+    """处理 /api/product/limit-up/daily GET 请求。"""
+    from stock_a.research.limit_research import TARGET_BOARDS
+    from stock_a.sources.baostock.identity import normalize_baostock_symbol
+    from stock_a.storage.postgres.limit_research import read_limit_birth_day
+
+    err = helpers["PreviewHttpError"]
+    _query = helpers["_query"]
+    _iso_date = helpers["_iso_date"]
+    _nonnegative_int = helpers["_nonnegative_int"]
+    _positive_int = helpers["_positive_int"]
+    _require_research_cutoff = helpers["_require_research_cutoff"]
+
+    values = _query(
+        raw_path,
+        {
+            "target_session",
+            "research_date",
+            "board",
+            "symbol",
+            "streak",
+            "one_word",
+            "review_status",
+            "offset",
+            "limit",
+        },
+    )
+    symbol = normalize_baostock_symbol(values.get("symbol"))
+    if "symbol" in values and symbol is None:
+        raise err(400, "LIMIT_RESEARCH_SYMBOL_INVALID", "涨停样本证券代码无效。")
+    target = _iso_date(values.get("target_session"))
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    research_date = _iso_date(
+        values.get("research_date", today.isoformat()), "research_date"
+    )
+    if not target <= research_date <= today:
+        raise err(
+            400, "CATALYST_RESEARCH_DATE_INVALID", "研究自然日须在交易日与今天之间。"
+        )
+    _require_research_cutoff(target, research_cutoff)
+    board = values.get("board")
+    if board is not None and board not in TARGET_BOARDS:
+        raise err(400, "LIMIT_RESEARCH_BOARD_INVALID", "涨停专题板别无效")
+    streak = values.get("streak")
+    if streak is not None and streak not in _ALLOWED_STREAKS:
+        raise err(400, "LIMIT_RESEARCH_FILTER_INVALID", "连板梯队筛选无效。")
+    one_word = values.get("one_word")
+    if one_word is not None and one_word not in _ALLOWED_ONE_WORD:
+        raise err(400, "LIMIT_RESEARCH_FILTER_INVALID", "一字涨停筛选无效。")
+    review_status = values.get("review_status")
+    if review_status is not None and review_status not in _ALLOWED_REVIEW_STATUSES:
+        raise err(400, "LIMIT_RESEARCH_FILTER_INVALID", "催化处置筛选无效。")
+    limit = _nonnegative_int(values.get("limit", "50"), "limit", 100)
+    return read_limit_birth_day(
+        config,
+        session=target,
+        cutoff=research_cutoff,
+        research_date=research_date,
+        board=board,
+        symbol=symbol,
+        streak=streak,
+        one_word=one_word,
+        review_status=review_status,
+        offset=_nonnegative_int(values.get("offset", "0"), "offset"),
+        limit=_positive_int(limit, "limit", 100),
+    )

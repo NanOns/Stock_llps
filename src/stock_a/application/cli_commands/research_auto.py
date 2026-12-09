@@ -19,10 +19,32 @@ from stock_a.application.runtime_config import (
 _PATH = "/api/product/research-auto/"
 _BODY_LIMIT = 64 * 1024
 _RESPONSE_LIMIT = 1024 * 1024
+_ALLOWED_PORTS = (28765, 28766)
+
+
+def _resolve_service_port(explicit_port: int | None) -> int:
+    """解析固定本机服务端口（仅允许 28765 生产或 28766 DEV）。"""
+    if explicit_port is not None:
+        port = explicit_port
+    else:
+        raw = os.environ.get("STOCK_A_SERVICE_PORT", "28766").strip()
+        try:
+            port = int(raw)
+        except ValueError as error:
+            raise ValueError("STOCK_A_SERVICE_PORT 须为有效端口号") from error
+    if port not in _ALLOWED_PORTS:
+        raise ValueError("仅允许连接固定本机端口 28765（生产）或 28766（DEV）")
+    return port
 
 
 def register_command(commands: Any) -> None:
     command = commands.add_parser("research-auto", help="读取或提交本机事件研究")
+    command.add_argument(
+        "--port",
+        type=int,
+        choices=_ALLOWED_PORTS,
+        help="本机服务固定端口（28765 生产 / 28766 DEV，默认读取 STOCK_A_SERVICE_PORT 或 28766）",
+    )
     actions = command.add_subparsers(dest="action", required=True)
     context = actions.add_parser("context", help="按稳定游标读取涨停样本和主题节点")
     context.add_argument("--upper-limit-event-id", type=int, help="本轮固定样本ID上界")
@@ -166,7 +188,19 @@ def run_research_auto(args: argparse.Namespace) -> int:
         )
         method = "POST"
 
-    connection = HTTPConnection("127.0.0.1", 28766, timeout=30)
+    try:
+        port = _resolve_service_port(getattr(args, "port", None))
+    except ValueError as error:
+        _emit(
+            {
+                "ok": False,
+                "code": "RESEARCH_AUTO_PORT_INVALID",
+                "message": str(error),
+            },
+            error=True,
+        )
+        return _EXIT_ARGUMENT
+    connection = HTTPConnection("127.0.0.1", port, timeout=30)
     try:
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()

@@ -4430,196 +4430,23 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 "/api/product/catalysts/stock",
                 "/api/product/catalysts/board",
             }:
-                from datetime import timedelta
+                from stock_a.service.research_routes import handle_catalyst_get
 
-                from stock_a.sources.baostock.identity import normalize_baostock_symbol
-                from stock_a.storage.postgres.catalysts import (
-                    read_catalyst_board,
-                    read_catalyst_company_candidates,
-                    read_catalyst_discoveries,
-                    read_catalyst_market_feedback,
-                    read_catalyst_stock,
-                    read_catalyst_theme,
-                    read_catalyst_themes,
+                result = handle_catalyst_get(
+                    kind=parsed.path.rsplit("/", 1)[-1],
+                    raw_path=self.path,
+                    config=self.preview_server.state.config,
+                    research_cutoff=self.preview_server.state.research_cutoff,
+                    helpers={
+                        "PreviewHttpError": PreviewHttpError,
+                        "_query": _query,
+                        "_iso_date": _iso_date,
+                        "_nonnegative_int": _nonnegative_int,
+                        "_positive_int": _positive_int,
+                        "_positive_id": _positive_id,
+                        "_official_calendar": _official_calendar,
+                    },
                 )
-
-                kind = parsed.path.rsplit("/", 1)[-1]
-                parameters = {
-                    "discoveries": {"event_type", "verification", "offset", "limit"},
-                    "history": {
-                        "event_type",
-                        "verification",
-                        "offset",
-                        "limit",
-                        "view",
-                    },
-                    "company-candidates": {"offset", "limit", "query"},
-                    "market-feedback": {"event_id", "view", "offset", "limit"},
-                    "themes": {"state", "query", "offset", "limit", "material_only"},
-                    "theme": {
-                        "theme_id",
-                        "timeline_offset",
-                        "research_offset",
-                        "stock_offset",
-                        "board_offset",
-                        "limit",
-                    },
-                    "stock": {"symbol", "offset", "limit"},
-                    "board": {"board_kind", "board_native_id"},
-                }
-                values = _query(self.path, {"research_date"} | parameters[kind])
-                research_date = _iso_date(values.get("research_date"), "research_date")
-                if research_date > datetime.now(timezone(timedelta(hours=8))).date():
-                    raise PreviewHttpError(
-                        400,
-                        "CATALYST_RESEARCH_DATE_INVALID",
-                        "研究自然日不得晚于今天。",
-                    )
-                config = self.preview_server.state.config
-                if kind in {"discoveries", "history", "themes", "company-candidates"}:
-                    offset = _nonnegative_int(values.get("offset", "0"), "offset")
-                    limit = _nonnegative_int(values.get("limit", "24"), "limit", 100)
-                    options = {
-                        key: values.get(key)
-                        for key in parameters[kind] - {"offset", "limit"}
-                    }
-                    if any(value and len(value) > 120 for value in options.values()):
-                        raise PreviewHttpError(
-                            400,
-                            "CATALYST_FILTER_INVALID",
-                            "事件或主题筛选超出长度限制。",
-                        )
-                    if kind == "themes":
-                        material = options.get("material_only")
-                        if material not in {None, "1", "0"}:
-                            raise PreviewHttpError(
-                                400, "CATALYST_FILTER_INVALID", "主题变化筛选参数无效。"
-                            )
-                        options["material_only"] = material == "1"
-                    reader = {
-                        "discoveries": read_catalyst_discoveries,
-                        "history": read_catalyst_discoveries,
-                        "themes": read_catalyst_themes,
-                        "company-candidates": read_catalyst_company_candidates,
-                    }[kind]
-                    if kind == "history":
-                        options["view"] = options["view"] or "AS_KNOWN"
-                        if options["view"] not in {"AS_KNOWN", "RETROSPECTIVE"}:
-                            raise PreviewHttpError(
-                                400, "CATALYST_VIEW_INVALID", "事件历史研究视图无效。"
-                            )
-                    if kind in {"discoveries", "history"}:
-                        options["market_cutoff"] = (
-                            self.preview_server.state.research_cutoff
-                        )
-                    result = reader(
-                        config,
-                        research_date=research_date,
-                        offset=offset,
-                        limit=_positive_int(limit, "limit", 100),
-                        **options,
-                    )
-                elif kind == "market-feedback":
-                    view = values.get("view", "RETROSPECTIVE")
-                    if view not in {"AS_KNOWN", "RETROSPECTIVE"}:
-                        raise PreviewHttpError(
-                            400, "CATALYST_VIEW_INVALID", "事件市场反馈视图无效。"
-                        )
-                    cutoff = self.preview_server.state.research_cutoff
-                    result = read_catalyst_market_feedback(
-                        config,
-                        event_id=_positive_id(
-                            values.get("event_id"), "CATALYST_EVENT_INVALID", "事件ID"
-                        ),
-                        research_date=research_date,
-                        market_cutoff=cutoff,
-                        sessions=_official_calendar(min(cutoff, research_date))[
-                            "sessions"
-                        ],
-                        view=view,
-                        offset=_nonnegative_int(values.get("offset", "0"), "offset"),
-                        limit=_positive_int(
-                            _nonnegative_int(values.get("limit", "24"), "limit", 100),
-                            "limit",
-                            100,
-                        ),
-                    )
-                elif kind == "theme":
-                    cutoff = self.preview_server.state.research_cutoff
-                    clock = datetime.now(timezone(timedelta(hours=8)))
-                    through = min(cutoff, research_date, clock.date())
-                    calendar_days = _official_calendar(through)["sessions"]
-                    market_session = max(
-                        (
-                            session
-                            for session in calendar_days
-                            if session <= through
-                            and (session < clock.date() or clock.hour >= 15)
-                        ),
-                        default=None,
-                    )
-                    result = read_catalyst_theme(
-                        config,
-                        research_date=research_date,
-                        market_cutoff=cutoff,
-                        market_session=market_session,
-                        theme_id=_positive_id(
-                            values.get("theme_id"),
-                            "CATALYST_THEME_ID_INVALID",
-                            "主题ID",
-                        ),
-                        timeline_offset=_nonnegative_int(
-                            values.get("timeline_offset", "0"), "timeline_offset"
-                        ),
-                        research_offset=_nonnegative_int(
-                            values.get("research_offset", "0"), "research_offset"
-                        ),
-                        stock_offset=_nonnegative_int(
-                            values.get("stock_offset", "0"), "stock_offset"
-                        ),
-                        board_offset=_nonnegative_int(
-                            values.get("board_offset", "0"), "board_offset"
-                        ),
-                        limit=_positive_int(
-                            _nonnegative_int(values.get("limit", "24"), "limit", 100),
-                            "limit",
-                            100,
-                        ),
-                    )
-                elif kind == "board":
-                    board_kind = values.get("board_kind")
-                    board_id = values.get("board_native_id", "")
-                    if (
-                        board_kind not in {"INDUSTRY", "CONCEPT"}
-                        or not 1 <= len(board_id) <= 64
-                    ):
-                        raise PreviewHttpError(
-                            400, "CATALYST_BOARD_INVALID", "须提供有效板别和板块键。"
-                        )
-                    result = read_catalyst_board(
-                        config,
-                        research_date=research_date,
-                        board_kind=board_kind,
-                        board_native_id=board_id,
-                    )
-                else:
-                    symbol = normalize_baostock_symbol(values.get("symbol"))
-                    if symbol is None:
-                        raise PreviewHttpError(
-                            400, "CATALYST_STOCK_INVALID", "须提供有效的来源证券代码。"
-                        )
-                    result = read_catalyst_stock(
-                        config,
-                        research_date=research_date,
-                        symbol=symbol,
-                        market_cutoff=self.preview_server.state.research_cutoff,
-                        offset=_nonnegative_int(values.get("offset", "0"), "offset"),
-                        limit=_positive_int(
-                            _nonnegative_int(values.get("limit", "24"), "limit", 100),
-                            "limit",
-                            100,
-                        ),
-                    )
                 self._send_json(200, {"ok": True, **result})
                 return
             if parsed.path == "/api/product/research-auto/status":
@@ -5168,127 +4995,41 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 "/api/product/limit-up/tracking",
                 "/api/product/limit-up/changes",
             }:
-                from stock_a.storage.postgres.limit_research import (
-                    LIMIT_TRACKING_SORTS,
-                    read_limit_tracking,
-                )
-                from stock_a.sources.baostock.identity import normalize_baostock_symbol
+                from stock_a.service.research_routes import handle_limit_tracking_get
 
-                changes_only = parsed.path.endswith("/changes")
-                allowed = {"target_session", "offset", "limit", "symbol", "sort"}
-                if changes_only:
-                    allowed.add("change")
-                else:
-                    allowed.add("unresolved")
-                values = _query(self.path, allowed)
-                original_symbol = values.get("symbol")
-                symbol = (
-                    normalize_baostock_symbol(original_symbol)
-                    if original_symbol
-                    else None
-                )
-                if original_symbol and symbol is None:
-                    raise PreviewHttpError(
-                        400, "LIMIT_RESEARCH_SYMBOL_INVALID", "涨停样本证券代码无效。"
-                    )
-                change = values.get("change")
-                if change is not None and change not in {
-                    "BOARD_CHANGE",
-                    "NEW_LIMIT",
-                    "RE_LIMIT",
-                    "TOUCH_NOT_CLOSE",
-                    "LIMIT_DOWN",
-                    "STRUCTURE_BREAK",
-                    "RECOVERY",
-                    "PULLBACK",
-                    "RESTART_CANDIDATE",
-                    "PLATFORM_BREAKOUT",
-                    "RPS_IMPROVE",
-                    "RPS_WEAKEN",
-                    "RISK_WORSENED",
-                    "RISK_IMPROVED",
-                    "PRIMARY_EPISODE_INVALIDATED",
-                }:
-                    raise PreviewHttpError(
-                        400, "LIMIT_CHANGE_INVALID", "涨停专题变化类别无效。"
-                    )
-                target = _iso_date(values.get("target_session"))
-                _require_research_cutoff(
-                    target, self.preview_server.state.research_cutoff
-                )
-                limit = _nonnegative_int(values.get("limit", "50"), "limit", 100)
-                sort = values.get("sort", "LATEST")
-                if sort not in LIMIT_TRACKING_SORTS:
-                    raise PreviewHttpError(
-                        400, "LIMIT_SORT_INVALID", "涨停追踪排序无效。"
-                    )
-                result = read_limit_tracking(
-                    self.preview_server.state.config,
-                    session=target,
-                    sessions=_official_calendar(target)["sessions"],
-                    cutoff=self.preview_server.state.research_cutoff,
-                    offset=_nonnegative_int(values.get("offset", "0"), "offset"),
-                    limit=_positive_int(limit, "limit", 100),
-                    changes_only=changes_only,
-                    change_kind=change,
-                    symbol=symbol,
-                    unresolved_only=values.get("unresolved") == "1",
-                    sort=sort,
+                result = handle_limit_tracking_get(
+                    changes_only=parsed.path.endswith("/changes"),
+                    raw_path=self.path,
+                    config=self.preview_server.state.config,
+                    research_cutoff=self.preview_server.state.research_cutoff,
+                    helpers={
+                        "PreviewHttpError": PreviewHttpError,
+                        "_query": _query,
+                        "_iso_date": _iso_date,
+                        "_nonnegative_int": _nonnegative_int,
+                        "_positive_int": _positive_int,
+                        "_positive_id": _positive_id,
+                        "_official_calendar": _official_calendar,
+                        "_require_research_cutoff": _require_research_cutoff,
+                    },
                 )
                 self._send_json(200, {"ok": True, **result})
                 return
             if parsed.path == "/api/product/limit-up/daily":
-                from datetime import timedelta
+                from stock_a.service.research_routes import handle_limit_daily_get
 
-                from stock_a.research.limit_research import TARGET_BOARDS
-                from stock_a.sources.baostock.identity import normalize_baostock_symbol
-                from stock_a.storage.postgres.limit_research import read_limit_birth_day
-
-                values = _query(
-                    self.path,
-                    {
-                        "target_session",
-                        "research_date",
-                        "board",
-                        "symbol",
-                        "offset",
-                        "limit",
+                result = handle_limit_daily_get(
+                    raw_path=self.path,
+                    config=self.preview_server.state.config,
+                    research_cutoff=self.preview_server.state.research_cutoff,
+                    helpers={
+                        "PreviewHttpError": PreviewHttpError,
+                        "_query": _query,
+                        "_iso_date": _iso_date,
+                        "_nonnegative_int": _nonnegative_int,
+                        "_positive_int": _positive_int,
+                        "_require_research_cutoff": _require_research_cutoff,
                     },
-                )
-                symbol = normalize_baostock_symbol(values.get("symbol"))
-                if "symbol" in values and symbol is None:
-                    raise PreviewHttpError(
-                        400, "LIMIT_RESEARCH_SYMBOL_INVALID", "涨停样本证券代码无效。"
-                    )
-                target = _iso_date(values.get("target_session"))
-                today = datetime.now(timezone(timedelta(hours=8))).date()
-                research_date = _iso_date(
-                    values.get("research_date", today.isoformat()), "research_date"
-                )
-                if not target <= research_date <= today:
-                    raise PreviewHttpError(
-                        400,
-                        "CATALYST_RESEARCH_DATE_INVALID",
-                        "研究自然日须在交易日与今天之间。",
-                    )
-                _require_research_cutoff(
-                    target, self.preview_server.state.research_cutoff
-                )
-                board = values.get("board")
-                if board is not None and board not in TARGET_BOARDS:
-                    raise PreviewHttpError(
-                        400, "LIMIT_RESEARCH_BOARD_INVALID", "涨停专题板别无效"
-                    )
-                limit = _nonnegative_int(values.get("limit", "50"), "limit", 100)
-                result = read_limit_birth_day(
-                    self.preview_server.state.config,
-                    session=target,
-                    cutoff=self.preview_server.state.research_cutoff,
-                    research_date=research_date,
-                    board=board,
-                    symbol=symbol,
-                    offset=_nonnegative_int(values.get("offset", "0"), "offset"),
-                    limit=_positive_int(limit, "limit", 100),
                 )
                 self._send_json(200, {"ok": True, **result})
                 return
@@ -7502,7 +7243,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                                 }
                             )
                         board_limit_coverage = None
-                        if has_applied_migration(config, 127):
+                        if has_applied_migration(self.preview_server.state.config, 127):
                             from stock_a.storage.postgres.limit_research import (
                                 read_board_limit_feedback_in_cursor,
                             )

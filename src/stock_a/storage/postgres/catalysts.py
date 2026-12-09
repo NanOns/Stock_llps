@@ -339,148 +339,13 @@ def _source_gaps(
     return result
 
 
-def read_catalyst_discoveries(
-    config: Mapping[str, Any],
-    *,
-    research_date: date,
-    event_type: str | None,
-    verification: str | None,
-    offset: int,
-    limit: int,
-    market_cutoff: date,
-    view: str | None = None,
-) -> dict[str, Any]:
-    start, end = _day_bounds(research_date)
-    now = datetime.now(timezone.utc)
-    end = min(end, now)
-    evidence_cutoff = now if view == "RETROSPECTIVE" else end
-    predicate = """
-        FROM stock.catalyst_event e
-        CROSS JOIN (SELECT %s::timestamptz AS day_start, %s::timestamptz AS day_end, %s::text AS view) bounds
-        LEFT JOIN LATERAL (
-            SELECT GREATEST(
-                CASE WHEN e.accepted_at >= bounds.day_start THEN e.accepted_at END,
-                CASE WHEN e.verification_at >= bounds.day_start AND e.verification_at < bounds.day_end
-                     THEN e.verification_at END,
-                (SELECT MAX(v.access_attested_at) FROM stock.catalyst_evidence v
-                 WHERE v.catalyst_event_id = e.catalyst_event_id
-                   AND v.access_attested_at >= bounds.day_start AND v.access_attested_at < bounds.day_end
-                   AND v.stance IN ('SUPPORT', 'COUNTER')
-                   AND NOT EXISTS (
-                       SELECT 1 FROM stock.catalyst_evidence earlier
-                       WHERE earlier.catalyst_event_id = v.catalyst_event_id
-                         AND earlier.stance = v.stance AND earlier.supports_fact = v.supports_fact
-                         AND earlier.access_attested_at < bounds.day_start
-                   ))
-            ) AS change_at
-            WHERE bounds.view IS NULL
-        ) activity ON TRUE
-        WHERE (
-            (bounds.view IS NULL AND e.accepted_at < bounds.day_end AND activity.change_at IS NOT NULL)
-            OR (bounds.view = 'AS_KNOWN' AND e.accepted_at < bounds.day_end)
-            OR (bounds.view = 'RETROSPECTIVE' AND COALESCE(e.occurred_date, e.published_date) <= %s)
-        )
-          AND (%s::text IS NULL OR e.event_type = %s)
-          AND (%s::text IS NULL OR CASE WHEN e.verification_at < %s THEN e.verification_status
-                                        ELSE 'UNVERIFIED' END = %s)
-    """
-    params = (
-        start,
-        end,
-        view,
-        research_date,
-        event_type,
-        event_type,
-        verification,
-        evidence_cutoff,
-        verification,
-    )
-    with _transaction(config, write=False) as (_, cursor, _):
-        cursor.execute(f"SELECT COUNT(*) {predicate}", params)
-        (total,) = cursor.fetchone()
-        cursor.execute(
-            f"""SELECT e.*, activity.change_at {predicate}
-                ORDER BY COALESCE(activity.change_at, e.accepted_at) DESC, e.catalyst_event_id DESC
-                OFFSET %s LIMIT %s""",
-            (*params, offset, limit),
-        )
-        items = _records(cursor)
-        event_ids = [item["catalyst_event_id"] for item in items]
-        for event in items:
-            if (
-                event["verification_at"] is None
-                or event["verification_at"] >= evidence_cutoff
-            ):
-                event["verification_status"] = "UNVERIFIED"
-                event["verification_at"] = None
-        cursor.execute(
-            """
-            SELECT evidence_id, catalyst_event_id, url, source_name, title, published_at,
-                   published_date, access_status, access_attested_at, retrieved_at,
-                   supports_fact, stance, accepted_at, first_seen_at
-            FROM stock.catalyst_evidence
-            WHERE catalyst_event_id = ANY(%s::bigint[]) AND accepted_at < %s
-            ORDER BY catalyst_event_id, accepted_at, evidence_id
-            """,
-            (event_ids, evidence_cutoff),
-        )
-        evidence_by_event: dict[int, list[dict[str, Any]]] = {}
-        for evidence in _records(cursor):
-            visible_evidence_access(evidence, before=evidence_cutoff)
-            evidence_by_event.setdefault(evidence["catalyst_event_id"], []).append(
-                evidence
-            )
-        for item in items:
-            item["evidence"] = evidence_by_event.get(item["catalyst_event_id"], [])
-        cursor.execute(
-            """
-            SELECT source_domain, scope_kind, scope_key, requested_from, requested_through,
-                   completed_through, coverage_status, failure_reason, accepted_at,
-                   completed_at, query_scope, query_count, result_count
-            FROM stock.catalyst_source_coverage
-            WHERE accepted_at >= %s AND accepted_at < %s
-            ORDER BY source_domain, scope_kind, scope_key, requested_from
-            """,
-            (start, end),
-        )
-        coverage = _records(cursor)
-        market_coverage = _source_gaps(cursor, day=research_date, before=end)
-        market_session = _market_anchor(
-            cursor, cutoff=min(research_date, market_cutoff), clock=end
-        )
-        pending_t0_count = None
-        if market_session is not None:
-            cursor.execute(
-                f"""
-                SELECT COUNT(*) FROM stock.limit_research_event e
-                JOIN stock.limit_research_coverage_day c ON c.trade_date = e.t0_session
-                WHERE e.currently_confirmed AND NOT c.needs_refresh AND c.computed_at < %s
-                  AND e.t0_session <= %s AND e.first_recorded_at < %s
-                  AND ({_T0_REVIEW_PENDING})
-                """,
-                (end, min(research_date, market_cutoff), end, end),
-            )
-            (pending_t0_count,) = cursor.fetchone()
-    return {
-        "research_date": research_date,
-        "view": view,
-        "cutoff": end,
-        "total": total,
-        "items": items,
-        "coverage": coverage,
-        "market_coverage": market_coverage,
-        "window_start": start,
-        "historical_coverage_recoverable": False,
-        "market_session": market_session,
-        "pending_t0_count": pending_t0_count,
-        "status": "COMPLETE"
-        if all(row["coverage_status"] == "COMPLETE" for row in market_coverage)
-        else "PARTIAL"
-        if total
-        or coverage
-        or any(row["coverage_status"] != "NOT_COMPUTED" for row in market_coverage)
-        else "NOT_COMPUTED",
-    }
+from .catalysts_views import (
+    parse_next_check_fields,
+    read_catalyst_discoveries,
+    read_catalyst_stock,
+    read_catalyst_theme,
+    read_catalyst_themes,
+)
 
 
 _COMPANY_CANDIDATE_LISTING = """
@@ -584,65 +449,6 @@ def read_catalyst_company_candidates(
         )
         items = _records(cursor)
     return {"research_date": research_date, "total": total, "items": items}
-
-
-def read_catalyst_themes(
-    config: Mapping[str, Any],
-    *,
-    research_date: date,
-    state: str | None,
-    query: str | None,
-    offset: int,
-    limit: int,
-    material_only: bool = False,
-) -> dict[str, Any]:
-    _, end = _day_bounds(research_date)
-    predicate = """
-        FROM stock.catalyst_theme t
-        JOIN LATERAL (
-            SELECT day.* FROM stock.catalyst_theme_day day
-            WHERE day.theme_id = t.theme_id AND day.research_date <= %s
-              AND day.accepted_at < %s
-            ORDER BY day.research_date DESC LIMIT 1
-        ) d ON TRUE
-        WHERE (%s::text IS NULL OR d.state = %s)
-          AND (%s::text IS NULL OR strpos(lower(t.name), lower(%s)) > 0)
-          AND (NOT %s OR (d.research_date = %s AND d.change_kind NOT IN ('NO_MATERIAL_CHANGE', 'UNKNOWN')))
-    """
-    params = (
-        research_date,
-        end,
-        state,
-        state,
-        query,
-        query,
-        material_only,
-        research_date,
-    )
-    with _transaction(config, write=False) as (_, cursor, _):
-        cursor.execute(f"SELECT COUNT(*) {predicate}", params)
-        (total,) = cursor.fetchone()
-        cursor.execute(
-            f"""
-            SELECT d.*, t.name, t.scope_description,
-                   d.research_date = %s AS researched_on_date,
-                   (SELECT MAX(prior.research_date) FROM stock.catalyst_theme_day prior
-                    WHERE prior.theme_id = d.theme_id AND prior.research_date <= d.research_date
-                      AND prior.accepted_at < %s
-                      AND prior.change_kind NOT IN ('NO_MATERIAL_CHANGE', 'UNKNOWN')) AS latest_change_date
-            {predicate}
-            ORDER BY d.research_date DESC, d.accepted_at DESC, d.theme_id DESC
-            OFFSET %s LIMIT %s
-            """,
-            (research_date, end, *params, offset, limit),
-        )
-        items = _records(cursor)
-    return {
-        "research_date": research_date,
-        "total": total,
-        "items": items,
-        "status": "PARTIAL" if total else "NOT_COMPUTED",
-    }
 
 
 def _read_quantitative_expectation(
@@ -1043,257 +849,6 @@ def _attach_theme_board_market(
             }
 
 
-def read_catalyst_theme(
-    config: Mapping[str, Any],
-    *,
-    research_date: date,
-    theme_id: int,
-    market_cutoff: date,
-    market_session: date | None,
-    timeline_offset: int = 0,
-    research_offset: int = 0,
-    stock_offset: int = 0,
-    board_offset: int = 0,
-    limit: int = 24,
-) -> dict[str, Any]:
-    _, end = _day_bounds(research_date)
-    end = min(end, datetime.now(timezone.utc))
-    with _transaction(config, write=False) as (_, cursor, _):
-        cursor.execute(
-            """
-            SELECT d.*, t.theme_id, t.name, t.first_seen_at
-            FROM stock.catalyst_theme t
-            LEFT JOIN LATERAL (
-                SELECT day.* FROM stock.catalyst_theme_day day
-                WHERE day.theme_id = t.theme_id AND day.research_date <= %s
-                  AND day.accepted_at < %s
-                ORDER BY day.research_date DESC LIMIT 1
-            ) d ON TRUE
-            WHERE t.theme_id = %s AND t.first_seen_at < %s
-            """,
-            (research_date, end, theme_id, end),
-        )
-        themes = _records(cursor)
-        theme = themes[0] if themes else None
-        source_gaps = (
-            _source_gaps(
-                cursor,
-                day=research_date,
-                before=end,
-                scope_kind="THEME",
-                scope_key=str(theme_id),
-                initial_from=(theme["research_date"] or research_date)
-                if theme
-                else research_date,
-            )
-            if theme
-            else []
-        )
-
-        hypothesis_sources = _hypothesis_sources(
-            cursor, theme.get("hypotheses") if theme else None, before=end
-        )
-        quantitative = (
-            _read_quantitative_expectation(
-                cursor,
-                themes[0]["quantitative_expectation_id"],
-                before=end,
-                market_cutoff=min(research_date, market_cutoff),
-            )
-            if themes and themes[0]["quantitative_expectation_id"] is not None
-            else None
-        )
-        expectation_evidence = None
-        if themes and themes[0]["expectation_evidence_id"] is not None:
-            cursor.execute(
-                """
-                SELECT url, title, source_name, published_at, published_date,
-                       access_status, access_attested_at, retrieved_at
-                FROM stock.catalyst_evidence
-                WHERE catalyst_event_id = %s AND evidence_id = %s AND accepted_at < %s
-                """,
-                (
-                    themes[0]["expectation_event_id"],
-                    themes[0]["expectation_evidence_id"],
-                    end,
-                ),
-            )
-            sources = _records(cursor)
-            expectation_evidence = (
-                visible_evidence_access(sources[0], before=end) if sources else None
-            )
-
-        def page(
-            select: str, scope: str, sort: str, args: tuple[Any, ...], offset: int
-        ) -> tuple[list[dict[str, Any]], int]:
-            cursor.execute(f"SELECT COUNT(*) {scope}", args)
-            (total,) = cursor.fetchone()
-            cursor.execute(
-                f"SELECT {select} {scope} ORDER BY {sort} OFFSET %s LIMIT %s",
-                (*args, offset, limit),
-            )
-            return _records(cursor), total
-
-        timeline, timeline_total = page(
-            "e.*, rel.role, rel.linked_at",
-            """
-            FROM stock.catalyst_theme_event rel JOIN stock.catalyst_event e USING (catalyst_event_id)
-            WHERE rel.theme_id = %s AND rel.linked_at < %s AND e.accepted_at < %s
-            """,
-            "e.accepted_at DESC, e.catalyst_event_id DESC",
-            (theme_id, end, end),
-            timeline_offset,
-        )
-        research_history, research_total = page(
-            "research_date, accepted_at, market_session, state, change_kind, coverage_status, next_check_status",
-            """
-            FROM stock.catalyst_theme_day
-            WHERE theme_id = %s AND research_date <= %s AND accepted_at < %s
-            """,
-            "research_date DESC",
-            (theme_id, research_date, end),
-            research_offset,
-        )
-        cursor.execute(
-            """
-            SELECT catalyst_event_id, evidence_id, url, title, source_name, stance,
-                   supports_fact, access_status, access_attested_at, retrieved_at,
-                   published_at, published_date, accepted_at, first_seen_at
-            FROM stock.catalyst_evidence
-            WHERE catalyst_event_id = ANY(%s::bigint[]) AND accepted_at < %s
-            ORDER BY catalyst_event_id, accepted_at, evidence_id
-            """,
-            ([event["catalyst_event_id"] for event in timeline], end),
-        )
-        evidence_by_event: dict[int, list[dict[str, Any]]] = {}
-        for source in _records(cursor):
-            visible_evidence_access(source, before=end)
-            evidence_by_event.setdefault(source["catalyst_event_id"], []).append(source)
-        for event in timeline:
-            event["evidence"] = evidence_by_event.get(event["catalyst_event_id"], [])
-            if event["verification_at"] is None or event["verification_at"] >= end:
-                event["verification_status"] = "UNVERIFIED"
-                event["verification_at"] = None
-        stock_relations, stock_total = page(
-            """
-                   s.source_symbol, s.listing_start, s.relation_kind, s.direction, s.mechanism,
-                   s.confidence, s.updated_at, e.title AS event_title,
-                   v.title, v.url, v.access_status, v.access_attested_at, v.retrieved_at,
-                   v.published_at, v.published_date, v.first_seen_at, s.catalyst_event_id
-            """,
-            """
-            FROM stock.catalyst_theme_event t
-            JOIN stock.catalyst_stock_relation s USING (catalyst_event_id)
-            JOIN stock.catalyst_event e USING (catalyst_event_id)
-            JOIN stock.catalyst_evidence v USING (catalyst_event_id, evidence_id)
-            WHERE t.theme_id = %s AND t.linked_at < %s AND s.updated_at < %s
-              AND e.accepted_at < %s AND v.accepted_at < %s
-            """,
-            "s.updated_at DESC, s.source_symbol, s.catalyst_event_id",
-            (theme_id, end, end, end, end),
-            stock_offset,
-        )
-        for relation_row in stock_relations:
-            visible_evidence_access(relation_row, before=end)
-        boards, board_total = page(
-            """
-            b.board_kind, b.board_native_id, b.board_name, b.mechanism,
-            b.linked_at, evidence.url, evidence.title
-            """,
-            """
-            FROM stock.catalyst_board_relation b
-            JOIN stock.catalyst_evidence evidence USING (catalyst_event_id, evidence_id)
-            WHERE b.theme_id = %s AND b.linked_at < %s AND evidence.accepted_at < %s
-            """,
-            "b.board_kind, b.board_native_id",
-            (theme_id, end, end),
-            board_offset,
-        )
-        cursor.execute(
-            """
-            SELECT MAX(research_date) FROM stock.catalyst_theme_day
-            WHERE theme_id = %s AND research_date <= %s AND accepted_at < %s
-              AND change_kind NOT IN ('NO_MATERIAL_CHANGE', 'UNKNOWN')
-            """,
-            (theme_id, research_date, end),
-        )
-        (latest_change_date,) = cursor.fetchone()
-        node_event = None
-        if theme and theme["next_check_event_id"] is not None:
-            cursor.execute(
-                """
-                SELECT f.catalyst_event_id, f.title AS event_title, v.title, v.url, v.stance, rel.role,
-                       v.published_at, v.published_date, v.first_seen_at, v.access_attested_at
-                FROM stock.catalyst_theme_event rel
-                JOIN stock.catalyst_event f USING (catalyst_event_id)
-                JOIN stock.catalyst_evidence v USING (catalyst_event_id)
-                WHERE rel.theme_id = %s AND f.catalyst_event_id = %s
-                  AND GREATEST(rel.linked_at, f.accepted_at, v.accepted_at) < %s
-                  AND v.access_status = 'ACCESSED' AND v.access_attested_at < %s
-                  AND v.stance IN ('SUPPORT', 'COUNTER')
-                ORDER BY v.evidence_id
-                """,
-                (theme_id, theme["next_check_event_id"], end, end),
-            )
-            node_event = _records(cursor)
-        market = _read_theme_market(
-            cursor,
-            theme_id=theme_id,
-            session=market_session,
-            before=end,
-            cutoff=market_cutoff,
-        )
-        if market_session is not None and stock_relations:
-            _attach_theme_stock_market(
-                cursor,
-                stock_relations,
-                session=market_session,
-                before=end,
-                cutoff=market_cutoff,
-            )
-        if market_session is not None and boards:
-            _attach_theme_board_market(
-                cursor, boards, session=market_session, before=end, cutoff=market_cutoff
-            )
-    if theme is not None:
-        theme["theme_id"] = theme_id
-        theme["researched_on_date"] = theme["research_date"] == research_date
-        theme["next_check_due"] = bool(
-            theme["next_check_status"] == "PENDING"
-            and (
-                theme["next_check_at"] is not None
-                and theme["next_check_at"] < end
-                or theme["next_check_session"] is not None
-                and market_session is not None
-                and theme["next_check_session"] <= market_session
-            )
-        )
-    return {
-        "research_date": research_date,
-        "theme": theme,
-        "source_gaps": source_gaps,
-        "market_session": market_session,
-        "market": market,
-        "latest_change_date": latest_change_date,
-        "node_evidence": node_event,
-        "hypothesis_sources": hypothesis_sources,
-        "expectation_evidence": expectation_evidence,
-        "quantitative_expectation": quantitative,
-        "timeline": timeline,
-        "research_history": research_history,
-        "stock_relations": stock_relations,
-        "boards": boards,
-        "pagination": {
-            "limit": limit,
-            "timeline": {"offset": timeline_offset, "total": timeline_total},
-            "research": {"offset": research_offset, "total": research_total},
-            "stocks": {"offset": stock_offset, "total": stock_total},
-            "boards": {"offset": board_offset, "total": board_total},
-        },
-        "status": "PARTIAL" if theme and theme["research_date"] else "NOT_COMPUTED",
-    }
-
-
 _EVENT_RESPONSE_SQL = f"""
     WITH days AS (
         SELECT d.session AS session_date, r.qfq_source_capture_id,
@@ -1566,122 +1121,6 @@ def read_catalyst_board(
         "research_date": research_date,
         "items": items,
         "status": "PARTIAL" if items else "NOT_COMPUTED",
-    }
-
-
-def read_catalyst_stock(
-    config: Mapping[str, Any],
-    *,
-    research_date: date,
-    symbol: str,
-    offset: int = 0,
-    limit: int = 24,
-    through: datetime | None = None,
-    market_cutoff: date | None = None,
-) -> dict[str, Any]:
-    _, end = _day_bounds(research_date)
-    end = min(end, through or datetime.now(timezone.utc))
-    with _transaction(config, write=False) as (_, cursor, _):
-        market_session = (
-            _market_anchor(
-                cursor, cutoff=market_cutoff, clock=end, through=research_date
-            )
-            if market_cutoff is not None
-            else None
-        )
-        listing_start = read_financial_listing_start(
-            cursor, symbol=symbol, as_of=research_date, cutoff=end
-        )
-        cursor.execute(
-            """
-            SELECT (
-                SELECT COUNT(*) FROM stock.catalyst_stock_relation r
-                JOIN stock.catalyst_event e USING (catalyst_event_id)
-                JOIN stock.catalyst_evidence v USING (catalyst_event_id, evidence_id)
-                WHERE r.source_symbol = %s AND r.listing_start = %s AND r.updated_at < %s
-                  AND e.accepted_at < %s AND v.accepted_at < %s
-            ), (
-                SELECT COUNT(*) FROM stock.fund_change_fact
-                WHERE source_symbol = %s AND listing_start = %s
-                  AND report_end <= %s AND available_at < %s
-            )
-            """,
-            (
-                symbol,
-                listing_start,
-                end,
-                end,
-                end,
-                symbol,
-                listing_start,
-                research_date,
-                end,
-            ),
-        )
-        event_total, financial_total = cursor.fetchone()
-        cursor.execute(
-            """
-            SELECT r.*, e.title, e.fact_summary, e.published_date, e.published_at, e.first_seen_at,
-                   CASE WHEN e.verification_at < %s THEN e.verification_status ELSE 'UNVERIFIED' END AS verification_status,
-                   evidence.url, evidence.stance, evidence.access_status,
-                   evidence.access_attested_at, evidence.retrieved_at
-            FROM stock.catalyst_stock_relation r
-            JOIN stock.catalyst_event e USING (catalyst_event_id)
-            JOIN stock.catalyst_evidence evidence USING (catalyst_event_id, evidence_id)
-            WHERE r.source_symbol = %s AND r.listing_start = %s AND r.updated_at < %s
-              AND e.accepted_at < %s AND evidence.accepted_at < %s
-            ORDER BY r.updated_at DESC, r.catalyst_event_id DESC OFFSET %s LIMIT %s
-            """,
-            (end, symbol, listing_start, end, end, end, offset, limit),
-        )
-        items = [visible_evidence_access(row, before=end) for row in _records(cursor)]
-        cursor.execute(
-            """
-            SELECT family, report_end, available_at, metric_code, comparison_kind,
-                   change_kind, prior_report_end, prior_value, current_value,
-                   delta_value, native_relative_change, delta_unit, quality, reason
-            FROM stock.fund_change_fact
-            WHERE source_symbol = %s AND listing_start = %s
-              AND report_end <= %s AND available_at < %s
-            ORDER BY available_at DESC, report_end DESC, family, metric_code, comparison_kind
-            OFFSET %s LIMIT %s
-            """,
-            (symbol, listing_start, research_date, end, offset, limit),
-        )
-        financial_changes = _records(cursor)
-        source_gaps = (
-            _source_gaps(
-                cursor,
-                day=research_date,
-                before=end,
-                scope_kind="STOCK",
-                scope_key=symbol,
-                listing_start=listing_start,
-                initial_from=max(listing_start, research_date - timedelta(days=29)),
-            )
-            if through is not None and listing_start is not None
-            else []
-        )
-        review = read_stock_review(
-            cursor,
-            symbol=symbol,
-            listing_start=listing_start,
-            research_date=research_date,
-            before=end,
-        )
-    return {
-        "research_date": research_date,
-        "market_session": market_session,
-        "source_symbol": symbol,
-        "items": items,
-        "financial_changes": financial_changes,
-        **({"source_gaps": source_gaps} if through is not None else {}),
-        "event_total": event_total,
-        "financial_total": financial_total,
-        "review": review,
-        "status": "PARTIAL"
-        if event_total or financial_total or review
-        else "NOT_COMPUTED",
     }
 
 
@@ -4154,28 +3593,38 @@ def _save_limit_assessment(
         (limit_id, research_date),
     )
     links_changed = set(cursor.fetchall()) != set(links)
+    check_at, check_session, check_condition = parse_next_check_fields(
+        item, label="归因验证节点"
+    )
     cursor.execute(
         """
         INSERT INTO stock.limit_catalyst_assessment AS previous
             (limit_event_id, research_date, analysis_cutoff, accepted_at, market_session, review_status,
              attribution_grade, temporal_relation, discovery_relation, summary, counterpoints, hypotheses,
-             company_coverage_id)
-        VALUES (%s, %s, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+             next_check_at, next_check_session, next_check_condition, company_coverage_id)
+        VALUES (%s, %s, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
         ON CONFLICT (limit_event_id, research_date) DO UPDATE SET
             analysis_cutoff = EXCLUDED.analysis_cutoff, accepted_at = EXCLUDED.accepted_at,
             market_session = EXCLUDED.market_session, review_status = EXCLUDED.review_status,
             attribution_grade = EXCLUDED.attribution_grade,
             temporal_relation = EXCLUDED.temporal_relation, discovery_relation = EXCLUDED.discovery_relation,
             summary = EXCLUDED.summary, counterpoints = EXCLUDED.counterpoints,
-            hypotheses = EXCLUDED.hypotheses, company_coverage_id = EXCLUDED.company_coverage_id
+            hypotheses = EXCLUDED.hypotheses,
+            next_check_at = EXCLUDED.next_check_at, next_check_session = EXCLUDED.next_check_session,
+            next_check_condition = EXCLUDED.next_check_condition,
+            company_coverage_id = EXCLUDED.company_coverage_id
         WHERE %s OR previous.analysis_cutoff < %s OR
             ROW(previous.market_session, previous.review_status, previous.attribution_grade,
                 previous.temporal_relation, previous.discovery_relation, previous.summary,
-                previous.counterpoints, previous.hypotheses, previous.company_coverage_id)
+                previous.counterpoints, previous.hypotheses,
+                previous.next_check_at, previous.next_check_session, previous.next_check_condition,
+                previous.company_coverage_id)
             IS DISTINCT FROM
             ROW(EXCLUDED.market_session, EXCLUDED.review_status, EXCLUDED.attribution_grade,
                 EXCLUDED.temporal_relation, EXCLUDED.discovery_relation, EXCLUDED.summary,
-                EXCLUDED.counterpoints, EXCLUDED.hypotheses, EXCLUDED.company_coverage_id)
+                EXCLUDED.counterpoints, EXCLUDED.hypotheses,
+                EXCLUDED.next_check_at, EXCLUDED.next_check_session, EXCLUDED.next_check_condition,
+                EXCLUDED.company_coverage_id)
         RETURNING analysis_cutoff, accepted_at, review_status, attribution_grade
         """,
         (
@@ -4190,6 +3639,9 @@ def _save_limit_assessment(
             _text(item, "summary", 2400),
             _text(item, "counterpoints", 2400) if "counterpoints" in item else None,
             hypotheses,
+            check_at,
+            check_session,
+            check_condition,
             coverage_id if review_status != "PARTIAL" else None,
             links_changed,
             proof_clock,

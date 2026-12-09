@@ -365,6 +365,12 @@ def classify_limit_day(
         total[classification] += 1
         if classification in _TARGET_LEAVES and evidence is not None:
             by_board[evidence.board][classification] += 1
+        elif (
+            classification == "unknown_eligibility"
+            and evidence is not None
+            and evidence.board in TARGET_BOARDS
+        ):
+            by_board[evidence.board]["unknown_eligibility"] += 1
         if classification == "close_limit_up":
             confirmed.add(symbol)
         elif (

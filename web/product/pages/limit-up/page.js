@@ -28,6 +28,29 @@ const ENDPOINT_LABELS = {
   SUSPENSION_ESTIMATE: "已证停牌估值",
 };
 const PAGE_SIZE = 50;
+const LAST_TAB_STORAGE_KEY = "stock_a_limit_up_last_tab";
+const VALID_TABS = new Set([
+  "daily",
+  "tracking",
+  "changes",
+  "clusters",
+  "history",
+]);
+function loadSavedTab() {
+  try {
+    const saved = window.localStorage.getItem(LAST_TAB_STORAGE_KEY);
+    return VALID_TABS.has(saved) ? saved : "daily";
+  } catch {
+    return "daily";
+  }
+}
+function saveLastTab(tab) {
+  try {
+    window.localStorage.setItem(LAST_TAB_STORAGE_KEY, tab);
+  } catch {
+    // 忽略本地存储受限场景
+  }
+}
 function dailyContextRows(facts) {
   const metric = (value, quality) =>
     value == null ? statusLabel(quality || "NOT_COMPUTED") : String(value);
@@ -145,9 +168,9 @@ export function mount(root, context = {}) {
   const symbolFilter = context.params?.symbol;
   let activeTab = themeId
     ? "clusters"
-    : context.params?.tab === "tracking"
-      ? "tracking"
-      : "daily";
+    : context.params?.tab && VALID_TABS.has(context.params.tab)
+      ? context.params.tab
+      : loadSavedTab();
   const header = document.createElement("div");
   header.className = "page-header";
   const title = document.createElement("h1");
@@ -160,13 +183,49 @@ export function mount(root, context = {}) {
   for (const [key, label] of Object.entries(BOARDS)) {
     board.add(new Option(label, key));
   }
-  header.append(title, board);
+  const streakFilter = document.createElement("select");
+  streakFilter.hidden = activeTab !== "daily";
+  streakFilter.setAttribute("aria-label", "连板梯队");
+  for (const [key, label] of [
+    ["", "全部梯队"],
+    ["FIRST", "确切首板"],
+    ["MULTI", "连板"],
+    ["UNKNOWN", "梯队未知"],
+  ]) {
+    streakFilter.add(new Option(label, key));
+  }
+  const oneWordFilter = document.createElement("select");
+  oneWordFilter.hidden = activeTab !== "daily";
+  oneWordFilter.setAttribute("aria-label", "一字涨停");
+  for (const [key, label] of [
+    ["", "全部一字形态"],
+    ["TRUE", "一字涨停"],
+    ["FALSE", "非一字涨停"],
+    ["UNKNOWN", "一字未知"],
+  ]) {
+    oneWordFilter.add(new Option(label, key));
+  }
+  const reviewFilter = document.createElement("select");
+  reviewFilter.hidden = activeTab !== "daily";
+  reviewFilter.setAttribute("aria-label", "催化处置状态");
+  for (const [key, label] of [
+    ["", "全部催化处置"],
+    ["PENDING", "待 AI 核查"],
+    ["PARTIAL", "部分核查"],
+    ["REVIEWED", "已核查"],
+    ["SHARED_REVIEW", "共享主题核查"],
+    ["NO_FINDING", "范围内未检出"],
+    ["FAILED", "核查失败"],
+  ]) {
+    reviewFilter.add(new Option(label, key));
+  }
+  header.append(title, board, streakFilter, oneWordFilter, reviewFilter);
   const summary = document.createElement("div");
   const samples = document.createElement("div");
   samples.className = "panel";
   const details = document.createElement("div");
   const change = document.createElement("select");
-  change.hidden = true;
+  change.hidden = activeTab !== "changes";
   change.setAttribute("aria-label", "变化类别");
   change.add(new Option("全部已证变化", ""));
   for (const [key, label] of Object.entries(CHANGES)) {
@@ -184,9 +243,23 @@ export function mount(root, context = {}) {
   ]) {
     trackingSort.add(new Option(label, value));
   }
-  header.append(trackingSort);
+  const ageMin = document.createElement("input");
+  ageMin.type = "number";
+  ageMin.min = "0";
+  ageMin.max = "30";
+  ageMin.placeholder = "最小日龄";
+  ageMin.setAttribute("aria-label", "最小日龄");
+  ageMin.hidden = !["tracking", "changes"].includes(activeTab);
+  const ageMax = document.createElement("input");
+  ageMax.type = "number";
+  ageMax.min = "0";
+  ageMax.max = "30";
+  ageMax.placeholder = "最大日龄";
+  ageMax.setAttribute("aria-label", "最大日龄");
+  ageMax.hidden = !["tracking", "changes"].includes(activeTab);
+  header.append(trackingSort, ageMin, ageMax);
   const historyFilters = document.createElement("div");
-  historyFilters.hidden = true;
+  historyFilters.hidden = activeTab !== "history";
   const fromDate = document.createElement("input");
   fromDate.type = "date";
   fromDate.setAttribute("aria-label", "样本起始日");
@@ -233,9 +306,16 @@ export function mount(root, context = {}) {
     activeId: activeTab,
     onChange(id) {
       activeTab = id;
+      saveLastTab(id);
       board.hidden = id !== "daily";
+      streakFilter.hidden = id !== "daily";
+      oneWordFilter.hidden = id !== "daily";
+      reviewFilter.hidden = id !== "daily";
       change.hidden = id !== "changes";
-      trackingSort.hidden = !["tracking", "changes"].includes(id);
+      const inTracking = ["tracking", "changes"].includes(id);
+      trackingSort.hidden = !inTracking;
+      ageMin.hidden = !inTracking;
+      ageMax.hidden = !inTracking;
       historyFilters.hidden = id !== "history";
       load();
     },
@@ -281,9 +361,17 @@ export function mount(root, context = {}) {
           : {
               target_session: target,
               board: tab === "daily" ? board.value || undefined : undefined,
+              streak:
+                tab === "daily" ? streakFilter.value || undefined : undefined,
+              one_word:
+                tab === "daily" ? oneWordFilter.value || undefined : undefined,
+              review_status:
+                tab === "daily" ? reviewFilter.value || undefined : undefined,
               symbol:
                 tab !== "clusters" ? symbolFilter || undefined : undefined,
-              theme_id: tab === "clusters" ? themeId : undefined,
+              theme_id: ["clusters", "tracking", "changes"].includes(tab)
+                ? themeId
+                : undefined,
               research_date: ["clusters", "daily"].includes(tab)
                 ? context.params?.researchDate
                 : undefined,
@@ -291,6 +379,14 @@ export function mount(root, context = {}) {
               sort: ["tracking", "changes"].includes(tab)
                 ? trackingSort.value
                 : undefined,
+              age_min:
+                ["tracking", "changes"].includes(tab) && ageMin.value !== ""
+                  ? ageMin.value
+                  : undefined,
+              age_max:
+                ["tracking", "changes"].includes(tab) && ageMax.value !== ""
+                  ? ageMax.value
+                  : undefined,
               unresolved:
                 tab === "tracking" && showUnresolved ? "1" : undefined,
               offset,
@@ -341,6 +437,21 @@ export function mount(root, context = {}) {
               ["判定覆盖", statusLabel(coverage.assessment_status)],
               ["时间质量", statusLabel(coverage.source_scope_quality)],
               ["来源名录证券数", formatInt(coverage.roster_total)],
+              ["目标板别候选（含ST）", formatInt(coverage.target_board)],
+              [
+                "北交所排除 / 其他非目标",
+                `${formatInt(coverage.excluded_bj)} / ${formatInt(coverage.outside_scope)}`,
+              ],
+              ["当日资格未知", formatInt(coverage.unknown_eligibility)],
+              [
+                "ST 已知排除 / ST 未知",
+                `${formatInt(coverage.excluded_st)} / ${formatInt(coverage.unknown_st)}`,
+              ],
+              ["停牌或无涨跌幅不适用", formatInt(coverage.not_applicable)],
+              [
+                "缺 RAW 或限价 / 限价未知",
+                `${formatInt(coverage.missing_raw_or_limit)} / ${formatInt(coverage.unknown_limit)}`,
+              ],
               ["已评估", formatInt(coverage.assessable)],
               ["确认非涨停", formatInt(coverage.close_not_limit_up)],
               ["触板未封", formatInt(coverage.touched_not_closed)],
@@ -353,7 +464,7 @@ export function mount(root, context = {}) {
               ["确认涨停合计", formatInt(coverage.confirmed_total)],
               ...result.boards.map((item) => [
                 BOARDS[item.board],
-                `涨停 ${formatInt(item.close_limit_up)} · 可评估 ${formatInt(item.assessable)} · 板别范围 ${formatInt(item.target_board)}`,
+                `涨停 ${formatInt(item.close_limit_up)} · 可评估 ${formatInt(item.assessable)} · 板别范围 ${formatInt(item.target_board)} · ST排除 ${formatInt(item.excluded_st)} · ST未知 ${formatInt(item.unknown_st)} · 缺RAW/限价 ${formatInt(item.missing_raw_or_limit)} · 限价未知 ${formatInt(item.unknown_limit)}`,
               ]),
             ],
           }),
@@ -524,7 +635,20 @@ export function mount(root, context = {}) {
           t0Date: event.t0_session,
           tradeDate: result.as_of,
         });
+      const currentView = historyParams?.view || "RETROSPECTIVE";
+      const detailViewSelect = document.createElement("select");
+      detailViewSelect.setAttribute("aria-label", "样本详情研究视角");
+      detailViewSelect.add(new Option("当前复盘", "RETROSPECTIVE"));
+      detailViewSelect.add(new Option("截至观察日已保存", "AS_SAVED"));
+      detailViewSelect.value = currentView;
+      detailViewSelect.onchange = () =>
+        loadEvent(eventId, {
+          as_of: result.as_of,
+          research_date: historyParams?.research_date ?? result.as_of,
+          view: detailViewSelect.value,
+        });
       details.replaceChildren(
+        detailViewSelect,
         createEvidenceBlock({
           summary: `${event.source_symbol} · T0 ${event.t0_session}`,
           open: true,
@@ -584,10 +708,44 @@ export function mount(root, context = {}) {
           coordinate,
         ),
       );
+      const chartEvents = [
+        { time: event.t0_session, label: "T0", kind: "event" },
+      ];
+      for (const row of result.observations || []) {
+        const kinds = [
+          ...(row.event_change_kinds || []),
+          ...(row.shared_change_kinds || []),
+        ];
+        if (kinds.includes("RESTART_CANDIDATE")) {
+          chartEvents.push({
+            time: row.trade_date,
+            label: "二次启动",
+            kind: "event",
+          });
+        } else if (kinds.includes("RE_LIMIT")) {
+          chartEvents.push({
+            time: row.trade_date,
+            label: "再涨停",
+            kind: "event",
+          });
+        } else if (kinds.includes("PULLBACK")) {
+          chartEvents.push({
+            time: row.trade_date,
+            label: "回踩",
+            kind: "event",
+          });
+        } else if (kinds.includes("RECOVERY")) {
+          chartEvents.push({
+            time: row.trade_date,
+            label: "恢复",
+            kind: "event",
+          });
+        }
+      }
       detailChart.setOverlays({
         zones: [],
         lines: [],
-        events: [{ time: event.t0_session, label: "T0", kind: "event" }],
+        events: chartEvents,
       });
       details.append(
         createEvidenceBlock({
@@ -613,6 +771,9 @@ export function mount(root, context = {}) {
             ["已保存判断", result.assessment?.summary],
             ["竞争解释", result.assessment?.counterpoints],
             ["归因行情锚", result.assessment?.market_session],
+            ["下一验证时钟", result.assessment?.next_check_at],
+            ["下一验证会话", result.assessment?.next_check_session],
+            ["下一验证条件", result.assessment?.next_check_condition],
           ],
         }),
       );
@@ -1505,7 +1666,12 @@ export function mount(root, context = {}) {
 
   const refresh = () => load();
   trackingSort.addEventListener("change", refresh);
+  ageMin.addEventListener("change", refresh);
+  ageMax.addEventListener("change", refresh);
   board.addEventListener("change", refresh);
+  streakFilter.addEventListener("change", refresh);
+  oneWordFilter.addEventListener("change", refresh);
+  reviewFilter.addEventListener("change", refresh);
   change.addEventListener("change", refresh);
   fromDate.addEventListener("change", refresh);
   untilDate.addEventListener("change", refresh);
@@ -1522,7 +1688,13 @@ export function mount(root, context = {}) {
       detailChart?.destroy();
       unbindDate();
       unbindData();
+      trackingSort.removeEventListener("change", refresh);
+      ageMin.removeEventListener("change", refresh);
+      ageMax.removeEventListener("change", refresh);
       board.removeEventListener("change", refresh);
+      streakFilter.removeEventListener("change", refresh);
+      oneWordFilter.removeEventListener("change", refresh);
+      reviewFilter.removeEventListener("change", refresh);
       change.removeEventListener("change", refresh);
       fromDate.removeEventListener("change", refresh);
       untilDate.removeEventListener("change", refresh);

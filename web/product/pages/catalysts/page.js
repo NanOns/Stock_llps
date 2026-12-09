@@ -40,6 +40,7 @@ function todayInChina() {
 
 export function mount(root, context = {}) {
   let selectedCompany = context.params?.symbol || "";
+  let activeThemeId = null;
   let view = context.params?.symbol
     ? "stock"
     : context.params?.themeId
@@ -58,13 +59,32 @@ export function mount(root, context = {}) {
   day.max = todayInChina();
   day.value = context.params?.researchDate || day.max;
   day.setAttribute("aria-label", "研究自然日");
-  header.append(title, day);
+  const historyView = document.createElement("select");
+  historyView.setAttribute("aria-label", "事件历史研究视图");
+  historyView.add(new Option("当时已知", "AS_KNOWN"));
+  historyView.add(new Option("当前复盘", "RETROSPECTIVE"));
+  header.append(title, day, historyView);
   const form = document.createElement("form");
   form.hidden = view !== "stock";
   const symbol = document.createElement("input");
   symbol.setAttribute("aria-label", "来源证券代码");
   symbol.placeholder = "输入证券代码筛选";
   symbol.value = context.params?.symbol || "";
+  const relationKind = document.createElement("select");
+  relationKind.setAttribute("aria-label", "公司关系类别");
+  for (const [key, label] of [
+    ["", "全部关系"],
+    ["DIRECT", "直接业务"],
+    ["INDIRECT", "间接产业链"],
+    ["CONCEPT", "仅概念映射"],
+    ["UNKNOWN", "关系未知"],
+  ]) {
+    relationKind.add(new Option(label, key));
+  }
+  const reportEnd = document.createElement("input");
+  reportEnd.type = "date";
+  reportEnd.setAttribute("aria-label", "财务报告期");
+  reportEnd.title = "按财务报告期筛选（可选）";
   const find = document.createElement("button");
   find.type = "submit";
   find.textContent = "筛选候选";
@@ -79,11 +99,33 @@ export function mount(root, context = {}) {
     selectedCompany = symbol.value.trim();
     load();
   });
-  form.append(symbol, find, browseCompany);
+  form.append(symbol, relationKind, reportEnd, find, browseCompany);
   const filters = document.createElement("form");
   const search = document.createElement("input");
   search.type = "search";
   search.maxLength = 120;
+  const sourceDomain = document.createElement("select");
+  sourceDomain.setAttribute("aria-label", "事件来源域");
+  for (const [key, label] of [
+    ["", "全部来源域"],
+    ["POLICY", "政策"],
+    ["INDUSTRY", "产业"],
+    ["COMPANY_DISCLOSURE", "公司披露"],
+    ["OVERSEAS", "海外"],
+  ]) {
+    sourceDomain.add(new Option(label, key));
+  }
+  const direction = document.createElement("select");
+  direction.setAttribute("aria-label", "事件传导方向");
+  for (const [key, label] of [
+    ["", "全部方向"],
+    ["POSITIVE", "正向"],
+    ["NEGATIVE", "负向"],
+    ["MIXED", "混合"],
+    ["UNKNOWN", "未知"],
+  ]) {
+    direction.add(new Option(label, key));
+  }
   const verification = document.createElement("select");
   verification.setAttribute("aria-label", "事件核证状态");
   for (const [key, label] of [
@@ -95,25 +137,47 @@ export function mount(root, context = {}) {
   ]) {
     verification.add(new Option(label, key));
   }
+  const themeState = document.createElement("select");
+  themeState.setAttribute("aria-label", "主题研究状态");
+  for (const [key, label] of [
+    ["", "全部主题状态"],
+    ["EARLY", "初始线索"],
+    ["DEVELOPING", "逐步形成"],
+    ["UPGRADING", "实质强化"],
+    ["REALIZING", "有落实证据"],
+    ["MIXED", "分歧"],
+    ["WEAKENING", "证据弱化"],
+    ["INACTIVE", "暂无进展"],
+    ["REFUTED", "已有反证"],
+  ]) {
+    themeState.add(new Option(label, key));
+  }
   const filterButton = document.createElement("button");
   filterButton.type = "submit";
   filterButton.textContent = "筛选";
-  const historyView = document.createElement("select");
-  historyView.setAttribute("aria-label", "事件历史研究视图");
-  historyView.add(new Option("当时已知", "AS_KNOWN"));
-  historyView.add(new Option("当前复盘", "RETROSPECTIVE"));
   const material = document.createElement("select");
   material.setAttribute("aria-label", "主题实质变化");
   material.add(new Option("全部研究", "0"));
   material.add(new Option("有实质变化", "1"));
-  filters.append(search, verification, historyView, material, filterButton);
+  filters.append(
+    search,
+    sourceDomain,
+    direction,
+    verification,
+    themeState,
+    material,
+    filterButton,
+  );
 
   function syncFilters() {
     form.hidden = view !== "stock";
     filters.hidden = view === "stock";
+    sourceDomain.hidden = view === "themes";
+    direction.hidden = view === "themes";
     verification.hidden = view === "themes";
+    themeState.hidden = view !== "themes";
     material.hidden = view !== "themes";
-    historyView.hidden = view !== "history";
+    historyView.hidden = view === "discoveries";
     const label = view === "themes" ? "主题名称" : "事件类别";
     search.placeholder = label;
     search.setAttribute("aria-label", label);
@@ -126,8 +190,12 @@ export function mount(root, context = {}) {
     activeId: view,
     onChange(id) {
       view = id;
+      activeThemeId = null;
       search.value = "";
+      sourceDomain.value = "";
+      direction.value = "";
       verification.value = "";
+      themeState.value = "";
       syncFilters();
       load();
     },
@@ -204,7 +272,7 @@ export function mount(root, context = {}) {
     button.textContent = "查看关联证券首次市场观察";
     const selectedDay = day.value;
     const selectedView =
-      view === "history" ? historyView.value : "RETROSPECTIVE";
+      view === "discoveries" ? "RETROSPECTIVE" : historyView.value;
     const eventController = new AbortController();
     detailController = eventController;
     let feedbackController = null;
@@ -337,6 +405,7 @@ export function mount(root, context = {}) {
   }
 
   async function showTheme(themeId, offsets = {}) {
+    activeThemeId = themeId;
     detailController?.abort();
     detailController = new AbortController();
     const { signal } = detailController;
@@ -344,7 +413,12 @@ export function mount(root, context = {}) {
     try {
       const result = await read(
         "theme",
-        { research_date: day.value, theme_id: themeId, ...offsets },
+        {
+          research_date: day.value,
+          theme_id: themeId,
+          view: historyView.value,
+          ...offsets,
+        },
         signal,
       );
       if (signal.aborted) return;
@@ -376,6 +450,12 @@ export function mount(root, context = {}) {
           open: true,
           rows: [
             ["查看日期", result.research_date],
+            [
+              "研究视角",
+              result.pit_status === "NON_PIT"
+                ? "当前复盘（NON_PIT）"
+                : "当时已知",
+            ],
             ["最近实际研究日", theme?.research_date],
             ["最近实质变化日", result.latest_change_date],
             ["所选行情会话", result.market_session],
@@ -686,6 +766,7 @@ export function mount(root, context = {}) {
   async function load(offset = 0, keepDetails = false) {
     controller?.abort();
     if (!keepDetails) {
+      activeThemeId = null;
       detailController?.abort();
       detailController = null;
       details.replaceChildren();
@@ -712,16 +793,27 @@ export function mount(root, context = {}) {
         {
           research_date: researchDate,
           ...(tab === "stock" && !companyCandidates
-            ? { symbol: selectedCompany, offset, limit: PAGE_LIMIT }
+            ? {
+                symbol: selectedCompany,
+                view: historyView.value,
+                relation_kind: relationKind.value || undefined,
+                report_end: reportEnd.value || undefined,
+                offset,
+                limit: PAGE_LIMIT,
+              }
             : { offset, limit: PAGE_LIMIT }),
           ...(tab === "themes"
             ? {
+                state: themeState.value || undefined,
                 query: search.value.trim() || undefined,
                 material_only: material.value,
+                view: historyView.value,
               }
             : tab !== "stock"
               ? {
                   event_type: search.value.trim() || undefined,
+                  source_domain: sourceDomain.value || undefined,
+                  direction: direction.value || undefined,
                   verification: verification.value || undefined,
                 }
               : {}),
@@ -995,8 +1087,21 @@ export function mount(root, context = {}) {
     event.preventDefault();
     refresh();
   });
+  sourceDomain.addEventListener("change", refresh);
+  direction.addEventListener("change", refresh);
   verification.addEventListener("change", refresh);
-  historyView.addEventListener("change", refresh);
+  themeState.addEventListener("change", refresh);
+  relationKind.addEventListener("change", () => {
+    if (selectedCompany) refresh();
+  });
+  reportEnd.addEventListener("change", () => {
+    if (selectedCompany) refresh();
+  });
+  historyView.addEventListener("change", () => {
+    const reopenTheme = view === "themes" ? activeThemeId : null;
+    load(0, Boolean(reopenTheme));
+    if (reopenTheme) showTheme(reopenTheme);
+  });
   material.addEventListener("change", refresh);
   const unsubscribe = subscribe("business-data-updated", refresh);
   const initialLoad = load();
