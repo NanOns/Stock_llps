@@ -41,72 +41,76 @@ def detect_ex_dividend_events_for_sessions(
     if not ordered_sessions:
         return {}
 
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+    max_session = max(ordered_sessions)
+    with source_raw._transaction(config, write=False, statement_timeout_ms=45000) as (
         _conn,
         cursor,
         _scope,
     ):
         cursor.execute(
             """
-            SELECT d2.source_symbol,
-                   ARRAY_AGG(DISTINCT d2.session_date ORDER BY d2.session_date) AS ex_div_sessions
-            FROM stock.source_raw_daily d2
-            CROSS JOIN LATERAL (
-                SELECT d1.session_date,
-                       d1.raw_close,
-                       d1.qfq_close,
-                       d1.qfq_source_capture_id
-                FROM stock.source_raw_daily d1
-                WHERE d1.source_symbol = d2.source_symbol
-                  AND d1.session_date < d2.session_date
-                  AND d1.bar_status = 'TARGET_PRESENT'
-                  AND d1.qfq_bar_status = 'TARGET_PRESENT'
-                  AND d1.raw_close_quality = 'OBSERVED'
-                  AND d1.qfq_close_quality = 'OBSERVED'
-                  AND d1.raw_close > 0
-                  AND d1.qfq_close > 0
+            WITH valid_bars AS (
+                SELECT source_symbol,
+                       session_date,
+                       raw_close,
+                       raw_preclose,
+                       raw_preclose_quality,
+                       qfq_close,
+                       qfq_preclose,
+                       qfq_preclose_quality,
+                       qfq_source_capture_id,
+                       LAG(raw_close) OVER (
+                           PARTITION BY source_symbol ORDER BY session_date
+                       ) AS prev_raw_close,
+                       LAG(qfq_close) OVER (
+                           PARTITION BY source_symbol ORDER BY session_date
+                       ) AS prev_qfq_close,
+                       LAG(qfq_source_capture_id) OVER (
+                           PARTITION BY source_symbol ORDER BY session_date
+                       ) AS prev_qfq_source_capture_id
+                FROM stock.source_raw_daily
+                WHERE session_date <= %s
+                  AND bar_status = 'TARGET_PRESENT'
+                  AND qfq_bar_status = 'TARGET_PRESENT'
+                  AND raw_close_quality = 'OBSERVED'
+                  AND qfq_close_quality = 'OBSERVED'
+                  AND raw_close > 0
+                  AND qfq_close > 0
                   AND (
-                      d1.qfq_tradestatus_value IS NULL
-                      OR d1.qfq_tradestatus_value::text <> '0'
+                      qfq_tradestatus_value IS NULL
+                      OR qfq_tradestatus_value::text <> '0'
                   )
-                ORDER BY d1.session_date DESC
-                LIMIT 1
-            ) prev_bar
-            WHERE d2.session_date = ANY(%s::date[])
-              AND d2.bar_status = 'TARGET_PRESENT'
-              AND d2.qfq_bar_status = 'TARGET_PRESENT'
-              AND d2.raw_close_quality = 'OBSERVED'
-              AND d2.raw_preclose_quality = 'OBSERVED'
-              AND d2.qfq_close_quality = 'OBSERVED'
-              AND d2.qfq_preclose_quality = 'OBSERVED'
-              AND d2.raw_close > 0
-              AND d2.raw_preclose > 0
-              AND d2.qfq_close > 0
-              AND d2.qfq_preclose > 0
+            )
+            SELECT source_symbol,
+                   ARRAY_AGG(DISTINCT session_date ORDER BY session_date) AS ex_div_sessions
+            FROM valid_bars
+            WHERE session_date = ANY(%s::date[])
+              AND prev_raw_close IS NOT NULL
+              AND raw_preclose_quality = 'OBSERVED'
+              AND qfq_preclose_quality = 'OBSERVED'
+              AND raw_preclose > 0
+              AND qfq_preclose > 0
               AND (
-                  d2.qfq_tradestatus_value IS NULL
-                  OR d2.qfq_tradestatus_value::text <> '0'
-              )
-              AND (
-                  abs(d2.qfq_preclose - prev_bar.qfq_close) > 0.0001
+                  abs(qfq_preclose - prev_qfq_close)
+                      > GREATEST(0.0001, prev_qfq_close * 0.00001)
                   OR (
-                      d2.raw_preclose <> prev_bar.raw_close
-                      AND d2.qfq_source_capture_id IS DISTINCT FROM prev_bar.qfq_source_capture_id
-                      AND prev_bar.qfq_close = prev_bar.raw_close
+                      raw_preclose <> prev_raw_close
+                      AND qfq_source_capture_id IS DISTINCT FROM prev_qfq_source_capture_id
+                      AND prev_qfq_close = prev_raw_close
                   )
                   OR (
-                      d2.raw_preclose = prev_bar.raw_close
-                      AND d2.qfq_source_capture_id IS DISTINCT FROM prev_bar.qfq_source_capture_id
+                      raw_preclose = prev_raw_close
+                      AND qfq_source_capture_id IS DISTINCT FROM prev_qfq_source_capture_id
                       AND abs(
-                          (prev_bar.qfq_close / prev_bar.raw_close)
-                          - (d2.qfq_close / d2.raw_close)
+                          (prev_qfq_close / prev_raw_close)
+                          - (qfq_close / raw_close)
                       ) > 0.0001
                   )
               )
-            GROUP BY d2.source_symbol
-            ORDER BY d2.source_symbol
+            GROUP BY source_symbol
+            ORDER BY source_symbol
             """,
-            (ordered_sessions,),
+            (max_session, ordered_sessions),
         )
         out: dict[str, tuple[date, ...]] = {}
         for row in cursor.fetchall():
@@ -755,7 +759,7 @@ def backfill_ex_dividend_qfq_history(
             ex_div_events_out[sym] = [d.isoformat() for d in ev_days]
             ex_div_sessions_out[sym] = ev_days[0].isoformat()
 
-    with source_raw._transaction(config, write=True, statement_timeout_ms=60000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=120000) as (
         _conn,
         cursor,
         _scope,

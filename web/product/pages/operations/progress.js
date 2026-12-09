@@ -6,6 +6,7 @@
  */
 
 import { createEvidenceBlock } from "../../components/evidence.js";
+import { openConfirmModal } from "../../components/modal.js";
 import { createStatusView } from "../../components/status-view.js";
 import { formatDurationMs, formatInt } from "../../core/format.js";
 import {
@@ -17,6 +18,7 @@ import { notifyBusinessDataUpdated, setRunningJob } from "../../core/state.js";
 import {
   cancelWaitingJobRetry,
   fetchLatestDataJob,
+  startDataJob,
   triggerJobRetryNow,
 } from "./data.js";
 
@@ -911,11 +913,44 @@ export function mountJobProgressPanel(container, { mode }) {
 
     body.appendChild(hero);
 
-    // 失败时醒目报错条
+    // 失败时醒目报错条（含大范围历史清空安全熔断确认入口）
     if (errorText) {
       const errBox = document.createElement("div");
       errBox.className = "ops-error-banner text-sm";
-      errBox.textContent = `失败原因：${errorText}`;
+      const isLargeInvalidationGuard =
+        job.last_error_code === "LARGE_INVALIDATION_CONFIRMATION_REQUIRED" ||
+        String(errorText).includes(
+          "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
+        ) ||
+        String(errorText).includes("安全熔断保护");
+      if (isLargeInvalidationGuard && job.mode === "MANUAL_DAILY") {
+        const msgSpan = document.createElement("span");
+        msgSpan.textContent = `⚠️ ${errorText}`;
+        const confirmBtn = document.createElement("button");
+        confirmBtn.type = "button";
+        confirmBtn.className = "btn btn-sm btn-danger";
+        confirmBtn.style.marginLeft = "12px";
+        confirmBtn.textContent = "确认大范围清空并继续";
+        confirmBtn.addEventListener("click", () => {
+          openConfirmModal({
+            title: "⚠️ 确认继续执行大范围历史清空与重算",
+            bodyText: `${errorText}\n\n点击「确认继续」将放行本次大范围历史下游清空并继续执行日更；若怀疑存在异常，请点击「取消」先排查。`,
+            confirmLabel: "确认继续",
+            cancelLabel: "取消（先排查）",
+            danger: true,
+            onConfirm: async () => {
+              await startDataJob({
+                mode: "MANUAL_DAILY",
+                confirm_large_invalidation: true,
+              });
+              pollOnce();
+            },
+          });
+        });
+        errBox.append(msgSpan, confirmBtn);
+      } else {
+        errBox.textContent = `失败原因：${errorText}`;
+      }
       body.appendChild(errBox);
     }
 

@@ -1520,6 +1520,7 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         if hasattr(self, "state") and hasattr(self.state, "data_jobs"):
+            self.state.data_jobs.stop_plan_cache_warmup()
             self.state.data_jobs.stop_daily_scheduler()
         super().server_close()
 
@@ -12046,6 +12047,7 @@ def run_preview_server(
         else f"常驻动态交易日模式（当前有效日 {state.research_cutoff.isoformat()}，18:30 门槛 + 个股探测）"
     )
     state.data_jobs.start_daily_scheduler()
+    state.data_jobs.start_plan_cache_warmup()
     print(
         f"Stock A 本机来源级研究预览已启动：http://127.0.0.1:28766/（{mode_hint}；Ctrl+C安全停止）"
     )

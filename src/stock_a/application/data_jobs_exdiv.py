@@ -141,21 +141,12 @@ def run_ex_dividend_rebase_in_source_stage(
         )
         aff_by_sym = rebase_tx_summary.get("affected_sessions_by_symbol") or {}
 
-        # C01/F04：区分严格纯比例、误差区间相容与真实非比例修订；
-        # 绝不将全批最早除权日传给非比例修订用于截断非冻结历史失效，
-        # 同时在混合批次中对无关股/严格股保留真实 T0 冻结出生证据，仅对真实非比例股替换其受影响出生证据。
-        all_strict_pure = bool(pure_events) and not non_pure_syms
-        pure_ev_days = [
-            d
-            for evs in pure_events.values()
-            for d in (evs or ())
-            if type(d) is date and d <= cutoff
-        ]
-        preserve_t0_before = (
-            (min(pure_ev_days) if pure_ev_days else target_day)
-            if all_strict_pure
-            else None
-        )
+        # C01/F04 + 用户明确批准的半 ULP 舍入相容稳定策略：
+        # - STRICT_PROPORTIONAL 与 ROUNDING_COMPATIBLE_PROPORTIONAL（在真实保存字段精度半 ULP 误差界内
+        #   严格证明纯比例换基，且无 RAW/状态/质量/量额变化）统一走除权定向收敛（仅失效 >= 除权日 +
+        #   跨除权日前瞻/共享基准/M5 对照组），避免任意分红除权股因 BaoStock 小数舍入触发全市场 30+ 天重算；
+        # - 仅真实非比例修订（true_non_prop_syms，即 NON_PROPORTIONAL_OR_UNPROVEN）按其实际变化日期走
+        #   非纯比例/混合批次失效路径，绝不放行真实异常数据。
         true_non_prop_syms = tuple(
             sorted(
                 {
@@ -165,41 +156,87 @@ def run_ex_dividend_rebase_in_source_stage(
                 }
             )
         )
-        rounding_ev_days = [
-            d
-            for evs in rounding_events.values()
-            for d in (evs or ())
-            if type(d) is date and d <= cutoff
-        ]
-        ev_boundary_days = pure_ev_days + rounding_ev_days
+        convergent_pure_events: dict[str, tuple[date, ...]] = {}
+        for src_map in (pure_events, rounding_events):
+            if not isinstance(src_map, Mapping):
+                continue
+            for raw_sym, raw_evs in src_map.items():
+                sym_u = str(raw_sym).strip().upper()
+                if not sym_u:
+                    continue
+                evs = {d for d in (raw_evs or ()) if type(d) is date and d <= cutoff}
+                if evs:
+                    merged_evs = set(convergent_pure_events.get(sym_u, ())) | evs
+                    convergent_pure_events[sym_u] = tuple(sorted(merged_evs))
+
+        all_convergent_pure = bool(convergent_pure_events) and not true_non_prop_syms
+        convergent_ev_days = [d for evs in convergent_pure_events.values() for d in evs]
+        preserve_t0_before = (
+            (min(convergent_ev_days) if convergent_ev_days else target_day)
+            if all_convergent_pure
+            else None
+        )
         preserve_frozen_evidence_before = (
-            min(ev_boundary_days)
-            if ev_boundary_days
+            min(convergent_ev_days)
+            if convergent_ev_days
             else (target_day if true_non_prop_syms else None)
         )
-        # 非纯比例股按实际变化日期集合失效（不用全批写入日期并集）
+        # 仅真实非比例股按其实际变化日期集合失效（不用全批写入日期并集）
         non_pure_changed = sorted(
             {
                 d
-                for s in non_pure_syms
+                for s in true_non_prop_syms
                 for d in (actual_changed_by_sym.get(s) or aff_by_sym.get(s) or ())
                 if type(d) is date and d <= cutoff
             }
         )
-        return data_job_pg.invalidate_derived_for_raw_price_changes_in_cursor(
-            cursor,
-            changed_sessions=affected_dates,
-            raw_changed_sessions=(),
-            changed_symbols=rebased_syms,
-            cutoff=cutoff,
-            current_job_id=job_id,
-            preserve_frozen_t0_before=preserve_t0_before,
-            preserve_frozen_evidence_before=preserve_frozen_evidence_before,
-            pure_proportional_ex_div_events_by_symbol=pure_events,
-            non_proportional_symbols=non_pure_syms,
-            true_non_proportional_symbols=true_non_prop_syms or None,
-            non_proportional_changed_sessions=non_pure_changed or None,
+        live_cb = (
+            plan.get("_live_progress_callback") if isinstance(plan, Mapping) else None
         )
+        if callable(live_cb):
+            live_cb(
+                {
+                    "stage_code": "SOURCE_BAOSTOCK_PRICES",
+                    "stage_label": "BaoStock股票日线价格",
+                    "phase": "INVALIDATING_DOWNSTREAM",
+                }
+            )
+        from stock_a.application.data_jobs import DataJobError
+        from stock_a.storage.postgres.data_jobs_invalidation import (
+            LargeInvalidationConfirmationRequiredError,
+        )
+
+        guard_days = (
+            15
+            if (
+                isinstance(plan, Mapping)
+                and plan.get("mode") == "MANUAL_DAILY"
+                and not bool(plan.get("_confirm_large_invalidation"))
+            )
+            else None
+        )
+        try:
+            return data_job_pg.invalidate_derived_for_raw_price_changes_in_cursor(
+                cursor,
+                changed_sessions=affected_dates,
+                raw_changed_sessions=(),
+                changed_symbols=rebased_syms,
+                cutoff=cutoff,
+                current_job_id=job_id,
+                preserve_frozen_t0_before=preserve_t0_before,
+                preserve_frozen_evidence_before=preserve_frozen_evidence_before,
+                pure_proportional_ex_div_events_by_symbol=convergent_pure_events,
+                non_proportional_symbols=true_non_prop_syms,
+                true_non_proportional_symbols=true_non_prop_syms or None,
+                non_proportional_changed_sessions=non_pure_changed or None,
+                max_unconfirmed_invalidation_days=guard_days,
+            )
+        except LargeInvalidationConfirmationRequiredError as guard_err:
+            raise DataJobError(
+                "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
+                str(guard_err),
+                status=409,
+            ) from guard_err
 
     ex_div_backfill = backfill_ex_dividend_qfq_history(
         config,

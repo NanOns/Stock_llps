@@ -126,6 +126,9 @@ _MIGRATION_FILES = (
     "0112_stock_risk_r2_acute_shock_and_exposures.sql",
     "0113_source_raw_daily_coverage_covering_index.sql",
     "0114_market_breadth_change_cross_capture_comparable.sql",
+    "0115_source_raw_daily_qfq_universe_cover_idx.sql",
+    "0116_overview_d2_and_daily_plan_watermark_indexes.sql",
+    "0117_forward_path_and_qfq_universe_cover_indexes.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -221,6 +224,9 @@ _TASK_SCOPE_MIGRATIONS = {
     "T22_STOCK_RISK_R2_ACUTE_SHOCK_AND_EXPOSURES_20261207": frozenset({112}),
     "T23_SOURCE_RAW_DAILY_COVERAGE_COVER_IDX_20261207": frozenset({113}),
     "T24_MARKET_BREADTH_CHANGE_CROSS_CAPTURE_20261209": frozenset({114}),
+    "T25_QFQ_UNIVERSE_COVER_INDEX_20261209": frozenset({115}),
+    "T26_OVERVIEW_D2_AND_WATERMARK_INDEXES_20261209": frozenset({116}),
+    "T27_FORWARD_PATH_AND_QFQ_UNIVERSE_COVER_IDX_20261209": frozenset({117}),
 }
 _BASE_TABLES = {
     "installation_identity",
@@ -526,6 +532,9 @@ _RELATIONS_BY_MIGRATION_COUNT[111] = _RELATIONS_BY_MIGRATION_COUNT[110]
 _RELATIONS_BY_MIGRATION_COUNT[112] = _RELATIONS_BY_MIGRATION_COUNT[111]
 _RELATIONS_BY_MIGRATION_COUNT[113] = _RELATIONS_BY_MIGRATION_COUNT[112]
 _RELATIONS_BY_MIGRATION_COUNT[114] = _RELATIONS_BY_MIGRATION_COUNT[113]
+_RELATIONS_BY_MIGRATION_COUNT[115] = _RELATIONS_BY_MIGRATION_COUNT[114]
+_RELATIONS_BY_MIGRATION_COUNT[116] = _RELATIONS_BY_MIGRATION_COUNT[115]
+_RELATIONS_BY_MIGRATION_COUNT[117] = _RELATIONS_BY_MIGRATION_COUNT[116]
 
 
 class BindingRefused(Exception):

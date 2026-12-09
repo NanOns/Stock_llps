@@ -17,6 +17,35 @@ import {
 } from "./data.js";
 import { mountJobProgressPanel } from "./progress.js";
 
+const LARGE_RECOMPUTE_GUARD_DAYS = 15;
+
+function summarizePlanPendingScope(plan) {
+  const daySet = new Set();
+  const stageSet = new Set();
+  if (Array.isArray(plan?.stage_units)) {
+    for (const u of plan.stage_units) {
+      if (!u || u.status !== "NOT_STARTED") continue;
+      if (u.target_session) daySet.add(String(u.target_session));
+      if (u.stage_code) stageSet.add(String(u.stage_code).split(":", 1)[0]);
+    }
+  }
+  if (
+    daySet.size === 0 &&
+    Array.isArray(plan?.daily_scope_summary?.missing_sessions)
+  ) {
+    for (const d of plan.daily_scope_summary.missing_sessions) {
+      if (d) daySet.add(String(d));
+    }
+  }
+  const days = Array.from(daySet).sort();
+  return {
+    dayCount: days.length,
+    firstSession: days[0] || null,
+    lastSession: days[days.length - 1] || null,
+    stageCount: stageSet.size,
+  };
+}
+
 export function mount(root) {
   let destroyed = false;
   let ctrl = new AbortController();
@@ -221,6 +250,21 @@ export function mount(root) {
         timingText = `${modeTag} ${totalMs}ms（本地 PG/缓存 ${pgMs}ms ｜ 外部来源探测 ${probeText}，不含浏览器等待）`;
       }
 
+      const pendingScope = summarizePlanPendingScope(plan);
+      const pendingDaysText =
+        pendingScope.dayCount > 0
+          ? `${pendingScope.dayCount} 个交易日（${pendingScope.firstSession}${
+              pendingScope.lastSession &&
+              pendingScope.lastSession !== pendingScope.firstSession
+                ? ` ～ ${pendingScope.lastSession}`
+                : ""
+            }）${
+              pendingScope.dayCount >= LARGE_RECOMPUTE_GUARD_DAYS
+                ? " ⚠️ 触发大范围重算保护"
+                : ""
+            }`
+          : "0 天（无需补算）";
+
       planBody.appendChild(
         createEvidenceBlock({
           summary: `计划判定：${statusLabel(planKind)}（${executable ? "可执行" : "当前只读或无需执行"}）`,
@@ -235,6 +279,7 @@ export function mount(root) {
                 caps?.research_cutoff ||
                 "—",
             ],
+            ["待算交易日范围", pendingDaysText],
             ["最新日期判定", resolutionText],
             ["检查耗时拆分", timingText],
             [
@@ -282,9 +327,39 @@ export function mount(root) {
             lastPlan.blocked_reasons.includes("DATA_EXECUTION_NOT_AUTHORIZED")
           ));
     if (!lastPlan || !canStart) return;
+    const scope = summarizePlanPendingScope(lastPlan);
+    if (scope.dayCount >= LARGE_RECOMPUTE_GUARD_DAYS) {
+      const warnNode = document.createElement("div");
+      warnNode.style.display = "flex";
+      warnNode.style.flexDirection = "column";
+      warnNode.style.gap = "8px";
+      const p1 = document.createElement("div");
+      p1.textContent = `检测到本次日更计划将重新计算/补齐 ${scope.dayCount} 个交易日（${scope.firstSession} ～ ${scope.lastSession}，涉及 ${scope.stageCount || "多个"} 个阶段），已超过单次常规保护阈值（${LARGE_RECOMPUTE_GUARD_DAYS} 天）。`;
+      const p2 = document.createElement("div");
+      p2.className = "text-muted text-sm";
+      p2.textContent =
+        "正常盘后日更通常仅处理 1～2 个交易日。如果本次并非你预期的历史大范围补算或清空重算，可能是未覆盖到的除权换基或上游边界问题导致，继续执行耗时极长。请确认是否继续？";
+      warnNode.append(p1, p2);
+      openConfirmModal({
+        title: "⚠️ 大范围历史重算保护提醒",
+        bodyNode: warnNode,
+        confirmLabel: "确认继续执行",
+        cancelLabel: "取消（先排查）",
+        danger: true,
+        onConfirm: async () => {
+          await startDataJob({
+            mode: "MANUAL_DAILY",
+            confirm_large_invalidation: true,
+          });
+          progressHandle?.refresh();
+        },
+      });
+      return;
+    }
     openConfirmModal({
       title: "确认启动一键数据日更",
-      bodyText: "将按最新只读检查计划执行全链日更（已有合法事实不重复采集）。",
+      bodyText:
+        "将按最新只读检查计划执行全链日更（已有合法事实不重复采集；若运行中触发大范围历史清空将自动熔断并提示确认）。",
       confirmLabel: "启动日更",
       onConfirm: async () => {
         await startDataJob({ mode: "MANUAL_DAILY" });

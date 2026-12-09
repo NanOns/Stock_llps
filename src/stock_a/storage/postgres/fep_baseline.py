@@ -14,16 +14,23 @@ from stock_a.storage.postgres.source_raw import _transaction
 
 _TABLE = "source_fep_baseline_facts"
 # C05：严格与轻量 FEP 统一复用同一合法多捕获 QFQ 研究总体口径（主板/创业板/科创板，核 BAOSTOCK + cutoff + adjustflag='2' 请求闭合）
+# 先物化合法 (capture_id, source_code) 请求集再与日线表做双键 Hash Join，避免 PG 选 Merge Join(capture_id) 产生千万级笛卡尔积。
 _VALID_QFQ_RESEARCH_UNIVERSE_SQL = (
-    "SELECT r.session_date, r.source_symbol FROM stock.source_raw_daily r "
-    "JOIN stock.source_captures qc ON qc.capture_id=r.qfq_source_capture_id "
-    "AND qc.provider='BAOSTOCK' AND qc.range_start_session<=r.session_date "
-    "AND qc.range_end_session>=r.session_date AND qc.range_end_session<=%s "
-    "AND qc.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[] "
-    "JOIN stock.source_capture_requests qreq ON qreq.capture_id=r.qfq_source_capture_id "
-    "AND qreq.source_code=r.source_code AND qreq.adjustment_flag='2' "
+    "WITH valid_qfq_reqs AS MATERIALIZED ("
+    "SELECT qreq.capture_id, qreq.source_code, qc.range_start_session, qc.range_end_session "
+    "FROM stock.source_captures qc "
+    "JOIN stock.source_capture_requests qreq ON qreq.capture_id=qc.capture_id "
+    "AND qreq.adjustment_flag='2' "
     "AND qreq.request_status IN ('COMPLETED','NO_DATA') "
     "AND (qreq.request_status='NO_DATA' OR qreq.completed_through_session>=qreq.range_end_session) "
+    "WHERE qc.provider='BAOSTOCK' AND qc.range_end_session<=%s "
+    "AND qc.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]"
+    ") "
+    "SELECT r.session_date, r.source_symbol FROM stock.source_raw_daily r "
+    "JOIN valid_qfq_reqs vq ON vq.capture_id=r.qfq_source_capture_id "
+    "AND vq.source_code=r.source_code "
+    "AND vq.range_start_session<=r.session_date "
+    "AND vq.range_end_session>=r.session_date "
     "WHERE r.session_date=ANY(%s::date[]) AND r.qfq_source_capture_id IS NOT NULL "
     "AND r.board IN ('MAIN_BOARD','GEM','STAR_BOARD')"
 )
@@ -2006,7 +2013,7 @@ def inspect_fep_baseline_scope_completeness(
     import copy as _fep_copy
 
     with _FEP_SCOPE_MEM_CACHE_LOCK:
-        with _transaction(config, write=False, statement_timeout_ms=10000) as (
+        with _transaction(config, write=False, statement_timeout_ms=30000) as (
             _,
             fp_cursor,
             _,
@@ -2375,7 +2382,7 @@ def _inspect_fep_baseline_scope_lightweight(
     }
     complete_states = {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
 
-    with _transaction(config, write=False, statement_timeout_ms=30000) as (
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,

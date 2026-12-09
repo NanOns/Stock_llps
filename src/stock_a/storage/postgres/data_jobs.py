@@ -17906,7 +17906,9 @@ def read_forward_path_due_complete_batch(
     if not need_check:
         return result
     sessions_list = sorted(need_check)
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+    min_session = sessions_list[0]
+    max_session = sessions_list[-1]
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -17915,7 +17917,9 @@ def read_forward_path_due_complete_batch(
             """WITH qfq_universe AS MATERIALIZED (
                    SELECT raw.session_date, raw.source_symbol
                    FROM stock.source_raw_daily raw
-                   WHERE raw.session_date = ANY(%s::date[])
+                   WHERE raw.session_date >= %s
+                     AND raw.session_date <= %s
+                     AND raw.session_date = ANY(%s::date[])
                      AND raw.qfq_source_capture_id IS NOT NULL
                      AND raw.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
                ),
@@ -17935,7 +17939,9 @@ def read_forward_path_due_complete_batch(
                    LEFT JOIN qfq_universe q
                      ON q.session_date = f.target_session
                     AND q.source_symbol = f.source_symbol
-                   WHERE f.target_session = ANY(%s::date[])
+                   WHERE f.target_session >= %s
+                     AND f.target_session <= %s
+                     AND f.target_session = ANY(%s::date[])
                      AND f.horizon = ANY(%s::smallint[])
                      AND f.price_coordinate = 'FORWARD_ADJUSTED'
                      AND f.scope = 'NON_PIT_EXPLORATORY'
@@ -17949,7 +17955,15 @@ def read_forward_path_due_complete_batch(
                FROM qfq_cnt qc
                LEFT JOIN fp_agg fa
                  ON fa.target_session = qc.session_date""",
-            (sessions_list, sessions_list, sorted(all_horizons)),
+            (
+                min_session,
+                max_session,
+                sessions_list,
+                min_session,
+                max_session,
+                sessions_list,
+                sorted(all_horizons),
+            ),
         )
         expected_by_sess: dict[date, int] = {}
         fp_stats: dict[tuple[date, int], tuple[int, int]] = {}
@@ -17987,7 +18001,7 @@ def read_sector_followup_due_complete_batch(
     if not need_check:
         return result
     t0_list = sorted(need_check)
-    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,

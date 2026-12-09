@@ -19,6 +19,27 @@ from typing import Any
 from uuid import UUID
 
 
+class LargeInvalidationConfirmationRequiredError(RuntimeError):
+    """大范围历史下游清空触发安全熔断保护，需用户明确二次确认后方可继续。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        affected_day_count: int,
+        first_session: date,
+        last_session: date,
+        sample_symbols: Sequence[str] = (),
+        ex_dividend_targeted: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.affected_day_count = int(affected_day_count)
+        self.first_session = first_session
+        self.last_session = last_session
+        self.sample_symbols = tuple(sample_symbols)
+        self.ex_dividend_targeted = bool(ex_dividend_targeted)
+
+
 def invalidate_derived_for_raw_price_changes_in_cursor(
     cursor: Any,
     *,
@@ -35,6 +56,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     non_proportional_symbols: Sequence[str] | None = None,
     true_non_proportional_symbols: Sequence[str] | None = None,
     non_proportional_changed_sessions: Sequence[date] | None = None,
+    max_unconfirmed_invalidation_days: int | None = None,
 ) -> dict[str, Any]:
     """在既有PG写事务cursor内执行Raw/QFQ价格变化后的下游派生事实与任务进度失效。
 
@@ -186,6 +208,29 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     price_limit_sessions = _window_forward(raw_changed_set, 1)
     streak_min_day = min(raw_changed_set) if raw_changed_set else None
     market_scope_base_days = ex_div_from_days if ex_dividend_targeted else changed_set
+    if (
+        max_unconfirmed_invalidation_days is not None
+        and max_unconfirmed_invalidation_days > 0
+    ):
+        historical_inv_days = sorted(d for d in market_scope_base_days if d < cutoff)
+        if len(historical_inv_days) >= max_unconfirmed_invalidation_days:
+            sample_syms = symbol_list[:6]
+            sym_note = (
+                f"（涉及股票 {len(symbol_list)} 只，样例：{', '.join(sample_syms)}）"
+                if sample_syms
+                else ""
+            )
+            raise LargeInvalidationConfirmationRequiredError(
+                f"安全熔断保护：本次价格变更/除权换基将触发清空并重算 {len(historical_inv_days)} 个历史交易日"
+                f"（{historical_inv_days[0].isoformat()} ～ {historical_inv_days[-1].isoformat()}）的下游派生事实"
+                f"{sym_note}，已超过单次免确认阈值（{max_unconfirmed_invalidation_days} 天）。"
+                "已中止清空并保留原有历史数据，请核实后在日更界面确认是否继续。",
+                affected_day_count=len(historical_inv_days),
+                first_session=historical_inv_days[0],
+                last_session=historical_inv_days[-1],
+                sample_symbols=sample_syms,
+                ex_dividend_targeted=ex_dividend_targeted,
+            )
     breadth_sessions: set[date] = set()
     for base in market_scope_base_days:
         breadth_sessions.add(base)
@@ -518,70 +563,112 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             d1_sessions.add(effective_business_preserve)
     d0_list = sorted(d0_focus_sessions)
     d1_list = sorted(d1_sessions)
+
+    def _delete_unprotected_rule_evaluations_by_days(
+        days: Sequence[date],
+    ) -> tuple[int, set[date]]:
+        """按单交易日分批删除未被保护外键引用的规则评估行，避免跨多日单句外键检查超时。"""
+        total_deleted = 0
+        deleted_days: set[date] = set()
+        cs_set = set(cs_list)
+        for day in days:
+            if day in cs_set or not symbol_list:
+                cursor.execute(
+                    """DELETE FROM stock.source_rule_evaluations r
+                       WHERE r.target_session = %s
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_research_enrollments e
+                             WHERE e.rule_fact_id = r.id
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_research_enrollments e
+                             WHERE e.previous_rule_fact_id = r.id
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_t0_early_observation_facts t
+                             WHERE t.rule_fact_id = r.id
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_research_observation_segment_days s
+                             WHERE s.anchor_rule_fact_id = r.id
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_research_observation_segment_days s
+                             WHERE s.evidence_rule_fact_id = r.id
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_rps_pulse_t0_change_facts p
+                             WHERE p.rule_fact_id = r.id
+                         )""",
+                    (day,),
+                )
+            else:
+                cursor.execute(
+                    """DELETE FROM stock.source_rule_evaluations r
+                       WHERE r.target_session = %s
+                         AND r.source_symbol = ANY(%s::text[])
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_research_enrollments e
+                             WHERE e.rule_fact_id = r.id
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_research_enrollments e
+                             WHERE e.previous_rule_fact_id = r.id
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_t0_early_observation_facts t
+                             WHERE t.rule_fact_id = r.id
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_research_observation_segment_days s
+                             WHERE s.anchor_rule_fact_id = r.id
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_research_observation_segment_days s
+                             WHERE s.evidence_rule_fact_id = r.id
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.source_rps_pulse_t0_change_facts p
+                             WHERE p.rule_fact_id = r.id
+                         )""",
+                    (day, symbol_list),
+                )
+            if cursor.rowcount:
+                total_deleted += int(cursor.rowcount)
+                deleted_days.add(day)
+        return total_deleted, deleted_days
+
     if d0_list:
-        cursor.execute(
-            """DELETE FROM stock.source_d0_formal_admission_day_facts
-               WHERE target_session = ANY(%s::date[])
-                 AND (
-                     target_session = ANY(%s::date[])
-                     OR %s::text[] IS NULL
-                     OR source_symbol = ANY(%s::text[])
-                 )
-               RETURNING target_session""",
-            (d0_list, cs_list, symbol_list or None, symbol_list or None),
-        )
-        d0_adm_rows = cursor.fetchall()
+        d0_adm_deleted = 0
+        d0_adm_days: set[date] = set()
+        for d0_day in d0_list:
+            cursor.execute(
+                """DELETE FROM stock.source_d0_formal_admission_day_facts
+                   WHERE target_session = %s
+                     AND (
+                         target_session = ANY(%s::date[])
+                         OR %s::text[] IS NULL
+                         OR source_symbol = ANY(%s::text[])
+                     )""",
+                (d0_day, cs_list, symbol_list or None, symbol_list or None),
+            )
+            if cursor.rowcount:
+                d0_adm_deleted += int(cursor.rowcount)
+                d0_adm_days.add(d0_day)
         _mark(
             "stock.source_d0_formal_admission_day_facts",
             d0_focus_sessions,
-            len(d0_adm_rows),
-            actual_deleted_days={r[0] for r in d0_adm_rows if type(r[0]) is date},
+            d0_adm_deleted,
+            actual_deleted_days=d0_adm_days,
         )
-        cursor.execute(
-            """WITH protected AS (
-                   SELECT rule_fact_id AS id
-                   FROM stock.source_research_enrollments
-                   WHERE rule_fact_id IS NOT NULL
-                   UNION
-                   SELECT previous_rule_fact_id AS id
-                   FROM stock.source_research_enrollments
-                   WHERE previous_rule_fact_id IS NOT NULL
-                   UNION
-                   SELECT rule_fact_id AS id
-                   FROM stock.source_t0_early_observation_facts
-                   WHERE rule_fact_id IS NOT NULL
-                   UNION
-                   SELECT anchor_rule_fact_id AS id
-                   FROM stock.source_research_observation_segment_days
-                   WHERE anchor_rule_fact_id IS NOT NULL
-                   UNION
-                   SELECT evidence_rule_fact_id AS id
-                   FROM stock.source_research_observation_segment_days
-                   WHERE evidence_rule_fact_id IS NOT NULL
-                   UNION
-                   SELECT rule_fact_id AS id
-                   FROM stock.source_rps_pulse_t0_change_facts
-                   WHERE rule_fact_id IS NOT NULL
-               )
-               DELETE FROM stock.source_rule_evaluations r
-               WHERE r.target_session = ANY(%s::date[])
-                 AND (
-                     r.target_session = ANY(%s::date[])
-                     OR %s::text[] IS NULL
-                     OR r.source_symbol = ANY(%s::text[])
-                 )
-                 AND NOT EXISTS (
-                     SELECT 1 FROM protected p WHERE p.id = r.id
-                 )
-               RETURNING r.target_session""",
-            (d0_list, cs_list, symbol_list or None, symbol_list or None),
+        re_deleted, re_deleted_days = _delete_unprotected_rule_evaluations_by_days(
+            d0_list
         )
-        re_rows = cursor.fetchall()
         _mark(
             "stock.source_rule_evaluations",
             d0_focus_sessions,
-            len(re_rows),
-            actual_deleted_days={r[0] for r in re_rows if type(r[0]) is date},
+            re_deleted,
+            actual_deleted_days=re_deleted_days,
         )
 
     if d1_list:
@@ -876,197 +963,163 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 actual_deleted_days=enrollment_seed_days if enr_del_cnt else (),
             )
         cursor.execute(
-            """DELETE FROM stock.source_t0_early_observation_facts t
-               WHERE EXISTS (
-                   SELECT 1 FROM stock.source_d0_launch_day_facts d
-                   WHERE d.id = t.d0_fact_id
-                     AND d.target_session = ANY(%s::date[])
-                     AND (
-                         d.target_session = ANY(%s::date[])
-                         OR %s::text[] IS NULL
-                         OR d.source_symbol = ANY(%s::text[])
-                     )
-               )
-               RETURNING t.target_session""",
+            """SELECT d.id
+               FROM stock.source_d0_launch_day_facts d
+               WHERE d.target_session = ANY(%s::date[])
+                 AND (
+                     d.target_session = ANY(%s::date[])
+                     OR %s::text[] IS NULL
+                     OR d.source_symbol = ANY(%s::text[])
+                 )""",
             (d0_list, cs_list, symbol_list or None, symbol_list or None),
         )
-        early_d0_rows = cursor.fetchall()
+        d0_fact_ids = [int(row[0]) for row in cursor.fetchall()]
+        early_d0_rows: list[Any] = []
+        if d0_fact_ids:
+            cursor.execute(
+                """DELETE FROM stock.source_t0_early_observation_facts
+                   WHERE d0_fact_id = ANY(%s::bigint[])
+                   RETURNING target_session""",
+                (d0_fact_ids,),
+            )
+            early_d0_rows = cursor.fetchall()
         _mark(
             "stock.source_t0_early_observation_facts",
             d0_focus_sessions,
             len(early_d0_rows),
             actual_deleted_days={r[0] for r in early_d0_rows if type(r[0]) is date},
         )
-        cursor.execute(
-            """WITH protected AS (
-                   SELECT rule_fact_id AS id
-                   FROM stock.source_research_enrollments
-                   WHERE rule_fact_id IS NOT NULL
-                   UNION
-                   SELECT previous_rule_fact_id AS id
-                   FROM stock.source_research_enrollments
-                   WHERE previous_rule_fact_id IS NOT NULL
-                   UNION
-                   SELECT rule_fact_id AS id
-                   FROM stock.source_t0_early_observation_facts
-                   WHERE rule_fact_id IS NOT NULL
-                   UNION
-                   SELECT anchor_rule_fact_id AS id
-                   FROM stock.source_research_observation_segment_days
-                   WHERE anchor_rule_fact_id IS NOT NULL
-                   UNION
-                   SELECT evidence_rule_fact_id AS id
-                   FROM stock.source_research_observation_segment_days
-                   WHERE evidence_rule_fact_id IS NOT NULL
-                   UNION
-                   SELECT rule_fact_id AS id
-                   FROM stock.source_rps_pulse_t0_change_facts
-                   WHERE rule_fact_id IS NOT NULL
-               )
-               DELETE FROM stock.source_rule_evaluations r
-               WHERE r.target_session = ANY(%s::date[])
-                 AND (
-                     r.target_session = ANY(%s::date[])
-                     OR %s::text[] IS NULL
-                     OR r.source_symbol = ANY(%s::text[])
-                 )
-                 AND NOT EXISTS (
-                     SELECT 1 FROM protected p WHERE p.id = r.id
-                 )
-               RETURNING r.target_session""",
-            (d0_list, cs_list, symbol_list or None, symbol_list or None),
+        re2_deleted, re2_deleted_days = _delete_unprotected_rule_evaluations_by_days(
+            d0_list
         )
-        re2_rows = cursor.fetchall()
-        if re2_rows:
+        if re2_deleted:
             _mark(
                 "stock.source_rule_evaluations",
                 d0_focus_sessions,
-                len(re2_rows),
-                actual_deleted_days={r[0] for r in re2_rows if type(r[0]) is date},
+                re2_deleted,
+                actual_deleted_days=re2_deleted_days,
             )
-        cursor.execute(
-            """DELETE FROM stock.source_d0_launch_day_facts d
-               WHERE d.target_session = ANY(%s::date[])
-                 AND (
-                     d.target_session = ANY(%s::date[])
-                     OR %s::text[] IS NULL
-                     OR d.source_symbol = ANY(%s::text[])
-                 )
-                 AND NOT EXISTS (
-                     SELECT 1 FROM stock.source_research_enrollments e
-                     WHERE e.d0_fact_id = d.id OR e.adjacent_d0_fact_id = d.id
-                 )
-               RETURNING d.target_session""",
-            (d0_list, cs_list, symbol_list or None, symbol_list or None),
-        )
-        d0l_rows = cursor.fetchall()
+        d0l_deleted = 0
+        d0l_deleted_days: set[date] = set()
+        for d0_day in d0_list:
+            cursor.execute(
+                """DELETE FROM stock.source_d0_launch_day_facts d
+                   WHERE d.target_session = %s
+                     AND (
+                         d.target_session = ANY(%s::date[])
+                         OR %s::text[] IS NULL
+                         OR d.source_symbol = ANY(%s::text[])
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM stock.source_research_enrollments e
+                         WHERE e.d0_fact_id = d.id
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM stock.source_research_enrollments e
+                         WHERE e.adjacent_d0_fact_id = d.id
+                     )""",
+                (d0_day, cs_list, symbol_list or None, symbol_list or None),
+            )
+            if cursor.rowcount:
+                d0l_deleted += int(cursor.rowcount)
+                d0l_deleted_days.add(d0_day)
         _mark(
             "stock.source_d0_launch_day_facts",
             d0_focus_sessions,
-            len(d0l_rows),
-            actual_deleted_days={r[0] for r in d0l_rows if type(r[0]) is date},
+            d0l_deleted,
+            actual_deleted_days=d0l_deleted_days,
         )
         cursor.execute(
-            """DELETE FROM stock.source_rps_pulse_t0_change_facts r
-               WHERE EXISTS (
-                   SELECT 1 FROM stock.source_pool_seed_day_facts s
-                   WHERE s.id = r.previous_seed_fact_id
-                     AND s.target_session = ANY(%s::date[])
-                     AND (
-                         s.target_session = ANY(%s::date[])
-                         OR %s::text[] IS NULL
-                         OR s.source_symbol = ANY(%s::text[])
-                     )
-               )
-               RETURNING r.target_session""",
+            """SELECT s.id
+               FROM stock.source_pool_seed_day_facts s
+               WHERE s.target_session = ANY(%s::date[])
+                 AND (
+                     s.target_session = ANY(%s::date[])
+                     OR %s::text[] IS NULL
+                     OR s.source_symbol = ANY(%s::text[])
+                 )""",
             (d0_list, cs_list, symbol_list or None, symbol_list or None),
         )
-        rps_seed_rows = cursor.fetchall()
+        seed_ids = [int(row[0]) for row in cursor.fetchall()]
+        if seed_ids:
+            cursor.execute(
+                """DELETE FROM stock.source_rps_pulse_t0_change_facts
+                   WHERE previous_seed_fact_id = ANY(%s::bigint[])
+                   RETURNING target_session""",
+                (seed_ids,),
+            )
+            rps_seed_rows = cursor.fetchall()
+            cursor.execute(
+                """DELETE FROM stock.source_t0_early_observation_facts
+                   WHERE seed_fact_id = ANY(%s::bigint[])
+                   RETURNING target_session""",
+                (seed_ids,),
+            )
+            early_seed_rows = cursor.fetchall()
+            cursor.execute(
+                """DELETE FROM stock.source_d0_formal_admission_day_facts
+                   WHERE seed_fact_id = ANY(%s::bigint[])
+                   RETURNING target_session""",
+                (seed_ids,),
+            )
+            adm_seed_rows = cursor.fetchall()
+            cursor.execute(
+                """DELETE FROM stock.source_pool_seed_day_facts
+                   WHERE id = ANY(%s::bigint[])
+                   RETURNING target_session""",
+                (seed_ids,),
+            )
+            seed_del_rows = cursor.fetchall()
+        else:
+            rps_seed_rows = []
+            early_seed_rows = []
+            adm_seed_rows = []
+            seed_del_rows = []
         _mark(
             "stock.source_rps_pulse_t0_change_facts",
             d0_focus_sessions,
             len(rps_seed_rows),
             actual_deleted_days={r[0] for r in rps_seed_rows if type(r[0]) is date},
         )
-        cursor.execute(
-            """DELETE FROM stock.source_t0_early_observation_facts t
-               WHERE EXISTS (
-                   SELECT 1 FROM stock.source_pool_seed_day_facts s
-                   WHERE s.id = t.seed_fact_id
-                     AND s.target_session = ANY(%s::date[])
-                     AND (
-                         s.target_session = ANY(%s::date[])
-                         OR %s::text[] IS NULL
-                         OR s.source_symbol = ANY(%s::text[])
-                     )
-               )
-               RETURNING t.target_session""",
-            (d0_list, cs_list, symbol_list or None, symbol_list or None),
-        )
-        early_seed_rows = cursor.fetchall()
         _mark(
             "stock.source_t0_early_observation_facts",
             d0_focus_sessions,
             len(early_seed_rows),
             actual_deleted_days={r[0] for r in early_seed_rows if type(r[0]) is date},
         )
-        cursor.execute(
-            """DELETE FROM stock.source_d0_formal_admission_day_facts a
-               WHERE EXISTS (
-                   SELECT 1 FROM stock.source_pool_seed_day_facts s
-                   WHERE s.id = a.seed_fact_id
-                     AND s.target_session = ANY(%s::date[])
-                     AND (
-                         s.target_session = ANY(%s::date[])
-                         OR %s::text[] IS NULL
-                         OR s.source_symbol = ANY(%s::text[])
-                     )
-               )
-               RETURNING a.target_session""",
-            (d0_list, cs_list, symbol_list or None, symbol_list or None),
-        )
-        adm_seed_rows = cursor.fetchall()
         _mark(
             "stock.source_d0_formal_admission_day_facts",
             d0_focus_sessions,
             len(adm_seed_rows),
             actual_deleted_days={r[0] for r in adm_seed_rows if type(r[0]) is date},
         )
-        cursor.execute(
-            """DELETE FROM stock.source_pool_seed_day_facts s
-               WHERE s.target_session = ANY(%s::date[])
-                 AND (
-                     s.target_session = ANY(%s::date[])
-                     OR %s::text[] IS NULL
-                     OR s.source_symbol = ANY(%s::text[])
-                 )
-               RETURNING s.target_session""",
-            (d0_list, cs_list, symbol_list or None, symbol_list or None),
-        )
-        seed_del_rows = cursor.fetchall()
         _mark(
             "stock.source_pool_seed_day_facts",
             d0_focus_sessions,
             len(seed_del_rows),
             actual_deleted_days={r[0] for r in seed_del_rows if type(r[0]) is date},
         )
-        cursor.execute(
-            """DELETE FROM stock.source_d0_scenario_day_facts
-               WHERE target_session = ANY(%s::date[])
-                 AND (
-                     target_session = ANY(%s::date[])
-                     OR %s::text[] IS NULL
-                     OR source_symbol = ANY(%s::text[])
-                 )
-               RETURNING target_session""",
-            (d0_list, cs_list, symbol_list or None, symbol_list or None),
-        )
-        d0s_del_rows = cursor.fetchall()
+        d0s_del_total = 0
+        d0s_del_days: set[date] = set()
+        for d0_day in d0_list:
+            cursor.execute(
+                """DELETE FROM stock.source_d0_scenario_day_facts
+                   WHERE target_session = %s
+                     AND (
+                         target_session = ANY(%s::date[])
+                         OR %s::text[] IS NULL
+                         OR source_symbol = ANY(%s::text[])
+                     )""",
+                (d0_day, cs_list, symbol_list or None, symbol_list or None),
+            )
+            if cursor.rowcount:
+                d0s_del_total += int(cursor.rowcount)
+                d0s_del_days.add(d0_day)
         _mark(
             "stock.source_d0_scenario_day_facts",
             d0_focus_sessions,
-            len(d0s_del_rows),
-            actual_deleted_days={r[0] for r in d0s_del_rows if type(r[0]) is date},
+            d0s_del_total,
+            actual_deleted_days=d0s_del_days,
         )
 
     prof_list = sorted(profile_sessions)
