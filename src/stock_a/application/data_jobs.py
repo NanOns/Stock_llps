@@ -4659,7 +4659,6 @@ def build_data_job_plan(
             "price_capture_version_count": len(price_capture_inputs),
         },
         "stage_units": units,
-        "planned_unit_count": len(units),
         "endpoint_capture_ids_by_session": endpoint_capture_ids_by_session,
         "endpoint_capture_ids_by_session_coordinate": (
             endpoint_capture_ids_by_session_coordinate
@@ -13695,7 +13694,7 @@ def _execute_baostock_universe_stage(
             )
         basic_row_count = int(basic_write["row_count"])
         basic_source_capture_id = capture_id
-        from datetime import datetime, timezone
+        from datetime import timezone
 
         from stock_a.sources.baostock.identity import classify_baostock_board
         from stock_a.storage.postgres import baostock_price_facts
