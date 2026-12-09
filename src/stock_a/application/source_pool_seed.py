@@ -1511,7 +1511,7 @@ def compute_source_pool_seed(
                 break
     except Exception:
         pool_faulted = True
-        if pool is not None:
+        if pool is not None and not using_shared_pool:
             from stock_a.application.pg_price_profiles import (
                 shutdown_process_pool_safely as _shutdown_seed_pool,
             )

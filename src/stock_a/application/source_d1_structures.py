@@ -3090,7 +3090,7 @@ def discover_source_d1_structures(
     except Exception:
         for _pending_fut in compute_futures:
             _pending_fut.cancel()
-        if compute_pool is not None:
+        if compute_pool is not None and owns_compute_pool:
             from stock_a.application.pg_price_profiles import (
                 shutdown_process_pool_safely as _shutdown_d1_pool,
             )

@@ -17464,51 +17464,6 @@ def _execute_shared_production_chain_impl(
                 if isinstance(ep_by_day_d0, Mapping) and day_text in ep_by_day_d0
                 else source_capture_id
             )
-            day_profile_fallback_window = int(
-                d0_history_windows.get(
-                    day_text,
-                    profile_windows.get(
-                        day_text, plan.get("profile_history_session_count") or 1
-                    ),
-                )
-            )
-            resolved_d0_profile_window = day_profile_fallback_window
-            if include_d0 and day_text not in pending_profile_days_set:
-                try:
-                    exact_profiles, resolved_d0_profile_window = (
-                        _resolve_unique_complete_profile_snapshot(
-                            day,
-                            fallback_window=day_profile_fallback_window,
-                        )
-                    )
-                except DataJobError:
-                    exact_profiles = []
-            else:
-                exact_profiles = []
-            if day_source_capture_id is None and include_d0:
-                if not exact_profiles:
-                    profile_snapshots = source_symbol_price_profile_snapshots(
-                        config, max_target_session=day
-                    )
-                    exact_profiles = [
-                        item
-                        for item in profile_snapshots.get("snapshots", ())
-                        if item.get("target_session") == day_text
-                        and item.get("history_session_count")
-                        == resolved_d0_profile_window
-                        and item.get("complete") is True
-                        and type(item.get("source_capture_id")) is int
-                    ]
-                profile_capture_ids = {
-                    item["source_capture_id"]
-                    for item in exact_profiles
-                    if type(item.get("source_capture_id")) is int
-                }
-                if len(profile_capture_ids) == 1:
-                    # Recover the real target-day provenance from the already
-                    # produced, complete Profile scope; never use another date's
-                    # capture or an arbitrary maximum ID.
-                    day_source_capture_id = next(iter(profile_capture_ids))
             day_units = [
                 unit
                 for unit in plan.get("stage_units", ())
@@ -17536,7 +17491,6 @@ def _execute_shared_production_chain_impl(
             ]
             if not day_units:
                 continue
-            profile_history_count = int(resolved_d0_profile_window)
             d1_history_count = int(
                 d1_history_windows.get(
                     day_text, plan.get("d1_calculation_session_count") or 2
@@ -17546,6 +17500,51 @@ def _execute_shared_production_chain_impl(
             early_resolved_d0_d1_keys: set[tuple[Any, ...]] = set()
             day_after_launch_holder: dict[str, Any] = {}
             try:
+                day_profile_fallback_window = int(
+                    d0_history_windows.get(
+                        day_text,
+                        profile_windows.get(
+                            day_text, plan.get("profile_history_session_count") or 1
+                        ),
+                    )
+                )
+                resolved_d0_profile_window = day_profile_fallback_window
+                if include_d0 and day_text not in pending_profile_days_set:
+                    exact_profiles, resolved_d0_profile_window = (
+                        _resolve_unique_complete_profile_snapshot(
+                            day,
+                            fallback_window=day_profile_fallback_window,
+                            error_code="D0_PROFILE_REVISION_AMBIGUOUS",
+                            error_message=f"{day_text}没有唯一完整的Core/Profile事实。",
+                        )
+                    )
+                else:
+                    exact_profiles = []
+                if day_source_capture_id is None and include_d0:
+                    if not exact_profiles:
+                        profile_snapshots = source_symbol_price_profile_snapshots(
+                            config, max_target_session=day
+                        )
+                        exact_profiles = [
+                            item
+                            for item in profile_snapshots.get("snapshots", ())
+                            if item.get("target_session") == day_text
+                            and item.get("history_session_count")
+                            == resolved_d0_profile_window
+                            and item.get("complete") is True
+                            and type(item.get("source_capture_id")) is int
+                        ]
+                    profile_capture_ids = {
+                        item["source_capture_id"]
+                        for item in exact_profiles
+                        if type(item.get("source_capture_id")) is int
+                    }
+                    if len(profile_capture_ids) == 1:
+                        # Recover the real target-day provenance from the already
+                        # produced, complete Profile scope; never use another date's
+                        # capture or an arbitrary maximum ID.
+                        day_source_capture_id = next(iter(profile_capture_ids))
+                profile_history_count = int(resolved_d0_profile_window)
                 day_cross_section_scope = (
                     plan.get("_cross_section_scope_by_day", {}).get(day_text)
                     if isinstance(plan.get("_cross_section_scope_by_day"), Mapping)
@@ -17839,12 +17838,17 @@ def _execute_shared_production_chain_impl(
                     error=error,
                     message_prefix="D0/D1计算、typed写入或读回未闭合",
                 )
-                if str(getattr(error, "code", "")) in {
-                    "D1_COMPUTE_WORKER_TIMEOUT",
-                    "D1_COMPUTE_WORKER_BROKEN",
-                    "SEED_COMPUTE_WORKER_TIMEOUT",
-                    "SEED_COMPUTE_WORKER_BROKEN",
-                }:
+                if (
+                    str(getattr(error, "code", ""))
+                    in {
+                        "D1_COMPUTE_WORKER_TIMEOUT",
+                        "D1_COMPUTE_WORKER_BROKEN",
+                        "SEED_COMPUTE_WORKER_TIMEOUT",
+                        "SEED_COMPUTE_WORKER_BROKEN",
+                    }
+                    or getattr(_d0_d1_shared_pool, "_broken", False)
+                    or getattr(_d0_d1_shared_pool, "_shutdown", False)
+                ):
                     _d0_d1_pool_faulted = True
                     if _d0_d1_shared_pool is not None:
                         from stock_a.application.pg_price_profiles import (
