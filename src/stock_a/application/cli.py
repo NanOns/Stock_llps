@@ -50,6 +50,33 @@ def main(argv: list[str] | None = None) -> int:
             return _run_pg_identity(args)
         if args.command == "pg-bind":
             return _run_pg_bind(args)
+        if args.command == "pg-calibrate-completeness":
+            from stock_a.application.runtime_config import load_runtime_config
+            from stock_a.storage.postgres.completeness_ledger import (
+                DERIVED_MODULE_REQUIRED_TABLES,
+                SOURCE_DOMAINS,
+                calibrate_source_session_completeness,
+            )
+            from stock_a.research.entry_context.sessions import _load_calendar
+
+            config, _ = load_runtime_config()
+            cutoff = _parse_session_date(args.cutoff)
+            sessions = {_parse_session_date(value) for value in args.session}
+            if not sessions <= {
+                day for day in _load_calendar(cutoff)[3] if day <= cutoff
+            }:
+                raise ValueError("拟校准会话必须在官方截止范围内")
+            if set(args.source_domain or ()) - SOURCE_DOMAINS:
+                raise ValueError("存在未登记的来源域")
+            result = calibrate_source_session_completeness(
+                config,
+                cutoff=cutoff,
+                sessions=sorted(sessions),
+                domains=args.source_domain,
+                derived_modules=args.module or list(DERIVED_MODULE_REQUIRED_TABLES),
+            )
+            _emit(result)
+            return _EXIT_OK
         if args.command == "source-tdx-sector-members":
             return _run_source_tdx_sector_members(args)
         if args.command == "source-cache":

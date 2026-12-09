@@ -1044,10 +1044,16 @@ def backfill_ex_dividend_qfq_history(
         if expected_keys_written:
             from stock_a.storage.postgres import completeness_ledger
 
-            completeness_ledger.mark_qfq_exdiv_dirty_edges_in_cursor(
+            dirty_days = completeness_ledger.mark_qfq_exdiv_dirty_edges_in_cursor(
                 cursor,
                 dirty_symbol_dates=sorted(expected_keys_written.keys()),
                 reason="EXDIV_REBASE_WRITTEN",
+            )
+            completeness_ledger.refresh_price_domain_completeness_in_cursor(
+                cursor,
+                sessions=sorted({day for _, day in expected_keys_written}),
+                domains=("BAOSTOCK_QFQ",),
+                dirty_qfq_sessions=dirty_days,
             )
 
         # E03：在同一写事务内执行派生失效回调；若回调抛异常，本批换基与派生失效一起原子回滚
@@ -1090,7 +1096,6 @@ def backfill_ex_dividend_qfq_history(
             in_tx_callback_result = on_rebased_in_tx(cursor, rebase_tx_summary)
 
     # 4. 事务提交后独立只读事务读回核验；C02：写事务已提交，无论读回是否抛异常均须清旧缓存
-    from stock_a.application import pg_price_profiles
     from stock_a.storage.postgres import data_jobs as data_job_pg
 
     try:
@@ -1194,10 +1199,7 @@ def backfill_ex_dividend_qfq_history(
                     f"除权换基独立读回 {sym} 区间未通过经济坐标连续可比核验。",
                 )
     finally:
-        baostock_price_facts.clear_baostock_price_catalog_cache()
         data_job_pg.clear_raw_coverage_caches()
-        data_job_pg.clear_watermark_caches()
-        pg_price_profiles.clear_profile_snapshots_cache()
 
     updated_rows_by_session: dict[str, int] = {}
     for _sym, sdate in expected_keys_written:

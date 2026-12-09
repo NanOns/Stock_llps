@@ -3647,6 +3647,8 @@ def run_r04_d2_and_downstream_day(
         session_date=target_session,
         calendar_id=calendar_id,
         rule_identity=rule_identity,
+        expected_entities=all_symbols,
+        expected_seed_symbols=tuple(seed_by_symbol),
         episodes=episodes_to_upsert,
         day_states=day_states_to_persist,
         primary_projections=primaries_to_persist,

@@ -157,43 +157,25 @@ def complete_module_write_in_cursor(
     row_count: int = 0,
     expected_row_count: int | None = None,
     completeness_status: str = "COMPLETE",
-    verified_tables: Sequence[str] | None = None,
     calendar_revision: str | None = None,
     profile_history_session_count: int | None = None,
     d1_history_session_count: int | None = None,
     industry_snapshot_id: int | None = None,
     concept_snapshot_id: int | None = None,
     due_cutoff_session: date | None = None,
+    verified_research_cutoff: date | None = None,
     has_due_holes: bool = False,
     invalidated_reason: str | None = None,
 ) -> str:
-    """在真实业务 Writer 事务末尾登记派生模块完成状态，严禁单表部分完成或存在到期空洞时提前标 COMPLETE。"""
+    """登记调用方在真实写事务内已经独立核验的模块状态。"""
     norm_mod = str(module_code).strip().upper()
     norm_scope = str(scope_key or "DEFAULT").strip()
-    required_tables = DERIVED_MODULE_REQUIRED_TABLES.get(norm_mod, ())
 
     eff_status = str(completeness_status).strip().upper()
     eff_reason = invalidated_reason
     eff_due = due_cutoff_session if norm_mod in DUE_CUTOFF_MODULES else None
 
     if eff_status == "COMPLETE":
-        # 多表模块必须核验全部必要子表均已在事务内闭合
-        if len(required_tables) > 1:
-            if verified_tables is None:
-                eff_status = "INCOMPLETE"
-                eff_reason = "MULTITABLE_VERIFICATION_MISSING"
-                eff_due = None
-            else:
-                verified_set = {
-                    str(t).strip() for t in verified_tables if str(t).strip()
-                }
-                missing_tbls = [t for t in required_tables if t not in verified_set]
-                if missing_tbls:
-                    eff_status = "INCOMPLETE"
-                    eff_reason = (
-                        f"MULTITABLE_PARTIAL_INCOMPLETE:{','.join(missing_tbls)}"
-                    )
-                    eff_due = None
         # 独立预期行数校验（允许合法零结果 expected_row_count == 0 and row_count == 0）
         if (
             eff_status == "COMPLETE"
@@ -227,6 +209,7 @@ def complete_module_write_in_cursor(
         industry_snapshot_id=industry_snapshot_id,
         concept_snapshot_id=concept_snapshot_id,
         due_cutoff_session=eff_due,
+        verified_research_cutoff=verified_research_cutoff,
         invalidated_reason=eff_reason,
     )
     return eff_status
@@ -244,13 +227,18 @@ def compute_verified_due_cutoff_for_horizons(
 
     返回 (verified_due_cutoff_session, has_due_holes, is_finally_closed)：
     - 若 research_cutoff 之前存在任意已到期但未完成的期限，has_due_holes=True，返回 (None, True, False)；
-    - 若全部已到期期限均闭合：verified_due_cutoff_session=research_cutoff，has_due_holes=False；
+    - 若全部已到期期限均闭合，以截止日和最大适用端点的较早者为水位；
     - 仅当最大适用期限也已到期且全部闭合时 is_finally_closed=True。
     """
     ordered_cal = sorted({d for d in official_sessions if type(d) is date})
     horizons = sorted({int(h) for h in applicable_horizons if int(h) > 0})
     done_set = {int(h) for h in completed_horizons if int(h) > 0}
-    if not horizons or t0_session not in ordered_cal:
+    if (
+        not horizons
+        or t0_session not in ordered_cal
+        or research_cutoff not in ordered_cal
+        or research_cutoff < t0_session
+    ):
         return None, True, False
     t0_idx = ordered_cal.index(t0_session)
     due_horizons: list[int] = []
@@ -265,7 +253,11 @@ def compute_verified_due_cutoff_for_horizons(
     if missing_due:
         return None, True, False
     is_finally_closed = max(horizons) in done_set and max(horizons) in due_horizons
-    return research_cutoff, False, is_finally_closed
+    return (
+        ordered_cal[t0_idx + max(horizons)] if is_finally_closed else research_cutoff,
+        False,
+        is_finally_closed,
+    )
 
 
 def upsert_source_session_completeness_in_cursor(
@@ -285,6 +277,8 @@ def upsert_source_session_completeness_in_cursor(
     calendar_revision: str | None = None,
     invalidated_reason: str | None = None,
     preserve_clean_exdiv: bool = False,
+    scope_capture_id: int | None = None,
+    input_through_session: date | None = None,
 ) -> None:
     """在既有 PG 写事务内 UPSERT 第一层来源域完整度状态。"""
     if source_domain not in SOURCE_DOMAINS:
@@ -342,13 +336,15 @@ def upsert_source_session_completeness_in_cursor(
                 concept_snapshot_id,
                 industry_completeness_status,
                 concept_completeness_status,
+                scope_capture_id,
+                input_through_session,
                 calendar_revision,
                 invalidated_reason,
                 last_verified_at,
                 updated_at
             )
             VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                 clock_timestamp(), clock_timestamp()
             )
             ON CONFLICT (source_domain, session_date) DO UPDATE SET
@@ -361,6 +357,8 @@ def upsert_source_session_completeness_in_cursor(
                 concept_snapshot_id = EXCLUDED.concept_snapshot_id,
                 industry_completeness_status = EXCLUDED.industry_completeness_status,
                 concept_completeness_status = EXCLUDED.concept_completeness_status,
+                scope_capture_id = EXCLUDED.scope_capture_id,
+                input_through_session = EXCLUDED.input_through_session,
                 calendar_revision = COALESCE(
                     EXCLUDED.calendar_revision,
                     stock.source_session_completeness.calendar_revision
@@ -384,6 +382,8 @@ def upsert_source_session_completeness_in_cursor(
             con_sid,
             ind_st,
             con_st,
+            scope_capture_id,
+            input_through_session,
             calendar_revision,
             eff_reason,
         ),
@@ -465,6 +465,7 @@ def mark_qfq_exdiv_dirty_edges_in_cursor(
             ) nxt
         )
         SELECT session_date FROM present_self
+        UNION SELECT session_date FROM dirty_edges
         UNION
         SELECT session_date FROM existing_ledger_self
         UNION
@@ -573,7 +574,9 @@ def read_source_session_completeness_in_cursor(
                    calendar_revision,
                    invalidated_reason,
                    last_verified_at,
-                   updated_at
+                   updated_at,
+                   scope_capture_id,
+                   input_through_session
             FROM stock.source_session_completeness
             WHERE {" AND ".join(conds)}
             ORDER BY session_date""",
@@ -596,6 +599,8 @@ def read_source_session_completeness_in_cursor(
             "invalidated_reason": row[11],
             "last_verified_at": row[12],
             "updated_at": row[13],
+            "scope_capture_id": row[14],
+            "input_through_session": row[15],
         }
     return out
 
@@ -636,6 +641,7 @@ def upsert_module_session_completeness_in_cursor(
     industry_snapshot_id: int | None = None,
     concept_snapshot_id: int | None = None,
     due_cutoff_session: date | None = None,
+    verified_research_cutoff: date | None = None,
     invalidated_reason: str | None = None,
 ) -> None:
     """在既有 PG 写事务内 UPSERT 第二/三层派生模块完整度状态。"""
@@ -667,12 +673,13 @@ def upsert_module_session_completeness_in_cursor(
                industry_snapshot_id,
                concept_snapshot_id,
                due_cutoff_session,
+               verified_research_cutoff,
                invalidated_reason,
                last_verified_at,
                updated_at
            )
            VALUES (
-               %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+               %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                clock_timestamp(), clock_timestamp()
            )
            ON CONFLICT (module_code, scope_key, target_session) DO UPDATE SET
@@ -700,6 +707,7 @@ def upsert_module_session_completeness_in_cursor(
                    stock.module_session_completeness.concept_snapshot_id
                ),
                due_cutoff_session = EXCLUDED.due_cutoff_session,
+               verified_research_cutoff = EXCLUDED.verified_research_cutoff,
                invalidated_reason = EXCLUDED.invalidated_reason,
                last_verified_at = CASE
                    WHEN EXCLUDED.completeness_status = 'COMPLETE'
@@ -720,6 +728,7 @@ def upsert_module_session_completeness_in_cursor(
             industry_snapshot_id,
             concept_snapshot_id,
             eff_due,
+            verified_research_cutoff if eff_due is not None else None,
             eff_reason,
         ),
     )
@@ -746,6 +755,7 @@ def invalidate_module_session_completeness_in_cursor(
             """UPDATE stock.module_session_completeness
                SET completeness_status = %s,
                    due_cutoff_session = NULL,
+                   verified_research_cutoff = NULL,
                    invalidated_reason = %s,
                    updated_at = clock_timestamp()
                WHERE module_code = %s
@@ -759,6 +769,7 @@ def invalidate_module_session_completeness_in_cursor(
             """UPDATE stock.module_session_completeness
                SET completeness_status = %s,
                    due_cutoff_session = NULL,
+                   verified_research_cutoff = NULL,
                    invalidated_reason = %s,
                    updated_at = clock_timestamp()
                WHERE module_code = %s
@@ -807,7 +818,7 @@ def read_module_session_completeness_in_cursor(
                    due_cutoff_session,
                    invalidated_reason,
                    last_verified_at,
-                   updated_at
+                   updated_at, verified_research_cutoff
             FROM stock.module_session_completeness
             WHERE {" AND ".join(conds)}
             ORDER BY target_session, scope_key""",
@@ -830,6 +841,7 @@ def read_module_session_completeness_in_cursor(
             "invalidated_reason": row[11],
             "last_verified_at": row[12],
             "updated_at": row[13],
+            "verified_research_cutoff": row[14],
         }
     return out
 
@@ -857,6 +869,35 @@ def read_module_session_completeness(
         )
 
 
+def read_due_completion_batch(
+    config: Mapping[str, Any],
+    *,
+    module_code: str,
+    endpoints: Mapping[date, Sequence[date]],
+    research_cutoff: date,
+    calendar_revision: str,
+) -> dict[date, bool]:
+    records = read_module_session_completeness(
+        config, module_code=module_code, sessions=tuple(endpoints), scope_key="DEFAULT"
+    )
+    result = {}
+    for day, required in endpoints.items():
+        if not required:
+            result[day] = True
+            continue
+        row = records.get(("DEFAULT", day), {})
+        verified = row.get("due_cutoff_session")
+        input_cutoff = row.get("verified_research_cutoff")
+        result[day] = bool(
+            row.get("completeness_status") == "COMPLETE"
+            and row.get("calendar_revision") == calendar_revision
+            and type(verified) is date
+            and type(input_cutoff) is date
+            and max(required) <= verified <= input_cutoff <= research_cutoff
+        )
+    return result
+
+
 def is_module_session_complete_in_cursor(
     cursor: Any,
     *,
@@ -881,119 +922,107 @@ def get_module_session_read_state_in_cursor(
     module_code: str,
     target_session: date,
     scope_key: str = "DEFAULT",
+    legacy_readback: bool = False,
 ) -> dict[str, Any]:
-    """统一正式 Reader 有效性门卫：严禁 STALE / INCOMPLETE 回退读取旧物理事实。
-
-    返回 dict:
-    - recorded: bool（台账中是否存在该键记录）
-    - status: COMPLETE | INCOMPLETE | STALE | NOT_DUE | NOT_RECORDED
-    - blocked: bool（当台账存在记录且状态为 STALE / INCOMPLETE / NOT_DUE 时为 True，必须停止消费旧物理事实）
-    - record: dict | None
-    """
-    rows = read_module_session_completeness_in_cursor(
+    """同快照核验业务切片，只有现役独立读回可以接手续核未校准历史。"""
+    records = read_module_session_completeness_in_cursor(
         cursor,
         module_code=module_code,
         sessions=(target_session,),
         scope_key=scope_key,
     )
-    rec = rows.get((str(scope_key or "DEFAULT").strip(), target_session))
-    if rec is None:
-        return {
-            "recorded": False,
-            "status": "NOT_RECORDED",
-            "blocked": False,
-            "record": None,
-        }
-    st = str(rec["completeness_status"])
+    rec = records.get((scope_key, target_session))
+    status = rec["completeness_status"] if rec is not None else "NOT_COMPUTED"
     return {
-        "recorded": True,
-        "status": st,
-        "blocked": st in {"STALE", "INCOMPLETE", "NOT_DUE"},
+        "recorded": rec is not None,
+        "status": status,
         "record": rec,
+        "blocked": status != "COMPLETE" and not (rec is None and legacy_readback),
     }
 
 
-def read_all_module_completeness_by_cutoff_in_cursor(
+def blocked_module_sessions_in_cursor(
     cursor: Any,
     *,
-    cutoff: date,
-) -> tuple[dict[str, dict[date, dict[str, Any]]], dict[str, set[date]]]:
-    """一次查询截止日内全部模块台账，返回 (按模块聚合的 COMPLETE 映射, 按模块聚合的 STALE/INCOMPLETE 集合)。"""
+    module_code: str,
+    sessions: Sequence[date],
+    scope_key: str = "DEFAULT",
+    legacy_readback: bool = False,
+) -> dict[date, str]:
+    records = read_module_session_completeness_in_cursor(
+        cursor,
+        module_code=module_code,
+        sessions=sessions,
+        scope_key=scope_key,
+    )
+    blocked = {}
+    for day in sessions:
+        record = records.get((scope_key, day))
+        if record is None:
+            if not legacy_readback:
+                blocked[day] = "NOT_COMPUTED"
+        elif record["completeness_status"] != "COMPLETE":
+            blocked[day] = record["completeness_status"]
+    return blocked
+
+
+def read_all_module_completeness_by_cutoff_in_cursor(
+    cursor: Any, *, cutoff: date
+) -> dict[str, dict[tuple[str, date], dict[str, Any]]]:
+    """保留每条实际规则/期间/日期键及其完成状态。"""
     cursor.execute(
-        """SELECT module_code,
-                  scope_key,
-                  target_session,
-                  completeness_status,
-                  row_count,
-                  expected_row_count,
-                  due_cutoff_session,
-                  invalidated_reason
-           FROM stock.module_session_completeness
-           WHERE target_session <= %s
-           ORDER BY module_code, target_session, scope_key""",
+        """SELECT module_code,scope_key,target_session,completeness_status,
+                  row_count,expected_row_count,due_cutoff_session,invalidated_reason,
+                  calendar_revision,profile_history_session_count,d1_history_session_count,
+                  industry_snapshot_id,concept_snapshot_id,verified_research_cutoff
+           FROM stock.module_session_completeness WHERE target_session<=%s""",
         (cutoff,),
     )
-    complete_by_mod: dict[str, dict[date, dict[str, Any]]] = {}
-    invalid_by_mod: dict[str, set[date]] = {}
-    for mod_c, sc_k, t_day, st, r_cnt, exp_cnt, due_c, inv_r in cursor.fetchall():
-        if type(t_day) is not date:
-            continue
-        mod_u = str(mod_c).strip().upper()
-        st_u = str(st).strip().upper()
-        if st_u in {"STALE", "INCOMPLETE"}:
-            invalid_by_mod.setdefault(mod_u, set()).add(t_day)
-        elif st_u == "COMPLETE":
-            complete_by_mod.setdefault(mod_u, {})[t_day] = {
-                "scope_key": str(sc_k),
-                "row_count": int(r_cnt or 0),
-                "expected_row_count": exp_cnt,
-                "due_cutoff_session": due_c,
-                "invalidated_reason": inv_r,
-            }
-    return complete_by_mod, invalid_by_mod
-
-
-_LEDGER_CALIBRATION_LOCK_KEY = "STOCK_A_COMPLETENESS_LEDGER_WRITER"
+    grouped: dict[str, dict[tuple[str, date], dict[str, Any]]] = {}
+    for module, scope, day, *record in cursor.fetchall():
+        grouped.setdefault(module, {})[(scope, day)] = dict(
+            zip(
+                (
+                    "completeness_status",
+                    "row_count",
+                    "expected_row_count",
+                    "due_cutoff_session",
+                    "invalidated_reason",
+                    "calendar_revision",
+                    "profile_history_session_count",
+                    "d1_history_session_count",
+                    "industry_snapshot_id",
+                    "concept_snapshot_id",
+                    "verified_research_cutoff",
+                ),
+                record,
+                strict=True,
+            )
+        )
+    return grouped
 
 
 def acquire_ledger_writer_lock_in_cursor(
     cursor: Any,
     *,
     allow_within_running_job_id: Any | None = None,
-    check_active_data_job: bool = False,
 ) -> None:
-    """获取完整度台账唯一写者事务级锁，复用系统现有 stock.data_jobs 唯一写者协调机制。
-
-    当 check_active_data_job=True（如离线校准）时，先锁定 stock.data_jobs 并校验无其他活跃 RUNNING 任务，
-    严禁在活跃任务并发写入期间读取旧快照并晚提交覆盖新状态。
-    """
-    if check_active_data_job:
-        cursor.execute("LOCK TABLE stock.data_jobs IN SHARE ROW EXCLUSIVE MODE")
-        if allow_within_running_job_id is not None:
-            cursor.execute(
-                """SELECT job_id::text
-                   FROM stock.data_jobs
-                   WHERE status = 'RUNNING'
-                     AND job_id <> %s::uuid
-                   LIMIT 1""",
-                (str(allow_within_running_job_id),),
-            )
-        else:
-            cursor.execute(
-                """SELECT job_id::text
-                   FROM stock.data_jobs
-                   WHERE status = 'RUNNING'
-                   LIMIT 1"""
-            )
-        running_row = cursor.fetchone()
-        if running_row is not None:
-            raise RuntimeError(
-                f"ACTIVE_DATA_JOB_RUNNING:存在活跃数据任务 {running_row[0]}，拒绝并发校准完整度台账"
-            )
-    cursor.execute(
-        "SELECT pg_advisory_xact_lock(hashtext(%s))",
-        (_LEDGER_CALIBRATION_LOCK_KEY,),
+    """沿既有 data_jobs 唯一写者入口协调离线校准与任务内复核。"""
+    cursor.execute("LOCK TABLE stock.data_jobs IN SHARE ROW EXCLUSIVE MODE")
+    owner = (
+        str(allow_within_running_job_id)
+        if allow_within_running_job_id is not None
+        else None
     )
+    cursor.execute(
+        """SELECT job_id FROM stock.data_jobs
+           WHERE status='RUNNING' AND job_id IS DISTINCT FROM %s::uuid LIMIT 1""",
+        (owner,),
+    )
+    if cursor.fetchone() is not None:
+        raise RuntimeError(
+            "ACTIVE_DATA_JOB_RUNNING：存在其他活跃数据任务，完整度核验未执行。"
+        )
 
 
 def refresh_price_domain_completeness_in_cursor(
@@ -1002,137 +1031,162 @@ def refresh_price_domain_completeness_in_cursor(
     sessions: Sequence[date],
     domains: Sequence[str] = ("BAOSTOCK_RAW", "BAOSTOCK_QFQ"),
     dirty_qfq_sessions: Sequence[date] = (),
+    scope_capture_id: int | None = None,
 ) -> dict[str, dict[date, str]]:
-    """在既有写事务内按独立逐日名录与闭合请求核验 RAW/QFQ 逐日覆盖完整性并更新台账。
-
-    严格落实 TASK-03 要求：
-    - RAW 与 QFQ 独立判定，绝不因某次 500 股分批成功就标整日 COMPLETE；
-    - 独立预期集合来自 stock.source_baostock_session_directory（逐日名录）；
-      无名录时预期未知（expected_entity_count=NULL），保持 INCOMPLETE；
-    - 仅当名录中全部股票在对应坐标均已落库且具备合法闭合请求时才标 COMPLETE。
-    """
-    ordered_sessions = sorted({d for d in sessions if type(d) is date})
-    target_domains = tuple(d for d in domains if d in {"BAOSTOCK_RAW", "BAOSTOCK_QFQ"})
-    if not ordered_sessions or not target_domains:
-        return {d: {} for d in target_domains}
-    dirty_qfq_set = {d for d in dirty_qfq_sessions if type(d) is date}
-
-    # 1. 读取各日独立预期名录数量（来自 source_baostock_session_directory）
-    cursor.execute(
-        """SELECT session_date, count(DISTINCT source_symbol)::integer
-           FROM stock.source_baostock_session_directory
-           WHERE session_date = ANY(%s::date[])
-           GROUP BY session_date""",
-        (ordered_sessions,),
+    """按正常全范围捕获的独立请求名册核对当前实际坐标与请求键。"""
+    days = sorted(set(sessions))
+    result: dict[str, dict[date, str]] = {}
+    if not days:
+        return {domain: {} for domain in domains}
+    from stock_a.storage.postgres.baostock_price_facts import (
+        paired_baostock_capture_uuid,
     )
-    expected_by_day = {r[0]: int(r[1] or 0) for r in cursor.fetchall()}
 
-    statuses_out: dict[str, dict[date, str]] = {d: {} for d in target_domains}
-
-    for dom in target_domains:
-        is_raw = dom == "BAOSTOCK_RAW"
-        cap_col = "raw_source_capture_id" if is_raw else "qfq_source_capture_id"
-        qual_col = "price_quality" if is_raw else "qfq_price_quality"
-        adj_flag = "3" if is_raw else "2"
-        coord_name = "RAW_UNADJUSTED" if is_raw else "FORWARD_ADJUSTED"
-
-        # 对每个日期统计：名录内已落库且通过该坐标质量准入且具备合法闭合请求的独立股票数
+    for domain in domains:
+        raw = domain == "BAOSTOCK_RAW"
+        if not raw and domain != "BAOSTOCK_QFQ":
+            raise ValueError("非法价格来源域")
+        cap = "raw_source_capture_id" if raw else "qfq_source_capture_id"
+        bar = "bar_status" if raw else "qfq_bar_status"
+        quality = "price_quality" if raw else "qfq_price_quality"
+        prefix = "raw" if raw else "qfq"
+        coord, flag = ("RAW_UNADJUSTED", "3") if raw else ("FORWARD_ADJUSTED", "2")
         cursor.execute(
-            f"""
-            WITH dir_days AS (
-                SELECT session_date, source_symbol
-                FROM stock.source_baostock_session_directory
-                WHERE session_date = ANY(%s::date[])
-            ),
-            valid_caps AS (
-                SELECT capture_id
-                FROM stock.source_captures
-                WHERE provider = 'BAOSTOCK'
-                  AND price_coordinates @> ARRAY[%s]::text[]
-            )
-            SELECT u.session_date,
-                   count(DISTINCT u.source_symbol) FILTER (
-                       WHERE d.source_symbol IS NOT NULL
-                         AND vc.capture_id IS NOT NULL
-                         AND d.{qual_col} IS NOT NULL
-                         AND r.capture_id IS NOT NULL
-                         AND r.request_status IN ('COMPLETED', 'NO_DATA')
-                         AND (
-                             r.request_status = 'NO_DATA'
-                             OR r.completed_through_session >= r.range_end_session
-                         )
-                         AND r.eligible_start_session IS NOT NULL
-                         AND r.eligible_end_session IS NOT NULL
-                         AND u.session_date BETWEEN r.eligible_start_session
-                                                AND r.eligible_end_session
-                   )::integer AS covered_cnt
-            FROM dir_days u
-            LEFT JOIN stock.source_raw_daily d
-              ON d.session_date = u.session_date
-             AND d.source_symbol = u.source_symbol
-            LEFT JOIN valid_caps vc
-              ON vc.capture_id = d.{cap_col}
-            LEFT JOIN stock.source_capture_requests r
-              ON r.capture_id = d.{cap_col}
-             AND r.adjustment_flag = %s
-             AND r.source_code = d.source_code
-            GROUP BY u.session_date
-            """,
-            (ordered_sessions, coord_name, adj_flag),
+            """SELECT c.capture_id,c.capture_uuid,c.range_start_session,c.range_end_session,
+                      array_agg(upper(r.source_code) ORDER BY upper(r.source_code) COLLATE "C")
+               FROM stock.source_captures c JOIN stock.source_capture_requests r ON r.capture_id=c.capture_id
+               WHERE c.capture_id IN (
+                   SELECT %s::bigint UNION
+                   SELECT scope_capture_id FROM stock.source_session_completeness
+                   WHERE %s::bigint IS NULL AND source_domain=%s AND session_date=ANY(%s::date[])
+               ) AND r.adjustment_flag=%s
+               GROUP BY c.capture_id
+               HAVING count(*)=c.requested_symbol_count""",
+            (scope_capture_id, scope_capture_id, domain, days, flag),
         )
-        covered_by_day = {r[0]: int(r[1] or 0) for r in cursor.fetchall()}
-
-        # 对于没有名录的日期，也统计实际落库行数以便诚实展示（但 expected=NULL 且必为 INCOMPLETE）
-        missing_dir_days = [
-            d for d in ordered_sessions if expected_by_day.get(d, 0) <= 0
+        trusted = [
+            capture
+            for capture, identity, start, end, symbols in cursor.fetchall()
+            if identity is not None
+            and start is not None
+            and end is not None
+            and identity == paired_baostock_capture_uuid(start, end, symbols)
         ]
-        fallback_actual_by_day: dict[date, int] = {}
-        if missing_dir_days:
-            cursor.execute(
-                f"""SELECT session_date,
-                           count(DISTINCT source_symbol) FILTER (
-                               WHERE {cap_col} IS NOT NULL AND {qual_col} IS NOT NULL
-                           )::integer
-                    FROM stock.source_raw_daily
-                    WHERE session_date = ANY(%s::date[])
-                    GROUP BY session_date""",
-                (missing_dir_days,),
+        cursor.execute(
+            f"""WITH scope AS (
+                   SELECT d.day, COALESCE(%s::bigint, l.scope_capture_id) AS capture_id
+                   FROM unnest(%s::date[]) d(day)
+                   LEFT JOIN stock.source_session_completeness l
+                     ON l.source_domain=%s AND l.session_date=d.day
+               ), roster AS (
+                   SELECT s.day,c.capture_id,c.range_end_session,
+                          count(r.source_code) FILTER (
+                              WHERE s.day BETWEEN r.eligible_start_session AND r.eligible_end_session
+                          ) AS expected
+                   FROM scope s
+                   JOIN stock.source_captures c ON c.capture_id=s.capture_id
+                     AND c.capture_id=ANY(%s::bigint[])
+                     AND c.provider='BAOSTOCK'
+                     AND c.parser_contract='STOCK_A_BAOSTOCK_DUAL_COORDINATE_DAILY_R2'
+                     AND c.price_coordinates @> ARRAY['RAW_UNADJUSTED','FORWARD_ADJUSTED']::text[]
+                     AND c.capture_uuid IS NOT NULL AND c.validated_at IS NOT NULL
+                     AND c.source_time_quality='NON_PIT_OBSERVED'
+                     AND c.source_clock_role='BAOSTOCK_QUERY_CAPTURED_NON_PIT'
+                     AND c.source_available_at IS NULL AND c.unit_contract_version IS NOT NULL
+                     AND s.day BETWEEN c.range_start_session AND c.range_end_session
+                   JOIN stock.source_capture_requests r
+                     ON r.capture_id=c.capture_id AND r.adjustment_flag=%s
+                   GROUP BY s.day,c.capture_id,c.range_end_session,c.requested_symbol_count
+                   HAVING count(*)=c.requested_symbol_count AND bool_and(
+                       (r.range_start_session=c.range_start_session
+                        AND r.range_end_session=c.range_end_session
+                        AND r.eligible_start_session BETWEEN c.range_start_session AND c.range_end_session
+                        AND r.eligible_end_session BETWEEN r.eligible_start_session AND c.range_end_session) IS TRUE
+                   )
+               ), eligible AS (
+                   SELECT s.day,r.source_code
+                   FROM roster s
+                   JOIN stock.source_capture_requests r ON r.capture_id=s.capture_id
+                     AND r.adjustment_flag=%s
+                     AND s.day BETWEEN r.eligible_start_session AND r.eligible_end_session
+               ), verified AS (
+                   SELECT e.day,count(*) AS actual,max(c.range_end_session) AS input_through
+                   FROM eligible e
+                   JOIN stock.source_raw_daily p
+                     ON p.session_date=e.day AND p.source_symbol=upper(e.source_code)
+                    AND lower(p.source_code)=lower(e.source_code)
+                   JOIN stock.source_captures c ON c.capture_id=p.{cap}
+                     AND c.provider='BAOSTOCK' AND c.capture_uuid IS NOT NULL
+                     AND c.source_time_quality='NON_PIT_OBSERVED'
+                     AND c.source_clock_role='BAOSTOCK_QUERY_CAPTURED_NON_PIT'
+                     AND c.source_available_at IS NULL AND c.unit_contract_version IS NOT NULL
+                     AND c.validated_at IS NOT NULL AND c.price_coordinates @> ARRAY[%s]::text[]
+                     AND e.day BETWEEN c.range_start_session AND c.range_end_session
+                   JOIN stock.source_capture_requests r
+                     ON r.capture_id=c.capture_id AND r.source_code=p.source_code
+                    AND r.adjustment_flag=%s AND r.attempt_count>0
+                    AND r.last_attempt_started_at IS NOT NULL
+                    AND r.last_attempt_completed_at>=r.last_attempt_started_at
+                    AND r.range_start_session=c.range_start_session
+                    AND r.range_end_session=c.range_end_session
+                    AND e.day BETWEEN r.eligible_start_session AND r.eligible_end_session
+                   LEFT JOIN stock.source_baostock_session_directory d
+                     ON d.session_date=e.day AND d.source_symbol=p.source_symbol
+                   LEFT JOIN stock.source_session_completeness u
+                     ON u.source_domain='BAOSTOCK_UNIVERSE' AND u.session_date=e.day
+                    AND u.completeness_status='COMPLETE' AND u.scope_capture_id=d.source_capture_id
+                   WHERE (
+                       r.request_status='COMPLETED' AND r.response_row_count>0
+                       AND r.completed_through_session>=r.eligible_end_session
+                       AND p.{bar}='TARGET_PRESENT'
+                       AND (p.{quality}='OBSERVED'
+                            OR (p.{prefix}_tradestatus_quality='OBSERVED' AND p.{prefix}_tradestatus_value::text='0'))
+                   ) OR (
+                       p.{bar}='TARGET_MISSING' AND p.{quality}='UNKNOWN'
+                       AND u.id IS NOT NULL AND d.trade_status='SUSPENDED'
+                       AND ((r.request_status='NO_DATA' AND r.response_row_count=0)
+                            OR (r.request_status='COMPLETED' AND r.response_row_count>0
+                                AND r.completed_through_session>=r.eligible_end_session))
+                   )
+                   GROUP BY e.day
+               )
+               SELECT s.day,s.capture_id,r.expected,coalesce(v.actual,0),
+                      greatest(r.range_end_session,v.input_through),
+                      EXISTS (
+                          SELECT 1 FROM stock.source_raw_daily extra
+                          WHERE extra.session_date=s.day AND extra.{cap} IS NOT NULL
+                            AND NOT EXISTS (SELECT 1 FROM eligible e
+                                            WHERE e.day=s.day AND upper(e.source_code)=extra.source_symbol)
+                      ) AS extra
+               FROM scope s LEFT JOIN roster r ON r.day=s.day LEFT JOIN verified v ON v.day=s.day""",
+            (scope_capture_id, days, domain, trusted, flag, flag, coord, flag),
+        )
+        records = cursor.fetchall()
+        result[domain] = {}
+        for day, capture_id, expected, actual, through, extra in records:
+            complete = expected is not None and expected == actual and not extra
+            reason = (
+                None
+                if complete
+                else "PRICE_SCOPE_UNCALIBRATED"
+                if expected is None
+                else "PRICE_REQUEST_OR_KEY_INCOMPLETE"
             )
-            fallback_actual_by_day = {r[0]: int(r[1] or 0) for r in cursor.fetchall()}
-
-        for s_day in ordered_sessions:
-            exp_cnt = expected_by_day.get(s_day, 0)
-            if exp_cnt <= 0:
-                act_cnt = fallback_actual_by_day.get(s_day, 0)
-                st = "INCOMPLETE"
-                reason = f"{dom}_EXPECTED_UNIVERSE_MISSING"
-                exp_val: int | None = None
-            else:
-                act_cnt = covered_by_day.get(s_day, 0)
-                if act_cnt == exp_cnt:
-                    st = "COMPLETE"
-                    reason = None
-                else:
-                    st = "INCOMPLETE"
-                    reason = f"{dom}_PARTIAL_COVERAGE_INCOMPLETE"
-                exp_val = exp_cnt
-
+            state = "COMPLETE" if complete else "INCOMPLETE"
             upsert_source_session_completeness_in_cursor(
                 cursor,
-                source_domain=dom,
-                session_date=s_day,
-                completeness_status=st,
-                expected_entity_count=exp_val,
-                actual_entity_count=act_cnt,
-                exdiv_check_status="PENDING" if dom == "BAOSTOCK_QFQ" else None,
+                source_domain=domain,
+                session_date=day,
+                completeness_status=state,
+                expected_entity_count=expected,
+                actual_entity_count=actual,
+                preserve_clean_exdiv=complete and day not in dirty_qfq_sessions,
                 invalidated_reason=reason,
-                preserve_clean_exdiv=(
-                    dom == "BAOSTOCK_QFQ" and s_day not in dirty_qfq_set
-                ),
+                scope_capture_id=capture_id,
+                input_through_session=through if complete else None,
             )
-            statuses_out[dom][s_day] = st
-
-    return statuses_out
+            result[domain][day] = state
+    return result
 
 
 def calibrate_source_session_completeness(
@@ -1142,6 +1196,7 @@ def calibrate_source_session_completeness(
     sessions: Sequence[date] | None = None,
     domains: Sequence[str] | None = None,
     allow_within_running_job_id: Any | None = None,
+    derived_modules: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """在唯一写者协调保护下按真实独立业务键校准第一层 6 个来源域的完整度台账。
 
@@ -1166,6 +1221,9 @@ def calibrate_source_session_completeness(
         else None
     )
     session_filter_set = set(session_filter) if session_filter is not None else None
+    unknown_modules = set(derived_modules or ()) - DERIVED_MODULE_REQUIRED_TABLES.keys()
+    if unknown_modules:
+        raise ValueError("存在未登记的派生能力")
 
     idx_contract = load_market_reference_indices_contract(
         Path(config["paths"]["configuration_root"])
@@ -1186,7 +1244,6 @@ def calibrate_source_session_completeness(
         acquire_ledger_writer_lock_in_cursor(
             cursor,
             allow_within_running_job_id=allow_within_running_job_id,
-            check_active_data_job=True,
         )
 
         # 1. BAOSTOCK_RAW / BAOSTOCK_QFQ（在持锁写事务内直接核验，严禁锁外读取旧快照）
@@ -1205,209 +1262,106 @@ def calibrate_source_session_completeness(
                     (cutoff,),
                 )
                 price_sessions = [r[0] for r in cursor.fetchall() if type(r[0]) is date]
-            if price_sessions:
-                refreshed = refresh_price_domain_completeness_in_cursor(
-                    cursor,
-                    sessions=price_sessions,
-                    domains=price_domains,
+            for domain in price_domains:
+                cap = (
+                    "raw_source_capture_id"
+                    if domain == "BAOSTOCK_RAW"
+                    else "qfq_source_capture_id"
                 )
-                for dom in price_domains:
-                    calibrated_counts[dom] = len(refreshed.get(dom, {}))
+                cursor.execute(
+                    f"""SELECT p.session_date,min(c.capture_id)
+                        FROM stock.source_raw_daily p JOIN stock.source_captures c ON c.capture_id=p.{cap}
+                        WHERE p.session_date=ANY(%s::date[]) AND c.range_end_session<=%s
+                          AND c.parser_contract='STOCK_A_BAOSTOCK_DUAL_COORDINATE_DAILY_R2'
+                        GROUP BY p.session_date HAVING count(DISTINCT c.capture_id)=1""",
+                    (price_sessions, cutoff),
+                )
+                candidates = dict(cursor.fetchall())
+                by_capture: dict[int | None, list[date]] = {}
+                for day in price_sessions:
+                    by_capture.setdefault(candidates.get(day), []).append(day)
+                for capture, days in by_capture.items():
+                    refresh_price_domain_completeness_in_cursor(
+                        cursor,
+                        sessions=days,
+                        domains=(domain,),
+                        scope_capture_id=capture,
+                    )
+                    calibrated_counts[domain] += len(days)
 
-        # 2. BAOSTOCK_UNIVERSE（严禁 count > 0 或 actual == expected 自证，必须核验独立预期证据）
-        if "BAOSTOCK_UNIVERSE" in target_domains:
-            if session_filter is not None:
-                cursor.execute(
-                    """SELECT d.session_date,
-                              count(DISTINCT d.source_symbol)::integer AS actual_cnt,
-                              count(DISTINCT d.source_capture_id)::integer AS cap_cnt,
-                              max(d.source_capture_id) AS cap_id,
-                              bool_and(
-                                  c.capture_id IS NOT NULL
-                                  AND c.provider = 'BAOSTOCK'
-                                  AND c.validated_at IS NOT NULL
-                              ) AS cap_valid
-                       FROM stock.source_baostock_session_directory d
-                       LEFT JOIN stock.source_captures c
-                         ON c.capture_id = d.source_capture_id
-                       WHERE d.session_date = ANY(%s::date[])
-                       GROUP BY d.session_date
-                       ORDER BY d.session_date""",
-                    (session_filter,),
-                )
-            else:
-                cursor.execute(
-                    """SELECT d.session_date,
-                              count(DISTINCT d.source_symbol)::integer AS actual_cnt,
-                              count(DISTINCT d.source_capture_id)::integer AS cap_cnt,
-                              max(d.source_capture_id) AS cap_id,
-                              bool_and(
-                                  c.capture_id IS NOT NULL
-                                  AND c.provider = 'BAOSTOCK'
-                                  AND c.validated_at IS NOT NULL
-                              ) AS cap_valid
-                       FROM stock.source_baostock_session_directory d
-                       LEFT JOIN stock.source_captures c
-                         ON c.capture_id = d.source_capture_id
-                       WHERE d.session_date <= %s
-                       GROUP BY d.session_date
-                       ORDER BY d.session_date""",
-                    (cutoff,),
-                )
-            dir_rows = cursor.fetchall()
-            dir_days = [r[0] for r in dir_rows if type(r[0]) is date]
-            expected_univ_by_day_cap: dict[tuple[date, int], int] = {}
-            out_of_dir_price_days: set[date] = set()
-            if dir_days:
-                cursor.execute(
-                    """SELECT target_session, source_capture_id, max(expected_rows)::integer
-                       FROM stock.data_job_progress
-                       WHERE stage_code = 'SOURCE_BAOSTOCK_UNIVERSE'
-                         AND business_table = 'stock.source_baostock_session_directory'
-                         AND status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
-                         AND expected_rows IS NOT NULL
-                         AND expected_rows > 0
-                         AND verified_rows = expected_rows
-                         AND target_session = ANY(%s::date[])
-                         AND source_capture_id IS NOT NULL
-                       GROUP BY target_session, source_capture_id""",
-                    (dir_days,),
-                )
-                for ts_d, cid_u, exp_u in cursor.fetchall():
-                    if type(ts_d) is date and cid_u is not None:
-                        expected_univ_by_day_cap[(ts_d, int(cid_u))] = int(exp_u)
-                # 反向校验：当日已落库行情股票集合不得存在脱离逐日名录的股票
-                cursor.execute(
-                    """SELECT DISTINCT r.session_date
-                       FROM stock.source_raw_daily r
-                       WHERE r.session_date = ANY(%s::date[])
-                         AND r.bar_status = 'TARGET_PRESENT'
-                         AND NOT EXISTS (
-                             SELECT 1
-                             FROM stock.source_baostock_session_directory u
-                             WHERE u.session_date = r.session_date
-                               AND u.source_symbol = r.source_symbol
-                         )""",
-                    (dir_days,),
-                )
-                out_of_dir_price_days = {
-                    r[0] for r in cursor.fetchall() if type(r[0]) is date
-                }
-
-            for s_day, act_cnt, cap_cnt, cap_id, cap_valid in dir_rows:
-                act_i = int(act_cnt or 0)
-                exp_i = (
-                    expected_univ_by_day_cap.get((s_day, int(cap_id)))
-                    if (int(cap_cnt or 0) == 1 and cap_id is not None)
-                    else None
-                )
-                if exp_i is None:
-                    ok = False
-                    reason = "UNIVERSE_EXPECTED_EVIDENCE_MISSING"
-                elif not bool(cap_valid):
-                    ok = False
-                    reason = "UNIVERSE_CAPTURE_UNVERIFIED"
-                elif act_i != exp_i:
-                    ok = False
-                    reason = "UNIVERSE_EXPECTED_COUNT_MISMATCH"
-                elif s_day in out_of_dir_price_days:
-                    ok = False
-                    reason = "UNIVERSE_MISSING_TRADING_PRICE_SYMBOLS"
-                else:
-                    ok = True
-                    reason = None
-                upsert_source_session_completeness_in_cursor(
-                    cursor,
-                    source_domain="BAOSTOCK_UNIVERSE",
-                    session_date=s_day,
-                    completeness_status="COMPLETE" if ok else "INCOMPLETE",
-                    expected_entity_count=exp_i,
-                    actual_entity_count=act_i,
-                    invalidated_reason=reason,
-                )
-                calibrated_counts["BAOSTOCK_UNIVERSE"] = (
-                    calibrated_counts.get("BAOSTOCK_UNIVERSE", 0) + 1
-                )
-
-        # 3. BAOSTOCK_STOCK_BASIC（仅按真实捕获刷新业务日登记，绝不为每个交易日无意义复制）
-        if "BAOSTOCK_STOCK_BASIC" in target_domains:
+        # 数量或刷新时间无法替代已验证的原始名录/主资料响应。
+        # Writer 已绑定捕获的状态直接保留，旧行缺独立响应时留待核验。
+        for domain, table, day_column in (
+            ("BAOSTOCK_UNIVERSE", "source_baostock_session_directory", "session_date"),
+            (
+                "BAOSTOCK_STOCK_BASIC",
+                "source_baostock_stock_basic",
+                "(captured_at AT TIME ZONE 'Asia/Shanghai')::date",
+            ),
+        ):
+            if domain not in target_domains:
+                continue
             cursor.execute(
-                """SELECT max((captured_at AT TIME ZONE 'Asia/Shanghai')::date),
-                          count(*),
-                          count(*) FILTER (
-                              WHERE EXISTS (
-                                  SELECT 1
-                                  FROM stock.source_symbol_display_names n
-                                  WHERE n.source_symbol = b.source_symbol
-                                    AND length(trim(COALESCE(n.display_name, ''))) > 0
-                              )
-                          )
-                   FROM stock.source_baostock_stock_basic b"""
+                f"""SELECT {day_column} AS day,count(*)
+                    FROM stock.{table}
+                    WHERE {day_column}<=%s
+                      AND (%s::date[] IS NULL OR {day_column}=ANY(%s::date[]))
+                    GROUP BY 1""",
+                (cutoff, session_filter, session_filter),
             )
-            max_day, tot_b, with_n = cursor.fetchone()
-            if type(max_day) is date:
-                tot_i = int(tot_b or 0)
-                with_i = int(with_n or 0)
-                b_ok = tot_i > 0 and with_i == tot_i
-                upsert_source_session_completeness_in_cursor(
-                    cursor,
-                    source_domain="BAOSTOCK_STOCK_BASIC",
-                    session_date=max_day,
-                    completeness_status="COMPLETE" if b_ok else "INCOMPLETE",
-                    expected_entity_count=tot_i if tot_i > 0 else None,
-                    actual_entity_count=with_i,
-                    invalidated_reason=(
-                        None if b_ok else "STOCK_BASIC_OR_DISPLAY_NAMES_INCOMPLETE"
-                    ),
-                )
-                calibrated_counts["BAOSTOCK_STOCK_BASIC"] = 1
+            observed = cursor.fetchall()
+            known = read_source_session_completeness_in_cursor(
+                cursor,
+                source_domain=domain,
+                cutoff=cutoff,
+                sessions=session_filter,
+            )
+            for day, actual in observed:
+                if known.get(day, {}).get("scope_capture_id") is None:
+                    upsert_source_session_completeness_in_cursor(
+                        cursor,
+                        source_domain=domain,
+                        session_date=day,
+                        completeness_status="INCOMPLETE",
+                        actual_entity_count=actual,
+                        invalidated_reason="SOURCE_RESPONSE_EVIDENCE_MISSING",
+                    )
+                calibrated_counts[domain] += 1
 
-        # 4. BAOSTOCK_MARKET_INDICES
         if "BAOSTOCK_MARKET_INDICES" in target_domains and official_index_codes:
-            if session_filter is not None:
-                cursor.execute(
-                    """SELECT session_date,
-                              count(DISTINCT source_symbol) FILTER (
-                                  WHERE bar_status = 'TARGET_PRESENT'
-                                    AND price_quality = 'OBSERVED'
-                                    AND source_symbol = ANY(%s::text[])
-                              )
-                       FROM stock.source_market_index_daily
-                       WHERE session_date = ANY(%s::date[])
-                       GROUP BY session_date
-                       ORDER BY session_date""",
-                    (official_index_codes, session_filter),
-                )
-            else:
-                cursor.execute(
-                    """SELECT session_date,
-                              count(DISTINCT source_symbol) FILTER (
-                                  WHERE bar_status = 'TARGET_PRESENT'
-                                    AND price_quality = 'OBSERVED'
-                                    AND source_symbol = ANY(%s::text[])
-                              )
-                       FROM stock.source_market_index_daily
-                       WHERE session_date <= %s
-                       GROUP BY session_date
-                       ORDER BY session_date""",
-                    (official_index_codes, cutoff),
-                )
-            exp_idx = len(official_index_codes)
-            for s_day, obs_cnt in cursor.fetchall():
-                obs_i = int(obs_cnt or 0)
-                ok = obs_i >= exp_idx
+            from stock_a.storage.postgres.market_indices import (
+                verify_market_index_source_in_cursor,
+            )
+
+            cursor.execute(
+                """SELECT DISTINCT session_date FROM stock.source_market_index_daily
+                   WHERE session_date<=%s AND (%s::date[] IS NULL OR session_date=ANY(%s::date[]))""",
+                (cutoff, session_filter, session_filter),
+            )
+            index_sessions = tuple(row[0] for row in cursor.fetchall())
+            for day, proof in verify_market_index_source_in_cursor(
+                cursor,
+                sessions=index_sessions,
+                enabled_symbols=official_index_codes,
+                cutoff=cutoff,
+            ).items():
+                complete = proof["complete"]
                 upsert_source_session_completeness_in_cursor(
                     cursor,
                     source_domain="BAOSTOCK_MARKET_INDICES",
-                    session_date=s_day,
-                    completeness_status="COMPLETE" if ok else "INCOMPLETE",
-                    expected_entity_count=exp_idx,
-                    actual_entity_count=obs_i,
-                    invalidated_reason=None if ok else "MARKET_INDICES_INCOMPLETE",
+                    session_date=day,
+                    completeness_status="COMPLETE" if complete else "INCOMPLETE",
+                    expected_entity_count=proof["expected"],
+                    actual_entity_count=proof["actual"],
+                    invalidated_reason=None
+                    if complete
+                    else "MARKET_INDICES_INCOMPLETE",
+                    scope_capture_id=proof["scope_capture_id"],
+                    input_through_session=proof["input_through_session"]
+                    if complete
+                    else None,
                 )
-                calibrated_counts["BAOSTOCK_MARKET_INDICES"] = (
-                    calibrated_counts.get("BAOSTOCK_MARKET_INDICES", 0) + 1
-                )
+                calibrated_counts["BAOSTOCK_MARKET_INDICES"] += 1
 
         # 5. TDX_SECTOR_MEMBERS（复用现役真实来源枚举、分号质量解析、source_valid_on/observed_at 时钟与同次观察配对）
         if "TDX_SECTOR_MEMBERS" in target_domains:
@@ -1438,7 +1392,8 @@ def calibrate_source_session_completeness(
                    LEFT JOIN LATERAL (
                        SELECT count(*)::bigint AS member_rows,
                               count(*) FILTER (
-                                  WHERE mem.membership_quality <> 'OBSERVED_SOURCE_RELATION'
+                                  WHERE mem.membership_quality IS DISTINCT FROM 'OBSERVED_SOURCE_RELATION'
+                                     OR mem.board_kind IS DISTINCT FROM cat.board_kind
                               )::bigint AS invalid_membership_quality_rows
                        FROM stock.tdx_sector_members mem
                        JOIN stock.tdx_sector_catalog cat ON cat.id = mem.catalog_id
@@ -1514,8 +1469,12 @@ def calibrate_source_session_completeness(
                 for obs_key in obs_order:
                     grp = by_obs[obs_key]
                     if (
-                        TDX_INDUSTRY_SOURCE_KIND in grp
+                        obs_key is not None
+                        and TDX_INDUSTRY_SOURCE_KIND in grp
                         and TDX_CONCEPT_SOURCE_KIND in grp
+                        and all(
+                            rec["side_status"] == "COMPLETE" for rec in grp.values()
+                        )
                     ):
                         chosen_ind = grp[TDX_INDUSTRY_SOURCE_KIND]
                         chosen_con = grp[TDX_CONCEPT_SOURCE_KIND]
@@ -1573,10 +1532,45 @@ def calibrate_source_session_completeness(
                     calibrated_counts.get("TDX_SECTOR_MEMBERS", 0) + 1
                 )
 
+        derived = read_all_module_completeness_by_cutoff_in_cursor(
+            cursor, cutoff=cutoff
+        )
+        derived_status = {}
+        # 当前算法与输入证据必须来自实际Writer。旧任务数量凭据只用于定位待校准日。
+        for module in derived_modules or ():
+            cursor.execute(
+                """SELECT DISTINCT target_session FROM stock.data_job_progress
+                   WHERE target_session<=%s AND business_table=ANY(%s::text[])
+                     AND (%s::date[] IS NULL OR target_session=ANY(%s::date[]))""",
+                (
+                    cutoff,
+                    list(DERIVED_MODULE_REQUIRED_TABLES[module]),
+                    session_filter,
+                    session_filter,
+                ),
+            )
+            known_days = {
+                day
+                for scope, day in derived.get(module, {})
+                if session_filter_set is None or day in session_filter_set
+            }
+            existing_days = {row[0] for row in cursor.fetchall()}
+            derived_status[module] = {
+                "verified_scopes": sum(
+                    row["completeness_status"] == "COMPLETE"
+                    for (_, day), row in derived.get(module, {}).items()
+                    if day in known_days
+                ),
+                "uncalibrated_sessions": sorted(
+                    day.isoformat() for day in existing_days - known_days
+                ),
+            }
+
     return {
-        "status": "CALIBRATED",
+        "status": "CALIBRATION_EVIDENCE_RECORDED",
         "cutoff": cutoff.isoformat(),
         "calibrated_counts": calibrated_counts,
+        "derived_status": derived_status,
     }
 
 
@@ -1584,17 +1578,9 @@ def verify_and_mark_qfq_exdiv_sessions(
     config: Mapping[str, Any],
     *,
     target_sessions: Sequence[date],
+    job_id: Any | None = None,
 ) -> dict[str, Any]:
-    """在持锁事务内对给定日期执行有界除权检测，并严格区分五态（无断口且全检闭合/需换基/缺必要输入/覆盖未完整/待检）。
-
-    严格落实 TASK-02 要求：
-    1. 绝不因除权检测 SQL 未返回异常记录而直接认证整日 CLEAN；
-    2. 核验被检测 SQL 排除的合格在交易股（缺合法前收 `raw_preclose`/`qfq_preclose`），
-       非窗口左边界且非经基础资料证实的上市首 Bar 时保持 PENDING；
-    3. 区分初始化窗口左边界（min_stored_day）、真实上市首 Bar（ipo_date IS NOT NULL AND ipo_date >= session_date）、
-       上市资料未知（ipo_date IS NULL，严禁放过！）与实际缺失前序（ipo_date < session_date 且无前序有效 Bar）；
-    4. 当日 BAOSTOCK_QFQ 台账无记录或 completeness_status != 'COMPLETE' 时不得认证 CLEAN。
-    """
+    """基于已证的双坐标预期范围与紧邻有效交易Bar核验除权边。"""
     from stock_a.application.baostock_exdiv_rebase import (
         detect_ex_dividend_events_in_cursor,
     )
@@ -1626,7 +1612,7 @@ def verify_and_mark_qfq_exdiv_sessions(
         cursor,
         _scope,
     ):
-        acquire_ledger_writer_lock_in_cursor(cursor)
+        acquire_ledger_writer_lock_in_cursor(cursor, allow_within_running_job_id=job_id)
 
         # 在同一持锁事务内执行有界 LATERAL 除权检测（保留原 0.0001 阈值）
         events_by_sym = detect_ex_dividend_events_in_cursor(
@@ -1637,7 +1623,10 @@ def verify_and_mark_qfq_exdiv_sessions(
             for d in ev_days:
                 rebase_syms_by_day.setdefault(d, set()).add(sym)
 
-        # 查全库最早存储有效交易日作为初始化窗口左边界，避免初始化窗口首日永久挂 PENDING
+        existing_map = read_source_session_completeness_in_cursor(
+            cursor, source_domain="BAOSTOCK_QFQ", sessions=ordered
+        )
+        # 查全库最早存储有效交易日作为初始化窗口左边界：左边界仅豁免窗口外前序Bar缺失，绝不豁免缺前收或未知IPO。
         cursor.execute(
             """SELECT min(session_date)
                FROM stock.source_raw_daily
@@ -1650,146 +1639,113 @@ def verify_and_mark_qfq_exdiv_sessions(
                  AND (qfq_tradestatus_value IS NULL OR qfq_tradestatus_value::text <> '0')"""
         )
         min_stored_day = cursor.fetchone()[0]
-
-        # 一次性核验所有被排除或缺失前序的合格在交易股票（区分缺前收 / 缺前序 / 上市资料未知 / 真实上市首Bar）
         cursor.execute(
-            """
-            WITH target_valid AS (
-                SELECT d.source_symbol,
-                       d.session_date,
-                       (
-                           d.raw_preclose_quality = 'OBSERVED'
-                           AND d.qfq_preclose_quality = 'OBSERVED'
-                           AND d.raw_preclose IS NOT NULL
-                           AND d.raw_preclose > 0
-                           AND d.qfq_preclose IS NOT NULL
-                           AND d.qfq_preclose > 0
-                       ) AS preclose_ok
-                FROM stock.source_raw_daily d
-                WHERE d.session_date = ANY(%s::date[])
-                  AND d.bar_status = 'TARGET_PRESENT'
-                  AND d.qfq_bar_status = 'TARGET_PRESENT'
-                  AND d.raw_close_quality = 'OBSERVED'
-                  AND d.qfq_close_quality = 'OBSERVED'
-                  AND d.raw_close > 0
-                  AND d.qfq_close > 0
-                  AND (d.qfq_tradestatus_value IS NULL OR d.qfq_tradestatus_value::text <> '0')
-            )
-            SELECT t.session_date,
-                   bool_or(
-                       NOT t.preclose_ok
-                       AND NOT (
-                           b.ipo_date IS NOT NULL
-                           AND b.ipo_date >= t.session_date
-                           AND NOT EXISTS (
-                               SELECT 1
-                               FROM stock.source_raw_daily p0
-                               WHERE p0.source_symbol = t.source_symbol
-                                 AND p0.session_date < t.session_date
-                                 AND p0.bar_status = 'TARGET_PRESENT'
-                                 AND p0.qfq_bar_status = 'TARGET_PRESENT'
-                                 AND p0.raw_close_quality = 'OBSERVED'
-                                 AND p0.qfq_close_quality = 'OBSERVED'
-                                 AND p0.raw_close > 0
-                                 AND p0.qfq_close > 0
-                                 AND (p0.qfq_tradestatus_value IS NULL OR p0.qfq_tradestatus_value::text <> '0')
-                           )
-                       )
-                   ) AS has_missing_preclose,
-                   bool_or(
-                       (%s::date IS NULL OR t.session_date > %s::date)
-                       AND b.ipo_date IS NOT NULL
-                       AND b.ipo_date < t.session_date
-                       AND NOT EXISTS (
-                           SELECT 1
-                           FROM stock.source_raw_daily p1
-                           WHERE p1.source_symbol = t.source_symbol
-                             AND p1.session_date < t.session_date
-                             AND p1.bar_status = 'TARGET_PRESENT'
-                             AND p1.qfq_bar_status = 'TARGET_PRESENT'
-                             AND p1.raw_close_quality = 'OBSERVED'
-                             AND p1.qfq_close_quality = 'OBSERVED'
-                             AND p1.raw_close > 0
-                             AND p1.qfq_close > 0
-                             AND (p1.qfq_tradestatus_value IS NULL OR p1.qfq_tradestatus_value::text <> '0')
-                       )
-                   ) AS has_missing_prev,
-                   bool_or(
-                       (%s::date IS NULL OR t.session_date > %s::date)
-                       AND b.ipo_date IS NULL
-                       AND NOT EXISTS (
-                           SELECT 1
-                           FROM stock.source_raw_daily p2
-                           WHERE p2.source_symbol = t.source_symbol
-                             AND p2.session_date < t.session_date
-                             AND p2.bar_status = 'TARGET_PRESENT'
-                             AND p2.qfq_bar_status = 'TARGET_PRESENT'
-                             AND p2.raw_close_quality = 'OBSERVED'
-                             AND p2.qfq_close_quality = 'OBSERVED'
-                             AND p2.raw_close > 0
-                             AND p2.qfq_close > 0
-                             AND (p2.qfq_tradestatus_value IS NULL OR p2.qfq_tradestatus_value::text <> '0')
-                       )
-                   ) AS has_unknown_ipo_no_prev,
-                   count(*) FILTER (
-                       WHERE NOT t.preclose_ok
-                          OR (
-                              (%s::date IS NULL OR t.session_date > %s::date)
-                              AND (b.ipo_date IS NULL OR b.ipo_date < t.session_date)
-                              AND NOT EXISTS (
-                                  SELECT 1
-                                  FROM stock.source_raw_daily p3
-                                  WHERE p3.source_symbol = t.source_symbol
-                                    AND p3.session_date < t.session_date
-                                    AND p3.bar_status = 'TARGET_PRESENT'
-                                    AND p3.qfq_bar_status = 'TARGET_PRESENT'
-                                    AND p3.raw_close_quality = 'OBSERVED'
-                                    AND p3.qfq_close_quality = 'OBSERVED'
-                                    AND p3.raw_close > 0
-                                    AND p3.qfq_close > 0
-                                    AND (p3.qfq_tradestatus_value IS NULL OR p3.qfq_tradestatus_value::text <> '0')
-                              )
+            """WITH expected AS (
+                   SELECT q.session_date, upper(r.source_code) AS source_symbol
+                   FROM stock.source_session_completeness q
+                   JOIN stock.source_session_completeness raw
+                     ON raw.source_domain='BAOSTOCK_RAW'
+                    AND raw.session_date=q.session_date
+                    AND raw.completeness_status='COMPLETE'
+                    AND raw.input_through_session IS NOT NULL
+                    AND raw.scope_capture_id=q.scope_capture_id
+                   JOIN stock.source_capture_requests r ON r.capture_id=q.scope_capture_id
+                     AND r.adjustment_flag='2'
+                     AND q.session_date BETWEEN r.eligible_start_session AND r.eligible_end_session
+                   WHERE q.source_domain='BAOSTOCK_QFQ'
+                     AND q.completeness_status='COMPLETE'
+                     AND q.input_through_session IS NOT NULL
+                     AND q.session_date=ANY(%s::date[])
+               ), checks AS (
+                   SELECT e.session_date,
+                       (b.ipo_date=e.session_date AND prev.session_date IS NULL) IS TRUE AS first_bar,
+                       (%s::date IS NOT NULL AND e.session_date = %s::date) IS TRUE AS init_left_boundary,
+                       b.ipo_date IS NULL OR b.ipo_date > e.session_date AS unknown_ipo,
+                       prev.session_date IS NULL AS missing_prev,
+                       (p.bar_status='TARGET_PRESENT' AND p.qfq_bar_status='TARGET_PRESENT'
+                        AND p.raw_close_quality='OBSERVED' AND p.qfq_close_quality='OBSERVED'
+                        AND p.raw_close>0 AND p.qfq_close>0
+                        AND p.raw_preclose_quality='OBSERVED' AND p.qfq_preclose_quality='OBSERVED'
+                        AND p.raw_preclose>0 AND p.qfq_preclose>0) IS NOT TRUE AS missing_values,
+                       ((p.raw_tradestatus_quality='OBSERVED' AND p.raw_tradestatus_value::text='0'
+                         AND p.qfq_tradestatus_quality='OBSERVED' AND p.qfq_tradestatus_value::text='0')
+                        OR (u.id IS NOT NULL AND d.trade_status='SUSPENDED'
+                            AND p.raw_tradestatus_value::text IS DISTINCT FROM '1'
+                            AND p.qfq_tradestatus_value::text IS DISTINCT FROM '1')) IS TRUE AS suspended
+                   FROM expected e
+                   LEFT JOIN stock.source_raw_daily p
+                     ON p.session_date=e.session_date AND p.source_symbol=e.source_symbol
+                   LEFT JOIN stock.source_baostock_stock_basic b
+                     ON b.source_symbol=e.source_symbol AND b.field_quality<>'CONFLICT_QUARANTINED'
+                   LEFT JOIN stock.source_baostock_session_directory d
+                     ON d.session_date=e.session_date AND d.source_symbol=e.source_symbol
+                   LEFT JOIN stock.source_session_completeness u
+                     ON u.source_domain='BAOSTOCK_UNIVERSE' AND u.session_date=e.session_date
+                    AND u.scope_capture_id=d.source_capture_id AND u.completeness_status='COMPLETE'
+                   LEFT JOIN LATERAL (
+                       SELECT v.session_date
+                       FROM stock.source_raw_daily v
+                       WHERE v.source_symbol=e.source_symbol AND v.session_date<e.session_date
+                         AND v.bar_status='TARGET_PRESENT' AND v.qfq_bar_status='TARGET_PRESENT'
+                         AND v.raw_close_quality='OBSERVED' AND v.qfq_close_quality='OBSERVED'
+                         AND v.raw_close>0 AND v.qfq_close>0
+                         AND v.qfq_tradestatus_value::text IS DISTINCT FROM '0'
+                       ORDER BY v.session_date DESC LIMIT 1
+                   ) prev ON TRUE
+               )
+               SELECT session_date,count(*),
+                      bool_or(NOT suspended AND missing_values AND NOT first_bar),
+                      bool_or(NOT suspended AND missing_prev AND NOT first_bar AND NOT init_left_boundary),
+                      bool_or(NOT suspended AND unknown_ipo),
+                      count(*) FILTER (
+                          WHERE NOT suspended AND (
+                              unknown_ipo
+                              OR (missing_values AND NOT first_bar)
+                              OR (missing_prev AND NOT first_bar AND NOT init_left_boundary)
                           )
-                   )::integer AS unverified_symbol_count
-            FROM target_valid t
-            LEFT JOIN stock.source_baostock_stock_basic b
-              ON b.source_symbol = t.source_symbol
-            GROUP BY t.session_date
-            """,
-            (
-                ordered,
-                min_stored_day,
-                min_stored_day,
-                min_stored_day,
-                min_stored_day,
-                min_stored_day,
-                min_stored_day,
-            ),
+                      )
+               FROM checks GROUP BY session_date""",
+            (ordered, min_stored_day, min_stored_day),
         )
-        unverified_cnt_by_day: dict[date, int] = {}
-        for s_day, miss_pre, miss_prev, unk_ipo, unv_cnt in cursor.fetchall():
-            if type(s_day) is not date:
-                continue
-            if miss_pre and (min_stored_day is None or s_day > min_stored_day):
-                missing_preclose_days.add(s_day)
-            if miss_prev:
-                missing_prev_days.add(s_day)
-            if unk_ipo:
-                unknown_ipo_days.add(s_day)
-            if int(unv_cnt or 0) > 0:
-                unverified_cnt_by_day[s_day] = int(unv_cnt)
+        counts_by_day = {}
+        unverified_cnt_by_day = {}
+        for (
+            day,
+            expected,
+            missing_values,
+            missing_prev,
+            unknown_ipo,
+            unverified,
+        ) in cursor.fetchall():
+            counts_by_day[day] = expected
+            unverified_cnt_by_day[day] = unverified
+            if missing_values:
+                missing_preclose_days.add(day)
+            if missing_prev:
+                missing_prev_days.add(day)
+            if unknown_ipo:
+                unknown_ipo_days.add(day)
 
-        existing_map = read_source_session_completeness_in_cursor(
-            cursor, source_domain="BAOSTOCK_QFQ", sessions=ordered
+        raw_map = read_source_session_completeness_in_cursor(
+            cursor, source_domain="BAOSTOCK_RAW", sessions=ordered
         )
-
         for d in ordered:
             rec = existing_map.get(d)
-            if d in rebase_syms_by_day:
-                rebase_days.append(d)
-            elif rec is None or rec.get("completeness_status") != "COMPLETE":
+            raw = raw_map.get(d, {})
+            if (
+                rec is None
+                or rec["completeness_status"] != "COMPLETE"
+                or raw.get("completeness_status") != "COMPLETE"
+                or rec["input_through_session"] is None
+                or raw.get("input_through_session") is None
+                or rec["scope_capture_id"] != raw.get("scope_capture_id")
+                or rec["expected_entity_count"] != counts_by_day.get(d, 0)
+                or rec["expected_entity_count"] != raw.get("expected_entity_count")
+            ):
                 incomplete_coverage_days.add(d)
                 pending_days.append(d)
+            elif d in rebase_syms_by_day:
+                rebase_days.append(d)
             elif (
                 d in missing_preclose_days
                 or d in missing_prev_days

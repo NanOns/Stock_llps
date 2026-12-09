@@ -372,7 +372,31 @@ def _read_r03_partition_progress_state(
     trade_date: date,
     business_table: str,
 ) -> tuple[str | None, int | None]:
-    """查询目标日业务表在 data_job_progress 的最新状态。"""
+    """消费当前能力真实范围状态，历史未校准时复用原核验。"""
+    from stock_a.storage.postgres import completeness_ledger
+
+    module, scope = {
+        "stock.r03_sector_native_day_facts": ("R03_SECTOR_NATIVE", "DEFAULT"),
+        "stock.r03_sector_rotation_board_day_facts": ("R03_SECTOR_ROTATION", "DEFAULT"),
+        "stock.r03_sector_rotation_day_states": ("R03_SECTOR_ROTATION", "DEFAULT"),
+        "stock.r03_sector_overlap_clusters": ("R03_SECTOR_OVERLAP", "DEFAULT"),
+        "stock.r03_sector_loo_support_facts": ("R03_SECTOR_LOO", "DEFAULT"),
+        "stock.r03_formal_market_breadth_facts": ("MARKET_BREADTH", "FORMAL_R03"),
+    }[business_table]
+    state = completeness_ledger.get_module_session_read_state_in_cursor(
+        cur,
+        module_code=module,
+        scope_key=scope,
+        target_session=trade_date,
+        legacy_readback=True,
+    )
+    if state["recorded"]:
+        status = state["status"]
+        return (
+            "COMPLETED" if status == "COMPLETE" else "INCOMPLETE",
+            state["record"]["expected_row_count"],
+        )
+
     cur.execute(
         """
         SELECT status, expected_rows
@@ -2784,6 +2808,8 @@ def write_r03_formal_market_breadth(
         den,
         val,
     )
+    from stock_a.storage.postgres import completeness_ledger
+
     with source_raw._transaction(config, write=True, statement_timeout_ms=90000) as (
         _conn,
         cur,
@@ -2807,6 +2833,15 @@ def write_r03_formal_market_breadth(
                 for e, v in zip(existing, vals, strict=True)
             )
             if same:
+                completeness_ledger.upsert_module_session_completeness_in_cursor(
+                    cur,
+                    module_code="MARKET_BREADTH",
+                    target_session=trade_date,
+                    scope_key="FORMAL_R03",
+                    completeness_status="COMPLETE",
+                    row_count=1,
+                    expected_row_count=1,
+                )
                 return {"inserted": 0, "updated": 0, "skipped": 1}
             if not allow_revision:
                 raise R03FormalSectorPgError(
@@ -2835,30 +2870,24 @@ def write_r03_formal_market_breadth(
             """,
             (trade_date,) + vals,
         )
-        from stock_a.storage.postgres import completeness_ledger
-
         cur.execute(
-            """SELECT EXISTS (
-                   SELECT 1 FROM stock.source_market_breadth_days WHERE target_session=%s
-               ),
-               EXISTS (
-                   SELECT 1 FROM stock.source_market_breadth_symbols WHERE target_session=%s
-               )""",
-            (trade_date, trade_date),
+            """SELECT status,reason_code,n_t,n_t3,n_common,n_eligible,unknown_count,
+                      exact_numerator,exact_denominator,breadth_value
+               FROM stock.r03_formal_market_breadth_facts WHERE trade_date=%s""",
+            (trade_date,),
         )
-        has_mb_days, has_mb_syms = cur.fetchone()
-        mb_tbls = ["stock.r03_formal_market_breadth_facts"]
-        if has_mb_days:
-            mb_tbls.append("stock.source_market_breadth_days")
-            mb_tbls.append("stock.source_market_breadth_change_days")
-        if has_mb_syms:
-            mb_tbls.append("stock.source_market_breadth_symbols")
-        completeness_ledger.complete_module_write_in_cursor(
+        if cur.fetchone() != vals:
+            raise R03FormalSectorPgError(
+                "R03_MARKET_BREADTH_READBACK", "正式市场宽度事务读回不一致"
+            )
+        completeness_ledger.upsert_module_session_completeness_in_cursor(
             cur,
             module_code="MARKET_BREADTH",
             target_session=trade_date,
+            scope_key="FORMAL_R03",
+            completeness_status="COMPLETE",
             row_count=1,
-            verified_tables=tuple(mb_tbls),
+            expected_row_count=1,
         )
         if existing is not None:
             return {"inserted": 0, "updated": 1, "skipped": 0}

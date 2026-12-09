@@ -1332,7 +1332,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
     """
     if t0_session > research_cutoff:
         raise ValueError("T0不得晚于研究截止日")
-    _, _, _, sessions = _load_calendar(research_cutoff)
+    _, _, revision, sessions = _load_calendar(research_cutoff)
     if t0_session not in sessions:
         raise ValueError("T0不在官方交易日历中")
     t0_idx = sessions.index(t0_session)
@@ -2378,19 +2378,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     "MARKET", existing_market_members
                 )
                 or stored_market_cov_invalid
-                or (
-                    not stored_market_valid_covs and universe_complete and not market_ok
-                )
             )
-            if market_existing_invalid:
-                cursor.execute(
-                    """DELETE FROM stock.formal_forward_benchmark_members
-                       WHERE t0_session=%s AND benchmark_kind='MARKET'
-                         AND benchmark_ref_id=%s""",
-                    (t0_session, _MARKET_REF),
-                )
-                existing_members.pop(("MARKET", _MARKET_REF), None)
-                invalidated_market = True
+            invalidated_market = market_existing_invalid
         confirmed_na_support_targets = _existing_confirmed_na_support_targets(
             cursor, t0_session=t0_session
         )
@@ -2586,7 +2575,6 @@ def produce_formal_benchmarks_and_m5_for_t0(
             else None
         )
 
-        # 已冻结的(target_key, kind)原引用与有效成员集严格锁定，后继到期不再重选概念/行业或被当前上游缺口覆盖。
         target_specs: dict[int, list[tuple[str, str, list[str]]]] = {}
         for obs in obs_rows:
             obs_id, _rule_id, entity_type, entity_id, _symbol = obs[:5]
@@ -2820,6 +2808,14 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         controls_p0_updated += cursor.rowcount
                         rebuilt_m5_obs_ids.add(obs_id)
                 continue
+            if existing_obs_controls or any(
+                key[0] == obs_id for key in existing_m5_by_key
+            ):
+                # 原组不齐时冻结身份或原权重无法证明，待修结果输出 UNKNOWN。
+                m5_match_reason_by_observation[obs_id] = (
+                    "T0_FROZEN_M5_MEMBER_SET_OR_WEIGHT_CONFLICTED"
+                )
+                continue
             obs_pit = str(obs[31]) != "H"
             obs_verified_industry = lane_inputs_by_pit[obs_pit][
                 "verified_industry_by_entity"
@@ -3018,18 +3014,6 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         None,
                     )
                 )
-            if existing_obs_controls:
-                # 仅在已有记录损坏或暂缺上游时，以合法冻结T0输入原子替换为确定性匹配集，
-                # 并同事务定向撤销该观察可能基于坏组的旧ITT/CLEAN结果，无关观察保持不变。
-                cursor.execute(
-                    "DELETE FROM stock.formal_m5_matched_controls WHERE observation_id=%s",
-                    (obs_id,),
-                )
-                cursor.execute(
-                    "DELETE FROM stock.formal_m5_control_outcomes WHERE observation_id=%s",
-                    (obs_id,),
-                )
-                rebuilt_m5_obs_ids.add(obs_id)
             cursor.executemany(
                 """INSERT INTO stock.formal_m5_matched_controls (
                     observation_id,t0_session,rule_id,target_entity_id,control_rank,
@@ -3879,54 +3863,23 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     max_quote_age_sessions=EXCLUDED.max_quote_age_sessions,updated_at=now()""",
                 m5_outcome_rows,
             )
-        from stock_a.storage.postgres import completeness_ledger
+        from stock_a.storage.postgres.formal_due_completion import (
+            record_m5_completion_in_cursor,
+        )
 
-        cursor.execute(
-            """SELECT DISTINCT horizon
-               FROM stock.formal_forward_target_outcomes
-               WHERE t0_session = %s
-                 AND outcome_quality <> 'NOT_DUE'""",
-            (t0_session,),
-        )
-        _m5_done_h = [int(r[0]) for r in cursor.fetchall() if r[0] is not None]
-        _m5_cal = ()
-        try:
-            from stock_a.research.entry_context.sessions import _load_calendar
-
-            _m5_cal = _load_calendar(research_cutoff)[3]
-        except Exception:
-            _m5_cal = ()
-        _m5_due, _m5_holes, _ = (
-            completeness_ledger.compute_verified_due_cutoff_for_horizons(
-                t0_session=t0_session,
-                research_cutoff=research_cutoff,
-                official_sessions=_m5_cal,
-                applicable_horizons=(1, 3, 5, 10, 20),
-                completed_horizons=_m5_done_h,
-            )
-            if _m5_cal
-            else (None, False, False)
-        )
-        _m5_status = (
-            "NOT_DUE"
-            if (_m5_due is None and not _m5_holes and not _m5_done_h)
-            else ("COMPLETE" if not _m5_holes else "INCOMPLETE")
-        )
-        completeness_ledger.complete_module_write_in_cursor(
+        record_m5_completion_in_cursor(
             cursor,
-            module_code="FORMAL_BENCHMARK_M5",
-            target_session=t0_session,
-            row_count=len(benchmark_rows) + len(m5_outcome_rows) + len(target_rows),
-            completeness_status=_m5_status,
-            verified_tables=(
-                "stock.formal_forward_benchmark_members",
-                "stock.formal_forward_benchmarks",
-                "stock.formal_forward_target_outcomes",
-                "stock.formal_m5_control_outcomes",
-                "stock.formal_m5_matched_controls",
-            ),
-            due_cutoff_session=_m5_due,
-            has_due_holes=_m5_holes,
+            t0=t0_session,
+            cutoff=research_cutoff,
+            sessions=sessions,
+            revision=revision,
+            horizons=_FORWARD_HORIZONS,
+            endpoints=due_horizons,
+            observation_kinds=tuple(_MATURE_ENROLLMENT_KINDS),
+            observations=obs_rows,
+            target_specs=target_specs,
+            frozen_controls=frozen_controls,
+            frozen_members=frozen_members,
         )
 
     changed = bool(
@@ -3961,7 +3914,7 @@ def read_formal_benchmarks_and_m5(
     """只读读取不晚于截止日成熟的固定基准成员、绝对端点与M5结果。"""
     if t0_session > research_cutoff:
         raise ValueError("T0不得晚于研究截止日")
-    _, _, _, sessions = _load_calendar(research_cutoff)
+    _, _, revision, sessions = _load_calendar(research_cutoff)
     if t0_session not in sessions:
         raise ValueError("T0不在官方交易日历中")
     t0_idx = sessions.index(t0_session)
@@ -3979,6 +3932,43 @@ def read_formal_benchmarks_and_m5(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        ledger = get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="FORMAL_BENCHMARK_M5",
+            target_session=t0_session,
+            legacy_readback=True,
+        )
+        record = ledger["record"]
+        if due_endpoints and record is not None:
+            input_cutoff = record["verified_research_cutoff"]
+            due = record["due_cutoff_session"]
+            if (
+                ledger["blocked"]
+                or type(input_cutoff) is not date
+                or type(due) is not date
+                or not max(due_endpoints.values())
+                <= due
+                <= input_cutoff
+                <= research_cutoff
+                or record["calendar_revision"] != revision
+            ):
+                return {
+                    "status": "INCOMPLETE"
+                    if ledger["status"] in {"COMPLETE", "NOT_DUE"}
+                    else ledger["status"],
+                    "reason_code": "M5_LEDGER_SCOPE_UNAVAILABLE",
+                    "t0_session": t0_session.isoformat(),
+                    "result_count": None,
+                    "benchmarks": [],
+                    "benchmark_members": [],
+                    "target_outcomes": [],
+                    "m5_controls": [],
+                    "m5_outcomes": [],
+                }
         cursor.execute(
             """SELECT target_key,horizon,benchmark_kind,benchmark_ref_id,
                       basket_member_count,
@@ -4414,7 +4404,9 @@ def read_formal_benchmarks_and_m5(
         }
         progress_status = "AVAILABLE"
         progress_reason = None
-        if not progress_by_table:
+        if record is not None and due_endpoints:
+            pass
+        elif not progress_by_table:
             progress_status = "NOT_COMPUTED"
             progress_reason = "FORMAL_BENCHMARK_M5_PROGRESS_NOT_COMPUTED"
         elif set(progress_by_table) != set(_M5_COMPLETION_TABLES):

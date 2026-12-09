@@ -590,6 +590,25 @@ def _ensure_unit_contract(cursor: Any, unit_contract: BaoUnitContract) -> None:
         )
 
 
+def paired_baostock_capture_uuid(
+    start: date, end: date, symbols: Sequence[str]
+) -> UUID:
+    """以已核验请求范围构造现役全范围双坐标捕获身份。"""
+    import hashlib
+    import json
+    from uuid import NAMESPACE_URL, uuid5
+
+    material = {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "symbols": list(symbols),
+    }
+    digest = hashlib.sha256(
+        json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return uuid5(NAMESPACE_URL, f"stock-a:baostock:paired-capture:{digest}")
+
+
 def begin_baostock_price_capture(
     config: Mapping[str, Any],
     *,
@@ -2904,7 +2923,7 @@ def persist_baostock_price_batch(
                         for r in desired_rows.values()
                         if type(r.get("session_date")) is date
                     ),
-                    *qfq_exdiv_marked_pending_sessions,
+                    *(day for _, days in eligible_codes.values() for day in days),
                 )
                 if type(row_d) is date
             }
@@ -2926,6 +2945,9 @@ def persist_baostock_price_batch(
                 sessions=touched_price_sessions,
                 domains=touched_price_domains,
                 dirty_qfq_sessions=qfq_exdiv_marked_pending_sessions,
+                scope_capture_id=source_capture_id
+                if _parser_contract == "STOCK_A_BAOSTOCK_DUAL_COORDINATE_DAILY_R2"
+                else None,
             )
         all_requests_complete = bool(written_requests) and all(
             row["request_status"] in {"COMPLETED", "NO_DATA"}
@@ -5111,6 +5133,10 @@ def persist_baostock_basic_names(
         raise BaoStockPriceFactsError(
             "BASIC_NAMES_INVALID", "query_stock_basic名称必须为非空行列表"
         )
+    from stock_a.storage.postgres.baostock_universe import (
+        refresh_baostock_basic_names_completeness_in_cursor,
+    )
+
     normalized_rows: dict[str, dict[str, Any]] = {}
     for row in names:
         if not isinstance(row, Mapping):
@@ -5218,6 +5244,7 @@ def persist_baostock_basic_names(
                 )
             )
             if same_scope:
+                refresh_baostock_basic_names_completeness_in_cursor(cursor)
                 return {
                     "status": "ALREADY_COMPLETE",
                     "source_capture_id": source_capture_id,
@@ -5225,7 +5252,7 @@ def persist_baostock_basic_names(
                     "inserted_rows": 0,
                     "content_reused": True,
                     "name_revision_status": "FIRST_CAPTURE_PRESERVED",
-                    "database_write_attempted": False,
+                    "database_write_attempted": True,
                     "source_io_attempted": False,
                 }
             if not allow_replace_same_capture:
@@ -5296,36 +5323,7 @@ def persist_baostock_basic_names(
             raise BaoStockPriceFactsError(
                 "BASIC_NAMES_READBACK_MISMATCH", "BaoStock code_name快照未完整读回"
             )
-        # 展示名同步闭合后，同事务重核 BAOSTOCK_STOCK_BASIC 台账状态（按真实最新捕获日，不逐日复制）
-        cursor.execute(
-            """SELECT max((captured_at AT TIME ZONE 'Asia/Shanghai')::date),
-                      count(*),
-                      count(*) FILTER (
-                          WHERE EXISTS (
-                              SELECT 1
-                              FROM stock.source_symbol_display_names n
-                              WHERE n.source_symbol = b.source_symbol
-                                AND length(trim(COALESCE(n.display_name, ''))) > 0
-                          )
-                      )
-               FROM stock.source_baostock_stock_basic b"""
-        )
-        max_b_day, tot_b, with_n = cursor.fetchone()
-        if type(max_b_day) is date:
-            tot_i = int(tot_b or 0)
-            with_i = int(with_n or 0)
-            b_ok = tot_i > 0 and with_i == tot_i
-            completeness_ledger.upsert_source_session_completeness_in_cursor(
-                cursor,
-                source_domain="BAOSTOCK_STOCK_BASIC",
-                session_date=max_b_day,
-                completeness_status="COMPLETE" if b_ok else "INCOMPLETE",
-                expected_entity_count=tot_i if tot_i > 0 else None,
-                actual_entity_count=with_i,
-                invalidated_reason=(
-                    None if b_ok else "STOCK_BASIC_OR_DISPLAY_NAMES_INCOMPLETE"
-                ),
-            )
+        refresh_baostock_basic_names_completeness_in_cursor(cursor)
     return {
         "status": "COMPLETED",
         "source_capture_id": source_capture_id,
@@ -5454,52 +5452,10 @@ def read_baostock_basic_names_for_capture(
     }
 
 
-import copy as _catalog_copy
-import threading as _catalog_threading
-
-_PRICE_CATALOG_CACHE_LOCK = _catalog_threading.Lock()
-_PRICE_CATALOG_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
-
-
-def clear_baostock_price_catalog_cache() -> None:
-    """在 BaoStock 价格/捕获写入、修订或清理边界显式清除进程级行情目录缓存。"""
-    with _PRICE_CATALOG_CACHE_LOCK:
-        _PRICE_CATALOG_CACHE.clear()
-
-
 def _clear_raw_price_process_caches() -> None:
-    """清除所有依赖 source_raw_daily / source_captures 的进程级缓存。"""
-    clear_baostock_price_catalog_cache()
-    from stock_a.application import pg_price_profiles
     from stock_a.storage.postgres import data_jobs as data_job_pg
 
     data_job_pg.clear_raw_coverage_caches()
-    pg_price_profiles.clear_profile_snapshots_cache()
-
-
-def _read_price_catalog_cache_key(
-    cursor: Any,
-    *,
-    cutoff: date,
-) -> tuple[Any, ...]:
-    """用单次同步索引聚合生成全量价格目录失效键（覆盖 Raw/捕获/请求）。"""
-    cursor.execute(
-        """SELECT
-               (SELECT count(*)::bigint FROM source_captures WHERE provider='BAOSTOCK'),
-               (SELECT coalesce(max(capture_id), 0)::bigint FROM source_captures WHERE provider='BAOSTOCK'),
-               (SELECT max(validated_at) FROM source_captures WHERE provider='BAOSTOCK'),
-               (SELECT coalesce(sum(requested_symbol_count), 0)::bigint FROM source_captures WHERE provider='BAOSTOCK'),
-               (SELECT max(range_end_session) FROM source_captures WHERE provider='BAOSTOCK'),
-               (SELECT count(*)::bigint FROM source_capture_requests),
-               (SELECT count(*) FILTER (WHERE request_status IN ('COMPLETED','NO_DATA'))::bigint FROM source_capture_requests),
-               (SELECT max(completed_through_session) FROM source_capture_requests),
-               (SELECT max(updated_at) FROM source_capture_requests),
-               (SELECT coalesce(sum(response_row_count), 0)::bigint FROM source_capture_requests),
-               (SELECT coalesce(min(id), 0)::bigint FROM stock.source_raw_daily),
-               (SELECT coalesce(max(id), 0)::bigint FROM stock.source_raw_daily)"""
-    )
-    row = cursor.fetchone() or ()
-    return (cutoff.isoformat(), *row)
 
 
 def read_baostock_price_catalog(
@@ -5520,25 +5476,6 @@ def read_baostock_price_catalog(
         type(source_capture_id) is not int or source_capture_id <= 0
     ):
         raise BaoStockPriceFactsError("CAPTURE_ID_INVALID", "来源捕获数字键无效")
-    if source_capture_id is None and target_session is None:
-        with _PRICE_CATALOG_CACHE_LOCK:
-            with source_raw._transaction(
-                config, write=False, statement_timeout_ms=15000
-            ) as (_conn_k, _cur_k, _scope_k):
-                cache_key = _read_price_catalog_cache_key(_cur_k, cutoff=cutoff)
-            cached = _PRICE_CATALOG_CACHE.get(cache_key)
-            if cached is not None:
-                return _catalog_copy.deepcopy(cached)
-            result = _read_baostock_price_catalog_uncached(
-                config,
-                cutoff=cutoff,
-                source_capture_id=None,
-                target_session=None,
-            )
-            if len(_PRICE_CATALOG_CACHE) >= 4:
-                _PRICE_CATALOG_CACHE.clear()
-            _PRICE_CATALOG_CACHE[cache_key] = result
-            return _catalog_copy.deepcopy(result)
     return _read_baostock_price_catalog_uncached(
         config,
         cutoff=cutoff,

@@ -240,11 +240,15 @@ def persist_formal_structure_first_events(
     config: Mapping[str, Any],
     *,
     rows: Sequence[tuple[Any, ...]],
+    t0_session: date,
+    research_cutoff: date,
+    official_sessions: Sequence[date],
+    calendar_revision: str,
+    horizons: Sequence[int],
+    expected_observation_ids: set[int],
     delete_keys: Sequence[tuple[int, int]] = (),
 ) -> dict[str, int]:
     """按原观察与期限唯一键原子替换派生结果，保留既有稳定行身份。"""
-    if not rows and not delete_keys:
-        return {"upserted_rows": 0, "deleted_rows": 0}
     with _transaction(config, write=True, statement_timeout_ms=90000) as (
         _,
         cursor,
@@ -285,17 +289,69 @@ def persist_formal_structure_first_events(
             )
         from stock_a.storage.postgres import completeness_ledger
 
-        _fse_days = sorted({r[1] for r in rows if len(r) > 1 and type(r[1]) is date})
-        for _fse_day in _fse_days:
-            _day_cnt = sum(1 for r in rows if len(r) > 1 and r[1] == _fse_day)
-            completeness_ledger.complete_module_write_in_cursor(
-                cursor,
-                module_code="FORMAL_STRUCTURE_EVENTS",
-                target_session=_fse_day,
-                row_count=_day_cnt,
-                expected_row_count=_day_cnt,
-                due_cutoff_session=_fse_day,
-            )
+        from stock_a.storage.postgres.formal_cohort import (
+            _formal_cohort_output_status_in_cursor,
+        )
+
+        cohort_status, _ = _formal_cohort_output_status_in_cursor(
+            cursor, target_session=t0_session
+        )
+        cursor.execute(
+            """SELECT id FROM stock.formal_research_observations
+               WHERE t0_session=%s AND enrollment_kind=ANY(%s::text[])""",
+            (t0_session, list(_OBSERVATION_KINDS)),
+        )
+        actual_ids = {row[0] for row in cursor.fetchall()}
+        calendar = tuple(official_sessions)
+        t0_index = calendar.index(t0_session)
+        endpoints = {
+            h: calendar[t0_index + h]
+            for h in horizons
+            if t0_index + h < len(calendar)
+            and calendar[t0_index + h] <= research_cutoff
+        }
+        cursor.execute(
+            """SELECT observation_id,horizon,first_exit_quality,first_exit_session,
+                      known_upper_bound_session,first_structure_event_session
+               FROM stock.formal_structure_first_events WHERE t0_session=%s AND horizon=ANY(%s::smallint[])""",
+            (t0_session, list(endpoints)),
+        )
+        by_horizon = {}
+        for oid, h, quality, *event_days in cursor.fetchall():
+            if quality != "NOT_DUE" and all(
+                day is None or t0_session < day <= endpoints[h] for day in event_days
+            ):
+                by_horizon.setdefault(h, set()).add(oid)
+        completed = [
+            h
+            for h in endpoints
+            if cohort_status == "AVAILABLE"
+            and actual_ids == expected_observation_ids
+            and by_horizon.get(h, set()) == expected_observation_ids
+        ]
+        due, holes, _ = completeness_ledger.compute_verified_due_cutoff_for_horizons(
+            t0_session=t0_session,
+            research_cutoff=research_cutoff,
+            official_sessions=calendar,
+            applicable_horizons=horizons,
+            completed_horizons=completed,
+        )
+        completeness_ledger.upsert_module_session_completeness_in_cursor(
+            cursor,
+            module_code="FORMAL_STRUCTURE_EVENTS",
+            target_session=t0_session,
+            completeness_status="INCOMPLETE"
+            if holes
+            else "NOT_DUE"
+            if due is None
+            else "COMPLETE",
+            row_count=sum(len(keys) for keys in by_horizon.values()),
+            expected_row_count=len(expected_observation_ids) * len(endpoints),
+            due_cutoff_session=due,
+            calendar_revision=calendar_revision,
+            verified_research_cutoff=research_cutoff,
+            invalidated_reason="STRUCTURE_DUE_KEYS_UNVERIFIED" if holes else None,
+        )
     return {"upserted_rows": len(rows), "deleted_rows": deleted}
 
 
@@ -304,6 +360,8 @@ def read_formal_structure_complete_rows(
     *,
     t0_session: date,
     due_horizons: Sequence[int],
+    research_cutoff: date,
+    required_due_endpoint: date,
     calendar_revision: str,
     observation_id: int | None = None,
 ) -> dict[str, Any]:
@@ -323,6 +381,38 @@ def read_formal_structure_complete_rows(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        ledger = get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="FORMAL_STRUCTURE_EVENTS",
+            target_session=t0_session,
+            legacy_readback=True,
+        )
+        record = ledger["record"]
+        if (
+            ledger["blocked"]
+            or record is not None
+            and (
+                record["calendar_revision"] != calendar_revision
+                or not (
+                    type(record["due_cutoff_session"]) is date
+                    and type(record["verified_research_cutoff"]) is date
+                    and required_due_endpoint
+                    <= record["due_cutoff_session"]
+                    <= record["verified_research_cutoff"]
+                    <= research_cutoff
+                )
+            )
+        ):
+            return {
+                "status": ledger["status"] if ledger["blocked"] else "INCOMPLETE",
+                "reason_code": "FORMAL_STRUCTURE_LEDGER_SCOPE_UNAVAILABLE",
+                "expected_rows": None,
+                "items": [],
+            }
         cohort_status, cohort_reason = _formal_cohort_output_status_in_cursor(
             cursor,
             target_session=t0_session,
@@ -392,7 +482,7 @@ def read_formal_structure_complete_rows(
         )
         progress = cursor.fetchone()
         expected_count = len(expected_keys)
-        if progress is None:
+        if progress is None and record is None:
             return {
                 "status": "NOT_COMPUTED",
                 "reason_code": "FORMAL_STRUCTURE_EVENTS_PROGRESS_NOT_COMPUTED",
@@ -400,16 +490,19 @@ def read_formal_structure_complete_rows(
                 "items": [],
             }
         if (
-            progress[0] not in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
-            or progress[1] is None
-            or progress[2] is None
-            or progress[3] is None
-            or int(progress[1]) != int(progress[2])
-            or int(progress[1]) != total_stored_count
-            or int(progress[1]) < expected_count
-            or progress[4] != calendar_revision
-            or actual_keys != expected_keys
+            actual_keys != expected_keys
             or due_key_marked_not_due
+            or (
+                record is None
+                and (
+                    progress[0] not in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+                    or None in progress[1:4]
+                    or int(progress[1]) != int(progress[2])
+                    or int(progress[1]) != total_stored_count
+                    or int(progress[1]) < expected_count
+                    or progress[4] != calendar_revision
+                )
+            )
         ):
             return {
                 "status": "INCOMPLETE",

@@ -130,6 +130,7 @@ _MIGRATION_FILES = (
     "0116_overview_d2_and_daily_plan_watermark_indexes.sql",
     "0117_forward_path_and_qfq_universe_cover_indexes.sql",
     "0118_completeness_ledger_tables.sql",
+    "0119_source_completeness_input_scope.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -229,6 +230,7 @@ _TASK_SCOPE_MIGRATIONS = {
     "T26_OVERVIEW_D2_AND_WATERMARK_INDEXES_20261209": frozenset({116}),
     "T27_FORWARD_PATH_AND_QFQ_UNIVERSE_COVER_IDX_20261209": frozenset({117}),
     "T28_COMPLETENESS_LEDGER_TABLES_20261209": frozenset({118}),
+    "T29_SOURCE_COMPLETENESS_INPUT_SCOPE_20261209": frozenset({119}),
 }
 _BASE_TABLES = {
     "installation_identity",
@@ -541,6 +543,7 @@ _RELATIONS_BY_MIGRATION_COUNT[118] = _RELATIONS_BY_MIGRATION_COUNT[117] | {
     "source_session_completeness",
     "module_session_completeness",
 }
+_RELATIONS_BY_MIGRATION_COUNT[119] = _RELATIONS_BY_MIGRATION_COUNT[118]
 
 
 class BindingRefused(Exception):

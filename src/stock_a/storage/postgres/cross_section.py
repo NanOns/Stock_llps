@@ -128,6 +128,7 @@ def persist_cross_section_day_facts(
     price_capture_id: int | None,
     universe_capture_id: int | None,
     universe_version: str | None = None,
+    expected_source_symbols: Sequence[str],
     calendar_id: str,
     calendar_revision: str,
     pit_status: str = "NON_PIT_RETROSPECTIVE",
@@ -140,6 +141,12 @@ def persist_cross_section_day_facts(
     by_entity: Mapping[str, Mapping[str, FieldValue]] = batch_result["by_entity"]
     rank_meta = batch_result.get("rank_metadata") or {}
     rel_meta = batch_result["relative_metadata"]
+
+    expected_symbols = set(expected_source_symbols)
+    if expected_symbols != set(by_entity) or len(expected_symbols) != int(
+        batch_result["target_universe_count"]
+    ):
+        raise ValueError("横截面输出与独立日期有效证券集合不一致")
 
     rows_to_insert: list[tuple[Any, ...]] = []
     for sym in sorted(by_entity):
@@ -308,11 +315,7 @@ def persist_cross_section_day_facts(
                     module_code="CROSS_SECTION",
                     target_session=target_session,
                     row_count=len(rows_to_insert),
-                    expected_row_count=len(rows_to_insert),
-                    verified_tables=(
-                        "stock.source_cross_section_day_facts",
-                        "stock.source_cross_section_endpoints",
-                    ),
+                    expected_row_count=len(expected_symbols),
                     calendar_revision=calendar_revision,
                 )
                 return {
@@ -321,12 +324,6 @@ def persist_cross_section_day_facts(
                     "row_count": len(rows_to_insert),
                     "endpoint_count": len(endpoint_rows),
                 }
-
-            completeness_ledger.begin_module_write_in_cursor(
-                cursor,
-                module_code="CROSS_SECTION",
-                target_sessions=(target_session,),
-            )
 
             target_symbols = sorted(expected)
             if target_symbols:
@@ -381,16 +378,26 @@ def persist_cross_section_day_facts(
                     ON CONFLICT (target_session, endpoint_key) DO UPDATE SET {ep_updates}""",
                 endpoint_rows,
             )
+            cursor.execute(
+                f"SELECT {', '.join(fact_columns)} FROM stock.source_cross_section_day_facts WHERE target_session=%s",
+                (target_session,),
+            )
+            actual = {row[1]: row for row in cursor.fetchall()}
+            cursor.execute(
+                f"SELECT {', '.join(ep_columns)} FROM stock.source_cross_section_endpoints WHERE target_session=%s",
+                (target_session,),
+            )
+            if (
+                actual != expected
+                or {row[6]: row for row in cursor.fetchall()} != expected_eps
+            ):
+                raise ValueError("横截面日包写事务独立读回不一致")
             completeness_ledger.complete_module_write_in_cursor(
                 cursor,
                 module_code="CROSS_SECTION",
                 target_session=target_session,
                 row_count=len(rows_to_insert),
-                expected_row_count=len(rows_to_insert),
-                verified_tables=(
-                    "stock.source_cross_section_day_facts",
-                    "stock.source_cross_section_endpoints",
-                ),
+                expected_row_count=len(expected_symbols),
                 calendar_revision=calendar_revision,
             )
     except RawSourcePgError as exc:
@@ -430,20 +437,24 @@ def read_cross_section_day_bundle(
         from stock_a.storage.postgres import completeness_ledger
 
         _cs_state = completeness_ledger.get_module_session_read_state_in_cursor(
-            cursor, module_code="CROSS_SECTION", target_session=target_session
+            cursor,
+            module_code="CROSS_SECTION",
+            target_session=target_session,
+            legacy_readback=True,
         )
         if _cs_state["blocked"]:
             return {
                 "status": _cs_state["status"],
-                "target_session": target_session.isoformat(),
-                "rows": {},
-                "endpoints": {},
-                "row_count": 0,
-                "invalidated_reason": (
-                    _cs_state["record"].get("invalidated_reason")
-                    if _cs_state["record"]
-                    else None
-                ),
+                "reason": "CROSS_SECTION_LEDGER_UNAVAILABLE",
+                "target_session": target_session,
+                "price_capture_id": None,
+                "universe_capture_id": universe_capture_id,
+                "calendar_id": None,
+                "calendar_revision": calendar_revision,
+                "contract_version": contract_version,
+                "rank_metadata": {},
+                "relative_metadata": {},
+                "by_entity": {},
             }
         cursor.execute(
             """SELECT source_symbol,
@@ -627,6 +638,14 @@ def read_cross_section_rel_market_1_bulk(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres import completeness_ledger
+
+        blocked = completeness_ledger.blocked_module_sessions_in_cursor(
+            cursor,
+            module_code="CROSS_SECTION",
+            sessions=unique_sessions,
+            legacy_readback=True,
+        )
         cursor.execute(
             """SELECT target_session,
                       count(*) FILTER (WHERE endpoint_kind = 'RANK_RPS')::bigint,
@@ -636,7 +655,7 @@ def read_cross_section_rel_market_1_bulk(
                FROM stock.source_cross_section_endpoints
                WHERE target_session = ANY(%s::date[])
                GROUP BY target_session""",
-            (list(unique_sessions),),
+            ([day for day in unique_sessions if day not in blocked],),
         )
         ep_by_day: dict[date, tuple[int, int, int | None, str | None]] = {}
         complete_days: list[date] = []
@@ -699,6 +718,14 @@ def read_cross_section_rel_market_1_bulk(
     for s_day in unique_sessions:
         ep = ep_by_day.get(s_day)
         if ep is None:
+            if s_day in blocked:
+                result[s_day] = {
+                    "status": blocked[s_day],
+                    "reason": "CROSS_SECTION_LEDGER_UNAVAILABLE",
+                    "universe_capture_id": None,
+                    "contract_version": contract_version,
+                    "rel_market_1_by_symbol": {},
+                }
             continue
         r_c, l_c, ep_u_cap, ep_c_ver = ep
         day_rel = rel_by_day.get(s_day) or {}

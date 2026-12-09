@@ -430,10 +430,22 @@ def _invalidate_downstream_stats_in_cursor(
             DELETE FROM source_fep_baseline_facts f
             USING affected_all a
             WHERE f.id=a.id
-            RETURNING a.research_cutoff""",
+            RETURNING a.research_cutoff,f.summary_scope,f.target_session,
+                      f.period_start_session,f.period_end_session,f.rule_id,f.lane,f.horizon""",
         (*fep_params, target_session, target_session),
     )
-    affected_cutoffs.update(row[0] for row in cursor.fetchall() if row[0] is not None)
+    from stock_a.storage.postgres import completeness_ledger
+    from stock_a.storage.postgres.fep_baseline import invalidate_fep_scopes_in_cursor
+
+    deleted_scopes = cursor.fetchall()
+    affected_cutoffs.update(row[0] for row in deleted_scopes if row[0] is not None)
+    invalidate_fep_scopes_in_cursor(cursor, [row[1:] for row in deleted_scopes])
+    if not fep_only:
+        completeness_ledger.invalidate_module_session_completeness_in_cursor(
+            cursor,
+            module_code="COHORT_STATS",
+            target_sessions=(target_session,),
+        )
 
     invalidated_job_ids: set[Any] = set()
     if not fep_only:
@@ -494,6 +506,7 @@ def write_forward_path_rows(
     source_symbols,
     endpoint_source_capture_id,
     official_calendar_revision_chain,
+    official_sessions: Sequence[date],
     research_cutoff,
     endpoint_source_capture_ids_by_symbol: Mapping[str, int | None] | None = None,
 ):
@@ -514,6 +527,8 @@ def write_forward_path_rows(
         or not official_calendar_revision_chain
     ):
         raise ValueError("后继路径写入必须绑定非空来源池、截止日及capture身份")
+    if any(len(row) != len(PATH_COLUMNS) for row in paths):
+        raise ValueError("Forward typed 字段数错误")
     first = paths[0]
     target, _symbol, _first_capture_id = first[:3]
     horizon, path_version, calendar_revision, endpoint_session = first[3:7]
@@ -680,7 +695,7 @@ def write_forward_path_rows(
         cursor.execute(
             """SELECT NULL::text AS profile_revision,producer_contract,producer_version,
                       history_session_count,calendar_id,calendar_revision,
-                      research_mode,price_coordinate,count(*),count(DISTINCT source_symbol)
+                      research_mode,price_coordinate,array_agg(source_symbol ORDER BY source_symbol COLLATE "C")
                FROM source_pool_seed_day_facts
                WHERE target_session=%s AND producer_version=%s
                GROUP BY producer_contract,producer_version,
@@ -697,8 +712,7 @@ def write_forward_path_rows(
             len(seed_scopes) != 1
             or seed_scopes[0][6] != "NON_PIT_RETROSPECTIVE"
             or seed_scopes[0][7] != "FORWARD_ADJUSTED"
-            or int(seed_scopes[0][8]) != len(symbols)
-            or int(seed_scopes[0][9]) != len(symbols)
+            or tuple(seed_scopes[0][8]) != symbols
             or not forward_calendar_revision_compatible(
                 target,
                 endpoint_session,
@@ -779,47 +793,101 @@ def write_forward_path_rows(
             )
         from stock_a.storage.postgres import completeness_ledger
 
+        applicable_horizons = (1, 3, 5, 10, 20)
+        calendar = tuple(official_sessions)
+        t0_index = calendar.index(target) if target in calendar else None
+        endpoints = {
+            h: calendar[t0_index + h]
+            for h in applicable_horizons
+            if t0_index is not None and t0_index + h < len(calendar)
+        }
+        if endpoints.get(horizon) != endpoint_session:
+            raise ResearchFactConflict("Forward端点与官方会话不一致")
         cursor.execute(
-            """SELECT DISTINCT horizon
-               FROM stock.source_forward_path_facts
-               WHERE target_session = %s
-                 AND path_status <> 'NOT_DUE'""",
-            (target,),
+            """SELECT f.horizon,f.source_symbol,f.endpoint_session,f.calendar_revision,
+                      f.maturity,f.path_quality,f.endpoint_quality,c.range_end_session
+               FROM stock.source_forward_path_facts f
+               JOIN stock.source_captures c ON c.capture_id=f.source_capture_id
+               WHERE f.target_session=%s
+                 AND f.horizon=ANY(%s::smallint[])
+                 AND f.path_rule_version=%s AND f.scope=%s
+                 AND f.price_coordinate='FORWARD_ADJUSTED'""",
+            (target, list(endpoints), PATH_VERSION, SCOPE),
         )
-        _done_horizons = [int(r[0]) for r in cursor.fetchall() if r[0] is not None]
-        _fp_cutoff = research_cutoff if type(research_cutoff) is date else target
-        _cal_sessions = ()
-        try:
-            from stock_a.research.entry_context.sessions import _load_calendar
-
-            _cal_sessions = _load_calendar(_fp_cutoff)[3]
-        except Exception:
-            _cal_sessions = ()
-        _due_cut, _has_holes, _ = (
+        all_keys: dict[int, set[str]] = {}
+        settled_keys: dict[int, set[str]] = {}
+        for (
+            h,
+            symbol,
+            endpoint,
+            revision,
+            maturity,
+            quality,
+            endpoint_quality,
+            capture_end,
+        ) in cursor.fetchall():
+            all_keys.setdefault(h, set()).add(symbol)
+            if (
+                endpoint == endpoints[h]
+                and endpoint <= research_cutoff
+                and capture_end is not None
+                and capture_end <= research_cutoff
+                and maturity in {"ENDPOINT_OBSERVED_NON_PIT", "ENDPOINT_UNKNOWN"}
+                and quality in {"OBSERVED", "PARTIAL", "UNKNOWN"}
+                and endpoint_quality in {"OBSERVED", "UNKNOWN"}
+                and forward_calendar_revision_compatible(
+                    target,
+                    endpoint,
+                    rule_revision=str(seed_scopes[0][5]),
+                    path_revision=revision,
+                    official_revision_chain=official_calendar_revision_chain,
+                )
+            ):
+                settled_keys.setdefault(h, set()).add(symbol)
+        expected_keys = set(symbols)
+        completed_horizons = [
+            h
+            for h, keys in settled_keys.items()
+            if keys == expected_keys and all_keys[h] == expected_keys
+        ]
+        for h, day in endpoints.items():
+            if day > research_cutoff:
+                continue
+            valid = h in completed_horizons
+            completeness_ledger.upsert_module_session_completeness_in_cursor(
+                cursor,
+                module_code="FORWARD_PATH",
+                target_session=target,
+                scope_key=f"H:{h}",
+                row_count=len(settled_keys.get(h, ())),
+                expected_row_count=len(symbols),
+                completeness_status="COMPLETE" if valid else "INCOMPLETE",
+                calendar_revision=official_calendar_revision_chain,
+                due_cutoff_session=day if valid else None,
+                verified_research_cutoff=research_cutoff,
+                invalidated_reason=None if valid else "FORWARD_HORIZON_KEYS_UNVERIFIED",
+            )
+        due_cutoff, has_holes, _ = (
             completeness_ledger.compute_verified_due_cutoff_for_horizons(
                 t0_session=target,
-                research_cutoff=_fp_cutoff,
-                official_sessions=_cal_sessions,
-                applicable_horizons=(1, 3, 5),
-                completed_horizons=_done_horizons,
+                research_cutoff=research_cutoff,
+                official_sessions=calendar,
+                applicable_horizons=applicable_horizons,
+                completed_horizons=completed_horizons,
             )
-            if _cal_sessions
-            else (None, False, False)
-        )
-        _fp_status = (
-            "NOT_DUE"
-            if (_due_cut is None and not _has_holes and not _done_horizons)
-            else ("COMPLETE" if not _has_holes else "INCOMPLETE")
         )
         completeness_ledger.complete_module_write_in_cursor(
             cursor,
             module_code="FORWARD_PATH",
             target_session=target,
-            row_count=len(paths),
-            expected_row_count=len(paths),
-            completeness_status=_fp_status,
-            due_cutoff_session=_due_cut,
-            has_due_holes=_has_holes,
+            row_count=sum(len(keys) for keys in settled_keys.values()),
+            expected_row_count=len(symbols)
+            * sum(day <= research_cutoff for day in endpoints.values()),
+            completeness_status="INCOMPLETE" if has_holes else "COMPLETE",
+            calendar_revision=official_calendar_revision_chain,
+            due_cutoff_session=due_cutoff,
+            verified_research_cutoff=research_cutoff,
+            has_due_holes=has_holes,
         )
     return {
         "target_session": target.isoformat(),
@@ -1138,25 +1206,27 @@ def write_computed_rule_rows(
             )
         from stock_a.storage.postgres import completeness_ledger
 
-        cursor.execute(
-            """SELECT EXISTS (
-                   SELECT 1 FROM stock.source_t0_early_observation_facts
-                   WHERE target_session = %s
-               )""",
-            (target,),
-        )
-        _has_t0_early = bool(cursor.fetchone()[0])
-        _ctx_tbls = ["stock.source_rule_evaluations"]
-        if _has_t0_early:
-            _ctx_tbls.append("stock.source_t0_early_observation_facts")
-        completeness_ledger.complete_module_write_in_cursor(
-            cursor,
-            module_code="FOCUS_RESEARCH_CONTEXT",
-            target_session=target,
-            row_count=len(rules),
-            verified_tables=tuple(_ctx_tbls),
-            calendar_revision=str(metadata[7]) if metadata[7] else None,
-        )
+        if inserted or (enrollment and enrollment.get("inserted")):
+            completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                cursor,
+                module_code="FOCUS_RESEARCH_CONTEXT",
+                target_sessions=(target,),
+                scope_key="EARLY",
+                invalidated_reason="T0_RULE_CONTEXT_RESTATED",
+            )
+        for rule in selected_rules:
+            completeness_ledger.upsert_module_session_completeness_in_cursor(
+                cursor,
+                module_code="FOCUS_RESEARCH_CONTEXT",
+                target_session=target,
+                scope_key=f"RULE:{rule}",
+                completeness_status="COMPLETE",
+                row_count=len(expected_by_rule[rule]),
+                expected_row_count=len(expected_symbols_by_rule[rule]),
+                profile_history_session_count=metadata[4],
+                d1_history_session_count=metadata[5],
+                calendar_revision=metadata[7],
+            )
     return {
         "status": "PERSISTED"
         if inserted or (enrollment and enrollment.get("inserted"))
@@ -1510,6 +1580,39 @@ def _read_research_rows_cursor(
         raise ValueError("后继期限必须为1、3、5、10或20")
     if offset < 0 or (limit is not None and not 1 <= limit <= 100):
         raise ValueError("规则读取分页参数无效")
+    from stock_a.storage.postgres.completeness_ledger import (
+        get_module_session_read_state_in_cursor,
+    )
+
+    state = get_module_session_read_state_in_cursor(
+        cursor,
+        module_code="FORWARD_PATH",
+        target_session=target,
+        scope_key=f"H:{horizon}",
+        legacy_readback=True,
+    )
+    if not state["recorded"]:
+        state = get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="FORWARD_PATH",
+            target_session=target,
+            legacy_readback=True,
+        )
+    record = state["record"]
+    may_read_path = not state["blocked"] and (
+        record is None
+        or type(record["verified_research_cutoff"]) is date
+        and record["verified_research_cutoff"] <= research_cutoff
+    )
+    rule_state = get_module_session_read_state_in_cursor(
+        cursor,
+        module_code="FOCUS_RESEARCH_CONTEXT",
+        target_session=target,
+        scope_key=f"RULE:{rule}",
+        legacy_readback=True,
+    )
+    if rule_state["blocked"]:
+        raise ResearchFactNotFound("冻结规则当前分区已失效，尚无可用事实")
     cursor.execute(
         """SELECT r.source_symbol, r.state, r.reasons, r.event_count,
                   p.endpoint_session, p.maturity, p.endpoint_quality,
@@ -1525,7 +1628,7 @@ def _read_research_rows_cursor(
                   p.mdd_quality, p.mdd_reason
            FROM source_rule_evaluations r
            LEFT JOIN source_forward_path_facts p
-             ON p.target_session=r.target_session
+             ON %s AND p.target_session=r.target_session
             AND p.source_symbol=r.source_symbol
             AND p.horizon=%s
             AND p.path_rule_version=%s
@@ -1540,6 +1643,7 @@ def _read_research_rows_cursor(
              AND (%s::text IS NULL OR r.source_symbol=%s)
            ORDER BY r.source_symbol LIMIT %s OFFSET %s""",
         (
+            may_read_path,
             horizon,
             PATH_VERSION,
             research_cutoff,

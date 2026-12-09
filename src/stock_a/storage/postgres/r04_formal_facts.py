@@ -386,6 +386,19 @@ def persist_d2_day_bundle(
         )
 
 
+def _d2_state(cursor: Any, day: date) -> dict[str, Any]:
+    from stock_a.storage.postgres.completeness_ledger import (
+        get_module_session_read_state_in_cursor,
+    )
+
+    return get_module_session_read_state_in_cursor(
+        cursor,
+        module_code="D2_LIFECYCLE",
+        target_session=day,
+        legacy_readback=True,
+    )
+
+
 def read_d2_day_states(
     config: Mapping[str, Any],
     *,
@@ -401,6 +414,8 @@ def read_d2_day_states(
         cursor,
         _scope,
     ):
+        if _d2_state(cursor, session_date)["blocked"]:
+            return []
         where = [
             "s.entity_type = %s",
             "s.calendar_id = %s",
@@ -465,6 +480,8 @@ def read_d2_primary_projections(
         cursor,
         _scope,
     ):
+        if _d2_state(cursor, session_date)["blocked"]:
+            return []
         where = [
             "p.entity_type = %s",
             "p.calendar_id = %s",
@@ -1018,6 +1035,8 @@ def persist_d2_and_downstream_day_bundle(
     session_date: date,
     calendar_id: str,
     rule_identity: str,
+    expected_entities: Sequence[str],
+    expected_seed_symbols: Sequence[str],
     episodes: Sequence[Mapping[str, Any]],
     day_states: Sequence[Mapping[str, Any]],
     primary_projections: Sequence[Mapping[str, Any]],
@@ -1064,20 +1083,105 @@ def persist_d2_and_downstream_day_bundle(
         d2_report["pb_continue"] = pb_cont_report
         from stock_a.storage.postgres import completeness_ledger
 
-        completeness_ledger.complete_module_write_in_cursor(
+        cursor.execute(
+            """SELECT source_symbol FROM stock.source_pool_seed_day_facts
+               WHERE target_session=%s AND producer_version='SOURCE_POOL_SEED_CORE_PROFILE_R2'""",
+            (session_date,),
+        )
+        if {row[0] for row in cursor.fetchall()} != set(expected_seed_symbols):
+            raise ValueError("D2生产期间的Seed证券范围发生变化")
+        expected_pb = {
+            (symbol, scenario)
+            for symbol in expected_seed_symbols
+            for scenario in ("STRONG_PULLBACK", "TREND_CONTINUE")
+        }
+        if {
+            (row["source_symbol"], row["scenario"]) for row in pb_cont_facts
+        } != expected_pb:
+            raise ValueError("D2依赖的两个延续场景未闭合到Seed证券范围")
+        checks = (
+            (
+                "d2_episode_day_states",
+                "session_date",
+                ("entity_id", "episode_id"),
+                {(row["entity_id"], row["episode_id"]) for row in day_states},
+            ),
+            (
+                "d2_primary_episode_day_facts",
+                "session_date",
+                ("entity_id",),
+                {(symbol,) for symbol in expected_entities},
+            ),
+            (
+                "stock_risk_day_facts",
+                "target_session",
+                ("source_symbol",),
+                {(symbol,) for symbol in expected_entities},
+            ),
+            (
+                "stock_priority_day_facts",
+                "target_session",
+                ("source_symbol",),
+                {(symbol,) for symbol in expected_entities},
+            ),
+            (
+                "stock_radar_day_events",
+                "target_session",
+                ("source_symbol", "event_type", "episode_id"),
+                {
+                    (row["source_symbol"], row["event_type"], row["episode_id"])
+                    for row in radar_events
+                },
+            ),
+            (
+                "stock_near_miss_day_facts",
+                "target_session",
+                ("source_symbol", "scenario", "path_id"),
+                {
+                    (row["source_symbol"], row["scenario"], row["path_id"])
+                    for row in near_miss_rows
+                },
+            ),
+            (
+                "d0_parent_scenario_detail_facts",
+                "target_session",
+                ("source_symbol", "scenario", "parent_episode_id", "peak_ordinal_key"),
+                {
+                    (
+                        row["source_symbol"],
+                        row["scenario"],
+                        row["parent_episode_id"],
+                        int(row.get("peak_ordinal_key", -1)),
+                    )
+                    for row in pb_cont_details
+                },
+            ),
+        )
+        for table, day_column, keys, expected in checks:
+            entity_scope = (
+                " AND entity_type=%s AND calendar_id=%s"
+                if table.startswith("d2_")
+                else ""
+            )
+            args = (
+                (session_date, entity_type, calendar_id)
+                if entity_scope
+                else (session_date,)
+            )
+            cursor.execute(
+                f"SELECT {','.join(keys)} FROM stock.{table} WHERE {day_column}=%s{entity_scope}",
+                args,
+            )
+            actual = cursor.fetchall()
+            if len(actual) != len(expected) or set(actual) != expected:
+                raise ValueError(f"D2写事务业务键读回不一致：{table}")
+        completeness_ledger.upsert_module_session_completeness_in_cursor(
             cursor,
             module_code="D2_LIFECYCLE",
             target_session=session_date,
-            row_count=len(day_states) + len(primary_projections),
-            verified_tables=(
-                "stock.d0_parent_scenario_detail_facts",
-                "stock.d2_episode_day_states",
-                "stock.d2_primary_episode_day_facts",
-                "stock.stock_near_miss_day_facts",
-                "stock.stock_priority_day_facts",
-                "stock.stock_radar_day_events",
-                "stock.stock_risk_day_facts",
-            ),
+            completeness_status="COMPLETE",
+            row_count=len(expected_entities),
+            expected_row_count=len(expected_entities),
         )
         return d2_report, proj_report
 
@@ -1093,6 +1197,16 @@ def read_stock_priority_page(
 ) -> dict[str, Any]:
     """只读分页查询指定交易日股票正式Priority排序结果。"""
     with source_raw._transaction(config, write=False) as (_conn, cursor, _scope):
+        state = _d2_state(cursor, session_date)
+        if state["blocked"]:
+            return {
+                "session_date": session_date.isoformat(),
+                "status": state["status"],
+                "total": None,
+                "page": page,
+                "page_size": page_size,
+                "items": [],
+            }
         where = ["target_session = %s"]
         params: list[Any] = [session_date]
         if status_filter is not None:
@@ -1155,6 +1269,18 @@ def _read_stock_risk_summary_and_rows_in_cursor(
     include_rule_change: bool = True,
 ) -> dict[str, Any]:
     """在已打开的只读游标内查询指定交易日股票风险明细、覆盖率与跨日规则切换解释。"""
+    state = _d2_state(cursor, session_date)
+    if state["blocked"]:
+        return {
+            "session_date": session_date.isoformat(),
+            "status": state["status"],
+            "total": None,
+            "known": None,
+            "unknown": None,
+            "coverage": None,
+            "rule_changed_count": None,
+            "items": [],
+        }
     summary_row = cursor.execute(
         """
         SELECT COUNT(*),
@@ -1199,7 +1325,12 @@ def _read_stock_risk_summary_and_rows_in_cursor(
         resolve_prior_official_session(session_date) if include_rule_change else None
     )
     prior_by_symbol: dict[str, tuple[str | None, str | None, str | None]] = {}
-    if include_rule_change and prior_session is not None and rows:
+    if (
+        include_rule_change
+        and prior_session is not None
+        and rows
+        and not _d2_state(cursor, prior_session)["blocked"]
+    ):
         p_where = ["target_session = %s"]
         p_params: list[Any] = [prior_session]
         if source_symbol is not None:
@@ -1274,6 +1405,15 @@ def _read_stock_radar_and_near_miss_in_cursor(
     source_symbol: str | None = None,
 ) -> dict[str, Any]:
     """在已打开游标内只读查询 Radar 真实事件、Near-Miss 与前后日风险规则切换说明（不伪造事件）。"""
+    state = _d2_state(cursor, session_date)
+    if state["blocked"]:
+        return {
+            "session_date": session_date.isoformat(),
+            "status": state["status"],
+            "radar_events": [],
+            "near_miss_items": [],
+            "rule_change_explanations": [],
+        }
     where = ["target_session = %s"]
     params: list[Any] = [session_date]
     if source_symbol is not None:
@@ -1418,6 +1558,15 @@ def read_d0_pb_continue_day_facts(
 ) -> dict[str, Any]:
     """只读读取指定交易日PB/CONTINUE四场景日事实、正式准入与多父/峰明细。"""
     with source_raw._transaction(config, write=False) as (_conn, cursor, _scope):
+        state = _d2_state(cursor, target_session)
+        if state["blocked"]:
+            return {
+                "session_date": target_session.isoformat(),
+                "status": state["status"],
+                "scenario_facts": [],
+                "admission_facts": [],
+                "parent_details": [],
+            }
         where = ["target_session = %s"]
         params: list[Any] = [target_session]
         if source_symbol is not None:

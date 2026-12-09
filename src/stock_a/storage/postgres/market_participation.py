@@ -286,10 +286,6 @@ WHERE participation_day_id=%s ORDER BY reason_code""",
                 target_session=target_session,
                 row_count=1,
                 expected_row_count=1,
-                verified_tables=(
-                    "stock.source_market_participation_days",
-                    "stock.source_market_participation_unknown_reasons",
-                ),
                 calendar_revision=str(day.get("calendar_revision") or "") or None,
             )
     except MarketParticipationPgError as error:
@@ -370,6 +366,22 @@ def _read_market_participation_core(
         with source_raw._transaction(
             config, write=False, statement_timeout_ms=10000
         ) as (_, cursor, _):
+            from stock_a.storage.postgres.completeness_ledger import (
+                get_module_session_read_state_in_cursor,
+            )
+
+            state = get_module_session_read_state_in_cursor(
+                cursor,
+                module_code="MARKET_PARTICIPATION",
+                target_session=target_session,
+                legacy_readback=True,
+            )
+            if state["blocked"]:
+                return {
+                    "status": state["status"],
+                    "classification": "UNKNOWN",
+                    "reason": "成交参与事实待核验。",
+                }
             cursor.execute(
                 f"""SELECT id, {", ".join(_DAY_COLUMNS)} FROM {_DAY_TABLE}
 WHERE target_session=%s

@@ -42,6 +42,26 @@ def read_cohort_page(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        state = get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="COHORT_STATS",
+            target_session=target,
+            scope_key=rule,
+            legacy_readback=True,
+        )
+        if state["blocked"]:
+            raise ResearchFactNotFound("Cohort统计当前规则切片未核验")
+        forward = get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="FORWARD_PATH",
+            target_session=target,
+            scope_key=f"H:{horizon}",
+            legacy_readback=True,
+        )
         cursor.execute(
             """SELECT source_capture_id,state,weighting,source_pool_count,member_count,
                       evaluable_count,positive_count,median_numerator,median_denominator,
@@ -83,6 +103,16 @@ def read_cohort_page(
             code != "NOT_DUE" for row in stored for code in (row[9] or ())
         )
         if has_due_maturity:
+            forward_record = forward["record"]
+            if (
+                forward["blocked"]
+                or forward_record is not None
+                and (
+                    forward_record["verified_research_cutoff"] is None
+                    or forward_record["verified_research_cutoff"] > research_cutoff
+                )
+            ):
+                raise ResearchFactNotFound("对应Forward已到期证券范围当前未完成")
             cursor.execute(
                 """SELECT count(DISTINCT source_symbol)
                    FROM source_forward_path_facts
@@ -418,6 +448,11 @@ def read_cohort_date_comparison(
                JOIN selected_sessions x USING (target_session)
                WHERE s.research_cutoff=%s
                  AND s.rule_id=%s AND s.horizon=%s
+                 AND NOT EXISTS (
+                     SELECT 1 FROM stock.module_session_completeness m
+                     WHERE m.module_code='COHORT_STATS' AND m.scope_key=s.rule_id
+                       AND m.target_session=s.target_session AND m.completeness_status<>'COMPLETE'
+                 )
                ORDER BY s.target_session DESC,s.state,s.weighting""",
             (
                 research_cutoff,

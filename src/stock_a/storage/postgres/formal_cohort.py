@@ -288,6 +288,10 @@ _FORMAL_COHORT_PROGRESS_TABLES = (
 )
 
 
+def _cohort_ledger_key(rule_id: str, time_lane: str) -> str:
+    return rule_id if time_lane == "H" else f"{rule_id}:{time_lane}"
+
+
 def _formal_cohort_output_status_in_cursor(
     cursor: Any,
     *,
@@ -335,6 +339,28 @@ def read_formal_cohort_rule_completion_statuses_in_cursor(
     for item in rules:
         if item not in ALL_FORMAL_COHORT_RULES:
             result[item] = ("NOT_COMPUTED", "FORMAL_COHORT_RULE_UNKNOWN")
+    if not valid_rules:
+        return result
+    from stock_a.storage.postgres import completeness_ledger
+
+    ledger = completeness_ledger.read_module_session_completeness_in_cursor(
+        cursor,
+        module_code="FORMAL_COHORT",
+        sessions=(target_session,),
+    )
+    for rule in tuple(valid_rules):
+        record = ledger.get((_cohort_ledger_key(rule, time_lane), target_session))
+        if record is not None:
+            status = record["completeness_status"]
+            result[rule] = (
+                ("AVAILABLE", None)
+                if status == "COMPLETE" and record["expected_row_count"] is not None
+                else (
+                    status if status != "COMPLETE" else "INCOMPLETE",
+                    record["invalidated_reason"] or "FORMAL_COHORT_SCOPE_UNVERIFIED",
+                )
+            )
+            valid_rules.remove(rule)
     if not valid_rules:
         return result
     cursor.execute(
@@ -476,7 +502,7 @@ def persist_formal_cohort_day(
     supplied_rules = (
         tuple(selected_rules)
         if selected_rules is not None
-        else tuple(row[1] for row in evaluations)
+        else tuple(dict.fromkeys(row[1] for row in evaluations))
     )
     if len(set(supplied_rules)) != len(supplied_rules):
         raise ValueError("正式Cohort持久化规则不得重复")
@@ -530,9 +556,7 @@ def persist_formal_cohort_day(
     ):
         changed_rules: set[str] = set()
         stock_state_changed_keys: set[tuple[str, str]] = set()
-        stock_universe_membership_changed = False
-        changed_stock_universe_entities: set[str] = set()
-        basket_returns_invalidated = False
+        basket_inputs_changed = False
         cursor.execute(
             f"""SELECT {", ".join(_EVAL_COLUMNS)}
                FROM stock.formal_cohort_evaluations
@@ -590,12 +614,7 @@ def persist_formal_cohort_day(
                         == other_universe_ref
                     )
                     if not is_single_rule_backfill:
-                        basket_returns_invalidated = True
-                        if time_lane == "H" and (
-                            old_row is not None or other_universe_ref is not None
-                        ):
-                            stock_universe_membership_changed = True
-                            changed_stock_universe_entities.add(str(key[2]))
+                        basket_inputs_changed = True
                     stock_state_changed_keys.add((key[0], key[2]))
                 continue
             if any(old_row[index] != new_row[index] for index in compare_eval_fields):
@@ -603,10 +622,7 @@ def persist_formal_cohort_day(
                 if old_row[2] == "STOCK" and any(
                     old_row[index] != new_row[index] for index in (4, 5, 6, 7)
                 ):
-                    basket_returns_invalidated = True
-                    if time_lane == "H":
-                        stock_universe_membership_changed = True
-                        changed_stock_universe_entities.add(str(key[2]))
+                    basket_inputs_changed = True
                 if old_row[2] == "STOCK" and old_row[8] != new_row[8]:
                     stock_state_changed_keys.add((key[0], key[2]))
 
@@ -698,7 +714,7 @@ def persist_formal_cohort_day(
         ):
             if old_member_basis_by_symbol[symbol] != new_member_basis_by_symbol[symbol]:
                 # 局部观察价格/特征变化仅失效非冻结收益，严禁整日删除已冻结篮子成员及权重。
-                basket_returns_invalidated = True
+                basket_inputs_changed = True
         # 仅比较金融与身份实质字段；纯溯源时钟(source_available_at/first_captured_at)与说明(reason_codes)不触发后继失效。
         non_financial_obs_indexes = {25, 26, 27}
         financial_obs_indexes = tuple(
@@ -955,42 +971,14 @@ def persist_formal_cohort_day(
                     (target_session, time_lane, rule_array),
                 )
 
-        # G01/G02：仅在 H 通道且无 L/LATE 冻结观察保护、且股票总体身份/成员确实变化时，
-        # 精准清理受影响的 MARKET 或包含变更成员的行业/概念篮子；严禁整日无差别删除合法冻结成员及 SELF_BASKET 权重。
-        if stock_universe_membership_changed and time_lane == "H":
+        from stock_a.storage.postgres.formal_due_completion import (
+            INVALIDATE_BENCHMARK_VALUES,
+        )
+
+        if basket_inputs_changed:
             cursor.execute(
-                """SELECT EXISTS (
-                       SELECT 1 FROM stock.formal_research_observations
-                       WHERE t0_session=%s AND time_lane IN ('L','LATE')
-                   )""",
-                (target_session,),
-            )
-            has_pit_obs = bool(cursor.fetchone()[0])
-            if not has_pit_obs:
-                changed_entities = sorted(changed_stock_universe_entities)
-                cursor.execute(
-                    """WITH affected_groups AS (
-                           SELECT DISTINCT benchmark_kind, benchmark_ref_id
-                           FROM stock.formal_forward_benchmark_members
-                           WHERE t0_session=%s
-                             AND (
-                                 benchmark_kind='MARKET'
-                                 OR (
-                                     benchmark_kind IN ('PRIMARY_INDUSTRY','SUPPORT_CONCEPT')
-                                     AND member_entity_id=ANY(%s::text[])
-                                 )
-                             )
-                       )
-                       DELETE FROM stock.formal_forward_benchmark_members m
-                       USING affected_groups g
-                       WHERE m.t0_session=%s
-                         AND m.benchmark_kind=g.benchmark_kind
-                         AND m.benchmark_ref_id=g.benchmark_ref_id""",
-                    (target_session, changed_entities, target_session),
-                )
-        if basket_returns_invalidated:
-            cursor.execute(
-                "DELETE FROM stock.formal_forward_benchmarks WHERE t0_session=%s",
+                INVALIDATE_BENCHMARK_VALUES
+                + " WHERE b.t0_session=%s AND b.outcome_quality<>'NOT_DUE'",
                 (target_session,),
             )
 
@@ -1016,13 +1004,11 @@ def persist_formal_cohort_day(
             )
 
         affected_ids = set(changed_obs_ids) | set(descendant_ids)
-        m5_control_affected_ids = set(h_non_rebase_changed_obs_ids) | set(
-            descendant_ids
-        )
         if affected_ids:
             ids = sorted(affected_ids)
             cursor.execute(
-                "DELETE FROM stock.formal_forward_benchmarks WHERE target_key=ANY(%s::text[])",
+                INVALIDATE_BENCHMARK_VALUES
+                + " WHERE b.target_key=ANY(%s::text[]) AND b.outcome_quality<>'NOT_DUE'",
                 ([f"OBS:{observation_id}" for observation_id in ids],),
             )
             cursor.execute(
@@ -1036,11 +1022,6 @@ def persist_formal_cohort_day(
             cursor.execute(
                 "DELETE FROM stock.formal_structure_first_events WHERE observation_id=ANY(%s::bigint[])",
                 (ids,),
-            )
-        if m5_control_affected_ids:
-            cursor.execute(
-                "DELETE FROM stock.formal_m5_matched_controls WHERE observation_id=ANY(%s::bigint[])",
-                (sorted(m5_control_affected_ids),),
             )
         descendant_sessions = sorted(
             {
@@ -1086,40 +1067,57 @@ def persist_formal_cohort_day(
             )
         from stock_a.storage.postgres import completeness_ledger
 
-        _written_rules = sorted(
-            {
-                str(r).strip()
-                for r in (
-                    selected_rules
-                    if selected_rules
-                    else {
-                        ev.get("rule_id")
-                        for ev in evaluations
-                        if isinstance(ev, Mapping)
-                    }
+        if changed_rules or affected_ids or basket_inputs_changed:
+            for module in ("FORMAL_BENCHMARK_M5", "FORMAL_STRUCTURE_EVENTS"):
+                completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                    cursor,
+                    module_code=module,
+                    target_sessions=(target_session, *descendant_sessions),
+                    invalidated_reason="FORMAL_COHORT_INPUT_RESTATED",
                 )
-                if r and str(r).strip() != "DEFAULT"
-            }
+        rule_array = list(rules)
+        cursor.execute(
+            """SELECT rule_id,entity_type,entity_id FROM stock.formal_cohort_evaluations
+               WHERE target_session=%s AND rule_id=ANY(%s::text[])""",
+            (target_session, rule_array),
         )
-        for _fc_rule in _written_rules:
-            _rule_eval_cnt = sum(
-                1
-                for ev in evaluations
-                if isinstance(ev, Mapping) and str(ev.get("rule_id") or "") == _fc_rule
+        actual_eval = set(cursor.fetchall())
+        cursor.execute(
+            """SELECT rule_id,entity_id,sub_event_key FROM stock.formal_cohort_event_subrows
+               WHERE target_session=%s AND rule_id=ANY(%s::text[])""",
+            (target_session, rule_array),
+        )
+        actual_subrows = set(cursor.fetchall())
+        cursor.execute(
+            """SELECT rule_id,entity_type,entity_id,observation_sub_key
+               FROM stock.formal_research_observations
+               WHERE t0_session=%s AND time_lane=%s AND rule_id=ANY(%s::text[])""",
+            (target_session, time_lane, rule_array),
+        )
+        actual_obs = set(cursor.fetchall())
+        expected_obs = set(incoming_obs_by_key)
+        if time_lane != "H":
+            expected_obs.update(old_obs_by_key)
+        if (
+            actual_eval != eval_key_set
+            or actual_subrows != subrow_business_keys
+            or actual_obs != expected_obs
+        ):
+            raise ValueError("Cohort评价、子事件或观察键写事务读回不一致")
+        for rule in rules:
+            counts = sum(
+                row[0] == rule
+                for scope in (actual_eval, actual_subrows, actual_obs)
+                for row in scope
             )
-            completeness_ledger.complete_module_write_in_cursor(
+            completeness_ledger.upsert_module_session_completeness_in_cursor(
                 cursor,
                 module_code="FORMAL_COHORT",
                 target_session=target_session,
-                scope_key=_fc_rule,
-                row_count=_rule_eval_cnt,
-                expected_row_count=_rule_eval_cnt,
-                verified_tables=(
-                    "stock.formal_cohort_evaluations",
-                    "stock.formal_cohort_event_subrows",
-                    "stock.formal_research_observations",
-                ),
-                due_cutoff_session=target_session,
+                scope_key=_cohort_ledger_key(rule, time_lane),
+                completeness_status="COMPLETE",
+                row_count=counts,
+                expected_row_count=counts,
             )
 
     return {
@@ -3118,98 +3116,26 @@ def _formal_cohort_completed_rules_in_cursor(
             [],
             {item: "FORMAL_COHORT_RULE_UNKNOWN" for item in rules},
         )
-    cursor.execute(
-        """SELECT DISTINCT ON (p.stage_code,p.business_table)
-                  p.stage_code,p.business_table,p.status,p.expected_rows,
-                  p.verified_rows,p.completed_at
-           FROM stock.data_job_progress p
-           JOIN stock.data_jobs j ON j.job_id=p.job_id
-           WHERE p.target_session=%s
-             AND p.business_table=ANY(%s::text[])
-             AND p.stage_code LIKE 'FORMAL_COHORT:%%'
-             AND NOT (p.status='NO_CHANGE' AND p.completed_at IS NULL
-                      AND p.expected_rows IS NULL)
-           ORDER BY p.stage_code,p.business_table,
-                    COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC""",
-        (target_session, list(_FORMAL_COHORT_PROGRESS_TABLES)),
+    states = read_formal_cohort_rule_completion_statuses_in_cursor(
+        cursor,
+        target_session=target_session,
+        rule_ids=rules,
+        time_lane=time_lane,
     )
-    progress_by_rule_table: dict[tuple[str, str], tuple[Any, ...]] = {}
-    for (
-        stage_code,
-        table,
-        status,
-        expected,
-        verified,
-        completed_at,
-    ) in cursor.fetchall():
-        if not isinstance(stage_code, str) or not stage_code.startswith(
-            "FORMAL_COHORT:"
-        ):
-            continue
-        selected_rule = stage_code.removeprefix("FORMAL_COHORT:")
-        if selected_rule in rules:
-            progress_by_rule_table[(selected_rule, str(table))] = (
-                status,
-                expected,
-                verified,
-                completed_at,
-            )
-    if not progress_by_rule_table:
-        return (
-            "NOT_COMPUTED",
-            "FORMAL_COHORT_NOT_COMPUTED",
-            [],
-            {item: "FORMAL_COHORT_NOT_COMPUTED" for item in rules},
-        )
-    completed_rules: list[str] = []
-    incomplete_rules: dict[str, str] = {}
-    for selected_rule in rules:
-        rule_reason: str | None = None
-        for table in _FORMAL_COHORT_PROGRESS_TABLES:
-            entry = progress_by_rule_table.get((selected_rule, table))
-            if entry is None:
-                rule_reason = "FORMAL_COHORT_PROGRESS_MISSING"
-                break
-            status, expected, verified, completed_at = entry
-            if (
-                status not in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
-                or expected is None
-                or verified is None
-                or completed_at is None
-                or int(expected) != int(verified)
-            ):
-                rule_reason = "FORMAL_COHORT_PROGRESS_NOT_COMPLETE"
-                break
-            if table == "stock.formal_cohort_evaluations":
-                cursor.execute(
-                    """SELECT count(*) FROM stock.formal_cohort_evaluations
-                       WHERE target_session=%s AND rule_id=%s""",
-                    (target_session, selected_rule),
-                )
-            elif table == "stock.formal_cohort_event_subrows":
-                cursor.execute(
-                    """SELECT count(*) FROM stock.formal_cohort_event_subrows
-                       WHERE target_session=%s AND rule_id=%s""",
-                    (target_session, selected_rule),
-                )
-            else:
-                cursor.execute(
-                    """SELECT count(*) FROM stock.formal_research_observations
-                       WHERE t0_session=%s AND rule_id=%s AND time_lane=%s""",
-                    (target_session, selected_rule, time_lane),
-                )
-            actual = int(cursor.fetchone()[0] or 0)
-            if actual != int(expected):
-                rule_reason = "FORMAL_COHORT_FACT_COUNT_MISMATCH"
-                break
-        if rule_reason is None:
-            completed_rules.append(selected_rule)
-        else:
-            incomplete_rules[selected_rule] = rule_reason
-    if not incomplete_rules:
-        return "AVAILABLE", None, completed_rules, {}
-    first_reason = next(iter(incomplete_rules.values()))
-    return "INCOMPLETE", first_reason, completed_rules, incomplete_rules
+    complete = [rule for rule, (status, _) in states.items() if status == "AVAILABLE"]
+    incomplete = {
+        rule: reason or "FORMAL_COHORT_SCOPE_UNVERIFIED"
+        for rule, (status, reason) in states.items()
+        if status != "AVAILABLE"
+    }
+    if not incomplete:
+        return "AVAILABLE", None, complete, {}
+    status = (
+        "NOT_COMPUTED"
+        if all(state[0] == "NOT_COMPUTED" for state in states.values())
+        else "INCOMPLETE"
+    )
+    return status, next(iter(incomplete.values())), complete, incomplete
 
 
 def read_formal_cohort_summary(

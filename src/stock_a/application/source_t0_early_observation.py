@@ -253,6 +253,15 @@ def persist_source_t0_early_observations_from_saved(
         )
     registrations = inputs["registrations"]
     if not registrations and inputs.get("zero_enrollment_verified") is True:
+        persistence = persist_source_t0_early_observation_facts(
+            config,
+            rows=(),
+            target_session=target_session,
+            source_capture_id=source_capture_id,
+            expected_enrollment_ids=(),
+            snapshot_ids=snapshot_ids,
+            calendar_revision=seed_scope["calendar_revision"],
+        )
         return {
             "status": "IDEMPOTENT",
             "target_session": target_session.isoformat(),
@@ -279,12 +288,7 @@ def persist_source_t0_early_observations_from_saved(
             "rps20_position_unknown_rows": 0,
             "comparison_batch_count": 0,
             "comparison_seconds": 0.0,
-            "persistence": {
-                "status": "IDEMPOTENT",
-                "rows_expected": 0,
-                "rows_inserted": 0,
-                "rows_updated": 0,
-            },
+            "persistence": persistence,
             "execution": {
                 "raw_source_collection": False,
                 "raw_rows_materialized_in_python": 0,
@@ -648,7 +652,16 @@ def persist_source_t0_early_observations_from_saved(
             )
 
     persistence = persist_source_t0_early_observation_facts(
-        config, rows=observation_rows, allow_restatement=allow_restatement
+        config,
+        rows=observation_rows,
+        allow_restatement=allow_restatement,
+        target_session=target_session,
+        source_capture_id=source_capture_id,
+        expected_enrollment_ids=tuple(
+            int(row["enrollment_id"]) for row in registrations
+        ),
+        snapshot_ids=snapshot_ids,
+        calendar_revision=seed_scope["calendar_revision"],
     )
     return {
         "status": persistence["status"],

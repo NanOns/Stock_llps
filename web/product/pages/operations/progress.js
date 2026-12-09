@@ -941,33 +941,12 @@ export function mountJobProgressPanel(container, { mode }) {
             cancelLabel: "取消（先排查）",
             danger: true,
             onConfirm: async () => {
-              const payload = {
-                mode: job.mode || "MANUAL_DAILY",
+              if (!job.job_id || !invalidationFingerprint) return;
+              await startDataJob({
+                resume_job_id: job.job_id,
                 confirm_large_invalidation: true,
-              };
-              if (job.target_session) {
-                payload.target_session = job.target_session;
-              }
-              if (job.research_cutoff) {
-                payload.research_cutoff = job.research_cutoff;
-              }
-              if (job.operation) {
-                payload.operation = job.operation;
-              }
-              if (job.daily_mode) {
-                payload.daily_mode = job.daily_mode;
-              }
-              if (
-                Array.isArray(job.selected_modules) &&
-                job.selected_modules.length > 0
-              ) {
-                payload.selected_modules = job.selected_modules;
-              }
-              if (invalidationFingerprint) {
-                payload.large_invalidation_fingerprint =
-                  invalidationFingerprint;
-              }
-              await startDataJob(payload);
+                large_invalidation_fingerprint: invalidationFingerprint,
+              });
               pollOnce();
             },
           });

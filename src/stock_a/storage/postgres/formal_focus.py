@@ -86,6 +86,12 @@ def persist_formal_focus_day_facts(
                 (target_session,),
             )
         deleted = cursor.rowcount
+        cursor.execute(
+            "SELECT episode_id FROM stock.formal_focus_episode_day_facts WHERE target_session=%s",
+            (target_session,),
+        )
+        if len(seen) != len(rows) or {str(row[0]) for row in cursor.fetchall()} != seen:
+            raise ValueError("正式Focus同事务读回未闭合至实际Episode集合")
         from stock_a.storage.postgres import completeness_ledger
 
         completeness_ledger.complete_module_write_in_cursor(
@@ -161,9 +167,21 @@ def read_formal_focus_page(
             calendar_id=calendar_id,
             rule_identity=rule_identity,
         )
-        if not d2_completion.get("is_complete"):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        focus_state = get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="FORMAL_FOCUS",
+            target_session=target_session,
+            legacy_readback=True,
+        )
+        if not d2_completion.get("is_complete") or focus_state["blocked"]:
             return {
-                "status": "NOT_COMPUTED",
+                "status": focus_state["status"]
+                if focus_state["blocked"]
+                else "NOT_COMPUTED",
                 "reason_code": d2_completion.get("reason")
                 or "D2_LIFECYCLE_NOT_COMPUTED",
                 "target_session": target_session.isoformat(),

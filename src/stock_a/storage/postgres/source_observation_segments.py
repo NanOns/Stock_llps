@@ -906,13 +906,20 @@ def persist_source_observation_segments(
             )
         from stock_a.storage.postgres import completeness_ledger
 
-        for _seg_iso, _seg_cnt in sorted(expected_by_session.items()):
-            completeness_ledger.complete_module_write_in_cursor(
+        # 同一规则、T0与目标会话分区只在独立登记范围闭合时登记完成。
+        t0_by_enrollment = {row[0]: (row[1], row[4]) for row in anchors}
+        counts_by_scope = Counter(
+            (*t0_by_enrollment[row[0]], row[10]) for row in actual
+        )
+        for (birth, rule, day), count in counts_by_scope.items():
+            completeness_ledger.upsert_module_session_completeness_in_cursor(
                 cursor,
                 module_code="OBSERVATION_SEGMENTS",
-                target_session=date.fromisoformat(_seg_iso),
-                row_count=int(_seg_cnt),
-                expected_row_count=int(_seg_cnt),
+                target_session=day,
+                scope_key=f"{rule}:{birth.isoformat()}",
+                completeness_status="COMPLETE",
+                row_count=count,
+                expected_row_count=count,
             )
         return {
             "status": "PERSISTED",
@@ -1059,6 +1066,12 @@ def read_source_observation_segments(
                  o.target_capture_id,o.linked_enrollment_id
           FROM source_research_observation_segment_days o
           WHERE o.source_enrollment_id=e.id AND o.observation_session<=%s
+            AND NOT EXISTS (
+                SELECT 1 FROM stock.module_session_completeness m
+                WHERE m.module_code='OBSERVATION_SEGMENTS'
+                  AND m.scope_key=r.rule_id || ':' || to_char(r.target_session,'YYYY-MM-DD')
+                  AND m.target_session=o.observation_session AND m.completeness_status<>'COMPLETE'
+            )
           ORDER BY o.observation_session DESC,o.id DESC LIMIT 1
         ) latest ON TRUE
         WHERE r.source_capture_id=%s AND r.target_session<=%s
@@ -1265,6 +1278,12 @@ def read_source_observation_segments(
                 FROM source_research_observation_segment_days o
                 WHERE o.source_enrollment_id=s.enrollment_id
                   AND o.observation_session<%s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM stock.module_session_completeness m
+                      WHERE m.module_code='OBSERVATION_SEGMENTS'
+                        AND m.scope_key=s.rule_id || ':' || to_char(s.t0_session,'YYYY-MM-DD')
+                        AND m.target_session=o.observation_session AND m.completeness_status<>'COMPLETE'
+                  )
                 ORDER BY o.observation_session DESC,o.id DESC LIMIT 1
               ) previous ON TRUE
               WHERE (s.t0_session=%s OR previous.id IS NULL

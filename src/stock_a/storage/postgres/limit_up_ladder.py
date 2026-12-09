@@ -308,6 +308,26 @@ def read_market_limit_up_ladder_summary(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        for module in ("PRICE_LIMITS", "LIMIT_UP_LADDER"):
+            state = get_module_session_read_state_in_cursor(
+                cursor,
+                module_code=module,
+                target_session=target_session,
+                legacy_readback=True,
+            )
+            if state["blocked"]:
+                return {
+                    "status": state["status"],
+                    "target_session": target_session.isoformat(),
+                    "source_capture_id": source_capture_id,
+                    "calendar_revision": calendar_revision,
+                    "contract_version": LIMIT_UP_LADDER_CONTRACT_VERSION,
+                    "reason": "LIMIT_UP_LADDER_SCOPE_UNAVAILABLE",
+                }
         eligible_clause = (
             " AND research_eligible = TRUE" if research_eligible_only else ""
         )

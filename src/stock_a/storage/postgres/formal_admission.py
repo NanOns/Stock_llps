@@ -489,6 +489,25 @@ def read_source_formal_admission_day(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        module = (
+            "D2_LIFECYCLE"
+            if scenario in {"STRONG_PULLBACK", "TREND_CONTINUE"}
+            else "FOCUS_FORMAL"
+        )
+        state = get_module_session_read_state_in_cursor(
+            cursor,
+            module_code=module,
+            target_session=target_session,
+            legacy_readback=True,
+        )
+        if state["blocked"]:
+            raise FormalAdmissionPgError(
+                "FORMAL_ADMISSION_SCOPE_UNAVAILABLE", "正式准入分区当前未核验。"
+            )
         scope_predicate = (
             "target_session=%s "
             "AND scenario=%s AND raw_producer_version=%s "

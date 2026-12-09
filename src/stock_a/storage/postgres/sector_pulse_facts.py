@@ -870,6 +870,29 @@ def read_source_sector_pulse_day(
         cursor,
         _connection_identity,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        state = get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="SECTOR_PULSE",
+            target_session=target_session,
+            legacy_readback=True,
+        )
+        if state["blocked"]:
+            for result in result_by_kind.values():
+                result.update(
+                    status=state["status"],
+                    reason_codes=["PULSE_LEDGER_SCOPE_UNAVAILABLE"],
+                )
+            return {
+                "status": state["status"],
+                "source_capture_id": source_capture_id,
+                "by_kind": result_by_kind,
+                "database_write_attempted": False,
+                "cross_period_recalculated": False,
+            }
         cursor.execute(
             f"SELECT p.id, {', '.join('p.' + column for column in _COLUMNS)}, c.snapshot_id "
             f"FROM {_TABLE} p JOIN tdx_sector_catalog c ON c.id=p.catalog_id "
@@ -1027,6 +1050,25 @@ def read_source_sector_pulse_for_boards(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        state = get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="SECTOR_PULSE",
+            target_session=target_session,
+            legacy_readback=True,
+        )
+        if state["blocked"]:
+            return {
+                "status": state["status"],
+                "reason_codes": ["PULSE_LEDGER_SCOPE_UNAVAILABLE"],
+                "source_capture_id": source_capture_id,
+                "by_board": {},
+                "board_count": None,
+                "database_write_attempted": False,
+            }
         cursor.execute(
             f"""WITH requested(snapshot_id,board_kind,board_native_id) AS (
     SELECT * FROM unnest(%s::bigint[],%s::text[],%s::text[])

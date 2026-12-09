@@ -887,10 +887,6 @@ ORDER BY source_symbol""",
                 else None
             ),
         )
-    if inserted or obsolete_symbols:
-        from stock_a.application import pg_price_profiles
-
-        pg_price_profiles.clear_profile_snapshots_cache()
     return {
         "status": "PERSISTED"
         if (inserted or obsolete_symbols)
@@ -923,6 +919,12 @@ def list_profile_snapshots(
                    SELECT DISTINCT target_session AS session_date
                    FROM stock.source_symbol_price_profiles
                    WHERE target_session<=%s AND source_capture_id IS NOT NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM stock.module_session_completeness m
+                         WHERE m.module_code='CORE_PROFILE' AND m.scope_key='DEFAULT'
+                           AND m.target_session=source_symbol_price_profiles.target_session
+                           AND m.completeness_status<>'COMPLETE'
+                     )
                ), raw_agg AS MATERIALIZED (
                    SELECT r.session_date,
                           count(*)::bigint AS qfq_row_count,
@@ -951,7 +953,7 @@ def list_profile_snapshots(
                         )) AS complete,
                       p.history_calendar_id,p.history_calendar_revision,p.price_coordinate
                FROM stock.source_symbol_price_profiles p
-               LEFT JOIN raw_agg r ON r.session_date=p.target_session
+               JOIN raw_agg r ON r.session_date=p.target_session
                WHERE p.target_session<=%s AND p.source_capture_id IS NOT NULL
                GROUP BY p.target_session,
                         p.history_window_start,p.history_window_end,
@@ -1419,6 +1421,20 @@ def _snapshot_for_session(
     ):
         raise PriceProfilePgError(
             "PROFILE_CHANGE_SNAPSHOT_IDENTITY_INVALID", "精确捕获键无效"
+        )
+    from stock_a.storage.postgres.completeness_ledger import (
+        get_module_session_read_state_in_cursor,
+    )
+
+    state = get_module_session_read_state_in_cursor(
+        cursor,
+        module_code="CORE_PROFILE",
+        target_session=target_session,
+        legacy_readback=True,
+    )
+    if state["blocked"]:
+        raise PriceProfilePgError(
+            "PROFILE_SCOPE_UNAVAILABLE", "目标日画像当前有效范围未完成核验。"
         )
     predicates = [
         "p.target_session=%s",

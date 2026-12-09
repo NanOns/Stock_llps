@@ -265,12 +265,26 @@ export function mount(root) {
             }`
           : "0 天（无需补算）";
 
+      const depBoundaryText =
+        plan.status === "BLOCKED_INPUT_UNAVAILABLE" || blockedReasons
+          ? `必要依赖受阻（${blockedReasons || summaryNote}）`
+          : planKind === "NO_CHANGE"
+            ? "当日已完整、无待补缺口"
+            : planKind === "INTERNAL_GAP_FILL" ||
+                planKind === "GAP_FILL" ||
+                pendingScope.dayCount > 1
+              ? `当日可运行（含历史/连续缺口共 ${pendingScope.dayCount} 天，按现行自动补缺策略顺序补齐）`
+              : executable
+                ? "当日可运行（必要依赖已就绪）"
+                : statusLabel(planKind);
+
       planBody.appendChild(
         createEvidenceBlock({
           summary: `计划判定：${statusLabel(planKind)}（${executable ? "可执行" : "当前只读或无需执行"}）`,
           open: true,
           rows: [
             ["计划类别", statusLabel(planKind)],
+            ["依赖与缺口状态", depBoundaryText],
             [
               "目标交易日",
               plan.target_session ||

@@ -4783,10 +4783,6 @@ class DataJobCoordinator:
         self._daily_scheduler_stop_event = threading.Event()
         self._daily_scheduler_wake_event = threading.Event()
         self._daily_scheduler_thread: threading.Thread | None = None
-        self._plan_warmup_lock = threading.Lock()
-        self._plan_warmup_stop_event = threading.Event()
-        self._plan_warmup_event: threading.Event | None = None
-        self._plan_warmup_thread: threading.Thread | None = None
         self._daily_schedule_runtime: dict[str, Any] = {
             "last_handled_session": None,
             "last_triggered_session": None,
@@ -4894,7 +4890,6 @@ class DataJobCoordinator:
                 )
             except local_cache.SourceCacheError as error:
                 raise DataJobError(error.code, str(error), status=400) from error
-        self.clear_capabilities_cache()
         saved["can_modify"] = True
         return saved
 
@@ -5166,53 +5161,6 @@ class DataJobCoordinator:
         thread = self._daily_scheduler_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
-
-    def start_plan_cache_warmup(self, *, delay_seconds: float = 1.5) -> None:
-        """服务监听就绪后启动单次纯只读后台预热线程（不持大锁、不阻塞启动、支持单飞合流）。"""
-        with self._plan_warmup_lock:
-            if (
-                self._plan_warmup_thread is not None
-                and self._plan_warmup_thread.is_alive()
-            ):
-                return
-            self._plan_warmup_stop_event.clear()
-            thread = threading.Thread(
-                target=self._run_plan_cache_warmup,
-                args=(max(0.0, float(delay_seconds)),),
-                name="stock-a-plan-warmup",
-                daemon=True,
-            )
-            self._plan_warmup_thread = thread
-            thread.start()
-
-    def stop_plan_cache_warmup(self) -> None:
-        """通知单次后台预热线程在未开始前尽早退出。"""
-        self._plan_warmup_stop_event.set()
-
-    def _run_plan_cache_warmup(self, delay_seconds: float) -> None:
-        if delay_seconds > 0 and self._plan_warmup_stop_event.wait(delay_seconds):
-            return
-        if self._plan_warmup_stop_event.is_set():
-            return
-        # 若已有真实数据写任务在运行，主动让路不抢 PG I/O
-        active_thread = self._thread
-        if active_thread is not None and active_thread.is_alive():
-            return
-        ev = threading.Event()
-        with self._plan_warmup_lock:
-            if self._plan_warmup_stop_event.is_set():
-                return
-            self._plan_warmup_event = ev
-        try:
-            self.plan({"mode": "MANUAL_DAILY"})
-        except Exception:  # noqa: BLE001
-            # 预热失败仅静默退出，绝不影响服务正常接口
-            pass
-        finally:
-            with self._plan_warmup_lock:
-                if self._plan_warmup_event is ev:
-                    self._plan_warmup_event = None
-            ev.set()
 
     def _daily_scheduler_loop(self) -> None:
         while not self._daily_scheduler_stop_event.is_set():
@@ -6606,7 +6554,9 @@ class DataJobCoordinator:
         if due_horizons_by_day:
             try:
                 fp_complete_by_day = data_job_pg.read_forward_path_due_complete_batch(
-                    self.config, due_horizons_by_session=due_horizons_by_day
+                    self.config,
+                    due_horizons_by_session=due_horizons_by_day,
+                    research_cutoff=scope_cutoff,
                 )
             except Exception as error:  # noqa: BLE001
                 maturation_check_unavailable = True
@@ -6620,7 +6570,9 @@ class DataJobCoordinator:
             try:
                 sf_complete_by_day = (
                     data_job_pg.read_sector_followup_due_complete_batch(
-                        self.config, due_targets_by_t0=due_targets_by_day
+                        self.config,
+                        due_targets_by_t0=due_targets_by_day,
+                        research_cutoff=scope_cutoff,
                     )
                 )
             except Exception as error:  # noqa: BLE001
@@ -7050,127 +7002,12 @@ class DataJobCoordinator:
             },
         }
 
-    def clear_capabilities_cache(self) -> None:
-        """显式清除 DataJobCoordinator 进程级 capabilities 与 plan 缓存。"""
-        lock = getattr(self, "_capabilities_lock", None)
-        cache = getattr(self, "_capabilities_cache", None)
-        if lock is not None and cache is not None:
-            with lock:
-                cache.clear()
-        plan_lock = getattr(self, "_plan_cache_lock", None)
-        plan_cache = getattr(self, "_plan_cache", None)
-        if plan_lock is not None and plan_cache is not None:
-            with plan_lock:
-                plan_cache.clear()
-
     def _clear_all_process_caches(self) -> None:
-        """在任务启动、清理、重置与结束边界清除全部相关进程级读缓存。"""
-        self.clear_capabilities_cache()
-        from stock_a.application import pg_price_profiles
-        from stock_a.storage.postgres import baostock_price_facts
-
-        pg_price_profiles.clear_profile_snapshots_cache()
-        baostock_price_facts.clear_baostock_price_catalog_cache()
         data_job_pg.clear_raw_coverage_caches()
 
-    def _capabilities_cache_fingerprint(self) -> tuple[Any, ...]:
-        """用单次同步索引聚合生成 capabilities() 失效键（不依赖异步 pg_stat_user_tables）。"""
-        from stock_a.storage.postgres import source_raw
-
-        daily_cutoff = self._effective_daily_cutoff()
-        with source_raw._transaction(
-            self.config, write=False, statement_timeout_ms=15000
-        ) as (_conn, cursor, _scope):
-            cursor.execute(
-                """SELECT
-                       sc.cnt, sc.max_cid, sc.max_val, sc.sum_req_sym, sc.max_end,
-                       rq.cnt, rq.max_upd, rq.max_comp_sess, rq.sum_resp,
-                       (SELECT coalesce(min(id), 0)::bigint FROM stock.source_raw_daily),
-                       (SELECT coalesce(max(id), 0)::bigint FROM stock.source_raw_daily),
-                       (SELECT coalesce(min(id), 0)::bigint FROM stock.source_symbol_price_profiles),
-                       (SELECT coalesce(max(id), 0)::bigint FROM stock.source_symbol_price_profiles),
-                       (SELECT coalesce(min(id), 0)::bigint FROM stock.source_baostock_session_directory),
-                       (SELECT coalesce(max(id), 0)::bigint FROM stock.source_baostock_session_directory),
-                       tdx.cnt, tdx.max_sid,
-                       dj.cnt, dj.max_upd,
-                       dp.cnt, dp.max_upd,
-                       (SELECT coalesce(max(id), 0)::bigint FROM stock.formal_forward_benchmarks),
-                       (SELECT coalesce(max(id), 0)::bigint FROM stock.formal_m5_control_outcomes),
-                       st.sum_ins, st.sum_upd, st.sum_del, st.sum_live,
-                       cls.sum_filenode
-                   FROM (
-                       SELECT count(*)::bigint AS cnt,
-                              coalesce(max(capture_id), 0)::bigint AS max_cid,
-                              max(validated_at) AS max_val,
-                              coalesce(sum(requested_symbol_count), 0)::bigint AS sum_req_sym,
-                              max(range_end_session) AS max_end
-                       FROM stock.source_captures
-                   ) sc
-                   CROSS JOIN (
-                       SELECT count(*)::bigint AS cnt,
-                              max(updated_at) AS max_upd,
-                              max(completed_through_session) AS max_comp_sess,
-                              coalesce(sum(response_row_count), 0)::bigint AS sum_resp
-                       FROM stock.source_capture_requests
-                   ) rq
-                   CROSS JOIN (
-                       SELECT count(*)::bigint AS cnt,
-                              coalesce(max(snapshot_id), 0)::bigint AS max_sid
-                       FROM stock.tdx_sector_source_snapshots
-                   ) tdx
-                   CROSS JOIN (
-                       SELECT count(*)::bigint AS cnt,
-                              max(updated_at) AS max_upd
-                       FROM stock.data_jobs
-                   ) dj
-                   CROSS JOIN (
-                       SELECT count(*)::bigint AS cnt,
-                              max(updated_at) AS max_upd
-                       FROM stock.data_job_progress
-                   ) dp
-                   CROSS JOIN (
-                       SELECT coalesce(sum(n_tup_ins), 0)::bigint AS sum_ins,
-                              coalesce(sum(n_tup_upd), 0)::bigint AS sum_upd,
-                              coalesce(sum(n_tup_del), 0)::bigint AS sum_del,
-                              coalesce(sum(n_live_tup), 0)::bigint AS sum_live
-                       FROM pg_stat_user_tables
-                       WHERE schemaname='stock'
-                   ) st
-                   CROSS JOIN (
-                       SELECT coalesce(sum(c.relfilenode::bigint), 0)::bigint AS sum_filenode
-                       FROM pg_class c
-                       JOIN pg_namespace n ON n.oid=c.relnamespace
-                       WHERE n.nspname='stock' AND c.relkind='r'
-                   ) cls"""
-            )
-            row = cursor.fetchone() or ()
-        return (
-            self.research_cutoff.isoformat(),
-            daily_cutoff.isoformat(),
-            bool(self.execution_authorized),
-            *row,
-        )
-
     def capabilities(self) -> dict[str, Any]:
-        import copy as _cap_copy
-
-        if not hasattr(self, "_capabilities_lock"):
-            self._capabilities_lock = threading.Lock()
-            self._capabilities_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
-        with self._capabilities_lock:
-            fp = self._capabilities_cache_fingerprint()
-            cached = self._capabilities_cache.get(fp)
-            if cached is not None:
-                refreshed = _cap_copy.deepcopy(cached)
-                refreshed["source_cache"] = self.read_source_cache_settings()
-                refreshed["baostock_quota"] = self._safe_quota_status()
-                return refreshed
-            with data_job_pg.readonly_watermark_cache():
-                result = self._capabilities_impl()
-            if len(self._capabilities_cache) >= 4:
-                self._capabilities_cache.clear()
-            self._capabilities_cache[fp] = result
-            return _cap_copy.deepcopy(result)
+        with data_job_pg.readonly_watermark_cache(self.config):
+            return self._capabilities_impl()
 
     def _capabilities_impl(self) -> dict[str, Any]:
         coverage = self._coverage(fast_plan_mode=True)
@@ -7356,177 +7193,10 @@ class DataJobCoordinator:
         }
 
     def plan(self, body: Any) -> dict[str, Any]:
-        import copy as _plan_copy
-        import time as _plan_outer_time
-        from stock_a.application.trading_day_resolver import get_probe_cache_snapshot
+        with data_job_pg.readonly_watermark_cache(self.config):
+            return self._plan_impl(body)
 
-        _t_req_start = _plan_outer_time.perf_counter()
-
-        def _finalize_plan_timing(
-            payload: dict[str, Any],
-            *,
-            cache_hit: bool,
-            cache_check_ms: float,
-        ) -> dict[str, Any]:
-            total_ms = round(
-                (_plan_outer_time.perf_counter() - _t_req_start) * 1000.0, 2
-            )
-            inner_timing = payload.get("plan_timing")
-            if cache_hit:
-                probe_performed = False
-                probe_ms = 0.0
-                res_info = payload.get("daily_cutoff_resolution")
-                if isinstance(res_info, dict):
-                    res_info["probe_elapsed_ms"] = 0.0
-                    res_info["probe_performed_in_request"] = False
-            elif isinstance(inner_timing, Mapping):
-                probe_performed = bool(inner_timing.get("source_probe_performed"))
-                probe_ms = (
-                    round(float(inner_timing.get("source_probe_elapsed_ms") or 0.0), 2)
-                    if probe_performed
-                    else 0.0
-                )
-            else:
-                probe_performed = False
-                probe_ms = 0.0
-            pg_ms = round(max(0.0, total_ms - probe_ms), 2)
-            payload["plan_timing"] = {
-                "total_elapsed_ms": total_ms,
-                "pg_plan_elapsed_ms": pg_ms,
-                "cache_check_elapsed_ms": round(max(0.0, cache_check_ms), 2),
-                "source_probe_elapsed_ms": probe_ms,
-                "source_probe_performed": probe_performed,
-                "plan_cache_hit": bool(cache_hit),
-            }
-            return payload
-
-        force_probe = isinstance(body, Mapping) and body.get("force_probe") is True
-        is_dynamic_auto_daily = bool(
-            isinstance(body, Mapping)
-            and str(body.get("mode") or "").upper() == "MANUAL_DAILY"
-            and body.get("target_session") is None
-            and getattr(self, "_pinned_research_cutoff", None) is None
-            and self.execution_authorized
-        )
-        cacheable = isinstance(body, Mapping) and not force_probe
-        body_key: str | None = None
-        if cacheable:
-            try:
-                body_key = json.dumps(dict(body), sort_keys=True, ensure_ascii=False)
-            except (TypeError, ValueError):
-                cacheable = False
-        if not hasattr(self, "_plan_cache_lock"):
-            self._plan_cache_lock = threading.Lock()
-            self._plan_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
-        if force_probe:
-            with data_job_pg.readonly_watermark_cache():
-                result = self._plan_impl(body)
-            # 强制重探测后清空旧 plan 缓存，确保紧接着的 start() 与本次预览目标日完全一致。
-            with self._plan_cache_lock:
-                self._plan_cache.clear()
-            return _finalize_plan_timing(result, cache_hit=False, cache_check_ms=0.0)
-        if not cacheable or body_key is None:
-            with data_job_pg.readonly_watermark_cache():
-                result = self._plan_impl(body)
-            return _finalize_plan_timing(result, cache_hit=False, cache_check_ms=0.0)
-
-        # Single-flight 合流：若后台只读预热正在运行，前端“检查日更”直接等待其完成后复用热缓存，
-        # 避免重启后立刻点击触发两份重复的 PG 大表扫描（排除预热线程自身重入）。
-        warmup_thread = getattr(self, "_plan_warmup_thread", None)
-        if threading.current_thread() is not warmup_thread:
-            inflight_warmup = getattr(self, "_plan_warmup_event", None)
-            if inflight_warmup is not None:
-                inflight_warmup.wait(timeout=120.0)
-
-        probe_key: tuple[Any, ...] | None = None
-        probe_cache_hit = True
-        if is_dynamic_auto_daily:
-            snap = get_probe_cache_snapshot(config=self.config)
-            if snap["state"] != "HIT":
-                # 探测尚未执行或 TTL 已到期：不得命中旧 plan，必须进入 _plan_impl 重新探测。
-                probe_cache_hit = False
-            else:
-                probe_key = (
-                    snap.get("probe_symbol"),
-                    snap.get("status"),
-                    snap.get("probed_session"),
-                    snap.get("probed_at"),
-                    snap.get("error_code"),
-                )
-
-        fp: tuple[Any, ...] | None = None
-        with data_job_pg.readonly_watermark_cache():
-            if probe_cache_hit:
-                try:
-                    fp = (self._capabilities_cache_fingerprint(), body_key, probe_key)
-                except Exception:  # noqa: BLE001
-                    fp = None
-            _cache_check_ms = round(
-                (_plan_outer_time.perf_counter() - _t_req_start) * 1000.0, 2
-            )
-            if fp is not None:
-                with self._plan_cache_lock:
-                    cached = self._plan_cache.get(fp)
-                    if cached is not None:
-                        hit_payload = _plan_copy.deepcopy(cached)
-                        return _finalize_plan_timing(
-                            hit_payload,
-                            cache_hit=True,
-                            cache_check_ms=_cache_check_ms,
-                        )
-
-            result = self._plan_impl(body)
-
-            # 仅当非动态日更，或本次探测后存在有效未过期 probe 缓存条目时，按最新探测指纹回写缓存。
-            store_fp: tuple[Any, ...] | None = fp
-            if is_dynamic_auto_daily:
-                after_snap = get_probe_cache_snapshot(config=self.config)
-                if after_snap["state"] == "HIT":
-                    after_probe_key = (
-                        after_snap.get("probe_symbol"),
-                        after_snap.get("status"),
-                        after_snap.get("probed_session"),
-                        after_snap.get("probed_at"),
-                        after_snap.get("error_code"),
-                    )
-                    try:
-                        store_fp = (
-                            self._capabilities_cache_fingerprint(),
-                            body_key,
-                            after_probe_key,
-                        )
-                    except Exception:  # noqa: BLE001
-                        store_fp = None
-                else:
-                    store_fp = None
-            result_scope = result.get("daily_scope_summary")
-            is_transient_check_error = bool(
-                result.get("status") == "BLOCKED_INPUT_UNAVAILABLE"
-                or (
-                    isinstance(result_scope, Mapping)
-                    and (
-                        result_scope.get("kind") == "MATURATION_CHECK_UNAVAILABLE"
-                        or result_scope.get("maturation_check_unavailable") is True
-                    )
-                )
-            )
-            if store_fp is not None and not is_transient_check_error:
-                # 缓存仅保存纯业务计划，剥离单次请求耗时，绝不把上一请求计时复用到下次命中
-                cache_entry = _plan_copy.deepcopy(result)
-                cache_entry.pop("plan_timing", None)
-                entry_res = cache_entry.get("daily_cutoff_resolution")
-                if isinstance(entry_res, dict):
-                    entry_res.pop("probe_elapsed_ms", None)
-                    entry_res.pop("probe_performed_in_request", None)
-                with self._plan_cache_lock:
-                    if len(self._plan_cache) >= 8:
-                        self._plan_cache.clear()
-                    self._plan_cache[store_fp] = cache_entry
-            return _finalize_plan_timing(
-                result, cache_hit=False, cache_check_ms=_cache_check_ms
-            )
-
-    def _plan_impl(self, body: Any) -> dict[str, Any]:
+    def _plan_impl(self, body: Any, *, for_execution: bool = False) -> dict[str, Any]:
         import time as _plan_time
 
         _t_plan_start = _plan_time.perf_counter()
@@ -7539,6 +7209,7 @@ class DataJobCoordinator:
         )
         _probe_enabled = bool(
             is_auto_daily
+            and (for_execution or force_probe)
             and getattr(self, "_pinned_research_cutoff", None) is None
             and self.execution_authorized
         )
@@ -7676,7 +7347,8 @@ class DataJobCoordinator:
             and request["initialization_mode"] == "RESET_ALL_BUSINESS_FACTS"
         )
         use_fast_plan = (
-            not reset_preflight_required
+            not for_execution
+            and not reset_preflight_required
             and request["operation"] not in _CLEANUP_OPERATIONS
         )
         coverage = self._coverage(cutoff=plan_cutoff, fast_plan_mode=use_fast_plan)
@@ -8536,7 +8208,9 @@ class DataJobCoordinator:
             fp_batch_res: dict[date, bool] = {}
             if fp_batch_need:
                 fp_batch_res = data_job_pg.read_forward_path_due_complete_batch(
-                    self.config, due_horizons_by_session=fp_batch_need
+                    self.config,
+                    due_horizons_by_session=fp_batch_need,
+                    research_cutoff=cutoff_date,
                 )
             for (
                 day_text,
@@ -10022,6 +9696,78 @@ class DataJobCoordinator:
         return running
 
     def start(self, body: Any) -> dict[str, Any]:
+        resume_job = None
+        if isinstance(body, dict) and "resume_job_id" in body:
+            if not self.execution_authorized:
+                raise DataJobError(
+                    "DATA_EXECUTION_NOT_AUTHORIZED",
+                    "当前服务未开启数据任务写授权。",
+                    status=403,
+                )
+            if (
+                set(body)
+                != {
+                    "resume_job_id",
+                    "confirm_large_invalidation",
+                    "large_invalidation_fingerprint",
+                }
+                or body.get("confirm_large_invalidation") is not True
+            ):
+                raise DataJobError(
+                    "DATA_JOB_RESUME_INVALID", "熔断恢复必须绑定原任务和确认范围。"
+                )
+            try:
+                resume_id = UUID(str(body["resume_job_id"]))
+            except (ValueError, TypeError) as error:
+                raise DataJobError(
+                    "DATA_JOB_RESUME_INVALID", "原任务编号无效。"
+                ) from error
+            resume_job = data_job_pg.read_job(self.config, job_id=resume_id)
+            supplied = body.get("large_invalidation_fingerprint")
+            guard_text = str((resume_job or {}).get("last_error_message") or "")
+            tokens = re.findall(r"invfp:[0-9a-f]{16}\b", guard_text)
+            if (
+                resume_job is None
+                or resume_job.get("last_error_code")
+                != "LARGE_INVALIDATION_CONFIRMATION_REQUIRED"
+                or not tokens
+                or supplied != tokens[-1]
+            ):
+                raise DataJobError(
+                    "DATA_JOB_RESUME_SCOPE_CHANGED",
+                    "原任务或最新熔断范围已变化，请重新查看进度。",
+                    status=409,
+                )
+            selected = resume_job["selected_modules"]
+            body = {
+                "mode": resume_job["mode"],
+                "operation": resume_job["operation"],
+                "daily_mode": resume_job["daily_mode"],
+                "initialization_mode": resume_job["initialization_mode"],
+                "target_session": resume_job["target_session"].isoformat(),
+                "history_session_count": resume_job["history_session_count"],
+                "profile_history_session_count": resume_job[
+                    "profile_history_session_count"
+                ],
+                "confirm_large_invalidation": True,
+                "large_invalidation_fingerprint": supplied,
+            }
+            if resume_job["daily_mode"] != "FULL_THREE_LAYERS":
+                for layer, key in (
+                    ("SOURCE", "source_modules"),
+                    ("BASE", "base_modules"),
+                    ("RESEARCH", "research_modules"),
+                ):
+                    body[key] = [
+                        m for m in selected if m in _MODULES and _MODULES[m][0] == layer
+                    ]
+                body["module_output_session_counts"] = dict(
+                    zip(
+                        selected,
+                        resume_job["module_output_session_counts"],
+                        strict=True,
+                    )
+                )
         # 提前参数解析与明确阻断条件判定，避免无写授权/维护中/参数错误时先执行大规模计划检查。
         request = _request_fields(body)
         is_reset_mode = (
@@ -10051,7 +9797,8 @@ class DataJobCoordinator:
                         "database_write_attempted": False,
                     },
                 }
-        plan = self.plan(body)
+        with data_job_pg.readonly_watermark_cache(self.config):
+            plan = self._plan_impl(body, for_execution=True)
         if is_reset_mode:
             preview = plan.get("reset_preview")
             if not isinstance(preview, Mapping) or preview.get("complete") is not True:
@@ -10077,6 +9824,12 @@ class DataJobCoordinator:
         if not self.execution_authorized or not plan.get("executable"):
             return {"accepted": False, "plan": plan}
         request_key = plan.get("resume_request_key") or _job_request_key(plan)
+        if resume_job is not None and request_key != resume_job["request_key"]:
+            raise DataJobError(
+                "DATA_JOB_RESUME_SCOPE_CHANGED",
+                "重新核验的实际会话、模块或其他输入与原任务不同。原任务保留，需按当前范围重新确认。",
+                status=409,
+            )
         with self._lock:
             if self._cache_maintenance_op is not None:
                 raise DataJobError(
@@ -11153,18 +10906,12 @@ def _prepare_reset_resume_inputs_from_persisted_capture(
         )
 
     capture_uuid = UUID(str(roster.get("capture_uuid")))
-    capture_material = {
-        "start": sessions[0].isoformat(),
-        "end": sessions[-1].isoformat(),
-        "symbols": list(universe),
-    }
-    capture_digest = hashlib.sha256(
-        json.dumps(capture_material, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
-    ).hexdigest()
-    expected_capture_uuid = uuid5(
-        NAMESPACE_URL, f"stock-a:baostock:paired-capture:{capture_digest}"
+    from stock_a.storage.postgres.baostock_price_facts import (
+        paired_baostock_capture_uuid,
+    )
+
+    expected_capture_uuid = paired_baostock_capture_uuid(
+        sessions[0], sessions[-1], universe
     )
     if capture_uuid != expected_capture_uuid:
         raise DataJobError(
@@ -11978,22 +11725,11 @@ def _prepare_reset_source_inputs(
         }
         for relative, evidence in sorted(inputs.files.items())
     }
-    capture_material = {
-        "start": sessions[0].isoformat(),
-        "end": sessions[-1].isoformat(),
-        "symbols": list(universe),
-    }
-    capture_digest = hashlib.sha256(
-        json.dumps(
-            capture_material,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-    capture_uuid = uuid5(
-        NAMESPACE_URL,
-        f"stock-a:baostock:paired-capture:{capture_digest}",
+    from stock_a.storage.postgres.baostock_price_facts import (
+        paired_baostock_capture_uuid,
     )
+
+    capture_uuid = paired_baostock_capture_uuid(sessions[0], sessions[-1], universe)
     fingerprint_material = {
         "contract": "STOCK_A_RESET_BAOSTOCK_IDENTITY_PREFLIGHT_R1",
         "target_sessions": [session.isoformat() for session in sessions],
@@ -12803,20 +12539,38 @@ def _missing_baostock_market_index_sessions(
         cur,
         _,
     ):
-        cur.execute(
-            """SELECT source_symbol, session_date
-               FROM stock.source_market_index_daily
-               WHERE session_date=ANY(%s::date[])
-                 AND source_symbol=ANY(%s::text[])
-                 AND price_quality IS NOT NULL""",
-            (list(ordered_sessions), list(enabled_symbols)),
+        from stock_a.storage.postgres.completeness_ledger import (
+            read_source_session_completeness_in_cursor,
         )
-        actual_keys = {(str(row[0]), row[1]) for row in cur.fetchall()}
-    return tuple(
-        day
-        for day in ordered_sessions
-        if any((sym, day) not in actual_keys for sym in enabled_symbols)
-    )
+        from stock_a.storage.postgres.market_indices import (
+            verify_market_index_source_in_cursor,
+        )
+
+        ledger = read_source_session_completeness_in_cursor(
+            cur,
+            source_domain="BAOSTOCK_MARKET_INDICES",
+            sessions=ordered_sessions,
+        )
+        statuses = {
+            day: rec["completeness_status"] == "COMPLETE"
+            and rec["input_through_session"] <= ordered_sessions[-1]
+            for day, rec in ledger.items()
+            if rec["input_through_session"] is not None
+        }
+        remaining = [day for day in ordered_sessions if day not in statuses]
+        if remaining:
+            statuses.update(
+                {
+                    day: proof["complete"]
+                    for day, proof in verify_market_index_source_in_cursor(
+                        cur,
+                        sessions=remaining,
+                        enabled_symbols=enabled_symbols,
+                        cutoff=ordered_sessions[-1],
+                    ).items()
+                }
+            )
+    return tuple(day for day in ordered_sessions if not statuses[day])
 
 
 def _check_baostock_market_indices_complete(
@@ -13315,9 +13069,13 @@ def _check_baostock_prices_window_complete(
             coord_closed = (
                 isinstance(ver, Mapping)
                 and ver.get("coverage_status") == "COMPLETE"
-                and cap_count >= 1
-                and type(cap_id) is int
-                and cap_id > 0
+                and (
+                    (
+                        preloaded_price_versions is not None
+                        and ver.get("scope_capture_id") is not None
+                    )
+                    or (cap_count >= 1 and type(cap_id) is int and cap_id > 0)
+                )
             )
             if not coord_closed:
                 complete = False
@@ -13367,6 +13125,8 @@ def _check_baostock_prices_window_complete(
             if not price_capture_inputs
             else "PAIRED_CAPTURE_INCOMPLETE"
         )
+    elif not unique_caps:
+        window_status = "COVERAGE_VERIFIED_CAPTURE_DEFERRED"
     elif len(unique_caps) == 1:
         window_status = "PAIRED_CAPTURE_ID_AVAILABLE"
     else:
@@ -13563,6 +13323,8 @@ def _execute_baostock_universe_stage(
             config,
             source_capture_id=capture_id,
             rows=basic_res.get("rows", ()),
+            expected_symbols=expected_basic_symbols,
+            captured_at=datetime.fromisoformat(basic_res["request_completed_at"]),
         )
         actual_basic_rows = read_baostock_stock_basic_scope(
             config, source_capture_id=capture_id, cutoff=cutoff
@@ -13628,7 +13390,7 @@ def _execute_baostock_universe_stage(
                 dict(config),
                 source_capture_id=capture_id,
                 names=universe_basic_names,
-                captured_at=datetime.now(timezone.utc),
+                captured_at=datetime.fromisoformat(basic_res["request_completed_at"]),
                 allow_replace_same_capture=True,
             )
         progress_callback(
@@ -13792,14 +13554,15 @@ def _execute_baostock_universe_stage(
     total_dir_rows = 0
     for verified_count, sess in enumerate(pending_dir_sessions, start=1):
         day_rows = received_rows[sess.isoformat()]
+        expected_members = expected_directory_members[sess]
         write_res = persist_baostock_session_directory(
             config,
             source_capture_id=capture_id,
             session_date=sess,
             rows=day_rows,
             complete_response=True,
+            expected_members=expected_members,
         )
-        expected_members = expected_directory_members[sess]
         expected_symbols = {symbol for symbol, _ in expected_members}
         actual_members = read_baostock_session_directory_scope(
             config,
@@ -14401,19 +14164,8 @@ def _execute_baostock_source_stage(
         else 0
     )
     login_used = identity_logins + preflight_logins
-    window_material = {
-        "start": sessions[0].isoformat(),
-        "end": sessions[-1].isoformat(),
-        "symbols": list(universe),
-    }
-    window_digest = hashlib.sha256(
-        json.dumps(window_material, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
-    ).hexdigest()
-    capture_uuid = uuid5(
-        NAMESPACE_URL,
-        f"stock-a:baostock:paired-capture:{window_digest}",
+    capture_uuid = baostock_price_facts.paired_baostock_capture_uuid(
+        sessions[0], sessions[-1], universe
     )
     if isinstance(prepared, Mapping) and prepared.get("capture_uuid") != capture_uuid:
         raise DataJobError(

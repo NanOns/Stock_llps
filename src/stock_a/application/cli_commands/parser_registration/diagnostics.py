@@ -47,3 +47,18 @@ def register_commands(commands):
         default=600.0,
         help="集中迁移事务总耗时上限，默认600秒；普通迁移最大900秒，R06大表迁移22最大14400秒",
     )
+
+    completeness = commands.add_parser(
+        "pg-calibrate-completeness",
+        help="在唯一任务写者边界内按现有证据校准完整度",
+    )
+    completeness.add_argument("--cutoff", required=True, help="已授权研究截止交易日")
+    completeness.add_argument(
+        "--session", required=True, action="append", help="本次核验的业务日，可多次指定"
+    )
+    completeness.add_argument(
+        "--source-domain", action="append", help="限定来源域，省略时核验六域"
+    )
+    completeness.add_argument(
+        "--module", action="append", help="限定派生能力，省略时核对全部现役能力"
+    )

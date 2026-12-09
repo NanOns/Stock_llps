@@ -469,6 +469,46 @@ def read_source_sector_pulse_transitions(
         cursor,
         _connection_identity,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        target_day_raw = target_result.get("target_session")
+        target_day = (
+            target_day_raw
+            if type(target_day_raw) is date
+            else date.fromisoformat(str(target_day_raw))
+            if target_day_raw
+            else None
+        )
+        if target_day is not None:
+            tr_state = get_module_session_read_state_in_cursor(
+                cursor,
+                module_code="SECTOR_TRANSITION",
+                target_session=target_day,
+                legacy_readback=True,
+            )
+            if tr_state["blocked"]:
+                return {
+                    "status": tr_state["status"],
+                    "by_kind": {
+                        kind: {
+                            "status": tr_state["status"],
+                            "reason_codes": [
+                                "PULSE_TRANSITION_LEDGER_SCOPE_UNAVAILABLE"
+                            ],
+                            "snapshot_id": target_result.get("by_kind", {})
+                            .get(kind, {})
+                            .get("snapshot_id"),
+                            "facts": {},
+                        }
+                        for kind in _KINDS
+                    },
+                    "calendar_identity": dict(calendar_identity),
+                    "database_write_attempted": False,
+                    "ddl_executed": False,
+                    "dml_executed": False,
+                }
         rows_by_kind, expected_by_kind = _expected_rows(
             cursor,
             previous_result=previous_result,

@@ -27,9 +27,11 @@ def compute_large_invalidation_fingerprint(
     affected_sessions: Sequence[date] | set[date],
     affected_tables: Sequence[str] | set[str],
     changed_symbols: Sequence[str] | set[str] = (),
+    deleted_days_by_table: Mapping[str, Sequence[date] | set[date]] | None = None,
+    affected_modules: Sequence[str] | set[str] = (),
 ) -> str:
-    """生成大范围历史物理清空确认指纹，绑定截止日、拟删历史日、受影响表与变更证券集合。"""
-    payload = {
+    """生成大范围历史物理清空确认指纹，绑定截止日、拟删历史日、受影响表/模块、逐表实际删除日期与变更证券集合。"""
+    payload: dict[str, Any] = {
         "cutoff": cutoff.isoformat(),
         "sessions": sorted(
             {d.isoformat() for d in affected_sessions if type(d) is date}
@@ -39,6 +41,16 @@ def compute_large_invalidation_fingerprint(
             {str(s).strip().upper() for s in changed_symbols if str(s).strip()}
         ),
     }
+    if deleted_days_by_table:
+        payload["table_sessions"] = {
+            str(tbl).strip(): sorted({d.isoformat() for d in days if type(d) is date})
+            for tbl, days in sorted(deleted_days_by_table.items())
+            if str(tbl).strip() and any(type(d) is date for d in days)
+        }
+    if affected_modules:
+        payload["modules"] = sorted(
+            {str(m).strip().upper() for m in affected_modules if str(m).strip()}
+        )
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
     return f"invfp:{digest}"
@@ -108,102 +120,6 @@ def _record_job_deleted_sessions_in_cursor(
     )
 
 
-def _probe_existing_historical_derived_days_in_cursor(
-    cursor: Any,
-    *,
-    cutoff: date,
-    changed_sessions: Sequence[date],
-    market_scope_days: Sequence[date],
-    price_limit_days: Sequence[date],
-    breadth_days: Sequence[date],
-    cs_candidates: Sequence[date],
-    ex_dividend_targeted: bool,
-    effective_business_preserve: date | None,
-) -> tuple[set[date], set[str]]:
-    """物理 DELETE 前快速探测实际已存在的受影响历史业务日（< cutoff），避免无物理删除的新增缺口误触熔断。"""
-    hist_days: set[date] = set()
-    hit_tables: set[str] = set()
-
-    def _collect(tbl: str, sql_text: str, params: tuple[Any, ...]) -> None:
-        cursor.execute(sql_text, params)
-        found = {
-            r[0] for r in cursor.fetchall() if type(r[0]) is date and r[0] < cutoff
-        }
-        if found:
-            hist_days.update(found)
-            hit_tables.add(tbl)
-
-    if changed_sessions:
-        min_c = min(changed_sessions)
-        max_c = max(changed_sessions)
-        if ex_dividend_targeted:
-            if market_scope_days:
-                _collect(
-                    "stock.source_symbol_price_profiles",
-                    """SELECT DISTINCT target_session
-                       FROM stock.source_symbol_price_profiles
-                       WHERE target_session = ANY(%s::date[]) AND target_session < %s""",
-                    (list(market_scope_days), cutoff),
-                )
-        else:
-            _collect(
-                "stock.source_symbol_price_profiles",
-                """SELECT DISTINCT target_session
-                   FROM stock.source_symbol_price_profiles
-                   WHERE target_session >= %s AND target_session < %s
-                     AND history_window_start <= %s AND history_window_end >= %s""",
-                (min_c, cutoff, max_c, min_c),
-            )
-
-    if cs_candidates:
-        if ex_dividend_targeted and effective_business_preserve is not None:
-            _collect(
-                "stock.source_cross_section_day_facts",
-                """SELECT DISTINCT target_session
-                   FROM stock.source_cross_section_day_facts
-                   WHERE target_session = ANY(%s::date[])
-                     AND target_session >= %s AND target_session < %s""",
-                (list(cs_candidates), effective_business_preserve, cutoff),
-            )
-        else:
-            _collect(
-                "stock.source_cross_section_day_facts",
-                """SELECT DISTINCT target_session
-                   FROM stock.source_cross_section_day_facts
-                   WHERE target_session = ANY(%s::date[]) AND target_session < %s""",
-                (list(cs_candidates), cutoff),
-            )
-
-    if price_limit_days:
-        _collect(
-            "stock.source_price_limit_day_facts",
-            """SELECT DISTINCT target_session
-               FROM stock.source_price_limit_day_facts
-               WHERE target_session = ANY(%s::date[]) AND target_session < %s""",
-            (list(price_limit_days), cutoff),
-        )
-
-    if breadth_days:
-        _collect(
-            "stock.source_market_breadth_days",
-            """SELECT DISTINCT target_session
-               FROM stock.source_market_breadth_days
-               WHERE target_session = ANY(%s::date[]) AND target_session < %s""",
-            (list(breadth_days), cutoff),
-        )
-
-    if market_scope_days:
-        _collect(
-            "stock.r03_sector_native_day_facts",
-            """SELECT DISTINCT trade_date
-               FROM stock.r03_sector_native_day_facts
-               WHERE trade_date = ANY(%s::date[]) AND trade_date < %s""",
-            (list(market_scope_days), cutoff),
-        )
-
-    return hist_days, hit_tables
-
-
 class LargeInvalidationConfirmationRequiredError(RuntimeError):
     """大范围历史下游清空触发安全熔断保护，需用户核对范围与确认指纹后方可继续。"""
 
@@ -254,6 +170,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     max_unconfirmed_invalidation_days: int | None = None,
     confirmed_invalidation_fingerprint: str | None = None,
     prior_deleted_sessions: Sequence[date] | set[date] | None = None,
+    physical_retention_mode: bool = False,
 ) -> dict[str, Any]:
     """在既有PG写事务cursor内执行Raw/QFQ价格变化后的下游派生事实与任务进度失效。
 
@@ -445,6 +362,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         *,
         candidate_hist_days: set[date],
         candidate_tables: set[str],
+        candidate_days_by_table: Mapping[str, set[date]] | None = None,
+        candidate_modules: set[str] | None = None,
     ) -> None:
         if not guard_active or not candidate_hist_days:
             return
@@ -459,6 +378,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             affected_sessions=cumulative_days,
             affected_tables=candidate_tables,
             changed_symbols=symbol_list,
+            deleted_days_by_table=candidate_days_by_table,
+            affected_modules=candidate_modules or (),
         )
         if confirmed_fp is not None and confirmed_fp == fp:
             return
@@ -504,6 +425,66 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     # TASK-04：统一使用后置基于 RETURNING 的唯一精确范围与确认指纹；
     # 取消删除前仅探测部分派生表并抛出不同指纹的逻辑，彻底消除前后两套不可同时满足的确认指纹死循环。
     # 本函数位于单个 PG 写事务内：若后置精确重验触发熔断，抛出异常自动原子回滚本批价格写入与全部物理删除。
+
+    # 阶段C静态路径（物理保留旧行 + 同事务状态失效）：默认 physical_retention_mode=False 保持现役安全物理失效，
+    # 仅在后续获准的阶段C验收与全Reader闭环切换后才显式传入 True；不删除历史旧行，不误触发物理清空熔断。
+    if physical_retention_mode:
+        from stock_a.storage.postgres import completeness_ledger
+        from stock_a.storage.postgres.data_jobs import _MODULE_PROGRESS_TABLES
+
+        changed_sorted = sorted(changed_set)
+        min_changed = changed_sorted[0]
+        stale_modules: dict[str, list[str]] = {}
+        target_mods = tuple(
+            m
+            for m in sorted(_MODULE_PROGRESS_TABLES)
+            if m
+            not in {
+                "BAOSTOCK_PRICES",
+                "BAOSTOCK_UNIVERSE",
+                "BAOSTOCK_MARKET_INDICES",
+                "TDX_SECTOR_MEMBERS",
+                "MARKET_INDICES_ENV",
+            }
+        )
+        cursor.execute(
+            """SELECT DISTINCT module_code, target_session
+               FROM stock.module_session_completeness
+               WHERE module_code = ANY(%s::text[])
+                 AND target_session >= %s
+                 AND target_session <= %s
+                 AND completeness_status <> 'STALE'""",
+            (list(target_mods), min_changed, cutoff),
+        )
+        by_mod_days: dict[str, set[date]] = {}
+        for mod_c, day_v in cursor.fetchall():
+            if type(day_v) is date:
+                by_mod_days.setdefault(str(mod_c), set()).add(day_v)
+        for mod_c in target_mods:
+            days_to_mark = sorted(by_mod_days.get(mod_c, set()) | changed_set)
+            if not days_to_mark:
+                continue
+            completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                cursor,
+                module_code=mod_c,
+                target_sessions=days_to_mark,
+                status="STALE",
+                invalidated_reason="UPSTREAM_SOURCE_CHANGED_PHYSICAL_RETENTION",
+            )
+            stale_modules[mod_c] = [d.isoformat() for d in days_to_mark]
+        return {
+            "deleted_by_table": {},
+            "invalidated_tables": [],
+            "invalidated_sessions": [d.isoformat() for d in changed_sorted],
+            "recompute_sessions_by_table": {},
+            "ex_dividend_targeted": ex_dividend_targeted,
+            "physical_retention_mode": True,
+            "invalidated_stale_modules": stale_modules,
+            "actual_deleted_historical_sessions": [],
+            "cumulative_deleted_historical_sessions": sorted(
+                d.isoformat() for d in prior_hist_days
+            ),
+        }
 
     deleted_by_table: dict[str, int] = {}
     affected_by_table_sessions: dict[str, set[date]] = {}
@@ -1639,11 +1620,22 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     cursor.rowcount,
                     actual_deleted_days=[t0_session] if cursor.rowcount else [],
                 )
-            cursor.execute(
-                """DELETE FROM stock.formal_forward_benchmarks
-                   WHERE t0_session=%s""",
-                (t0_session,),
-            )
+            if preserve_birth_only or partial_preserve_birth:
+                from stock_a.storage.postgres.formal_due_completion import (
+                    INVALIDATE_BENCHMARK_VALUES,
+                )
+
+                cursor.execute(
+                    INVALIDATE_BENCHMARK_VALUES
+                    + " WHERE b.t0_session=%s AND b.outcome_quality<>'NOT_DUE'",
+                    (t0_session,),
+                )
+            else:
+                cursor.execute(
+                    """DELETE FROM stock.formal_forward_benchmarks
+                       WHERE t0_session=%s""",
+                    (t0_session,),
+                )
             _mark(
                 "stock.formal_forward_benchmarks",
                 [t0_session],
@@ -1651,12 +1643,16 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 actual_deleted_days=[t0_session] if cursor.rowcount else [],
             )
             if not preserve_birth_only and not partial_preserve_birth:
-                # G02：冻结窗口内保护全部共享基准及板块/轮动 SELF_BASKET 的完整冻结成员与固定权重；
+                # G02：冻结窗口内及存在 L/LATE 真实冻结观察时保护全部共享基准及板块/轮动 SELF_BASKET 的完整冻结成员与固定权重；
                 # 严禁按成分股 source_symbol 挖删 SELF_BASKET 单行成员破坏板块/轮动固定篮子。
                 cursor.execute(
                     """DELETE FROM stock.formal_forward_benchmark_members
-                       WHERE t0_session=%s""",
-                    (t0_session,),
+                       WHERE t0_session=%s
+                         AND NOT EXISTS (
+                             SELECT 1 FROM stock.formal_research_observations o
+                             WHERE o.t0_session=%s AND o.time_lane IN ('L','LATE')
+                         )""",
+                    (t0_session, t0_session),
                 )
                 _mark(
                     "stock.formal_forward_benchmark_members",
@@ -1801,8 +1797,11 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     )
 
                 # 4) 共享基准篮子（MARKET / PRIMARY_INDUSTRY / SUPPORT_CONCEPT / SELF_BASKET）
-                #    + 除权股自身目标基准，按 DDL 唯一键 (t0_session, target_key, horizon, benchmark_kind)
-                #    与 benchmark_ref_id 精确删除，绝不连带无关基准或删除冻结成员。
+                #    + 除权股自身目标基准：仅清空结算字段并标 BENCHMARK_INPUT_RESTATED，保留原冻结篮子引用与 NOT_DUE。
+                from stock_a.storage.postgres.formal_due_completion import (
+                    INVALIDATE_BENCHMARK_VALUES,
+                )
+
                 cursor.execute(
                     """WITH pairs(sym, t0_session, horizon) AS (
                            SELECT * FROM unnest(%s::text[], %s::date[], %s::smallint[])
@@ -1821,20 +1820,24 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                              ON o.t0_session = p.t0_session
                             AND o.source_symbol = p.sym
                        )
-                       DELETE FROM stock.formal_forward_benchmarks b
-                       WHERE EXISTS (
-                           SELECT 1 FROM affected_baskets ab
-                           WHERE b.t0_session = ab.t0_session
-                             AND b.benchmark_kind = ab.benchmark_kind
-                             AND b.benchmark_ref_id = ab.benchmark_ref_id
-                             AND b.horizon = ab.horizon
-                       )
-                       OR EXISTS (
-                           SELECT 1 FROM self_targets st
-                           WHERE b.t0_session = st.t0_session
-                             AND b.target_key = st.target_key
-                             AND b.horizon = st.horizon
-                       )
+                       """
+                    + INVALIDATE_BENCHMARK_VALUES
+                    + """ WHERE b.outcome_quality <> 'NOT_DUE'
+                         AND (
+                             EXISTS (
+                                 SELECT 1 FROM affected_baskets ab
+                                 WHERE b.t0_session = ab.t0_session
+                                   AND b.benchmark_kind = ab.benchmark_kind
+                                   AND b.benchmark_ref_id = ab.benchmark_ref_id
+                                   AND b.horizon = ab.horizon
+                             )
+                             OR EXISTS (
+                                 SELECT 1 FROM self_targets st
+                                 WHERE b.t0_session = st.t0_session
+                                   AND b.target_key = st.target_key
+                                   AND b.horizon = st.horizon
+                             )
+                         )
                        RETURNING b.t0_session, b.horizon""",
                     (p_syms, p_t0s, p_hs),
                 )
@@ -1935,10 +1938,14 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 target_keys = [
                     f"OBS:{observation_id}" for observation_id in observation_ids
                 ]
+                from stock_a.storage.postgres.formal_due_completion import (
+                    INVALIDATE_BENCHMARK_VALUES,
+                )
+
                 cursor.execute(
-                    """DELETE FROM stock.formal_forward_benchmarks
-                       WHERE t0_session=%s AND target_key=ANY(%s::text[])
-                         AND horizon=ANY(%s::smallint[])""",
+                    INVALIDATE_BENCHMARK_VALUES
+                    + """ WHERE b.t0_session=%s AND b.target_key=ANY(%s::text[])
+                      AND b.horizon=ANY(%s::smallint[]) AND b.outcome_quality<>'NOT_DUE'""",
                     (t0_session, target_keys, horizons),
                 )
                 _mark(
@@ -2140,30 +2147,6 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             for jid, _tbl in inv_rows:
                 r03_invalidated_job_ids.add(jid)
 
-    # 后置精确核验：基于 RETURNING 实际物理删除的全部历史业务日（< cutoff）与前序批次去重累计重验；
-    # 若超限或确认指纹不匹配，抛出异常触发整笔 PG 事务（含源写入与本次删除）原子回滚。
-    actual_deleted_hist_days: set[date] = set()
-    actual_deleted_tables: set[str] = set()
-    for tbl, days_set in recompute_sessions_by_table.items():
-        if deleted_by_table.get(tbl, 0) > 0:
-            hist_for_tbl = {d for d in days_set if type(d) is date and d < cutoff}
-            if hist_for_tbl:
-                actual_deleted_hist_days.update(hist_for_tbl)
-                actual_deleted_tables.add(tbl)
-    if guard_active and actual_deleted_hist_days:
-        _raise_if_large_invalidation_blocked(
-            candidate_hist_days=actual_deleted_hist_days,
-            candidate_tables=actual_deleted_tables,
-        )
-
-    cumulative_deleted_hist_days = prior_hist_days | actual_deleted_hist_days
-    _record_job_deleted_sessions_in_cursor(
-        cursor,
-        current_job_id=current_job_id,
-        cumulative_days=cumulative_deleted_hist_days,
-        has_progress_anchor=has_progress_anchor,
-    )
-
     from stock_a.storage.postgres import completeness_ledger
     from stock_a.storage.postgres.data_jobs import _MODULE_PROGRESS_TABLES
 
@@ -2181,6 +2164,36 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             continue
         for tbl_name in tbl_set:
             _tbl_to_mods.setdefault(tbl_name, set()).add(mod_code)
+
+    # 后置精确核验：基于 RETURNING 实际物理删除的全部历史业务日（< cutoff）、逐表实际日期与模块范围重验；
+    # 若超限或确认指纹不匹配，抛出异常触发整笔 PG 事务（含源写入与本次删除）原子回滚。
+    actual_deleted_hist_days: set[date] = set()
+    actual_deleted_tables: set[str] = set()
+    actual_deleted_days_by_table: dict[str, set[date]] = {}
+    actual_deleted_modules: set[str] = set()
+    for tbl, days_set in recompute_sessions_by_table.items():
+        if deleted_by_table.get(tbl, 0) > 0:
+            hist_for_tbl = {d for d in days_set if type(d) is date and d < cutoff}
+            if hist_for_tbl:
+                actual_deleted_hist_days.update(hist_for_tbl)
+                actual_deleted_tables.add(tbl)
+                actual_deleted_days_by_table[tbl] = hist_for_tbl
+                actual_deleted_modules.update(_tbl_to_mods.get(tbl, ()))
+    if guard_active and actual_deleted_hist_days:
+        _raise_if_large_invalidation_blocked(
+            candidate_hist_days=actual_deleted_hist_days,
+            candidate_tables=actual_deleted_tables,
+            candidate_days_by_table=actual_deleted_days_by_table,
+            candidate_modules=actual_deleted_modules,
+        )
+
+    cumulative_deleted_hist_days = prior_hist_days | actual_deleted_hist_days
+    _record_job_deleted_sessions_in_cursor(
+        cursor,
+        current_job_id=current_job_id,
+        cumulative_days=cumulative_deleted_hist_days,
+        has_progress_anchor=has_progress_anchor,
+    )
 
     invalidated_job_ids: set[Any] = set(r03_invalidated_job_ids)
     _all_inval_table_days: dict[str, set[date]] = {}

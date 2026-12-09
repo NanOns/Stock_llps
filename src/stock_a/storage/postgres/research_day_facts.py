@@ -1284,12 +1284,6 @@ def _persist_source_research_day_once(
                 target_session=facts.target_session,
                 row_count=expected_rows.get("source_d0_launch_day_facts", 0),
                 expected_row_count=expected_rows.get("source_d0_launch_day_facts", 0),
-                verified_tables=(
-                    "stock.source_d0_launch_day_facts",
-                    "stock.source_d0_scenario_day_facts",
-                    "stock.source_pool_seed_day_facts",
-                    "stock.source_research_enrollments",
-                ),
                 calendar_revision=facts.calendar_revision,
             )
             completeness_ledger.complete_module_write_in_cursor(
@@ -1308,10 +1302,6 @@ def _persist_source_research_day_once(
                 row_count=expected_rows.get("source_d1_structure_day_facts", 0),
                 expected_row_count=expected_rows.get(
                     "source_d1_structure_day_facts", 0
-                ),
-                verified_tables=(
-                    "stock.source_d1_material_anchor_day_facts",
-                    "stock.source_d1_structure_day_facts",
                 ),
                 calendar_revision=facts.calendar_revision,
                 d1_history_session_count=getattr(
@@ -1940,6 +1930,23 @@ def read_source_research_day(
         cursor,
         _connection_identity,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        for _mod_code in ("D0", "D1", "SEED"):
+            _mod_state = get_module_session_read_state_in_cursor(
+                cursor,
+                module_code=_mod_code,
+                target_session=target_session,
+                legacy_readback=True,
+            )
+            if _mod_state["blocked"]:
+                return incomplete_result(
+                    f"{_mod_code}_LEDGER_SCOPE_UNAVAILABLE",
+                    module_code=_mod_code,
+                    ledger_status=_mod_state["status"],
+                )
         cursor.execute(
             "SELECT to_regclass('source_d0_launch_day_facts') IS NOT NULL, "
             "to_regclass('source_d1_structure_day_facts') IS NOT NULL, "
@@ -3275,6 +3282,17 @@ def read_d1_active_support_observations(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        if get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="D1",
+            target_session=target_session,
+            legacy_readback=True,
+        )["blocked"]:
+            return {}
         where = ["o.target_session = %s", "a.relation = 'SUPPORT'"]
         params: list[Any] = [target_session]
         if source_symbol is not None:
@@ -3345,6 +3363,28 @@ def read_d1_symbol_anchor_day_facts(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        if get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="D1",
+            target_session=target_session,
+            legacy_readback=True,
+        )["blocked"]:
+            return []
+        eff_prev = previous_session
+        if (
+            eff_prev is not None
+            and get_module_session_read_state_in_cursor(
+                cursor,
+                module_code="D1",
+                target_session=eff_prev,
+                legacy_readback=True,
+            )["blocked"]
+        ):
+            eff_prev = None
         rows = cursor.execute(
             """
             SELECT o.anchor_id, o.anchor_uid, o.source_symbol, o.structure_type,
@@ -3367,7 +3407,7 @@ def read_d1_symbol_anchor_day_facts(
               AND o.source_symbol = %s
             ORDER BY a.created_session DESC, o.structure_type, o.anchor_id
             """,
-            (previous_session, target_session, source_symbol),
+            (eff_prev, target_session, source_symbol),
         ).fetchall()
         cols = [d[0] for d in cursor.description]
         results: list[dict[str, Any]] = []

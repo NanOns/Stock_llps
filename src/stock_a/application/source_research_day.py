@@ -436,6 +436,7 @@ def persist_source_t1_forward_from_saved(
         source_symbols=symbols,
         endpoint_source_capture_id=uniform_endpoint_capture_id,
         official_calendar_revision_chain=cutoff_revision_chain,
+        official_sessions=cutoff_calendar_sessions,
         research_cutoff=research_cutoff,
         endpoint_source_capture_ids_by_symbol=endpoint_capture_ids_by_symbol,
     )

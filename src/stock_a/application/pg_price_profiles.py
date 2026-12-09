@@ -1285,44 +1285,6 @@ def run_source_symbol_price_profile(
         raise PgPriceProfileError(code, f"{error}{detail}") from error
 
 
-import copy as _profile_snap_copy
-import threading as _profile_snap_threading
-
-_PROFILE_SNAPSHOTS_CACHE_LOCK = _profile_snap_threading.Lock()
-_PROFILE_SNAPSHOTS_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
-
-
-def clear_profile_snapshots_cache() -> None:
-    """在画像、Raw 或目录写入/修订/清理边界显式清除进程级画像目录缓存。"""
-    with _PROFILE_SNAPSHOTS_CACHE_LOCK:
-        _PROFILE_SNAPSHOTS_CACHE.clear()
-
-
-def _read_profile_snapshots_cache_key(config: Mapping[str, Any]) -> tuple[Any, ...]:
-    """用单次同步索引聚合生成 Profile 快照目录失效键（不依赖异步 pg_stat_user_tables）。"""
-    from stock_a.storage.postgres import source_raw
-
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
-        _conn,
-        cursor,
-        _scope,
-    ):
-        cursor.execute(
-            """SELECT
-                   (SELECT coalesce(min(id), 0)::bigint FROM stock.source_symbol_price_profiles),
-                   (SELECT coalesce(max(id), 0)::bigint FROM stock.source_symbol_price_profiles),
-                   (SELECT coalesce(min(id), 0)::bigint FROM stock.source_raw_daily),
-                   (SELECT coalesce(max(id), 0)::bigint FROM stock.source_raw_daily),
-                   (SELECT coalesce(min(id), 0)::bigint FROM stock.source_baostock_session_directory),
-                   (SELECT coalesce(max(id), 0)::bigint FROM stock.source_baostock_session_directory),
-                   (SELECT count(*)::bigint FROM stock.source_captures),
-                   (SELECT coalesce(max(capture_id), 0)::bigint FROM stock.source_captures),
-                   (SELECT max(validated_at) FROM stock.source_captures),
-                   (SELECT coalesce(sum(requested_symbol_count), 0)::bigint FROM stock.source_captures)"""
-        )
-        return tuple(cursor.fetchone() or ())
-
-
 def source_symbol_price_profile_snapshots(
     config: Mapping[str, Any], *, max_target_session: date
 ) -> dict[str, Any]:
@@ -1331,30 +1293,7 @@ def source_symbol_price_profile_snapshots(
             "PROFILE_CUTOFF_INVALID", "Profile快照目录必须提供合法max_target_session"
         )
     try:
-        with _PROFILE_SNAPSHOTS_CACHE_LOCK:
-            cache_key = _read_profile_snapshots_cache_key(config)
-            full_catalog = _PROFILE_SNAPSHOTS_CACHE.get(cache_key)
-            if full_catalog is None:
-                full_catalog = list_profile_snapshots(
-                    config, max_target_session=date(9999, 12, 31)
-                )
-                if len(_PROFILE_SNAPSHOTS_CACHE) >= 2:
-                    _PROFILE_SNAPSHOTS_CACHE.clear()
-                _PROFILE_SNAPSHOTS_CACHE[cache_key] = full_catalog
-        max_iso = max_target_session.isoformat()
-        filtered = _profile_snap_copy.deepcopy(full_catalog)
-        if isinstance(filtered.get("snapshots"), list):
-            filtered["snapshots"] = [
-                item
-                for item in filtered["snapshots"]
-                if isinstance(item, Mapping)
-                and str(item.get("target_session") or "") <= max_iso
-            ]
-        if "snapshot_count" in filtered and isinstance(filtered.get("snapshots"), list):
-            filtered["snapshot_count"] = len(filtered["snapshots"])
-        if "max_target_session" in filtered:
-            filtered["max_target_session"] = max_iso
-        return filtered
+        return list_profile_snapshots(config, max_target_session=max_target_session)
     except (RawSourcePgError, PriceProfilePgError) as error:
         raise PgPriceProfileError(
             getattr(error, "code", "PROFILE_READ_FAILED"), str(error)

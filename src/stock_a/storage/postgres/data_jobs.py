@@ -6,13 +6,11 @@ from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
-import copy
 from datetime import date
 from decimal import Decimal
 from fractions import Fraction
 import hashlib
 import json
-import threading
 from typing import Any
 from uuid import UUID
 
@@ -73,127 +71,15 @@ def _fast_fraction_pair(
         return None
 
 
-_RAW_DAILY_BUCKET_CACHE_LOCK = threading.Lock()
-_RAW_DAILY_BUCKET_CACHE: dict[
-    tuple[Any, ...], tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]
-] = {}
-_RAW_DAILY_CAPTURE_COUNTS_CACHE: dict[tuple[Any, ...], dict[tuple[int, date], int]] = {}
-_WATERMARKS_MEM_CACHE_LOCK = threading.Lock()
-_WATERMARKS_MEM_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
-_MATURATION_SCOPE_MEM_CACHE_LOCK = threading.Lock()
-_MATURATION_SCOPE_MEM_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
-_FEP_SCOPE_MEM_CACHE_LOCK = threading.Lock()
-_FEP_SCOPE_MEM_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
-
-
 def clear_watermark_caches() -> None:
-    """在业务表或任务进度写入、清理边界显式清除进程级模块完成水位、成熟度与FEP范围缓存。"""
-    with _WATERMARKS_MEM_CACHE_LOCK:
-        _WATERMARKS_MEM_CACHE.clear()
-    with _MATURATION_SCOPE_MEM_CACHE_LOCK:
-        _MATURATION_SCOPE_MEM_CACHE.clear()
-    with _FEP_SCOPE_MEM_CACHE_LOCK:
-        _FEP_SCOPE_MEM_CACHE.clear()
+    """清除当前请求内的派生读取缓存。"""
+    cache = _WATERMARK_REQUEST_CACHE.get()
+    if cache is not None:
+        cache.clear()
 
 
 def clear_raw_coverage_caches() -> None:
-    """在 Raw/捕获写入、修订或清理边界显式清除进程级 Raw 覆盖、水位、成熟度与FEP范围缓存。"""
-    with _RAW_DAILY_BUCKET_CACHE_LOCK:
-        _RAW_DAILY_BUCKET_CACHE.clear()
-        _RAW_DAILY_CAPTURE_COUNTS_CACHE.clear()
-    with _WATERMARKS_MEM_CACHE_LOCK:
-        _WATERMARKS_MEM_CACHE.clear()
-    with _MATURATION_SCOPE_MEM_CACHE_LOCK:
-        _MATURATION_SCOPE_MEM_CACHE.clear()
-    with _FEP_SCOPE_MEM_CACHE_LOCK:
-        _FEP_SCOPE_MEM_CACHE.clear()
-
-
-def _read_watermarks_mem_cache_key(
-    cursor: Any,
-    cutoff: date,
-    observation_rule_ids: tuple[str, ...] | None,
-) -> tuple[Any, ...]:
-    """构造完备的水位与成熟度缓存失效指纹：覆盖捕获、任务进度与全库 stock 表实时写统计。"""
-    req_cache = _WATERMARK_REQUEST_CACHE.get()
-    req_fp_key = ("__wm_fp__", cutoff, observation_rule_ids)
-    if req_cache is not None and req_fp_key in req_cache:
-        return req_cache[req_fp_key]  # type: ignore[return-value]
-    raw_key = _read_raw_capture_cache_key(cursor, cutoff)
-    cursor.execute(
-        """SELECT j.cnt, j.max_upd, j.max_comp,
-                  p.cnt, p.max_upd, p.max_comp, p.sum_ver, p.sum_exp,
-                  st.cnt, st.sum_ins, st.sum_upd, st.sum_del, st.sum_live,
-                  cls.sum_filenode
-           FROM (
-               SELECT count(*)::bigint AS cnt,
-                      max(updated_at) AS max_upd,
-                      max(completed_at) AS max_comp
-               FROM stock.data_jobs
-           ) j
-           CROSS JOIN (
-               SELECT count(*)::bigint AS cnt,
-                      max(updated_at) AS max_upd,
-                      max(completed_at) AS max_comp,
-                      coalesce(sum(verified_rows), 0)::bigint AS sum_ver,
-                      coalesce(sum(expected_rows), 0)::bigint AS sum_exp
-               FROM stock.data_job_progress
-           ) p
-           CROSS JOIN (
-               SELECT count(*)::bigint AS cnt,
-                      coalesce(sum(n_tup_ins), 0)::bigint AS sum_ins,
-                      coalesce(sum(n_tup_upd), 0)::bigint AS sum_upd,
-                      coalesce(sum(n_tup_del), 0)::bigint AS sum_del,
-                      coalesce(sum(n_live_tup), 0)::bigint AS sum_live
-               FROM pg_stat_user_tables
-               WHERE schemaname='stock'
-           ) st
-           CROSS JOIN (
-               SELECT coalesce(sum(c.relfilenode::bigint), 0)::bigint AS sum_filenode
-               FROM pg_class c
-               JOIN pg_namespace n ON n.oid=c.relnamespace
-               WHERE n.nspname='stock' AND c.relkind='r'
-           ) cls"""
-    )
-    fp = (raw_key, observation_rule_ids, cursor.fetchone())
-    if req_cache is not None:
-        req_cache[req_fp_key] = fp  # type: ignore[assignment]
-    return fp
-
-
-def _read_raw_capture_cache_key(cursor: Any, cutoff: date) -> tuple[Any, ...]:
-    req_cache = _WATERMARK_REQUEST_CACHE.get()
-    req_raw_key = ("__raw_fp__", cutoff)
-    if req_cache is not None and req_raw_key in req_cache:
-        return req_cache[req_raw_key]  # type: ignore[return-value]
-    cursor.execute(
-        """SELECT sc.max_cid, sc.cnt, sc.max_val, sc.sum_req_sym, sc.max_end,
-                  rq.max_upd, rq.cnt, rq.done_cnt, rq.max_comp_sess, rq.sum_resp,
-                  (SELECT coalesce(min(id), 0)::bigint FROM stock.source_raw_daily),
-                  (SELECT coalesce(max(id), 0)::bigint FROM stock.source_raw_daily)
-           FROM (
-               SELECT coalesce(max(capture_id), 0)::bigint AS max_cid,
-                      count(*)::bigint AS cnt,
-                      max(validated_at) AS max_val,
-                      coalesce(sum(requested_symbol_count), 0)::bigint AS sum_req_sym,
-                      max(range_end_session) AS max_end
-               FROM stock.source_captures
-           ) sc
-           CROSS JOIN (
-               SELECT max(updated_at) AS max_upd,
-                      count(*)::bigint AS cnt,
-                      count(*) FILTER (
-                          WHERE request_status IN ('COMPLETED','NO_DATA')
-                      )::bigint AS done_cnt,
-                      max(completed_through_session) AS max_comp_sess,
-                      coalesce(sum(response_row_count), 0)::bigint AS sum_resp
-               FROM stock.source_capture_requests
-           ) rq"""
-    )
-    res = (cutoff, cursor.fetchone())
-    if req_cache is not None:
-        req_cache[req_raw_key] = res  # type: ignore[assignment]
-    return res
+    clear_watermark_caches()
 
 
 _WATERMARK_REQUEST_CACHE: ContextVar[dict[tuple[Any, ...], dict[str, Any]] | None] = (
@@ -202,11 +88,18 @@ _WATERMARK_REQUEST_CACHE: ContextVar[dict[tuple[Any, ...], dict[str, Any]] | Non
 
 
 @contextmanager
-def readonly_watermark_cache() -> Iterator[None]:
+def readonly_watermark_cache(config: Mapping[str, Any]) -> Iterator[None]:
     """仅在单次 capabilities/plan 只读请求内复用同参水位查询与只读连接，请求结束立即失效。"""
     token = _WATERMARK_REQUEST_CACHE.set({})
     try:
-        with source_raw.readonly_request_connection():
+        with (
+            source_raw.readonly_request_connection(),
+            source_raw._transaction(
+                config,
+                write=False,
+                statement_timeout_ms=90000,
+            ),
+        ):
             yield
     finally:
         _WATERMARK_REQUEST_CACHE.reset(token)
@@ -951,483 +844,246 @@ def read_raw_coverage(
         cursor,
         _scope,
     ):
-        # TASK-03 要求 9/10：普通计划模式（fast_plan_mode=True）优先消费第一层完整度台账，
-        # 已闭环的来源域彻底消除对百万行 source_raw_daily 与十万行 source_capture_requests 的历史大表扫描；
-        # 执行阶段（fast_plan_mode=False）完整保留真实捕获、价格坐标及来源证据核验。
-        ledger_price_fast_used = False
-        coverage_rows: list[tuple[Any, ...]] = []
-        if fast_plan_mode:
-            from stock_a.storage.postgres import completeness_ledger as _src_ledger
+        from stock_a.storage.postgres import completeness_ledger
 
-            raw_ledger = _src_ledger.read_source_session_completeness_in_cursor(
-                cursor, source_domain="BAOSTOCK_RAW", cutoff=cutoff
+        coverage_rows: list[tuple[Any, ...]] = []
+        plan_records: dict[tuple[str, str], Mapping[str, Any]] = {}
+        fully_recorded: list[date] = []
+        needs_legacy = True
+        for domain, coordinate in (
+            ("BAOSTOCK_RAW", "RAW_UNADJUSTED"),
+            ("BAOSTOCK_QFQ", "FORWARD_ADJUSTED"),
+        ):
+            for (
+                day,
+                rec,
+            ) in completeness_ledger.read_source_session_completeness_in_cursor(
+                cursor,
+                source_domain=domain,
+                cutoff=cutoff,
+            ).items():
+                if (
+                    rec["expected_entity_count"] is not None
+                    or rec["completeness_status"] == "STALE"
+                ):
+                    plan_records[(day.isoformat(), coordinate)] = rec
+        if fast_plan_mode:
+            fully_recorded = sorted(
+                {
+                    date.fromisoformat(day)
+                    for day, coordinate in plan_records
+                    if coordinate == "RAW_UNADJUSTED"
+                    and (day, "FORWARD_ADJUSTED") in plan_records
+                    and (
+                        plan_records[(day, "RAW_UNADJUSTED")]["completeness_status"]
+                        == "STALE"
+                        or (
+                            plan_records[(day, "RAW_UNADJUSTED")][
+                                "input_through_session"
+                            ]
+                            is not None
+                            and plan_records[(day, "RAW_UNADJUSTED")][
+                                "input_through_session"
+                            ]
+                            <= cutoff
+                        )
+                    )
+                    and (
+                        plan_records[(day, "FORWARD_ADJUSTED")]["completeness_status"]
+                        == "STALE"
+                        or (
+                            plan_records[(day, "FORWARD_ADJUSTED")][
+                                "input_through_session"
+                            ]
+                            is not None
+                            and plan_records[(day, "FORWARD_ADJUSTED")][
+                                "input_through_session"
+                            ]
+                            <= cutoff
+                        )
+                    )
+                }
             )
-            qfq_ledger = _src_ledger.read_source_session_completeness_in_cursor(
-                cursor, source_domain="BAOSTOCK_QFQ", cutoff=cutoff
-            )
-            if raw_ledger or qfq_ledger:
-                ledger_price_fast_used = True
-                # 仅查轻量 source_captures（数十行）获取代表 capture_id 供计划结构兼容，零扫描大表
+            if fully_recorded:
+                from stock_a.research.entry_context.sessions import _load_calendar
+
                 cursor.execute(
-                    """SELECT capture_id,
-                              range_start_session,
-                              range_end_session,
-                              (price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[]) AS has_raw,
-                              (price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]) AS has_qfq
+                    """SELECT min(range_start_session)
                        FROM stock.source_captures
                        WHERE provider='BAOSTOCK' AND range_end_session<=%s
-                       ORDER BY capture_id DESC""",
+                         AND price_coordinates && ARRAY['RAW_UNADJUSTED','FORWARD_ADJUSTED']::text[]""",
                     (cutoff,),
                 )
-                cap_spans = cursor.fetchall()
+                first_capture_day = cursor.fetchone()[0]
+                needs_legacy = first_capture_day is not None and not {
+                    day
+                    for day in _load_calendar(cutoff)[3]
+                    if first_capture_day <= day <= cutoff
+                } <= set(fully_recorded)
 
-                def _pick_rep_cap(day_v: date, is_raw_coord: bool) -> int | None:
-                    for cid_v, s_start, s_end, has_r, has_q in cap_spans:
-                        if is_raw_coord and not has_r:
-                            continue
-                        if (not is_raw_coord) and not has_q:
-                            continue
-                        if (
-                            s_start is not None
-                            and s_end is not None
-                            and s_start <= day_v <= s_end
-                        ):
-                            return int(cid_v)
-                    return None
-
-                for dom_name, coord_name, ledger_map in (
-                    ("BAOSTOCK_RAW", "RAW_UNADJUSTED", raw_ledger),
-                    ("BAOSTOCK_QFQ", "FORWARD_ADJUSTED", qfq_ledger),
-                ):
-                    is_raw_c = dom_name == "BAOSTOCK_RAW"
-                    for s_day, rec in sorted(ledger_map.items()):
-                        is_ok = rec.get("completeness_status") == "COMPLETE"
-                        act_cnt = int(rec.get("actual_entity_count") or 0)
-                        exp_cnt_raw = rec.get("expected_entity_count")
-                        exp_cnt = (
-                            int(exp_cnt_raw)
-                            if type(exp_cnt_raw) is int and exp_cnt_raw >= 0
-                            else 0
-                        )
-                        rep_cid = _pick_rep_cap(s_day, is_raw_c)
-                        cids = [rep_cid] if rep_cid is not None else []
-                        coverage_rows.append(
-                            (
-                                s_day,
-                                coord_name,
-                                cids,
-                                rep_cid,
-                                len(cids),
-                                bool(is_ok),
-                                exp_cnt,
-                                act_cnt,
-                                act_cnt,
-                                act_cnt,
-                                act_cnt if is_ok else 0,
-                                act_cnt if is_ok else 0,
-                            )
-                        )
-
-        if not ledger_price_fast_used:
-            raw_cache_key = (
-                bool(fast_plan_mode),
-                _read_raw_capture_cache_key(cursor, cutoff),
+        if needs_legacy:
+            cursor.execute("SET LOCAL work_mem = '128MB'")
+            cursor.execute(
+                """WITH valid_cr AS MATERIALIZED (
+                      SELECT capture_id
+                      FROM stock.source_captures
+                      WHERE provider='BAOSTOCK'
+                        AND range_end_session<=%s
+                        AND price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[]
+                  ),
+                  valid_cq AS MATERIALIZED (
+                      SELECT capture_id
+                      FROM stock.source_captures
+                      WHERE provider='BAOSTOCK'
+                        AND range_end_session<=%s
+                        AND price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]
+                  ),
+                  req_raw AS MATERIALIZED (
+                      SELECT r.capture_id,
+                             r.source_code,
+                             (
+                                 r.request_status IN ('COMPLETED','NO_DATA')
+                                 AND (
+                                     r.request_status='NO_DATA'
+                                     OR r.completed_through_session>=r.range_end_session
+                                 )
+                                 AND r.eligible_start_session IS NOT NULL
+                                 AND r.eligible_end_session IS NOT NULL
+                             ) AS base_ok,
+                             r.eligible_start_session,
+                             r.eligible_end_session,
+                             r.response_row_count
+                      FROM stock.source_capture_requests r
+                      JOIN valid_cr c ON c.capture_id=r.capture_id
+                      WHERE r.adjustment_flag='3'
+                        AND r.range_end_session<=%s
+                  ),
+                  req_qfq AS MATERIALIZED (
+                      SELECT r.capture_id,
+                             r.source_code,
+                             (
+                                 r.request_status IN ('COMPLETED','NO_DATA')
+                                 AND (
+                                     r.request_status='NO_DATA'
+                                     OR r.completed_through_session>=r.range_end_session
+                                 )
+                                 AND r.eligible_start_session IS NOT NULL
+                                 AND r.eligible_end_session IS NOT NULL
+                             ) AS base_ok,
+                             r.eligible_start_session,
+                             r.eligible_end_session,
+                             r.response_row_count
+                      FROM stock.source_capture_requests r
+                      JOIN valid_cq c ON c.capture_id=r.capture_id
+                      WHERE r.adjustment_flag='2'
+                        AND r.range_end_session<=%s
+                  )
+                  SELECT d.session_date,
+                  CASE WHEN cr.capture_id IS NOT NULL
+                       THEN d.raw_source_capture_id END AS raw_capture_id,
+                  CASE WHEN cq.capture_id IS NOT NULL
+                       THEN d.qfq_source_capture_id END AS qfq_capture_id,
+                  count(*) FILTER (WHERE cr.capture_id IS NOT NULL)::bigint
+                      AS raw_rows,
+                  count(*) FILTER (
+                      WHERE cr.capture_id IS NOT NULL
+                        AND d.price_quality IS NOT NULL
+                  )::bigint AS raw_qual,
+                  count(*) FILTER (
+                      WHERE cr.capture_id IS NOT NULL
+                        AND d.price_quality='OBSERVED'
+                  )::bigint AS raw_obs,
+                  bool_and(
+                      rr.capture_id IS NOT NULL
+                      AND rr.base_ok
+                      AND d.session_date BETWEEN rr.eligible_start_session
+                                             AND rr.eligible_end_session
+                  ) FILTER (
+                      WHERE cr.capture_id IS NOT NULL
+                  ) AS raw_req_ok,
+                  coalesce(
+                      sum(
+                          CASE WHEN rr.eligible_start_session IS NOT NULL
+                                AND rr.eligible_end_session IS NOT NULL
+                                AND d.session_date
+                                    BETWEEN rr.eligible_start_session
+                                        AND rr.eligible_end_session
+                               THEN rr.response_row_count
+                               ELSE 0 END
+                      ) FILTER (
+                          WHERE cr.capture_id IS NOT NULL
+                      ),
+                      0
+                  )::bigint AS raw_resp_rows,
+                  count(*) FILTER (WHERE cq.capture_id IS NOT NULL)::bigint
+                      AS qfq_rows,
+                  count(*) FILTER (
+                      WHERE cq.capture_id IS NOT NULL
+                        AND d.qfq_price_quality IS NOT NULL
+                  )::bigint AS qfq_qual,
+                  count(*) FILTER (
+                      WHERE cq.capture_id IS NOT NULL
+                        AND d.qfq_price_quality='OBSERVED'
+                  )::bigint AS qfq_obs,
+                  bool_and(
+                      rq.capture_id IS NOT NULL
+                      AND rq.base_ok
+                      AND d.session_date BETWEEN rq.eligible_start_session
+                                             AND rq.eligible_end_session
+                  ) FILTER (
+                      WHERE cq.capture_id IS NOT NULL
+                  ) AS qfq_req_ok,
+                  coalesce(
+                      sum(
+                          CASE WHEN rq.eligible_start_session IS NOT NULL
+                                AND rq.eligible_end_session IS NOT NULL
+                                AND d.session_date
+                                    BETWEEN rq.eligible_start_session
+                                        AND rq.eligible_end_session
+                               THEN rq.response_row_count
+                               ELSE 0 END
+                      ) FILTER (
+                          WHERE cq.capture_id IS NOT NULL
+                      ),
+                      0
+                  )::bigint AS qfq_resp_rows
+             FROM stock.source_raw_daily d
+             LEFT JOIN valid_cr cr
+               ON cr.capture_id=d.raw_source_capture_id
+             LEFT JOIN valid_cq cq
+               ON cq.capture_id=d.qfq_source_capture_id
+             LEFT JOIN req_raw rr
+               ON rr.capture_id=d.raw_source_capture_id
+              AND rr.source_code=d.source_code
+             LEFT JOIN req_qfq rq
+               ON rq.capture_id=d.qfq_source_capture_id
+              AND rq.source_code=d.source_code
+            WHERE d.session_date<=%s AND NOT (d.session_date=ANY(%s::date[]))
+              AND (cr.capture_id IS NOT NULL OR cq.capture_id IS NOT NULL)
+            GROUP BY 1,2,3""",
+                (cutoff, cutoff, cutoff, cutoff, cutoff, fully_recorded),
             )
-            with _RAW_DAILY_BUCKET_CACHE_LOCK:
-                cached_buckets = _RAW_DAILY_BUCKET_CACHE.get(raw_cache_key)
-                if cached_buckets is not None:
-                    daily_bucket_rows, request_span_rows = cached_buckets
-                elif fast_plan_mode:
-                    # 普通计划模式：先取合法捕获ID与请求摘要，再对 source_raw_daily 单表聚合，
-                    # 消除 100 万行 × 10 万行的双 HASH JOIN，语义与逐行 JOIN 等价。
-                    cursor.execute(
-                        """SELECT capture_id,
-                                  (price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[]) AS has_raw,
-                                  (price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]) AS has_qfq
-                           FROM stock.source_captures
-                           WHERE provider='BAOSTOCK' AND range_end_session<=%s""",
-                        (cutoff,),
-                    )
-                    valid_raw_cids: list[int] = []
-                    valid_qfq_cids: list[int] = []
-                    for cid_v, has_raw, has_qfq in cursor.fetchall():
-                        if has_raw:
-                            valid_raw_cids.append(int(cid_v))
-                        if has_qfq:
-                            valid_qfq_cids.append(int(cid_v))
-                    valid_raw_set = set(valid_raw_cids)
-                    valid_qfq_set = set(valid_qfq_cids)
-                    cursor.execute(
-                        """SELECT r.capture_id, r.adjustment_flag, r.source_code,
-                                  r.eligible_start_session, r.eligible_end_session,
-                                  (
-                                      r.request_status IN ('COMPLETED','NO_DATA')
-                                      AND (
-                                          r.request_status='NO_DATA'
-                                          OR r.completed_through_session>=r.range_end_session
-                                      )
-                                      AND r.eligible_start_session IS NOT NULL
-                                      AND r.eligible_end_session IS NOT NULL
-                                  ) AS base_ok,
-                                  COALESCE(r.response_row_count, 0)::bigint
-                           FROM stock.source_capture_requests r
-                           WHERE r.range_end_session<=%s
-                             AND (
-                                 (r.adjustment_flag='3' AND r.capture_id=ANY(%s::bigint[]))
-                                 OR (r.adjustment_flag='2' AND r.capture_id=ANY(%s::bigint[]))
-                             )""",
-                        (cutoff, valid_raw_cids, valid_qfq_cids),
-                    )
-                    req_ok_by_cap_flag: dict[tuple[int, str], bool] = {}
-                    resp_sum_by_cap_flag: dict[tuple[int, str], int] = {}
-                    request_span_rows = []
-                    for (
-                        cid_r,
-                        flag_r,
-                        code_r,
-                        es_r,
-                        ee_r,
-                        base_ok_r,
-                        resp_r,
-                    ) in cursor.fetchall():
-                        cf_k = (int(cid_r), str(flag_r))
-                        req_ok_by_cap_flag[cf_k] = req_ok_by_cap_flag.get(
-                            cf_k, True
-                        ) and bool(base_ok_r)
-                        resp_sum_by_cap_flag[cf_k] = resp_sum_by_cap_flag.get(
-                            cf_k, 0
-                        ) + int(resp_r or 0)
-                        if es_r is not None and ee_r is not None and es_r <= ee_r:
-                            request_span_rows.append(
-                                (cid_r, flag_r, code_r, es_r, ee_r)
-                            )
-                    raw_daily_agg: list[tuple[Any, ...]] = []
-                    invalid_raw_req_buckets: set[tuple[date, int]] = set()
-                    invalid_qfq_req_buckets: set[tuple[date, int]] = set()
-                    if valid_raw_cids or valid_qfq_cids:
-                        cursor.execute(
-                            """SELECT d.session_date,
-                                      d.raw_source_capture_id,
-                                      d.qfq_source_capture_id,
-                                      d.source_capture_id,
-                                      count(*)::bigint AS total_rows,
-                                      count(*) FILTER (WHERE d.price_quality IS NOT NULL)::bigint AS raw_qual,
-                                      count(*) FILTER (WHERE d.price_quality='OBSERVED')::bigint AS raw_obs,
-                                      count(*) FILTER (WHERE d.qfq_price_quality IS NOT NULL)::bigint AS qfq_qual,
-                                      count(*) FILTER (WHERE d.qfq_price_quality='OBSERVED')::bigint AS qfq_obs
-                               FROM stock.source_raw_daily d
-                               WHERE d.session_date<=%s
-                               GROUP BY 1, 2, 3, 4""",
-                            (cutoff,),
-                        )
-                        raw_daily_agg = cursor.fetchall()
-                        # 同步填充 (source_capture_id, session_date) 计数缓存，供水位核验零额外扫描复用
-                        cap_sess_counts: dict[tuple[int, date], int] = {}
-                        for row_a in raw_daily_agg:
-                            s_d, _rc, _qc, sc_id, tot_c = (
-                                row_a[0],
-                                row_a[1],
-                                row_a[2],
-                                row_a[3],
-                                row_a[4],
-                            )
-                            if sc_id is not None and s_d is not None:
-                                k_cs = (int(sc_id), s_d)
-                                cap_sess_counts[k_cs] = cap_sess_counts.get(
-                                    k_cs, 0
-                                ) + int(tot_c or 0)
-                        if len(_RAW_DAILY_CAPTURE_COUNTS_CACHE) >= 4:
-                            _RAW_DAILY_CAPTURE_COUNTS_CACHE.clear()
-                        _RAW_DAILY_CAPTURE_COUNTS_CACHE[raw_cache_key[1]] = (
-                            cap_sess_counts
-                        )
-                        # 核验是否存在脱离合法请求或越界会话的 RAW / QFQ 行（与严格路径 bool_and 等价）
-                        if valid_raw_cids:
-                            cursor.execute(
-                                """SELECT DISTINCT d.session_date, d.raw_source_capture_id
-                                   FROM stock.source_raw_daily d
-                                   LEFT JOIN stock.source_capture_requests r
-                                     ON r.capture_id=d.raw_source_capture_id
-                                    AND r.adjustment_flag='3'
-                                    AND r.source_code=d.source_code
-                                    AND r.range_end_session<=%s
-                                   WHERE d.session_date<=%s
-                                     AND d.raw_source_capture_id=ANY(%s::bigint[])
-                                     AND NOT (
-                                         r.capture_id IS NOT NULL
-                                         AND r.request_status IN ('COMPLETED','NO_DATA')
-                                         AND (
-                                             r.request_status='NO_DATA'
-                                             OR r.completed_through_session>=r.range_end_session
-                                         )
-                                         AND r.eligible_start_session IS NOT NULL
-                                         AND r.eligible_end_session IS NOT NULL
-                                         AND d.session_date BETWEEN r.eligible_start_session
-                                                                AND r.eligible_end_session
-                                     )""",
-                                (cutoff, cutoff, valid_raw_cids),
-                            )
-                            invalid_raw_req_buckets = {
-                                (r[0], int(r[1]))
-                                for r in cursor.fetchall()
-                                if r[0] is not None and r[1] is not None
-                            }
-                        if valid_qfq_cids:
-                            cursor.execute(
-                                """SELECT DISTINCT d.session_date, d.qfq_source_capture_id
-                                   FROM stock.source_raw_daily d
-                                   LEFT JOIN stock.source_capture_requests r
-                                     ON r.capture_id=d.qfq_source_capture_id
-                                    AND r.adjustment_flag='2'
-                                    AND r.source_code=d.source_code
-                                    AND r.range_end_session<=%s
-                                   WHERE d.session_date<=%s
-                                     AND d.qfq_source_capture_id=ANY(%s::bigint[])
-                                     AND NOT (
-                                         r.capture_id IS NOT NULL
-                                         AND r.request_status IN ('COMPLETED','NO_DATA')
-                                         AND (
-                                             r.request_status='NO_DATA'
-                                             OR r.completed_through_session>=r.range_end_session
-                                         )
-                                         AND r.eligible_start_session IS NOT NULL
-                                         AND r.eligible_end_session IS NOT NULL
-                                         AND d.session_date BETWEEN r.eligible_start_session
-                                                                AND r.eligible_end_session
-                                     )""",
-                                (cutoff, cutoff, valid_qfq_cids),
-                            )
-                            invalid_qfq_req_buckets = {
-                                (r[0], int(r[1]))
-                                for r in cursor.fetchall()
-                                if r[0] is not None and r[1] is not None
-                            }
-                    daily_bucket_rows = []
-                    for (
-                        sess_d,
-                        rcid,
-                        qcid,
-                        _scid,
-                        tot_r,
-                        r_qual,
-                        r_obs,
-                        q_qual,
-                        q_obs,
-                    ) in raw_daily_agg:
-                        r_valid = rcid is not None and int(rcid) in valid_raw_set
-                        q_valid = qcid is not None and int(qcid) in valid_qfq_set
-                        if not r_valid and not q_valid:
-                            continue
-                        r_cid_out = int(rcid) if r_valid else None
-                        q_cid_out = int(qcid) if q_valid else None
-                        r_req_ok = (
-                            req_ok_by_cap_flag.get((r_cid_out, "3"), False)
-                            and (sess_d, r_cid_out) not in invalid_raw_req_buckets
-                            if r_valid and r_cid_out is not None
-                            else None
-                        )
-                        q_req_ok = (
-                            req_ok_by_cap_flag.get((q_cid_out, "2"), False)
-                            and (sess_d, q_cid_out) not in invalid_qfq_req_buckets
-                            if q_valid and q_cid_out is not None
-                            else None
-                        )
-                        daily_bucket_rows.append(
-                            (
-                                sess_d,
-                                r_cid_out,
-                                q_cid_out,
-                                int(tot_r) if r_valid else 0,
-                                int(r_qual) if r_valid else 0,
-                                int(r_obs) if r_valid else 0,
-                                r_req_ok,
-                                resp_sum_by_cap_flag.get((r_cid_out, "3"), 0)
-                                if r_valid and r_cid_out is not None
-                                else 0,
-                                int(tot_r) if q_valid else 0,
-                                int(q_qual) if q_valid else 0,
-                                int(q_obs) if q_valid else 0,
-                                q_req_ok,
-                                resp_sum_by_cap_flag.get((q_cid_out, "2"), 0)
-                                if q_valid and q_cid_out is not None
-                                else 0,
-                            )
-                        )
-                    if len(_RAW_DAILY_BUCKET_CACHE) >= 8:
-                        _RAW_DAILY_BUCKET_CACHE.clear()
-                    _RAW_DAILY_BUCKET_CACHE[raw_cache_key] = (
-                        daily_bucket_rows,
-                        request_span_rows,
-                    )
-                else:
-                    cursor.execute("SET LOCAL work_mem = '128MB'")
-                    cursor.execute(
-                        """WITH valid_cr AS MATERIALIZED (
-                              SELECT capture_id
-                              FROM stock.source_captures
-                              WHERE provider='BAOSTOCK'
-                                AND range_end_session<=%s
-                                AND price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[]
-                          ),
-                          valid_cq AS MATERIALIZED (
-                              SELECT capture_id
-                              FROM stock.source_captures
-                              WHERE provider='BAOSTOCK'
-                                AND range_end_session<=%s
-                                AND price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[]
-                          ),
-                          req_raw AS MATERIALIZED (
-                              SELECT r.capture_id,
-                                     r.source_code,
-                                     (
-                                         r.request_status IN ('COMPLETED','NO_DATA')
-                                         AND (
-                                             r.request_status='NO_DATA'
-                                             OR r.completed_through_session>=r.range_end_session
-                                         )
-                                         AND r.eligible_start_session IS NOT NULL
-                                         AND r.eligible_end_session IS NOT NULL
-                                     ) AS base_ok,
-                                     r.eligible_start_session,
-                                     r.eligible_end_session,
-                                     r.response_row_count
-                              FROM stock.source_capture_requests r
-                              JOIN valid_cr c ON c.capture_id=r.capture_id
-                              WHERE r.adjustment_flag='3'
-                                AND r.range_end_session<=%s
-                          ),
-                          req_qfq AS MATERIALIZED (
-                              SELECT r.capture_id,
-                                     r.source_code,
-                                     (
-                                         r.request_status IN ('COMPLETED','NO_DATA')
-                                         AND (
-                                             r.request_status='NO_DATA'
-                                             OR r.completed_through_session>=r.range_end_session
-                                         )
-                                         AND r.eligible_start_session IS NOT NULL
-                                         AND r.eligible_end_session IS NOT NULL
-                                     ) AS base_ok,
-                                     r.eligible_start_session,
-                                     r.eligible_end_session,
-                                     r.response_row_count
-                              FROM stock.source_capture_requests r
-                              JOIN valid_cq c ON c.capture_id=r.capture_id
-                              WHERE r.adjustment_flag='2'
-                                AND r.range_end_session<=%s
-                          )
-                          SELECT d.session_date,
-                          CASE WHEN cr.capture_id IS NOT NULL
-                               THEN d.raw_source_capture_id END AS raw_capture_id,
-                          CASE WHEN cq.capture_id IS NOT NULL
-                               THEN d.qfq_source_capture_id END AS qfq_capture_id,
-                          count(*) FILTER (WHERE cr.capture_id IS NOT NULL)::bigint
-                              AS raw_rows,
-                          count(*) FILTER (
-                              WHERE cr.capture_id IS NOT NULL
-                                AND d.price_quality IS NOT NULL
-                          )::bigint AS raw_qual,
-                          count(*) FILTER (
-                              WHERE cr.capture_id IS NOT NULL
-                                AND d.price_quality='OBSERVED'
-                          )::bigint AS raw_obs,
-                          bool_and(
-                              rr.capture_id IS NOT NULL
-                              AND rr.base_ok
-                              AND d.session_date BETWEEN rr.eligible_start_session
-                                                     AND rr.eligible_end_session
-                          ) FILTER (
-                              WHERE cr.capture_id IS NOT NULL
-                          ) AS raw_req_ok,
-                          coalesce(
-                              sum(
-                                  CASE WHEN rr.eligible_start_session IS NOT NULL
-                                        AND rr.eligible_end_session IS NOT NULL
-                                        AND d.session_date
-                                            BETWEEN rr.eligible_start_session
-                                                AND rr.eligible_end_session
-                                       THEN rr.response_row_count
-                                       ELSE 0 END
-                              ) FILTER (
-                                  WHERE cr.capture_id IS NOT NULL
-                              ),
-                              0
-                          )::bigint AS raw_resp_rows,
-                          count(*) FILTER (WHERE cq.capture_id IS NOT NULL)::bigint
-                              AS qfq_rows,
-                          count(*) FILTER (
-                              WHERE cq.capture_id IS NOT NULL
-                                AND d.qfq_price_quality IS NOT NULL
-                          )::bigint AS qfq_qual,
-                          count(*) FILTER (
-                              WHERE cq.capture_id IS NOT NULL
-                                AND d.qfq_price_quality='OBSERVED'
-                          )::bigint AS qfq_obs,
-                          bool_and(
-                              rq.capture_id IS NOT NULL
-                              AND rq.base_ok
-                              AND d.session_date BETWEEN rq.eligible_start_session
-                                                     AND rq.eligible_end_session
-                          ) FILTER (
-                              WHERE cq.capture_id IS NOT NULL
-                          ) AS qfq_req_ok,
-                          coalesce(
-                              sum(
-                                  CASE WHEN rq.eligible_start_session IS NOT NULL
-                                        AND rq.eligible_end_session IS NOT NULL
-                                        AND d.session_date
-                                            BETWEEN rq.eligible_start_session
-                                                AND rq.eligible_end_session
-                                       THEN rq.response_row_count
-                                       ELSE 0 END
-                              ) FILTER (
-                                  WHERE cq.capture_id IS NOT NULL
-                              ),
-                              0
-                          )::bigint AS qfq_resp_rows
-                     FROM stock.source_raw_daily d
-                     LEFT JOIN valid_cr cr
-                       ON cr.capture_id=d.raw_source_capture_id
-                     LEFT JOIN valid_cq cq
-                       ON cq.capture_id=d.qfq_source_capture_id
-                     LEFT JOIN req_raw rr
-                       ON rr.capture_id=d.raw_source_capture_id
-                      AND rr.source_code=d.source_code
-                     LEFT JOIN req_qfq rq
-                       ON rq.capture_id=d.qfq_source_capture_id
-                      AND rq.source_code=d.source_code
-                    WHERE d.session_date<=%s
-                      AND (cr.capture_id IS NOT NULL OR cq.capture_id IS NOT NULL)
-                    GROUP BY 1,2,3""",
-                        (cutoff, cutoff, cutoff, cutoff, cutoff),
-                    )
-                    daily_bucket_rows = cursor.fetchall()
-                    cursor.execute(
-                        """SELECT r.capture_id,r.adjustment_flag,r.source_code,
-                          r.eligible_start_session,r.eligible_end_session
-                     FROM stock.source_capture_requests r
-                     JOIN stock.source_captures c ON c.capture_id=r.capture_id
-                    WHERE c.provider='BAOSTOCK'
-                      AND c.range_end_session<=%s
-                      AND r.range_end_session<=%s
-                      AND r.eligible_start_session IS NOT NULL
-                      AND r.eligible_end_session IS NOT NULL
-                      AND r.eligible_start_session<=r.eligible_end_session
-                      AND (
-                          (r.adjustment_flag='3'
-                           AND c.price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[])
-                          OR (r.adjustment_flag='2'
-                              AND c.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[])
-                      )""",
-                        (cutoff, cutoff),
-                    )
-                    request_span_rows = cursor.fetchall()
-                    if len(_RAW_DAILY_BUCKET_CACHE) >= 4:
-                        _RAW_DAILY_BUCKET_CACHE.clear()
-                    _RAW_DAILY_BUCKET_CACHE[raw_cache_key] = (
-                        daily_bucket_rows,
-                        request_span_rows,
-                    )
+            daily_bucket_rows = cursor.fetchall()
+            cursor.execute(
+                """SELECT r.capture_id,r.adjustment_flag,r.source_code,
+                  r.eligible_start_session,r.eligible_end_session
+             FROM stock.source_capture_requests r
+             JOIN stock.source_captures c ON c.capture_id=r.capture_id
+            WHERE c.provider='BAOSTOCK'
+              AND c.range_end_session<=%s
+              AND r.range_end_session<=%s
+              AND r.eligible_start_session IS NOT NULL
+              AND r.eligible_end_session IS NOT NULL
+              AND r.eligible_start_session<=r.eligible_end_session
+              AND (
+                  (r.adjustment_flag='3'
+                   AND c.price_coordinates @> ARRAY['RAW_UNADJUSTED']::text[])
+                  OR (r.adjustment_flag='2'
+                      AND c.price_coordinates @> ARRAY['FORWARD_ADJUSTED']::text[])
+              )""",
+                (cutoff, cutoff),
+            )
+            request_span_rows = cursor.fetchall()
 
             bucket_map: dict[tuple[date, str], dict[str, Any]] = {}
             for (
@@ -1542,13 +1198,41 @@ def read_raw_coverage(
             """SELECT target_session,source_capture_id,
                       history_requested_session_count,count(*)::bigint
                FROM stock.source_symbol_price_profiles
-               WHERE target_session<=%s
+               WHERE target_session<=%s AND (
+                   NOT %s OR NOT EXISTS (
+                       SELECT 1 FROM stock.module_session_completeness m
+                       WHERE m.module_code='CORE_PROFILE' AND m.scope_key='DEFAULT'
+                         AND m.target_session=source_symbol_price_profiles.target_session
+                   )
+               )
                GROUP BY target_session,source_capture_id,
                         history_requested_session_count
                ORDER BY target_session DESC,source_capture_id""",
-            (cutoff,),
+            (cutoff, fast_plan_mode),
         )
         profile_rows = cursor.fetchall()
+        if fast_plan_mode:
+            for (
+                _,
+                day,
+            ), record in completeness_ledger.read_module_session_completeness_in_cursor(
+                cursor,
+                module_code="CORE_PROFILE",
+                scope_key="DEFAULT",
+                cutoff=cutoff,
+            ).items():
+                if (
+                    record["completeness_status"] == "COMPLETE"
+                    and record["profile_history_session_count"] is not None
+                ):
+                    profile_rows.append(
+                        (
+                            day,
+                            None,
+                            record["profile_history_session_count"],
+                            record["row_count"],
+                        )
+                    )
         breadth_rows: list[tuple[Any, ...]] = []
         if not fast_plan_mode:
             cursor.execute(
@@ -1642,6 +1326,45 @@ def read_raw_coverage(
             version
         )
 
+    for (day, coordinate), record in plan_records.items():
+        input_through = record["input_through_session"]
+        status = record["completeness_status"]
+        if status == "COMPLETE" and (input_through is None or input_through > cutoff):
+            status = "UNVERIFIED_AT_CUTOFF"
+        if not fast_plan_mode:
+            actual = versions_by_session_coordinate.get(day, {}).get(coordinate)
+            if actual is not None and (
+                status != "COMPLETE"
+                or actual["row_count"] != record["actual_entity_count"]
+            ):
+                actual["coverage_status"] = (
+                    status if status != "COMPLETE" else "INCOMPLETE"
+                )
+                actual["requests_complete"] = False
+            continue
+        versions_by_session_coordinate.setdefault(day, {})[coordinate] = {
+            "session_date": day,
+            "price_coordinate": coordinate,
+            "source_capture_id": None,
+            "source_capture_ids": [],
+            "capture_count": None,
+            "coverage_status": status,
+            "requests_complete": status == "COMPLETE",
+            "expected_row_count": record["expected_entity_count"],
+            "row_count": record["actual_entity_count"],
+            "scope_capture_id": record["scope_capture_id"],
+            "capture_requested_symbol_count": None,
+            "capture_request_response_row_count": None,
+            "symbol_count": None,
+            "quality_row_count": None,
+            "observed_value_row_count": None,
+        }
+    price_coordinate_versions = [
+        version
+        for _, by_coordinate in sorted(versions_by_session_coordinate.items())
+        for _, version in sorted(by_coordinate.items())
+    ]
+
     coordinate_status_by_session = {
         session_text: {
             coordinate: version["coverage_status"]
@@ -1683,7 +1406,9 @@ def read_raw_coverage(
             complete_profiles.append(
                 {
                     "target_session": target_session,
-                    "source_capture_id": int(capture_id),
+                    "source_capture_id": int(capture_id)
+                    if capture_id is not None
+                    else None,
                     "source_capture_ids_by_coordinate": {
                         coordinate: version.get("source_capture_id")
                         for coordinate, version in coordinate_versions.items()
@@ -1705,7 +1430,13 @@ def read_raw_coverage(
     profile_windows = sorted(
         {item["history_session_count"] for item in latest_profiles}
     )
-    profile_captures = sorted({item["source_capture_id"] for item in latest_profiles})
+    profile_captures = sorted(
+        {
+            item["source_capture_id"]
+            for item in latest_profiles
+            if item["source_capture_id"] is not None
+        }
+    )
 
     breadth_completed_versions = []
     for (
@@ -2159,39 +1890,12 @@ def read_module_completion_watermarks(
         raise DataJobPgError(
             "DATA_JOB_CUTOFF_REQUIRED", "模块完成水位核验必须绑定研究截止日"
         )
-    req_cache = _WATERMARK_REQUEST_CACHE.get()
-    rule_ids_key = (
-        tuple(observation_rule_ids) if observation_rule_ids is not None else None
+    return _compute_module_completion_watermarks(
+        config,
+        cutoff=cutoff,
+        observation_rule_ids=observation_rule_ids,
+        fast_plan_mode=fast_plan_mode,
     )
-    cache_key = (cutoff, rule_ids_key, bool(fast_plan_mode))
-    if req_cache is not None and cache_key in req_cache:
-        return req_cache[cache_key]
-    with _WATERMARKS_MEM_CACHE_LOCK:
-        with source_raw._transaction(
-            config, write=False, statement_timeout_ms=10000
-        ) as (_fp_conn, fp_cursor, _fp_scope):
-            mem_cache_key = (
-                bool(fast_plan_mode),
-                _read_watermarks_mem_cache_key(fp_cursor, cutoff, rule_ids_key),
-            )
-        cached_wm = _WATERMARKS_MEM_CACHE.get(mem_cache_key)
-        if cached_wm is not None:
-            copied = copy.deepcopy(cached_wm)
-            if req_cache is not None:
-                req_cache[cache_key] = copied
-            return copied
-        result = _compute_module_completion_watermarks(
-            config,
-            cutoff=cutoff,
-            observation_rule_ids=observation_rule_ids,
-            fast_plan_mode=fast_plan_mode,
-        )
-        if len(_WATERMARKS_MEM_CACHE) >= 8:
-            _WATERMARKS_MEM_CACHE.clear()
-        _WATERMARKS_MEM_CACHE[mem_cache_key] = copy.deepcopy(result)
-        if req_cache is not None:
-            req_cache[cache_key] = result
-        return result
 
 
 def _compute_module_completion_watermarks(
@@ -2266,6 +1970,66 @@ def _compute_module_completion_watermarks(
             (cutoff,),
         )
         rows = cursor.fetchall()
+        from stock_a.storage.postgres import completeness_ledger
+
+        ledger_by_module = (
+            completeness_ledger.read_all_module_completeness_by_cutoff_in_cursor(
+                cursor,
+                cutoff=cutoff,
+            )
+        )
+        # 到期与区间范围由各自读者判定，不能按日期把任一分区投影成整个模块完成。
+        plan_records: dict[str, dict[date, tuple[str, int]]] = {}
+        for module, records in ledger_by_module.items():
+            if module in {
+                "FEP_BASELINE",
+                "FORMAL_BENCHMARK_M5",
+                "FORMAL_STRUCTURE_EVENTS",
+                "FORWARD_PATH",
+                "SECTOR_FOLLOWUP",
+                "COHORT_STATS",
+                "FOCUS_RESEARCH_CONTEXT",
+                "OBSERVATION_SEGMENTS",
+            }:
+                continue
+            if module == "MARKET_BREADTH":
+                scopes = ("SOURCE", "FORMAL_R03")
+            elif module == "FORMAL_COHORT":
+                from stock_a.storage.postgres.formal_cohort import (
+                    ALL_FORMAL_COHORT_RULES,
+                )
+
+                scopes = ALL_FORMAL_COHORT_RULES
+            else:
+                scopes = ("DEFAULT",)
+            for day in {day for scope, day in records if scope in scopes}:
+                group = [records.get((scope, day)) for scope in scopes]
+                if any(item is None for item in group):
+                    continue
+                statuses = {item["completeness_status"] for item in group}
+                state = next(
+                    (x for x in ("STALE", "INCOMPLETE", "NOT_DUE") if x in statuses),
+                    "COMPLETE",
+                )
+                plan_records.setdefault(module, {})[day] = (
+                    state,
+                    sum(item["row_count"] for item in group),
+                )
+
+        if fast_plan_mode:
+            owners_by_table: dict[str, set[str]] = {}
+            for module, tables in _MODULE_PROGRESS_TABLES.items():
+                for table in tables:
+                    owners_by_table.setdefault(table, set()).add(module)
+            progress_rows = rows
+            rows = [
+                row
+                for row in progress_rows
+                if any(
+                    row[1] not in plan_records.get(owner, {})
+                    for owner in owners_by_table.get(row[2], ())
+                )
+            ]
         existing_tables: set[str] = set()
         raw_counts_by_capture_session: dict[tuple[int, date], int] = {}
         fact_counts_by_table_session: dict[str, dict[date, int]] = {}
@@ -2316,29 +2080,19 @@ def _compute_module_completion_watermarks(
         if "stock.source_raw_daily" in existing_tables and (
             not fast_plan_mode or "stock.source_raw_daily" in completed_progress_tables
         ):
-            raw_cap_key = _read_raw_capture_cache_key(cursor, cutoff)
-            with _RAW_DAILY_BUCKET_CACHE_LOCK:
-                cached_cap_counts = _RAW_DAILY_CAPTURE_COUNTS_CACHE.get(raw_cap_key)
-                if cached_cap_counts is not None:
-                    raw_counts_by_capture_session = dict(cached_cap_counts)
-                else:
-                    cursor.execute(
-                        """SELECT source_capture_id,session_date,count(*)::bigint
-                           FROM stock.source_raw_daily
-                           WHERE session_date<=%s
-                           GROUP BY source_capture_id,session_date""",
-                        (cutoff,),
-                    )
-                    raw_counts_by_capture_session = {
-                        (int(capture_id), session): int(count)
-                        for capture_id, session, count in cursor.fetchall()
-                        if capture_id is not None and session is not None
-                    }
-                    if len(_RAW_DAILY_CAPTURE_COUNTS_CACHE) >= 4:
-                        _RAW_DAILY_CAPTURE_COUNTS_CACHE.clear()
-                    _RAW_DAILY_CAPTURE_COUNTS_CACHE[raw_cap_key] = dict(
-                        raw_counts_by_capture_session
-                    )
+            cursor.execute(
+                """SELECT source_capture_id,session_date,count(*)::bigint
+                   FROM stock.source_raw_daily
+                   WHERE session_date<=%s
+                   GROUP BY source_capture_id,session_date""",
+                (cutoff,),
+            )
+            raw_counts_by_capture_session = {
+                (int(capture_id), session): int(count)
+                for capture_id, session, count in cursor.fetchall()
+                if capture_id is not None and session is not None
+            }
+
         fact_counts_by_table_session: dict[str, dict[date, int]] = {}
         if (
             "stock.source_raw_daily" in existing_tables
@@ -2881,6 +2635,8 @@ def _compute_module_completion_watermarks(
             sess for (tbl, sess) in latest_by_table_session if tbl in required_tables
         }
         for target_session in sorted(candidate_sessions):
+            if fast_plan_mode and target_session in plan_records.get(module, {}):
+                continue
             table_record_lists: list[list[dict[str, Any]]] = []
             missing_requested_rule_slice = False
             for tbl in required_tables:
@@ -3225,52 +2981,51 @@ def _compute_module_completion_watermarks(
                 }
             )
 
+    for module, days in plan_records.items():
+        if module not in sessions_by_module:
+            continue
+        for day, (state, count) in days.items():
+            if state == "COMPLETE":
+                if fast_plan_mode:
+                    sessions_by_module[module].add(day)
+                    module_session_states[module][day.isoformat()] = (
+                        "COMPLETED_EMPTY" if count == 0 else "COMPLETED_WITH_ROWS"
+                    )
+            else:
+                sessions_by_module[module].discard(day)
+                module_session_states[module][day.isoformat()] = state
+                completed_units_by_module[module] = [
+                    unit
+                    for unit in completed_units_by_module[module]
+                    if unit["target_session"] != day.isoformat()
+                ]
+    # Legacy readback is permitted only while a dated scope has no current ledger evidence.
+    for module in (
+        "FORWARD_PATH",
+        "SECTOR_FOLLOWUP",
+        "FORMAL_BENCHMARK_M5",
+        "FORMAL_STRUCTURE_EVENTS",
+    ):
+        for (scope, day), record in ledger_by_module.get(module, {}).items():
+            status = record["completeness_status"]
+            if scope == "DEFAULT" and status != "COMPLETE":
+                sessions_by_module[module].discard(day)
+                module_session_states[module][day.isoformat()] = status
+                completed_units_by_module[module] = [
+                    unit
+                    for unit in completed_units_by_module[module]
+                    if unit["target_session"] != day.isoformat()
+                ]
+
     completed_sessions = {
         module: sorted(day.isoformat() for day in sessions)
         for module, sessions in sessions_by_module.items()
     }
     watermarks = {
-        module: max(sessions).isoformat() if sessions else None
-        for module, sessions in sessions_by_module.items()
+        module: dates[-1] if dates else None
+        for module, dates in completed_sessions.items()
     }
     latest_captures = {}
-    # TASK-07：与 module_session_completeness 台账保持同一有效性判断；
-    # 凡台账明确标为 STALE 或 INCOMPLETE 的 (module_code, target_session)，严禁回退使用旧进度假报完成。
-    from stock_a.storage.postgres import completeness_ledger as _wm_ledger
-
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
-        _lc,
-        _lcur,
-        _ls,
-    ):
-        _ledger_complete_by_mod, _ledger_invalid_by_mod = (
-            _wm_ledger.read_all_module_completeness_by_cutoff_in_cursor(
-                _lcur, cutoff=cutoff
-            )
-        )
-    for mod_code, invalid_days in _ledger_invalid_by_mod.items():
-        if not invalid_days:
-            continue
-        invalid_isos = {d.isoformat() for d in invalid_days}
-        if mod_code in completed_sessions:
-            completed_sessions[mod_code] = [
-                d_iso
-                for d_iso in completed_sessions[mod_code]
-                if d_iso not in invalid_isos
-            ]
-        if mod_code in completed_units_by_module:
-            completed_units_by_module[mod_code] = [
-                u
-                for u in completed_units_by_module[mod_code]
-                if str(u.get("target_session") or "") not in invalid_isos
-            ]
-        if mod_code in watermarks and watermarks[mod_code] in invalid_isos:
-            remaining_days = completed_sessions.get(mod_code) or []
-            watermarks[mod_code] = remaining_days[-1] if remaining_days else None
-        for d_iso in invalid_isos:
-            if mod_code in module_session_states:
-                module_session_states[mod_code][d_iso] = "STALE"
-
     for module, watermark in watermarks.items():
         if watermark is None:
             latest_captures[module] = None
@@ -8194,13 +7949,21 @@ def clear_derived_module(
                               summary_scope='EQUAL_DATE'
                               AND period_start_session<=%s
                               AND period_end_session>=%s
-                          )""",
+                          )
+                       RETURNING summary_scope,target_session,period_start_session,
+                                 period_end_session,rule_id,lane,horizon""",
                     (target_session, target_session, target_session),
                 )
-                deleted_rows["stock.source_fep_baseline_facts"] += cursor.rowcount
+                from stock_a.storage.postgres.fep_baseline import (
+                    invalidate_fep_scopes_in_cursor,
+                )
+
+                deleted_fep = cursor.fetchall()
+                invalidate_fep_scopes_in_cursor(cursor, deleted_fep)
+                deleted_rows["stock.source_fep_baseline_facts"] += len(deleted_fep)
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_fep_baseline_facts"
-                ] += cursor.rowcount
+                ] += len(deleted_fep)
             elif module_code == "OBSERVATION_SEGMENTS":
                 cursor.execute(
                     """DELETE FROM stock.source_research_observation_segment_days
@@ -8551,13 +8314,20 @@ def clear_derived_module(
                 cursor.execute(
                     """DELETE FROM stock.source_fep_baseline_facts
                        WHERE id=ANY(%s::bigint[])
-                       RETURNING COALESCE(target_session, period_end_session)""",
+                       RETURNING summary_scope,target_session,period_start_session,
+                                 period_end_session,rule_id,lane,horizon""",
                     (list(fep_ids),),
                 )
-                for row in cursor.fetchall():
+                from stock_a.storage.postgres.fep_baseline import (
+                    invalidate_fep_scopes_in_cursor,
+                )
+
+                deleted_fep = cursor.fetchall()
+                invalidate_fep_scopes_in_cursor(cursor, deleted_fep)
+                for row in deleted_fep:
                     table = "stock.source_fep_baseline_facts"
                     deleted_rows[table] += 1
-                    sess_key = (row[0] or sessions[0]).isoformat()
+                    sess_key = (row[1] or row[3]).isoformat()
                     session_counts = deleted_by_session.setdefault(
                         sess_key,
                         {name: 0 for name in cleanup_count_tables},
@@ -8653,11 +8423,18 @@ def clear_derived_module(
             cursor.execute(
                 """DELETE FROM stock.source_fep_baseline_facts
                    WHERE id=ANY(%s::bigint[])
-                   RETURNING research_cutoff""",
+                   RETURNING summary_scope,target_session,period_start_session,
+                             period_end_session,rule_id,lane,horizon""",
                 (list(target_ids["fep_baseline_ids"]),),
             )
-            for row in cursor.fetchall():
-                record_deletion("stock.source_fep_baseline_facts", 1, row[0])
+            from stock_a.storage.postgres.fep_baseline import (
+                invalidate_fep_scopes_in_cursor,
+            )
+
+            deleted_fep = cursor.fetchall()
+            invalidate_fep_scopes_in_cursor(cursor, deleted_fep)
+            for row in deleted_fep:
+                record_deletion("stock.source_fep_baseline_facts", 1, row[1] or row[3])
 
             cursor.execute(
                 """DELETE FROM stock.source_t0_early_observation_facts
@@ -9454,9 +9231,6 @@ def clear_derived_module(
             "source_io_attempted": False,
         }
     clear_raw_coverage_caches()
-    from stock_a.application import pg_price_profiles
-
-    pg_price_profiles.clear_profile_snapshots_cache()
     return result
 
 
@@ -9663,6 +9437,23 @@ def check_d2_lifecycle_day_completion_in_cursor(
     allow_fact_only_when_no_progress: bool = False,
 ) -> dict[str, Any]:
     """有界单日只读核对D2生命周期及PB/CONT四场景真实完成状态（与FILL水位线同口径）。"""
+    from stock_a.storage.postgres.completeness_ledger import (
+        get_module_session_read_state_in_cursor,
+    )
+
+    ledger = get_module_session_read_state_in_cursor(
+        cursor,
+        module_code="D2_LIFECYCLE",
+        target_session=target_session,
+        legacy_readback=True,
+    )
+    if ledger["recorded"]:
+        return {
+            "is_complete": not ledger["blocked"],
+            "reason": "R04_FORMAL_LIFECYCLE_LEDGER_UNAVAILABLE"
+            if ledger["blocked"]
+            else None,
+        }
     required_tables = tuple(sorted(_MODULE_PROGRESS_TABLES["D2_LIFECYCLE"]))
     cursor.execute(
         """SELECT DISTINCT ON (p.business_table)
@@ -10890,38 +10681,37 @@ def read_formal_maturation_work_scope(
             for horizon in horizons
         }
 
-    with _MATURATION_SCOPE_MEM_CACHE_LOCK:
-        if lightweight_plan:
-            return _read_formal_maturation_work_scope_incremental_locked(
-                config,
-                cutoff=cutoff,
-                official_sessions=official_sessions,
-                target_sessions=target_sessions,
-                include_all_prior_t0=include_all_prior_t0,
-                horizons=horizons,
-                mature_kinds=mature_kinds,
-                session_index=session_index,
-                _expected_endpoints=_expected_endpoints,
-                calendar_revision=calendar_revision,
-            )
-        return _read_formal_maturation_work_scope_locked(
+    if lightweight_plan:
+        return _read_formal_maturation_work_scope_incremental_locked(
             config,
             cutoff=cutoff,
             official_sessions=official_sessions,
             target_sessions=target_sessions,
             include_all_prior_t0=include_all_prior_t0,
             horizons=horizons,
-            variants=variants,
             mature_kinds=mature_kinds,
             session_index=session_index,
             _expected_endpoints=_expected_endpoints,
-            _forward_output_is_complete=_forward_output_is_complete,
-            is_permanent_unknown_forward_reasons=is_permanent_unknown_forward_reasons,
-            frozen_benchmark_members_have_complete_p0=frozen_benchmark_members_have_complete_p0,
-            is_valid_frozen_benchmark_members=is_valid_frozen_benchmark_members,
-            is_valid_frozen_m5_controls=is_valid_frozen_m5_controls,
-            Fraction=Fraction,
+            calendar_revision=calendar_revision,
         )
+    return _read_formal_maturation_work_scope_locked(
+        config,
+        cutoff=cutoff,
+        official_sessions=official_sessions,
+        target_sessions=target_sessions,
+        include_all_prior_t0=include_all_prior_t0,
+        horizons=horizons,
+        variants=variants,
+        mature_kinds=mature_kinds,
+        session_index=session_index,
+        _expected_endpoints=_expected_endpoints,
+        _forward_output_is_complete=_forward_output_is_complete,
+        is_permanent_unknown_forward_reasons=is_permanent_unknown_forward_reasons,
+        frozen_benchmark_members_have_complete_p0=frozen_benchmark_members_have_complete_p0,
+        is_valid_frozen_benchmark_members=is_valid_frozen_benchmark_members,
+        is_valid_frozen_m5_controls=is_valid_frozen_m5_controls,
+        Fraction=Fraction,
+    )
 
 
 def _read_formal_maturation_work_scope_incremental_locked(
@@ -10964,19 +10754,6 @@ def _read_formal_maturation_work_scope_incremental_locked(
             if target_sessions
             else ()
         )
-        cache_fp = _read_watermarks_mem_cache_key(cursor, cutoff, None)
-        early_cache_key = (
-            "INC_MAT_V1",
-            cache_fp,
-            tuple(official_sessions),
-            scoped_targets,
-            bool(include_all_prior_t0),
-            calendar_revision,
-        )
-        cached_early = _MATURATION_SCOPE_MEM_CACHE.get(early_cache_key)
-        if cached_early is not None:
-            return copy.deepcopy(cached_early)
-
         mature_kinds_list = sorted(mature_kinds)
         if not include_all_prior_t0 and scoped_targets:
             cursor.execute(
@@ -11016,22 +10793,9 @@ def _read_formal_maturation_work_scope_incremental_locked(
                 "by_session": {},
                 "database_write_attempted": False,
             }
-            _MATURATION_SCOPE_MEM_CACHE[early_cache_key] = copy.deepcopy(empty_res)
             return empty_res
 
         t0_list = sorted(selected_t0_sessions)
-        mat_cache_key = (
-            "INC_MAT_V1",
-            cache_fp,
-            tuple(official_sessions),
-            tuple(t0_list),
-            calendar_revision,
-        )
-        cached_mat = _MATURATION_SCOPE_MEM_CACHE.get(mat_cache_key)
-        if cached_mat is not None:
-            _MATURATION_SCOPE_MEM_CACHE[early_cache_key] = copy.deepcopy(cached_mat)
-            return copy.deepcopy(cached_mat)
-
         # 1. 单次聚合读取 Cohort、Benchmark/M5、Structure Events 最新进度
         all_prog_tables = [
             *_FORMAL_COHORT_PROGRESS_TABLES,
@@ -12306,11 +12070,6 @@ def _read_formal_maturation_work_scope_incremental_locked(
         "by_session": by_session,
         "database_write_attempted": False,
     }
-    if len(_MATURATION_SCOPE_MEM_CACHE) >= 8:
-        _MATURATION_SCOPE_MEM_CACHE.clear()
-    cached_copy = copy.deepcopy(result)
-    _MATURATION_SCOPE_MEM_CACHE[mat_cache_key] = cached_copy
-    _MATURATION_SCOPE_MEM_CACHE[early_cache_key] = copy.deepcopy(cached_copy)
     return result
 
 
@@ -12343,15 +12102,6 @@ def _read_formal_maturation_work_scope_locked(
             if target_sessions
             else ()
         )
-        early_mat_cache_key = (
-            _read_watermarks_mem_cache_key(cursor, cutoff, None),
-            tuple(official_sessions),
-            scoped_targets,
-            bool(include_all_prior_t0),
-        )
-        cached_early_mat = _MATURATION_SCOPE_MEM_CACHE.get(early_mat_cache_key)
-        if cached_early_mat is not None:
-            return copy.deepcopy(cached_early_mat)
         if not include_all_prior_t0 and scoped_targets:
             cursor.execute(
                 """SELECT id,t0_session,enrollment_kind,rule_id,entity_type,entity_id,
@@ -12415,15 +12165,6 @@ def _read_formal_maturation_work_scope_locked(
 
         t0_list = sorted(selected_t0_sessions)
         t0_array = t0_list
-        mat_cache_key = (
-            early_mat_cache_key[0],
-            tuple(official_sessions),
-            tuple(t0_list),
-        )
-        cached_mat = _MATURATION_SCOPE_MEM_CACHE.get(mat_cache_key)
-        if cached_mat is not None:
-            _MATURATION_SCOPE_MEM_CACHE[early_mat_cache_key] = copy.deepcopy(cached_mat)
-            return copy.deepcopy(cached_mat)
         cursor.execute(
             """SELECT observation_id,t0_session,horizon,endpoint_session,
                       outcome_quality,reason_codes
@@ -14665,11 +14406,6 @@ def _read_formal_maturation_work_scope_locked(
             "by_session": by_session,
             "database_write_attempted": False,
         }
-        if len(_MATURATION_SCOPE_MEM_CACHE) >= 8:
-            _MATURATION_SCOPE_MEM_CACHE.clear()
-        cached_copy = copy.deepcopy(result)
-        _MATURATION_SCOPE_MEM_CACHE[mat_cache_key] = cached_copy
-        _MATURATION_SCOPE_MEM_CACHE[early_mat_cache_key] = copy.deepcopy(cached_copy)
         return result
 
 
@@ -17915,22 +17651,6 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     return _impl(cursor, changed_sessions=changed_sessions, cutoff=cutoff, **kwargs)
 
 
-def read_forward_path_due_complete(
-    config: Mapping[str, Any],
-    *,
-    target_session: date,
-    due_horizons: Sequence[int],
-) -> bool:
-    """核对T0全部已到期期限在source_forward_path_facts中是否按合法研究总体与业务键完整落库。"""
-    if not due_horizons:
-        return True
-    batch = read_forward_path_due_complete_batch(
-        config,
-        due_horizons_by_session={target_session: tuple(int(h) for h in due_horizons)},
-    )
-    return bool(batch.get(target_session, False))
-
-
 def read_cohort_stats_complete(
     config: Mapping[str, Any],
     *,
@@ -17948,6 +17668,21 @@ def read_cohort_stats_complete(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            read_module_session_completeness_in_cursor,
+        )
+
+        records = read_module_session_completeness_in_cursor(
+            cursor,
+            module_code="COHORT_STATS",
+            sessions=(target_session,),
+        )
+        if any(
+            (rule, target_session) in records
+            and records[(rule, target_session)]["completeness_status"] != "COMPLETE"
+            for rule in rules
+        ):
+            return False
         cursor.execute(
             """SELECT count(*), count(DISTINCT rule_id)
                FROM stock.source_cohort_group_stats
@@ -17961,143 +17696,62 @@ def read_cohort_stats_complete(
     return actual_rows == expected_rows and actual_rules == len(rules)
 
 
-def read_sector_followup_due_complete(
-    config: Mapping[str, Any],
-    *,
-    t0_session: date,
-    due_target_sessions: Sequence[date],
-) -> bool:
-    """核对T0板块脉冲在全部已到期跟踪目标日是否均已完整落库；严格区分缺上游Pulse与合法零脉冲。"""
-    ordered_due = tuple(sorted(set(due_target_sessions)))
-    if not ordered_due:
-        return True
-    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
-        _,
-        cursor,
-        _,
-    ):
-        cursor.execute(
-            """SELECT p.expected_rows, p.verified_rows
-               FROM stock.data_job_progress p
-               JOIN stock.data_jobs j ON j.job_id=p.job_id
-               WHERE p.stage_code='SECTOR_PULSE'
-                 AND p.target_session=%s
-                 AND p.business_table='stock.source_sector_cross_period_pulse_facts'
-                 AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                 AND p.completed_at IS NOT NULL
-               ORDER BY COALESCE(p.updated_at, j.updated_at) DESC, p.job_id DESC
-               LIMIT 1""",
-            (t0_session,),
-        )
-        pulse_progress = cursor.fetchone()
-        cursor.execute(
-            """SELECT count(*)
-               FROM stock.source_sector_cross_period_pulse_facts
-               WHERE target_session=%s""",
-            (t0_session,),
-        )
-        pulse_cnt = int(cursor.fetchone()[0] or 0)
-        if pulse_cnt <= 0:
-            # 仅当上游 SECTOR_PULSE 确实已完成且预期/核验均为合法 0 行时才可判完成；
-            # 缺上游 Pulse 或预期 > 0 但事实被删时一律未完成，严禁假合法零。
-            if pulse_progress is None:
-                return False
-            exp_rows = pulse_progress[0]
-            ver_rows = pulse_progress[1]
-            return exp_rows == 0 and ver_rows == 0
-        if (
-            pulse_progress is not None
-            and pulse_progress[0] is not None
-            and int(pulse_progress[0]) > pulse_cnt
-        ):
-            return False
-        cursor.execute(
-            """SELECT f.target_session, count(DISTINCT f.pulse_fact_id)
-               FROM stock.source_sector_pulse_followup_facts f
-               JOIN stock.source_sector_cross_period_pulse_facts p
-                 ON p.id=f.pulse_fact_id
-               WHERE p.target_session=%s
-                 AND f.target_session=ANY(%s::date[])
-               GROUP BY f.target_session""",
-            (t0_session, list(ordered_due)),
-        )
-        counts = {row[0]: int(row[1]) for row in cursor.fetchall()}
-    return all(counts.get(day, 0) == pulse_cnt for day in ordered_due)
-
-
 def read_forward_path_due_complete_batch(
     config: Mapping[str, Any],
     *,
     due_horizons_by_session: Mapping[date, Sequence[int]],
+    research_cutoff: date,
 ) -> dict[date, bool]:
-    """批量核对多个T0全部已到期期限在source_forward_path_facts中是否按合法研究总体与业务键完整落库。"""
+    """用正式会话端点与已核验水位判断日更是否需要生产Forward；未校准存量保原严格核验。"""
+    from stock_a.research.entry_context.sessions import _load_calendar
+    from stock_a.storage.postgres import completeness_ledger
+
     result: dict[date, bool] = {}
     need_check: dict[date, tuple[int, ...]] = {}
-    all_horizons: set[int] = set()
     for sess, horizons in due_horizons_by_session.items():
-        ordered_h = tuple(int(h) for h in horizons)
+        ordered_h = tuple(sorted({int(h) for h in horizons if int(h) > 0}))
         if not ordered_h:
             result[sess] = True
         else:
             need_check[sess] = ordered_h
-            all_horizons.update(ordered_h)
     if not need_check:
         return result
-    from stock_a.storage.postgres import completeness_ledger as _fp_ledger
 
-    sessions_list = sorted(need_check)
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
-        _,
-        lcur,
-        _,
-    ):
-        fp_ledger_rows = _fp_ledger.read_module_session_completeness_in_cursor(
-            lcur,
-            module_code="FORWARD_PATH",
-            sessions=sessions_list,
-            scope_key="DEFAULT",
-        )
+    _, _, revision, calendar = _load_calendar(research_cutoff)
+    positions = {day: i for i, day in enumerate(calendar)}
+    records = completeness_ledger.read_module_session_completeness(
+        config,
+        module_code="FORWARD_PATH",
+        sessions=sorted(need_check),
+        scope_key="DEFAULT",
+    )
     remaining_check: dict[date, tuple[int, ...]] = {}
-    if fp_ledger_rows:
-        from stock_a.research.entry_context.sessions import _load_calendar
-
-        max_cal_ref = max(sessions_list)
-        cal_sessions = ()
-        try:
-            cal_sessions = _load_calendar(date(max_cal_ref.year + 1, 12, 31))[3]
-        except Exception:
-            try:
-                cal_sessions = _load_calendar(max_cal_ref)[3]
-            except Exception:
-                cal_sessions = ()
-        cal_idx = {d: i for i, d in enumerate(cal_sessions)}
-        for sess, ordered_h in need_check.items():
-            rec = fp_ledger_rows.get(("DEFAULT", sess))
-            if rec is None:
-                remaining_check[sess] = ordered_h
-                continue
-            st = rec.get("completeness_status")
-            if st in {"STALE", "INCOMPLETE"}:
-                # STALE / INCOMPLETE 绝不回退读旧物理事实
-                result[sess] = False
-                continue
-            due_c = rec.get("due_cutoff_session")
-            if st == "COMPLETE" and type(due_c) is date and sess in cal_idx:
-                max_h = max(ordered_h)
-                end_i = cal_idx[sess] + max_h
-                if end_i < len(cal_sessions) and due_c >= cal_sessions[end_i]:
-                    result[sess] = True
-                    continue
-            remaining_check[sess] = ordered_h
-    else:
-        remaining_check = dict(need_check)
+    for day, ordered_h in need_check.items():
+        pos = positions.get(day)
+        if pos is None or any(pos + h >= len(calendar) for h in ordered_h):
+            result[day] = False
+            continue
+        required_max = max(calendar[pos + h] for h in ordered_h)
+        rec = records.get(("DEFAULT", day))
+        if rec is not None:
+            verified = rec.get("due_cutoff_session")
+            input_cutoff = rec.get("verified_research_cutoff")
+            result[day] = bool(
+                rec.get("completeness_status") == "COMPLETE"
+                and rec.get("calendar_revision") == revision
+                and type(verified) is date
+                and type(input_cutoff) is date
+                and required_max <= verified <= input_cutoff <= research_cutoff
+            )
+            continue
+        remaining_check[day] = ordered_h
 
     if not remaining_check:
         return result
-    need_check = remaining_check
-    sessions_list = sorted(need_check)
-    min_session = sessions_list[0]
-    max_session = sessions_list[-1]
+
+    sessions_list = sorted(remaining_check)
+    all_horizons = sorted({h for hs in remaining_check.values() for h in hs})
+    min_session, max_session = sessions_list[0], sessions_list[-1]
     with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
@@ -18152,7 +17806,7 @@ def read_forward_path_due_complete_batch(
                 min_session,
                 max_session,
                 sessions_list,
-                sorted(all_horizons),
+                all_horizons,
             ),
         )
         expected_by_sess: dict[date, int] = {}
@@ -18161,14 +17815,11 @@ def read_forward_path_due_complete_batch(
             expected_by_sess[sess_d] = int(exp_c or 0)
             if h_val is not None:
                 fp_stats[(sess_d, int(h_val))] = (int(tot_c or 0), int(match_c or 0))
-    for sess, ordered_h in need_check.items():
+    for sess, ordered_h in remaining_check.items():
         exp_cnt = expected_by_sess.get(sess, 0)
-        if exp_cnt <= 0:
-            result[sess] = False
-        else:
-            result[sess] = all(
-                fp_stats.get((sess, h), (0, 0)) == (exp_cnt, exp_cnt) for h in ordered_h
-            )
+        result[sess] = exp_cnt > 0 and all(
+            fp_stats.get((sess, h), (0, 0)) == (exp_cnt, exp_cnt) for h in ordered_h
+        )
     return result
 
 
@@ -18176,54 +17827,52 @@ def read_sector_followup_due_complete_batch(
     config: Mapping[str, Any],
     *,
     due_targets_by_t0: Mapping[date, Sequence[date]],
+    research_cutoff: date,
 ) -> dict[date, bool]:
-    """批量核对多个T0板块脉冲在全部已到期跟踪目标日是否均已完整落库。"""
+    """使用真实端点读取已核验板块跟踪水位；未校准存量保原严格核验。"""
+    from stock_a.application.source_d0_raw import _official_calendar
+    from stock_a.storage.postgres import completeness_ledger
+
     result: dict[date, bool] = {}
     need_check: dict[date, tuple[date, ...]] = {}
-    all_due_targets: set[date] = set()
     for t0_sess, due_targets in due_targets_by_t0.items():
         ordered_due = tuple(sorted(set(due_targets)))
         if not ordered_due:
             result[t0_sess] = True
         else:
             need_check[t0_sess] = ordered_due
-            all_due_targets.update(ordered_due)
     if not need_check:
         return result
-    from stock_a.storage.postgres import completeness_ledger as _sf_ledger
 
-    t0_list = sorted(need_check)
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
-        _,
-        lcur,
-        _,
-    ):
-        sf_ledger_rows = _sf_ledger.read_module_session_completeness_in_cursor(
-            lcur,
-            module_code="SECTOR_FOLLOWUP",
-            sessions=t0_list,
-            scope_key="DEFAULT",
-        )
+    calendar = _official_calendar(research_cutoff)
+    revision = calendar["calendar_revision"]
+    records = completeness_ledger.read_module_session_completeness(
+        config,
+        module_code="SECTOR_FOLLOWUP",
+        sessions=sorted(need_check),
+        scope_key="DEFAULT",
+    )
     remaining_sf: dict[date, tuple[date, ...]] = {}
     for t0_sess, ordered_due in need_check.items():
-        rec = sf_ledger_rows.get(("DEFAULT", t0_sess))
-        if rec is None:
-            remaining_sf[t0_sess] = ordered_due
-            continue
-        st = rec.get("completeness_status")
-        if st in {"STALE", "INCOMPLETE"}:
-            result[t0_sess] = False
-            continue
-        due_c = rec.get("due_cutoff_session")
-        if st == "COMPLETE" and type(due_c) is date and due_c >= max(ordered_due):
-            result[t0_sess] = True
+        rec = records.get(("DEFAULT", t0_sess))
+        if rec is not None:
+            verified = rec.get("due_cutoff_session")
+            input_cutoff = rec.get("verified_research_cutoff")
+            result[t0_sess] = bool(
+                rec.get("completeness_status") == "COMPLETE"
+                and rec.get("calendar_revision") == revision
+                and type(verified) is date
+                and type(input_cutoff) is date
+                and max(ordered_due) <= verified <= input_cutoff <= research_cutoff
+            )
             continue
         remaining_sf[t0_sess] = ordered_due
+
     if not remaining_sf:
         return result
-    need_check = remaining_sf
-    t0_list = sorted(need_check)
-    all_due_targets = {d for due_seq in need_check.values() for d in due_seq}
+
+    t0_list = sorted(remaining_sf)
+    all_due_targets = sorted({d for due_seq in remaining_sf.values() for d in due_seq})
     with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
@@ -18265,12 +17914,12 @@ def read_sector_followup_due_complete_batch(
                    WHERE p.target_session=ANY(%s::date[])
                      AND f.target_session=ANY(%s::date[])
                    GROUP BY p.target_session, f.target_session""",
-                (active_t0_list, sorted(all_due_targets)),
+                (active_t0_list, all_due_targets),
             )
             followup_counts = {
                 (row[0], row[1]): int(row[2] or 0) for row in cursor.fetchall()
             }
-    for t0_sess, ordered_due in need_check.items():
+    for t0_sess, ordered_due in remaining_sf.items():
         pulse_progress = pulse_progress_by_t0.get(t0_sess)
         pulse_cnt = pulse_cnt_by_t0.get(t0_sess, 0)
         if pulse_cnt <= 0:

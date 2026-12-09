@@ -246,6 +246,7 @@ def run_source_sector_pulse_followup_day(
         outcomes=outcomes,
         horizon_targets=all_targets,
         calendar_identity=calendar_identity,
+        official_sessions=calendar_sessions,
     )
     readback = read_source_sector_pulse_followups(
         config,

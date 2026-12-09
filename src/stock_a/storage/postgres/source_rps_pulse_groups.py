@@ -1767,7 +1767,18 @@ def read_rps_pulse_forward_groups_cursor(
         raise ValueError("RPS×PULSE原规则状态筛选无效")
 
     from stock_a.research.entry_context.sessions import _load_calendar
+    from stock_a.storage.postgres.completeness_ledger import (
+        get_module_session_read_state_in_cursor,
+    )
     from stock_a.storage.postgres.research_facts import PATH_VERSION, RULE_VERSION
+
+    if get_module_session_read_state_in_cursor(
+        cursor,
+        module_code="RPS_PULSE_GROUPS",
+        target_session=target,
+        legacy_readback=True,
+    )["blocked"]:
+        raise ValueError("RPS_PULSE_GROUPS_LEDGER_SCOPE_UNAVAILABLE")
 
     _, _, official_revision_chain, sessions = _load_calendar(research_cutoff)
     if calendar_revision != official_revision_chain:

@@ -484,7 +484,7 @@ def produce_formal_structure_first_events_for_t0(
     """按原 T0 观察的真实 Episode、事件、锚和冻结线生产结构首事件。"""
     if t0_session > research_cutoff:
         raise ValueError("T0不得晚于研究截止日")
-    calendar_data, _, _, sessions = _load_calendar(research_cutoff)
+    calendar_data, _, revision, sessions = _load_calendar(research_cutoff)
     calendar_id = str(calendar_data.get("calendar_id") or "CN_A_SHARE_OFFICIAL")
     d2_rule_identity = D2Rules(D2_CONTRACT, 2, 10, 3, 3).identity
     if t0_session not in sessions:
@@ -927,6 +927,12 @@ def produce_formal_structure_first_events_for_t0(
         config,
         rows=rows_to_write,
         delete_keys=sorted(delete_keys),
+        t0_session=t0_session,
+        research_cutoff=research_cutoff,
+        official_sessions=sessions,
+        calendar_revision=revision,
+        horizons=_HORIZONS,
+        expected_observation_ids={int(row["id"]) for row in observations},
     )
     return {
         "status": "INCOMPLETE" if incomplete_keys else "PERSISTED",
@@ -971,6 +977,8 @@ def read_formal_structure_first_events(
         config,
         t0_session=t0_session,
         due_horizons=tuple(sorted(endpoints)),
+        research_cutoff=research_cutoff,
+        required_due_endpoint=max(endpoints.values()),
         calendar_revision=calendar_revision,
         observation_id=observation_id,
     )

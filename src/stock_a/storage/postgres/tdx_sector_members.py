@@ -794,12 +794,33 @@ def persist_sector_source_snapshots(
                     },
                 )
                 sid = snapshot_ids.get(snapshot.source_kind)
-                q_ok = is_tdx_snapshot_side_complete(
-                    getattr(snapshot, "source_quality", None),
-                    clock_quality=getattr(snapshot, "clock_quality", None),
-                    catalog_rows=len(snapshot.catalog_rows),
-                    member_rows=len(snapshot.member_rows),
-                    invalid_membership_quality_rows=0,
+                cursor.execute(
+                    """SELECT s.source_quality,s.clock_quality,s.observed_at,
+                              count(DISTINCT c.id),count(m.id),
+                              count(*) FILTER (WHERE m.id IS NOT NULL AND (
+                                  m.membership_quality IS DISTINCT FROM 'OBSERVED_SOURCE_RELATION'
+                                  OR m.board_kind IS DISTINCT FROM c.board_kind
+                              ))
+                       FROM stock.tdx_sector_source_snapshots s
+                       LEFT JOIN stock.tdx_sector_catalog c ON c.snapshot_id=s.snapshot_id
+                       LEFT JOIN stock.tdx_sector_members m ON m.catalog_id=c.id
+                       WHERE s.snapshot_id=%s AND s.source_kind=%s
+                       GROUP BY s.snapshot_id""",
+                    (sid, snapshot.source_kind),
+                )
+                proof = cursor.fetchone()
+                q_ok = bool(
+                    proof is not None
+                    and proof[2] == snapshot.observed_at
+                    and proof[3] == len(snapshot.catalog_rows)
+                    and proof[4] == len(snapshot.member_rows)
+                    and is_tdx_snapshot_side_complete(
+                        proof[0],
+                        clock_quality=proof[1],
+                        catalog_rows=proof[3],
+                        member_rows=proof[4],
+                        invalid_membership_quality_rows=proof[5],
+                    )
                 )
                 side_st = "COMPLETE" if (sid is not None and q_ok) else "INCOMPLETE"
                 if snapshot.source_kind == TDX_INDUSTRY_SOURCE_KIND:
@@ -879,6 +900,13 @@ def persist_sector_source_snapshots(
                         and info["con_st"] == "COMPLETE"
                     )
                     both_ok = both_sides_ok and obs_matched
+                    if (
+                        not both_ok
+                        and prev is not None
+                        and prev["completeness_status"] == "COMPLETE"
+                    ):
+                        # 已存的同次合法配对在独立单侧刷新后仍可用于其真实快照范围。
+                        continue
                     inv_reason = None
                     if not both_ok:
                         if both_sides_ok and not obs_matched:
@@ -1054,7 +1082,7 @@ def is_tdx_snapshot_side_complete(
     clock_quality: str | None,
     catalog_rows: int,
     member_rows: int,
-    invalid_membership_quality_rows: int = 0,
+    invalid_membership_quality_rows: int,
 ) -> bool:
     """统一判断单侧 TDX 行业/GN 快照是否满足完整度合同（兼容分号统计格式与 NON_PIT 语义）。"""
     if (

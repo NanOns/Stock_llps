@@ -605,6 +605,42 @@ def _fep_business_key(row: tuple[Any, ...]) -> tuple[Any, ...]:
     return (summary_scope, *(row[_COLUMNS.index(name)] for name in key_columns))
 
 
+def fep_ledger_key(
+    summary_scope: str,
+    target: date | None,
+    start: date | None,
+    end: date | None,
+    rule: str,
+    lane: str,
+    horizon: int,
+) -> tuple[str, date]:
+    if summary_scope == "T0" and target is not None:
+        return f"T0:{target.isoformat()}:{rule}:{lane}:{horizon}", target
+    if summary_scope == "EQUAL_DATE" and start is not None and end is not None:
+        return (
+            f"EQUAL_DATE:{start.isoformat()}..{end.isoformat()}:{rule}:{lane}:{horizon}",
+            end,
+        )
+    raise ValueError("FEP台账缺少真实区间或T0交易日")
+
+
+def invalidate_fep_scopes_in_cursor(
+    cursor: Any, deleted: Sequence[Sequence[Any]]
+) -> None:
+    from stock_a.storage.postgres.completeness_ledger import (
+        invalidate_module_session_completeness_in_cursor,
+    )
+
+    for key, day in sorted({fep_ledger_key(*row) for row in deleted}):
+        invalidate_module_session_completeness_in_cursor(
+            cursor,
+            module_code="FEP_BASELINE",
+            target_sessions=(day,),
+            scope_key=key,
+            invalidated_reason="FEP_CURRENT_SCOPE_RESTATED",
+        )
+
+
 def _row_values(row: Mapping[str, Any]) -> tuple[Any, ...]:
     return tuple(row.get(column) for column in _COLUMNS)
 
@@ -815,8 +851,29 @@ def persist_fep_baseline_rows(
         # B2: 若单日 T0 发生真实数值修订，事务内同步失效覆盖该日但未在本次批次重算的其他旧 EQUAL_DATE 汇总
         invalidated_stale_equal_count = 0
         invalidated_equal_cutoffs: set[date] = set()
+        invalidated_scopes = []
         if restated_t0_partitions:
-            batch_equal_periods = set(equal_periods)
+            equal_partitions = {}
+            context_indexes = (
+                rule_id_index,
+                rule_version_index,
+                profile_family_index,
+                calendar_revision_index,
+                path_rule_version_index,
+                source_time_quality_index,
+                parser_contract_index,
+                lane_index,
+                horizon_index,
+            )
+            for value in values:
+                if value[summary_scope_index] == "EQUAL_DATE":
+                    context_key = tuple(value[index] for index in context_indexes)
+                    equal_partitions.setdefault(context_key, set()).add(
+                        (
+                            value[_COLUMNS.index("period_start_session")],
+                            value[_COLUMNS.index("period_end_session")],
+                        )
+                    )
             for (
                 t0_day,
                 r_id,
@@ -829,6 +886,11 @@ def persist_fep_baseline_rows(
                 ln,
                 hrz,
             ) in sorted(restated_t0_partitions):
+                batch_equal_periods = sorted(
+                    equal_partitions.get(
+                        (r_id, r_ver, p_fam, c_rev, p_ver, stq, p_ctr, ln, hrz), ()
+                    )
+                )
                 if batch_equal_periods:
                     cursor.execute(
                         f"""DELETE FROM {_TABLE}
@@ -844,7 +906,8 @@ def persist_fep_baseline_rows(
                                       SELECT * FROM unnest(%s::date[], %s::date[])
                                   )
                               )
-                            RETURNING research_cutoff""",
+                            RETURNING research_cutoff, summary_scope, target_session,
+                                      period_start_session, period_end_session, rule_id, lane, horizon""",
                         (
                             r_id,
                             r_ver,
@@ -871,7 +934,8 @@ def persist_fep_baseline_rows(
                               AND path_rule_version=%s AND source_time_quality=%s
                               AND parser_contract=%s AND lane=%s AND horizon=%s
                               AND period_start_session<=%s AND %s<=period_end_session
-                            RETURNING research_cutoff""",
+                            RETURNING research_cutoff, summary_scope, target_session,
+                                      period_start_session, period_end_session, rule_id, lane, horizon""",
                         (
                             r_id,
                             r_ver,
@@ -888,6 +952,7 @@ def persist_fep_baseline_rows(
                     )
                 deleted_cutoffs = cursor.fetchall()
                 invalidated_stale_equal_count += len(deleted_cutoffs)
+                invalidated_scopes.extend(row[1:] for row in deleted_cutoffs)
                 invalidated_equal_cutoffs.update(
                     row[0] for row in deleted_cutoffs if row[0] is not None
                 )
@@ -906,46 +971,78 @@ def persist_fep_baseline_rows(
                      AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')""",
                 (sorted(invalidated_equal_cutoffs),),
             )
-        # TASK-05/06：按真实 T0 与 EQUAL_DATE 区间业务键登记 FEP_BASELINE，绝不通过后继日期数猜测；
-        # 同一 T0 水位推进仅更新唯一有效业务键的 due_cutoff_session，不生成多版本。
         from stock_a.storage.postgres import completeness_ledger
 
-        _fep_cutoff = cutoffs[0]
-        if invalidated_equal_cutoffs:
-            completeness_ledger.invalidate_module_session_completeness_in_cursor(
-                cursor,
-                module_code="FEP_BASELINE",
-                target_sessions=sorted(invalidated_equal_cutoffs),
-                invalidated_reason="FEP_SINGLE_DAY_RESTATED_STALE_EQUAL_DATE",
+        invalidate_fep_scopes_in_cursor(cursor, invalidated_scopes)
+        scope_columns = (
+            "summary_scope",
+            "target_session",
+            "period_start_session",
+            "period_end_session",
+            "rule_id",
+            "lane",
+            "horizon",
+        )
+        scope_indexes = tuple(_COLUMNS.index(col) for col in scope_columns)
+        scopes = {}
+        for value in values:
+            dimensions = tuple(value[i] for i in scope_indexes)
+            scopes.setdefault(dimensions, []).append(value)
+        for dimensions, expected_rows in scopes.items():
+            scope_key, ledger_day = fep_ledger_key(*dimensions)
+            where = " AND ".join(
+                f"{col} IS NOT DISTINCT FROM %s" for col in scope_columns
             )
-        _fep_t0_counts: dict[date, int] = {}
-        _fep_eq_counts: dict[tuple[date, date], int] = {}
-        for _v in values:
-            _sc = _v[summary_scope_index]
-            if _sc == "T0" and type(_v[2]) is date:
-                _fep_t0_counts[_v[2]] = _fep_t0_counts.get(_v[2], 0) + 1
-            elif _sc == "EQUAL_DATE" and type(_v[3]) is date and type(_v[4]) is date:
-                _eq_k = (_v[3], _v[4])
-                _fep_eq_counts[_eq_k] = _fep_eq_counts.get(_eq_k, 0) + 1
-        for _t0_d, _cnt in sorted(_fep_t0_counts.items()):
+            cursor.execute(
+                f"SELECT {','.join(_COLUMNS)} FROM {_TABLE} WHERE {where}", dimensions
+            )
+            actual_rows = [tuple(row) for row in cursor.fetchall()]
+            if actual_rows and all(
+                row[cutoff_index] > cutoffs[0] for row in actual_rows
+            ):
+                continue
+            scope_complete = {row[cutoff_index] for row in actual_rows} == {
+                cutoffs[0]
+            } and set(map(_fep_business_key, actual_rows)) == set(
+                map(_fep_business_key, expected_rows)
+            )
+            if dimensions[0] == "T0":
+                expected_count = 13
+                scope_complete = scope_complete and not _validate_fep_baseline_closure(
+                    actual_rows, require_equal_date=False
+                )
+                scope_complete = scope_complete and not any(
+                    row[_COLUMNS.index("not_computed_count")] for row in actual_rows
+                )
+            else:
+                expected_count = 4
+                group_indexes = tuple(
+                    _COLUMNS.index(col)
+                    for col in ("group_code", "metric_code", "condition_code")
+                )
+                scope_complete = scope_complete and {
+                    tuple(row[i] for i in group_indexes) for row in actual_rows
+                } == {
+                    ("MATCH_VS_NO_MATCH", "RAW_CLOSE_RETURN", condition)
+                    for condition in (
+                        "ALL",
+                        "B_FIXED_POSITIVE",
+                        "B_FIXED_NON_POSITIVE",
+                        "B_FIXED_UNKNOWN",
+                    )
+                }
             completeness_ledger.complete_module_write_in_cursor(
                 cursor,
                 module_code="FEP_BASELINE",
-                target_session=_t0_d,
-                scope_key=f"T0:{_t0_d.isoformat()}",
-                row_count=_cnt,
-                expected_row_count=_cnt,
-                due_cutoff_session=_fep_cutoff,
-            )
-        for (_p_start, _p_end), _cnt in sorted(_fep_eq_counts.items()):
-            completeness_ledger.complete_module_write_in_cursor(
-                cursor,
-                module_code="FEP_BASELINE",
-                target_session=_p_end,
-                scope_key=f"EQUAL_DATE:{_p_start.isoformat()}..{_p_end.isoformat()}",
-                row_count=_cnt,
-                expected_row_count=_cnt,
-                due_cutoff_session=_fep_cutoff,
+                target_session=ledger_day,
+                scope_key=scope_key,
+                row_count=len(actual_rows),
+                expected_row_count=expected_count,
+                completeness_status="COMPLETE" if scope_complete else "INCOMPLETE",
+                due_cutoff_session=cutoffs[0] if scope_complete else None,
+                invalidated_reason=None
+                if scope_complete
+                else "FEP_SCOPE_CLOSURE_UNVERIFIED",
             )
     return {
         "inserted_row_count": inserted,
@@ -1644,7 +1741,37 @@ def read_fep_baseline(
                 ORDER BY lane,target_session,condition_code,group_code,metric_code""",
             tuple(t0_params),
         )
-        t0_rows = list(cursor.fetchall())
+        from stock_a.storage.postgres.completeness_ledger import (
+            read_module_session_completeness_in_cursor,
+        )
+
+        stored_t0 = list(cursor.fetchall())
+        ledger = read_module_session_completeness_in_cursor(
+            cursor,
+            module_code="FEP_BASELINE",
+            cutoff=effective_end,
+        )
+        t0_rows = []
+        for row in stored_t0:
+            day = row[index["target_session"]]
+            stored_cutoff = row[index["research_cutoff"]]
+            key = fep_ledger_key(
+                "T0", day, None, None, rule_id, row[index["lane"]], horizon
+            )
+            state = ledger.get(key)
+            day_pos = cal_idx_map.get(day)
+            due = (
+                day_pos is not None
+                and day_pos + horizon < len(cal_sessions)
+                and cal_sessions[day_pos + horizon] <= research_cutoff
+            )
+            if state is not None and state["completeness_status"] != "COMPLETE":
+                integrity_reasons.append("FEP_LEDGER_SCOPE_UNAVAILABLE")
+                continue
+            if stored_cutoff > research_cutoff and due:
+                integrity_reasons.append("FEP_AS_OF_CAPTURE_SCOPE_UNAVAILABLE")
+                continue
+            t0_rows.append(row)
 
         # 在同一只读事务中核验期望 T0 日期集合（来自现役 source_rule_evaluations），
         # 绝不静默丢弃整日缺失的 T0 或坏日。
@@ -1777,6 +1904,20 @@ def read_fep_baseline(
                 row
                 for row in cursor.fetchall()
                 if tuple(row[index[name]] for name in context_columns) in t0_contexts
+                and row[index["research_cutoff"]] <= research_cutoff
+                and ledger.get(
+                    fep_ledger_key(
+                        "EQUAL_DATE",
+                        None,
+                        p_start,
+                        p_end,
+                        rule_id,
+                        row[index["lane"]],
+                        horizon,
+                    ),
+                    {},
+                ).get("completeness_status", "COMPLETE")
+                == "COMPLETE"
             ]
 
     # 早 as-of 投影：不泄露官方到期日晚于 research_cutoff 的晚期限统计，
@@ -2032,118 +2173,81 @@ def inspect_fep_baseline_scope_completeness(
             "existing_row_count": 0,
             "expected_min_row_count": 0,
         }
-    from .data_jobs import (
-        _FEP_SCOPE_MEM_CACHE,
-        _FEP_SCOPE_MEM_CACHE_LOCK,
-        _WATERMARK_REQUEST_CACHE,
-        _read_watermarks_mem_cache_key,
-    )
-
-    req_cache = _WATERMARK_REQUEST_CACHE.get()
-    fep_cache_key = (
-        "fep_baseline_scope_lw" if lightweight else "fep_baseline_scope",
-        research_cutoff,
-        selected_sessions,
-        rule_ids,
-        horizons,
-        lanes,
-    )
-    if req_cache is not None and fep_cache_key in req_cache:
-        return dict(req_cache[fep_cache_key])
-
-    import copy as _fep_copy
-
-    with _FEP_SCOPE_MEM_CACHE_LOCK:
-        with _transaction(config, write=False, statement_timeout_ms=30000) as (
-            _,
-            fp_cursor,
-            _,
-        ):
-            # TASK-07：优先按真实 T0 与 EQUAL_DATE 区间业务键消费 module_session_completeness 台账；
-            # 台账存在 STALE / INCOMPLETE 时立即返回不可用（绝不回退读旧物理表）。
-            from stock_a.storage.postgres import completeness_ledger as _fep_ledger
-
-            fep_ledger_map = _fep_ledger.read_module_session_completeness_in_cursor(
-                fp_cursor,
-                module_code="FEP_BASELINE",
-                sessions=selected_sessions,
-            )
-            if fep_ledger_map:
-                eq_scope_key = f"EQUAL_DATE:{selected_sessions[0].isoformat()}..{selected_sessions[-1].isoformat()}"
-                eq_rec = fep_ledger_map.get((eq_scope_key, selected_sessions[-1]))
-                t0_recs = [
-                    fep_ledger_map.get((f"T0:{d.isoformat()}", d))
-                    for d in selected_sessions
-                ]
-                stale_t0s = [
-                    d.isoformat()
-                    for d, r in zip(selected_sessions, t0_recs)
-                    if r is not None
-                    and r.get("completeness_status") in {"STALE", "INCOMPLETE"}
-                ]
-                eq_invalid = eq_rec is not None and eq_rec.get(
-                    "completeness_status"
-                ) in {
-                    "STALE",
-                    "INCOMPLETE",
-                }
-                if stale_t0s or eq_invalid:
-                    return {
-                        "is_complete": False,
-                        "status": "STALE_LEDGER_INVALIDATED",
-                        "reason_codes": ["FEP_LEDGER_STALE_OR_INCOMPLETE"],
-                        "missing_upstream_contexts": [],
-                        "incomplete_upstream_forward": [],
-                        "missing_t0_scopes": [],
-                        "invalid_t0_scopes": [],
-                        "stale_t0_scopes": stale_t0s,
-                        "missing_equal_date_scopes": [eq_scope_key]
-                        if eq_invalid
-                        else [],
-                        "existing_row_count": 0,
-                        "expected_min_row_count": 0,
-                    }
-                if (
-                    lightweight
-                    and eq_rec is not None
-                    and eq_rec.get("completeness_status") == "COMPLETE"
-                    and type(eq_rec.get("due_cutoff_session")) is date
-                    and eq_rec["due_cutoff_session"] >= research_cutoff
-                    and all(
-                        r is not None
-                        and r.get("completeness_status") == "COMPLETE"
-                        and type(r.get("due_cutoff_session")) is date
-                        and r["due_cutoff_session"] >= research_cutoff
-                        for r in t0_recs
-                    )
-                ):
-                    total_rows = int(eq_rec.get("row_count") or 0) + sum(
-                        int(r.get("row_count") or 0) for r in t0_recs if r is not None
-                    )
-                    return {
-                        "is_complete": True,
-                        "status": "COMPLETE_FROM_LEDGER",
-                        "reason_codes": [],
-                        "missing_upstream_contexts": [],
-                        "incomplete_upstream_forward": [],
-                        "missing_t0_scopes": [],
-                        "invalid_t0_scopes": [],
-                        "stale_t0_scopes": [],
-                        "missing_equal_date_scopes": [],
-                        "existing_row_count": total_rows,
-                        "expected_min_row_count": total_rows,
-                    }
-            mem_fp = _read_watermarks_mem_cache_key(fp_cursor, research_cutoff, None)
-        mem_cache_key = (mem_fp, fep_cache_key)
-        cached_mem = _FEP_SCOPE_MEM_CACHE.get(mem_cache_key)
-        if cached_mem is not None:
-            copied_mem = _fep_copy.deepcopy(cached_mem)
-            if req_cache is not None:
-                req_cache[fep_cache_key] = _fep_copy.deepcopy(copied_mem)
-            return copied_mem
-
     if lightweight:
-        result_payload = _inspect_fep_baseline_scope_lightweight(
+        from stock_a.storage.postgres import completeness_ledger
+
+        start, end = selected_sessions[0], selected_sessions[-1]
+        t0_keys = {
+            fep_ledger_key("T0", day, None, None, rule, lane, h)
+            for day in selected_sessions
+            for rule in rule_ids
+            for lane in lanes
+            for h in horizons
+        }
+        equal_keys = {
+            fep_ledger_key("EQUAL_DATE", None, start, end, rule, lane, h)
+            for rule in rule_ids
+            for lane in lanes
+            for h in horizons
+        }
+        requested = t0_keys | equal_keys
+        recorded = completeness_ledger.read_module_session_completeness(
+            config,
+            module_code="FEP_BASELINE",
+            sessions=selected_sessions,
+        )
+        if requested <= recorded.keys() and all(
+            recorded[key]["completeness_status"] == "COMPLETE"
+            and recorded[key]["due_cutoff_session"] == research_cutoff
+            for key in requested
+        ):
+            row_count = sum(recorded[key]["row_count"] for key in requested)
+            return {
+                "is_complete": True,
+                "status": "COMPLETE_FROM_LEDGER",
+                "reason_codes": [],
+                "missing_upstream_contexts": [],
+                "incomplete_upstream_forward": [],
+                "missing_t0_scopes": [],
+                "invalid_t0_scopes": [],
+                "stale_t0_scopes": [],
+                "missing_equal_date_scopes": [],
+                "existing_row_count": row_count,
+                "expected_min_row_count": len(t0_keys) * 13 + len(equal_keys) * 4,
+            }
+        invalid = {
+            key
+            for key in requested & recorded.keys()
+            if recorded[key]["completeness_status"] != "COMPLETE"
+            or recorded[key]["due_cutoff_session"] != research_cutoff
+        }
+        if invalid:
+            return {
+                "is_complete": False,
+                "status": "PARTIAL",
+                "reason_codes": ["FEP_LEDGER_SCOPE_OR_CUTOFF_INCOMPLETE"],
+                "missing_upstream_contexts": [],
+                "incomplete_upstream_forward": [],
+                "missing_t0_scopes": [],
+                "invalid_t0_scopes": [],
+                "stale_t0_scopes": [
+                    {"target_session": day.isoformat(), "reason": key}
+                    for key, day in sorted(invalid & t0_keys)
+                ],
+                "missing_equal_date_scopes": [
+                    {
+                        "period_start": start.isoformat(),
+                        "period_end": end.isoformat(),
+                        "reason": key,
+                    }
+                    for key, _ in sorted(invalid & equal_keys)
+                ],
+                "existing_row_count": sum(
+                    recorded[key]["row_count"] for key in requested & recorded.keys()
+                ),
+                "expected_min_row_count": len(t0_keys) * 13 + len(equal_keys) * 4,
+            }
+        return _inspect_fep_baseline_scope_lightweight(
             config,
             research_cutoff=research_cutoff,
             selected_sessions=selected_sessions,
@@ -2151,13 +2255,6 @@ def inspect_fep_baseline_scope_completeness(
             horizons=horizons,
             lanes=lanes,
         )
-        with _FEP_SCOPE_MEM_CACHE_LOCK:
-            if len(_FEP_SCOPE_MEM_CACHE) >= 8:
-                _FEP_SCOPE_MEM_CACHE.clear()
-            _FEP_SCOPE_MEM_CACHE[mem_cache_key] = _fep_copy.deepcopy(result_payload)
-        if req_cache is not None:
-            req_cache[fep_cache_key] = _fep_copy.deepcopy(result_payload)
-        return result_payload
 
     _, _, _, cal_sessions = _load_calendar(research_cutoff)
     cal_idx_map = {s: idx for idx, s in enumerate(cal_sessions)}
@@ -2439,12 +2536,6 @@ def inspect_fep_baseline_scope_completeness(
         "existing_row_count": len(t0_rows) + len(equal_rows),
         "expected_min_row_count": expected_min_row_count,
     }
-    with _FEP_SCOPE_MEM_CACHE_LOCK:
-        if len(_FEP_SCOPE_MEM_CACHE) >= 8:
-            _FEP_SCOPE_MEM_CACHE.clear()
-        _FEP_SCOPE_MEM_CACHE[mem_cache_key] = _fep_copy.deepcopy(result_payload)
-    if req_cache is not None:
-        req_cache[fep_cache_key] = _fep_copy.deepcopy(result_payload)
     return result_payload
 
 

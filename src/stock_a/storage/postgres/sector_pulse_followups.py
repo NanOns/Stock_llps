@@ -781,6 +781,7 @@ def persist_source_sector_pulse_followups(
     outcomes: Sequence[Mapping[str, Any]],
     horizon_targets: Mapping[int, date | None],
     calendar_identity: Mapping[str, str],
+    official_sessions: Sequence[date],
 ) -> dict[str, Any]:
     """以一个SERIALIZABLE事务原子写入全部行业、概念与期限结果。"""
     rows = _prepare_rows(
@@ -854,57 +855,54 @@ def persist_source_sector_pulse_followups(
         )
         from stock_a.storage.postgres import completeness_ledger
 
-        _sf_t0 = context.get("t0_session") if isinstance(context, Mapping) else None
-        _sf_cutoff = (
-            context.get("research_cutoff") if isinstance(context, Mapping) else None
+        t0 = context["t0_session"]
+        cutoff = context["research_cutoff"]
+        calendar = tuple(official_sessions)
+        t0_index = calendar.index(t0)
+        expected_targets = {
+            h: calendar[t0_index + h] if t0_index + h < len(calendar) else None
+            for h in _HORIZONS
+        }
+        if dict(horizon_targets) != expected_targets:
+            raise SectorPulseFollowupPgError(
+                "PULSE_FOLLOWUP_CALENDAR_ENDPOINT_MISMATCH", "后继端点与官方会话不一致"
+            )
+        expected_pulses = {p["id"] for p in context["pulse_rows"]}
+        verified_by_horizon: dict[int, set[int]] = {}
+        for row in rows:
+            if row[3] == expected_targets[row[2]]:
+                verified_by_horizon.setdefault(row[2], set()).add(row[0])
+        completed_horizons = [
+            h for h, keys in verified_by_horizon.items() if keys == expected_pulses
+        ]
+        due_cutoff, has_holes, _ = (
+            completeness_ledger.compute_verified_due_cutoff_for_horizons(
+                t0_session=t0,
+                research_cutoff=cutoff,
+                official_sessions=calendar,
+                applicable_horizons=_HORIZONS,
+                completed_horizons=completed_horizons,
+            )
         )
-        if type(_sf_t0) is date:
-            cursor.execute(
-                """SELECT DISTINCT f.horizon_sessions
-                   FROM stock.source_sector_pulse_followup_facts f
-                   JOIN stock.source_sector_cross_period_pulse_facts p ON p.id = f.pulse_fact_id
-                   WHERE p.target_session = %s
-                     AND f.outcome_status <> 'NOT_DUE'""",
-                (_sf_t0,),
-            )
-            _sf_done_h = [int(r[0]) for r in cursor.fetchall() if r[0] is not None]
-            _sf_cal = (
-                calendar_identity.get("sessions", ())
-                if isinstance(calendar_identity, Mapping)
-                else ()
-            )
-            _sf_eff_cutoff = _sf_cutoff if type(_sf_cutoff) is date else _sf_t0
-            _sf_due, _sf_holes, _ = (
-                completeness_ledger.compute_verified_due_cutoff_for_horizons(
-                    t0_session=_sf_t0,
-                    research_cutoff=_sf_eff_cutoff,
-                    official_sessions=_sf_cal,
-                    applicable_horizons=_HORIZONS,
-                    completed_horizons=_sf_done_h,
-                )
-                if _sf_cal
-                else (None, False, False)
-            )
-            _sf_status = (
-                "NOT_DUE"
-                if (_sf_due is None and not _sf_holes and not _sf_done_h)
-                else ("COMPLETE" if not _sf_holes else "INCOMPLETE")
-            )
-            completeness_ledger.complete_module_write_in_cursor(
-                cursor,
-                module_code="SECTOR_FOLLOWUP",
-                target_session=_sf_t0,
-                row_count=len(rows),
-                expected_row_count=len(rows),
-                completeness_status=_sf_status,
-                verified_tables=(
-                    "stock.source_sector_pulse_cohort_group_facts",
-                    "stock.source_sector_pulse_cohort_reason_facts",
-                    "stock.source_sector_pulse_followup_facts",
-                ),
-                due_cutoff_session=_sf_due,
-                has_due_holes=_sf_holes,
-            )
+        completeness_ledger.complete_module_write_in_cursor(
+            cursor,
+            module_code="SECTOR_FOLLOWUP",
+            target_session=t0,
+            row_count=len(rows),
+            expected_row_count=len(expected_pulses)
+            * sum(
+                day is not None and day <= cutoff for day in expected_targets.values()
+            ),
+            completeness_status="INCOMPLETE"
+            if has_holes
+            else "NOT_DUE"
+            if due_cutoff is None
+            else "COMPLETE",
+            calendar_revision=calendar_revision,
+            due_cutoff_session=due_cutoff,
+            verified_research_cutoff=cutoff,
+            has_due_holes=has_holes,
+        )
     base_same = not rows or (bool(already) and all(already))
     same = base_same and cohort_persistence["same_input_retry"]
     any_inserted = (
@@ -1087,6 +1085,58 @@ def read_source_sector_pulse_followups(
         cursor,
         _identity,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        due_days = sorted(
+            d
+            for d in horizon_targets.values()
+            if type(d) is date and d <= research_cutoff
+        )
+        sf_state = get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="SECTOR_FOLLOWUP",
+            target_session=t0_session,
+            legacy_readback=True,
+        )
+        sf_rec = sf_state["record"]
+        if due_days and sf_rec is not None:
+            due_c = sf_rec.get("due_cutoff_session")
+            input_c = sf_rec.get("verified_research_cutoff")
+            if (
+                sf_state["blocked"]
+                or sf_rec.get("calendar_revision") != calendar_revision
+                or type(due_c) is not date
+                or type(input_c) is not date
+                or not (max(due_days) <= due_c <= input_c <= research_cutoff)
+            ):
+                st_out = (
+                    "INCOMPLETE"
+                    if sf_state["status"] in {"COMPLETE", "NOT_DUE"}
+                    else sf_state["status"]
+                )
+                return {
+                    "status": st_out,
+                    "by_kind": {
+                        kind: {
+                            "status": st_out,
+                            "reason_codes": [
+                                "SECTOR_FOLLOWUP_LEDGER_SCOPE_UNAVAILABLE"
+                            ],
+                            "facts": {},
+                            "comparison": {
+                                "status": st_out,
+                                "reason_codes": [
+                                    "SECTOR_FOLLOWUP_LEDGER_SCOPE_UNAVAILABLE"
+                                ],
+                                "horizons": [],
+                            },
+                        }
+                        for kind in _KINDS
+                    },
+                    "database_write_attempted": False,
+                }
         cursor.execute(
             f"""SELECT f.{", f.".join(_COLUMNS)}, p.pulse_state, p.pulse_reason_codes,
        p.source_time_quality, p.source_clock_role, p.source_available_at,

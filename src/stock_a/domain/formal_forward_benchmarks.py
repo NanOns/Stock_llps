@@ -345,6 +345,7 @@ INCOMPLETE_FORWARD_OUTPUT_REASONS: frozenset[str] = frozenset(
         "T0_QFQ2_CLOSE_MISSING_OR_UNVERIFIED",
         "FROZEN_M5_MEMBER_T0_PRICE_MISSING",
         "CLEAN_CONTROL_CONVERSION_STATE_UNKNOWN",
+        "BENCHMARK_INPUT_RESTATED",
     }
 )
 
@@ -475,7 +476,7 @@ def is_forward_output_complete(
     reasons = {str(reason) for reason in (reason_codes or ())}
     if quality_str in {"OBSERVED", "MARKED_ESTIMATE", "PARTIAL_UNVALUED"}:
         return not (reasons & INCOMPLETE_FORWARD_OUTPUT_REASONS)
-    if quality_str != "UNKNOWN":
+    if quality_str != "UNKNOWN" or "BENCHMARK_INPUT_RESTATED" in reasons:
         return False
     return is_permanent_unknown_forward_reasons(
         tuple(reasons), benchmark_kind=benchmark_kind

@@ -334,6 +334,24 @@ def read_market_indices_and_style_summary(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        state = get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="MARKET_INDICES_ENV",
+            target_session=target_session,
+            legacy_readback=True,
+        )
+        if state["blocked"]:
+            return {
+                "status": state["status"],
+                "target_session": target_session.isoformat(),
+                "reason": "MARKET_INDICES_ENV_SCOPE_UNAVAILABLE",
+                "indices": [],
+                "style_spreads": [],
+            }
         cursor.execute(
             """SELECT source_symbol, official_code, index_capture_id,
                       index_role_at_run, close_points,
@@ -432,6 +450,24 @@ def read_market_environment_display(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        state = get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="MARKET_INDICES_ENV",
+            target_session=target_session,
+            legacy_readback=True,
+        )
+        if state["blocked"]:
+            return {
+                "status": state["status"],
+                "target_session": target_session.isoformat(),
+                "reason": "MARKET_INDICES_ENV_SCOPE_UNAVAILABLE",
+                "indices": [],
+                "style_spreads": [],
+            }
         cursor.execute(
             """SELECT stock_capture_id, index_capture_id, primary_index_symbol,
                       index_config_version, calendar_id, calendar_revision, rule_version,
@@ -488,6 +524,45 @@ def _opt_dec(value: Any, scale: int) -> Decimal | None:
     if not dec.is_finite():
         return None
     return dec.quantize(Decimal(10) ** (-scale))
+
+
+def verify_market_index_source_in_cursor(
+    cursor: Any,
+    *,
+    sessions: Sequence[date],
+    enabled_symbols: Sequence[str],
+    cutoff: date | None = None,
+) -> dict[date, dict[str, Any]]:
+    """逐日核对启用官方指数与真实点位、BaoStock捕获和截止。"""
+    cursor.execute(
+        """SELECT i.session_date,i.source_symbol,c.capture_id,c.range_end_session
+           FROM stock.source_market_index_daily i
+           JOIN stock.source_captures c ON c.capture_id=i.source_capture_id
+           WHERE i.session_date=ANY(%s::date[]) AND i.source_symbol=ANY(%s::text[])
+             AND i.bar_status='TARGET_PRESENT' AND i.price_quality='OBSERVED'
+             AND i.close_points>0 AND i.price_coordinate='RAW_UNADJUSTED' AND i.price_unit='INDEX_POINT'
+             AND c.provider='BAOSTOCK' AND c.capture_uuid IS NOT NULL AND c.validated_at IS NOT NULL
+             AND i.session_date BETWEEN c.range_start_session AND c.range_end_session
+             AND (%s::date IS NULL OR c.range_end_session<=%s::date)""",
+        (list(sessions), list(enabled_symbols), cutoff, cutoff),
+    )
+    evidence: dict[date, list[tuple[str, int, date]]] = {}
+    for day, symbol, capture, through in cursor.fetchall():
+        evidence.setdefault(day, []).append((symbol, capture, through))
+    result = {}
+    expected = set(enabled_symbols)
+    for day in sessions:
+        rows = evidence.get(day, ())
+        actual = {row[0] for row in rows}
+        captures = {row[1] for row in rows}
+        result[day] = {
+            "complete": bool(expected) and actual == expected,
+            "actual": len(actual),
+            "expected": len(expected),
+            "scope_capture_id": next(iter(captures)) if len(captures) == 1 else None,
+            "input_through_session": max((row[2] for row in rows), default=None),
+        }
+    return result
 
 
 def persist_market_index_daily_bars(
@@ -553,6 +628,7 @@ def persist_market_index_daily_bars(
     ):
         inserted = 0
         unchanged = 0
+        changed_sessions = set()
         for item in normalized:
             vals = (
                 item["official_code"],
@@ -583,6 +659,8 @@ def persist_market_index_daily_bars(
             if existing is not None and tuple(existing) == (source_capture_id, *vals):
                 unchanged += 1
                 continue
+            if existing is None or tuple(existing[1:]) != vals:
+                changed_sessions.add(item["session_date"])
             cursor.execute(
                 """INSERT INTO stock.source_market_index_daily (
                        source_capture_id, source_symbol, official_code, session_date,
@@ -641,6 +719,21 @@ def persist_market_index_daily_bars(
                 if type(item["session_date"]) is date
             }
         )
+        if changed_sessions:
+            # 环境展示前态递推依赖此前指数趋势轴。先失效已经持久化的实际连续后继。
+            cursor.execute(
+                """SELECT target_session FROM stock.source_market_environment_day_facts
+                   WHERE target_session>=%s ORDER BY target_session""",
+                (min(changed_sessions),),
+            )
+            affected = [row[0] for row in cursor.fetchall()]
+            completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                cursor,
+                module_code="MARKET_INDICES_ENV",
+                target_sessions=affected,
+                scope_key="DEFAULT",
+                invalidated_reason="MARKET_INDEX_INPUT_RESTATED",
+            )
         if touched_sessions:
             from stock_a.contracts.loader import (
                 load_market_reference_indices_contract,
@@ -654,33 +747,26 @@ def persist_market_index_daily_bars(
                 for item in idx_contract.get("indices", ())
                 if item.get("enabled") and item.get("source_symbol")
             )
-            cursor.execute(
-                """SELECT session_date,
-                          count(DISTINCT source_symbol) FILTER (
-                              WHERE bar_status = 'TARGET_PRESENT'
-                                AND price_quality = 'OBSERVED'
-                                AND source_symbol = ANY(%s::text[])
-                          )
-                   FROM stock.source_market_index_daily
-                   WHERE session_date = ANY(%s::date[])
-                   GROUP BY session_date""",
-                (official_codes, touched_sessions),
-            )
-            obs_by_day = {r[0]: int(r[1] or 0) for r in cursor.fetchall()}
-            expected_idx_cnt = len(official_codes)
-            for s_day in touched_sessions:
-                actual_cnt = obs_by_day.get(s_day, 0)
-                idx_ok = actual_cnt >= expected_idx_cnt and expected_idx_cnt > 0
+            for day, record in verify_market_index_source_in_cursor(
+                cursor,
+                sessions=touched_sessions,
+                enabled_symbols=official_codes,
+            ).items():
+                complete = record["complete"]
                 completeness_ledger.upsert_source_session_completeness_in_cursor(
                     cursor,
                     source_domain="BAOSTOCK_MARKET_INDICES",
-                    session_date=s_day,
-                    completeness_status="COMPLETE" if idx_ok else "INCOMPLETE",
-                    expected_entity_count=expected_idx_cnt,
-                    actual_entity_count=actual_cnt,
-                    invalidated_reason=(
-                        None if idx_ok else "MARKET_INDICES_INCOMPLETE"
-                    ),
+                    session_date=day,
+                    completeness_status="COMPLETE" if complete else "INCOMPLETE",
+                    expected_entity_count=record["expected"],
+                    actual_entity_count=record["actual"],
+                    invalidated_reason=None
+                    if complete
+                    else "MARKET_INDICES_INCOMPLETE",
+                    scope_capture_id=record["scope_capture_id"],
+                    input_through_session=record["input_through_session"]
+                    if complete
+                    else None,
                 )
     return {
         "status": "NO_CHANGE" if inserted == 0 else "PERSISTED",
@@ -856,7 +942,19 @@ def persist_market_indices_and_environment_for_session(
 
         # E02：读取紧邻前一官方交易日已存环境状态作为 initial_state，保障跨日两日确认/UNKNOWN保留语义
         if target_idx > 0:
+            from stock_a.storage.postgres.completeness_ledger import (
+                get_module_session_read_state_in_cursor,
+            )
+
             prev_session = calendar_sessions[target_idx - 1]
+            prior_state = get_module_session_read_state_in_cursor(
+                cursor,
+                module_code="MARKET_INDICES_ENV",
+                target_session=prev_session,
+                legacy_readback=True,
+            )
+            if prior_state["recorded"] and prior_state["blocked"]:
+                raise ValueError("上一官方会话的市场环境前态已失效")
             cursor.execute(
                 """SELECT displayed_label, pending_label, pending_count,
                           rule_version, primary_index_symbol
@@ -1019,19 +1117,33 @@ def persist_market_indices_and_environment_for_session(
             initial_state=prior_env_state,
             cursor=write_cursor,
         )
-        _env_tables = ["stock.source_market_environment_day_facts"]
-        if index_capture_id is not None:
-            _env_tables.append("stock.source_market_index_day_facts")
+        write_cursor.execute(
+            """SELECT source_symbol FROM stock.source_market_index_day_facts WHERE target_session=%s""",
+            (target_session,),
+        )
+        actual_indexes = {row[0] for row in write_cursor.fetchall()}
+        write_cursor.execute(
+            """SELECT calendar_revision,index_config_version FROM stock.source_market_environment_day_facts
+               WHERE target_session=%s""",
+            (target_session,),
+        )
+        env_scope = write_cursor.fetchall()
+        complete = (
+            index_capture_id is not None
+            and actual_indexes == set(enabled_symbols)
+            and env_scope == [(calendar_revision, config_version)]
+        )
         completeness_ledger.complete_module_write_in_cursor(
             write_cursor,
             module_code="MARKET_INDICES_ENV",
             target_session=target_session,
-            row_count=int(idx_report.get("inserted_count", 0))
-            + int(idx_report.get("unchanged_count", 0))
-            + int(env_report.get("inserted_count", 0))
-            + int(env_report.get("unchanged_count", 0)),
-            verified_tables=tuple(_env_tables),
+            row_count=len(actual_indexes) + len(env_scope),
+            expected_row_count=len(enabled_symbols) + 1,
+            completeness_status="COMPLETE" if complete else "INCOMPLETE",
             calendar_revision=calendar_revision,
+            invalidated_reason=None
+            if complete
+            else "MARKET_INDEX_OR_ENV_KEYS_UNVERIFIED",
         )
     return {
         "status": "PERSISTED"

@@ -132,9 +132,6 @@ def run_ex_dividend_rebase_in_source_stage(
             for s in (rebase_tx_summary.get("rounding_compatible_symbols") or ())
             if s
         }
-        rounding_events = (
-            rebase_tx_summary.get("rounding_compatible_events_by_symbol") or {}
-        )
         non_pure_syms = tuple(rebase_tx_summary.get("non_proportional_symbols") or ())
         actual_changed_by_sym = (
             rebase_tx_summary.get("actual_changed_dates_by_symbol") or {}
@@ -145,35 +142,16 @@ def run_ex_dividend_rebase_in_source_stage(
         # 半 ULP 稳定政策尚未获用户明确批准前，严禁将 ROUNDING_COMPATIBLE_PROPORTIONAL 直接并入
         # 比例收敛；仅 STRICT_PROPORTIONAL（pure_events）走除权定向收敛，ROUNDING_COMPATIBLE_PROPORTIONAL
         # 与 NON_PROPORTIONAL_OR_UNPROVEN 均保留在保守失效集合中，绝不以舍入相容名义放行旧绝对价格或未证结果。
-        allow_half_ulp_policy = bool(
-            isinstance(plan, Mapping)
-            and plan.get("_allow_half_ulp_rounding_policy") is True
+        true_non_prop_syms = tuple(
+            sorted(
+                {
+                    str(s).strip().upper()
+                    for s in (*non_pure_syms, *rounding_syms)
+                    if str(s).strip()
+                }
+            )
         )
-        if allow_half_ulp_policy:
-            true_non_prop_syms = tuple(
-                sorted(
-                    {
-                        str(s).strip().upper()
-                        for s in non_pure_syms
-                        if str(s).strip().upper() not in rounding_syms
-                    }
-                )
-            )
-            convergent_sources: tuple[Mapping[str, Any], ...] = (
-                pure_events,
-                rounding_events,
-            )
-        else:
-            true_non_prop_syms = tuple(
-                sorted(
-                    {
-                        str(s).strip().upper()
-                        for s in (*non_pure_syms, *rounding_syms)
-                        if str(s).strip()
-                    }
-                )
-            )
-            convergent_sources = (pure_events,)
+        convergent_sources = (pure_events,)
 
         convergent_pure_events: dict[str, tuple[date, ...]] = {}
         for src_map in convergent_sources:
@@ -289,7 +267,7 @@ def run_ex_dividend_rebase_in_source_stage(
         from stock_a.storage.postgres import completeness_ledger
 
         verify_res = completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
-            config, target_sessions=sessions
+            config, target_sessions=sessions, job_id=job_id
         )
         ex_div_backfill["post_verify_exdiv_status"] = verify_res
         if verify_res.get("rebase_required_sessions"):
@@ -320,7 +298,7 @@ def run_ex_dividend_rebase_in_source_stage(
         from stock_a.storage.postgres import completeness_ledger
 
         verify_res = completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
-            config, target_sessions=sessions
+            config, target_sessions=sessions, job_id=job_id
         )
         ex_div_backfill["post_verify_exdiv_status"] = verify_res
         failed_map = ex_div_backfill.get("failed_symbols") or {}
@@ -362,7 +340,7 @@ def run_ex_dividend_rebase_in_source_stage(
     from stock_a.storage.postgres import completeness_ledger
 
     verify_res = completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
-        config, target_sessions=sessions
+        config, target_sessions=sessions, job_id=job_id
     )
     ex_div_backfill["post_verify_exdiv_status"] = verify_res
     if verify_res.get("rebase_required_sessions"):
@@ -861,13 +839,25 @@ def find_raw_price_limit_gap_sessions(
             raw_rec = raw_ledger.get(d)
             pl_rec = pl_ledger.get(("DEFAULT", d))
             st_rec = st_ledger.get(("DEFAULT", d))
-            if raw_rec is not None and raw_rec.get("completeness_status") != "COMPLETE":
+            if (
+                raw_rec is not None
+                and raw_rec["expected_entity_count"] is not None
+                and (
+                    raw_rec["completeness_status"] != "COMPLETE"
+                    or raw_rec["input_through_session"] is None
+                    or raw_rec["input_through_session"] > eff_cutoff
+                )
+            ):
                 pl_gap_days.add(d_iso)
                 streak_gap_days.add(d_iso)
                 continue
             pl_resolved = False
             st_resolved = False
-            if raw_rec is not None and raw_rec.get("completeness_status") == "COMPLETE":
+            if (
+                raw_rec is not None
+                and raw_rec["completeness_status"] == "COMPLETE"
+                and raw_rec["input_through_session"] is not None
+            ):
                 if pl_rec is not None:
                     pl_resolved = True
                     if pl_rec.get("completeness_status") != "COMPLETE":

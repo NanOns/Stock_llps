@@ -589,13 +589,19 @@ def persist_source_t0_early_observation_facts(
     config: Mapping[str, Any],
     *,
     rows: Sequence[Mapping[str, Any]],
+    target_session: date,
+    source_capture_id: int,
+    expected_enrollment_ids: Sequence[int],
+    snapshot_ids: Mapping[str, int],
+    calendar_revision: str,
     allow_restatement: bool = False,
 ) -> dict[str, Any]:
     """单事务幂等保存并逐键独立核对全部T0板内观察行；默认保护T0冻结证据不可覆盖。"""
-    if not rows:
-        raise T0EarlyObservationPgError(
-            "T0_EARLY_ROWS_EMPTY", "没有可保存的T0板内观察事实"
-        )
+    expected_ids = set(expected_enrollment_ids)
+    if len(expected_ids) != len(expected_enrollment_ids) or set(snapshot_ids) != set(
+        _SNAPSHOT_ROLES
+    ):
+        raise ValueError("T0板内范围必须绑定独立登记键和双侧快照")
     normalized = []
     identity_keys = set()
     for row in rows:
@@ -619,7 +625,7 @@ def persist_source_t0_early_observation_facts(
         if (
             type(row["enrollment_id"]) is not int
             or row["enrollment_id"] <= 0
-            or type(row["target_session"]) is not date
+            or row["target_session"] != target_session
             or not isinstance(row["source_symbol"], str)
             or _SYMBOL.fullmatch(row["source_symbol"]) is None
             or row["hypothesis_version"] != "EARLY_BOARD_RELATIVE_T0_R1"
@@ -677,8 +683,10 @@ ORDER BY o.enrollment_id,o.hypothesis_version COLLATE "C",o.board_context_key CO
         cursor,
         _,
     ):
-        cursor.executemany(insert_sql, normalized)
-        inserted = int(cursor.rowcount)
+        inserted = 0
+        if normalized:
+            cursor.executemany(insert_sql, normalized)
+            inserted = int(cursor.rowcount)
         cursor.execute(readback_sql, key_params)
         readback = list(cursor.fetchall())
         restated = 0
@@ -723,39 +731,48 @@ ORDER BY o.enrollment_id,o.hypothesis_version COLLATE "C",o.board_context_key CO
                     "T0_EARLY_READBACK_MISMATCH",
                     "T0板内观察事实纠错后同事务读回与期望内容不一致；事务已回滚",
                 )
-            from stock_a.storage.postgres import completeness_ledger
+        from stock_a.storage.postgres import completeness_ledger
 
-            _t0_early_days = sorted(
-                {
-                    r.get("target_session")
-                    for r in rows
-                    if isinstance(r, Mapping) and type(r.get("target_session")) is date
-                }
-            )
-            for _t0_d in _t0_early_days:
-                cursor.execute(
-                    """SELECT EXISTS (
-                           SELECT 1 FROM stock.source_rule_evaluations
-                           WHERE target_session=%s
-                       )""",
-                    (_t0_d,),
-                )
-                has_rule_eval = bool(cursor.fetchone()[0])
-                ctx_tbls = ["stock.source_t0_early_observation_facts"]
-                if has_rule_eval:
-                    ctx_tbls.append("stock.source_rule_evaluations")
-                _day_cnt = sum(
-                    1
-                    for r in rows
-                    if isinstance(r, Mapping) and r.get("target_session") == _t0_d
-                )
-                completeness_ledger.complete_module_write_in_cursor(
-                    cursor,
-                    module_code="FOCUS_RESEARCH_CONTEXT",
-                    target_session=_t0_d,
-                    row_count=_day_cnt,
-                    verified_tables=tuple(ctx_tbls),
-                )
+        cursor.execute(
+            """SELECT e.id FROM stock.source_research_enrollments e
+               LEFT JOIN stock.source_d0_launch_day_facts d ON d.id=e.d0_fact_id
+               LEFT JOIN stock.source_rule_evaluations r ON r.id=e.rule_fact_id
+               WHERE COALESCE(d.target_session,r.target_session)=%s
+                 AND COALESCE(d.source_capture_id,r.source_capture_id)=%s
+                 AND COALESCE(d.target_capture_id,r.source_capture_id)=%s
+                 AND (d.id IS NULL OR d.producer_version=%s)""",
+            (
+                target_session,
+                source_capture_id,
+                source_capture_id,
+                _D0_LAUNCH_PRODUCER_VERSION,
+            ),
+        )
+        actual_ids = {row[0] for row in cursor.fetchall()}
+        cursor.execute(
+            """SELECT enrollment_id,hypothesis_version,board_context_key
+               FROM stock.source_t0_early_observation_facts
+               WHERE target_session=%s AND hypothesis_version='EARLY_BOARD_RELATIVE_T0_R1'""",
+            (target_session,),
+        )
+        stored_keys = set(cursor.fetchall())
+        closure = (
+            actual_ids == expected_ids == {key[0] for key in identity_keys}
+            and stored_keys == identity_keys
+        )
+        completeness_ledger.upsert_module_session_completeness_in_cursor(
+            cursor,
+            module_code="FOCUS_RESEARCH_CONTEXT",
+            target_session=target_session,
+            scope_key="EARLY",
+            completeness_status="COMPLETE" if closure else "INCOMPLETE",
+            row_count=len(readback),
+            expected_row_count=len(identity_keys),
+            calendar_revision=calendar_revision,
+            industry_snapshot_id=snapshot_ids["INDUSTRY"],
+            concept_snapshot_id=snapshot_ids["CONCEPT"],
+            invalidated_reason=None if closure else "T0_EARLY_CONTEXT_KEYSET_OPEN",
+        )
 
     return {
         "status": "PERSISTED",
@@ -884,6 +901,11 @@ LEFT JOIN source_sector_cross_period_pulse_facts p ON p.id=o.pulse_fact_id
 LEFT JOIN source_sector_pulse_adjacent_transitions t ON t.id=o.pulse_transition_id
 WHERE o.enrollment_id=ANY(%s)
   AND o.hypothesis_version='EARLY_BOARD_RELATIVE_T0_R1'
+  AND NOT EXISTS (
+      SELECT 1 FROM stock.module_session_completeness m
+      WHERE m.module_code='FOCUS_RESEARCH_CONTEXT' AND m.scope_key='EARLY'
+        AND m.target_session=o.target_session AND m.completeness_status<>'COMPLETE'
+  )
 ORDER BY o.enrollment_id,c.board_kind,c.board_native_id COLLATE "C" """
 
 

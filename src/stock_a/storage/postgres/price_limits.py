@@ -637,7 +637,10 @@ def read_market_pressure_summary(
         from stock_a.storage.postgres import completeness_ledger
 
         _pl_state = completeness_ledger.get_module_session_read_state_in_cursor(
-            cursor, module_code="PRICE_LIMITS", target_session=target_session
+            cursor,
+            module_code="PRICE_LIMITS",
+            target_session=target_session,
+            legacy_readback=True,
         )
         if _pl_state["blocked"]:
             return {
@@ -769,6 +772,25 @@ def read_stock_price_limit_fact(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres.completeness_ledger import (
+            get_module_session_read_state_in_cursor,
+        )
+
+        state = get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="PRICE_LIMITS",
+            target_session=target_session,
+            legacy_readback=True,
+        )
+        if state["blocked"]:
+            return {
+                "status": state["status"],
+                "target_session": target_session.isoformat(),
+                "source_symbol": source_symbol,
+                "source_capture_id": source_capture_id,
+                "price_coordinate": "RAW_UNADJUSTED",
+                "reason": "当日价格制度范围未核验。",
+            }
         cursor.execute(
             """SELECT target_session, source_symbol, market, board, research_eligible,
                       source_capture_id, price_coordinate, calendar_id, calendar_revision,

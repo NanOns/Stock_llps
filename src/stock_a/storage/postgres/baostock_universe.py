@@ -199,6 +199,7 @@ def persist_baostock_stock_basic(
     captured_at: datetime | None = None,
     pit_status: str = "NON_PIT_RETROSPECTIVE",
     source_clock_role: str = "BAOSTOCK_STOCK_BASIC_CAPTURE",
+    expected_symbols: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """单事务幂等写入 stock.source_baostock_stock_basic；同键异内容拒绝回滚。"""
     if type(source_capture_id) is not int or source_capture_id <= 0:
@@ -212,6 +213,48 @@ def persist_baostock_stock_basic(
     )
     if not normalized:
         raise ValueError("BAOSTOCK_STOCK_BASIC_ROWS_EMPTY")
+    validated_symbols = None if expected_symbols is None else set(expected_symbols)
+    if validated_symbols is not None and validated_symbols != {
+        row["source_symbol"] for row in normalized
+    }:
+        raise ValueError("证券基本资料的规范化代码集合与已验证响应不一致")
+
+    def record_catalog_readback(
+        cursor: Any, expected: dict[str, tuple[Any, ...]]
+    ) -> None:
+        from zoneinfo import ZoneInfo
+
+        cursor.execute(
+            """SELECT source_symbol,market,board,code_name,security_type,
+                      listing_status,ipo_date,out_date,field_quality,quality_reason,
+                      source_clock_role,pit_status,captured_at
+               FROM stock.source_baostock_stock_basic WHERE source_capture_id=%s""",
+            (source_capture_id,),
+        )
+        rows_read = cursor.fetchall()
+        actual = {row[0]: tuple(row[1:-1]) for row in rows_read}
+        if actual != expected or any(
+            row[-1] != effective_captured_at for row in rows_read
+        ):
+            raise ValueError("证券基本资料写事务内独立读回不一致")
+        refresh_day = effective_captured_at.astimezone(ZoneInfo("Asia/Shanghai")).date()
+        completeness_ledger.upsert_source_session_completeness_in_cursor(
+            cursor,
+            source_domain="BAOSTOCK_STOCK_BASIC",
+            session_date=refresh_day,
+            completeness_status="INCOMPLETE",
+            expected_entity_count=len(validated_symbols)
+            if validated_symbols is not None
+            else None,
+            actual_entity_count=len(actual),
+            scope_capture_id=source_capture_id
+            if validated_symbols is not None
+            else None,
+            invalidated_reason="STOCK_BASIC_NAMES_AWAITING_READBACK"
+            if validated_symbols is not None
+            else "STOCK_BASIC_RESPONSE_EVIDENCE_MISSING",
+        )
+        refresh_baostock_basic_names_completeness_in_cursor(cursor)
 
     with _transaction(config, write=True, statement_timeout_ms=30000) as (_, cursor, _):
         cursor.execute(
@@ -249,6 +292,7 @@ def persist_baostock_stock_basic(
                         for item in normalized
                     ],
                 )
+                record_catalog_readback(cursor, expected)
                 return {
                     "status": "NO_CHANGE",
                     "source_capture_id": source_capture_id,
@@ -301,53 +345,64 @@ def persist_baostock_stock_basic(
                 for item in normalized
             ],
         )
-        # 同事务按真实刷新业务日记录 BAOSTOCK_STOCK_BASIC（绝不为每个交易日无意义复制）；
-        # 同步核对 source_symbol_display_names 覆盖情况，缺展示名则标 INCOMPLETE。
-        from datetime import timedelta as _td
-
-        _cn_tz = timezone(_td(hours=8))
-        basic_dates = sorted(
-            {
-                item["captured_at"].astimezone(_cn_tz).date()
-                for item in normalized
-                if hasattr(item.get("captured_at"), "astimezone")
-            }
-        )
-        if basic_dates:
-            refresh_day = basic_dates[-1]
-            cursor.execute(
-                """SELECT count(*),
-                          count(*) FILTER (
-                              WHERE EXISTS (
-                                  SELECT 1
-                                  FROM stock.source_symbol_display_names n
-                                  WHERE n.source_symbol = b.source_symbol
-                                    AND length(trim(COALESCE(n.display_name, ''))) > 0
-                              )
-                          )
-                   FROM stock.source_baostock_stock_basic b"""
-            )
-            tot_basic, with_name = cursor.fetchone()
-            tot_basic_i = int(tot_basic or 0)
-            with_name_i = int(with_name or 0)
-            basic_ok = tot_basic_i > 0 and with_name_i == tot_basic_i
-            completeness_ledger.upsert_source_session_completeness_in_cursor(
-                cursor,
-                source_domain="BAOSTOCK_STOCK_BASIC",
-                session_date=refresh_day,
-                completeness_status="COMPLETE" if basic_ok else "INCOMPLETE",
-                expected_entity_count=tot_basic_i if tot_basic_i > 0 else None,
-                actual_entity_count=with_name_i,
-                invalidated_reason=(
-                    None if basic_ok else "STOCK_BASIC_OR_DISPLAY_NAMES_INCOMPLETE"
-                ),
-            )
+        record_catalog_readback(cursor, expected)
 
     return {
         "status": "PERSISTED",
         "source_capture_id": source_capture_id,
         "row_count": len(normalized),
     }
+
+
+def refresh_baostock_basic_names_completeness_in_cursor(cursor: Any) -> None:
+    """仅以实际响应读回绑定验证当前展示名与主资料。"""
+    cursor.execute(
+        """SELECT max(captured_at) AT TIME ZONE 'Asia/Shanghai'
+           FROM stock.source_baostock_stock_basic"""
+    )
+    clock = cursor.fetchone()[0]
+    if clock is None:
+        return
+    day = clock.date()
+    record = completeness_ledger.read_source_session_completeness_in_cursor(
+        cursor,
+        source_domain="BAOSTOCK_STOCK_BASIC",
+        sessions=(day,),
+    ).get(day)
+    if (
+        record is None
+        or record["scope_capture_id"] is None
+        or record["expected_entity_count"] is None
+    ):
+        return
+    capture_id = record["scope_capture_id"]
+    cursor.execute(
+        """SELECT count(*),
+                  count(*) FILTER (WHERE
+                      b.field_quality='CONFLICT_QUARANTINED'
+                      OR (b.security_type='STOCK' AND b.board IN ('MAIN_BOARD','GEM','STAR_BOARD','BEIJING_BOARD')
+                          AND (b.code_name IS NULL OR btrim(b.code_name)=''
+                               OR btrim(b.code_name) IS DISTINCT FROM n.display_name)))
+           FROM stock.source_baostock_stock_basic b
+           LEFT JOIN stock.source_symbol_display_names n ON n.source_symbol=b.source_symbol
+           WHERE b.source_capture_id=%s
+             AND (b.captured_at AT TIME ZONE 'Asia/Shanghai')::date=%s""",
+        (capture_id, day),
+    )
+    actual, missing = cursor.fetchone()
+    complete = actual == record["expected_entity_count"] and missing == 0
+    completeness_ledger.upsert_source_session_completeness_in_cursor(
+        cursor,
+        source_domain="BAOSTOCK_STOCK_BASIC",
+        session_date=day,
+        completeness_status="COMPLETE" if complete else "INCOMPLETE",
+        expected_entity_count=record["expected_entity_count"],
+        actual_entity_count=actual - missing,
+        scope_capture_id=capture_id,
+        invalidated_reason=None
+        if complete
+        else "STOCK_BASIC_OR_DISPLAY_NAMES_INCOMPLETE",
+    )
 
 
 def normalize_baostock_session_directory_rows(
@@ -412,7 +467,7 @@ def persist_baostock_session_directory(
     rows: Iterable[Mapping[str, Any]],
     complete_response: bool,
     captured_at: datetime | None = None,
-    expected_symbols: Iterable[str] | None = None,
+    expected_members: Iterable[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """以完整的逐日供应方响应原子替换名录；不完整响应不触碰既有集合。"""
     if type(source_capture_id) is not int or source_capture_id <= 0:
@@ -438,39 +493,41 @@ def persist_baostock_session_directory(
     if not normalized:
         raise ValueError("BAOSTOCK_SESSION_DIRECTORY_ROWS_EMPTY")
 
-    expected_sym_set: set[str] | None = None
-    if expected_symbols is not None:
-        expected_sym_set = {
-            str(s).strip().upper() for s in expected_symbols if str(s or "").strip()
-        }
+    response_members = None if expected_members is None else set(expected_members)
+    normalized_members = {
+        (item["source_symbol"], item["trade_status"]) for item in normalized
+    }
+    if response_members is not None and normalized_members != response_members:
+        raise ValueError("名录规范化成员与已验证响应不一致")
 
-    def _upsert_universe_ledger(cur: Any, actual_syms: set[str]) -> None:
-        if expected_sym_set is not None:
-            exp_cnt: int | None = len(expected_sym_set)
-            matched_cnt = len(actual_syms & expected_sym_set)
-            univ_ok = bool(expected_sym_set) and actual_syms == expected_sym_set
-            reason = None if univ_ok else "UNIVERSE_EXPECTED_SET_MISMATCH"
-        else:
-            # complete_response=True 表示供应方返回完整逐日名录，先独立读回核验落库集合与响应一致
-            cur.execute(
-                """SELECT source_symbol
-                   FROM stock.source_baostock_session_directory
-                   WHERE session_date = %s""",
-                (session_date,),
-            )
-            stored_syms = {str(r[0]) for r in cur.fetchall()}
-            exp_cnt = len(actual_syms) if actual_syms else None
-            matched_cnt = len(stored_syms)
-            univ_ok = bool(actual_syms) and stored_syms == actual_syms
-            reason = None if univ_ok else "UNIVERSE_READBACK_SET_MISMATCH"
+    def _verify_directory(cur: Any) -> None:
+        cur.execute(
+            """SELECT source_symbol,trade_status,source_capture_id
+               FROM stock.source_baostock_session_directory WHERE session_date=%s""",
+            (session_date,),
+        )
+        actual = cur.fetchall()
+        if {(r[0], r[1], r[2]) for r in actual} != {
+            (symbol, status, source_capture_id) for symbol, status in normalized_members
+        }:
+            raise ValueError("逐日名录在写事务内独立读回不一致")
         completeness_ledger.upsert_source_session_completeness_in_cursor(
             cur,
             source_domain="BAOSTOCK_UNIVERSE",
             session_date=session_date,
-            completeness_status="COMPLETE" if univ_ok else "INCOMPLETE",
-            expected_entity_count=exp_cnt,
-            actual_entity_count=matched_cnt,
-            invalidated_reason=reason,
+            completeness_status="COMPLETE"
+            if response_members is not None
+            else "INCOMPLETE",
+            expected_entity_count=len(response_members)
+            if response_members is not None
+            else None,
+            actual_entity_count=len(actual),
+            invalidated_reason=None
+            if response_members is not None
+            else "UNIVERSE_RESPONSE_EVIDENCE_MISSING",
+            scope_capture_id=source_capture_id
+            if response_members is not None
+            else None,
         )
 
     with _transaction(config, write=True, statement_timeout_ms=30000) as (_, cursor, _):
@@ -490,9 +547,8 @@ def persist_baostock_session_directory(
             )
             for item in normalized
         }
-        actual_sym_set = set(expected.keys())
+        existing = {row[0]: tuple(row[1:]) for row in existing_rows}
         if existing_rows:
-            existing = {row[0]: tuple(row[1:]) for row in existing_rows}
             if existing == expected:
                 cursor.executemany(
                     """UPDATE stock.source_baostock_session_directory
@@ -508,7 +564,7 @@ def persist_baostock_session_directory(
                         for item in normalized
                     ],
                 )
-                _upsert_universe_ledger(cursor, actual_sym_set)
+                _verify_directory(cursor)
                 return {
                     "status": "NO_CHANGE",
                     "source_capture_id": source_capture_id,
@@ -549,7 +605,25 @@ def persist_baostock_session_directory(
                 for item in normalized
             ],
         )
-        _upsert_universe_ledger(cursor, actual_sym_set)
+        _verify_directory(cursor)
+        affected = sorted(
+            symbol
+            for symbol in existing.keys() | expected.keys()
+            if (old := existing.get(symbol)) is None
+            or (new := expected.get(symbol)) is None
+            or (old[:2], old[3]) != (new[:2], new[3])
+        )
+        if affected:
+            dirty = completeness_ledger.mark_qfq_exdiv_dirty_edges_in_cursor(
+                cursor,
+                dirty_symbol_dates=[(symbol, session_date) for symbol in affected],
+                reason="BAOSTOCK_DIRECTORY_STATUS_CHANGED",
+            )
+            completeness_ledger.refresh_price_domain_completeness_in_cursor(
+                cursor,
+                sessions=(session_date,),
+                dirty_qfq_sessions=dirty,
+            )
 
     return {
         "status": "PERSISTED",

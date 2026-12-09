@@ -52,10 +52,13 @@ def persist_cohort_stats(
             raise ValueError("目标日没有可汇总的精确规则事实")
         found_rules = {row[0] for row in keys}
         missing_rules = sorted(set(target_rules) - found_rules)
+        if len(found_rules) != len(keys):
+            raise ValueError("同一Cohort规则存在多个有效输入范围")
         if missing_rules:
             raise ValueError(
                 f"目标日缺少选定Cohort规则事实: {', '.join(missing_rules)}"
             )
+        closed_horizons = {rule: set() for rule in target_rules}
         total = 0
         for (
             rule,
@@ -131,6 +134,16 @@ def persist_cohort_stats(
                     horizon=horizon,
                     research_cutoff=research_cutoff,
                 )
+                if not due or (
+                    len(rows) == count
+                    and all(
+                        row[4] == calendar[idx]
+                        and row[5] in {"ENDPOINT_OBSERVED_NON_PIT", "ENDPOINT_UNKNOWN"}
+                        and row[10] in {"OBSERVED", "PARTIAL", "UNKNOWN"}
+                        for row in rows
+                    )
+                ):
+                    closed_horizons[rule].add(horizon)
                 groups = summarize_cohort_rows(rows, rule=rule, due=due)
                 for group in groups:
                     state = {
@@ -236,14 +249,35 @@ def persist_cohort_stats(
                         ),
                     )
                     total += 1
-        from datetime import date as _date
         from stock_a.storage.postgres import completeness_ledger
 
-        for _cs_day in sorted({k[0] for k in keys if type(k[0]) is _date}):
-            completeness_ledger.complete_module_write_in_cursor(
+        cursor.execute(
+            """SELECT rule_id,horizon,state,weighting FROM stock.source_cohort_group_stats
+               WHERE target_session=%s AND research_cutoff=%s AND rule_id=ANY(%s::text[])""",
+            (target, research_cutoff, list(target_rules)),
+        )
+        readback = set(cursor.fetchall())
+        all_horizons = {1, 3, 5, 10, 20}
+        for rule in target_rules:
+            expected = {
+                (rule, h, state, weighting)
+                for h in all_horizons
+                for state in ("TRUE", "FALSE", "UNKNOWN")
+                for weighting in ("stock", "event")
+            }
+            actual = {key for key in readback if key[0] == rule}
+            complete = actual == expected and closed_horizons[rule] == all_horizons
+            completeness_ledger.upsert_module_session_completeness_in_cursor(
                 cursor,
                 module_code="COHORT_STATS",
-                target_session=_cs_day,
-                row_count=total,
+                target_session=target,
+                scope_key=rule,
+                row_count=len(actual),
+                expected_row_count=len(expected),
+                completeness_status="COMPLETE" if complete else "INCOMPLETE",
+                calendar_revision=revision,
+                invalidated_reason=None
+                if complete
+                else "COHORT_STATS_DUE_INPUT_OR_KEYS_UNVERIFIED",
             )
     return {"status": "PERSISTED", "groups": total, "rule_keys": len(keys)}
