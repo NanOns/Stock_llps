@@ -13111,6 +13111,10 @@ def _check_baostock_prices_window_complete(
                 coordinate_complete[coord] = False
                 if not isinstance(ver, Mapping):
                     incomplete_reasons.append(f"{day_text}:{coord}:MISSING")
+                elif ver.get("coverage_status") in ("STALE", "UNVERIFIED_AT_CUTOFF"):
+                    incomplete_reasons.append(
+                        f"{day_text}:{coord}:{ver.get('coverage_status')}(rows={ver.get('row_count')}/{ver.get('expected_row_count')})"
+                    )
                 elif cap_count != 1 and ver.get("coverage_status") != "COMPLETE":
                     incomplete_reasons.append(
                         f"{day_text}:{coord}:CAPTURE_CONFLICT(caps={cap_count})"

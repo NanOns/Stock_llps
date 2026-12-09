@@ -346,6 +346,99 @@ def persist_baostock_stock_basic(
             ],
         )
         record_catalog_readback(cursor, expected)
+        if existing_rows:
+            existing_map = {row[0]: tuple(row[1:]) for row in existing_rows}
+
+            def _structural_key(rec: tuple[Any, ...]) -> tuple[Any, ...]:
+                return (rec[0], rec[1], rec[3], rec[4], rec[5], rec[6], rec[7])
+
+            structural_changed = sorted(
+                sym
+                for sym in existing_map.keys() | expected.keys()
+                if (old := existing_map.get(sym)) is None
+                or (new := expected.get(sym)) is None
+                or _structural_key(old) != _structural_key(new)
+            )
+            if structural_changed:
+                cursor.execute(
+                    """SELECT DISTINCT session_date
+                       FROM stock.source_session_completeness
+                       WHERE source_domain IN ('BAOSTOCK_RAW', 'BAOSTOCK_QFQ')
+                       ORDER BY session_date"""
+                )
+                known_price_days = [
+                    r[0] for r in cursor.fetchall() if type(r[0]) is date
+                ]
+                affected_pairs: list[tuple[str, date]] = []
+                affected_days: set[date] = set()
+                for sym in structural_changed:
+                    old = existing_map.get(sym)
+                    new = expected.get(sym)
+                    old_ipo = old[5] if old is not None else None
+                    old_out = old[6] if old is not None else None
+                    new_ipo = new[5] if new is not None else None
+                    new_out = new[6] if new is not None else None
+                    old_active_meta = (
+                        (
+                            old[0],
+                            old[1],
+                            old[3],
+                            old[4],
+                            old[7],
+                        )
+                        if old is not None
+                        else None
+                    )
+                    new_active_meta = (
+                        (
+                            new[0],
+                            new[1],
+                            new[3],
+                            new[4],
+                            new[7],
+                        )
+                        if new is not None
+                        else None
+                    )
+                    for day in known_price_days:
+                        in_old = (
+                            old is not None
+                            and (old_ipo is None or day >= old_ipo)
+                            and (old_out is None or day < old_out)
+                        )
+                        in_new = (
+                            new is not None
+                            and (new_ipo is None or day >= new_ipo)
+                            and (new_out is None or day < new_out)
+                        )
+                        if in_old != in_new or (
+                            in_old and in_new and old_active_meta != new_active_meta
+                        ):
+                            affected_days.add(day)
+                            affected_pairs.append((sym, day))
+                if affected_days:
+                    ordered_days = sorted(affected_days)
+                    dirty = completeness_ledger.mark_qfq_exdiv_dirty_edges_in_cursor(
+                        cursor,
+                        dirty_symbol_dates=affected_pairs,
+                        reason="BAOSTOCK_STOCK_BASIC_INTERVAL_CHANGED",
+                    )
+                    completeness_ledger.refresh_price_domain_completeness_in_cursor(
+                        cursor,
+                        sessions=ordered_days,
+                        dirty_qfq_sessions=dirty,
+                    )
+                    from stock_a.storage.postgres.data_jobs_invalidation import (
+                        invalidate_derived_for_raw_price_changes_in_cursor,
+                    )
+
+                    invalidate_derived_for_raw_price_changes_in_cursor(
+                        cursor,
+                        changed_sessions=ordered_days,
+                        raw_changed_sessions=ordered_days,
+                        changed_symbols=structural_changed,
+                        cutoff=ordered_days[-1],
+                    )
 
     return {
         "status": "PERSISTED",
@@ -632,6 +725,18 @@ def persist_baostock_session_directory(
                 sessions=(session_date,),
                 dirty_qfq_sessions=dirty,
             )
+            if existing_rows:
+                from stock_a.storage.postgres.data_jobs_invalidation import (
+                    invalidate_derived_for_raw_price_changes_in_cursor,
+                )
+
+                invalidate_derived_for_raw_price_changes_in_cursor(
+                    cursor,
+                    changed_sessions=(session_date,),
+                    raw_changed_sessions=(session_date,),
+                    changed_symbols=affected,
+                    cutoff=session_date,
+                )
 
     return {
         "status": "PERSISTED",

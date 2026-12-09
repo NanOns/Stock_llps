@@ -2110,6 +2110,26 @@ def _compute_module_completion_watermarks(
         cursor,
         _scope,
     ):
+        return _compute_module_completion_watermarks_in_cursor(
+            cursor,
+            config=config,
+            cutoff=cutoff,
+            observation_rule_ids=observation_rule_ids,
+            fast_plan_mode=fast_plan_mode,
+            single_cursor_only=False,
+        )
+
+
+def _compute_module_completion_watermarks_in_cursor(
+    cursor: Any,
+    *,
+    config: Mapping[str, Any] | None = None,
+    cutoff: date,
+    observation_rule_ids: Sequence[str] | None = None,
+    fast_plan_mode: bool = False,
+    single_cursor_only: bool = False,
+) -> dict[str, Any]:
+    if True:
         cursor.execute(
             """SELECT DISTINCT ON (
                           p.business_table,
@@ -2204,16 +2224,22 @@ def _compute_module_completion_watermarks(
                 scopes = ("DEFAULT",)
             for day in {day for scope, day in records if scope in scopes}:
                 group = [records.get((scope, day)) for scope in scopes]
+                present = [item for item in group if item is not None]
+                statuses = {item["completeness_status"] for item in present}
+                # 任一子 scope 为 STALE/INCOMPLETE 立即阻断，绝不允许缺失其它子 scope 时回退旧进度绕过失效。
+                if "STALE" in statuses or "INCOMPLETE" in statuses:
+                    state = "STALE" if "STALE" in statuses else "INCOMPLETE"
+                    plan_records.setdefault(module, {})[day] = (
+                        state,
+                        sum(item["row_count"] for item in present),
+                    )
+                    continue
                 if any(item is None for item in group):
                     continue
-                statuses = {item["completeness_status"] for item in group}
-                state = next(
-                    (x for x in ("STALE", "INCOMPLETE", "NOT_DUE") if x in statuses),
-                    "COMPLETE",
-                )
+                state = "NOT_DUE" if "NOT_DUE" in statuses else "COMPLETE"
                 plan_records.setdefault(module, {})[day] = (
                     state,
-                    sum(item["row_count"] for item in group),
+                    sum(item["row_count"] for item in present),
                 )
 
         if fast_plan_mode:
@@ -2427,7 +2453,11 @@ def _compute_module_completion_watermarks(
                          AND ok.target_session IS NULL"""
             _pb_cont_params = (cutoff, cutoff, cutoff)
 
-        if len(remaining_fact_queries) >= 6:
+        if (
+            not single_cursor_only
+            and config is not None
+            and len(remaining_fact_queries) >= 6
+        ):
             num_fact_buckets = 4
             buckets: list[list[tuple[str, str]]] = [[] for _ in range(num_fact_buckets)]
             for idx_q, item_q in enumerate(remaining_fact_queries):
@@ -2984,6 +3014,9 @@ def _compute_module_completion_watermarks(
                         # 历史旧记录未登记明确 followup_target_sessions 范围，不能以全 cutoff 聚合冒充完成。
                         fact_invalidated = True
                         break
+                    if single_cursor_only or config is None:
+                        fact_invalidated = True
+                        break
                     eff_fep_cutoff = min(cutoff, job_cutoff)
                     from stock_a.storage.postgres.fep_baseline import (
                         inspect_fep_baseline_scope_completeness,
@@ -3184,31 +3217,125 @@ def _compute_module_completion_watermarks(
     for module, days in plan_records.items():
         if module not in sessions_by_module:
             continue
+        existing_unit_days = {
+            u["target_session"] for u in completed_units_by_module[module]
+        }
+        mod_ledger = ledger_by_module.get(module, {})
         for day, (state, count) in days.items():
+            day_iso = day.isoformat()
             if state == "COMPLETE":
                 if fast_plan_mode:
                     sessions_by_module[module].add(day)
-                    module_session_states[module][day.isoformat()] = (
+                    comp_state = (
                         "COMPLETED_EMPTY" if count == 0 else "COMPLETED_WITH_ROWS"
                     )
+                    module_session_states[module][day_iso] = comp_state
+                    if day_iso not in existing_unit_days:
+                        day_recs = [
+                            rec
+                            for (_sk, d), rec in mod_ledger.items()
+                            if d == day and rec["completeness_status"] == "COMPLETE"
+                        ]
+                        rep_l = day_recs[0] if day_recs else {}
+                        cal_rev = next(
+                            (
+                                r.get("calendar_revision")
+                                for r in day_recs
+                                if r.get("calendar_revision") is not None
+                            ),
+                            None,
+                        )
+                        prof_win = next(
+                            (
+                                r.get("profile_history_session_count")
+                                for r in day_recs
+                                if r.get("profile_history_session_count") is not None
+                            ),
+                            None,
+                        )
+                        d1_win = next(
+                            (
+                                r.get("d1_history_session_count")
+                                for r in day_recs
+                                if r.get("d1_history_session_count") is not None
+                            ),
+                            None,
+                        )
+                        ind_snap = next(
+                            (
+                                r.get("industry_snapshot_id")
+                                for r in day_recs
+                                if r.get("industry_snapshot_id") is not None
+                            ),
+                            None,
+                        )
+                        con_snap = next(
+                            (
+                                r.get("concept_snapshot_id")
+                                for r in day_recs
+                                if r.get("concept_snapshot_id") is not None
+                            ),
+                            None,
+                        )
+                        req_tbls = sorted(_MODULE_PROGRESS_TABLES.get(module, ()))
+                        completed_units_by_module[module].append(
+                            {
+                                "job_id": None,
+                                "target_session": day_iso,
+                                "completion_state": comp_state,
+                                "source_capture_id": None,
+                                "source_capture_ids_by_coordinate": {},
+                                "industry_snapshot_id": ind_snap,
+                                "concept_snapshot_id": con_snap,
+                                "profile_revision": None,
+                                "producer_version": None,
+                                "request_key": None,
+                                "from_completeness_ledger": True,
+                                "business_tables": [
+                                    {
+                                        "business_table": tbl_name,
+                                        "expected_rows": int(count),
+                                        "verified_rows": int(count),
+                                        "source_capture_id": None,
+                                        "source_capture_ids_by_coordinate": {},
+                                        "profile_revision": None,
+                                        "producer_version": None,
+                                        "profile_history_session_count": prof_win,
+                                        "d1_history_session_count": d1_win,
+                                        "calendar_revision": cal_rev,
+                                        "industry_snapshot_id": ind_snap,
+                                        "concept_snapshot_id": con_snap,
+                                        "request_key": None,
+                                    }
+                                    for tbl_name in req_tbls
+                                ],
+                            }
+                        )
+                        existing_unit_days.add(day_iso)
             else:
                 sessions_by_module[module].discard(day)
-                module_session_states[module][day.isoformat()] = state
+                module_session_states[module][day_iso] = state
                 completed_units_by_module[module] = [
                     unit
                     for unit in completed_units_by_module[module]
-                    if unit["target_session"] != day.isoformat()
+                    if unit["target_session"] != day_iso
                 ]
-    # Legacy readback is permitted only while a dated scope has no current ledger evidence.
+    # 任何到期型/规则型/区间型模块只要台账中当日任一相关 scope 标为 STALE/INCOMPLETE，严禁通过旧进度兜底放行。
     for module in (
         "FORWARD_PATH",
         "SECTOR_FOLLOWUP",
         "FORMAL_BENCHMARK_M5",
         "FORMAL_STRUCTURE_EVENTS",
+        "FEP_BASELINE",
+        "COHORT_STATS",
+        "FOCUS_RESEARCH_CONTEXT",
+        "OBSERVATION_SEGMENTS",
     ):
-        for (scope, day), record in ledger_by_module.get(module, {}).items():
+        if module not in sessions_by_module:
+            continue
+        for (_scope, day), record in ledger_by_module.get(module, {}).items():
             status = record["completeness_status"]
-            if scope == "DEFAULT" and status != "COMPLETE":
+            if status in ("STALE", "INCOMPLETE"):
                 sessions_by_module[module].discard(day)
                 module_session_states[module][day.isoformat()] = status
                 completed_units_by_module[module] = [
@@ -6058,20 +6185,14 @@ def _cascade_invalidate_market_environment_for_formal_breadth(
     if not deleted_formal_sessions:
         return (0, [], []) if return_sessions else (0, [])
     min_day = min(deleted_formal_sessions)
-    if cutoff is not None:
-        cursor.execute(
-            """DELETE FROM stock.source_market_environment_day_facts
-               WHERE target_session >= %s AND target_session <= %s
-               RETURNING target_session""",
-            (min_day, cutoff),
-        )
-    else:
-        cursor.execute(
-            """DELETE FROM stock.source_market_environment_day_facts
-               WHERE target_session >= %s
-               RETURNING target_session""",
-            (min_day,),
-        )
+    # 正式市场宽度是复合市场环境滞后前态的直接输入；较早 cutoff 修订必须一并清理晚于 cutoff 的已存市场环境，
+    # 不读取截止外真实行情，仅凭已存业务键物理删除并同步失效台账。
+    cursor.execute(
+        """DELETE FROM stock.source_market_environment_day_facts
+           WHERE target_session >= %s
+           RETURNING target_session""",
+        (min_day,),
+    )
     deleted_env_sessions = sorted({row[0] for row in cursor.fetchall()})
     inv_rows: list[tuple[Any, Any]] = []
     if deleted_env_sessions:
@@ -6091,6 +6212,17 @@ def _cascade_invalidate_market_environment_for_formal_breadth(
             (error_code, deleted_env_sessions, current_job_id, current_job_id),
         )
         inv_rows.extend(cursor.fetchall())
+    cursor.execute(
+        """UPDATE stock.module_session_completeness
+           SET completeness_status='STALE',
+               due_cutoff_session=NULL,
+               verified_research_cutoff=NULL,
+               invalidated_reason=%s,
+               updated_at=clock_timestamp()
+           WHERE module_code='MARKET_INDICES_ENV'
+             AND target_session >= %s""",
+        (error_code, min_day),
+    )
     if return_sessions:
         return len(deleted_env_sessions), inv_rows, deleted_env_sessions
     return len(deleted_env_sessions), inv_rows
@@ -6346,6 +6478,54 @@ def apply_r03_upstream_cascade_invalidation(
             if type(inv_ts) is date and inv_ts <= cutoff:
                 r03_sessions_by_table.setdefault(str(inv_tbl), set()).add(inv_ts)
 
+    from stock_a.storage.postgres import completeness_ledger
+
+    if sector_sessions:
+        r03_ledger_days = sorted(
+            set(sector_sessions)
+            | {
+                d
+                for tbl, d_set in r03_sessions_by_table.items()
+                if tbl != "stock.r03_formal_market_breadth_facts"
+                and tbl != "stock.source_market_environment_day_facts"
+                for d in d_set
+                if type(d) is date
+            }
+        )
+        for r03_mod in (
+            "R03_SECTOR_NATIVE",
+            "R03_SECTOR_ROTATION",
+            "R03_SECTOR_OVERLAP",
+            "R03_SECTOR_LOO",
+        ):
+            completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                cursor,
+                module_code=r03_mod,
+                target_sessions=r03_ledger_days,
+                status="STALE",
+                invalidated_reason=error_code,
+            )
+    if market_sessions:
+        formal_breadth_days = sorted(
+            set(market_sessions)
+            | {
+                d
+                for d in r03_sessions_by_table.get(
+                    "stock.r03_formal_market_breadth_facts", ()
+                )
+                if type(d) is date
+            }
+        )
+        for sk in ("FORMAL_R03", "DEFAULT"):
+            completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                cursor,
+                module_code="MARKET_BREADTH",
+                target_sessions=formal_breadth_days,
+                status="STALE",
+                scope_key=sk,
+                invalidated_reason=error_code,
+            )
+
     if return_sessions_by_table:
         return (
             r03_cascade_counts,
@@ -6397,12 +6577,13 @@ def invalidate_sector_derived_for_tdx_revision_in_cursor(
     affected_sessions.update(r03_sessions)
     invalidated_progress.extend(r03_inv)
 
-    # 同步处理实际存在的 SECTOR_PULSE / SECTOR_TRANSITION / SECTOR_FOLLOWUP（仅 >= target_session 且 <= cutoff）
+    # 同步处理实际存在的 SECTOR_PULSE / SECTOR_TRANSITION / SECTOR_FOLLOWUP（>= target_session，含晚于 cutoff 的已存依赖；
+    # 严格保留 < target_session 的历史快照、历史日事实与已冻结 T0 篮子）。
     cursor.execute(
         """SELECT id, target_session
            FROM stock.source_sector_cross_period_pulse_facts
-           WHERE target_session >= %s AND target_session <= %s""",
-        (target_session, cutoff),
+           WHERE target_session >= %s""",
+        (target_session,),
     )
     pulse_rows = cursor.fetchall()
     pulse_ids = [int(row[0]) for row in pulse_rows]
@@ -6477,13 +6658,13 @@ def invalidate_sector_derived_for_tdx_revision_in_cursor(
                 cursor.rowcount
             )
 
-    # Cohort Reason / Group 均按 t0_session >= target_session 且 <= cutoff 精准删除，使用真实外键列 cohort_group_fact_id。
+    # Cohort Reason / Group 均按 t0_session >= target_session 精准删除（含晚于 cutoff 的已存依赖），使用真实外键列 cohort_group_fact_id。
     cursor.execute(
         """DELETE FROM stock.source_sector_pulse_cohort_reason_facts r
            USING stock.source_sector_pulse_cohort_group_facts g
            WHERE r.cohort_group_fact_id = g.id
-             AND g.t0_session >= %s AND g.t0_session <= %s""",
-        (target_session, cutoff),
+             AND g.t0_session >= %s""",
+        (target_session,),
     )
     if cursor.rowcount:
         deleted_counts["stock.source_sector_pulse_cohort_reason_facts"] = int(
@@ -6492,9 +6673,9 @@ def invalidate_sector_derived_for_tdx_revision_in_cursor(
 
     cursor.execute(
         """DELETE FROM stock.source_sector_pulse_cohort_group_facts
-           WHERE t0_session >= %s AND t0_session <= %s
+           WHERE t0_session >= %s
            RETURNING t0_session""",
-        (target_session, cutoff),
+        (target_session,),
     )
     deleted_cohort_sessions = cursor.fetchall()
     if deleted_cohort_sessions:
@@ -6530,7 +6711,7 @@ def invalidate_sector_derived_for_tdx_revision_in_cursor(
                quality_status=NULL,error_code=%s,error_message=%s,
                deleted_rows=0,
                updated_at=clock_timestamp(),completed_at=NULL,verified_at=NULL
-           WHERE p.target_session >= %s AND p.target_session <= %s
+           WHERE p.target_session >= %s
              AND p.business_table=ANY(%s)
              AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
              AND (%s::uuid IS NULL OR p.job_id<>%s)
@@ -6539,13 +6720,44 @@ def invalidate_sector_derived_for_tdx_revision_in_cursor(
             error_code,
             error_message,
             target_session,
-            cutoff,
             pulse_prog_tables,
             current_job_id,
             current_job_id,
         ),
     )
     invalidated_progress.extend(cursor.fetchall())
+
+    from stock_a.storage.postgres import completeness_ledger
+
+    cursor.execute(
+        """UPDATE stock.module_session_completeness
+           SET completeness_status='STALE',
+               due_cutoff_session=NULL,
+               verified_research_cutoff=NULL,
+               invalidated_reason=%s,
+               updated_at=clock_timestamp()
+           WHERE module_code IN ('SECTOR_PULSE', 'SECTOR_TRANSITION', 'SECTOR_FOLLOWUP')
+             AND target_session >= %s""",
+        (error_code, target_session),
+    )
+    if transition_sessions:
+        completeness_ledger.invalidate_module_session_completeness_in_cursor(
+            cursor,
+            module_code="SECTOR_TRANSITION",
+            target_sessions=sorted(transition_sessions),
+            status="STALE",
+            invalidated_reason=error_code,
+        )
+    if t0_obs_sessions:
+        for sk in ("EARLY", "DEFAULT"):
+            completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                cursor,
+                module_code="FOCUS_RESEARCH_CONTEXT",
+                target_sessions=sorted(t0_obs_sessions),
+                status="STALE",
+                scope_key=sk,
+                invalidated_reason=error_code,
+            )
 
     if transition_sessions:
         extra_trans_sessions = sorted(
@@ -9011,19 +9223,17 @@ def clear_derived_module(
             cursor.execute(
                 """SELECT DISTINCT session_date
                    FROM stock.d2_episode_day_states
-                   WHERE session_date >= %s AND session_date <= %s
+                   WHERE session_date >= %s
                    UNION
                    SELECT target_session
                    FROM stock.data_job_progress
-                   WHERE target_session >= %s AND target_session <= %s
+                   WHERE target_session >= %s
                      AND business_table=ANY(%s::text[])
                      AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
                    ORDER BY 1""",
                 (
                     min_r04_day,
-                    cutoff,
                     min_r04_day,
-                    cutoff,
                     r04_progress_tables,
                 ),
             )
@@ -9040,36 +9250,41 @@ def clear_derived_module(
             )
             for tbl, date_col in r04_d2_tables:
                 cursor.execute(
-                    f"DELETE FROM {tbl} WHERE {date_col} >= %s AND {date_col} <= %s",
-                    (min_r04_day, cutoff),
+                    f"DELETE FROM {tbl} WHERE {date_col} >= %s",
+                    (min_r04_day,),
                 )
             cursor.execute(
                 """DELETE FROM stock.source_d0_formal_admission_day_facts
-                   WHERE target_session >= %s AND target_session <= %s
+                   WHERE target_session >= %s
                      AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')""",
-                (min_r04_day, cutoff),
+                (min_r04_day,),
             )
             cursor.execute(
                 """DELETE FROM stock.source_d0_scenario_day_facts
-                   WHERE target_session >= %s AND target_session <= %s
+                   WHERE target_session >= %s
                      AND scenario IN ('STRONG_PULLBACK', 'TREND_CONTINUE')""",
-                (min_r04_day, cutoff),
+                (min_r04_day,),
             )
             cursor.execute(
                 """DELETE FROM stock.d2_episodes e
-                   WHERE e.birth_session >= %s AND e.birth_session <= %s
+                   WHERE e.birth_session >= %s
                      AND NOT EXISTS (
                          SELECT 1 FROM stock.d2_episode_day_states s
                          WHERE s.episode_id = e.episode_id
                      )""",
-                (min_r04_day, cutoff),
+                (min_r04_day,),
             )
-            r04_progress_days = sorted(
-                {
-                    day
-                    for day in set(d2_subsequent_days) | set(sessions)
-                    if day <= cutoff
-                }
+            r04_progress_days = sorted(set(d2_subsequent_days) | set(sessions))
+            cursor.execute(
+                """UPDATE stock.module_session_completeness
+                   SET completeness_status='STALE',
+                       due_cutoff_session=NULL,
+                       verified_research_cutoff=NULL,
+                       invalidated_reason='DERIVED_RESULT_CLEARED',
+                       updated_at=clock_timestamp()
+                   WHERE module_code IN ('D2_LIFECYCLE', 'FOCUS_FORMAL', 'D0')
+                     AND target_session >= %s""",
+                (min_r04_day,),
             )
             cursor.execute(
                 """UPDATE stock.data_job_progress AS p
@@ -9408,6 +9623,79 @@ def clear_derived_module(
                    WHERE job_id=%s AND status IN ('COMPLETED','NO_CHANGE')""",
                 (invalidated_job_id,),
             )
+
+        from stock_a.storage.postgres import completeness_ledger
+
+        _source_mods = frozenset(
+            {
+                "BAOSTOCK_PRICES",
+                "BAOSTOCK_UNIVERSE",
+                "BAOSTOCK_MARKET_INDICES",
+                "TDX_SECTOR_MEMBERS",
+            }
+        )
+        _tbl_to_mods: dict[str, set[str]] = {}
+        for _mc, _tbls in _MODULE_PROGRESS_TABLES.items():
+            if _mc not in _source_mods:
+                for _t in _tbls:
+                    _tbl_to_mods.setdefault(_t, set()).add(_mc)
+        _ledger_sessions_by_table: dict[str, set[date]] = {}
+        for _s_iso, _tbl_counts in deleted_by_session.items():
+            _s_day = date.fromisoformat(_s_iso)
+            for _tbl_name, _cnt in _tbl_counts.items():
+                if int(_cnt or 0) > 0:
+                    _ledger_sessions_by_table.setdefault(_tbl_name, set()).add(_s_day)
+        if not scoped_cohort_clear:
+            for _tbl_name in cleanup_count_tables:
+                _ledger_sessions_by_table.setdefault(_tbl_name, set()).update(
+                    invalidated_sessions
+                )
+        if module_code in r05_upstream_clear_modules and r05_invalidated_sessions:
+            for _tbl_name in r05_progress_tables:
+                _ledger_sessions_by_table.setdefault(_tbl_name, set()).update(
+                    r05_invalidated_sessions
+                )
+        if module_code == "FORWARD_PATH" and invalidated_sessions:
+            completeness_ledger.invalidate_fep_covering_sessions_in_cursor(
+                cursor,
+                target_sessions=invalidated_sessions,
+                invalidated_reason="DERIVED_RESULT_CLEARED",
+            )
+        if scoped_cohort_clear:
+            completeness_ledger.invalidate_module_scope_prefixes_in_cursor(
+                cursor,
+                module_code="FORMAL_COHORT",
+                target_sessions=invalidated_sessions,
+                scope_prefixes=cohort_rules,
+                invalidated_reason="DERIVED_RESULT_CLEARED",
+            )
+            completeness_ledger.invalidate_derived_tables_completeness_in_cursor(
+                cursor,
+                sessions_by_table=_ledger_sessions_by_table,
+                table_to_modules=_tbl_to_mods,
+                invalidated_reason="DERIVED_RESULT_CLEARED",
+                skip_modules=("FORMAL_COHORT",),
+            )
+        else:
+            completeness_ledger.invalidate_derived_tables_completeness_in_cursor(
+                cursor,
+                sessions_by_table=_ledger_sessions_by_table,
+                table_to_modules=_tbl_to_mods,
+                invalidated_reason="DERIVED_RESULT_CLEARED",
+            )
+            if module_code == "FEP_BASELINE":
+                completeness_ledger.invalidate_fep_covering_sessions_in_cursor(
+                    cursor,
+                    target_sessions=invalidated_sessions,
+                    invalidated_reason="DERIVED_RESULT_CLEARED",
+                )
+            elif module_code in completeness_ledger.DERIVED_MODULE_REQUIRED_TABLES:
+                completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                    cursor,
+                    module_code=module_code,
+                    target_sessions=invalidated_sessions,
+                    invalidated_reason="DERIVED_RESULT_CLEARED",
+                )
 
         result = {
             **preview,

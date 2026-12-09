@@ -71,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
             result = calibrate_source_session_completeness(
                 config,
                 cutoff=cutoff,
-                sessions=sorted(sessions),
+                sessions=sorted(sessions) if sessions else None,
                 domains=args.source_domain,
                 derived_modules=args.module or list(DERIVED_MODULE_REQUIRED_TABLES),
             )

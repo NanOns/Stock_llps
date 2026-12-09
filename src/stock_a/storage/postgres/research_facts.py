@@ -440,12 +440,32 @@ def _invalidate_downstream_stats_in_cursor(
     deleted_scopes = cursor.fetchall()
     affected_cutoffs.update(row[0] for row in deleted_scopes if row[0] is not None)
     invalidate_fep_scopes_in_cursor(cursor, [row[1:] for row in deleted_scopes])
+    completeness_ledger.invalidate_fep_covering_sessions_in_cursor(
+        cursor,
+        target_sessions=(target_session,),
+        rule_ids=rule_ids,
+        horizon=horizon,
+        invalidated_reason="FEP_CURRENT_SCOPE_RESTATED",
+    )
     if not fep_only:
-        completeness_ledger.invalidate_module_session_completeness_in_cursor(
-            cursor,
-            module_code="COHORT_STATS",
-            target_sessions=(target_session,),
-        )
+        if rule_ids:
+            for r_id in sorted(
+                {str(r).strip() for r in rule_ids if str(r or "").strip()}
+            ):
+                completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                    cursor,
+                    module_code="COHORT_STATS",
+                    target_sessions=(target_session,),
+                    scope_key=r_id,
+                    invalidated_reason="DERIVED_RESULT_CLEARED",
+                )
+        else:
+            completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                cursor,
+                module_code="COHORT_STATS",
+                target_sessions=(target_session,),
+                invalidated_reason="DERIVED_RESULT_CLEARED",
+            )
 
     invalidated_job_ids: set[Any] = set()
     if not fep_only:
