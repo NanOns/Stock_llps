@@ -6887,6 +6887,7 @@ def _cleanup_preview_in_cursor(
     module_code: str,
     target_sessions: tuple[date, ...],
     cutoff: date,
+    specialty_ready: bool,
     formal_cohort_rule_ids: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     spec, sessions = _cleanup_scope(module_code, target_sessions, cutoff)
@@ -7400,6 +7401,23 @@ def _cleanup_preview_in_cursor(
         spec.get("cleanup_tables", (spec["child_table"], spec["parent_table"]))
     )
     affected_sessions = set(sessions)
+    limit_observation_days: tuple[date, ...] = ()
+    if (
+        module_code
+        in {
+            "PRICE_LIMITS",
+            "LIMIT_UP_LADDER",
+        }
+        and specialty_ready
+    ):
+        from stock_a.storage.postgres.limit_research import (
+            limit_cleanup_observation_days,
+        )
+
+        limit_observation_days = limit_cleanup_observation_days(
+            cursor, sessions=sessions, cutoff=cutoff
+        )
+        affected_sessions.update(limit_observation_days)
     for version in versions:
         affected_sessions.update(
             session
@@ -7455,6 +7473,15 @@ def _cleanup_preview_in_cursor(
             for blocker in blockers
         ],
     ]
+    if limit_observation_days:
+        dependency_rows.append(
+            {
+                "table": "stock.limit_tracking_day",
+                "relation": "依赖清理会话的涨停专题观察转为待补",
+                "rows": len(limit_observation_days),
+                "handled": True,
+            }
+        )
     versions_for_key = []
     for version in versions:
         serialized_version = {
@@ -7537,6 +7564,7 @@ def preview_derived_cleanup(
     ):
         preview = _cleanup_preview_in_cursor(
             cursor,
+            specialty_ready=source_raw.has_applied_migration(config, 123),
             module_code=module_code,
             target_sessions=sessions,
             cutoff=cutoff,
@@ -7560,6 +7588,61 @@ def _cleanup_preview_date(value: Any) -> date:
     raise DataJobPgError(
         "DATA_JOB_CLEANUP_PREVIEW_SESSION_INVALID",
         "清理预览中的下游会话类型无效",
+    )
+
+
+def _invalidate_limit_before_formal_cleanup(
+    cursor: Any,
+    *,
+    session: date,
+    observation_ids: Sequence[int] | None = None,
+    evaluation_ids: Sequence[int] | None = None,
+    all_industry: bool = True,
+    benchmark_only: bool = False,
+) -> None:
+    from .formal_cohort import (
+        FORMAL_STOCK_RULES,
+        invalidate_limit_from_cohort_changes,
+    )
+
+    discovery_rows = []
+    industry_symbols = []
+    if not benchmark_only:
+        cursor.execute(
+            """
+            SELECT DISTINCT t0_session, source_symbol, rule_id, enrollment_kind
+            FROM stock.formal_research_observations
+            WHERE t0_session = %s AND entity_type = 'STOCK'
+              AND source_symbol IS NOT NULL AND entity_id = source_symbol
+              AND (%s::bigint[] IS NULL OR id = ANY(%s::bigint[]))
+            """,
+            (session, observation_ids, observation_ids),
+        )
+        removed = cursor.fetchall()
+        discovery_rows = [
+            (day, symbol, rule)
+            for day, symbol, rule, kind in removed
+            if kind in {"ENTRY", "REENTRY"}
+        ]
+        industry_symbols = sorted({row[1] for row in removed})
+        cursor.execute(
+            """
+            SELECT DISTINCT target_session, source_symbol, rule_id
+            FROM stock.formal_cohort_evaluations
+            WHERE target_session = %s AND entity_type = 'STOCK'
+              AND source_symbol IS NOT NULL AND entity_id = source_symbol
+              AND universe_status = 'ELIGIBLE' AND state = 'FALSE'
+              AND rule_id = ANY(%s::text[])
+              AND (%s::bigint[] IS NULL OR id = ANY(%s::bigint[]))
+            """,
+            (session, list(FORMAL_STOCK_RULES), evaluation_ids, evaluation_ids),
+        )
+        discovery_rows.extend(cursor.fetchall())
+    invalidate_limit_from_cohort_changes(
+        cursor,
+        discovery_rows=discovery_rows,
+        industry_session=session,
+        industry_symbols=None if all_industry else industry_symbols,
     )
 
 
@@ -7592,6 +7675,7 @@ def clear_derived_module(
     ):
         preview = _cleanup_preview_in_cursor(
             cursor,
+            specialty_ready=source_raw.has_applied_migration(config, 123),
             module_code=module_code,
             target_sessions=sessions,
             cutoff=cutoff,
@@ -7696,6 +7780,13 @@ def clear_derived_module(
                 observation_ids = list(dependent_ids.get("observation_ids", ()))
                 evaluation_ids = list(dependent_ids.get("evaluation_ids", ()))
                 target_keys = [f"OBS:{item}" for item in observation_ids]
+                _invalidate_limit_before_formal_cleanup(
+                    cursor,
+                    session=target_session,
+                    observation_ids=observation_ids,
+                    evaluation_ids=evaluation_ids,
+                    all_industry=not scoped_cohort_clear,
+                )
                 for table, query, params in (
                     (
                         "stock.formal_structure_first_events",
@@ -7804,6 +7895,11 @@ def clear_derived_module(
             elif module_code == "FORMAL_BENCHMARK_M5":
                 dependent_ids = version.get("dependent_ids", {})
                 observation_ids = list(dependent_ids.get("observation_ids", ()))
+                _invalidate_limit_before_formal_cleanup(
+                    cursor,
+                    session=target_session,
+                    benchmark_only=True,
+                )
                 for table, query, params in (
                     (
                         "stock.formal_m5_control_outcomes",
@@ -7965,24 +8061,52 @@ def clear_derived_module(
                 ] += cursor.rowcount
                 cursor.execute(
                     """DELETE FROM stock.source_d1_structure_day_facts
-                       WHERE target_session=%s""",
+                       WHERE target_session=%s
+                       RETURNING source_symbol, structure_type, generation_state, anchor_created_session""",
                     (target_session,),
                 )
-                deleted_rows["stock.source_d1_structure_day_facts"] += cursor.rowcount
+                removed_structures = cursor.fetchall()
+                deleted_rows["stock.source_d1_structure_day_facts"] += len(
+                    removed_structures
+                )
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_d1_structure_day_facts"
-                ] += cursor.rowcount
+                ] += len(removed_structures)
                 cursor.execute(
                     """DELETE FROM stock.source_d1_anchor_day_observations
-                       WHERE target_session=%s""",
+                       WHERE target_session=%s
+                       RETURNING target_session, source_symbol, anchor_id""",
                     (target_session,),
                 )
-                deleted_rows["stock.source_d1_anchor_day_observations"] += (
-                    cursor.rowcount
+                removed_d1_observations = cursor.fetchall()
+                deleted_rows["stock.source_d1_anchor_day_observations"] += len(
+                    removed_d1_observations
                 )
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_d1_anchor_day_observations"
-                ] += cursor.rowcount
+                ] += len(removed_d1_observations)
+                from stock_a.storage.postgres.limit_research import (
+                    refresh_limit_structure_changes,
+                    refresh_limit_structure_dependencies,
+                )
+
+                if source_raw.has_applied_migration(config, 122):
+                    refresh_limit_structure_dependencies(
+                        cursor, changes=removed_d1_observations, cutoff=cutoff
+                    )
+                    removed_platforms = {
+                        symbol
+                        for symbol, kind, state, created in removed_structures
+                        if kind == "BREAKOUT_PLATFORM"
+                        and state == "GENERATED"
+                        and created == target_session
+                    }
+                    if removed_platforms:
+                        refresh_limit_structure_changes(
+                            cursor,
+                            session=target_session,
+                            symbols=sorted(removed_platforms),
+                        )
             elif module_code == "MARKET_PARTICIPATION":
                 cursor.execute(
                     """DELETE FROM stock.source_market_participation_unknown_reasons r
@@ -8099,6 +8223,7 @@ def clear_derived_module(
                     continue
                 d2_cleanup_started = True
                 d2_start = min(sessions)
+                radar_days = set()
                 for tbl, date_col in (
                     ("stock.d0_parent_scenario_detail_facts", "target_session"),
                     ("stock.stock_near_miss_day_facts", "target_session"),
@@ -8113,7 +8238,18 @@ def clear_derived_module(
                         f"DELETE FROM {tbl} WHERE {date_col}>=%s AND {date_col}<=%s RETURNING {date_col}",
                         (d2_start, cutoff),
                     )
-                    record_d2_deletes(tbl, cursor.fetchall())
+                    removed_rows = cursor.fetchall()
+                    record_d2_deletes(tbl, removed_rows)
+                    if tbl in {
+                        "stock.stock_radar_day_events",
+                        "stock.stock_risk_day_facts",
+                    }:
+                        radar_days.update(day for (day,) in removed_rows)
+                if radar_days and source_raw.has_applied_migration(config, 122):
+                    from .limit_research import refresh_limit_radar_changes
+
+                    for day in sorted(radar_days):
+                        refresh_limit_radar_changes(cursor, session=day)
                 cursor.execute(
                     """DELETE FROM stock.d2_episodes e
                        WHERE e.birth_session >= %s AND e.birth_session <= %s
@@ -8285,6 +8421,17 @@ def clear_derived_module(
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_price_limit_day_facts"
                 ] += cursor.rowcount
+                from stock_a.storage.postgres.limit_research import (
+                    invalidate_limit_day_dependencies,
+                )
+
+                if source_raw.has_applied_migration(config, 123):
+                    invalidate_limit_day_dependencies(
+                        cursor,
+                        session=target_session,
+                        cutoff=cutoff,
+                        relimit_symbols=None,
+                    )
             elif module_code == "LIMIT_UP_LADDER":
                 cursor.execute(
                     """DELETE FROM stock.source_limit_up_streak_day_facts
@@ -8297,6 +8444,14 @@ def clear_derived_module(
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_limit_up_streak_day_facts"
                 ] += cursor.rowcount
+                from stock_a.storage.postgres.limit_research import (
+                    invalidate_limit_day_dependencies,
+                )
+
+                if source_raw.has_applied_migration(config, 123):
+                    invalidate_limit_day_dependencies(
+                        cursor, session=target_session, cutoff=cutoff
+                    )
             elif module_code == "CROSS_SECTION":
                 cursor.execute(
                     """DELETE FROM stock.source_cross_section_endpoints
@@ -8424,6 +8579,10 @@ def clear_derived_module(
                 deleted_by_session[target_session.isoformat()][
                     "stock.source_rps_pulse_t0_change_facts"
                 ] += cursor.rowcount
+                if cursor.rowcount and source_raw.has_applied_migration(config, 122):
+                    from .limit_research import refresh_limit_rps_changes
+
+                    refresh_limit_rps_changes(cursor, session=target_session)
             elif module_code == "SECTOR_FOLLOWUP":
                 cursor.execute(
                     """DELETE FROM stock.source_sector_pulse_followup_facts f
@@ -8490,6 +8649,7 @@ def clear_derived_module(
             )
             r05_t0_sessions = [row[0] for row in cursor.fetchall()]
             for t0_session in r05_t0_sessions:
+                _invalidate_limit_before_formal_cleanup(cursor, session=t0_session)
                 for table, query in (
                     (
                         "stock.formal_structure_first_events",
@@ -9396,6 +9556,7 @@ def clear_derived_module(
                 )
 
             for target_session in reversed(r05_invalidated_sessions):
+                _invalidate_limit_before_formal_cleanup(cursor, session=target_session)
                 cursor.execute(
                     """SELECT id FROM stock.formal_cohort_evaluations
                        WHERE target_session=%s ORDER BY id""",
@@ -17294,6 +17455,31 @@ def mark_progress_verified(
                WHERE j.job_id=%s AND j.status='RUNNING'""",
             (business_table, source_capture_id, job_id),
         )
+        if source_raw.has_applied_migration(config, 122):
+            if business_table in {
+                "stock.r03_sector_native_day_facts",
+                "stock.r03_sector_rotation_board_day_facts",
+            }:
+                from .limit_research import refresh_limit_board_dependencies
+
+                refresh_limit_board_dependencies(cursor, session=target_session)
+
+            if business_table in {
+                "stock.source_d1_structure_day_facts",
+                "stock.source_symbol_price_profiles",
+                "stock.d2_primary_episode_day_facts",
+            }:
+                from .limit_research import refresh_limit_birth_label_dependencies
+
+                refresh_limit_birth_label_dependencies(cursor, session=target_session)
+
+            if business_table in {
+                "stock.stock_risk_day_facts",
+                "stock.stock_radar_day_events",
+            }:
+                from .limit_research import refresh_limit_radar_dependencies
+
+                refresh_limit_radar_dependencies(cursor, session=target_session)
     clear_watermark_caches()
 
 
@@ -17630,6 +17816,31 @@ def mark_progress_cleared(
                WHERE j.job_id=%s AND j.status='RUNNING'""",
             (job_id,),
         )
+        if source_raw.has_applied_migration(config, 122):
+            if business_table in {
+                "stock.r03_sector_native_day_facts",
+                "stock.r03_sector_rotation_board_day_facts",
+            }:
+                from .limit_research import refresh_limit_board_dependencies
+
+                refresh_limit_board_dependencies(cursor, session=target_session)
+
+            if business_table in {
+                "stock.source_d1_structure_day_facts",
+                "stock.source_symbol_price_profiles",
+                "stock.d2_primary_episode_day_facts",
+            }:
+                from .limit_research import refresh_limit_birth_label_dependencies
+
+                refresh_limit_birth_label_dependencies(cursor, session=target_session)
+
+            if business_table in {
+                "stock.stock_risk_day_facts",
+                "stock.stock_radar_day_events",
+            }:
+                from .limit_research import refresh_limit_radar_dependencies
+
+                refresh_limit_radar_dependencies(cursor, session=target_session)
     clear_watermark_caches()
 
 

@@ -3845,6 +3845,48 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     max_quote_age_sessions=EXCLUDED.max_quote_age_sessions,updated_at=now()""",
                 benchmark_rows,
             )
+            industry_updates = [
+                row
+                for row in benchmark_rows
+                if row[3] == "PRIMARY_INDUSTRY" and row[5] is not None
+            ]
+            if industry_updates:
+                cursor.execute(
+                    "SELECT to_regclass('stock.limit_research_outcome') IS NOT NULL"
+                )
+                if cursor.fetchone()[0]:
+                    from stock_a.storage.postgres.limit_research import (
+                        invalidate_limit_industry,
+                    )
+
+                    observed_symbols = {
+                        f"OBS:{row[0]}": row[4]
+                        for row in obs_rows
+                        if row[4] and row[2] == "STOCK"
+                    }
+                    affected_industry: dict[int | None, set[str]] = {}
+                    for row in industry_updates:
+                        _, target, horizon, kind, ref, _, count = row[:7]
+                        symbol = observed_symbols.get(target)
+                        if symbol is None:
+                            continue
+                        prior = existing_benchmark_by_key.get((target, horizon, kind))
+                        # 引用、规模或原P0补缺也影响依赖同一冻结篮子的T+30。
+                        scope = (
+                            None
+                            if prior is None
+                            or (prior[3], prior[7]) != (ref, count)
+                            or (kind, ref) in p0_backfilled_scopes
+                            else horizon
+                        )
+                        affected_industry.setdefault(scope, set()).add(symbol)
+                    for horizon, symbols in affected_industry.items():
+                        invalidate_limit_industry(
+                            cursor,
+                            session=t0_session,
+                            symbols=sorted(symbols),
+                            horizon=horizon,
+                        )
         if m5_outcome_rows:
             cursor.executemany(
                 """INSERT INTO stock.formal_m5_control_outcomes (

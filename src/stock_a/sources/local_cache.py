@@ -808,6 +808,38 @@ def _symbol_bucket_name(sym_tok: str) -> str:
     return sym_tok
 
 
+def baostock_quarter_cache_path(
+    config: Mapping[str, Any],
+    *,
+    symbol: str,
+    family: str,
+    listing_start: date,
+    report_end: date,
+    for_write: bool = False,
+) -> Path | None:
+    """定位已有共享根下的有界财务原始响应槽位。"""
+    from stock_a.sources.baostock.financial import FINANCIAL_FAMILIES
+
+    api = FINANCIAL_FAMILIES[family][0]
+    token = _safe_symbol_token(symbol)
+    root = resolve_active_cache_root(config, create_if_missing=for_write)
+    if root is None:
+        return None
+    target = (
+        root
+        / "baostock"
+        / "stock_financial"
+        / api
+        / token
+        / f"{listing_start.isoformat()}_{report_end.isoformat()}.json.gz"
+    )
+    if not target.resolve().is_relative_to(root.resolve()):
+        raise SourceCacheError(
+            "SOURCE_CACHE_PATH_INVALID", "季度缓存路径超出合法共享根"
+        )
+    return target
+
+
 def _baostock_daily_path(
     root: Path,
     *,
@@ -1065,6 +1097,11 @@ def merge_baostock_daily_responses(
     required_fields: Sequence[str],
 ) -> dict[str, Any] | None:
     """安全合并多个已校验的 BaoStock 单证券日线片段；重叠日期值不一致直接拒绝。"""
+    from stock_a.sources.baostock.financial import (
+        VALUATION_FIELDS,
+        parse_native_metrics,
+    )
+
     if not segments:
         return None
     req_s = _validate_iso_date(req_start)
@@ -1111,7 +1148,7 @@ def merge_baostock_daily_responses(
         ):
             return None
         if common_fields is None:
-            common_fields = list(fields)
+            common_fields = [f for f in fields if f not in VALUATION_FIELDS]
         else:
             field_set = set(fields)
             common_fields = [f for f in common_fields if f in field_set]
@@ -1122,6 +1159,9 @@ def merge_baostock_daily_responses(
     rows_by_date: dict[str, dict[str, str]] = {}
     row_values_by_date: dict[str, list[str]] = {}
     row_completed_at_by_date: dict[str, str] = {}
+    valuations_by_date: dict[str, dict[str, str]] = {}
+    valuation_clocks: dict[str, str] = {}
+    valuation_field_clocks: dict[str, dict[str, str]] = {}
 
     for seg in segments:
         seg_rows = seg.get("rows")
@@ -1129,7 +1169,15 @@ def merge_baostock_daily_responses(
             return None
         seg_comp = str(seg["request_completed_at"])
         seg_row_clocks = seg.get("row_completed_at_by_date")
+        seg_valuations = seg.get("valuation_rows_by_date", {})
+        seg_valuation_clocks = seg.get("valuation_completed_at_by_date", {})
+        seg_field_clocks = seg.get("valuation_field_completed_at_by_date", {})
         if seg_row_clocks is not None and not isinstance(seg_row_clocks, Mapping):
+            return None
+        if any(
+            not isinstance(mapping, Mapping)
+            for mapping in (seg_valuations, seg_valuation_clocks, seg_field_clocks)
+        ):
             return None
         for row in seg_rows:
             if not isinstance(row, Mapping):
@@ -1156,6 +1204,46 @@ def merge_baostock_daily_responses(
                 row_clock = str(raw_row_clock)
             else:
                 row_clock = seg_comp
+            if adjustflag == "3":
+                valuation_row = seg_valuations.get(row_date_str, row)
+                if not isinstance(valuation_row, Mapping):
+                    return None
+                valuation = {
+                    field: valuation_row[field]
+                    for field in VALUATION_FIELDS
+                    if isinstance(valuation_row.get(field), str)
+                }
+                per_field = seg_field_clocks.get(row_date_str, {})
+                if not isinstance(per_field, Mapping):
+                    return None
+                for field, value in valuation.items():
+                    clock = per_field.get(
+                        field, seg_valuation_clocks.get(row_date_str, row_clock)
+                    )
+                    if not _is_valid_tz_iso(clock):
+                        continue
+                    values = valuations_by_date.setdefault(row_date_str, {})
+                    clocks = valuation_field_clocks.setdefault(row_date_str, {})
+                    previous = clocks.get(field)
+                    _, incoming_issues = parse_native_metrics({field: value}, (field,))
+                    _, previous_issues = parse_native_metrics(values, (field,))
+                    incoming_bad = incoming_issues.get(field) == "BAD_VALUE"
+                    previous_bad = previous_issues.get(field) == "BAD_VALUE"
+                    if previous is not None and incoming_bad and not previous_bad:
+                        continue
+                    if (
+                        previous is None
+                        or (previous_bad and not incoming_bad)
+                        or datetime.fromisoformat(clock)
+                        > datetime.fromisoformat(previous)
+                    ):
+                        values[field] = value
+                        clocks[field] = clock
+                    elif datetime.fromisoformat(clock) == datetime.fromisoformat(
+                        previous
+                    ):
+                        if values.get(field) != value:
+                            values.pop(field, None)
             norm_values: list[str] = []
             norm_row: dict[str, str] = {}
             for f in common_fields:
@@ -1184,6 +1272,12 @@ def merge_baostock_daily_responses(
     merged_raw_values = [row_values_by_date[d] for d in ordered_dates]
     ordered_row_clocks = {d: row_completed_at_by_date[d] for d in ordered_dates}
     all_completed_clocks = [*completed_clocks, *ordered_row_clocks.values()]
+    for day, values in valuations_by_date.items():
+        if values:
+            valuation_clocks[day] = max(
+                (valuation_field_clocks[day][field] for field in values),
+                key=datetime.fromisoformat,
+            )
     return {
         "status": "RESPONSE_RECEIVED",
         "query_error_code": "0",
@@ -1199,6 +1293,9 @@ def merge_baostock_daily_responses(
         "request_started_at": min(started_clocks, key=datetime.fromisoformat),
         "request_completed_at": max(all_completed_clocks, key=datetime.fromisoformat),
         "row_completed_at_by_date": ordered_row_clocks,
+        "valuation_rows_by_date": valuations_by_date,
+        "valuation_completed_at_by_date": valuation_clocks,
+        "valuation_field_completed_at_by_date": valuation_field_clocks,
         "capture_clock_role": capture_clock_role,
         "local_error": None,
         "sdk_version": sdk_version,
@@ -1552,6 +1649,7 @@ def write_baostock_daily_cache(
     end_date: str,
     adjustflag: str,
     query_fields: str,
+    required_fields: Sequence[str] | None = None,
     symbol_response: Mapping[str, Any],
     sdk_version: str | None,
     observation_context: str | None = None,
@@ -1615,8 +1713,10 @@ def write_baostock_daily_cache(
         payload["row_completed_at_by_date"] = {
             str(k): str(v) for k, v in sorted(raw_row_clocks.items())
         }
-    req_fields = tuple(f for f in query_fields.split(",") if f) or tuple(
-        response_fields
+    req_fields = (
+        tuple(required_fields)
+        if required_fields is not None
+        else tuple(f for f in query_fields.split(",") if f) or tuple(response_fields)
     )
     if (
         _validate_baostock_daily_payload(

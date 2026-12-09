@@ -1186,6 +1186,10 @@ def persist_source_rps_pulse_t0_change_facts(
                 (target_session,),
             )
             deleted_stale = int(cursor.rowcount)
+            if deleted_stale and source_raw.has_applied_migration(config, 122):
+                from .limit_research import refresh_limit_rps_changes
+
+                refresh_limit_rps_changes(cursor, session=target_session)
             return {
                 "status": "LEGITIMATE_ZERO",
                 "reason_code": "UPSTREAM_T0_COMPLETE_ZERO_MAPPED_RELATIONS",
@@ -1471,6 +1475,10 @@ def persist_source_rps_pulse_t0_change_facts(
             row_count=len(expected_rows),
             expected_row_count=len(expected_rows),
         )
+        from .limit_research import refresh_limit_rps_changes
+
+        if source_raw.has_applied_migration(config, 122):
+            refresh_limit_rps_changes(cursor, session=target_session)
 
     return {
         "status": "PERSISTED",

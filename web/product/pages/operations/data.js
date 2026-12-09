@@ -95,6 +95,16 @@ export async function fetchDailyScheduleStatus({ signal = null } = {}) {
   });
 }
 
+export function fetchValuationCoverage({ targetSession, signal = null }) {
+  return requestRead("/api/product/data-jobs/valuation-coverage", {
+    params: { target_session: targetSession },
+    priority: "normal",
+    domain: "operations",
+    cache: false,
+    signal,
+  });
+}
+
 export async function updateDailyScheduleSettings(
   payload,
   { signal = null } = {},
@@ -115,6 +125,14 @@ export async function triggerJobRetryNow({ signal = null } = {}) {
 export async function cancelWaitingJobRetry({ signal = null } = {}) {
   return requestWrite("/api/product/data-jobs/cancel-retry", {
     body: {},
+    signal,
+  });
+}
+
+export function fetchResearchAutoStatus({ signal }) {
+  return requestRead("/api/product/research-auto/status", {
+    domain: "operations",
+    cache: false,
     signal,
   });
 }

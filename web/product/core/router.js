@@ -15,6 +15,8 @@ export const VALID_ROUTES = new Set([
   "sectors",
   "stocks",
   "focus",
+  "catalysts",
+  "limit-up",
   "daily",
   "initialize",
   "diagnostics",
@@ -62,7 +64,13 @@ export function navigateTo(route, params = {}, { replace = false } = {}) {
 
 export function navigateToStock(
   symbol,
-  { from = null, boardKind = null, boardId = null, t0Date = null } = {},
+  {
+    from = null,
+    boardKind = null,
+    boardId = null,
+    t0Date = null,
+    tradeDate = null,
+  } = {},
 ) {
   navigateTo("stocks", {
     symbol,
@@ -70,19 +78,21 @@ export function navigateToStock(
     boardKind,
     boardId,
     t0Date,
+    tradeDate,
   });
 }
 
 export function navigateToSector(
   boardKind,
   boardId,
-  { tab = "members", from = null } = {},
+  { tab = "members", from = null, tradeDate = null } = {},
 ) {
   navigateTo("sectors", {
     boardKind,
     boardId,
     tab,
     from,
+    tradeDate,
   });
 }
 

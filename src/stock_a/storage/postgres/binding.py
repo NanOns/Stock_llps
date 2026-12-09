@@ -131,6 +131,14 @@ _MIGRATION_FILES = (
     "0117_forward_path_and_qfq_universe_cover_indexes.sql",
     "0118_completeness_ledger_tables.sql",
     "0119_source_completeness_input_scope.sql",
+    "0120_shared_fundamental_sources.sql",
+    "0121_limit_research_birth_and_coverage.sql",
+    "0122_limit_research_observations.sql",
+    "0123_limit_research_outcomes.sql",
+    "0124_catalyst_facts_and_links.sql",
+    "0125_fundamental_changes.sql",
+    "0126_limit_research_board_changes.sql",
+    "0127_fundamental_field_availability.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -231,6 +239,8 @@ _TASK_SCOPE_MIGRATIONS = {
     "T27_FORWARD_PATH_AND_QFQ_UNIVERSE_COVER_IDX_20261209": frozenset({117}),
     "T28_COMPLETENESS_LEDGER_TABLES_20261209": frozenset({118}),
     "T29_SOURCE_COMPLETENESS_INPUT_SCOPE_20261209": frozenset({119}),
+    "EXT01_20261205": frozenset(range(120, 127)),
+    "EXT06_20261206": frozenset({127}),
 }
 _BASE_TABLES = {
     "installation_identity",
@@ -544,6 +554,51 @@ _RELATIONS_BY_MIGRATION_COUNT[118] = _RELATIONS_BY_MIGRATION_COUNT[117] | {
     "module_session_completeness",
 }
 _RELATIONS_BY_MIGRATION_COUNT[119] = _RELATIONS_BY_MIGRATION_COUNT[118]
+_RELATIONS_BY_MIGRATION_COUNT[120] = _RELATIONS_BY_MIGRATION_COUNT[119] | {
+    "fund_profit_quarter",
+    "fund_operation_quarter",
+    "fund_growth_quarter",
+    "fund_balance_quarter",
+    "fund_cashflow_quarter",
+    "fund_dupont_quarter",
+    "fund_quarter_check",
+    "fund_valuation_day",
+    "fund_valuation_retry",
+}
+_RELATIONS_BY_MIGRATION_COUNT[121] = _RELATIONS_BY_MIGRATION_COUNT[120] | {
+    "limit_research_coverage_day",
+    "limit_research_coverage_board_day",
+    "limit_research_event",
+}
+_RELATIONS_BY_MIGRATION_COUNT[122] = _RELATIONS_BY_MIGRATION_COUNT[121] | {
+    "limit_tracking_day",
+    "limit_event_observation",
+    "limit_stock_day",
+}
+_RELATIONS_BY_MIGRATION_COUNT[123] = _RELATIONS_BY_MIGRATION_COUNT[122] | {
+    "limit_research_outcome",
+}
+_RELATIONS_BY_MIGRATION_COUNT[124] = _RELATIONS_BY_MIGRATION_COUNT[123] | {
+    "catalyst_expectation_baseline",
+    "catalyst_event",
+    "catalyst_evidence",
+    "catalyst_theme",
+    "catalyst_theme_event",
+    "catalyst_stock_relation",
+    "catalyst_stock_day",
+    "limit_catalyst_assessment",
+    "limit_catalyst_link",
+    "catalyst_source_coverage",
+    "catalyst_board_relation",
+    "catalyst_theme_day",
+}
+_RELATIONS_BY_MIGRATION_COUNT[125] = _RELATIONS_BY_MIGRATION_COUNT[124] | {
+    "fund_change_fact",
+}
+_RELATIONS_BY_MIGRATION_COUNT[126] = _RELATIONS_BY_MIGRATION_COUNT[125] | {
+    "limit_stock_board_change",
+}
+_RELATIONS_BY_MIGRATION_COUNT[127] = _RELATIONS_BY_MIGRATION_COUNT[126]
 
 
 class BindingRefused(Exception):

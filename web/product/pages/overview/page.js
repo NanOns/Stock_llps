@@ -7,6 +7,7 @@ import { renderDataTable } from "../../components/data-table.js";
 import { createEvidenceBlock } from "../../components/evidence.js";
 import { createStatusView } from "../../components/status-view.js";
 import { createTabBar } from "../../components/tabs.js";
+import { requestRead } from "../../core/api.js";
 import {
   changeToneClass,
   displayBoardName,
@@ -86,6 +87,13 @@ export function mount(root, routeContext) {
     navigateTo("focus", { tab: "tracking" }),
   );
   quickLinks.appendChild(focusBtn);
+  const limitLink = document.createElement("button");
+  limitLink.type = "button";
+  limitLink.className = "btn btn-sm";
+  limitLink.hidden = true;
+  limitLink.onclick = () =>
+    navigateTo("limit-up", { tradeDate: appState.tradeDate });
+  quickLinks.append(limitLink);
 
   header.append(left, quickLinks);
 
@@ -641,12 +649,36 @@ export function mount(root, routeContext) {
     const { signal } = activeCtrl;
     const gen = appState.dateGeneration;
     const tradeDate = appState.tradeDate;
+    limitLink.hidden = true;
 
     state.market = null;
     state.sectors = null;
     state.stocks = null;
     state.errors = {};
     renderBody();
+
+    requestRead("/api/product/limit-up/daily", {
+      params: { target_session: tradeDate, limit: 1 },
+      domain: "limit-up",
+      tradeDate,
+      cache: false,
+      signal,
+    })
+      .then((result) => {
+        const count = result.coverage?.confirmed_total;
+        if (
+          destroyed ||
+          signal.aborted ||
+          gen !== appState.dateGeneration ||
+          !(count > 0)
+        )
+          return;
+        limitLink.textContent = `已确认涨停 ${count} 只`;
+        limitLink.hidden = false;
+      })
+      .catch(() => {
+        // 专题未就绪时继续显示现役市场总览。
+      });
 
     // 三块独立并发拉取，各自到达即局部渲染，不再互相等待阻塞首屏
     fetchMarketSummary({ tradeDate, signal })

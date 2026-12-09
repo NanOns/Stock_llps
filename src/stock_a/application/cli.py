@@ -44,6 +44,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return _EXIT_OK
     try:
+        if args.command == "research-auto":
+            from stock_a.application.cli_commands.research_auto import run_research_auto
+
+            return run_research_auto(args)
         if args.command == "doctor":
             return _run_doctor(args)
         if args.command == "pg-identity":

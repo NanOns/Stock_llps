@@ -23,7 +23,11 @@ from stock_a.research.market_indices import (
     evaluate_index_day_factors,
 )
 from stock_a.storage.postgres import completeness_ledger
-from stock_a.storage.postgres.source_raw import RawSourcePgError, _transaction
+from stock_a.storage.postgres.source_raw import (
+    RawSourcePgError,
+    _transaction,
+    has_applied_migration,
+)
 
 
 def _to_dec(val: Fraction | Decimal | None, scale: int) -> Decimal | None:
@@ -572,6 +576,7 @@ def persist_market_index_daily_bars(
     rows: Iterable[Mapping[str, Any]],
     captured_at: datetime | None = None,
     pit_status: str = "NON_PIT_RETROSPECTIVE",
+    primary_market_symbol: str | None = None,
 ) -> dict[str, Any]:
     """单事务幂等写入通用参考指数日线表（INDEX_POINT/RAW_UNADJUSTED）；同键异内容拒绝回滚。"""
     if type(source_capture_id) is not int or source_capture_id <= 0:
@@ -712,6 +717,38 @@ def persist_market_index_daily_bars(
                 ),
             )
             inserted += 1
+            endpoint = (
+                item["official_code"],
+                item["bar_status"],
+                item["close_points"],
+                item["price_quality"],
+            )
+            if has_applied_migration(config, 123) and (
+                existing is None
+                or (existing[1], existing[2], existing[6], existing[11]) != endpoint
+            ):
+                cursor.execute(
+                    """
+                    WITH revised AS (
+                        UPDATE stock.limit_research_outcome o
+                           SET market_return = NULL, market_excess = NULL, market_quality = 'NOT_COMPUTED',
+                               invalidated_at = CURRENT_TIMESTAMP
+                          FROM stock.limit_research_event e
+                         WHERE o.limit_event_id = e.limit_event_id
+                           AND (o.market_benchmark_symbol = %s OR %s)
+                           AND (e.t0_session = %s OR o.due_session = %s)
+                        RETURNING o.due_session
+                    )
+                    UPDATE stock.limit_tracking_day d SET needs_refresh = TRUE
+                    WHERE d.trade_date IN (SELECT due_session FROM revised)
+                    """,
+                    (
+                        item["source_symbol"],
+                        item["source_symbol"] == primary_market_symbol,
+                        item["session_date"],
+                        item["session_date"],
+                    ),
+                )
         touched_sessions = sorted(
             {
                 item["session_date"]

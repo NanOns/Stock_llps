@@ -8,17 +8,20 @@ import { createStatusView } from "../../components/status-view.js";
 import { apiMetrics } from "../../core/api.js";
 import { formatDurationMs, formatInt } from "../../core/format.js";
 import { statusLabel } from "../../core/labels.js";
-import { appState } from "../../core/state.js";
+import { appState, subscribe } from "../../core/state.js";
 import {
   fetchDataJobCapabilities,
+  fetchResearchAutoStatus,
   fetchSourceCacheStatus,
+  fetchValuationCoverage,
   pruneSourceCache,
   reorganizeSourceCache,
 } from "./data.js";
+import { renderLimitProduction } from "./progress.js";
 
 export function mount(root) {
   let destroyed = false;
-  let ctrl = new AbortController();
+  let ctrl = null;
 
   root.innerHTML = "";
   const header = document.createElement("div");
@@ -50,6 +53,9 @@ export function mount(root) {
   }
 
   async function loadDiag() {
+    ctrl?.abort();
+    ctrl = new AbortController();
+    const { signal } = ctrl;
     body.innerHTML = "";
     body.appendChild(renderLocalSessionMetrics());
 
@@ -60,11 +66,14 @@ export function mount(root) {
     });
     body.appendChild(loadingBox);
 
-    const [capRes, cacheRes] = await Promise.allSettled([
-      fetchDataJobCapabilities({ signal: ctrl.signal }),
-      fetchSourceCacheStatus({ signal: ctrl.signal }),
+    const targetSession = appState.tradeDate;
+    const [capRes, cacheRes, valuationRes, autoRes] = await Promise.allSettled([
+      fetchDataJobCapabilities({ signal }),
+      fetchSourceCacheStatus({ signal }),
+      targetSession ? fetchValuationCoverage({ targetSession, signal }) : null,
+      fetchResearchAutoStatus({ signal }),
     ]);
-    if (destroyed) return;
+    if (destroyed || signal.aborted) return;
     loadingBox.remove();
 
     if (capRes.status === "fulfilled") {
@@ -279,14 +288,110 @@ export function mount(root) {
       cachePanel.append(cacheHead, cacheBody);
       body.appendChild(cachePanel);
     }
+
+    if (autoRes.status === "fulfilled") {
+      const auto = autoRes.value;
+      body.append(
+        createEvidenceBlock({
+          summary: "事件催化与涨停研究提交",
+          open: true,
+          rows: [
+            ["研究记录状态", statusLabel(auto.status)],
+            ["本机提交权限", auto.submit_authorized ? "已配置" : "未启用"],
+            ["最近事件接收时钟", auto.last_event_accepted_at],
+            ["最近研究结果接收时钟", auto.last_submission_accepted_at],
+            ["研究自然日", auto.last_submission_research_date],
+            ["最近实际行情锚", auto.market_session],
+            ["当前研究自然日", auto.research_date],
+            ["待核涨停样本", formatInt(auto.pending_limit_events)],
+            ["最早待核 T0", auto.earliest_pending_t0_session],
+            ...(auto.market_source_gaps || []).map((range) => [
+              `${range.source_domain} · 市场待查`,
+              range.requested_from
+                ? `${range.requested_from} 至 ${range.requested_through} · ${statusLabel(range.coverage_status)}`
+                : statusLabel(range.coverage_status),
+            ]),
+            ...auto.coverage.map((range) => [
+              range.source_domain,
+              `${statusLabel(range.status)} · ${formatInt(range.ranges)} 个范围`,
+            ]),
+          ],
+        }),
+      );
+    } else {
+      body.append(
+        createStatusView({
+          kind: "error",
+          inline: true,
+          title: "研究提交与覆盖状态读取失败",
+          detail: autoRes.reason?.message || "",
+        }),
+      );
+    }
+
+    if (valuationRes.status === "fulfilled" && valuationRes.value) {
+      const coverage = valuationRes.value;
+      const checks = coverage.quarter_checks;
+      const limit = coverage.limit_research;
+      if (limit) body.appendChild(renderLimitProduction(limit));
+      body.appendChild(
+        createEvidenceBlock({
+          summary: "RAW3 日频估值覆盖",
+          open: true,
+          rows: [
+            ["观察日", coverage.target_session],
+            ["已入库价格范围内的状态", statusLabel(coverage.status)],
+            ["估值响应覆盖", statusLabel(coverage.response_status)],
+            ["已入库 RAW3 键", formatInt(coverage.raw_keys)],
+            ["已取得估值响应", formatInt(coverage.valuation_rows)],
+            ["已发起请求仍待补的估值键", formatInt(coverage.pending_retries)],
+            ...[
+              ["pe_ttm", "滚动市盈率"],
+              ["pb_mrq", "市净率"],
+              ["ps_ttm", "滚动市销率"],
+              ["pcf_ncf_ttm", "滚动市现率"],
+            ].map(([key, label]) => [
+              `${label}有效值 / 字段响应`,
+              `${formatInt(coverage.fields?.[key])} / ${formatInt(coverage.field_responses?.[key])}`,
+            ]),
+          ],
+        }),
+      );
+      body.appendChild(
+        createEvidenceBlock({
+          summary: "季频财务检查",
+          rows: [
+            ["检查状态", statusLabel(checks.status)],
+            ["来源授权", checks.network_authorized ? "已授权" : "未启用"],
+            ...checks.items.map((item) => [
+              `${item.family} · ${statusLabel(item.last_result)}`,
+              `已检查 ${formatInt(item.checked_keys)} · 已到复查时间 ${formatInt(item.due_checked_keys)} · 最近 ${item.last_checked_at}`,
+            ]),
+          ],
+        }),
+      );
+    } else if (valuationRes.status === "rejected") {
+      body.appendChild(
+        createStatusView({
+          kind: "error",
+          inline: true,
+          title: "估值覆盖读取失败",
+          detail: valuationRes.reason?.message || "",
+        }),
+      );
+    }
   }
 
+  const unsubscribeDate = subscribe("date-changing", loadDiag);
+  const unsubscribeData = subscribe("business-data-updated", loadDiag);
   loadDiag();
 
   return {
     unmount() {
       destroyed = true;
-      ctrl.abort();
+      ctrl?.abort();
+      unsubscribeDate();
+      unsubscribeData();
     },
   };
 }

@@ -30,6 +30,9 @@ import {
 } from "../../core/format.js";
 import {
   coordinateLabel,
+  FINANCIAL_CHANGE_LABELS,
+  FINANCIAL_FAMILY_LABELS,
+  FINANCIAL_METRIC_LABELS,
   reasonLabel,
   riskLabel,
   scenarioDescription,
@@ -38,9 +41,14 @@ import {
   statusTagClass,
   structureLabel,
 } from "../../core/labels.js";
+import {
+  financialChangeEvidence,
+  formatFinancialValue,
+} from "../../core/financial-display.js";
 import { navigateTo, navigateToSector } from "../../core/router.js";
 import {
   fetchStockFocusHistory,
+  fetchStockFundamental,
   fetchStockIdentity,
   fetchStockLooSupport,
   fetchStockPeriods,
@@ -124,6 +132,23 @@ export function mountStockDetailView(
       onSelectSibling?.(siblings[curIdx + 1]),
     );
     navBox.append(prevBtn, nextBtn);
+  }
+  for (const [route, label] of [
+    ["catalysts", "事件催化"],
+    ["limit-up", "当日涨停样本"],
+  ]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-sm";
+    button.textContent = label;
+    button.addEventListener("click", () =>
+      navigateTo(route, {
+        symbol,
+        tradeDate,
+        ...(route === "catalysts" ? { researchDate: tradeDate } : {}),
+      }),
+    );
+    navBox.append(button);
   }
   topBar.append(leftBox, navBox);
 
@@ -282,7 +307,7 @@ export function mountStockDetailView(
   );
   explainPanel.append(explainHeader, explainBody);
 
-  // 4. 底部 6 标签深度分析区
+  // 底部深度分析区
   const detailPanel = document.createElement("div");
   detailPanel.className = "panel";
   const detailHeader = document.createElement("div");
@@ -294,6 +319,7 @@ export function mountStockDetailView(
       { id: "relative", label: "相对地位与LOO" },
       { id: "admission", label: "入选与未入选解释" },
       { id: "history", label: "历史跟踪" },
+      { id: "fundamental", label: "基本面与估值" },
       { id: "evidence", label: "数据证据" },
     ],
     activeId: "structure",
@@ -1090,6 +1116,11 @@ export function mountStockDetailView(
     const row = extractStockRow();
     const tab = viewState.detailTab;
 
+    if (tab === "fundamental") {
+      renderFundamentalTab();
+      return;
+    }
+
     if (tab === "structure") {
       const qfqPts = viewState.qfqTimeline?.points || [];
       const latest = qfqPts[qfqPts.length - 1] || {};
@@ -1500,6 +1531,181 @@ export function mountStockDetailView(
         ],
       }),
     );
+  }
+
+  function renderFundamentalTab() {
+    const view = document.createElement("select");
+    view.setAttribute("aria-label", "财务研究视角");
+    view.add(new Option("当前复盘", "RETROSPECTIVE"));
+    view.add(new Option("当时可得", "AS_KNOWN"));
+    const host = document.createElement("div");
+    detailBody.append(view, host);
+    let requestId = 0;
+
+    async function load() {
+      const id = ++requestId;
+      const { signal } = activeCtrl;
+      host.replaceChildren(
+        createStatusView({
+          kind: "loading",
+          inline: true,
+          title: "读取财务与估值…",
+        }),
+      );
+      try {
+        const result = await fetchStockFundamental({
+          tradeDate,
+          symbol,
+          view: view.value,
+          signal,
+        });
+        if (destroyed || !host.isConnected || id !== requestId) return;
+        host.replaceChildren(
+          createEvidenceBlock({
+            summary: "日频估值与历史分位",
+            open: true,
+            rows: [
+              ["观察日", result.as_of],
+              ["研究截止时钟", result.cutoff],
+              ["数据状态", statusLabel(result.quality)],
+              ["历史限制", result.historical_limitation],
+              [
+                "估值样本上市段",
+                result.listing_start || "缺少可证上市段，历史分位暂不可算",
+              ],
+              ...[
+                ["pe_ttm", "滚动市盈率"],
+                ["pb_mrq", "市净率"],
+                ["ps_ttm", "滚动市销率"],
+                ["pcf_ncf_ttm", "滚动市现率（现金净增加额）"],
+              ].flatMap(([key, label]) => {
+                const rank = result.valuation.ranks[key];
+                return [
+                  [`${label}（倍）`, result.valuation.current?.[key]],
+                  [
+                    `${label}可用时钟`,
+                    result.valuation.current?.[`${key}_observed_at`],
+                  ],
+                  [`${label}分位`, formatPercent(rank.percentile)],
+                  [
+                    `${label}样本`,
+                    rank.count
+                      ? `${rank.count} 个 · ${rank.first_session} 至 ${rank.last_session}`
+                      : "无有效样本",
+                  ],
+                ];
+              }),
+            ],
+          }),
+        );
+        for (const item of result.changes || []) {
+          host.append(createEvidenceBlock(financialChangeEvidence(item)));
+        }
+        const metadata = {
+          source_symbol: "来源代码",
+          listing_start: "上市段起日",
+          report_end: "报告截止日",
+          published_date: "披露日",
+          captured_at: "采集时钟",
+          value_available_at: "可用时钟",
+          quality: "数据质量",
+          first_observed_at: "报告首次观察时钟",
+        };
+        for (const [family, reports] of Object.entries(result.reports)) {
+          if (!reports.length) {
+            host.append(
+              createEvidenceBlock({
+                summary: `${FINANCIAL_FAMILY_LABELS[family]} · 暂无该视角可得报告`,
+                rows: [["状态", "NOT_COMPUTED"]],
+              }),
+            );
+            continue;
+          }
+          for (const report of reports) {
+            host.append(
+              createEvidenceBlock({
+                summary: `${FINANCIAL_FAMILY_LABELS[family]} · ${report.report_end}`,
+                rows: [
+                  ...Object.entries(report)
+                    .filter(
+                      ([key]) =>
+                        key in metadata || key in FINANCIAL_METRIC_LABELS,
+                    )
+                    .flatMap(([key, value]) => {
+                      if (key in metadata) return [[metadata[key], value]];
+                      const label = FINANCIAL_METRIC_LABELS[key];
+                      const contract = result.field_contracts?.[family]?.[key];
+                      return [
+                        [
+                          `${label}（${contract?.source_field || key}）`,
+                          formatFinancialValue(value, contract?.unit),
+                        ],
+                        [`${label}可得时钟`, report.field_availability?.[key]],
+                        [`${label}口径限制`, contract?.reason],
+                      ];
+                    }),
+                  ...Object.entries(report.field_issues || {}).map(
+                    ([key, issue]) => [
+                      key === "pubDate" ? "披露日" : key,
+                      statusLabel(issue, FINANCIAL_CHANGE_LABELS),
+                    ],
+                  ),
+                ],
+              }),
+            );
+          }
+        }
+        if (result.valuation.series.length) {
+          host.append(
+            createEvidenceBlock({
+              summary: "最近估值序列（倍）",
+              rows: result.valuation.series.slice(-20).map((item) => [
+                item.trade_date,
+                [
+                  ["市盈率", item.pe_ttm],
+                  ["市净率", item.pb_mrq],
+                  ["市销率", item.ps_ttm],
+                  ["现金净增加额市现率", item.pcf_ncf_ttm],
+                ]
+                  .map(([label, value]) => `${label} ${value ?? "缺证"}`)
+                  .join(" · "),
+              ]),
+            }),
+          );
+        }
+        const events = document.createElement("button");
+        events.type = "button";
+        events.textContent = "查看该证券的事件时间轴";
+        events.onclick = () =>
+          navigateTo("catalysts", {
+            symbol,
+            tradeDate,
+            researchDate: tradeDate,
+          });
+        host.append(events);
+      } catch (error) {
+        if (
+          destroyed ||
+          !host.isConnected ||
+          id !== requestId ||
+          signal.aborted
+        )
+          return;
+        host.replaceChildren(
+          createStatusView({
+            kind: "error",
+            inline: true,
+            title: "基本面读取失败",
+            detail: error.message,
+            actionLabel: "重试",
+            onAction: load,
+          }),
+        );
+      }
+    }
+
+    view.addEventListener("change", load);
+    load();
   }
 
   let chartSeq = 0;

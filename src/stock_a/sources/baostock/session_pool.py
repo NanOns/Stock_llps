@@ -359,6 +359,7 @@ def worker_fetch_daily_range_chunk(
     adjustflag: str,
     timeout_seconds: float,
     max_rows_per_symbol: int,
+    query_fields: str = _QUERY_FIELDS,
 ) -> dict[str, Any]:
     """Worker 进程函数：在独立长连接上拉取一批证券的日线范围数据（不连 PG）。"""
     started_at = _timestamp()
@@ -421,7 +422,7 @@ def worker_fetch_daily_range_chunk(
                 query_calls += 1
                 result = sdk.query_history_k_data_plus(
                     source_code,
-                    _QUERY_FIELDS,
+                    query_fields,
                     start_date=start_date,
                     end_date=end_date,
                     frequency="d",
@@ -445,7 +446,7 @@ def worker_fetch_daily_range_chunk(
                             query_calls += 1
                             result = sdk.query_history_k_data_plus(
                                 source_code,
-                                _QUERY_FIELDS,
+                                query_fields,
                                 start_date=start_date,
                                 end_date=end_date,
                                 frequency="d",

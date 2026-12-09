@@ -235,6 +235,7 @@ export function mount(root) {
         (plan.intraday_cutoff_adjusted
           ? `当前早于 18:30 缓冲门槛或非交易日，目标日已自动对齐至最近可用交易日 ${plan.target_session || plan.research_cutoff || "—"}`
           : "—");
+      const researchScope = plan.daily_scope_summary;
 
       const planTiming = plan.plan_timing || null;
       let timingText = "—";
@@ -311,6 +312,18 @@ export function mount(root) {
                   : `只读保护（${caps?.execution_reason || "未开启写授权"}）`,
             ],
             ["说明", summaryNote],
+            ...(researchScope
+              ? [
+                  ["已到期季报检查数", researchScope.fundamental_due_checks],
+                  [
+                    "已存季报派生待补",
+                    researchScope.fund_change_pending ? "有待补记录" : null,
+                  ],
+                  ["估值待补会话", researchScope.valuation_pending_session],
+                  ["财务计划检查", researchScope.fundamental_plan_error],
+                  ["涨停专题计划检查", researchScope.limit_scope_error],
+                ]
+              : []),
           ],
         }),
       );

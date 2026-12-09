@@ -14,10 +14,17 @@ import {
   statusLabel,
   statusTagClass,
 } from "../../core/labels.js";
-import { notifyBusinessDataUpdated, setRunningJob } from "../../core/state.js";
+import {
+  appState,
+  notifyBusinessDataUpdated,
+  setRunningJob,
+  subscribe,
+} from "../../core/state.js";
 import {
   cancelWaitingJobRetry,
   fetchLatestDataJob,
+  fetchResearchAutoStatus,
+  fetchValuationCoverage,
   startDataJob,
   triggerJobRetryNow,
 } from "./data.js";
@@ -523,11 +530,34 @@ function buildStageCard(st, { expandedGroups, onToggleGroup }) {
   return card;
 }
 
+export function renderLimitProduction(limit) {
+  return createEvidenceBlock({
+    summary: "涨停专题确定性生产",
+    open: true,
+    rows: [
+      ["T0 发现状态", statusLabel(limit.birth_status)],
+      ["已确认 T0", formatInt(limit.confirmed_t0)],
+      ["观察状态", statusLabel(limit.tracking_status)],
+      ["覆盖完整的观察会话", formatInt(limit.observed_sessions)],
+      [
+        "活动证券 / 身份未决样本",
+        `${formatInt(limit.active_stocks)} / ${formatInt(limit.unresolved_events)}`,
+      ],
+      ["期限状态", statusLabel(limit.outcome_status)],
+      ...limit.outcomes.map((term) => [
+        `T+${term.horizon} · ${term.birth_session}`,
+        `${statusLabel(term.status)} · 已生成 ${formatInt(term.generated)} / 确认到期 ${formatInt(term.confirmed_due)} · 指标待补 ${formatInt(term.pending_refresh)}`,
+      ]),
+    ],
+  });
+}
+
 export function mountJobProgressPanel(container, { mode }) {
   let destroyed = false;
   let timer = null;
   let tickTimer = null;
   let ctrl = null;
+  let coverageCtrl = null;
   let prevRunningId = null;
   let backoffMs = 2000;
   let stageFilter = "all"; // all | active | pending | done
@@ -556,7 +586,10 @@ export function mountJobProgressPanel(container, { mode }) {
   refreshBtn.type = "button";
   refreshBtn.className = "btn btn-sm";
   refreshBtn.textContent = "立即刷新";
-  refreshBtn.addEventListener("click", () => pollOnce());
+  refreshBtn.addEventListener("click", () => {
+    pollOnce();
+    loadResearchCoverage();
+  });
   head.append(headLeft, refreshBtn);
 
   const body = document.createElement("div");
@@ -568,7 +601,9 @@ export function mountJobProgressPanel(container, { mode }) {
       title: "正在读取最新任务实时状态…",
     }),
   );
-  panel.append(head, body);
+  const coverageHost = document.createElement("div");
+  coverageHost.className = "panel-body";
+  panel.append(head, body, coverageHost);
   container.appendChild(panel);
 
   /** 每秒本地跳动计时器，刷新所有带 data-started-at / 心跳时间的节点，避免界面静态假死 */
@@ -606,6 +641,76 @@ export function mountJobProgressPanel(container, { mode }) {
 
   tickTimer = setInterval(updateLiveClocks, 1000);
 
+  async function loadResearchCoverage() {
+    coverageCtrl?.abort();
+    coverageCtrl = new AbortController();
+    const { signal } = coverageCtrl;
+    const targetSession = appState.tradeDate;
+    coverageHost.replaceChildren();
+    if (!targetSession) return;
+    const [valuation, auto] = await Promise.allSettled([
+      fetchValuationCoverage({ targetSession, signal }),
+      fetchResearchAutoStatus({ signal }),
+    ]);
+    if (destroyed || signal.aborted) return;
+    if (valuation.status === "fulfilled") {
+      const coverage = valuation.value;
+      coverageHost.append(
+        createEvidenceBlock({
+          summary: `财务覆盖 · ${targetSession}`,
+          rows: [
+            [
+              "RAW3 已取得估值响应 / 已落库价格键",
+              `${formatInt(coverage.valuation_rows)} / ${formatInt(coverage.raw_keys)}`,
+            ],
+            ["估值状态", statusLabel(coverage.status)],
+            ["估值响应覆盖", statusLabel(coverage.response_status)],
+            ["已发起请求仍待补的估值键", formatInt(coverage.pending_retries)],
+            ["季频检查状态", statusLabel(coverage.quarter_checks.status)],
+            ...coverage.quarter_checks.items.map((item) => [
+              `${item.family} · ${statusLabel(item.last_result)}`,
+              `已检查 ${formatInt(item.checked_keys)} · 已到复查时间 ${formatInt(item.due_checked_keys)}`,
+            ]),
+          ],
+        }),
+      );
+      if (coverage.limit_research)
+        coverageHost.append(renderLimitProduction(coverage.limit_research));
+    } else {
+      coverageHost.append(
+        createStatusView({
+          kind: "error",
+          inline: true,
+          title: "财务和涨停生产覆盖读取失败",
+        }),
+      );
+    }
+    if (auto.status === "fulfilled") {
+      coverageHost.append(
+        createEvidenceBlock({
+          summary: "事件研究覆盖",
+          rows: [
+            ["提交状态", statusLabel(auto.value.status)],
+            ["最近研究结果接收", auto.value.last_submission_accepted_at],
+            ["研究自然日", auto.value.last_submission_research_date],
+            ["待核涨停样本", formatInt(auto.value.pending_limit_events)],
+            ...auto.value.coverage.map((range) => [
+              range.source_domain,
+              `${statusLabel(range.status)} · ${formatInt(range.ranges)} 个范围`,
+            ]),
+          ],
+        }),
+      );
+    } else {
+      coverageHost.append(
+        createStatusView({
+          kind: "error",
+          inline: true,
+          title: "事件研究覆盖读取失败",
+        }),
+      );
+    }
+  }
   function renderJob(data, error = lastRefreshError) {
     body.innerHTML = "";
     if (error) {
@@ -1157,7 +1262,13 @@ export function mountJobProgressPanel(container, { mode }) {
     }
   };
   document.addEventListener("visibilitychange", onVisibility);
+  const unsubscribeDate = subscribe("date-changing", loadResearchCoverage);
+  const unsubscribeData = subscribe(
+    "business-data-updated",
+    loadResearchCoverage,
+  );
   pollOnce();
+  loadResearchCoverage();
 
   return {
     refresh: pollOnce,
@@ -1166,6 +1277,9 @@ export function mountJobProgressPanel(container, { mode }) {
       clearTimeout(timer);
       clearInterval(tickTimer);
       if (ctrl) ctrl.abort();
+      coverageCtrl?.abort();
+      unsubscribeDate();
+      unsubscribeData();
       document.removeEventListener("visibilitychange", onVisibility);
     },
   };

@@ -28,6 +28,8 @@ const ROUTE_LOADERS = {
   sectors: () => import("./pages/sectors/page.js"),
   stocks: () => import("./pages/stocks/page.js"),
   focus: () => import("./pages/focus/page.js"),
+  catalysts: () => import("./pages/catalysts/page.js"),
+  "limit-up": () => import("./pages/limit-up/page.js"),
   daily: () => import("./pages/operations/daily.js"),
   initialize: () => import("./pages/operations/initialize.js"),
   diagnostics: () => import("./pages/operations/diagnostics.js"),
@@ -36,6 +38,7 @@ const ROUTE_LOADERS = {
 let currentRouteName = null;
 let currentPageHandle = null;
 let routeSeq = 0;
+let lastRenderedHash = null;
 let globalJobTimer = null;
 let globalJobWasRunning = false;
 
@@ -127,7 +130,17 @@ function updateDateControls() {
 }
 
 async function renderRoute() {
-  const ctx = parseHash(window.location.hash);
+  const hash = window.location.hash;
+  const ctx = parseHash(hash);
+  const requestedDate = ctx.params.tradeDate;
+  if (
+    hash !== lastRenderedHash &&
+    requestedDate !== appState.tradeDate &&
+    appState.availableDates.includes(requestedDate)
+  ) {
+    selectTradeDate(requestedDate);
+  }
+  lastRenderedHash = hash;
   updateNavActive(ctx.route);
 
   const mainEl = document.getElementById("app-main");

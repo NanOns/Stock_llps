@@ -1,6 +1,6 @@
 # Stock A AGENTS.md：共同开发、数据安全与交付规范 R14
 
-合同：`STOCK-A-AGENT-RULES/R14`。适用唯一工作区 `G:/codex work/Stock A`，对 Codex、Antigravity 及获准开发工具共同生效。本文件是共同边界与最低执行纪律；`GEMINI.md` 为 Antigravity 工作法，不改变本文件、业务合同或授权。常驻规则须精炼且完整加载（Antigravity 单文件上限 24,000 B、共享 20,000 token 预算）；修改业务前按需抽取 [PROJECT_SPEC.md](PROJECT_SPEC.md)、[产品需求.md](docs/requirements/产品需求.md)、[算法合同与升级规则.md](docs/design/算法合同与升级规则.md) 与 [工程与存储规范.md](docs/design/工程与存储规范.md)，禁止凭记忆编码。
+合同：`STOCK-A-AGENT-RULES/R14`。适用 Stock A 及 A22 授权工作树，对 Codex、Antigravity 与获准开发工具共同生效。`GEMINI.md` 不改变规则或授权。完整加载常驻规则（Antigravity 单文件上限 24,000 B、共享 20,000 token）；修改业务前按需读取 [PROJECT_SPEC.md](PROJECT_SPEC.md)、[产品需求.md](docs/requirements/产品需求.md)、[算法合同与升级规则.md](docs/design/算法合同与升级规则.md) 与 [工程与存储规范.md](docs/design/工程与存储规范.md)，禁止凭记忆编码。
 
 ## A01 项目身份
 - 个人 Windows 本地 A 股盘后研究软件，非商业平台、自动交易或分布式系统。优先级：金融数值、时间语义与数据安全 → 正常用户路径与真实闭环 → 原功能保护与必要回归 → 效率与 Token → 文档形式。
@@ -23,7 +23,7 @@
 
 ## A05 来源分工与双价格坐标
 - BaoStock 为股票 OHLC 唯一正式主源：`adjustflag=3` 未复权用于真实交易价、涨跌停制度、原始量额/换手；`adjustflag=2` 前复权用于跨日连续收益、MA/ATR、趋势、突破回踩及日周月结构。双坐标独立采集保存，禁混用、合并或由复权价反推原始成交额；后验前复权标 `NON_PIT`。
-- TDX 仅提供行业/GN 概念目录与成员；本地 `D:/new_tdx` 及配置源根永久只读（含子进程、链接、解压、缓存、日志），仅按明确授权读取行业/GN 成员。禁恢复 TDX 股票价格回退、公告解析、自研复权及新闻/资讯/题材映射。本地 TDX 缺失不阻断普通 BaoStock 任务。
+- TDX 仅提供行业/GN 概念目录与成员；本地 `D:/new_tdx` 及配置源根永久只读（含子进程、链接、解压、缓存、日志），仅按明确授权读取行业/GN 成员。禁恢复 TDX 股票价格回退、公告解析、自研复权及旧新闻/题材映射。R3 授权共享 BaoStock 财务与估值、公开事件证据及受控 Auto 的静态实现，真实采集与调度仍按 A07 授权。本地 TDX 缺失不阻断普通 BaoStock 任务。
 - 来源能力按字段与消费者判定，登录/包名/HTTP 成功或代码池不等于数据可用。请求须绑定正式配置护栏，区分事前预算预扣与实际发送/失败结算，核实整任务总预算及锁连接存活（失联即停）。TDX 源包 SHA 仅留接收校验入口，禁向下游传 SHA，不伪造 BaoStock 包摘要。
 
 ## A06 动态市场、证券身份与研究范围
@@ -82,7 +82,7 @@
 - 可修代码/SQL/接口缺陷本轮直修；真实前置缺失仅局部阻断对应依赖（未来会话标 `NOT_DUE/WAIT_FUTURE`），其余独立目标继续；禁因猜测风险停工、新建门禁或重复索要已有权限。
 
 ## A22 Git 白名单、分支授权与禁止 LFS
-- 唯一开发分支 `dev`，远端 `origin=https://github.com/NanOns/Stock_llps.git`，授权内正常中文提交并 `git push origin dev`；禁操作/合并/推送 `main`、force push、改远端或建额外长期分支。推送不等于生产切换。
+- 日常开发分支 `dev`，远端 `origin=https://github.com/NanOns/Stock_llps.git`，授权内正常中文提交并 `git push origin dev`。EXT01、EXT02 按用户授权仅在独立 `G:/codex work/Stock A_ext` 工作树施工并提交、推送 `dev-ext`，合并另行授权。禁操作/合并/推送 `main`、force push、改远端或建额外长期分支。推送不等于生产切换。
 - 白名单仅限：`src/`、`web/`、`migrations/`、`resources/`、`config/` 无密生产内容，根 `AGENTS.md / GEMINI.md / PROJECT_SPEC.md / README.md`，`docs/requirements|design|changes/` 正式规范，必要业务依赖/锁定/打包清单，最小 `.gitignore / .gitattributes` 及唯一守卫 `devtools/stock_a_git_guard.py`（其它 `devtools/` 不开放）。测试、fixture、任务卡、`RESULT_*.md`、回执、日志、截图、缓存、快照、安装包、密钥及 IDE 状态严禁入 Git。
 - 保持本地 `pre-commit / pre-push` 守卫有效，守卫不入业务依赖；禁 `git add -f`、`--no-verify` 或关钩子。提交前逐文件查 `git diff --cached`，误暂存仅撤索引不删用户文件。全面禁 Git LFS（`.gitattributes` 禁 `lfs`），不恢复已删旧仓。
 

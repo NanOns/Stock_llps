@@ -153,6 +153,26 @@ def _numeric_column(
     return values, None
 
 
+def _prior_activity_ratio(
+    history: Sequence[CoreObservation], period: int, *, field: str, invalid_reason: str
+) -> FieldValue:
+    """按原有严格 actual 窗口计算当前量额与前序均值的比值。"""
+    prior, reason = _actual_window(history, period, exclude_current=True)
+    prior_values, value_reason = (
+        _numeric_column(prior, field, nonnegative=True)
+        if not reason
+        else (None, reason)
+    )
+    current, current_reason = _number(getattr(history[-1], field), invalid_reason)
+    reason = reason or value_reason or current_reason
+    if not reason and current < 0:
+        reason = invalid_reason
+    denominator = mean(prior_values) if prior_values else None
+    if not reason and (denominator is None or denominator <= 0):
+        reason = "NONPOSITIVE_DENOMINATOR"
+    return unknown(reason) if reason else FieldValue(current / denominator)
+
+
 def _coordinate_error(rows: Sequence[CoreObservation]) -> str | None:
     coordinates = {row.coordinate_id for row in rows if row.state == "ACTUAL"}
     return "MIXED_PRICE_COORDINATE" if len(coordinates) > 1 else None
@@ -472,24 +492,12 @@ def calculate_core(
             else name
         )
         for period in (5, 20):
-            prior, reason = _actual_window(history, period, exclude_current=True)
-            prior_values, value_reason = (
-                _numeric_column(prior, ratio_input, nonnegative=True)
-                if not reason
-                else (None, reason)
-            )
-            current, current_reason = _number(
-                getattr(latest, ratio_input), f"DATA_INVALID_{name.upper()}"
-            )
-            reason = reason or value_reason or current_reason
-            if not reason and current < 0:
-                reason = f"DATA_INVALID_{name.upper()}"
-            denominator = mean(prior_values) if prior_values else None
-            if not reason and (denominator is None or denominator <= 0):
-                reason = "NONPOSITIVE_DENOMINATOR"
             key = "amount_ratio" if name == "amount" else "volume_ratio"
-            result[f"core.{key}{period}"] = (
-                unknown(reason) if reason else FieldValue(current / denominator)
+            result[f"core.{key}{period}"] = _prior_activity_ratio(
+                history,
+                period,
+                field=ratio_input,
+                invalid_reason=f"DATA_INVALID_{name.upper()}",
             )
     prior_amounts, prior_reason = _actual_window(history, 20, exclude_current=True)
     prior_values, amount_reason = (

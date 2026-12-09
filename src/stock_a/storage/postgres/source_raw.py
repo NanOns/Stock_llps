@@ -480,6 +480,18 @@ def _validate_connection(
     _validate_raw_migration_prefix(cursor, config, migration_version)
 
 
+def has_applied_migration(config: Mapping[str, Any], version: int) -> bool:
+    """读取运行配置绑定的已应用迁移版本，连接时仍由迁移账本独立核验。"""
+    identity = config.get("application_identity")
+    if (
+        not isinstance(identity, Mapping)
+        or identity.get("deployment_applied") is not True
+    ):
+        return False
+    applied = identity.get("migration_version")
+    return type(applied) is int and applied >= version
+
+
 def _validate_raw_migration_prefix(
     cursor: Any,
     config: Mapping[str, Any],
@@ -487,13 +499,13 @@ def _validate_raw_migration_prefix(
 ) -> int:
     """验证连续迁移编号及lineage，并拒绝未应用所需迁移的连接。"""
     try:
-        sources = postgres_binding._migration_sources()
-        registered_ids = [migration_id for migration_id, _lineage, _raw in sources]
+        expected_rows = [
+            (migration_id, lineage)
+            for migration_id, lineage, _parts in postgres_binding._MIGRATIONS
+        ]
+        registered_ids = [migration_id for migration_id, _lineage in expected_rows]
         if registered_ids != list(range(1, len(registered_ids) + 1)):
             raise postgres_binding.BindingRefused("迁移登记ID不是连续前缀")
-        expected_rows = [
-            (migration_id, lineage) for migration_id, lineage, _raw in sources
-        ]
         cursor.execute(
             "SELECT migration_id, lineage FROM migration_ledger ORDER BY migration_id LIMIT %s",
             (len(expected_rows) + 1,),

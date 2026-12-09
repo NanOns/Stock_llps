@@ -221,6 +221,12 @@ def _validate_config(config: Any) -> None:
             contract_revision,
             "stock_a.contracts.load_price_profile_contract（唯一入口清单）",
         ),
+        (
+            "research-auto/antigravity.template.json",
+            "RESEARCH_AUTO_TEMPLATE",
+            "STOCK-A-RESEARCH-AUTO/R1",
+            "Antigravity /automation 本机研究配置草案",
+        ),
     }
     expected.update(
         (
@@ -255,6 +261,34 @@ def _validate_config(config: Any) -> None:
         raise DiagnosticError(
             "CONFIG_INVALID", "公共配置登记清单与已批准配置槽位不一致"
         )
+    from calendar import monthrange
+    from datetime import date
+
+    fund = _require_mapping(root.get("fundamental_source"), "fundamental_source")
+    for name in ("network_authorized", "valuation_network_authorized"):
+        if type(fund.get(name)) is not bool:
+            raise DiagnosticError("CONFIG_INVALID", f"财务来源 {name} 必须为布尔值")
+    for name in ("active_check_days", "regular_check_days"):
+        value = fund.get(name)
+        if type(value) is not int or value < 1:
+            raise DiagnosticError("CONFIG_INVALID", f"财务来源 {name} 必须为正整数")
+    first_report = fund.get("first_report_end")
+    if first_report is not None or fund["network_authorized"]:
+        try:
+            if not isinstance(first_report, str):
+                raise ValueError
+            report_end = date.fromisoformat(first_report)
+            if (
+                report_end.isoformat() != first_report
+                or report_end.month % 3
+                or report_end.day != monthrange(report_end.year, report_end.month)[1]
+            ):
+                raise ValueError
+        except ValueError as error:
+            raise DiagnosticError(
+                "CONFIG_INVALID", "启用季频财务时须配置有效的 ISO 季度末起点"
+            ) from error
+
     sources = _require_mapping(root.get("source_policy"), "source_policy")
     roots = sources.get("configured_tdx_source_roots")
     if (

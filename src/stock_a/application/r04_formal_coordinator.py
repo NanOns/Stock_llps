@@ -3182,6 +3182,7 @@ def run_r04_d2_and_downstream_day(
         persist_d1_active_anchors_and_observations(
             config,
             target_session=target_session,
+            research_cutoff=effective_cutoff,
             active_anchors=ma_backfill.get("active_anchors", ()),
             active_observations=ma_backfill.get("active_observations", ()),
             replace_scope="SCOPED",

@@ -10,7 +10,7 @@ from typing import Any
 from uuid import UUID
 
 from stock_a.storage.postgres import completeness_ledger
-from stock_a.storage.postgres.source_raw import _transaction
+from stock_a.storage.postgres.source_raw import _transaction, has_applied_migration
 
 
 _SYMBOL_PATTERN = re.compile(r"^(SH|SZ|BJ)\.([0-9]{6})$")
@@ -293,8 +293,8 @@ def persist_baostock_stock_basic(
             )
             for item in normalized
         }
+        existing = {row[0]: tuple(row[1:]) for row in existing_rows}
         if existing_rows:
-            existing = {row[0]: tuple(row[1:]) for row in existing_rows}
             if existing == expected:
                 cursor.executemany(
                     """UPDATE stock.source_baostock_stock_basic
@@ -525,6 +525,37 @@ def persist_baostock_stock_basic(
                         max_unconfirmed_invalidation_days=effective_guard_days,
                         confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
                     )
+
+        identity_columns = (0, 1, 3, 4, 5, 6, 7)
+        changed_periods = []
+        for symbol, values in expected.items():
+            prior = existing.get(symbol)
+            if prior is None:
+                changed_periods.append((symbol, values[5]))
+                continue
+            differences = {
+                index for index in identity_columns if values[index] != prior[index]
+            }
+            if not differences:
+                continue
+            if differences <= {4, 6} and prior[6] != values[6]:
+                starts = (prior[6], values[6])
+            elif (
+                prior[5] != values[5]
+                and prior[6]
+                and values[5]
+                and prior[6] <= values[5]
+            ):
+                starts = (prior[6],)
+            else:
+                starts = (prior[5], values[5])
+            changed_periods.append(
+                (symbol, min((day for day in starts if day is not None), default=None))
+            )
+        if changed_periods and has_applied_migration(config, 123):
+            from .limit_research import invalidate_limit_identity_revisions
+
+            invalidate_limit_identity_revisions(cursor, periods=changed_periods)
 
     return {
         "status": "PERSISTED",
@@ -850,6 +881,19 @@ def persist_baostock_session_directory(
                     max_unconfirmed_invalidation_days=effective_guard_days,
                     confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
                 )
+
+        if has_applied_migration(config, 122):
+            cursor.execute(
+                "UPDATE stock.limit_research_coverage_day SET needs_refresh = TRUE WHERE trade_date = %s",
+                (session_date,),
+            )
+            cursor.execute(
+                """
+                UPDATE stock.limit_tracking_day SET needs_refresh = TRUE
+                WHERE %s BETWEEN window_start AND trade_date
+                """,
+                (session_date,),
+            )
 
     return {
         "status": "PERSISTED",

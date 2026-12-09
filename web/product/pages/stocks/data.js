@@ -5,6 +5,17 @@
 import { requestRead } from "../../core/api.js";
 import { appState } from "../../core/state.js";
 
+export function fetchStockFundamental({ tradeDate, symbol, view, signal }) {
+  return requestRead("/api/product/fundamental/stock", {
+    params: { symbol, as_of: tradeDate, view },
+    priority: "normal",
+    domain: "stocks",
+    tradeDate,
+    cache: false,
+    signal,
+  });
+}
+
 /**
  * 读取全市场正式 Priority 排序与当日研究列表（服务端分页）。
  */

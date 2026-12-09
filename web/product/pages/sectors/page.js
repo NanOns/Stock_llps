@@ -31,7 +31,12 @@ import {
   statusLabel,
   statusTagClass,
 } from "../../core/labels.js";
-import { navigateToSector, navigateToStock } from "../../core/router.js";
+import {
+  navigateTo,
+  navigateToSector,
+  navigateToStock,
+} from "../../core/router.js";
+import { requestRead } from "../../core/api.js";
 import { appState, getPageState, rememberPageState } from "../../core/state.js";
 import {
   fetchSectorDirectory,
@@ -156,7 +161,9 @@ export function mount(root, routeContext) {
   summaryHeader.append(summaryTitle, summaryBadges);
   const summaryMetrics = document.createElement("div");
   summaryMetrics.className = "panel-body";
-  summaryPanel.append(summaryHeader, summaryMetrics);
+  const themeLinks = document.createElement("div");
+  themeLinks.className = "panel-tools";
+  summaryPanel.append(summaryHeader, summaryMetrics, themeLinks);
 
   // 中部历史图表
   const chartPanel = document.createElement("div");
@@ -444,6 +451,20 @@ export function mount(root, routeContext) {
       strip.appendChild(card);
     }
     summaryMetrics.appendChild(strip);
+    const limitFeedback = state.membersData?.members?.limit_up_feedback;
+    if (limitFeedback) {
+      summaryMetrics.append(
+        createEvidenceBlock({
+          summary: "板块成员涨停反馈",
+          rows: [
+            ["已确认涨停证券", limitFeedback.count],
+            ["所选快照成员数", limitFeedback.member_count],
+            ["涨停判定覆盖", statusLabel(limitFeedback.status)],
+            ["成员时间质量", statusLabel(limitFeedback.membership_quality)],
+          ],
+        }),
+      );
+    }
 
     // 板块风险判定与外部健康因素拆解（2 列直观卡片）
     const makeFactorRow = (name, desc, badgeText, badgeClass = "tag") => {
@@ -844,6 +865,24 @@ export function mount(root, routeContext) {
             render: (s) => formatRankScore(s.rps20 ?? s.rps_20),
           },
           {
+            key: "limit_up_feedback",
+            label: "涨停专题",
+            render(row) {
+              if (row.limit_up_feedback !== "CONFIRMED") return "—";
+              const button = document.createElement("button");
+              button.type = "button";
+              button.textContent = "已确认涨停";
+              button.onclick = (event) => {
+                event.stopPropagation();
+                navigateTo("limit-up", {
+                  symbol: row.source_symbol,
+                  tradeDate: mData.trade_date,
+                });
+              };
+              return button;
+            },
+          },
+          {
             key: "scenario",
             label: "正式场景 / 范围",
             render: (s) => {
@@ -1053,6 +1092,38 @@ export function mount(root, routeContext) {
     const gen = appState.dateGeneration;
 
     if (!onlyMembers) {
+      const researchDate = appState.tradeDate;
+      themeLinks.replaceChildren();
+      requestRead("/api/product/catalysts/board", {
+        params: {
+          research_date: researchDate,
+          board_kind: b.board_kind,
+          board_native_id: b.board_id,
+        },
+        signal,
+        cache: false,
+      })
+        .then((result) => {
+          if (destroyed || signal.aborted || gen !== appState.dateGeneration)
+            return;
+          for (const theme of result.items) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "btn btn-sm";
+            button.textContent = theme.name;
+            button.title = theme.mechanism;
+            button.onclick = () =>
+              navigateTo("catalysts", {
+                themeId: theme.theme_id,
+                researchDate,
+                tradeDate: researchDate,
+              });
+            themeLinks.append(button);
+          }
+        })
+        .catch(() => {
+          // 关联研究缺失不影响板块本身的行情与成员视图。
+        });
       state.selectedDetailRow = null;
       state.rotationData = null;
       state.pulseData = null;
@@ -1153,6 +1224,8 @@ export function mount(root, routeContext) {
     if (hydratedDetail) {
       renderSelectedSummary();
       renderDirectoryTable(false, null, { scrollSelected: true });
+    } else if (!onlyMembers && settled[0].status === "fulfilled") {
+      renderSelectedSummary();
     }
     renderDetailTab();
   }

@@ -109,7 +109,7 @@ python -m venv 'G:\codex_tmp\stock-a\venv'
 
 ## 本机市场与个股研究
 
-在开发环境中，产品研究服务仅监听`127.0.0.1:28766`，页面从固定`stock_a.stock`读取Raw和画像；单股查询按日期和来源版本读取PG历史并调用现役Core/Profile。服务不写PG、不扫描来源ZIP、不联网、不保存结果；结果按实际数据范围和NON_PIT质量展示，不表示官方上市总体或正式选股。
+在开发环境中，产品研究服务仅监听`127.0.0.1:28766`，页面从固定`stock_a.stock`读取Raw和画像；单股查询按日期和来源版本读取PG历史并调用现役Core/Profile。页面查询只读取已保存事实，行情结果按实际数据范围和NON_PIT质量展示。事件研究提交受下述独立写入入口约束。
 
 页面按明确研究日期、BaoStock来源捕获ID、价格坐标和代码读取Raw与画像结果；没有已存结果时显示未计算、无存储事实或对应质量原因。
 
@@ -119,3 +119,9 @@ stock-a product-serve --host 127.0.0.1 --port 28766 --research-cutoff $researchC
 ```
 
 按`Ctrl+C`安全停止。服务拒绝其它主机、端口28765或已被占用的28766；不会接管或终止现有进程。
+
+## 本机联合研究入口
+
+事件催化与涨停专题共用 `stock-a research-auto`。只读入口提供 `status`、`context`、`theme-context`、`stock-context` 和 `event-candidates`。`context --t0-scope NEW` 查看研究自然日的独立确证 T0，`BACKLOG` 查看较早待查，同轮续页沿用返回的固定时钟、ID 上界和范围。单股上下文分别返回财务研究截止与估值行情会话。
+
+获准的 `submit` 通过固定本机 28766 的同一写入协调器接收标准输入，凭据由本机包装器注入。响应提供已保存事实键、拒绝项和待核状态。候选提交可保存研究笔记和原文链接。完成覆盖和事实核证依赖应用可独立核验的工具证据；本机入口尚待验证 Antigravity 是否提供这种证据。`config/research-auto/antigravity.template.json` 是禁用的单一联合任务模板。

@@ -31,7 +31,11 @@ import {
   statusLabel,
   statusTagClass,
 } from "../../core/labels.js";
-import { navigateToSector, navigateToStock } from "../../core/router.js";
+import {
+  navigateTo,
+  navigateToSector,
+  navigateToStock,
+} from "../../core/router.js";
 import { appState } from "../../core/state.js";
 import {
   fetchExplorationCohortKeys,
@@ -446,6 +450,37 @@ export function mount(root, routeContext) {
       : "";
     const unitLabel = state.focusDedup ? "只" : "条";
     leftHead.innerHTML = `<h3 class="panel-title">正式 Focus 跟踪（共 ${formatInt(data.total)} ${unitLabel}${filterTitle}）</h3>`;
+    const headTools = document.createElement("div");
+    headTools.className = "panel-tools";
+    const limitTracking = document.createElement("button");
+    limitTracking.type = "button";
+    limitTracking.className = "btn btn-sm";
+    limitTracking.textContent = "查看涨停专题追踪池";
+    limitTracking.addEventListener("click", () =>
+      navigateTo("limit-up", {
+        tab: "tracking",
+        symbol: state.filterSymbol,
+        tradeDate: appState.tradeDate,
+      }),
+    );
+    headTools.appendChild(limitTracking);
+    if (state.filterSymbol) {
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "btn btn-sm";
+      clearBtn.textContent = "清除个股筛选";
+      clearBtn.addEventListener("click", () => {
+        state.filterSymbol = "";
+        state.focusOffset = 0;
+        loadCurrentTab();
+      });
+      headTools.appendChild(clearBtn);
+    }
+    const badge = document.createElement("span");
+    badge.className = "tag tag-warn";
+    badge.textContent = "自动研究跟踪 · 非持仓";
+    headTools.appendChild(badge);
+    leftHead.appendChild(headTools);
     const leftBody = document.createElement("div");
     leftPanel.append(leftHead, leftBody);
 

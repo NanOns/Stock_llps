@@ -30,6 +30,13 @@
     "manual_export_and_backup_directory": "G:/Postgres/backups",
     "temp_tablespaces": ""
   },
+  "fundamental_source": {
+    "network_authorized": false,
+    "valuation_network_authorized": false,
+    "first_report_end": null,
+    "active_check_days": 3,
+    "regular_check_days": 14
+  },
   "source_policy": {
     "configured_tdx_source_roots": [
       "D:/new_tdx"
@@ -81,6 +88,12 @@
         "role": "BUSINESS_RUNTIME_CONFIGURATION",
         "contract": "STOCK-A-RUNTIME-DEFAULTS/R10",
         "consumer": "application startup / configuration resolver and BaoStock price source request budget"
+      },
+      {
+        "path": "research-auto/antigravity.template.json",
+        "role": "RESEARCH_AUTO_TEMPLATE",
+        "contract": "STOCK-A-RESEARCH-AUTO/R1",
+        "consumer": "Antigravity /automation 本机研究配置草案"
       },
       {
         "path": "contracts/price-profile.contract.json",

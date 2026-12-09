@@ -212,8 +212,9 @@ def exploratory_raw_path(
     source_capture_id: int | None = None,
     price_coordinate: str | None = None,
     saved_through: date | None = None,
+    include_chart_points: bool = True,
 ) -> dict[str, Any]:
-    """以QFQ T0收盘计算后验路径；捕获身份仅作溯源，不承担坐标可比性判定。"""
+    """以QFQ T0收盘计算后验路径；只读期限数值的离线消费者可省略图表数据。"""
     session_vector = tuple(sessions)
     if not session_vector or type(horizon) is not int or horizon < 1:
         raise ValueError("路径须包含T0且期限为正整数")
@@ -326,12 +327,28 @@ def exploratory_raw_path(
             official_sessions=session_vector,
         )
 
-    facts = post_signal_price_facts(session_vector, rows, horizon)
-    endpoint = facts["points"][horizon - 1]
+    points = (
+        post_signal_price_facts(session_vector, rows, horizon)["points"]
+        if include_chart_points
+        else []
+    )
+    endpoint = (
+        points[horizon - 1]
+        if include_chart_points
+        else {
+            "qfq_close_relative_change": {
+                "value": None,
+                "quality": "NOT_AVAILABLE",
+                "reason": "NO_FUTURE_SESSION_IN_SAVED_WINDOW",
+            }
+        }
+    )
     is_due = len(session_vector) == horizon + 1
+    end_day = session_vector[-1]
+    end_row = by_date.get(end_day)
+    end_comparable = is_due and _comparable_to_t0(end_day, end_row)
     if is_due:
-        end_row = by_date.get(session_vector[-1])
-        if not _comparable_to_t0(session_vector[-1], end_row):
+        if not end_comparable:
             endpoint = dict(endpoint)
             endpoint["qfq_close_relative_change"] = {
                 "value": None,
@@ -392,7 +409,10 @@ def exploratory_raw_path(
 
         for day in session_vector[1:]:
             row = by_date.get(day)
-            if not _comparable_to_t0(day, row):
+            comparable = (
+                end_comparable if day == end_day else _comparable_to_t0(day, row)
+            )
+            if not comparable:
                 err = "QFQ_CROSS_CAPTURE_CONTINUITY_UNPROVEN"
                 if mfe_err is None:
                     mfe_err = err
@@ -471,7 +491,7 @@ def exploratory_raw_path(
         "maturity": maturity,
         "due": is_due,
         "endpoint": endpoint,
-        "points": facts["points"],
+        "points": points,
         "path_quality": path_quality,
         "path_reasons": list(dict.fromkeys(path_reasons)),
         "path_values": values,
@@ -480,6 +500,6 @@ def exploratory_raw_path(
         "source_capture_id": source_capture_id,
         "price_coordinate": price_coordinate,
         "time_role": "NON_PIT_RETROSPECTIVE",
-        "raw_t0_ohlc": _timeline_raw_ohlc(birth),
+        "raw_t0_ohlc": _timeline_raw_ohlc(birth) if include_chart_points else None,
         "definition": "QFQ MFE/MAE为T+1至T+N日内高低相对QFQ T0收盘；MDD为含T0的QFQ逐日收盘先峰后谷最小收益",
     }
