@@ -845,6 +845,7 @@ def persist_formal_cohort_day(
         )
         descendant_ids: set[int] = set()
         affected_session_by_id: dict[int, date] = {}
+        cohort_limit_reports: list[dict[str, Any]] = []
         if h_non_rebase_changed_obs_ids:
             current_existing_ids = {
                 int(old_obs_by_key[key][0])
@@ -872,7 +873,6 @@ def persist_formal_cohort_day(
                 - h_non_rebase_changed_obs_ids
                 - current_existing_ids
             )
-            cohort_limit_reports: list[dict[str, Any]] = []
         if descendant_ids:
             cursor.execute(
                 """DELETE FROM stock.formal_research_observations

@@ -899,6 +899,32 @@ def _query_daily_rows_impl(
     }
 
 
+def _basic_rows_cover_all_stock_rows(
+    basic_rows: Any,
+    all_stock_rows_list: Sequence[Any],
+) -> bool:
+    """核验全市场 stock_basic 行是否覆盖已知 all_stock 名录中的全部证券代码，防止截断响应写入缓存。"""
+    if not isinstance(basic_rows, (list, tuple)) or not basic_rows:
+        return False
+    basic_codes: set[str] = set()
+    for row in basic_rows:
+        if isinstance(row, Mapping):
+            code = str(row.get("code") or "").strip().upper()
+            if code:
+                basic_codes.add(code)
+    if not basic_codes:
+        return False
+    for day_rows in all_stock_rows_list:
+        if not isinstance(day_rows, (list, tuple)):
+            continue
+        for row in day_rows:
+            if isinstance(row, Mapping):
+                code = str(row.get("code") or "").strip().upper()
+                if code and code not in basic_codes:
+                    return False
+    return True
+
+
 def query_identity_reference(
     target_sessions: tuple[str, ...],
     *,
@@ -1097,10 +1123,28 @@ def query_identity_reference(
             calls_map = result.get("calls")
             if isinstance(calls_map, Mapping):
                 b_call = calls_map.get("stock_basic")
+                a_map = calls_map.get("all_stock")
+                verified_all_stock_rows = [
+                    a_call.get("rows")
+                    for a_call in (a_map.values() if isinstance(a_map, Mapping) else ())
+                    if isinstance(a_call, Mapping)
+                    and a_call.get("complete") is True
+                    and a_call.get("status") == "RESPONSE_RECEIVED"
+                    and isinstance(a_call.get("rows"), list)
+                ]
+                basic_covers_directory = (
+                    target_symbol is not None
+                    or not verified_all_stock_rows
+                    or _basic_rows_cover_all_stock_rows(
+                        b_call.get("rows") if isinstance(b_call, Mapping) else None,
+                        verified_all_stock_rows,
+                    )
+                )
                 if (
                     isinstance(b_call, Mapping)
                     and b_call.get("complete") is True
                     and b_call.get("status") == "RESPONSE_RECEIVED"
+                    and basic_covers_directory
                     and (
                         basic_rows_valid is None or basic_rows_valid(b_call.get("rows"))
                     )
@@ -1121,7 +1165,6 @@ def query_identity_reference(
                         sdk_version=result.get("sdk_version"),
                         observation_context=observation_context,
                     )
-                a_map = calls_map.get("all_stock")
                 if isinstance(a_map, Mapping):
                     for day_text, a_call in a_map.items():
                         if (
@@ -1165,6 +1208,19 @@ def query_identity_reference(
             [cached_basic["request_started_at"], cached_basic["request_completed_at"]]
         )
     else:
+        cached_dir_rows = [
+            hit.get("rows")
+            for hit in cached_all_stock.values()
+            if isinstance(hit, Mapping) and isinstance(hit.get("rows"), list)
+        ]
+
+        def _partial_basic_rows_valid(rows: Any) -> bool:
+            if basic_rows_valid is not None and not basic_rows_valid(rows):
+                return False
+            if target_symbol is None and cached_dir_rows:
+                return _basic_rows_cover_all_stock_rows(rows, cached_dir_rows)
+            return True
+
         b_res = query_stock_basic_catalog(
             config=config,
             transport=transport,
@@ -1173,7 +1229,7 @@ def query_identity_reference(
             max_rows=max_rows_per_query,
             bypass_cache=True,
             observation_context=observation_context,
-            rows_valid=basic_rows_valid,
+            rows_valid=_partial_basic_rows_valid,
         )
         total_calls += int(b_res.get("query_calls") or 0)
         any_login = any_login or (int(b_res.get("query_calls") or 0) > 0)
@@ -2887,6 +2943,8 @@ def _query_daily_range_rows_impl(
                             local_error = "RESPONSE_FIELDS_INVALID"
                         if code == "0":
                             seen_dates: set[str] = set()
+                            skipped_unadjusted_in_qfq = 0
+                            matched_qfq_rows = 0
                             try:
                                 while result.next():
                                     if len(raw_row_values) >= max_rows_per_symbol:
@@ -2956,7 +3014,6 @@ def _query_daily_range_rows_impl(
                                     if (
                                         row.get("code", "").lower() != source_code
                                         or not valid_date
-                                        or row.get("adjustflag") != adjustflag
                                     ):
                                         complete = False
                                         local_error = local_error or (
@@ -2969,8 +3026,31 @@ def _query_daily_range_rows_impl(
                                             local_error or "DUPLICATE_RESPONSE_SESSION"
                                         )
                                         continue
+                                    row_adj = row.get("adjustflag")
+                                    if row_adj != adjustflag:
+                                        # BaoStock 上游偶发在 adjustflag=2 响应中对个别日（如新股上市首日）漏算前复权并原样返回 adjustflag=3：
+                                        # 严禁混入未复权价，仅剔除该异常行（由下游按 TARGET_MISSING 诚实记缺）；若整股全为 3 则仍整股拒收。
+                                        if adjustflag == "2" and row_adj == "3":
+                                            seen_dates.add(row_date)
+                                            skipped_unadjusted_in_qfq += 1
+                                            continue
+                                        complete = False
+                                        local_error = local_error or (
+                                            "RESPONSE_ROW_KEY_OR_COORDINATE_MISMATCH"
+                                        )
+                                        continue
+                                    if adjustflag == "2":
+                                        matched_qfq_rows += 1
                                     seen_dates.add(row_date)
                                     normalized_rows.append(row)
+                                if (
+                                    skipped_unadjusted_in_qfq > 0
+                                    and matched_qfq_rows == 0
+                                ):
+                                    complete = False
+                                    local_error = local_error or (
+                                        "RESPONSE_ROW_KEY_OR_COORDINATE_MISMATCH"
+                                    )
                             except Exception as error:
                                 complete = False
                                 local_error = local_error or (

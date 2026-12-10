@@ -7503,9 +7503,15 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         )
                         for item_copy in changed_items:
                             item_copy.pop("_change_prio", None)
+                        prev_count = len(all_items)
                         all_items = changed_items
                         if not all_items and native_res.get("status") == "AVAILABLE":
                             native_res["status"] = "AVAILABLE_ZERO_CHANGES"
+                            if not prev_native_by_board and not prev_rot_by_board:
+                                native_res["reason"] = (
+                                    f"当日已存 {prev_count} 个板块事实，但缺少前一交易日板块事实基线且当日无轮动脉冲(PULSE)，"
+                                    "暂无法计算跨日状态跃迁；可点击「全部板块」查看当日全目录。"
+                                )
                     if search_text:
                         all_items = [
                             it

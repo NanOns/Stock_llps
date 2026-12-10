@@ -139,6 +139,7 @@ _MIGRATION_FILES = (
     "0125_fundamental_changes.sql",
     "0126_limit_research_board_changes.sql",
     "0127_fundamental_field_availability.sql",
+    "0128_catalyst_event_native_fact_uq.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -241,6 +242,7 @@ _TASK_SCOPE_MIGRATIONS = {
     "T29_SOURCE_COMPLETENESS_INPUT_SCOPE_20261209": frozenset({119}),
     "EXT01_20261205": frozenset(range(120, 127)),
     "EXT06_20261206": frozenset({127}),
+    "T30_CATALYST_EVENT_NATIVE_FACT_UQ_20261209": frozenset({128}),
 }
 _BASE_TABLES = {
     "installation_identity",
@@ -599,6 +601,7 @@ _RELATIONS_BY_MIGRATION_COUNT[126] = _RELATIONS_BY_MIGRATION_COUNT[125] | {
     "limit_stock_board_change",
 }
 _RELATIONS_BY_MIGRATION_COUNT[127] = _RELATIONS_BY_MIGRATION_COUNT[126]
+_RELATIONS_BY_MIGRATION_COUNT[128] = _RELATIONS_BY_MIGRATION_COUNT[127]
 
 
 class BindingRefused(Exception):

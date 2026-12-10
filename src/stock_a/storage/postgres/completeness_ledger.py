@@ -1282,321 +1282,327 @@ def refresh_price_domain_completeness_in_cursor(
             and end is not None
             and identity == paired_baostock_capture_uuid(start, end, symbols)
         ]
-        cursor.execute(
-            f"""WITH scope AS (
-                   SELECT d.day, COALESCE(%s::bigint, l.scope_capture_id) AS capture_id
-                   FROM unnest(%s::date[]) d(day)
-                   LEFT JOIN stock.source_session_completeness l
-                     ON l.source_domain=%s AND l.session_date=d.day
-               ), roster AS (
-                   SELECT s.day,c.capture_id,c.range_end_session,
-                          count(r.source_code) FILTER (
-                              WHERE s.day BETWEEN r.eligible_start_session AND r.eligible_end_session
-                          ) AS expected
-                   FROM scope s
-                   JOIN stock.source_captures c ON c.capture_id=s.capture_id
-                     AND c.capture_id=ANY(%s::bigint[])
-                     AND c.provider='BAOSTOCK'
-                     AND c.parser_contract='STOCK_A_BAOSTOCK_DUAL_COORDINATE_DAILY_R2'
-                     AND c.price_coordinates @> ARRAY['RAW_UNADJUSTED','FORWARD_ADJUSTED']::text[]
-                     AND c.capture_uuid IS NOT NULL AND c.validated_at IS NOT NULL
-                     AND c.source_time_quality='NON_PIT_OBSERVED'
-                     AND c.source_clock_role='BAOSTOCK_QUERY_CAPTURED_NON_PIT'
-                     AND c.source_available_at IS NULL AND c.unit_contract_version IS NOT NULL
-                     AND s.day BETWEEN c.range_start_session AND c.range_end_session
-                   JOIN stock.source_capture_requests r
-                     ON r.capture_id=c.capture_id AND r.adjustment_flag=%s
-                   GROUP BY s.day,c.capture_id,c.range_end_session,c.requested_symbol_count
-                   HAVING count(*)=c.requested_symbol_count AND bool_and(
-                       (r.range_start_session=c.range_start_session
-                        AND r.range_end_session=c.range_end_session
-                        AND r.eligible_start_session BETWEEN c.range_start_session AND c.range_end_session
-                        AND r.eligible_end_session BETWEEN r.eligible_start_session AND c.range_end_session) IS TRUE
-                   )
-               ), eligible AS (
-                   SELECT s.day,r.source_code
-                   FROM roster s
-                   JOIN stock.source_capture_requests r ON r.capture_id=s.capture_id
-                     AND r.adjustment_flag=%s
-                     AND s.day BETWEEN r.eligible_start_session AND r.eligible_end_session
-               ), basic_evidence AS (
-                   SELECT (
-                       EXISTS (
-                           SELECT 1 FROM stock.source_session_completeness bsc
-                           WHERE bsc.source_domain = 'BAOSTOCK_STOCK_BASIC'
-                             AND bsc.completeness_status = 'COMPLETE'
-                             AND bsc.scope_capture_id IS NOT NULL
+        dirty_qfq_set = set(dirty_qfq_sessions)
+        result[domain] = {}
+        day_chunk_size = 15
+        for chunk_start in range(0, len(days), day_chunk_size):
+            day_chunk = days[chunk_start : chunk_start + day_chunk_size]
+            cursor.execute(
+                f"""WITH scope AS (
+                       SELECT d.day, COALESCE(%s::bigint, l.scope_capture_id) AS capture_id
+                       FROM unnest(%s::date[]) d(day)
+                       LEFT JOIN stock.source_session_completeness l
+                         ON l.source_domain=%s AND l.session_date=d.day
+                   ), roster AS (
+                       SELECT s.day,c.capture_id,c.range_end_session,
+                              count(r.source_code) FILTER (
+                                  WHERE s.day BETWEEN r.eligible_start_session AND r.eligible_end_session
+                              ) AS expected
+                       FROM scope s
+                       JOIN stock.source_captures c ON c.capture_id=s.capture_id
+                         AND c.capture_id=ANY(%s::bigint[])
+                         AND c.provider='BAOSTOCK'
+                         AND c.parser_contract='STOCK_A_BAOSTOCK_DUAL_COORDINATE_DAILY_R2'
+                         AND c.price_coordinates @> ARRAY['RAW_UNADJUSTED','FORWARD_ADJUSTED']::text[]
+                         AND c.capture_uuid IS NOT NULL AND c.validated_at IS NOT NULL
+                         AND c.source_time_quality='NON_PIT_OBSERVED'
+                         AND c.source_clock_role='BAOSTOCK_QUERY_CAPTURED_NON_PIT'
+                         AND c.source_available_at IS NULL AND c.unit_contract_version IS NOT NULL
+                         AND s.day BETWEEN c.range_start_session AND c.range_end_session
+                       JOIN stock.source_capture_requests r
+                         ON r.capture_id=c.capture_id AND r.adjustment_flag=%s
+                       GROUP BY s.day,c.capture_id,c.range_end_session,c.requested_symbol_count
+                       HAVING count(*)=c.requested_symbol_count AND bool_and(
+                           (r.range_start_session=c.range_start_session
+                            AND r.range_end_session=c.range_end_session
+                            AND r.eligible_start_session BETWEEN c.range_start_session AND c.range_end_session
+                            AND r.eligible_end_session BETWEEN r.eligible_start_session AND c.range_end_session) IS TRUE
                        )
-                       AND EXISTS (
-                           SELECT 1 FROM stock.source_baostock_stock_basic b
-                           WHERE b.source_capture_id = (
-                               SELECT bsc.scope_capture_id
-                               FROM stock.source_session_completeness bsc
+                   ), eligible AS (
+                       SELECT s.day, r.source_code, upper(r.source_code) AS symbol_upper
+                       FROM roster s
+                       JOIN stock.source_capture_requests r ON r.capture_id=s.capture_id
+                         AND r.adjustment_flag=%s
+                         AND s.day BETWEEN r.eligible_start_session AND r.eligible_end_session
+                   ), basic_evidence AS (
+                       SELECT (
+                           EXISTS (
+                               SELECT 1 FROM stock.source_session_completeness bsc
                                WHERE bsc.source_domain = 'BAOSTOCK_STOCK_BASIC'
                                  AND bsc.completeness_status = 'COMPLETE'
                                  AND bsc.scope_capture_id IS NOT NULL
-                               ORDER BY bsc.session_date DESC
-                               LIMIT 1
                            )
-                       )
-                   ) AS has_basic,
-                   (
-                       SELECT bsc.scope_capture_id
-                       FROM stock.source_session_completeness bsc
-                       WHERE bsc.source_domain = 'BAOSTOCK_STOCK_BASIC'
-                         AND bsc.completeness_status = 'COMPLETE'
-                         AND bsc.scope_capture_id IS NOT NULL
-                       ORDER BY bsc.session_date DESC
-                       LIMIT 1
-                   ) AS basic_capture_id
-               ), dir_evidence AS (
-                   SELECT d.day,
-                          (
-                              u.scope_capture_id IS NOT NULL
-                              AND EXISTS (
-                                  SELECT 1 FROM stock.source_baostock_session_directory dir
-                                  WHERE dir.session_date = d.day
-                                    AND dir.source_capture_id = u.scope_capture_id
-                              )
-                          ) AS has_dir,
-                          u.scope_capture_id AS dir_capture_id
-                   FROM unnest(%s::date[]) d(day)
-                   LEFT JOIN stock.source_session_completeness u
-                     ON u.source_domain = 'BAOSTOCK_UNIVERSE'
-                    AND u.session_date = d.day
-                    AND u.completeness_status = 'COMPLETE'
-                    AND u.scope_capture_id IS NOT NULL
-               ), basic_expected AS (
-                   SELECT s.day, b.source_symbol
-                   FROM roster s
-                   CROSS JOIN basic_evidence be
-                   JOIN stock.source_baostock_stock_basic b
-                     ON be.has_basic
-                    AND b.source_capture_id = be.basic_capture_id
-                    AND b.security_type = 'STOCK'
-                    AND b.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD', 'BEIJING_BOARD')
-                    AND b.field_quality <> 'CONFLICT_QUARANTINED'
-                    AND b.ipo_date IS NOT NULL
-                    AND s.day >= b.ipo_date
-                    AND (b.out_date IS NULL OR s.day < b.out_date)
-               ), dir_expected AS (
-                   SELECT s.day, dir.source_symbol
-                   FROM roster s
-                   JOIN dir_evidence de ON de.day = s.day AND de.has_dir
-                   JOIN stock.source_baostock_session_directory dir
-                     ON dir.session_date = s.day
-                    AND dir.source_capture_id = de.dir_capture_id
-                    AND dir.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD', 'BEIJING_BOARD')
-                   LEFT JOIN basic_evidence be ON TRUE
-                   LEFT JOIN stock.source_baostock_stock_basic b
-                     ON be.has_basic
-                    AND b.source_capture_id = be.basic_capture_id
-                    AND b.source_symbol = dir.source_symbol
-                   WHERE b.source_symbol IS NULL
-                      OR b.security_type = 'STOCK'
-               ), universe_conflict AS (
-                   SELECT r.day,
-                          (
+                           AND EXISTS (
+                               SELECT 1 FROM stock.source_baostock_stock_basic b
+                               WHERE b.source_capture_id = (
+                                   SELECT bsc.scope_capture_id
+                                   FROM stock.source_session_completeness bsc
+                                   WHERE bsc.source_domain = 'BAOSTOCK_STOCK_BASIC'
+                                     AND bsc.completeness_status = 'COMPLETE'
+                                     AND bsc.scope_capture_id IS NOT NULL
+                                   ORDER BY bsc.session_date DESC
+                                   LIMIT 1
+                               )
+                           )
+                       ) AS has_basic,
+                       (
+                           SELECT bsc.scope_capture_id
+                           FROM stock.source_session_completeness bsc
+                           WHERE bsc.source_domain = 'BAOSTOCK_STOCK_BASIC'
+                             AND bsc.completeness_status = 'COMPLETE'
+                             AND bsc.scope_capture_id IS NOT NULL
+                           ORDER BY bsc.session_date DESC
+                           LIMIT 1
+                       ) AS basic_capture_id
+                   ), dir_evidence AS (
+                       SELECT d.day,
                               (
-                                  be.has_basic AND de.has_dir AND (
-                                      EXISTS (
-                                          SELECT 1 FROM dir_expected dx
-                                          WHERE dx.day = r.day
-                                            AND NOT EXISTS (
-                                                SELECT 1 FROM basic_expected bx
-                                                WHERE bx.day = r.day
-                                                  AND bx.source_symbol = dx.source_symbol
-                                            )
-                                      )
-                                      OR EXISTS (
-                                          SELECT 1 FROM basic_expected bx
-                                          WHERE bx.day = r.day
-                                            AND NOT EXISTS (
-                                                SELECT 1 FROM dir_expected dx
-                                                WHERE dx.day = r.day
-                                                  AND dx.source_symbol = bx.source_symbol
-                                            )
-                                      )
+                                  u.scope_capture_id IS NOT NULL
+                                  AND EXISTS (
+                                      SELECT 1 FROM stock.source_baostock_session_directory dir
+                                      WHERE dir.session_date = d.day
+                                        AND dir.source_capture_id = u.scope_capture_id
                                   )
-                              )
-                              OR (
-                                  be.has_basic AND EXISTS (
-                                      SELECT 1 FROM stock.source_baostock_stock_basic bq
-                                      WHERE bq.source_capture_id = be.basic_capture_id
-                                        AND bq.field_quality = 'CONFLICT_QUARANTINED'
-                                        AND (
-                                            EXISTS (
-                                                SELECT 1 FROM eligible e
-                                                WHERE e.day = r.day
-                                                  AND upper(e.source_code) = bq.source_symbol
-                                            )
-                                            OR (
-                                                de.has_dir AND EXISTS (
-                                                    SELECT 1 FROM stock.source_baostock_session_directory dir
-                                                    WHERE dir.session_date = r.day
-                                                      AND dir.source_capture_id = de.dir_capture_id
-                                                      AND dir.source_symbol = bq.source_symbol
-                                                )
-                                            )
-                                        )
-                                  )
-                              )
-                          ) AS has_conflict
-                   FROM roster r
-                   CROSS JOIN basic_evidence be
-                   JOIN dir_evidence de ON de.day = r.day
-               ), authoritative_expected AS (
-                   SELECT dx.day, dx.source_symbol
-                   FROM dir_expected dx
-                   JOIN universe_conflict uc ON uc.day = dx.day AND NOT uc.has_conflict
-                   UNION ALL
-                   SELECT bx.day, bx.source_symbol
-                   FROM basic_expected bx
-                   JOIN dir_evidence de ON de.day = bx.day AND NOT de.has_dir
-                   JOIN universe_conflict uc ON uc.day = bx.day AND NOT uc.has_conflict
-               ), universe_check AS (
-                   SELECT r.day,
-                          (be.has_basic OR de.has_dir) AS has_evidence,
-                          uc.has_conflict AS source_conflict,
-                          (
-                              (be.has_basic OR de.has_dir)
-                              AND NOT uc.has_conflict
-                              AND (
-                                  EXISTS (
-                                      SELECT 1 FROM authoritative_expected ae
-                                      WHERE ae.day = r.day
-                                        AND NOT EXISTS (
-                                            SELECT 1 FROM eligible e
-                                            WHERE e.day = r.day
-                                              AND upper(e.source_code) = ae.source_symbol
-                                        )
-                                  )
-                                  OR EXISTS (
-                                      SELECT 1 FROM eligible e
-                                      WHERE e.day = r.day
-                                        AND NOT EXISTS (
-                                            SELECT 1 FROM authoritative_expected ae
-                                            WHERE ae.day = r.day
-                                              AND ae.source_symbol = upper(e.source_code)
-                                        )
-                                  )
-                              )
-                          ) AS scope_mismatch
-                   FROM roster r
-                   CROSS JOIN basic_evidence be
-                   JOIN dir_evidence de ON de.day = r.day
-                   JOIN universe_conflict uc ON uc.day = r.day
-               ), verified AS (
-                   SELECT e.day,count(*) AS actual,max(c.range_end_session) AS input_through
-                   FROM eligible e
-                   JOIN stock.source_raw_daily p
-                     ON p.session_date=e.day AND p.source_symbol=upper(e.source_code)
-                    AND lower(p.source_code)=lower(e.source_code)
-                   JOIN stock.source_captures c ON c.capture_id=p.{cap}
-                     AND c.provider='BAOSTOCK' AND c.capture_uuid IS NOT NULL
-                     AND c.source_time_quality='NON_PIT_OBSERVED'
-                     AND c.source_clock_role='BAOSTOCK_QUERY_CAPTURED_NON_PIT'
-                     AND c.source_available_at IS NULL AND c.unit_contract_version IS NOT NULL
-                     AND c.validated_at IS NOT NULL AND c.price_coordinates @> ARRAY[%s]::text[]
-                     AND e.day BETWEEN c.range_start_session AND c.range_end_session
-                   JOIN stock.source_capture_requests r
-                     ON r.capture_id=c.capture_id AND r.source_code=p.source_code
-                    AND r.adjustment_flag=%s AND r.attempt_count>0
-                    AND r.last_attempt_started_at IS NOT NULL
-                    AND r.last_attempt_completed_at>=r.last_attempt_started_at
-                    AND r.range_start_session=c.range_start_session
-                    AND r.range_end_session=c.range_end_session
-                    AND e.day BETWEEN r.eligible_start_session AND r.eligible_end_session
-                   LEFT JOIN stock.source_baostock_session_directory d
-                     ON d.session_date=e.day AND d.source_symbol=p.source_symbol
-                   LEFT JOIN stock.source_session_completeness u
-                     ON u.source_domain='BAOSTOCK_UNIVERSE' AND u.session_date=e.day
-                    AND u.completeness_status='COMPLETE' AND u.scope_capture_id=d.source_capture_id
-                   WHERE (
-                       r.request_status='COMPLETED' AND r.response_row_count>0
-                       AND r.completed_through_session>=r.eligible_end_session
-                       AND p.{bar}='TARGET_PRESENT'
-                       AND (p.{quality}='OBSERVED'
-                            OR (p.{prefix}_tradestatus_quality='OBSERVED' AND p.{prefix}_tradestatus_value::text='0'))
-                   ) OR (
-                       p.{bar}='TARGET_MISSING' AND p.{quality}='UNKNOWN'
-                       AND u.id IS NOT NULL AND d.trade_status='SUSPENDED'
-                       AND ((r.request_status='NO_DATA' AND r.response_row_count=0)
-                            OR (r.request_status='COMPLETED' AND r.response_row_count>0
-                                AND r.completed_through_session>=r.eligible_end_session))
+                              ) AS has_dir,
+                              u.scope_capture_id AS dir_capture_id
+                       FROM unnest(%s::date[]) d(day)
+                       LEFT JOIN stock.source_session_completeness u
+                         ON u.source_domain = 'BAOSTOCK_UNIVERSE'
+                        AND u.session_date = d.day
+                        AND u.completeness_status = 'COMPLETE'
+                        AND u.scope_capture_id IS NOT NULL
+                   ), basic_expected AS (
+                       SELECT s.day, b.source_symbol
+                       FROM roster s
+                       CROSS JOIN basic_evidence be
+                       JOIN stock.source_baostock_stock_basic b
+                         ON be.has_basic
+                        AND b.source_capture_id = be.basic_capture_id
+                        AND b.security_type = 'STOCK'
+                        AND b.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD', 'BEIJING_BOARD')
+                        AND b.field_quality <> 'CONFLICT_QUARANTINED'
+                        AND b.ipo_date IS NOT NULL
+                        AND s.day >= b.ipo_date
+                        AND (b.out_date IS NULL OR s.day < b.out_date)
+                   ), dir_expected AS (
+                       SELECT s.day, dir.source_symbol
+                       FROM roster s
+                       JOIN dir_evidence de ON de.day = s.day AND de.has_dir
+                       JOIN stock.source_baostock_session_directory dir
+                         ON dir.session_date = s.day
+                        AND dir.source_capture_id = de.dir_capture_id
+                        AND dir.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD', 'BEIJING_BOARD')
+                       LEFT JOIN basic_evidence be ON TRUE
+                       LEFT JOIN stock.source_baostock_stock_basic b
+                         ON be.has_basic
+                        AND b.source_capture_id = be.basic_capture_id
+                        AND b.source_symbol = dir.source_symbol
+                       WHERE b.source_symbol IS NULL
+                          OR b.security_type = 'STOCK'
+                   ), dir_minus_basic AS (
+                       SELECT DISTINCT dx.day
+                       FROM dir_expected dx
+                       LEFT JOIN basic_expected bx
+                         ON bx.day = dx.day AND bx.source_symbol = dx.source_symbol
+                       WHERE bx.source_symbol IS NULL
+                   ), basic_minus_dir AS (
+                       SELECT DISTINCT bx.day
+                       FROM basic_expected bx
+                       LEFT JOIN dir_expected dx
+                         ON dx.day = bx.day AND dx.source_symbol = bx.source_symbol
+                       WHERE dx.source_symbol IS NULL
+                   ), quarantined_symbols AS (
+                       SELECT bq.source_symbol
+                       FROM basic_evidence be
+                       JOIN stock.source_baostock_stock_basic bq
+                         ON be.has_basic
+                        AND bq.source_capture_id = be.basic_capture_id
+                        AND bq.field_quality = 'CONFLICT_QUARANTINED'
+                   ), quarantined_days AS (
+                       SELECT DISTINCT e.day
+                       FROM eligible e
+                       JOIN quarantined_symbols qs ON qs.source_symbol = e.symbol_upper
+                       UNION
+                       SELECT DISTINCT dir.session_date AS day
+                       FROM roster r
+                       JOIN dir_evidence de ON de.day = r.day AND de.has_dir
+                       JOIN stock.source_baostock_session_directory dir
+                         ON dir.session_date = r.day
+                        AND dir.source_capture_id = de.dir_capture_id
+                       JOIN quarantined_symbols qs ON qs.source_symbol = dir.source_symbol
+                   ), universe_conflict AS (
+                       SELECT r.day,
+                              (
+                                  (be.has_basic AND de.has_dir AND (dmb.day IS NOT NULL OR bmd.day IS NOT NULL))
+                                  OR (be.has_basic AND qd.day IS NOT NULL)
+                              ) AS has_conflict
+                       FROM roster r
+                       CROSS JOIN basic_evidence be
+                       JOIN dir_evidence de ON de.day = r.day
+                       LEFT JOIN dir_minus_basic dmb ON dmb.day = r.day
+                       LEFT JOIN basic_minus_dir bmd ON bmd.day = r.day
+                       LEFT JOIN quarantined_days qd ON qd.day = r.day
+                   ), authoritative_expected AS (
+                       SELECT dx.day, dx.source_symbol
+                       FROM dir_expected dx
+                       JOIN universe_conflict uc ON uc.day = dx.day AND NOT uc.has_conflict
+                       UNION ALL
+                       SELECT bx.day, bx.source_symbol
+                       FROM basic_expected bx
+                       JOIN dir_evidence de ON de.day = bx.day AND NOT de.has_dir
+                       JOIN universe_conflict uc ON uc.day = bx.day AND NOT uc.has_conflict
+                   ), auth_minus_eligible AS (
+                       SELECT DISTINCT ae.day
+                       FROM authoritative_expected ae
+                       LEFT JOIN eligible e
+                         ON e.day = ae.day AND e.symbol_upper = ae.source_symbol
+                       WHERE e.symbol_upper IS NULL
+                   ), eligible_minus_auth AS (
+                       SELECT DISTINCT e.day
+                       FROM eligible e
+                       LEFT JOIN authoritative_expected ae
+                         ON ae.day = e.day AND ae.source_symbol = e.symbol_upper
+                       WHERE ae.source_symbol IS NULL
+                   ), universe_check AS (
+                       SELECT r.day,
+                              (be.has_basic OR de.has_dir) AS has_evidence,
+                              uc.has_conflict AS source_conflict,
+                              (
+                                  (be.has_basic OR de.has_dir)
+                                  AND NOT uc.has_conflict
+                                  AND (ame.day IS NOT NULL OR ema.day IS NOT NULL)
+                              ) AS scope_mismatch
+                       FROM roster r
+                       CROSS JOIN basic_evidence be
+                       JOIN dir_evidence de ON de.day = r.day
+                       JOIN universe_conflict uc ON uc.day = r.day
+                       LEFT JOIN auth_minus_eligible ame ON ame.day = r.day
+                       LEFT JOIN eligible_minus_auth ema ON ema.day = r.day
+                   ), verified AS (
+                       SELECT e.day,count(*) AS actual,max(c.range_end_session) AS input_through
+                       FROM eligible e
+                       JOIN stock.source_raw_daily p
+                         ON p.session_date=e.day AND p.source_symbol=e.symbol_upper
+                        AND lower(p.source_code)=lower(e.source_code)
+                       JOIN stock.source_captures c ON c.capture_id=p.{cap}
+                         AND c.provider='BAOSTOCK' AND c.capture_uuid IS NOT NULL
+                         AND c.source_time_quality='NON_PIT_OBSERVED'
+                         AND c.source_clock_role='BAOSTOCK_QUERY_CAPTURED_NON_PIT'
+                         AND c.source_available_at IS NULL AND c.unit_contract_version IS NOT NULL
+                         AND c.validated_at IS NOT NULL AND c.price_coordinates @> ARRAY[%s]::text[]
+                         AND e.day BETWEEN c.range_start_session AND c.range_end_session
+                       JOIN stock.source_capture_requests r
+                         ON r.capture_id=c.capture_id AND r.source_code=p.source_code
+                        AND r.adjustment_flag=%s AND r.attempt_count>0
+                        AND r.last_attempt_started_at IS NOT NULL
+                        AND r.last_attempt_completed_at>=r.last_attempt_started_at
+                        AND r.range_start_session=c.range_start_session
+                        AND r.range_end_session=c.range_end_session
+                        AND e.day BETWEEN r.eligible_start_session AND r.eligible_end_session
+                       LEFT JOIN stock.source_baostock_session_directory d
+                         ON d.session_date=e.day AND d.source_symbol=p.source_symbol
+                       LEFT JOIN stock.source_session_completeness u
+                         ON u.source_domain='BAOSTOCK_UNIVERSE' AND u.session_date=e.day
+                        AND u.completeness_status='COMPLETE' AND u.scope_capture_id=d.source_capture_id
+                       WHERE (
+                           r.request_status='COMPLETED' AND r.response_row_count>0
+                           AND r.completed_through_session>=r.eligible_end_session
+                           AND p.{bar}='TARGET_PRESENT'
+                           AND (p.{quality}='OBSERVED'
+                                OR (p.{prefix}_tradestatus_quality='OBSERVED' AND p.{prefix}_tradestatus_value::text='0'))
+                       ) OR (
+                           p.{bar}='TARGET_MISSING' AND p.{quality}='UNKNOWN'
+                           AND u.id IS NOT NULL AND d.trade_status='SUSPENDED'
+                           AND ((r.request_status='NO_DATA' AND r.response_row_count=0)
+                                OR (r.request_status='COMPLETED' AND r.response_row_count>0
+                                    AND r.completed_through_session>=r.eligible_end_session))
+                       )
+                       GROUP BY e.day
+                   ), extra_days AS (
+                       SELECT DISTINCT extra.session_date AS day
+                       FROM scope s
+                       JOIN stock.source_raw_daily extra
+                         ON extra.session_date = s.day
+                        AND extra.{cap} IS NOT NULL
+                       LEFT JOIN eligible e
+                         ON e.day = s.day AND e.symbol_upper = extra.source_symbol
+                       WHERE e.symbol_upper IS NULL
                    )
-                   GROUP BY e.day
-               )
-               SELECT s.day,s.capture_id,r.expected,coalesce(v.actual,0),
-                      greatest(r.range_end_session,v.input_through),
-                      EXISTS (
-                          SELECT 1 FROM stock.source_raw_daily extra
-                          WHERE extra.session_date=s.day AND extra.{cap} IS NOT NULL
-                            AND NOT EXISTS (SELECT 1 FROM eligible e
-                                            WHERE e.day=s.day AND upper(e.source_code)=extra.source_symbol)
-                      ) AS extra,
-                      COALESCE(uc.has_evidence, FALSE) AS has_evidence,
-                      COALESCE(uc.source_conflict, FALSE) AS source_conflict,
-                      COALESCE(uc.scope_mismatch, FALSE) AS scope_mismatch
-               FROM scope s
-               LEFT JOIN roster r ON r.day=s.day
-               LEFT JOIN verified v ON v.day=s.day
-               LEFT JOIN universe_check uc ON uc.day=s.day""",
-            (scope_capture_id, days, domain, trusted, flag, flag, days, coord, flag),
-        )
-        records = cursor.fetchall()
-        result[domain] = {}
-        for (
-            day,
-            capture_id,
-            expected,
-            actual,
-            through,
-            extra,
-            has_evidence,
-            source_conflict,
-            scope_mismatch,
-        ) in records:
-            complete = (
-                expected is not None
-                and expected == actual
-                and not extra
-                and bool(has_evidence)
-                and not bool(source_conflict)
-                and not bool(scope_mismatch)
+                   SELECT s.day,s.capture_id,r.expected,coalesce(v.actual,0),
+                          greatest(r.range_end_session,v.input_through),
+                          (ex.day IS NOT NULL) AS extra,
+                          COALESCE(uc.has_evidence, FALSE) AS has_evidence,
+                          COALESCE(uc.source_conflict, FALSE) AS source_conflict,
+                          COALESCE(uc.scope_mismatch, FALSE) AS scope_mismatch
+                   FROM scope s
+                   LEFT JOIN roster r ON r.day=s.day
+                   LEFT JOIN verified v ON v.day=s.day
+                   LEFT JOIN universe_check uc ON uc.day=s.day
+                   LEFT JOIN extra_days ex ON ex.day=s.day""",
+                (
+                    scope_capture_id,
+                    day_chunk,
+                    domain,
+                    trusted,
+                    flag,
+                    flag,
+                    day_chunk,
+                    coord,
+                    flag,
+                ),
             )
-            if scope_mismatch:
-                state = "STALE"
-                reason = "PRICE_SCOPE_UNIVERSE_MISMATCH"
-            elif source_conflict:
-                state = "INCOMPLETE"
-                reason = "PRICE_UNIVERSE_SOURCE_CONFLICT"
-            elif not has_evidence and expected is not None:
-                state = "INCOMPLETE"
-                reason = "PRICE_UNIVERSE_EVIDENCE_MISSING"
-            elif complete:
-                state = "COMPLETE"
-                reason = None
-            else:
-                state = "INCOMPLETE"
-                reason = (
-                    "PRICE_SCOPE_UNCALIBRATED"
-                    if expected is None
-                    else "PRICE_REQUEST_OR_KEY_INCOMPLETE"
+            records = cursor.fetchall()
+            for (
+                day,
+                capture_id,
+                expected,
+                actual,
+                through,
+                extra,
+                has_evidence,
+                source_conflict,
+                scope_mismatch,
+            ) in records:
+                complete = (
+                    expected is not None
+                    and expected == actual
+                    and not extra
+                    and bool(has_evidence)
+                    and not bool(source_conflict)
+                    and not bool(scope_mismatch)
                 )
-            upsert_source_session_completeness_in_cursor(
-                cursor,
-                source_domain=domain,
-                session_date=day,
-                completeness_status=state,
-                expected_entity_count=expected,
-                actual_entity_count=actual,
-                preserve_clean_exdiv=complete and day not in dirty_qfq_sessions,
-                invalidated_reason=reason,
-                scope_capture_id=capture_id,
-                input_through_session=through if complete else None,
-            )
-            result[domain][day] = state
+                if scope_mismatch:
+                    state = "STALE"
+                    reason = "PRICE_SCOPE_UNIVERSE_MISMATCH"
+                elif source_conflict:
+                    state = "INCOMPLETE"
+                    reason = "PRICE_UNIVERSE_SOURCE_CONFLICT"
+                elif not has_evidence and expected is not None:
+                    state = "INCOMPLETE"
+                    reason = "PRICE_UNIVERSE_EVIDENCE_MISSING"
+                elif complete:
+                    state = "COMPLETE"
+                    reason = None
+                else:
+                    state = "INCOMPLETE"
+                    reason = (
+                        "PRICE_SCOPE_UNCALIBRATED"
+                        if expected is None
+                        else "PRICE_REQUEST_OR_KEY_INCOMPLETE"
+                    )
+                upsert_source_session_completeness_in_cursor(
+                    cursor,
+                    source_domain=domain,
+                    session_date=day,
+                    completeness_status=state,
+                    expected_entity_count=expected,
+                    actual_entity_count=actual,
+                    preserve_clean_exdiv=complete and day not in dirty_qfq_set,
+                    invalidated_reason=reason,
+                    scope_capture_id=capture_id,
+                    input_through_session=through if complete else None,
+                )
+                result[domain][day] = state
     return result
 
 

@@ -2876,6 +2876,138 @@ def _price_coordinate_versions(
     )
 
 
+def _apply_fill_missing_completed_no_change(
+    stage_units: Sequence[dict[str, Any]],
+    *,
+    completed_by_mod: Mapping[str, Sequence[str]],
+    watermarks: Mapping[str, Sequence[str]],
+    fep_forced_by_mod: Mapping[str, set[str]],
+    auto_sched_by_mod: Mapping[str, Sequence[str]],
+    tdx_pending: bool,
+    idx_pending: bool,
+) -> list[dict[str, Any]]:
+    """在 FILL_MISSING 且上游无实际变更时，按依赖顺序将已有完整水位线的待执行单元标为 NO_CHANGE。"""
+    completed_sets: dict[str, set[str]] = {}
+    for mod in (
+        "PRICE_LIMITS",
+        "LIMIT_UP_LADDER",
+        "MARKET_INDICES_ENV",
+        "MARKET_BREADTH",
+        "CORE_PROFILE",
+        "CROSS_SECTION",
+        "SECTOR_PULSE",
+        "OBSERVATION_SEGMENTS",
+        "MARKET_PARTICIPATION",
+        "SEED",
+        "D0",
+        "D1",
+        "FOCUS_FORMAL",
+        "FOCUS_RESEARCH_CONTEXT",
+    ):
+        completed_sets[mod] = set(completed_by_mod.get(mod, ())) | set(
+            watermarks.get(mod, ())
+        )
+
+    def _unit_day_iso(u: Mapping[str, Any]) -> str:
+        ts = u.get("target_session")
+        return ts.isoformat() if isinstance(ts, date) else str(ts or "")
+
+    def _can_skip(mod_key: str, day_iso: str) -> bool:
+        return (
+            bool(day_iso)
+            and day_iso not in fep_forced_by_mod.get(mod_key, set())
+            and day_iso not in (auto_sched_by_mod.get(mod_key) or ())
+            and day_iso in completed_sets.get(mod_key, set())
+        )
+
+    marked: list[dict[str, Any]] = []
+
+    tier1_stages = {
+        "PRICE_LIMITS",
+        "LIMIT_UP_LADDER",
+        "MARKET_BREADTH",
+        "CORE_PROFILE",
+        "CROSS_SECTION",
+        "OBSERVATION_SEGMENTS",
+    }
+    for u in stage_units:
+        if u.get("status") != "NOT_STARTED":
+            continue
+        stage = str(u.get("stage_code") or "")
+        day_iso = _unit_day_iso(u)
+        mod_key: str | None = None
+        if stage in tier1_stages:
+            mod_key = stage
+        elif stage == "MARKET_INDICES_ENV" and not idx_pending:
+            mod_key = "MARKET_INDICES_ENV"
+        elif stage == "SECTOR_PULSE" and not tdx_pending:
+            mod_key = "SECTOR_PULSE"
+        if mod_key is not None and _can_skip(mod_key, day_iso):
+            u["status"] = "NO_CHANGE"
+            marked.append(u)
+
+    def _pending_days_for(stage_codes: set[str]) -> set[str]:
+        return {
+            _unit_day_iso(u)
+            for u in stage_units
+            if u.get("status") == "NOT_STARTED"
+            and str(u.get("stage_code") or "") in stage_codes
+        }
+
+    core_pending_days = _pending_days_for({"CORE_PROFILE"})
+    cs_pending_days = _pending_days_for({"CROSS_SECTION"})
+    mb_pending_days = _pending_days_for({"MARKET_BREADTH"})
+
+    for u in stage_units:
+        if u.get("status") != "NOT_STARTED":
+            continue
+        stage = str(u.get("stage_code") or "")
+        day_iso = _unit_day_iso(u)
+        tbl = str(u.get("business_table") or "")
+        mod_key = None
+        if stage == "MARKET_PARTICIPATION":
+            if day_iso not in core_pending_days and day_iso not in mb_pending_days:
+                mod_key = "MARKET_PARTICIPATION"
+        elif stage == "STATIC_RESEARCH":
+            if day_iso not in core_pending_days and day_iso not in cs_pending_days:
+                mod_key = "SEED" if tbl == "stock.source_pool_seed_day_facts" else "D0"
+        elif stage == "D0_D1":
+            if day_iso not in core_pending_days and day_iso not in cs_pending_days:
+                mod_key = (
+                    "D1"
+                    if tbl
+                    in {
+                        "stock.source_d1_structure_day_facts",
+                        "stock.source_d1_material_anchor_day_facts",
+                        "stock.source_d1_anchor_day_observations",
+                    }
+                    else "D0"
+                )
+        if mod_key is not None and _can_skip(mod_key, day_iso):
+            u["status"] = "NO_CHANGE"
+            marked.append(u)
+
+    d0_d1_pending_days = _pending_days_for({"STATIC_RESEARCH", "D0_D1"})
+
+    for u in stage_units:
+        if u.get("status") != "NOT_STARTED":
+            continue
+        stage = str(u.get("stage_code") or "")
+        if stage not in {"FOCUS_FORMAL", "FOCUS_RESEARCH_CONTEXT"}:
+            continue
+        day_iso = _unit_day_iso(u)
+        if (
+            day_iso not in core_pending_days
+            and day_iso not in cs_pending_days
+            and day_iso not in d0_d1_pending_days
+            and _can_skip(stage, day_iso)
+        ):
+            u["status"] = "NO_CHANGE"
+            marked.append(u)
+
+    return marked
+
+
 def build_data_job_plan(
     body: Any,
     *,
@@ -6165,6 +6297,8 @@ class DataJobCoordinator:
             "D0",
             "SEED",
             "STATIC_RESEARCH",
+            "PRICE_LIMITS",
+            "LIMIT_UP_LADDER",
         }
         formal_biz_done_union: set[str] = set()
         all_biz_done_union: set[str] = set()
@@ -6210,6 +6344,8 @@ class DataJobCoordinator:
                 "D0",
                 "SEED",
                 "STATIC_RESEARCH",
+                "PRICE_LIMITS",
+                "LIMIT_UP_LADDER",
             }
             formal_biz_cnts = [
                 int(mod_cnts[idx])
@@ -6565,7 +6701,7 @@ class DataJobCoordinator:
                         WHERE target_session = ANY(%s::date[])
                           AND business_table = 'stock.r03_sector_native_day_facts'
                           AND status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
-                        ORDER BY target_session, completed_at DESC NULLS LAST, id DESC
+                        ORDER BY target_session, completed_at DESC NULLS LAST, updated_at DESC NULLS LAST, job_id DESC
                         """,
                         (list(r03_existing_check_days),),
                     )
@@ -9280,6 +9416,11 @@ class DataJobCoordinator:
                 and u.get("status") == "NOT_STARTED"
                 for u in plan["stage_units"]
             )
+            idx_pending = any(
+                u.get("stage_code") == "SOURCE_BAOSTOCK_MARKET_INDICES"
+                and u.get("status") == "NOT_STARTED"
+                for u in plan["stage_units"]
+            )
             if not prices_pending:
                 completed_by_mod = coverage.get("module_completed_sessions", {})
                 watermarks = (
@@ -9297,48 +9438,17 @@ class DataJobCoordinator:
                     if isinstance(_scope_summary_cp, Mapping)
                     else None
                 ) or {}
-                for u in plan["stage_units"]:
-                    if u.get("status") != "NOT_STARTED":
-                        continue
-                    stage = str(u.get("stage_code") or "")
-                    day_iso = (
-                        u["target_session"].isoformat()
-                        if isinstance(u.get("target_session"), date)
-                        else str(u.get("target_session") or "")
-                    )
-                    tbl = str(u.get("business_table") or "")
-                    mod_key: str | None = None
-                    if stage in {"CORE_PROFILE", "CROSS_SECTION"}:
-                        mod_key = stage
-                    elif stage == "STATIC_RESEARCH":
-                        mod_key = (
-                            "SEED"
-                            if tbl == "stock.source_pool_seed_day_facts"
-                            else "D0"
-                        )
-                    elif stage == "D0_D1":
-                        mod_key = (
-                            "D1"
-                            if tbl
-                            in {
-                                "stock.source_d1_structure_day_facts",
-                                "stock.source_d1_material_anchor_day_facts",
-                                "stock.source_d1_anchor_day_observations",
-                            }
-                            else "D0"
-                        )
-                    elif stage in {"FOCUS_FORMAL", "FOCUS_RESEARCH_CONTEXT"}:
-                        mod_key = stage
-                    if (
-                        mod_key is not None
-                        and day_iso not in _fep_forced_by_mod.get(mod_key, set())
-                        and day_iso not in (_auto_sched_by_mod.get(mod_key) or ())
-                        and (
-                            day_iso in set(completed_by_mod.get(mod_key, ()))
-                            or day_iso in set(watermarks.get(mod_key, ()))
-                        )
-                    ):
-                        u["status"] = "NO_CHANGE"
+                _apply_fill_missing_completed_no_change(
+                    plan["stage_units"],
+                    completed_by_mod=completed_by_mod,
+                    watermarks=watermarks,
+                    fep_forced_by_mod=_fep_forced_by_mod,
+                    auto_sched_by_mod=_auto_sched_by_mod,
+                    tdx_pending=tdx_pending,
+                    idx_pending=idx_pending,
+                )
+            else:
+                plan["_fill_missing_prices_pending_at_plan"] = True
         if "FEP_BASELINE" in request["selected_modules"]:
             fep_days = plan.get("module_output_sessions", {}).get("FEP_BASELINE", ())
             if fep_days:
@@ -10581,7 +10691,27 @@ class DataJobCoordinator:
                 "BLACKLIST_STOP",
                 "BaoStock 触发风控黑名单限制（10001011），已立即长停保护；请勿短时间重复请求，建议间隔数小时或次日再试。",
             )
-        if code_u.startswith(("BLOCKED_", "NOT_AUTHORIZED", "DATA_JOB_")) or (
+        deterministic_fatal_prefixes = (
+            "BLOCKED_",
+            "NOT_AUTHORIZED",
+            "DATA_JOB_",
+            "BAOSTOCK_TARGET_BASIC_MISMATCH",
+            "RESET_BAOSTOCK_TARGET_BASIC_MISMATCH",
+            "BAOSTOCK_BASIC_",
+            "BAOSTOCK_TARGET_",
+            "BAOSTOCK_BOARD_IDENTITY_",
+            "BAOSTOCK_SECURITY_TYPE_",
+            "BAOSTOCK_UNIVERSE_INVALID",
+            "BAOSTOCK_IDENTITY_UNIVERSE_INCOMPLETE",
+            "BAOSTOCK_IDENTITY_CLOCK_INVALID",
+            "BAOSTOCK_STOCK_BASIC_RESPONSE_",
+            "BAOSTOCK_STOCK_BASIC_DUPLICATE_",
+            "BAOSTOCK_STOCK_BASIC_NAME_",
+            "BAOSTOCK_STOCK_BASIC_TYPE_",
+            "BAOSTOCK_STOCK_BASIC_STATUS_",
+            "BAOSTOCK_STOCK_BASIC_DATE_",
+        )
+        if code_u.startswith(deterministic_fatal_prefixes) or (
             code_u.startswith("EX_DIVIDEND_")
             and not any(
                 kw in msg_l
@@ -10619,7 +10749,6 @@ class DataJobCoordinator:
             "socket",
             "10002007",
             "服务器",
-            "baostock",
             "接收数据异常",
             "connection reset",
             "temporarily unavailable",
@@ -11146,13 +11275,9 @@ class DataJobCoordinator:
                     if isinstance(sector_snapshot_ids, Mapping)
                     else None
                 ),
-                "rule_ids": list(scope_rule_ids)
-                if scope_rule_ids is not None
-                else None,
+                "rule_ids": list(scope_rule_ids) if scope_rule_ids else None,
                 "followup_target_sessions": (
-                    list(scope_followup_sessions)
-                    if scope_followup_sessions is not None
-                    else None
+                    list(scope_followup_sessions) if scope_followup_sessions else None
                 ),
             }
             previous_rules = previous.get("rule_ids") if previous else None
@@ -11161,13 +11286,11 @@ class DataJobCoordinator:
             )
             if previous is not None:
                 previous["rule_ids"] = (
-                    list(sorted(set(previous_rules)))
-                    if previous_rules is not None
-                    else None
+                    list(sorted(set(previous_rules))) if previous_rules else None
                 )
                 previous["followup_target_sessions"] = (
                     list(sorted(set(previous_followups)))
-                    if previous_followups is not None
+                    if previous_followups
                     else None
                 )
             identity_matches = previous is not None and all(
@@ -11948,6 +12071,9 @@ def _prepare_reset_source_inputs(
 
     missing_basic_symbols = target_symbols - set(basic_by_symbol)
     if missing_basic_symbols:
+        from stock_a.sources import local_cache
+
+        local_cache.invalidate_baostock_stock_basic_cache(config, target_symbol=None)
         raise DataJobError(
             "RESET_BAOSTOCK_TARGET_BASIC_MISMATCH",
             "BaoStock目标日名录中的代码缺少对应基本资料："
@@ -14722,7 +14848,10 @@ def _execute_baostock_source_stage(
                 status=409,
             )
     else:
+        from stock_a.sources import local_cache
+
         target_text = sessions[-1].isoformat()
+        initial_bypass_cache = plan.get("operation") == "RECOMPUTE"
         identity = _query_identity_reference_with_retry(
             query_identity_reference,
             target_text,
@@ -14736,11 +14865,57 @@ def _execute_baostock_source_stage(
             transport=plan.get("_baostock_transport"),
             config=config,
             enforce_quota=True,
-            bypass_cache=(plan.get("operation") == "RECOMPUTE"),
+            bypass_cache=initial_bypass_cache,
             basic_rows_valid=_basic_cache_rows_valid,
             directory_rows_valid=_directory_cache_rows_valid,
         )
-        resolved = _baostock_universe_from_identity(identity, sessions)
+        try:
+            resolved = _baostock_universe_from_identity(identity, sessions)
+        except DataJobError as mismatch_error:
+            if mismatch_error.code != "BAOSTOCK_TARGET_BASIC_MISMATCH":
+                raise
+            local_cache.invalidate_baostock_stock_basic_cache(
+                config, target_symbol=None
+            )
+            basic_from_cache = bool(
+                isinstance(identity, Mapping)
+                and (
+                    identity.get("from_local_cache") is True
+                    or (
+                        isinstance(identity.get("calls"), Mapping)
+                        and isinstance(identity["calls"].get("stock_basic"), Mapping)
+                        and identity["calls"]["stock_basic"].get("from_local_cache")
+                        is True
+                    )
+                )
+            )
+            if initial_bypass_cache or not basic_from_cache:
+                raise
+            identity = _query_identity_reference_with_retry(
+                query_identity_reference,
+                target_text,
+                max_retry_attempts=int(budget["max_retry_attempts"]),
+                retry_backoff_seconds=float(budget["retry_backoff_seconds"]),
+                live_progress_callback=plan.get("_live_progress_callback"),
+                stage_code="SOURCE_BAOSTOCK_UNIVERSE",
+                stage_label="BaoStock 证券主资料与逐日名录（缓存失效后回源刷新）",
+                timeout_seconds=query_timeout,
+                max_total_seconds=float(budget["max_identity_total_seconds"]),
+                transport=plan.get("_baostock_transport"),
+                config=config,
+                enforce_quota=True,
+                bypass_cache=True,
+                basic_rows_valid=_basic_cache_rows_valid,
+                directory_rows_valid=_directory_cache_rows_valid,
+            )
+            try:
+                resolved = _baostock_universe_from_identity(identity, sessions)
+            except DataJobError as retry_mismatch_error:
+                if retry_mismatch_error.code == "BAOSTOCK_TARGET_BASIC_MISMATCH":
+                    local_cache.invalidate_baostock_stock_basic_cache(
+                        config, target_symbol=None
+                    )
+                raise
         universe = resolved["source_symbols"]
         eligible_sessions_by_symbol = resolved["eligible_sessions_by_symbol"]
         basic_names = resolved["basic_names"]
@@ -17149,6 +17324,68 @@ def _execute_shared_production_chain_impl(
         if isinstance(coordinate_caps, Mapping)
         else {}
     )
+    if (
+        plan.get("operation") == "FILL_MISSING"
+        and plan.get("_fill_missing_prices_pending_at_plan") is True
+        and not bool(plan.get("replace_known_incomplete_observation_successors"))
+        and "BAOSTOCK_PRICES" not in failed_sources
+        and not plan.get("_price_revision_invalidation_recompute")
+    ):
+        ex_div_info = plan.get("_ex_dividend_qfq_backfill")
+        ex_div_changed = bool(
+            isinstance(ex_div_info, Mapping)
+            and (
+                ex_div_info.get("affected_sessions")
+                or ex_div_info.get("rebased_symbols")
+            )
+        )
+        batch_written = False
+        if isinstance(source_result, Mapping):
+            for br in source_result.get("batch_results") or ():
+                if isinstance(br, Mapping) and (
+                    int(br.get("inserted_rows", 0) or 0) > 0
+                    or int(br.get("updated_rows", 0) or 0) > 0
+                ):
+                    batch_written = True
+                    break
+        if not ex_div_changed and not batch_written:
+            wm_after_px = data_job_pg.read_module_completion_watermarks(
+                config,
+                cutoff=cutoff,
+                fast_plan_mode=True,
+            ).get("completed_sessions_by_module", {})
+            scope_summary_exec = plan.get("daily_scope_summary")
+            auto_sched_exec = (
+                scope_summary_exec.get("module_sessions")
+                if isinstance(scope_summary_exec, Mapping)
+                else None
+            ) or {}
+            tdx_changed_exec = any(
+                u.get("stage_code") == "SOURCE_SECTOR_MEMBERS"
+                and u.get("status") == "NOT_STARTED"
+                for u in plan.get("stage_units", ())
+            )
+            idx_changed_exec = any(
+                u.get("stage_code") == "SOURCE_BAOSTOCK_MARKET_INDICES"
+                and u.get("status") == "NOT_STARTED"
+                for u in plan.get("stage_units", ())
+            )
+            skipped_exec_units = _apply_fill_missing_completed_no_change(
+                plan.get("stage_units", ()),
+                completed_by_mod={},
+                watermarks=wm_after_px,
+                fep_forced_by_mod={},
+                auto_sched_by_mod=auto_sched_exec,
+                tdx_pending=tdx_changed_exec,
+                idx_pending=idx_changed_exec,
+            )
+            if skipped_exec_units:
+                data_job_pg.mark_progress_no_change_batch(
+                    config, job_id=job_id, units=skipped_exec_units
+                )
+                for su in skipped_exec_units:
+                    resolved_unit_keys.add(unit_key(su))
+
     if "PRICE_LIMITS" in base_modules:
         from stock_a.research.price_limits import PRICE_LIMIT_CONTRACT_VERSION
         from stock_a.storage.postgres.price_limits import (

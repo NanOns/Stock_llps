@@ -120,7 +120,7 @@ def read_source_t0_early_observation_inputs(
             "T0_EARLY_INPUT_SCOPE_INVALID", "T0观察目标日、来源版本或成员快照键无效"
         )
 
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -455,7 +455,7 @@ def read_source_t0_pulse_transition_facts(
         )
     official_calendar_id = calendar["calendar_id"]
 
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -678,7 +678,7 @@ ORDER BY o.enrollment_id,o.hypothesis_version COLLATE "C",o.board_context_key CO
         "WHERE enrollment_id=%s AND hypothesis_version=%s AND board_context_key=%s"
     )
 
-    with source_raw._transaction(config, write=True, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=True, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -933,7 +933,7 @@ def read_source_t0_early_observations_for_enrollments(
         )
     if not ids:
         return {}
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -980,7 +980,7 @@ def read_source_t0_early_observations_for_symbols(
     if not symbols:
         return {}
 
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,
@@ -1082,7 +1082,7 @@ def read_source_t0_early_triage_summaries_for_symbols(
     selected_values = ",".join("(%s::text,%s::bigint)" for _ in selected_snapshots)
     selected_params = [value for pair in selected_snapshots for value in pair]
 
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
         cursor,
         _,

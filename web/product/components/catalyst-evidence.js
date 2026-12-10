@@ -7,11 +7,19 @@ export function sourceLink(parent, source) {
   const url = new URL(source.url);
   if (!["http:", "https:"].includes(url.protocol)) return;
   const link = document.createElement("a");
+  link.className = "link-btn";
   link.href = url.href;
   link.target = "_blank";
   link.rel = "noopener noreferrer";
   link.textContent = source.title || source.source_name || "公开原文";
-  parent.append(link);
+  const host = parent.querySelector?.(".evidence-content") || parent;
+  let actions = host.querySelector?.(":scope > .evidence-actions");
+  if (!actions) {
+    actions = document.createElement("div");
+    actions.className = "evidence-actions";
+    host.append(actions);
+  }
+  actions.append(link);
 }
 
 export function appendHypotheses(parent, hypotheses = [], sources = []) {
@@ -25,6 +33,7 @@ export function appendHypotheses(parent, hypotheses = [], sources = []) {
         ["判断核证", statusLabel(hypothesis.status)],
       ],
     });
+    const blockContent = block.querySelector(".evidence-content") || block;
     for (const [label, ids] of [
       ["支持", hypothesis.supporting_evidence_ids],
       ["反证", hypothesis.counter_evidence_ids],
@@ -44,8 +53,9 @@ export function appendHypotheses(parent, hypotheses = [], sources = []) {
               ]
             : [],
         });
+        evidence.classList.add("evidence-nested");
         sourceLink(evidence, source);
-        block.append(evidence);
+        blockContent.append(evidence);
       }
     }
     parent.append(block);

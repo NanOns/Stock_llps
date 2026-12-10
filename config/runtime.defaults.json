@@ -183,7 +183,7 @@
     "cluster_system_identifier": "7688198230782699460",
     "deployment_applied": true,
     "business_login": "stock_a",
-    "migration_version": 118,
+    "migration_version": 128,
     "project_id": 1,
     "deployment_instance_id": 1
   }

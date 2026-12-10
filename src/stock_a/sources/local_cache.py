@@ -2249,6 +2249,39 @@ def write_baostock_stock_basic_cache(
     return target
 
 
+def invalidate_baostock_stock_basic_cache(
+    config: Mapping[str, Any] | None,
+    *,
+    target_symbol: str | None = None,
+    observation_context: str | None = None,
+) -> int:
+    """移除指定观察上下文（及其等价观察上下文）下已失效的 BaoStock 证券主资料缓存。"""
+    root = resolve_active_cache_root(config, create_if_missing=False)
+    if root is None:
+        return 0
+    explicit_obs = observation_context is not None or (
+        isinstance(config, Mapping)
+        and isinstance(config.get("_source_cache_observation_context"), str)
+        and bool(config.get("_source_cache_observation_context", "").strip())
+    )
+    obs_ctx = observation_context or current_observation_date_str(config)
+    obs_candidates = _equivalent_qfq_observation_contexts(
+        obs_ctx, explicit=explicit_obs
+    )
+    removed = 0
+    for candidate_obs in obs_candidates:
+        path = _baostock_basic_path(
+            root, target_symbol=target_symbol, observation_context=candidate_obs
+        )
+        try:
+            if path.is_file():
+                path.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 # ---------------------------------------------------------------------------
 # 3. BaoStock 逐日在市名录（all_stock）
 # ---------------------------------------------------------------------------

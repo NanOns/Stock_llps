@@ -474,6 +474,8 @@ def worker_fetch_daily_range_chunk(
                     local_error = "RESPONSE_FIELDS_INVALID"
                 if code == "0":
                     seen_dates: set[str] = set()
+                    skipped_unadjusted_in_qfq = 0
+                    matched_qfq_rows = 0
                     try:
                         while result.next():
                             if len(raw_row_values) >= max_rows_per_symbol:
@@ -537,7 +539,6 @@ def worker_fetch_daily_range_chunk(
                             if (
                                 row.get("code", "").lower() != source_code
                                 or not valid_date
-                                or row.get("adjustflag") != adjustflag
                             ):
                                 complete = False
                                 local_error = local_error or (
@@ -550,8 +551,28 @@ def worker_fetch_daily_range_chunk(
                                     local_error or "DUPLICATE_RESPONSE_SESSION"
                                 )
                                 continue
+                            row_adj = row.get("adjustflag")
+                            if row_adj != adjustflag:
+                                # BaoStock 上游偶发在 adjustflag=2 响应中对个别日（如新股上市首日）漏算前复权并原样返回 adjustflag=3：
+                                # 严禁混入未复权价，仅剔除该异常行（由下游按 TARGET_MISSING 诚实记缺）；若整股全为 3 则仍整股拒收。
+                                if adjustflag == "2" and row_adj == "3":
+                                    seen_dates.add(row_date)
+                                    skipped_unadjusted_in_qfq += 1
+                                    continue
+                                complete = False
+                                local_error = local_error or (
+                                    "RESPONSE_ROW_KEY_OR_COORDINATE_MISMATCH"
+                                )
+                                continue
+                            if adjustflag == "2":
+                                matched_qfq_rows += 1
                             seen_dates.add(row_date)
                             normalized_rows.append(row)
+                        if skipped_unadjusted_in_qfq > 0 and matched_qfq_rows == 0:
+                            complete = False
+                            local_error = local_error or (
+                                "RESPONSE_ROW_KEY_OR_COORDINATE_MISMATCH"
+                            )
                     except Exception as error:  # noqa: BLE001
                         complete = False
                         local_error = local_error or (

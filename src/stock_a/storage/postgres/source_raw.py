@@ -208,20 +208,24 @@ def _transaction(
             prev_timeout_ms = ro_holder[3]
             ro_holder[2] = int(ro_holder[2]) + 1
             try:
-                with conn.cursor() as cursor:
-                    if prev_timeout_ms != statement_timeout_ms:
-                        cursor.execute(
-                            "SELECT set_config('statement_timeout', %s, true)",
-                            (str(statement_timeout_ms),),
-                        )
-                        ro_holder[3] = statement_timeout_ms
-                    yield conn, cursor, None
-                    if prev_timeout_ms is not None and ro_holder[3] != prev_timeout_ms:
-                        cursor.execute(
-                            "SELECT set_config('statement_timeout', %s, true)",
-                            (str(prev_timeout_ms),),
-                        )
-                        ro_holder[3] = prev_timeout_ms
+                with conn.transaction():
+                    with conn.cursor() as cursor:
+                        if prev_timeout_ms != statement_timeout_ms:
+                            cursor.execute(
+                                "SELECT set_config('statement_timeout', %s, true)",
+                                (str(statement_timeout_ms),),
+                            )
+                            ro_holder[3] = statement_timeout_ms
+                        yield conn, cursor, None
+                        if (
+                            prev_timeout_ms is not None
+                            and ro_holder[3] != prev_timeout_ms
+                        ):
+                            cursor.execute(
+                                "SELECT set_config('statement_timeout', %s, true)",
+                                (str(prev_timeout_ms),),
+                            )
+                            ro_holder[3] = prev_timeout_ms
                 return
             except RawSourcePgError:
                 raise

@@ -50,7 +50,9 @@ _ASSET_TYPES = {
     "pages/stocks/page.js": "text/javascript; charset=utf-8",
     "pages/stocks/page.css": "text/css; charset=utf-8",
     "pages/limit-up/page.js": "text/javascript; charset=utf-8",
+    "pages/limit-up/page.css": "text/css; charset=utf-8",
     "pages/catalysts/page.js": "text/javascript; charset=utf-8",
+    "pages/catalysts/page.css": "text/css; charset=utf-8",
     # 跟踪与验证
     "pages/focus/data.js": "text/javascript; charset=utf-8",
     "pages/focus/page.js": "text/javascript; charset=utf-8",

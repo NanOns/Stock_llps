@@ -336,6 +336,7 @@ export function mount(root, routeContext) {
             : "已完成 · 当日无真实变化板块",
         detail:
           state.errors.sectors?.message ||
+          state.sectors?.native?.reason ||
           (secNotComputed
             ? "请切换至已完成正式业务日。"
             : "仅展示真实状态跃迁、轮动/PULSE或资格变化板块，不拿静态高RS5排名补满；可点击「全部板块」查看全目录。"),

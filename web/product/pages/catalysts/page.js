@@ -49,28 +49,57 @@ export function mount(root, context = {}) {
   let controller = null;
   let detailController = null;
 
+  function createField(labelText, control) {
+    const field = document.createElement("label");
+    field.className = "filter-field";
+    field.append(labelText, control);
+    return field;
+  }
+
+  function appendEvidenceAction(block, actionEl) {
+    const host = block.querySelector(".evidence-content") || block;
+    let actions = host.querySelector(":scope > .evidence-actions");
+    if (!actions) {
+      actions = document.createElement("div");
+      actions.className = "evidence-actions";
+      host.append(actions);
+    }
+    actions.append(actionEl);
+  }
+
   const header = document.createElement("div");
   header.className = "page-header";
+  const headerLeft = document.createElement("div");
+  headerLeft.className = "page-header-left";
   const title = document.createElement("h1");
   title.className = "page-title";
   title.textContent = "事件催化";
+  const headerTools = document.createElement("div");
+  headerTools.className = "panel-tools";
   const day = document.createElement("input");
   day.type = "date";
+  day.className = "input-sm";
   day.max = todayInChina();
   day.value = context.params?.researchDate || day.max;
   day.setAttribute("aria-label", "研究自然日");
+  const dayField = createField("研究自然日", day);
   const historyView = document.createElement("select");
+  historyView.className = "select-sm";
   historyView.setAttribute("aria-label", "事件历史研究视图");
   historyView.add(new Option("当时已知", "AS_KNOWN"));
   historyView.add(new Option("当前复盘", "RETROSPECTIVE"));
-  header.append(title, day, historyView);
+  const historyViewField = createField("研究视角", historyView);
+  headerTools.append(dayField, historyViewField);
   const form = document.createElement("form");
+  form.className = "filter-bar";
   form.hidden = view !== "stock";
   const symbol = document.createElement("input");
+  symbol.className = "input-sm catalysts-symbol-input";
   symbol.setAttribute("aria-label", "来源证券代码");
   symbol.placeholder = "输入证券代码筛选";
   symbol.value = context.params?.symbol || "";
   const relationKind = document.createElement("select");
+  relationKind.className = "select-sm";
   relationKind.setAttribute("aria-label", "公司关系类别");
   for (const [key, label] of [
     ["", "全部关系"],
@@ -83,13 +112,16 @@ export function mount(root, context = {}) {
   }
   const reportEnd = document.createElement("input");
   reportEnd.type = "date";
+  reportEnd.className = "input-sm";
   reportEnd.setAttribute("aria-label", "财务报告期");
   reportEnd.title = "按财务报告期筛选（可选）";
   const find = document.createElement("button");
   find.type = "submit";
+  find.className = "btn btn-sm btn-primary";
   find.textContent = "筛选候选";
   const browseCompany = document.createElement("button");
   browseCompany.type = "button";
+  browseCompany.className = "btn btn-sm";
   browseCompany.textContent = "查看公司历史";
   browseCompany.addEventListener("click", () => {
     if (!symbol.value.trim()) {
@@ -99,12 +131,21 @@ export function mount(root, context = {}) {
     selectedCompany = symbol.value.trim();
     load();
   });
-  form.append(symbol, relationKind, reportEnd, find, browseCompany);
+  form.append(
+    createField("证券代码", symbol),
+    createField("关系类别", relationKind),
+    createField("财务报告期", reportEnd),
+    find,
+    browseCompany,
+  );
   const filters = document.createElement("form");
+  filters.className = "filter-bar";
   const search = document.createElement("input");
   search.type = "search";
+  search.className = "input-sm catalysts-search-input";
   search.maxLength = 120;
   const sourceDomain = document.createElement("select");
+  sourceDomain.className = "select-sm";
   sourceDomain.setAttribute("aria-label", "事件来源域");
   for (const [key, label] of [
     ["", "全部来源域"],
@@ -115,7 +156,9 @@ export function mount(root, context = {}) {
   ]) {
     sourceDomain.add(new Option(label, key));
   }
+  const sourceDomainField = createField("来源域", sourceDomain);
   const direction = document.createElement("select");
+  direction.className = "select-sm";
   direction.setAttribute("aria-label", "事件传导方向");
   for (const [key, label] of [
     ["", "全部方向"],
@@ -126,7 +169,9 @@ export function mount(root, context = {}) {
   ]) {
     direction.add(new Option(label, key));
   }
+  const directionField = createField("方向", direction);
   const verification = document.createElement("select");
+  verification.className = "select-sm";
   verification.setAttribute("aria-label", "事件核证状态");
   for (const [key, label] of [
     ["", "全部核证状态"],
@@ -137,7 +182,9 @@ export function mount(root, context = {}) {
   ]) {
     verification.add(new Option(label, key));
   }
+  const verificationField = createField("核证", verification);
   const themeState = document.createElement("select");
+  themeState.className = "select-sm";
   themeState.setAttribute("aria-label", "主题研究状态");
   for (const [key, label] of [
     ["", "全部主题状态"],
@@ -152,39 +199,46 @@ export function mount(root, context = {}) {
   ]) {
     themeState.add(new Option(label, key));
   }
+  const themeStateField = createField("主题状态", themeState);
   const filterButton = document.createElement("button");
   filterButton.type = "submit";
+  filterButton.className = "btn btn-sm btn-primary";
   filterButton.textContent = "筛选";
   const material = document.createElement("select");
+  material.className = "select-sm";
   material.setAttribute("aria-label", "主题实质变化");
   material.add(new Option("全部研究", "0"));
   material.add(new Option("有实质变化", "1"));
+  const materialField = createField("变化筛选", material);
   filters.append(
     search,
-    sourceDomain,
-    direction,
-    verification,
-    themeState,
-    material,
+    sourceDomainField,
+    directionField,
+    verificationField,
+    themeStateField,
+    materialField,
     filterButton,
   );
 
   function syncFilters() {
     form.hidden = view !== "stock";
     filters.hidden = view === "stock";
-    sourceDomain.hidden = view === "themes";
-    direction.hidden = view === "themes";
-    verification.hidden = view === "themes";
-    themeState.hidden = view !== "themes";
-    material.hidden = view !== "themes";
-    historyView.hidden = view === "discoveries";
+    sourceDomainField.hidden = view === "themes";
+    directionField.hidden = view === "themes";
+    verificationField.hidden = view === "themes";
+    themeStateField.hidden = view !== "themes";
+    materialField.hidden = view !== "themes";
+    historyViewField.hidden = view === "discoveries";
     const label = view === "themes" ? "主题名称" : "事件类别";
     search.placeholder = label;
     search.setAttribute("aria-label", label);
   }
+  const summary = document.createElement("div");
+  summary.className = "catalysts-stack";
   const list = document.createElement("div");
   list.className = "panel";
   const details = document.createElement("div");
+  details.className = "catalysts-stack";
   const tabs = createTabBar({
     tabs: VIEWS,
     activeId: view,
@@ -200,8 +254,10 @@ export function mount(root, context = {}) {
       load();
     },
   });
+  headerLeft.append(title, tabs.el);
+  header.append(headerLeft, headerTools);
   syncFilters();
-  root.replaceChildren(header, tabs.el, form, filters, list, details);
+  root.replaceChildren(header, form, filters, summary, list, details);
 
   function read(kind, params, signal) {
     return requestRead(`/api/product/catalysts/${kind}`, {
@@ -243,11 +299,15 @@ export function mount(root, context = {}) {
       }),
     );
     if (back) {
+      const topActions = document.createElement("div");
+      topActions.className = "panel-tools";
       const previous = document.createElement("button");
       previous.type = "button";
-      previous.textContent = "返回主题";
+      previous.className = "btn btn-sm";
+      previous.textContent = "← 返回主题";
       previous.onclick = back;
-      details.prepend(previous);
+      topActions.append(previous);
+      details.prepend(topActions);
     }
     for (const evidence of event.evidence || []) {
       const block = createEvidenceBlock({
@@ -267,8 +327,12 @@ export function mount(root, context = {}) {
       details.append(block);
     }
     const feedback = document.createElement("div");
+    feedback.className = "catalysts-stack";
+    const feedbackTools = document.createElement("div");
+    feedbackTools.className = "panel-tools";
     const button = document.createElement("button");
     button.type = "button";
+    button.className = "btn btn-sm btn-primary";
     button.textContent = "查看关联证券首次市场观察";
     const selectedDay = day.value;
     const selectedView =
@@ -280,7 +344,8 @@ export function mount(root, context = {}) {
       feedbackController?.abort(),
     );
     button.onclick = () => loadFeedback();
-    feedback.append(button);
+    feedbackTools.append(button);
+    feedback.append(feedbackTools);
     details.append(feedback);
 
     async function loadFeedback(offset = 0) {
@@ -393,6 +458,7 @@ export function mount(root, context = {}) {
         );
         if (result.timing === "DATE_ONLY") {
           const note = document.createElement("p");
+          note.className = "catalysts-note";
           note.textContent =
             "同日公开时点缺少可信证据，从公开日期后的下一官方会话观察。";
           feedback.prepend(note);
@@ -427,21 +493,25 @@ export function mount(root, context = {}) {
         if (page.total === 0) return;
         const limit = result.pagination.limit;
         const nav = document.createElement("div");
+        nav.className = "pager-bar";
         const caption = document.createElement("span");
         caption.textContent = `${label} ${page.offset + 1}–${Math.min(page.offset + limit, page.total)} / ${page.total}`;
-        nav.append(caption);
+        const actions = document.createElement("div");
+        actions.className = "pager-actions";
         for (const [text, target, disabled] of [
           ["上一页", Math.max(0, page.offset - limit), page.offset === 0],
           ["下一页", page.offset + limit, page.offset + limit >= page.total],
         ]) {
           const button = document.createElement("button");
           button.type = "button";
+          button.className = "btn btn-sm";
           button.textContent = text;
           button.disabled = disabled;
           button.onclick = () =>
             showTheme(themeId, { ...offsets, [parameter]: target });
-          nav.append(button);
+          actions.append(button);
         }
+        nav.append(caption, actions);
         details.append(nav);
       }
       details.replaceChildren(
@@ -607,6 +677,7 @@ export function mount(root, context = {}) {
             ["关系时钟", event.linked_at],
           ],
         });
+        const blockContent = block.querySelector(".evidence-content") || block;
         for (const source of event.evidence) {
           const evidence = createEvidenceBlock({
             summary: source.title,
@@ -619,15 +690,17 @@ export function mount(root, context = {}) {
               ["核证状态", statusLabel(source.access_status)],
             ],
           });
+          evidence.classList.add("evidence-nested");
           sourceLink(evidence, source);
-          block.append(evidence);
+          blockContent.append(evidence);
         }
         const response = document.createElement("button");
         response.type = "button";
+        response.className = "btn btn-sm";
         response.textContent = "查看事件与市场观察";
         response.onclick = () =>
           showEvent(event, () => showTheme(themeId, offsets));
-        block.append(response);
+        appendEvidenceAction(block, response);
         details.append(block);
       }
       addPager("关联事件", result.pagination.timeline, "timeline_offset");
@@ -686,13 +759,14 @@ export function mount(root, context = {}) {
         sourceLink(block, relation);
         const stockButton = document.createElement("button");
         stockButton.type = "button";
+        stockButton.className = "btn btn-sm";
         stockButton.textContent = "查看个股";
         stockButton.onclick = () =>
           navigateToStock(relation.source_symbol, {
             from: "catalysts",
             tradeDate: result.market_session,
           });
-        block.append(stockButton);
+        appendEvidenceAction(block, stockButton);
         details.append(block);
       }
       addPager("公司关联", result.pagination.stocks, "stock_offset");
@@ -736,18 +810,22 @@ export function mount(root, context = {}) {
           sourceLink(block, board);
           const boardButton = document.createElement("button");
           boardButton.type = "button";
+          boardButton.className = "btn btn-sm";
           boardButton.textContent = "查看板块";
           boardButton.onclick = () =>
             navigateToSector(board.board_kind, board.board_native_id, {
               from: "catalysts",
               tradeDate: result.market_session,
             });
-          block.append(boardButton);
+          appendEvidenceAction(block, boardButton);
           details.append(block);
         }
         addPager("板块关联", result.pagination.boards, "board_offset");
+        const clusterActions = document.createElement("div");
+        clusterActions.className = "panel-tools";
         const button = document.createElement("button");
         button.type = "button";
+        button.className = "btn btn-sm btn-primary";
         button.textContent = "查看该主题的涨停聚类";
         button.onclick = () =>
           navigateTo("limit-up", {
@@ -755,7 +833,8 @@ export function mount(root, context = {}) {
             tradeDate: result.market_session,
             researchDate: result.research_date,
           });
-        details.append(button);
+        clusterActions.append(button);
+        details.append(clusterActions);
       }
     } catch (error) {
       if (!signal.aborted)
@@ -775,6 +854,7 @@ export function mount(root, context = {}) {
     const { signal } = controller;
     const tab = view;
     const researchDate = day.value;
+    summary.replaceChildren();
     list.replaceChildren(createStatusView({ kind: "loading" }));
     if (!day.value) {
       list.replaceChildren(
@@ -877,8 +957,16 @@ export function mount(root, context = {}) {
         return;
       }
       if (tab === "stock") {
+        const panelHead = document.createElement("div");
+        panelHead.className = "panel-header";
+        const panelTitle = document.createElement("h3");
+        panelTitle.className = "panel-title";
+        panelTitle.textContent = `${result.source_symbol} · 事件与基本面变化`;
+        const panelTools = document.createElement("div");
+        panelTools.className = "panel-tools";
         const stockLink = document.createElement("button");
         stockLink.type = "button";
+        stockLink.className = "btn btn-sm btn-primary";
         stockLink.textContent = "打开个股与基本面";
         const marketSession =
           result.review?.market_session || result.market_session;
@@ -889,12 +977,17 @@ export function mount(root, context = {}) {
             from: "catalysts",
             tradeDate: marketSession,
           });
-        list.replaceChildren(stockLink);
+        panelTools.append(stockLink);
+        panelHead.append(panelTitle, panelTools);
+
+        const panelBody = document.createElement("div");
+        panelBody.className = "panel-body catalysts-stack";
         if (result.review) {
           const review = result.review;
-          list.append(
+          panelBody.append(
             createEvidenceBlock({
               summary: "共享公司研究",
+              open: true,
               rows: [
                 ["实际研究日", review.research_date],
                 ["行情锚", review.market_session],
@@ -907,10 +1000,14 @@ export function mount(root, context = {}) {
               ],
             }),
           );
-          appendHypotheses(list, review.hypotheses, review.hypothesis_sources);
+          appendHypotheses(
+            panelBody,
+            review.hypotheses,
+            review.hypothesis_sources,
+          );
         }
         if (!result.items.length) {
-          list.append(
+          panelBody.append(
             createStatusView({
               kind: "empty",
               title: "当日尚无可读的公司关系",
@@ -930,15 +1027,17 @@ export function mount(root, context = {}) {
             ],
           });
           sourceLink(block, item);
-          list.append(block);
+          panelBody.append(block);
         }
         for (const item of result.financial_changes || []) {
-          list.append(createEvidenceBlock(financialChangeEvidence(item)));
+          panelBody.append(createEvidenceBlock(financialChangeEvidence(item)));
         }
         const pager = document.createElement("div");
+        pager.className = "pager-bar";
         const totals = document.createElement("span");
         totals.textContent = `事件关系 ${result.event_total} 条 · 财务变化 ${result.financial_total} 条`;
-        pager.append(totals);
+        const pagerActions = document.createElement("div");
+        pagerActions.className = "pager-actions";
         for (const [label, next, disabled] of [
           ["上一页", Math.max(0, offset - PAGE_LIMIT), offset === 0],
           [
@@ -950,12 +1049,14 @@ export function mount(root, context = {}) {
         ]) {
           const button = document.createElement("button");
           button.type = "button";
+          button.className = "btn btn-sm";
           button.textContent = label;
           button.disabled = disabled;
           button.onclick = () => load(next);
-          pager.append(button);
+          pagerActions.append(button);
         }
-        list.append(pager);
+        pager.append(totals, pagerActions);
+        list.replaceChildren(panelHead, panelBody, pager);
         return;
       }
       renderDataTable(list, {
@@ -1013,10 +1114,10 @@ export function mount(root, context = {}) {
       if (tab === "discoveries" && researchDate === day.max && offset === 0) {
         const auto = await readCurrentResearchStatus(signal);
         if (signal.aborted) return;
-        list.prepend(currentResearchStatusBlock(auto));
+        summary.prepend(currentResearchStatusBlock(auto));
       }
       if (result.coverage) {
-        list.prepend(
+        summary.prepend(
           createEvidenceBlock({
             summary: "分域来源覆盖",
             rows: [

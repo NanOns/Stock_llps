@@ -171,20 +171,35 @@ export function mount(root, context = {}) {
     : context.params?.tab && VALID_TABS.has(context.params.tab)
       ? context.params.tab
       : loadSavedTab();
+  function createField(labelText, control) {
+    const field = document.createElement("label");
+    field.className = "filter-field";
+    field.append(labelText, control);
+    return field;
+  }
+
   const header = document.createElement("div");
   header.className = "page-header";
+  const headerLeft = document.createElement("div");
+  headerLeft.className = "page-header-left";
   const title = document.createElement("h1");
   title.className = "page-title";
   title.textContent = "涨停专题";
+
+  const filterBar = document.createElement("div");
+  filterBar.className = "filter-bar";
+
   const board = document.createElement("select");
-  board.hidden = activeTab !== "daily";
+  board.className = "select-sm";
   board.setAttribute("aria-label", "样本板别");
   board.add(new Option("全部板别", ""));
   for (const [key, label] of Object.entries(BOARDS)) {
     board.add(new Option(label, key));
   }
+  const boardField = createField("板别", board);
+
   const streakFilter = document.createElement("select");
-  streakFilter.hidden = activeTab !== "daily";
+  streakFilter.className = "select-sm";
   streakFilter.setAttribute("aria-label", "连板梯队");
   for (const [key, label] of [
     ["", "全部梯队"],
@@ -194,8 +209,10 @@ export function mount(root, context = {}) {
   ]) {
     streakFilter.add(new Option(label, key));
   }
+  const streakField = createField("梯队", streakFilter);
+
   const oneWordFilter = document.createElement("select");
-  oneWordFilter.hidden = activeTab !== "daily";
+  oneWordFilter.className = "select-sm";
   oneWordFilter.setAttribute("aria-label", "一字涨停");
   for (const [key, label] of [
     ["", "全部一字形态"],
@@ -205,8 +222,10 @@ export function mount(root, context = {}) {
   ]) {
     oneWordFilter.add(new Option(label, key));
   }
+  const oneWordField = createField("一字", oneWordFilter);
+
   const reviewFilter = document.createElement("select");
-  reviewFilter.hidden = activeTab !== "daily";
+  reviewFilter.className = "select-sm";
   reviewFilter.setAttribute("aria-label", "催化处置状态");
   for (const [key, label] of [
     ["", "全部催化处置"],
@@ -219,22 +238,27 @@ export function mount(root, context = {}) {
   ]) {
     reviewFilter.add(new Option(label, key));
   }
-  header.append(title, board, streakFilter, oneWordFilter, reviewFilter);
+  const reviewField = createField("催化处置", reviewFilter);
+
   const summary = document.createElement("div");
+  summary.className = "limit-up-stack";
   const samples = document.createElement("div");
   samples.className = "panel";
   const details = document.createElement("div");
+  details.className = "limit-up-stack";
+
   const change = document.createElement("select");
-  change.hidden = activeTab !== "changes";
+  change.className = "select-sm";
   change.setAttribute("aria-label", "变化类别");
   change.add(new Option("全部已证变化", ""));
   for (const [key, label] of Object.entries(CHANGES)) {
     change.add(new Option(label, key));
   }
-  header.append(change);
+  const changeField = createField("变化类别", change);
+
   const trackingSort = document.createElement("select");
+  trackingSort.className = "select-sm";
   trackingSort.setAttribute("aria-label", "追踪池排序");
-  trackingSort.hidden = !["tracking", "changes"].includes(activeTab);
   for (const [value, label] of [
     ["LATEST", "最近 T0"],
     ["DAILY_RETURN", "当日收益"],
@@ -243,30 +267,40 @@ export function mount(root, context = {}) {
   ]) {
     trackingSort.add(new Option(label, value));
   }
+  const trackingSortField = createField("排序", trackingSort);
+
   const ageMin = document.createElement("input");
   ageMin.type = "number";
+  ageMin.className = "input-sm limit-up-age-input";
   ageMin.min = "0";
   ageMin.max = "30";
-  ageMin.placeholder = "最小日龄";
+  ageMin.placeholder = "0";
   ageMin.setAttribute("aria-label", "最小日龄");
-  ageMin.hidden = !["tracking", "changes"].includes(activeTab);
+  const ageMinField = createField("最小日龄", ageMin);
+
   const ageMax = document.createElement("input");
   ageMax.type = "number";
+  ageMax.className = "input-sm limit-up-age-input";
   ageMax.min = "0";
   ageMax.max = "30";
-  ageMax.placeholder = "最大日龄";
+  ageMax.placeholder = "30";
   ageMax.setAttribute("aria-label", "最大日龄");
-  ageMax.hidden = !["tracking", "changes"].includes(activeTab);
-  header.append(trackingSort, ageMin, ageMax);
-  const historyFilters = document.createElement("div");
-  historyFilters.hidden = activeTab !== "history";
+  const ageMaxField = createField("最大日龄", ageMax);
+
   const fromDate = document.createElement("input");
   fromDate.type = "date";
+  fromDate.className = "input-sm";
   fromDate.setAttribute("aria-label", "样本起始日");
+  const fromDateField = createField("起始日", fromDate);
+
   const untilDate = document.createElement("input");
   untilDate.type = "date";
+  untilDate.className = "input-sm";
   untilDate.setAttribute("aria-label", "样本结束日");
+  const untilDateField = createField("结束日", untilDate);
+
   const group = document.createElement("select");
+  group.className = "select-sm";
   group.setAttribute("aria-label", "历史样本分组");
   for (const [key, label] of [
     ["board", "按板别"],
@@ -284,17 +318,61 @@ export function mount(root, context = {}) {
   ]) {
     group.add(new Option(label, key));
   }
+  const groupField = createField("分组", group);
+
   const horizon = document.createElement("select");
+  horizon.className = "select-sm";
   horizon.setAttribute("aria-label", "到期期限");
   for (const term of [1, 3, 5, 10, 20, 30]) {
     horizon.add(new Option(`T+${term}`, String(term)));
   }
   horizon.value = "5";
+  const horizonField = createField("期限", horizon);
+
   const researchView = document.createElement("select");
+  researchView.className = "select-sm";
   researchView.setAttribute("aria-label", "历史研究视角");
   researchView.add(new Option("当前复盘", "RETROSPECTIVE"));
   researchView.add(new Option("截至观察日已保存", "AS_SAVED"));
-  historyFilters.append(fromDate, untilDate, horizon, group, researchView);
+  const researchViewField = createField("研究视角", researchView);
+
+  filterBar.append(
+    boardField,
+    streakField,
+    oneWordField,
+    reviewField,
+    changeField,
+    trackingSortField,
+    ageMinField,
+    ageMaxField,
+    fromDateField,
+    untilDateField,
+    horizonField,
+    groupField,
+    researchViewField,
+  );
+
+  function syncFilters(id) {
+    const isDaily = id === "daily";
+    const isChanges = id === "changes";
+    const inTracking = ["tracking", "changes"].includes(id);
+    const isHistory = id === "history";
+    boardField.hidden = !isDaily;
+    streakField.hidden = !isDaily;
+    oneWordField.hidden = !isDaily;
+    reviewField.hidden = !isDaily;
+    changeField.hidden = !isChanges;
+    trackingSortField.hidden = !inTracking;
+    ageMinField.hidden = !inTracking;
+    ageMaxField.hidden = !inTracking;
+    fromDateField.hidden = !isHistory;
+    untilDateField.hidden = !isHistory;
+    horizonField.hidden = !isHistory;
+    groupField.hidden = !isHistory;
+    researchViewField.hidden = !isHistory;
+    filterBar.hidden = id === "clusters";
+  }
+
   const tabs = createTabBar({
     tabs: [
       { id: "daily", label: "今日涨停" },
@@ -307,27 +385,14 @@ export function mount(root, context = {}) {
     onChange(id) {
       activeTab = id;
       saveLastTab(id);
-      board.hidden = id !== "daily";
-      streakFilter.hidden = id !== "daily";
-      oneWordFilter.hidden = id !== "daily";
-      reviewFilter.hidden = id !== "daily";
-      change.hidden = id !== "changes";
-      const inTracking = ["tracking", "changes"].includes(id);
-      trackingSort.hidden = !inTracking;
-      ageMin.hidden = !inTracking;
-      ageMax.hidden = !inTracking;
-      historyFilters.hidden = id !== "history";
+      syncFilters(id);
       load();
     },
   });
-  root.replaceChildren(
-    header,
-    tabs.el,
-    historyFilters,
-    summary,
-    samples,
-    details,
-  );
+  headerLeft.append(title, tabs.el);
+  header.append(headerLeft);
+  syncFilters(activeTab);
+  root.replaceChildren(header, filterBar, summary, samples, details);
 
   async function load(offset = 0) {
     controller?.abort();
@@ -628,6 +693,7 @@ export function mount(root, context = {}) {
       }
       const openStock = document.createElement("button");
       openStock.type = "button";
+      openStock.className = "btn btn-sm btn-primary";
       openStock.textContent = "打开个股研究";
       openStock.onclick = () =>
         navigateToStock(event.source_symbol, {
@@ -637,6 +703,7 @@ export function mount(root, context = {}) {
         });
       const currentView = historyParams?.view || "RETROSPECTIVE";
       const detailViewSelect = document.createElement("select");
+      detailViewSelect.className = "select-sm";
       detailViewSelect.setAttribute("aria-label", "样本详情研究视角");
       detailViewSelect.add(new Option("当前复盘", "RETROSPECTIVE"));
       detailViewSelect.add(new Option("截至观察日已保存", "AS_SAVED"));
@@ -647,8 +714,29 @@ export function mount(root, context = {}) {
           research_date: historyParams?.research_date ?? result.as_of,
           view: detailViewSelect.value,
         });
+      const detailToolbar = document.createElement("div");
+      detailToolbar.className = "panel";
+      const detailToolbarHead = document.createElement("div");
+      detailToolbarHead.className = "panel-header";
+      const detailToolbarTitle = document.createElement("h3");
+      detailToolbarTitle.className = "panel-title";
+      detailToolbarTitle.textContent = `${event.source_symbol} · T0 ${event.t0_session} 样本详情`;
+      const detailToolbarTools = document.createElement("div");
+      detailToolbarTools.className = "panel-tools";
+      detailToolbarTools.append(
+        createField("研究视角", detailViewSelect),
+        openStock,
+      );
+      detailToolbarHead.append(detailToolbarTitle, detailToolbarTools);
+      const chartHost = document.createElement("div");
+      chartHost.className = "stock-chart-canvas-host";
+      const chartBody = document.createElement("div");
+      chartBody.className = "panel-body limit-up-chart-panel";
+      chartBody.append(chartHost);
+      detailToolbar.append(detailToolbarHead, chartBody);
+
       details.replaceChildren(
-        detailViewSelect,
+        detailToolbar,
         createEvidenceBlock({
           summary: `${event.source_symbol} · T0 ${event.t0_session}`,
           open: true,
@@ -681,11 +769,7 @@ export function mount(root, context = {}) {
             ["原系统发现证据", statusLabel(event.early_discovery_quality)],
           ],
         }),
-        openStock,
       );
-      const chartHost = document.createElement("div");
-      chartHost.className = "stock-chart-canvas-host";
-      details.append(chartHost);
       detailChart = new StockPriceChart(chartHost, {
         showMA: { ma5: false, ma10: false, ma20: false, ma60: false },
       });
@@ -1133,19 +1217,26 @@ export function mount(root, context = {}) {
           ],
         }),
       );
-      for (const theme of cluster.themes) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.textContent = theme.name;
-        button.onclick = () =>
-          navigateTo("catalysts", {
-            themeId: theme.theme_id,
-            tradeDate: scope.target_session,
-            researchDate: scope.research_date,
-          });
-        details.append(button);
+      if (cluster.themes?.length) {
+        const themeBar = document.createElement("div");
+        themeBar.className = "panel-tools";
+        for (const theme of cluster.themes) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "btn btn-sm";
+          button.textContent = `关联主题：${theme.name}`;
+          button.onclick = () =>
+            navigateTo("catalysts", {
+              themeId: theme.theme_id,
+              tradeDate: scope.target_session,
+              researchDate: scope.research_date,
+            });
+          themeBar.append(button);
+        }
+        details.append(themeBar);
       }
       const host = document.createElement("div");
+      host.className = "panel";
       details.append(host);
       renderDataTable(host, {
         columns: [
@@ -1161,10 +1252,12 @@ export function mount(root, context = {}) {
             label: "归因引用",
             render(row) {
               const links = document.createElement("div");
+              links.className = "limit-up-links";
               for (const evidence of row.evidence) {
                 const url = new URL(evidence.url);
                 if (!["http:", "https:"].includes(url.protocol)) continue;
                 const link = document.createElement("a");
+                link.className = "link-btn";
                 link.href = url.href;
                 link.target = "_blank";
                 link.rel = "noopener noreferrer";
@@ -1200,7 +1293,9 @@ export function mount(root, context = {}) {
 
   function renderHistory(result, params) {
     const comparison = result.scope_comparison;
-    samples.replaceChildren(
+    const historyBody = document.createElement("div");
+    historyBody.className = "panel-body limit-up-stack";
+    historyBody.append(
       createEvidenceBlock({
         summary: `T+${result.horizon} · 描述性历史收益`,
         open: true,
@@ -1310,109 +1405,115 @@ export function mount(root, context = {}) {
     for (const item of result.items) {
       const drilldown = document.createElement("button");
       drilldown.type = "button";
+      drilldown.className = "btn btn-sm btn-primary";
       drilldown.textContent = `查看 ${item.samples} 条样本`;
       drilldown.onclick = () => loadHistorySamples(params, item.group_key);
-      samples.append(
-        createEvidenceBlock({
-          summary:
-            BOARDS[item.group_key] ||
-            {
-              ALL: "全部样本",
-              EXACT: "连板数确切",
-              LOWER_BOUND_ONLY: "仅连板下界",
-              UNKNOWN: "缺证",
-              TRUE: "一字涨停",
-              FALSE: "其他涨停",
-              OBSERVED: "提前发现有实证",
-              NO_HIT: "规则覆盖齐全且无提前命中",
-              RETROSPECTIVE_MATCH: "后验匹配",
-              NOT_COMPUTED: "未评价",
-              ...FINANCIAL_CHANGE_LABELS,
-              DEFENSIVE: "防御",
-              EXPANSIVE: "扩张",
-              IMPROVING: "改善",
-              MIXED: "分化",
-              LOW: "低风险",
-              MEDIUM: "中风险",
-              HIGH: "高风险",
-              EXTREME: "极高风险",
-            }[item.group_key] ||
-            item.group_key,
-          open: true,
-          rows: [
-            [
-              "样本 / 证券 / T0日",
-              `${item.samples} / ${item.stocks} / ${item.sessions}`,
-            ],
-            ["已到期 / 已计算", `${item.mature} / ${item.generated}`],
-            [
-              "前20会话价格位置中位数",
-              `${formatPercent(item.pre_position20_median)} · 有效 ${item.pre_position20_n}`,
-            ],
-            [
-              "实证提前发现 / 后验匹配 / 未评价",
-              `${item.early_observed} / ${item.early_retrospective} / ${item.early_uncomputed}`,
-            ],
-            [
-              "实证提前发现率",
-              `${formatPercent(item.early_discovery_rate)} · 可评估 ${item.early_evaluable} / ${item.samples}`,
-            ],
-            ["未计算 / 未到期", `${item.uncomputed} / ${item.not_due}`],
-            ["实际收盘收益均值", formatPercent(item.end_return_mean)],
-            ["实际收盘收益中位数", formatPercent(item.end_return_median)],
-            [
-              "实际收盘收益四分位区间",
-              `${formatPercent(item.end_return_p25)} 至 ${formatPercent(item.end_return_p75)}`,
-            ],
-            [
-              "T0日等权收益均值",
-              `${formatPercent(item.equal_day_return_mean)} · 有效日 ${item.equal_day_return_n}`,
-            ],
-            ["正收益比例", formatPercent(item.positive_end_return_rate)],
-            ["再次涨停比例", formatPercent(item.ever_relimit_rate)],
-            [
-              "再次涨停已知分母 / 未知",
-              `${item.ever_relimit_true + item.ever_relimit_false} / ${item.ever_relimit_unknown}`,
-            ],
-            ["再次涨停精确次数样本", formatInt(item.relimit_count_n)],
-            ["再次涨停精确次数均值", formatRatio(item.relimit_count_mean)],
-            [
-              "再次涨停下界均值与分母",
-              `${formatRatio(item.relimit_lower_bound_mean)} · 有效 ${formatInt(item.relimit_lower_bound_n)}`,
-            ],
-            ["再次涨停待补算", formatInt(item.relimit_needs_refresh)],
-            ["达峰日龄有效样本", formatInt(item.peak_age_n)],
-            ["达峰日龄均值", formatRatio(item.peak_age_mean)],
-            [
-              "已证终值收益",
-              `${formatPercent(item.terminal_return_mean)} · 有效 ${item.terminal_return_n}`,
-            ],
-            [
-              "停牌估值收益",
-              `${formatPercent(item.estimated_return_mean)} · 有效 ${item.estimated_return_n}`,
-            ],
-            ...[
-              ["end_return", "端点收益"],
-              ["mfe", "最大有利波动"],
-              ["mae", "最大不利波动"],
-              ["mdd", "最大收盘回撤"],
-              ["market_excess", "市场超额收益"],
-              ["sector_excess", "板块超额收益"],
-              ["peak_age", "达峰日龄"],
-              ["relimit_count", "再次涨停精确次数"],
-              ["ever_relimit_value", "再次涨停判定"],
-            ].map(([key, label]) => [
-              label,
-              (() => {
-                const c = item.metric_coverage[key];
-                return `到期 ${c.mature} · 已生成 ${c.generated} · 有效 ${c.n} · 缺证 ${c.unknown} · 待补 ${c.pending_refresh} · 缺行 ${c.missing} · 历史不可还原 ${c.history_unavailable} · 未到期 ${c.not_due}`;
-              })(),
-            ]),
+      const groupBlock = createEvidenceBlock({
+        summary:
+          BOARDS[item.group_key] ||
+          {
+            ALL: "全部样本",
+            EXACT: "连板数确切",
+            LOWER_BOUND_ONLY: "仅连板下界",
+            UNKNOWN: "缺证",
+            TRUE: "一字涨停",
+            FALSE: "其他涨停",
+            OBSERVED: "提前发现有实证",
+            NO_HIT: "规则覆盖齐全且无提前命中",
+            RETROSPECTIVE_MATCH: "后验匹配",
+            NOT_COMPUTED: "未评价",
+            ...FINANCIAL_CHANGE_LABELS,
+            DEFENSIVE: "防御",
+            EXPANSIVE: "扩张",
+            IMPROVING: "改善",
+            MIXED: "分化",
+            LOW: "低风险",
+            MEDIUM: "中风险",
+            HIGH: "高风险",
+            EXTREME: "极高风险",
+          }[item.group_key] ||
+          item.group_key,
+        open: true,
+        rows: [
+          [
+            "样本 / 证券 / T0日",
+            `${item.samples} / ${item.stocks} / ${item.sessions}`,
           ],
-        }),
+          ["已到期 / 已计算", `${item.mature} / ${item.generated}`],
+          [
+            "前20会话价格位置中位数",
+            `${formatPercent(item.pre_position20_median)} · 有效 ${item.pre_position20_n}`,
+          ],
+          [
+            "实证提前发现 / 后验匹配 / 未评价",
+            `${item.early_observed} / ${item.early_retrospective} / ${item.early_uncomputed}`,
+          ],
+          [
+            "实证提前发现率",
+            `${formatPercent(item.early_discovery_rate)} · 可评估 ${item.early_evaluable} / ${item.samples}`,
+          ],
+          ["未计算 / 未到期", `${item.uncomputed} / ${item.not_due}`],
+          ["实际收盘收益均值", formatPercent(item.end_return_mean)],
+          ["实际收盘收益中位数", formatPercent(item.end_return_median)],
+          [
+            "实际收盘收益四分位区间",
+            `${formatPercent(item.end_return_p25)} 至 ${formatPercent(item.end_return_p75)}`,
+          ],
+          [
+            "T0日等权收益均值",
+            `${formatPercent(item.equal_day_return_mean)} · 有效日 ${item.equal_day_return_n}`,
+          ],
+          ["正收益比例", formatPercent(item.positive_end_return_rate)],
+          ["再次涨停比例", formatPercent(item.ever_relimit_rate)],
+          [
+            "再次涨停已知分母 / 未知",
+            `${item.ever_relimit_true + item.ever_relimit_false} / ${item.ever_relimit_unknown}`,
+          ],
+          ["再次涨停精确次数样本", formatInt(item.relimit_count_n)],
+          ["再次涨停精确次数均值", formatRatio(item.relimit_count_mean)],
+          [
+            "再次涨停下界均值与分母",
+            `${formatRatio(item.relimit_lower_bound_mean)} · 有效 ${formatInt(item.relimit_lower_bound_n)}`,
+          ],
+          ["再次涨停待补算", formatInt(item.relimit_needs_refresh)],
+          ["达峰日龄有效样本", formatInt(item.peak_age_n)],
+          ["达峰日龄均值", formatRatio(item.peak_age_mean)],
+          [
+            "已证终值收益",
+            `${formatPercent(item.terminal_return_mean)} · 有效 ${item.terminal_return_n}`,
+          ],
+          [
+            "停牌估值收益",
+            `${formatPercent(item.estimated_return_mean)} · 有效 ${item.estimated_return_n}`,
+          ],
+          ...[
+            ["end_return", "端点收益"],
+            ["mfe", "最大有利波动"],
+            ["mae", "最大不利波动"],
+            ["mdd", "最大收盘回撤"],
+            ["market_excess", "市场超额收益"],
+            ["sector_excess", "板块超额收益"],
+            ["peak_age", "达峰日龄"],
+            ["relimit_count", "再次涨停精确次数"],
+            ["ever_relimit_value", "再次涨停判定"],
+          ].map(([key, label]) => [
+            label,
+            (() => {
+              const c = item.metric_coverage[key];
+              return `到期 ${c.mature} · 已生成 ${c.generated} · 有效 ${c.n} · 缺证 ${c.unknown} · 待补 ${c.pending_refresh} · 缺行 ${c.missing} · 历史不可还原 ${c.history_unavailable} · 未到期 ${c.not_due}`;
+            })(),
+          ]),
+        ],
+      });
+      const actionBar = document.createElement("div");
+      actionBar.className = "evidence-actions";
+      actionBar.append(drilldown);
+      (groupBlock.querySelector(".evidence-content") || groupBlock).append(
+        actionBar,
       );
-      samples.append(drilldown);
+      historyBody.append(groupBlock);
     }
+    samples.replaceChildren(historyBody);
   }
 
   async function loadHistorySamples(params, sampleGroup, offset = 0) {
@@ -1434,7 +1535,10 @@ export function mount(root, context = {}) {
         signal,
       });
       if (signal.aborted) return;
-      renderDataTable(details, {
+      const tablePanel = document.createElement("div");
+      tablePanel.className = "panel";
+      details.replaceChildren(tablePanel);
+      renderDataTable(tablePanel, {
         columns: [
           { key: "source_symbol", label: "证券" },
           { key: "t0_session", label: "T0" },
@@ -1501,8 +1605,11 @@ export function mount(root, context = {}) {
       }),
     );
     if (!changesOnly) {
+      const toggleTools = document.createElement("div");
+      toggleTools.className = "panel-tools";
       const toggle = document.createElement("button");
       toggle.type = "button";
+      toggle.className = "btn btn-sm";
       toggle.textContent = showUnresolved
         ? "查看活动证券"
         : "查看身份缺证或已断裂的 T0";
@@ -1510,7 +1617,8 @@ export function mount(root, context = {}) {
         showUnresolved = !showUnresolved;
         load();
       };
-      summary.append(toggle);
+      toggleTools.append(toggle);
+      summary.append(toggleTools);
     }
     if (!changesOnly && showUnresolved) {
       renderDataTable(samples, {
@@ -1619,47 +1727,61 @@ export function mount(root, context = {}) {
             }),
           ],
         });
-        for (const change of boards?.changes || []) {
-          const link = document.createElement("a");
-          link.href = `#/sectors?${new URLSearchParams({ boardKind: change.board_kind, boardId: change.board_id, tradeDate: item.trade_date })}`;
-          link.textContent = `查看板块 ${change.board_id}`;
-          boardEvidence.append(link);
+        if (boards?.changes?.length) {
+          const actionBar = document.createElement("div");
+          actionBar.className = "evidence-actions";
+          for (const change of boards.changes) {
+            const link = document.createElement("a");
+            link.className = "btn btn-sm";
+            link.href = `#/sectors?${new URLSearchParams({ boardKind: change.board_kind, boardId: change.board_id, tradeDate: item.trade_date })}`;
+            link.textContent = `查看板块 ${change.board_id}`;
+            actionBar.append(link);
+          }
+          (
+            boardEvidence.querySelector(".evidence-content") || boardEvidence
+          ).append(actionBar);
         }
+        const eventBlocks = item.events.map((event) => {
+          const evBlock = createEvidenceBlock({
+            summary: `${event.birth_symbol} · T0 ${event.t0_session}`,
+            open: true,
+            rows: [
+              ["官方会话日龄", event.age],
+              ["剩余会话", 30 - event.age],
+              ["身份状态", statusLabel(event.identity_state)],
+              ["出生涨停价（元）", event.raw_limit_price],
+              ["自此 T0 累计收益", formatPercent(event.return_since_t0)],
+              ["收益质量", statusLabel(event.return_since_t0_quality)],
+              ...(event.restart_anchor_id != null
+                ? [
+                    ["结构变化", "该 T0 的二次启动候选"],
+                    ["同锚回踩日", event.restart_pullback_session],
+                    ["D1 锚", event.restart_anchor_id],
+                  ]
+                : []),
+            ],
+          });
+          const actionBar = document.createElement("div");
+          actionBar.className = "evidence-actions";
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "btn btn-sm btn-primary";
+          button.textContent = `查看 ${event.t0_session} 样本`;
+          button.onclick = () => loadEvent(event.limit_event_id);
+          actionBar.append(button);
+          (evBlock.querySelector(".evidence-content") || evBlock).append(
+            actionBar,
+          );
+          return evBlock;
+        });
         details.replaceChildren(
           boardEvidence,
           createEvidenceBlock({
             summary: "当日画像与风险",
             rows: dailyContextRows(item.daily_context),
           }),
-          ...item.events.map((event) =>
-            createEvidenceBlock({
-              summary: `${event.birth_symbol} · T0 ${event.t0_session}`,
-              open: true,
-              rows: [
-                ["官方会话日龄", event.age],
-                ["剩余会话", 30 - event.age],
-                ["身份状态", statusLabel(event.identity_state)],
-                ["出生涨停价（元）", event.raw_limit_price],
-                ["自此 T0 累计收益", formatPercent(event.return_since_t0)],
-                ["收益质量", statusLabel(event.return_since_t0_quality)],
-                ...(event.restart_anchor_id != null
-                  ? [
-                      ["结构变化", "该 T0 的二次启动候选"],
-                      ["同锚回踩日", event.restart_pullback_session],
-                      ["D1 锚", event.restart_anchor_id],
-                    ]
-                  : []),
-              ],
-            }),
-          ),
+          ...eventBlocks,
         );
-        for (const event of item.events) {
-          const button = document.createElement("button");
-          button.type = "button";
-          button.textContent = `查看 ${event.t0_session} 样本`;
-          button.onclick = () => loadEvent(event.limit_event_id);
-          details.append(button);
-        }
       },
     });
   }

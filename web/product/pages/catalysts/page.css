@@ -1,0 +1,43 @@
+/* 事件催化页面布局：复用全局 components.css 设计系统，仅补充页面间距与详情流排版 */
+.catalysts-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.catalysts-stack:empty {
+  display: none;
+}
+
+.catalysts-search-input {
+  width: 200px;
+}
+
+.catalysts-symbol-input {
+  width: 160px;
+}
+
+.evidence-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.evidence-nested {
+  margin-top: 8px;
+}
+
+.catalysts-note {
+  margin: 0;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}

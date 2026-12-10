@@ -1,0 +1,33 @@
+/* 涨停专题页面布局：复用全局 components.css 设计系统，仅补充页面间距与详情流排版 */
+.limit-up-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.limit-up-stack:empty {
+  display: none;
+}
+
+.limit-up-age-input {
+  width: 88px;
+}
+
+.limit-up-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.limit-up-chart-panel {
+  padding: 8px 10px;
+}
+
+.limit-up-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

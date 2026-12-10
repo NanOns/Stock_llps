@@ -476,10 +476,10 @@ export function mount(root, routeContext) {
       });
       headTools.appendChild(clearBtn);
     }
-    const badge = document.createElement("span");
-    badge.className = "tag tag-warn";
-    badge.textContent = "自动研究跟踪 · 非持仓";
-    headTools.appendChild(badge);
+    const headBadge = document.createElement("span");
+    headBadge.className = "tag tag-warn";
+    headBadge.textContent = "自动研究跟踪 · 非持仓";
+    headTools.appendChild(headBadge);
     leftHead.appendChild(headTools);
     const leftBody = document.createElement("div");
     leftPanel.append(leftHead, leftBody);

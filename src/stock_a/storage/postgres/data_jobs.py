@@ -10164,13 +10164,13 @@ def read_job(
                 cursor.execute(
                     """SELECT job_id FROM stock.data_jobs
                        WHERE mode=%s
-                       ORDER BY created_at DESC,job_id DESC LIMIT 1""",
+                       ORDER BY GREATEST(created_at, COALESCE(started_at, created_at), COALESCE(updated_at, created_at)) DESC,created_at DESC,job_id DESC LIMIT 1""",
                     (mode,),
                 )
             else:
                 cursor.execute(
                     """SELECT job_id FROM stock.data_jobs
-                       ORDER BY created_at DESC,job_id DESC LIMIT 1"""
+                       ORDER BY GREATEST(created_at, COALESCE(started_at, created_at), COALESCE(updated_at, created_at)) DESC,created_at DESC,job_id DESC LIMIT 1"""
                 )
             row = cursor.fetchone()
             if row is None:
@@ -10192,7 +10192,7 @@ def read_running_job(config: Mapping[str, Any]) -> dict[str, Any] | None:
         cursor.execute(
             """SELECT job_id FROM stock.data_jobs
                WHERE status='RUNNING'
-               ORDER BY created_at DESC,job_id DESC LIMIT 1"""
+               ORDER BY GREATEST(created_at, COALESCE(started_at, created_at), COALESCE(updated_at, created_at)) DESC,created_at DESC,job_id DESC LIMIT 1"""
         )
         row = cursor.fetchone()
         if row is None:
@@ -10251,7 +10251,7 @@ def read_recent_jobs(
                           last_error_code,last_error_message
                    FROM stock.data_jobs
                    WHERE mode=%s
-                   ORDER BY created_at DESC,job_id DESC LIMIT %s""",
+                   ORDER BY GREATEST(created_at, COALESCE(started_at, created_at), COALESCE(updated_at, created_at)) DESC,created_at DESC,job_id DESC LIMIT %s""",
                 (mode, limit),
             )
         else:
@@ -10266,7 +10266,7 @@ def read_recent_jobs(
                           source_capture_id,created_at,started_at,updated_at,completed_at,
                           last_error_code,last_error_message
                    FROM stock.data_jobs
-                   ORDER BY created_at DESC,job_id DESC LIMIT %s""",
+                   ORDER BY GREATEST(created_at, COALESCE(started_at, created_at), COALESCE(updated_at, created_at)) DESC,created_at DESC,job_id DESC LIMIT %s""",
                 (limit,),
             )
         names = [column.name for column in cursor.description]
@@ -17052,6 +17052,24 @@ def create_or_resume_job(
                         unit_status,
                     ),
                 )
+                if unit_status == "NO_CHANGE":
+                    cursor.execute(
+                        """UPDATE stock.data_job_progress
+                           SET status='NO_CHANGE',
+                               completed_units=planned_units,
+                               error_code=NULL,error_message=NULL,
+                               updated_at=clock_timestamp(),
+                               completed_at=NULL
+                           WHERE job_id=%s AND stage_code=%s AND target_session=%s
+                             AND business_table=%s AND status='NOT_STARTED'""",
+                        (
+                            existing_id,
+                            unit["stage_code"],
+                            unit["target_session"],
+                            unit["business_table"],
+                        ),
+                    )
+                    continue
                 if unit_status != "NOT_STARTED":
                     continue
                 cursor.execute(
@@ -18331,6 +18349,53 @@ def mark_progress_unavailable(
                 f"，任务{job_id}",
             )
     clear_watermark_caches()
+
+
+def mark_progress_no_change_batch(
+    config: Mapping[str, Any],
+    *,
+    job_id: UUID,
+    units: Sequence[Mapping[str, Any]],
+) -> int:
+    """在单事务中批量将仍处于 NOT_STARTED 的已完成复用单元同步标记为 NO_CHANGE。"""
+    if not units:
+        return 0
+    stages: list[str] = []
+    sessions: list[date] = []
+    tables: list[str] = []
+    for unit in units:
+        ts = unit.get("target_session")
+        sess = date.fromisoformat(ts) if isinstance(ts, str) else ts
+        if not isinstance(sess, date):
+            continue
+        stages.append(str(unit.get("stage_code") or ""))
+        sessions.append(sess)
+        tables.append(str(unit.get("business_table") or ""))
+    if not stages:
+        return 0
+    updated = 0
+    with source_raw._transaction(config, write=True) as (_connection, cursor, _scope):
+        cursor.execute(
+            """UPDATE stock.data_job_progress AS p
+               SET status='NO_CHANGE',
+                   completed_units=p.planned_units,
+                   error_code=NULL,
+                   error_message=NULL,
+                   updated_at=clock_timestamp(),
+                   completed_at=NULL
+               FROM unnest(%s::text[], %s::date[], %s::text[])
+                 AS k(stage_code, target_session, business_table)
+               WHERE p.job_id=%s
+                 AND p.stage_code=k.stage_code
+                 AND p.target_session=k.target_session
+                 AND p.business_table=k.business_table
+                 AND p.status='NOT_STARTED'""",
+            (stages, sessions, tables, job_id),
+        )
+        updated = int(cursor.rowcount or 0)
+    if updated > 0:
+        clear_watermark_caches()
+    return updated
 
 
 def mark_progress_unavailable_batch(
