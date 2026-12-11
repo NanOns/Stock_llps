@@ -1340,10 +1340,11 @@ def sync_plan_with_persisted_progress(
 
     pending_dynamic_progress_units: list[dict[str, Any]] = []
     all_dyn_days: list[date] = []
+    extra_days_by_stage_mod: dict[tuple[str, str, str], set[str]] = {}
     if recompute_by_table:
         base_mods = set(updated_plan.get("base_modules") or ())
         research_mods = set(updated_plan.get("research_modules") or ())
-        _dyn_units_to_register, all_dyn_days, _ = (
+        _dyn_units_to_register, all_dyn_days, extra_days_by_stage_mod = (
             _apply_dynamic_recompute_units_to_plan(
                 updated_plan,
                 recompute_sessions_by_table={
@@ -1464,37 +1465,119 @@ def sync_plan_with_persisted_progress(
                 existing_ep_by_sess.setdefault(s_iso, cap_val)
             updated_plan["endpoint_capture_ids_by_session"] = existing_ep_by_sess
 
-        raw_official_sessions = updated_plan.get("official_sessions")
+        # H02：复用现役官方日历加载与正常生产窗口算法，补齐 CORE_PROFILE / D0 / D1 动态日期历史窗口，
+        # 不再依赖正常计划未提供的 official_sessions 字段，且严禁改变原算法窗口语义（不收窄 D1 窗口）。
+        dyn_profile_days = set(
+            extra_days_by_stage_mod.get(("CORE_PROFILE", "CORE_PROFILE", "BASE"), ())
+        )
+        dyn_d0_days = set(extra_days_by_stage_mod.get(("D0_D1", "D0", "RESEARCH"), ()))
+        dyn_d1_days = set(extra_days_by_stage_mod.get(("D0_D1", "D1", "RESEARCH"), ()))
+        dyn_focus_formal_days = set(
+            extra_days_by_stage_mod.get(
+                ("FOCUS_FORMAL", "FOCUS_FORMAL", "RESEARCH"), ()
+            )
+        )
+        prof_win_map = dict(
+            updated_plan.get("profile_history_session_counts_by_session") or {}
+        )
+        d0_win_map = dict(
+            updated_plan.get("d0_profile_history_session_counts_by_session") or {}
+        )
+        d1_win_map = dict(
+            updated_plan.get("d1_history_session_counts_by_session") or {}
+        )
         base_prof_win = int(updated_plan.get("profile_history_session_count") or 0)
-        if (
-            isinstance(raw_official_sessions, Sequence)
-            and not isinstance(raw_official_sessions, (str, bytes))
-            and base_prof_win > 0
-        ):
-            off_idx_map: dict[date, int] = {}
-            for idx, item in enumerate(raw_official_sessions):
-                d_val = (
-                    item
-                    if isinstance(item, date)
-                    else (
-                        date.fromisoformat(item)
-                        if isinstance(item, str) and item
-                        else None
-                    )
+        raw_d1_win = updated_plan.get("d1_calculation_session_count")
+        base_d1_win = (
+            max(2, raw_d1_win) if type(raw_d1_win) is int and raw_d1_win > 0 else 0
+        )
+        prof_need_isos = (
+            {d for d in (dyn_profile_days | dyn_d0_days) if d not in prof_win_map}
+            if base_prof_win > 0
+            else set()
+        )
+        d0_need_isos = (
+            {d for d in dyn_d0_days if d not in d0_win_map}
+            if base_prof_win > 0
+            else set()
+        )
+        d1_need_isos = (
+            {d for d in (dyn_d1_days | dyn_focus_formal_days) if d not in d1_win_map}
+            if base_d1_win > 0
+            else set()
+        )
+        all_win_need_isos = prof_need_isos | d0_need_isos | d1_need_isos
+        if all_win_need_isos:
+            from stock_a.application.data_jobs_planning import (
+                _load_official_sessions,
+                recent_official_sessions,
+            )
+
+            raw_target = updated_plan.get("target_session")
+            target_d = (
+                raw_target
+                if isinstance(raw_target, date)
+                else (
+                    date.fromisoformat(raw_target)
+                    if isinstance(raw_target, str) and raw_target
+                    else None
                 )
-                if d_val is not None:
-                    off_idx_map[d_val] = idx
-            prof_win_map = dict(
-                updated_plan.get("profile_history_session_counts_by_session") or {}
+            )
+            cal_anchor_day = (
+                cutoff_d
+                or target_d
+                or max(date.fromisoformat(d) for d in all_win_need_isos)
+            )
+            _cal_id, _cal_rev, official_sessions = _load_official_sessions(
+                cal_anchor_day
+            )
+            eligible_official = tuple(
+                s for s in official_sessions if cutoff_d is None or s <= cutoff_d
             )
             changed_prof_win = False
-            for d_obj in all_dyn_days:
-                d_iso = d_obj.isoformat()
-                if d_iso not in prof_win_map and d_obj in off_idx_map:
-                    prof_win_map[d_iso] = min(base_prof_win, off_idx_map[d_obj] + 1)
-                    changed_prof_win = True
+            changed_d0_win = False
+            changed_d1_win = False
+            if base_prof_win > 0 and (prof_need_isos or d0_need_isos):
+                for d_iso in sorted(prof_need_isos | d0_need_isos):
+                    d_obj = date.fromisoformat(d_iso)
+                    avail_cal = sum(1 for s in eligible_official if s <= d_obj)
+                    if avail_cal <= 0:
+                        continue
+                    eff_prof_win = len(
+                        recent_official_sessions(
+                            eligible_official,
+                            through=d_obj,
+                            count=min(base_prof_win, avail_cal),
+                        )
+                    )
+                    if d_iso in prof_need_isos:
+                        prof_win_map[d_iso] = eff_prof_win
+                        changed_prof_win = True
+                    if d_iso in d0_need_isos:
+                        d0_win_map[d_iso] = eff_prof_win
+                        changed_d0_win = True
+            if base_d1_win > 0 and d1_need_isos:
+                for d_iso in sorted(d1_need_isos):
+                    d_obj = date.fromisoformat(d_iso)
+                    try:
+                        d1_sess = recent_official_sessions(
+                            eligible_official,
+                            through=d_obj,
+                            count=base_d1_win,
+                        )
+                    except DataJobError:
+                        # 严禁改变 D1 原算法窗口语义：官方日历不足时绝不收窄 D1 窗口
+                        continue
+                    d1_win_map[d_iso] = len(d1_sess)
+                    changed_d1_win = True
             if changed_prof_win:
                 updated_plan["profile_history_session_counts_by_session"] = prof_win_map
+            if changed_d0_win:
+                updated_plan["d0_profile_history_session_counts_by_session"] = (
+                    d0_win_map
+                )
+            if changed_d1_win:
+                updated_plan["d1_history_session_counts_by_session"] = d1_win_map
 
     # 若动态恢复包含历史 R03 研究日，同步恢复原历史已完成快照绑定（避免退回当日快照）
     r03_tables = set(_R03_TABLE_BY_MODULE.values())

@@ -3302,14 +3302,11 @@ class DataJobCoordinator:
             getattr(self, "_retry_delay_schedule_seconds", (900.0, 1800.0, 1800.0))
         )
         retry_attempt = 0
+        need_sync_before_retry = False
         current_plan = dict(plan)
         try:
             with local_cache.bind_source_cache_tracker(tracker):
                 while True:
-                    execution_plan = dict(current_plan)
-                    execution_plan["_live_progress_callback"] = lambda patch: (
-                        self._set_live_progress(job_id, patch)
-                    )
                     self._set_live_progress(
                         job_id,
                         {
@@ -3324,6 +3321,15 @@ class DataJobCoordinator:
                         },
                     )
                     try:
+                        if need_sync_before_retry:
+                            current_plan = self._sync_plan_with_persisted_progress(
+                                job_id, current_plan
+                            )
+                            need_sync_before_retry = False
+                        execution_plan = dict(current_plan)
+                        execution_plan["_live_progress_callback"] = lambda patch: (
+                            self._set_live_progress(job_id, patch)
+                        )
                         pending_dynamic_units = execution_plan.pop(
                             "_pending_dynamic_progress_units", None
                         )
@@ -3578,9 +3584,7 @@ class DataJobCoordinator:
                                     )[:1000],
                                 )
                                 return
-                            current_plan = self._sync_plan_with_persisted_progress(
-                                job_id, current_plan
-                            )
+                            need_sync_before_retry = True
                             continue
                         if err_kind == "TRANSIENT_RETRY" and retry_attempt >= len(
                             retry_schedule

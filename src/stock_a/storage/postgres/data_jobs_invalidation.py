@@ -159,6 +159,97 @@ _COHORT_STATS_REQUIRED_SCOPES = (
     "seed",
 )
 
+# 仅到期水位模块在当前 cutoff 下尚无任何适用期限到期时，台账 NOT_DUE 才构成合法已恢复状态。
+_NOT_DUE_ELIGIBLE_MODULE_HORIZONS: dict[str, tuple[int, ...]] = {
+    "FORWARD_PATH": (1, 3, 5, 10, 20),
+    "SECTOR_FOLLOWUP": (1, 3, 5, 10, 20),
+    "FORMAL_STRUCTURE_EVENTS": (1, 3, 5, 10, 20),
+    "FORMAL_BENCHMARK_M5": (1, 3, 5, 10, 20),
+    "FEP_BASELINE": (1, 3, 5),
+}
+
+
+def _is_legitimate_not_due_at_cutoff(
+    *,
+    module_code: str,
+    scope_key: str,
+    target_session: date,
+    cutoff: date,
+    official_sessions: Sequence[date] | None,
+    invalidated_reason: str | None,
+) -> bool:
+    """区分当前 cutoff 下的合法 NOT_DUE 与已到期但实际未完成状态。
+
+    1. 仅限允许 NOT_DUE 的到期水位模块，且 invalidated_reason 必须为空；
+    2. 结合 scope_key 的具体期限（如 FORWARD_PATH 的 H:{h}、FEP_BASELINE 的 5 段键）
+       与权威官方交易日历判定是否存在任意已到期期限；
+    3. 官方日历不可用时保守返回 False，绝不提前释放。
+    """
+    base_horizons = _NOT_DUE_ELIGIBLE_MODULE_HORIZONS.get(module_code)
+    if not base_horizons:
+        return False
+    if str(invalidated_reason or "").strip():
+        return False
+    horizons: tuple[int, ...] = base_horizons
+    base_day = target_session
+    if module_code == "FORWARD_PATH" and scope_key.startswith("H:"):
+        try:
+            parsed_h = int(scope_key.removeprefix("H:").strip())
+        except ValueError:
+            return False
+        if parsed_h <= 0:
+            return False
+        horizons = (parsed_h,)
+    elif module_code == "FEP_BASELINE":
+        parts = scope_key.split(":")
+        if len(parts) >= 5:
+            try:
+                parsed_h = int(parts[4])
+            except ValueError:
+                return False
+            if parsed_h <= 0:
+                return False
+            horizons = (parsed_h,)
+            if parts[0] == "EQUAL_DATE" and ".." in parts[1]:
+                _, end_s = parts[1].split("..", 1)
+                try:
+                    base_day = date.fromisoformat(end_s)
+                except ValueError:
+                    return False
+    if base_day > cutoff:
+        return True
+    if not official_sessions:
+        return False
+    sessions_after = sum(1 for s in official_sessions if base_day < s <= cutoff)
+    return sessions_after < min(horizons)
+
+
+def _is_ledger_entry_recovered(
+    entry: tuple[str, str | None] | None,
+    *,
+    module_code: str,
+    scope_key: str,
+    target_session: date,
+    cutoff: date,
+    official_sessions: Sequence[date] | None,
+) -> bool:
+    """核验单条模块台账记录在当前 cutoff 下是否已真实恢复（COMPLETE 或合法 NOT_DUE）。"""
+    if entry is None:
+        return False
+    status, invalidated_reason = entry
+    if status == "COMPLETE":
+        return True
+    if status == "NOT_DUE":
+        return _is_legitimate_not_due_at_cutoff(
+            module_code=module_code,
+            scope_key=scope_key,
+            target_session=target_session,
+            cutoff=cutoff,
+            official_sessions=official_sessions,
+            invalidated_reason=invalidated_reason,
+        )
+    return False
+
 
 def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
     cursor: Any,
@@ -166,16 +257,19 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
     current_job_id: UUID,
     cutoff: date,
 ) -> tuple[set[date], bool]:
-    """S02/F03：跨自然日/交易日截止（research_cutoff）连续累计仍未闭合恢复的历史已提交物理清理日。
+    """S02/F03/H03：跨自然日/交易日截止（research_cutoff）连续累计仍未闭合恢复的历史已提交物理清理日。
 
     约束：
     1. 逐旧任务选择唯一有效锚点：有来源锚只用来源锚，绝不混用业务 fallback 行；仅确属合法无来源的
        纯业务-only 任务才使用 fallback 锚点；来源捕获头字段绝不作为锚点证据；
     2. 不只按任务头状态筛选：头 COMPLETED 但存在真实开放/重开进度行或有效锚点含未恢复删除日的旧任务均纳入核查；
        同时真实已闭合的独立历史任务直接排除，不永久累计无关旧任务；
-    3. 恢复判定基于该旧任务在对应历史日真实受影响的来源域与 (module_code, scope_key) 全部存在且 COMPLETE；
-       缺行或非 COMPLETE 均视为未恢复，无关模块/无关日期不参与判定；
-    4. 仅当相关未闭合/涉删旧任务的有效完成锚点缺失证据（NULL）或应有来源锚缺失时标 reliable=False，
+    3. 严禁通过整任务来源域或整任务全部选中模块扩大单个历史删除日的恢复要求：
+       按该日真实失效/受影响进度表、日期、模块、规则键（含全库 UPSTREAM_SOURCE_CHANGED 进度证据）
+       以及两张完成度台账的实际状态核验；
+    4. 区分当前 cutoff 下的合法 NOT_DUE 与已到期实际未完成，保证真正已恢复日期不继续占用 15 日额度，
+       同时绝不提前释放真正未恢复日期；
+    5. 仅当相关未闭合/涉删旧任务的有效完成锚点缺失证据（NULL）或应有来源锚缺失时标 reliable=False，
        禁止用全历史任意 STALE 行攀扯无关任务。
     """
     from . import completeness_ledger
@@ -233,13 +327,22 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
 
     prior_job_ids = [row[0] for row in prior_jobs]
     cursor.execute(
-        """SELECT job_id, stage_code, target_session, business_table, status, followup_target_sessions
+        """SELECT job_id, stage_code, target_session, business_table, status,
+                  followup_target_sessions, updated_at
            FROM stock.data_job_progress
            WHERE job_id = ANY(%s::uuid[])""",
         (prior_job_ids,),
     )
-    rows_by_job: dict[Any, list[tuple[str, Any, str, str, Any]]] = {}
-    for jid, st_code, tgt_sess, b_tbl, p_status, p_days in cursor.fetchall():
+    rows_by_job: dict[Any, list[tuple[str, Any, str, str, Any, Any]]] = {}
+    for (
+        jid,
+        st_code,
+        tgt_sess,
+        b_tbl,
+        p_status,
+        p_days,
+        p_updated_at,
+    ) in cursor.fetchall():
         rows_by_job.setdefault(jid, []).append(
             (
                 str(st_code or ""),
@@ -247,6 +350,7 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
                 str(b_tbl or ""),
                 str(p_status or ""),
                 p_days,
+                p_updated_at,
             )
         )
 
@@ -259,16 +363,76 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
         for tbl_name in req_tables:
             table_to_derived_module.setdefault(tbl_name, mod_code)
 
-    # 每个 (旧任务, 历史删除日) 的真实恢复需求集合
-    # (req_sources, req_exact_mod_keys, req_prefix_mod_keys, req_strict_all_mods, has_open_non_ledger_unit)
+    def _accumulate_derived_requirement(
+        *,
+        st_code: str,
+        tgt_sess: date,
+        b_tbl: str,
+        exact_map: dict[date, set[tuple[str, str]]],
+        prefix_map: dict[date, set[tuple[str, str]]],
+        strict_all_map: dict[date, set[str]],
+    ) -> None:
+        if st_code.startswith("FORMAL_COHORT:"):
+            rule_id = st_code.removeprefix("FORMAL_COHORT:").strip()
+            if rule_id:
+                exact_map.setdefault(tgt_sess, set()).add(("FORMAL_COHORT", rule_id))
+            else:
+                for req_rule in ALL_FORMAL_COHORT_RULES:
+                    exact_map.setdefault(tgt_sess, set()).add(
+                        ("FORMAL_COHORT", req_rule)
+                    )
+                strict_all_map.setdefault(tgt_sess, set()).add("FORMAL_COHORT")
+            return
+        mod_code = (
+            st_code
+            if st_code in derived_modules
+            else table_to_derived_module.get(b_tbl)
+        )
+        if mod_code is None:
+            return
+        if mod_code == "MARKET_BREADTH":
+            if b_tbl == "stock.r03_formal_market_breadth_facts":
+                exact_map.setdefault(tgt_sess, set()).add(
+                    ("MARKET_BREADTH", "FORMAL_R03")
+                )
+            else:
+                exact_map.setdefault(tgt_sess, set()).add(("MARKET_BREADTH", "SOURCE"))
+        elif mod_code == "FOCUS_RESEARCH_CONTEXT":
+            if b_tbl == "stock.source_t0_early_observation_facts":
+                exact_map.setdefault(tgt_sess, set()).add(
+                    ("FOCUS_RESEARCH_CONTEXT", "EARLY")
+                )
+            else:
+                prefix_map.setdefault(tgt_sess, set()).add(
+                    ("FOCUS_RESEARCH_CONTEXT", "RULE:")
+                )
+        elif mod_code == "COHORT_STATS":
+            for req_rule in _COHORT_STATS_REQUIRED_SCOPES:
+                exact_map.setdefault(tgt_sess, set()).add(("COHORT_STATS", req_rule))
+            strict_all_map.setdefault(tgt_sess, set()).add("COHORT_STATS")
+        elif mod_code == "FORWARD_PATH":
+            exact_map.setdefault(tgt_sess, set()).add(("FORWARD_PATH", "DEFAULT"))
+            strict_all_map.setdefault(tgt_sess, set()).add("FORWARD_PATH")
+        elif mod_code == "FORMAL_COHORT":
+            for req_rule in ALL_FORMAL_COHORT_RULES:
+                exact_map.setdefault(tgt_sess, set()).add(("FORMAL_COHORT", req_rule))
+            strict_all_map.setdefault(tgt_sess, set()).add("FORMAL_COHORT")
+        elif mod_code == "FEP_BASELINE":
+            strict_all_map.setdefault(tgt_sess, set()).add("FEP_BASELINE")
+        else:
+            exact_map.setdefault(tgt_sess, set()).add((mod_code, "DEFAULT"))
+
+    # 每个 (旧任务, 历史删除日) 的真实恢复需求集合：
+    # (d, req_sources, anchor_source_domains, req_exact, req_prefix, req_strict_all, non_ledger_tables_ts)
     recovery_checks: list[
         tuple[
             date,
             set[str],
+            set[str],
             set[tuple[str, str]],
             set[tuple[str, str]],
             set[str],
-            bool,
+            dict[str, Any],
         ]
     ] = []
     all_candidate_days: set[date] = set()
@@ -288,7 +452,7 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
         job_rows = rows_by_job.get(prev_jid, [])
         actual_progress_count = len(job_rows)
         has_open_progress = any(
-            r_status in _OPEN_PROGRESS_STATUSES for _, _, _, r_status, _ in job_rows
+            r_status in _OPEN_PROGRESS_STATUSES for _, _, _, r_status, _, _ in job_rows
         )
         job_is_unclosed = (
             str(prev_status or "") in _UNCLOSED_JOB_HEAD_STATUSES or has_open_progress
@@ -331,7 +495,7 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
 
         job_deleted_days: set[date] = set()
         job_null_completed_anchor = False
-        for _, _, _, a_status, a_days in anchor_rows:
+        for _, _, _, a_status, a_days, _ in anchor_rows:
             if a_days is None:
                 if a_status in {"COMPLETED", "NO_CHANGE"}:
                     job_null_completed_anchor = True
@@ -348,165 +512,56 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
         if not job_deleted_days:
             continue
 
-        # 归纳该旧任务的受影响来源域与按日/按任务登记的受影响派生模块及规则键
         anchor_source_domains: set[str] = set()
-        for st_code, _, b_tbl, _, _ in source_anchor_rows:
+        for st_code, _, b_tbl, _, _, _ in source_anchor_rows:
             anchor_source_domains.update(
                 _source_domains_for_progress_row(st_code, b_tbl)
             )
 
-        job_level_cohort_rules: set[str] = set()
-        job_level_derived_mods: set[str] = {
-            str(m).strip().upper()
-            for m in (prev_selected_modules or ())
-            if str(m).strip().upper() in derived_modules
-        }
         day_sources: dict[date, set[str]] = {}
         day_exact_mods: dict[date, set[tuple[str, str]]] = {}
         day_prefix_mods: dict[date, set[tuple[str, str]]] = {}
         day_strict_all_mods: dict[date, set[str]] = {}
-        day_open_non_ledger: set[date] = set()
+        day_non_ledger_tables: dict[date, dict[str, Any]] = {}
 
-        for st_code, tgt_sess, b_tbl, r_status, _ in job_rows:
-            if st_code.startswith("FORMAL_COHORT:"):
-                rule_id = st_code.removeprefix("FORMAL_COHORT:").strip()
-                if rule_id:
-                    job_level_cohort_rules.add(rule_id)
-                job_level_derived_mods.add("FORMAL_COHORT")
-                if type(tgt_sess) is date:
-                    if rule_id:
-                        day_exact_mods.setdefault(tgt_sess, set()).add(
-                            ("FORMAL_COHORT", rule_id)
-                        )
-                    else:
-                        for req_rule in ALL_FORMAL_COHORT_RULES:
-                            day_exact_mods.setdefault(tgt_sess, set()).add(
-                                ("FORMAL_COHORT", req_rule)
-                            )
-                        day_strict_all_mods.setdefault(tgt_sess, set()).add(
-                            "FORMAL_COHORT"
-                        )
+        for st_code, tgt_sess, b_tbl, r_status, _, r_updated_at in job_rows:
+            if type(tgt_sess) is not date or tgt_sess not in job_deleted_days:
                 continue
-
+            if r_status in {"SKIPPED_BY_USER", "SKIPPED_NOT_IMPLEMENTED"}:
+                continue
             src_doms = _source_domains_for_progress_row(st_code, b_tbl)
             if src_doms:
-                if type(tgt_sess) is date:
-                    day_sources.setdefault(tgt_sess, set()).update(src_doms)
+                day_sources.setdefault(tgt_sess, set()).update(src_doms)
                 continue
-
             if st_code.startswith(_NON_LEDGER_PROGRESS_STAGE_PREFIXES):
-                if type(tgt_sess) is date and r_status in _OPEN_PROGRESS_STATUSES:
-                    day_open_non_ledger.add(tgt_sess)
+                if r_status in _OPEN_PROGRESS_STATUSES or r_status == "NOT_COMPUTED":
+                    tbl_map = day_non_ledger_tables.setdefault(tgt_sess, {})
+                    prev_ts = tbl_map.get(b_tbl)
+                    if prev_ts is None or (
+                        r_updated_at is not None and r_updated_at > prev_ts
+                    ):
+                        tbl_map[b_tbl] = r_updated_at
                 continue
-
-            mod_code = (
-                st_code
-                if st_code in derived_modules
-                else table_to_derived_module.get(b_tbl)
+            _accumulate_derived_requirement(
+                st_code=st_code,
+                tgt_sess=tgt_sess,
+                b_tbl=b_tbl,
+                exact_map=day_exact_mods,
+                prefix_map=day_prefix_mods,
+                strict_all_map=day_strict_all_mods,
             )
-            if mod_code is not None:
-                job_level_derived_mods.add(mod_code)
-                if type(tgt_sess) is date:
-                    if mod_code == "MARKET_BREADTH":
-                        if b_tbl == "stock.r03_formal_market_breadth_facts":
-                            day_exact_mods.setdefault(tgt_sess, set()).add(
-                                ("MARKET_BREADTH", "FORMAL_R03")
-                            )
-                        else:
-                            day_exact_mods.setdefault(tgt_sess, set()).add(
-                                ("MARKET_BREADTH", "SOURCE")
-                            )
-                    elif mod_code == "FOCUS_RESEARCH_CONTEXT":
-                        if b_tbl == "stock.source_t0_early_observation_facts":
-                            day_exact_mods.setdefault(tgt_sess, set()).add(
-                                ("FOCUS_RESEARCH_CONTEXT", "EARLY")
-                            )
-                        else:
-                            day_prefix_mods.setdefault(tgt_sess, set()).add(
-                                ("FOCUS_RESEARCH_CONTEXT", "RULE:")
-                            )
-                    elif mod_code == "COHORT_STATS":
-                        for req_rule in _COHORT_STATS_REQUIRED_SCOPES:
-                            day_exact_mods.setdefault(tgt_sess, set()).add(
-                                ("COHORT_STATS", req_rule)
-                            )
-                        day_strict_all_mods.setdefault(tgt_sess, set()).add(
-                            "COHORT_STATS"
-                        )
-                    elif mod_code == "FORWARD_PATH":
-                        day_exact_mods.setdefault(tgt_sess, set()).add(
-                            ("FORWARD_PATH", "DEFAULT")
-                        )
-                        day_strict_all_mods.setdefault(tgt_sess, set()).add(
-                            "FORWARD_PATH"
-                        )
-                    elif mod_code == "FORMAL_COHORT":
-                        for req_rule in ALL_FORMAL_COHORT_RULES:
-                            day_exact_mods.setdefault(tgt_sess, set()).add(
-                                ("FORMAL_COHORT", req_rule)
-                            )
-                        day_strict_all_mods.setdefault(tgt_sess, set()).add(
-                            "FORMAL_COHORT"
-                        )
-                    elif mod_code == "FEP_BASELINE":
-                        day_strict_all_mods.setdefault(tgt_sess, set()).add(
-                            "FEP_BASELINE"
-                        )
-                    else:
-                        day_exact_mods.setdefault(tgt_sess, set()).add(
-                            (mod_code, "DEFAULT")
-                        )
 
         for d in job_deleted_days:
             all_candidate_days.add(d)
-            req_sources = set(day_sources.get(d, ()))
-            if not req_sources and anchor_source_domains:
-                req_sources = set(anchor_source_domains)
-            req_exact = set(day_exact_mods.get(d, ()))
-            req_prefix = set(day_prefix_mods.get(d, ()))
-            req_strict_all = set(day_strict_all_mods.get(d, ()))
-            if (
-                not req_exact
-                and not req_prefix
-                and not req_strict_all
-                and job_level_derived_mods
-            ):
-                for mod_code in job_level_derived_mods:
-                    if mod_code == "MARKET_BREADTH":
-                        req_exact.add(("MARKET_BREADTH", "SOURCE"))
-                        req_exact.add(("MARKET_BREADTH", "FORMAL_R03"))
-                    elif mod_code == "FOCUS_RESEARCH_CONTEXT":
-                        req_exact.add(("FOCUS_RESEARCH_CONTEXT", "EARLY"))
-                        req_prefix.add(("FOCUS_RESEARCH_CONTEXT", "RULE:"))
-                    elif mod_code == "COHORT_STATS":
-                        for req_rule in _COHORT_STATS_REQUIRED_SCOPES:
-                            req_exact.add(("COHORT_STATS", req_rule))
-                        req_strict_all.add("COHORT_STATS")
-                    elif mod_code == "FORWARD_PATH":
-                        req_exact.add(("FORWARD_PATH", "DEFAULT"))
-                        req_strict_all.add("FORWARD_PATH")
-                    elif mod_code == "FORMAL_COHORT":
-                        target_rules = (
-                            job_level_cohort_rules
-                            if job_level_cohort_rules
-                            else ALL_FORMAL_COHORT_RULES
-                        )
-                        for rule_id in target_rules:
-                            req_exact.add(("FORMAL_COHORT", rule_id))
-                        if not job_level_cohort_rules:
-                            req_strict_all.add("FORMAL_COHORT")
-                    elif mod_code == "FEP_BASELINE":
-                        req_strict_all.add("FEP_BASELINE")
-                    else:
-                        req_exact.add((mod_code, "DEFAULT"))
             recovery_checks.append(
                 (
                     d,
-                    req_sources,
-                    req_exact,
-                    req_prefix,
-                    req_strict_all,
-                    d in day_open_non_ledger,
+                    set(day_sources.get(d, ())),
+                    set(anchor_source_domains),
+                    set(day_exact_mods.get(d, ())),
+                    set(day_prefix_mods.get(d, ())),
+                    set(day_strict_all_mods.get(d, ())),
+                    dict(day_non_ledger_tables.get(d, {})),
                 )
             )
 
@@ -514,131 +569,318 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
         return set(), prior_reliable
 
     ordered_candidates = sorted(all_candidate_days)
+
+    # H03：读取候选历史日上全库真实因上游变更失效（UPSTREAM_SOURCE_CHANGED）的进度表，
+    # 精准识别该日实际失效的表/模块/规则键，不再用旧任务全部 selected_modules 扩大恢复要求。
+    cursor.execute(
+        """SELECT stage_code, target_session, business_table, status, error_code,
+                  updated_at, completed_at
+           FROM stock.data_job_progress
+           WHERE target_session = ANY(%s::date[])
+             AND (
+                 (status = 'NOT_COMPUTED' AND error_code = 'UPSTREAM_SOURCE_CHANGED')
+                 OR (
+                     LEFT(stage_code, 15) = 'LIMIT_RESEARCH_'
+                     AND status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE', 'NOT_DUE')
+                     AND completed_at IS NOT NULL
+                 )
+             )""",
+        (ordered_candidates,),
+    )
+    inval_exact_by_day: dict[date, set[tuple[str, str]]] = {}
+    inval_prefix_by_day: dict[date, set[tuple[str, str]]] = {}
+    inval_strict_all_by_day: dict[date, set[str]] = {}
+    inval_non_ledger_ts_by_day: dict[date, dict[str, Any]] = {}
+    closed_non_ledger_ts_by_day: dict[date, dict[str, Any]] = {}
+    for (
+        st_code,
+        tgt_sess,
+        b_tbl,
+        r_status,
+        r_err,
+        r_updated_at,
+        r_completed_at,
+    ) in cursor.fetchall():
+        if type(tgt_sess) is not date:
+            continue
+        norm_st = str(st_code or "")
+        norm_tbl = str(b_tbl or "")
+        if str(r_status or "") == "NOT_COMPUTED" and str(r_err or "") == (
+            "UPSTREAM_SOURCE_CHANGED"
+        ):
+            if norm_st.startswith(_NON_LEDGER_PROGRESS_STAGE_PREFIXES):
+                tbl_map = inval_non_ledger_ts_by_day.setdefault(tgt_sess, {})
+                prev_ts = tbl_map.get(norm_tbl)
+                if prev_ts is None or (
+                    r_updated_at is not None and r_updated_at > prev_ts
+                ):
+                    tbl_map[norm_tbl] = r_updated_at
+            else:
+                _accumulate_derived_requirement(
+                    st_code=norm_st,
+                    tgt_sess=tgt_sess,
+                    b_tbl=norm_tbl,
+                    exact_map=inval_exact_by_day,
+                    prefix_map=inval_prefix_by_day,
+                    strict_all_map=inval_strict_all_by_day,
+                )
+        elif norm_st.startswith(_NON_LEDGER_PROGRESS_STAGE_PREFIXES) and (
+            r_completed_at is not None
+        ):
+            tbl_map = closed_non_ledger_ts_by_day.setdefault(tgt_sess, {})
+            prev_ts = tbl_map.get(norm_tbl)
+            if prev_ts is None or (
+                r_completed_at is not None and r_completed_at > prev_ts
+            ):
+                tbl_map[norm_tbl] = r_completed_at
+
     cursor.execute(
         """SELECT source_domain, session_date, completeness_status, exdiv_check_status
            FROM stock.source_session_completeness
            WHERE session_date = ANY(%s::date[])""",
         (ordered_candidates,),
     )
-    source_ledger: dict[tuple[str, date], tuple[str, str]] = {
-        (str(dom), sess): (str(st or ""), str(ex_st or ""))
-        for dom, sess, st, ex_st in cursor.fetchall()
-        if type(sess) is date
-    }
+    source_ledger: dict[tuple[str, date], tuple[str, str]] = {}
+    source_entries_by_day: dict[date, dict[str, tuple[str, str]]] = {}
+    for dom, sess, st, ex_st in cursor.fetchall():
+        if type(sess) is not date:
+            continue
+        dom_s = str(dom)
+        val = (str(st or ""), str(ex_st or ""))
+        source_ledger[(dom_s, sess)] = val
+        source_entries_by_day.setdefault(sess, {})[dom_s] = val
 
     cursor.execute(
-        """SELECT module_code, scope_key, target_session, completeness_status
+        """SELECT module_code, scope_key, target_session, completeness_status, invalidated_reason
            FROM stock.module_session_completeness
            WHERE target_session = ANY(%s::date[])""",
         (ordered_candidates,),
     )
-    module_exact_ledger: dict[tuple[str, str, date], str] = {}
-    module_scopes_by_mod_day: dict[tuple[str, date], dict[str, str]] = {}
-    module_by_day: dict[date, list[str]] = {}
-    for mod_code, scope_key, sess, st in cursor.fetchall():
+    module_exact_ledger: dict[tuple[str, str, date], tuple[str, str | None]] = {}
+    module_scopes_by_mod_day: dict[
+        tuple[str, date], dict[str, tuple[str, str | None]]
+    ] = {}
+    module_entries_by_day: dict[date, list[tuple[str, str, str, str | None]]] = {}
+    has_any_not_due = False
+    for mod_code, scope_key, sess, st, inv_reason in cursor.fetchall():
         if type(sess) is not date:
             continue
         norm_mod = str(mod_code or "")
         norm_scope = str(scope_key or "")
         norm_st = str(st or "")
-        module_exact_ledger[(norm_mod, norm_scope, sess)] = norm_st
-        module_scopes_by_mod_day.setdefault((norm_mod, sess), {})[norm_scope] = norm_st
-        module_by_day.setdefault(sess, []).append(norm_st)
-
-    # 若存在 FEP_BASELINE 需求，额外核查覆盖候选日的跨日 EQUAL_DATE 非 COMPLETE 台账键
-    fep_covering_unclosed_days: set[date] = set()
-    if any("FEP_BASELINE" in r_strict for _, _, _, _, r_strict, _ in recovery_checks):
-        cursor.execute(
-            """SELECT scope_key, target_session
-               FROM stock.module_session_completeness
-               WHERE module_code = 'FEP_BASELINE'
-                 AND target_session >= %s
-                 AND completeness_status <> 'COMPLETE'""",
-            (ordered_candidates[0],),
+        norm_reason = str(inv_reason) if inv_reason is not None else None
+        if norm_st == "NOT_DUE":
+            has_any_not_due = True
+        entry = (norm_st, norm_reason)
+        module_exact_ledger[(norm_mod, norm_scope, sess)] = entry
+        module_scopes_by_mod_day.setdefault((norm_mod, sess), {})[norm_scope] = entry
+        module_entries_by_day.setdefault(sess, []).append(
+            (norm_mod, norm_scope, norm_st, norm_reason)
         )
-        for raw_scope, t_day in cursor.fetchall():
-            if type(t_day) is not date:
+
+    # 核查覆盖候选日的跨日/同日 FEP_BASELINE 非 COMPLETE 台账键（区分合法 NOT_DUE 与实际未完成）
+    cursor.execute(
+        """SELECT scope_key, target_session, completeness_status, invalidated_reason
+           FROM stock.module_session_completeness
+           WHERE module_code = 'FEP_BASELINE'
+             AND target_session >= %s
+             AND completeness_status <> 'COMPLETE'""",
+        (ordered_candidates[0],),
+    )
+    raw_fep_non_complete = cursor.fetchall()
+    if any(str(row[2] or "") == "NOT_DUE" for row in raw_fep_non_complete):
+        has_any_not_due = True
+
+    official_sessions_for_due: tuple[date, ...] | None = None
+    if has_any_not_due:
+        try:
+            from stock_a.application.data_jobs_planning import _load_official_sessions
+
+            cal_anchor = max(cutoff, ordered_candidates[-1])
+            _, _, official_sessions_for_due = _load_official_sessions(cal_anchor)
+        except Exception:  # noqa: BLE001 - 官方日历不可用时保守不放行 NOT_DUE
+            official_sessions_for_due = None
+
+    fep_covering_unclosed_days: set[date] = set()
+    for raw_scope, t_day, fep_st, fep_reason in raw_fep_non_complete:
+        if type(t_day) is not date:
+            continue
+        scope_text = str(raw_scope or "")
+        if _is_ledger_entry_recovered(
+            (str(fep_st or ""), str(fep_reason) if fep_reason is not None else None),
+            module_code="FEP_BASELINE",
+            scope_key=scope_text,
+            target_session=t_day,
+            cutoff=cutoff,
+            official_sessions=official_sessions_for_due,
+        ):
+            continue
+        parts = scope_text.split(":")
+        if len(parts) >= 2 and parts[0] == "EQUAL_DATE" and ".." in parts[1]:
+            start_s, end_s = parts[1].split("..", 1)
+            try:
+                s_d = date.fromisoformat(start_s)
+                e_d = date.fromisoformat(end_s)
+            except ValueError:
                 continue
-            scope_text = str(raw_scope or "")
-            parts = scope_text.split(":")
-            if len(parts) >= 2 and parts[0] == "EQUAL_DATE" and ".." in parts[1]:
-                start_s, end_s = parts[1].split("..", 1)
-                try:
-                    s_d = date.fromisoformat(start_s)
-                    e_d = date.fromisoformat(end_s)
-                except ValueError:
-                    continue
-                for cand_d in ordered_candidates:
-                    if s_d <= cand_d <= e_d:
-                        fep_covering_unclosed_days.add(cand_d)
-            elif t_day in all_candidate_days:
-                fep_covering_unclosed_days.add(t_day)
+            for cand_d in ordered_candidates:
+                if s_d <= cand_d <= e_d:
+                    fep_covering_unclosed_days.add(cand_d)
+        elif t_day in all_candidate_days:
+            fep_covering_unclosed_days.add(t_day)
+
+    def _source_entry_ok(src_dom: str, src_entry: tuple[str, str] | None) -> bool:
+        if src_entry is None:
+            return False
+        src_st, src_exdiv = src_entry
+        return src_st == "COMPLETE" and (
+            src_dom != "BAOSTOCK_QFQ" or src_exdiv == "CLEAN"
+        )
 
     still_unclosed_days: set[date] = set()
     for (
         d,
         req_sources,
+        anchor_source_domains,
         req_exact,
         req_prefix,
         req_strict_all,
-        has_open_non_ledger,
+        job_non_ledger_tables,
     ) in recovery_checks:
         if d in still_unclosed_days:
             continue
-        if has_open_non_ledger:
-            still_unclosed_days.add(d)
-            continue
 
+        # 合并该历史日全库真实 UPSTREAM_SOURCE_CHANGED 失效表/模块/规则键要求
+        eff_exact = set(req_exact) | set(inval_exact_by_day.get(d, ()))
+        eff_prefix = set(req_prefix) | set(inval_prefix_by_day.get(d, ()))
+        eff_strict_all = set(req_strict_all) | set(inval_strict_all_by_day.get(d, ()))
+        eff_non_ledger: dict[str, Any] = dict(job_non_ledger_tables)
+        for nl_tbl, nl_ts in inval_non_ledger_ts_by_day.get(d, {}).items():
+            prev_ts = eff_non_ledger.get(nl_tbl)
+            if prev_ts is None or (nl_ts is not None and nl_ts > prev_ts):
+                eff_non_ledger[nl_tbl] = nl_ts
+
+        # 1. 非台账涨停专题（LIMIT_RESEARCH_*）核验：若存在未闭合失效表且无更晚有效闭合记录，判定未恢复
+        if eff_non_ledger:
+            closed_nl_map = closed_non_ledger_ts_by_day.get(d, {})
+            non_ledger_unclosed = False
+            for nl_tbl, inv_ts in eff_non_ledger.items():
+                closed_ts = closed_nl_map.get(nl_tbl)
+                if closed_ts is None or (inv_ts is not None and closed_ts <= inv_ts):
+                    non_ledger_unclosed = True
+                    break
+            if non_ledger_unclosed:
+                still_unclosed_days.add(d)
+                continue
+
+        # 2. 来源域核验：不拿整任务无关来源域扩大单个历史日要求；
+        #    - 仅要求该日明确有来源进度行的域全部存在且 COMPLETE/CLEAN；
+        #    - 同时要求该日实际已登记且属于锚点来源域的记录全部 COMPLETE/CLEAN，且不能全无来源记录。
         sources_ok = True
         for src_dom in req_sources:
-            src_entry = source_ledger.get((src_dom, d))
-            if src_entry is None:
+            if not _source_entry_ok(src_dom, source_ledger.get((src_dom, d))):
                 sources_ok = False
                 break
-            src_st, src_exdiv = src_entry
-            if src_st != "COMPLETE" or (
-                src_dom == "BAOSTOCK_QFQ" and src_exdiv != "CLEAN"
-            ):
+        if sources_ok and anchor_source_domains:
+            day_src_map = source_entries_by_day.get(d, {})
+            present_anchor_doms = [
+                dom for dom in anchor_source_domains if dom in day_src_map
+            ]
+            if not req_sources and not present_anchor_doms:
                 sources_ok = False
-                break
+            else:
+                for dom in present_anchor_doms:
+                    if not _source_entry_ok(dom, day_src_map.get(dom)):
+                        sources_ok = False
+                        break
         if not sources_ok:
             still_unclosed_days.add(d)
             continue
 
-        if req_exact or req_prefix or req_strict_all:
+        # 3. 该历史日任何已登记台账行若仍为 STALE/INCOMPLETE 或已到期却仍为 NOT_DUE，均未恢复
+        day_entries = module_entries_by_day.get(d, [])
+        if d in fep_covering_unclosed_days or any(
+            not _is_ledger_entry_recovered(
+                (st, inv_r),
+                module_code=mc,
+                scope_key=sk,
+                target_session=d,
+                cutoff=cutoff,
+                official_sessions=official_sessions_for_due,
+            )
+            for mc, sk, st, inv_r in day_entries
+        ):
+            still_unclosed_days.add(d)
+            continue
+
+        # 4. 按真实失效表、日期、模块与规则键逐项核验恢复状态（区分合法 NOT_DUE 与实际未完成）
+        if eff_exact or eff_prefix or eff_strict_all:
             modules_ok = True
-            for mod_code, scope_key in req_exact:
-                if module_exact_ledger.get((mod_code, scope_key, d)) != "COMPLETE":
+            for mod_code, scope_key in eff_exact:
+                if not _is_ledger_entry_recovered(
+                    module_exact_ledger.get((mod_code, scope_key, d)),
+                    module_code=mod_code,
+                    scope_key=scope_key,
+                    target_session=d,
+                    cutoff=cutoff,
+                    official_sessions=official_sessions_for_due,
+                ):
                     modules_ok = False
                     break
                 if mod_code == "FORMAL_COHORT":
                     lane_prefix = f"{scope_key}:"
                     day_mod_scopes = module_scopes_by_mod_day.get((mod_code, d), {})
                     if any(
-                        sk.startswith(lane_prefix) and st != "COMPLETE"
-                        for sk, st in day_mod_scopes.items()
+                        sk.startswith(lane_prefix)
+                        and not _is_ledger_entry_recovered(
+                            entry,
+                            module_code=mod_code,
+                            scope_key=sk,
+                            target_session=d,
+                            cutoff=cutoff,
+                            official_sessions=official_sessions_for_due,
+                        )
+                        for sk, entry in day_mod_scopes.items()
                     ):
                         modules_ok = False
                         break
             if modules_ok:
-                for mod_code, sk_prefix in req_prefix:
+                for mod_code, sk_prefix in eff_prefix:
                     day_mod_scopes = module_scopes_by_mod_day.get((mod_code, d), {})
-                    matched_sts = [
-                        st
-                        for sk, st in day_mod_scopes.items()
+                    matched_items = [
+                        (sk, entry)
+                        for sk, entry in day_mod_scopes.items()
                         if sk.startswith(sk_prefix)
                     ]
-                    if not matched_sts or any(st != "COMPLETE" for st in matched_sts):
+                    if not matched_items or any(
+                        not _is_ledger_entry_recovered(
+                            entry,
+                            module_code=mod_code,
+                            scope_key=sk,
+                            target_session=d,
+                            cutoff=cutoff,
+                            official_sessions=official_sessions_for_due,
+                        )
+                        for sk, entry in matched_items
+                    ):
                         modules_ok = False
                         break
             if modules_ok:
-                for mod_code in req_strict_all:
+                for mod_code in eff_strict_all:
                     if mod_code == "FEP_BASELINE" and d in fep_covering_unclosed_days:
                         modules_ok = False
                         break
                     day_mod_scopes = module_scopes_by_mod_day.get((mod_code, d), {})
                     if not day_mod_scopes or any(
-                        st != "COMPLETE" for st in day_mod_scopes.values()
+                        not _is_ledger_entry_recovered(
+                            entry,
+                            module_code=mod_code,
+                            scope_key=sk,
+                            target_session=d,
+                            cutoff=cutoff,
+                            official_sessions=official_sessions_for_due,
+                        )
+                        for sk, entry in day_mod_scopes.items()
                     ):
                         modules_ok = False
                         break
@@ -646,13 +888,9 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
                 still_unclosed_days.add(d)
                 continue
         else:
-            # 纯来源旧任务无派生模块范围：要求该日台账已有重建 COMPLETE 且不存在 STALE/INCOMPLETE
-            day_statuses = module_by_day.get(d, [])
-            if (
-                not day_statuses
-                or any(st in {"STALE", "INCOMPLETE"} for st in day_statuses)
-                or not any(st == "COMPLETE" for st in day_statuses)
-            ):
+            # 该历史日无具体失效派生表/模块记录（如纯来源清理或首删未登记进度）：
+            # 要求该日台账已有重建闭合记录（COMPLETE 或当前 cutoff 下合法 NOT_DUE），绝不空台账提前释放。
+            if not day_entries:
                 still_unclosed_days.add(d)
                 continue
 
