@@ -1321,7 +1321,8 @@ def run_manual_baostock_daily_capture(
             {
                 "status": "SOURCE_OBSERVED_PERSIST_FAILED",
                 "persistence_error_type": type(error).__name__,
-                "persistence_error_code": getattr(error, "code", "PG_WRITE_FAILED"),
+                "persistence_error_code": getattr(error, "code", None)
+                or "PG_WRITE_FAILED",
                 "database_write": False,
                 "database_write_attempted": persist is None,
                 "persistence_sink_injected": persist is not None,
@@ -1414,7 +1415,8 @@ def run_manual_baostock_daily_capture(
                 {
                     "status": "PERSISTED_READBACK_FAILED",
                     "readback_error_type": type(error).__name__,
-                    "readback_error_code": getattr(error, "code", "PG_READ_FAILED"),
+                    "readback_error_code": getattr(error, "code", None)
+                    or "PG_READ_FAILED",
                     "pg_readback_verified": False,
                     "pg_readback_rows": len(read_rows),
                     "pg_readback_total": readback_total,

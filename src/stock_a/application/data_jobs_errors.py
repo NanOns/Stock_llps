@@ -92,9 +92,23 @@ def sanitize_error_text(raw: Any, *, max_len: int = 240) -> str:
     return text[:max_len]
 
 
+def extract_error_code(error: BaseException, fallback: str | None = None) -> str:
+    """安全提取异常错误码：忽略空串与 None，避免 str(None) 产生字面 'None'。"""
+    raw = getattr(error, "code", None)
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped:
+            return stripped
+    elif raw is not None:
+        text = str(raw).strip()
+        if text:
+            return text
+    return fallback if fallback is not None else type(error).__name__
+
+
 def is_retryable_baostock_contract_error(error: BaoStockResponseContractError) -> bool:
     """按实际错误码判断 BaoStockResponseContractError 是否属于可恢复的传输/分页类错误。"""
-    code_u = str(getattr(error, "code", "") or "").strip().upper()
+    code_u = extract_error_code(error, "").upper()
     if not code_u:
         return False
     if code_u in _RETRYABLE_BAOSTOCK_CONTRACT_ERROR_CODES:
@@ -107,7 +121,7 @@ def classify_baostock_batch_exception(error: Exception) -> tuple[str, str, bool]
 
     返回 (status_code, original_error_code, retryable)。
     """
-    orig_code = str(getattr(error, "code", "") or type(error).__name__)
+    orig_code = extract_error_code(error)
     err_type = type(error).__name__
     msg_l = str(error or "").lower()
 

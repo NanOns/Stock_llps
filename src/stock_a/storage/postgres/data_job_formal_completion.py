@@ -2513,10 +2513,17 @@ def read_business_table_count(
     if business_table in {
         "stock.source_captures",
         "stock.source_capture_requests",
-        "stock.source_raw_daily",
     } and (type(source_capture_id) is not int or source_capture_id <= 0):
         raise DataJobPgError(
             "DATA_JOB_READBACK_KEY_REQUIRED", "读回事实缺少真实来源捕获数字键"
+        )
+    if (
+        business_table == "stock.source_raw_daily"
+        and source_capture_id is not None
+        and (type(source_capture_id) is not int or source_capture_id <= 0)
+    ):
+        raise DataJobPgError(
+            "DATA_JOB_READBACK_KEY_REQUIRED", "读回事实来源捕获数字键非法"
         )
     if business_table in {
         "stock.tdx_sector_source_snapshots",

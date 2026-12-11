@@ -578,7 +578,7 @@ def backfill_ex_dividend_qfq_history(
                     response_fields=tuple(returned_fields),
                 )
             except Exception as exc:  # noqa: BLE001
-                payload_err = f"EX_DIVIDEND_QFQ_PAYLOAD_INVALID:{getattr(exc, 'code', type(exc).__name__)}"
+                payload_err = f"EX_DIVIDEND_QFQ_PAYLOAD_INVALID:{getattr(exc, 'code', None) or type(exc).__name__}"
                 break
             if (
                 qfq_p.get("qfq_bar_status") != "TARGET_PRESENT"

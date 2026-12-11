@@ -477,9 +477,9 @@ def persist_baostock_stock_basic(
                                FROM stock.source_cross_section_day_facts
                                WHERE target_session = ANY(%s::date[])
                                UNION
-                               SELECT target_session
+                               SELECT trade_date AS target_session
                                FROM stock.r03_formal_market_breadth_facts
-                               WHERE target_session = ANY(%s::date[])
+                               WHERE trade_date = ANY(%s::date[])
                            ) cs_days""",
                         (known_price_days, known_price_days),
                     )

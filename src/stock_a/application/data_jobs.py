@@ -58,6 +58,7 @@ from stock_a.application.data_jobs_errors import (
     _UNCOORDINATED_RESEARCH_CONSUMERS,
     build_job_error_summary,
     classify_baostock_retry_error,
+    extract_error_code,
     sanitize_error_text,
 )
 from stock_a.application.data_jobs_auto_scope import (
@@ -3515,7 +3516,7 @@ class DataJobCoordinator:
                         data_job_pg.finish_job(self.config, job_id=job_id)
                         return
                     except Exception as error:  # noqa: BLE001
-                        error_code = str(getattr(error, "code", type(error).__name__))
+                        error_code = extract_error_code(error)
                         error_message = self._sanitize_error_message(
                             error, max_len=1000
                         )
@@ -3720,7 +3721,13 @@ class DataJobCoordinator:
             business_table=business_table,
             target_session=target_session,
             research_cutoff=research_cutoff or self.research_cutoff,
-            source_capture_id=source_capture_id,
+            # J03：stock.source_raw_daily 允许同日多合法捕获并存（如已退市股复用旧捕获、稀疏补缺、单股除权换基），
+            # 双坐标覆盖完整性已由 _check_baostock_prices_window_complete 逐日核验，此处按业务日统计合法全集行数。
+            source_capture_id=(
+                None
+                if business_table == "stock.source_raw_daily"
+                else source_capture_id
+            ),
             profile_history_session_count=profile_history_session_count,
             d1_history_session_count=d1_history_session_count,
             producer_version=producer_version,
@@ -4963,7 +4970,7 @@ def _execute_shared_production_chain_impl(
     ) -> None:
         if not units:
             return
-        error_code = str(getattr(error, "code", type(error).__name__))
+        error_code = extract_error_code(error)
         batch_units = [
             {
                 "stage_code": stage_code or str(unit["stage_code"]),
@@ -5180,7 +5187,7 @@ def _execute_shared_production_chain_impl(
             )
         incomplete_stage_errors.append(
             (
-                str(getattr(error, "code", type(error).__name__)),
+                extract_error_code(error),
                 f"TDX行业/GN板块成员来源未完成：{str(error)[:300]}",
             )
         )
@@ -5280,7 +5287,7 @@ def _execute_shared_production_chain_impl(
                 if unit.get("stage_code") == "SOURCE_BAOSTOCK_UNIVERSE"
                 and unit.get("status") == "NOT_STARTED"
             ]
-            err_code = str(getattr(error, "code", type(error).__name__))
+            err_code = extract_error_code(error)
             is_guard_err = err_code == "LARGE_INVALIDATION_CONFIRMATION_REQUIRED"
             mark_units_incomplete(
                 universe_units,
@@ -5362,7 +5369,7 @@ def _execute_shared_production_chain_impl(
                 if unit.get("stage_code") == "SOURCE_BAOSTOCK_MARKET_INDICES"
                 and unit.get("status") == "NOT_STARTED"
             ]
-            err_code = str(getattr(error, "code", type(error).__name__))
+            err_code = extract_error_code(error)
             is_guard_err = err_code == "LARGE_INVALIDATION_CONFIRMATION_REQUIRED"
             mark_units_incomplete(
                 index_units,
@@ -5396,7 +5403,7 @@ def _execute_shared_production_chain_impl(
                 ) from error
             incomplete_stage_errors.append(
                 (
-                    str(getattr(error, "code", type(error).__name__)),
+                    extract_error_code(error),
                     f"BaoStock大盘指数来源未完成：{str(error)[:300]}",
                 )
             )
@@ -5518,7 +5525,7 @@ def _execute_shared_production_chain_impl(
                 error=error,
                 message_prefix="BaoStock双坐标日线价格来源未完成",
             )
-            err_code_px = str(getattr(error, "code", type(error).__name__))
+            err_code_px = extract_error_code(error)
             baostock_prices_error = (
                 err_code_px,
                 str(error)
@@ -5582,7 +5589,7 @@ def _execute_shared_production_chain_impl(
                 )
             except Exception as dyn_error:  # noqa: BLE001
                 err_code = str(
-                    getattr(dyn_error, "code", "EX_DIVIDEND_POST_REBASE_PLAN_FAILED")
+                    extract_error_code(dyn_error, "EX_DIVIDEND_POST_REBASE_PLAN_FAILED")
                 )
                 raise DataJobError(
                     err_code,
@@ -5650,7 +5657,7 @@ def _execute_shared_production_chain_impl(
         except Exception as error:  # noqa: BLE001 - 财务失败不回滚独立来源。
             incomplete_stage_errors.append(
                 (
-                    str(getattr(error, "code", type(error).__name__)),
+                    extract_error_code(error),
                     f"季频财务来源未闭合：{str(error)[:300]}",
                 )
             )
@@ -5707,7 +5714,7 @@ def _execute_shared_production_chain_impl(
         except Exception as error:  # noqa: BLE001
             incomplete_stage_errors.append(
                 (
-                    str(getattr(error, "code", type(error).__name__)),
+                    extract_error_code(error),
                     f"财务派生事实补缺未闭合：{str(error)[:300]}",
                 )
             )
@@ -5778,7 +5785,7 @@ def _execute_shared_production_chain_impl(
             except Exception as error:  # noqa: BLE001
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"估值补缺({day})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -6327,7 +6334,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"涨跌停限价({day})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -6506,7 +6513,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"连板梯队({day})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -6633,7 +6640,7 @@ def _execute_shared_production_chain_impl(
                     )
                     incomplete_stage_errors.append(
                         (
-                            str(getattr(error, "code", type(error).__name__)),
+                            extract_error_code(error),
                             f"涨停专题前置限价({day})未闭合：{str(error)[:300]}",
                         )
                     )
@@ -6745,7 +6752,7 @@ def _execute_shared_production_chain_impl(
                     )
                     incomplete_stage_errors.append(
                         (
-                            str(getattr(error, "code", type(error).__name__)),
+                            extract_error_code(error),
                             f"涨停专题出生事实({day})未闭合：{str(error)[:300]}",
                         )
                     )
@@ -6911,7 +6918,7 @@ def _execute_shared_production_chain_impl(
                     )
                     incomplete_stage_errors.append(
                         (
-                            str(getattr(error, "code", type(error).__name__)),
+                            extract_error_code(error),
                             f"涨停专题后置出生事实({b_day})未闭合：{str(error)[:300]}",
                         )
                     )
@@ -6995,7 +7002,7 @@ def _execute_shared_production_chain_impl(
                     )
                     incomplete_stage_errors.append(
                         (
-                            str(getattr(error, "code", type(error).__name__)),
+                            extract_error_code(error),
                             f"涨停专题 LIMIT_RESEARCH_DAY({day})未闭合：{str(error)[:300]}",
                         )
                     )
@@ -7019,7 +7026,7 @@ def _execute_shared_production_chain_impl(
                     )
                     incomplete_stage_errors.append(
                         (
-                            str(getattr(error, "code", type(error).__name__)),
+                            extract_error_code(error),
                             f"涨停专题 LIMIT_RESEARCH_OUTCOME({day})未闭合：{str(error)[:300]}",
                         )
                     )
@@ -7202,7 +7209,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"全市场横截面({day})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -7682,7 +7689,7 @@ def _execute_shared_production_chain_impl(
                         )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"市场宽度({day.isoformat()})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -8095,7 +8102,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"正式市场宽度({day.isoformat()})画像级联后未闭合：{str(error)[:300]}",
                     )
                 )
@@ -8254,7 +8261,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"成交参与({day.isoformat()})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -8834,7 +8841,7 @@ def _execute_shared_production_chain_impl(
                     message_prefix="D0/D1计算、typed写入或读回未闭合",
                 )
                 if (
-                    str(getattr(error, "code", ""))
+                    extract_error_code(error, "")
                     in {
                         "D1_COMPUTE_WORKER_TIMEOUT",
                         "D1_COMPUTE_WORKER_BROKEN",
@@ -8854,7 +8861,7 @@ def _execute_shared_production_chain_impl(
                         _d0_d1_shared_pool = None
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"D0/D1({day.isoformat()})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -9027,7 +9034,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"市场指数与环境({day})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -9263,7 +9270,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"Focus正式准入({day.isoformat()})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -9464,7 +9471,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"行业/GN PULSE({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -9691,7 +9698,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"行业/GN PULSE({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -9745,7 +9752,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"行业/GN相邻变化({target_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -9973,7 +9980,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"行业/GN相邻变化({target_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -10134,7 +10141,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"PULSE后继({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -10250,7 +10257,7 @@ def _execute_shared_production_chain_impl(
                     try:
                         return profile_revision_for_session(ep_day, capture_id=ep_cap)
                     except Exception as err:  # noqa: BLE001
-                        err_code = str(getattr(err, "code", ""))
+                        err_code = extract_error_code(err, "")
                         if err_code in {
                             "SECTOR_PROFILE_SOURCE_NOT_CLOSED",
                             "SECTOR_SEED_SCOPE_MISSING",
@@ -10437,7 +10444,7 @@ def _execute_shared_production_chain_impl(
                     )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"R03正式板块({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -10599,7 +10606,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"冻结规则({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -10736,7 +10743,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"T0早期观察({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -10826,7 +10833,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"D2生命周期与风险排序({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -10930,7 +10937,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"Forward路径({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -11013,7 +11020,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"Cohort分组统计({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -11106,7 +11113,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"正式Focus({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -11560,7 +11567,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"正式Cohort({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -11687,7 +11694,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"正式基准与M5({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -11813,7 +11820,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"原T0结构首事件({day_text})未闭合：{str(error)[:300]}",
                     )
                 )
@@ -11961,7 +11968,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"FEP条件基线未闭合：{str(error)[:300]}",
                     )
                 )
@@ -12063,7 +12070,7 @@ def _execute_shared_production_chain_impl(
                 )
                 incomplete_stage_errors.append(
                     (
-                        str(getattr(error, "code", type(error).__name__)),
+                        extract_error_code(error),
                         f"观察持续分段未闭合：{str(error)[:300]}",
                     )
                 )
@@ -12179,7 +12186,7 @@ def _execute_shared_production_chain_impl(
                     )
                     incomplete_stage_errors.append(
                         (
-                            str(getattr(error, "code", type(error).__name__)),
+                            extract_error_code(error),
                             f"RPS×PULSE关系事实({day})未闭合：{str(error)[:300]}",
                         )
                     )
