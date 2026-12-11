@@ -103,33 +103,6 @@ def record_m5_completion_in_cursor(
             bm_complete = is_forward_output_complete(
                 quality, reasons, benchmark_kind=kind
             )
-            if not bm_complete and count == 0 and not members and quality == "UNKNOWN":
-                rset = {str(x) for x in (reasons or ())}
-                if kind == "SUPPORT_CONCEPT" and ref == "UNRESOLVED":
-                    bm_complete = bool(
-                        rset
-                        & {
-                            "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT",
-                            "T0_LOO_SUPPORT_CONCEPT_UNKNOWN",
-                            "T0_LOO_SUPPORT_CONCEPT_FACT_MISSING",
-                            "T0_LOO_CANDIDATE_SET_MISSING",
-                            "T0_LOO_CANDIDATE_SET_INCOMPLETE_OR_CONFLICTED",
-                            "T0_SUPPORT_CONCEPT_NOT_SELECTED_OR_UNKNOWN",
-                        }
-                    )
-                elif kind == "SELF_BASKET" and ref == "ROTATION_UNRESOLVED":
-                    bm_complete = "T0_ROTATION_EPISODE_ID_MISSING_OR_AMBIGUOUS" in rset
-                elif kind in {"PRIMARY_INDUSTRY", "SUPPORT_CONCEPT", "SELF_BASKET"}:
-                    bm_complete = bool(
-                        rset
-                        & {
-                            f"{kind}_T0_MEMBER_IDENTITY_UNKNOWN",
-                            f"{kind}_NO_T0_EFFECTIVE_MEMBERSHIP_SNAPSHOT",
-                            f"{kind}_BOARD_ABSENT_FROM_T0_SNAPSHOT",
-                            f"{kind}_T0_BOARD_HAS_UNMAPPED_MEMBER_SLOT",
-                            f"{kind}_T0_BOARD_HAS_NO_MEMBERS",
-                        }
-                    )
             if (
                 ref != benchmark_keys[key, kind]
                 or ep != endpoint

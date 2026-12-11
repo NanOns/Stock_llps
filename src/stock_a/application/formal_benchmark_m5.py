@@ -463,6 +463,7 @@ def _verified_qfq_close_with_basis(
     # 连续多捕获路径（§11.9）：经统一跨捕获经济坐标证明核验 [t0_session, session] 相邻实际交易日同基准
     from stock_a.research.d0_price_facts import (
         BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE,
+        qfq_series_comparable_without_rebase,
         qfq_series_economically_comparable,
     )
 
@@ -489,14 +490,7 @@ def _verified_qfq_close_with_basis(
     if not comparable_span:
         return None, None, "QFQ_ENDPOINT_MISSING_OR_COORDINATE_UNPROVEN"
 
-    if abs(t0_close - frozen_p0) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE:
-        return (
-            frozen_p0,
-            ep_close,
-            "QFQ2_CROSS_CAPTURE_ECONOMICALLY_COMPARABLE_AND_MATCHES_FROZEN_T0_CLOSE",
-        )
-
-    # 合法供应方除权换基后同新坐标重读（不改冻结表原 T0 数值，也不用旧 P0 除新价）
+    # 优先识别已证供应方除权换基，防止旧/新 P0 差 <= 0.005 时误接受旧冻结 P0 而混坐标
     t0_cap = t0_row.get("qfq_source_capture_id")
     t0_capture = capture_by_id.get(t0_cap) if type(t0_cap) is int else None
     if _is_supplier_rebase_capture(t0_capture) and (
@@ -506,6 +500,22 @@ def _verified_qfq_close_with_basis(
             t0_close,
             ep_close,
             "QFQ2_SUPPLIER_REBASED_T0_AND_ENDPOINT_COMPARABLE_NON_PIT",
+        )
+
+    without_rebase_span = session == t0_session or qfq_series_comparable_without_rebase(
+        by_session,
+        t0_session,
+        session,
+        official_sessions=all_sessions,
+    )
+    if (
+        without_rebase_span
+        and abs(t0_close - frozen_p0) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+    ):
+        return (
+            frozen_p0,
+            ep_close,
+            "QFQ2_CROSS_CAPTURE_ECONOMICALLY_COMPARABLE_AND_MATCHES_FROZEN_T0_CLOSE",
         )
     return None, None, "OBSERVATION_P0_DIFFERS_FROM_VERIFIED_T0_RAW"
 
@@ -653,6 +663,7 @@ def _verified_full_qfq_path(
     # 连续多捕获路径回退：严格核验 [t0_session, endpoint_session] 全路径连续经济可比
     from stock_a.research.d0_price_facts import (
         BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE,
+        qfq_series_comparable_without_rebase,
         qfq_series_economically_comparable,
     )
 
@@ -667,17 +678,6 @@ def _verified_full_qfq_path(
     t0_close = _row_is_actual_qfq(t0_row, directory_trade_status=t0_directory_status)
     if t0_close is None:
         return None
-    if abs(t0_close - frozen_p0) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE:
-        effective_p0 = frozen_p0
-    else:
-        t0_cap = t0_row.get("qfq_source_capture_id")
-        t0_capture = capture_by_id.get(t0_cap) if type(t0_cap) is int else None
-        if not (
-            _is_supplier_rebase_capture(t0_capture)
-            and (frozen_capture_id is None or t0_cap != frozen_capture_id)
-        ):
-            return None
-        effective_p0 = t0_close
     ordered_span = (
         tuple(all_sessions) if all_sessions else tuple([t0_session, *path_sessions])
     )
@@ -687,6 +687,25 @@ def _verified_full_qfq_path(
         endpoint_session,
         official_sessions=ordered_span,
     ):
+        return None
+    # 优先识别已证供应方除权换基，防止旧/新 P0 差 <= 0.005 时误沿用旧冻结 P0
+    t0_cap = t0_row.get("qfq_source_capture_id")
+    t0_capture = capture_by_id.get(t0_cap) if type(t0_cap) is int else None
+    if _is_supplier_rebase_capture(t0_capture) and (
+        frozen_capture_id is None or t0_cap != frozen_capture_id
+    ):
+        effective_p0 = t0_close
+    elif abs(t0_close - frozen_p0) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE and (
+        t0_session == endpoint_session
+        or qfq_series_comparable_without_rebase(
+            by_session,
+            t0_session,
+            endpoint_session,
+            official_sessions=ordered_span,
+        )
+    ):
+        effective_p0 = frozen_p0
+    else:
         return None
     cross_path: dict[date, Fraction] = {}
     for session in path_sessions:

@@ -1148,6 +1148,10 @@ export function mount(root, context = {}) {
           ["归因覆盖", statusLabel(result.status)],
           ["确认T0", formatInt(result.confirmed_t0_count)],
           ["仍待核证T0", formatInt(result.pending_t0_count)],
+          [
+            "深研范围说明",
+            "仅在单日预算硬上限内择重点深研，未入选不等于数据缺失，全量涨停与量化期限完整保留。",
+          ],
         ],
       }),
     );

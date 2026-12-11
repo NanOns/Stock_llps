@@ -237,6 +237,11 @@ def run_ex_dividend_rebase_in_source_stage(
             for ch_d in actual_changed_by_sym.get(sym_u) or aff_by_sym.get(sym_u) or ():
                 if type(ch_d) is date:
                     limit_qfq_changed_keys_set.add((sym_u, ch_d))
+        prior_hist = (
+            set(plan.get("_cumulative_invalidation_deleted_hist_sessions") or ())
+            if isinstance(plan, Mapping)
+            else set()
+        )
         try:
             return data_job_pg.invalidate_derived_for_raw_price_changes_in_cursor(
                 cursor,
@@ -253,6 +258,7 @@ def run_ex_dividend_rebase_in_source_stage(
                 non_proportional_changed_sessions=non_pure_changed or None,
                 max_unconfirmed_invalidation_days=guard_days,
                 confirmed_invalidation_fingerprint=confirmed_fp,
+                prior_deleted_sessions=prior_hist or None,
                 limit_qfq_changed_keys=sorted(limit_qfq_changed_keys_set) or None,
                 limit_profile_qfq_changed_keys=sorted(
                     limit_profile_qfq_changed_keys_set

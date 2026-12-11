@@ -14885,6 +14885,49 @@ def _execute_baostock_source_stage(
             combined_eligible: dict[str, set[date]] = {}
             combined_universe: set[str] = set()
             last_seg_res: dict[str, Any] = {}
+            parent_recompute = (
+                plan.get("_price_revision_invalidation_recompute")
+                if isinstance(plan, dict)
+                else None
+            )
+            merged_recompute: dict[str, set[str]] = {}
+            if isinstance(parent_recompute, Mapping):
+                for tbl_k, d_vals in parent_recompute.items():
+                    if d_vals:
+                        merged_recompute.setdefault(str(tbl_k), set()).update(
+                            str(d) for d in d_vals if d
+                        )
+            merged_hist_days: set[date] = set()
+            if isinstance(plan, dict):
+                for hd in (
+                    plan.get("_cumulative_invalidation_deleted_hist_sessions") or ()
+                ):
+                    if type(hd) is date:
+                        merged_hist_days.add(hd)
+
+            def _sync_sub_invalidation_to_parent(sub_p: Mapping[str, Any]) -> None:
+                sub_rec = sub_p.get("_price_revision_invalidation_recompute")
+                if isinstance(sub_rec, Mapping):
+                    for tbl_k, d_vals in sub_rec.items():
+                        if d_vals:
+                            merged_recompute.setdefault(str(tbl_k), set()).update(
+                                str(d) for d in d_vals if d
+                            )
+                for hd in (
+                    sub_p.get("_cumulative_invalidation_deleted_hist_sessions") or ()
+                ):
+                    if type(hd) is date:
+                        merged_hist_days.add(hd)
+                if isinstance(plan, dict):
+                    if merged_recompute:
+                        plan["_price_revision_invalidation_recompute"] = {
+                            k: set(v) for k, v in merged_recompute.items() if v
+                        }
+                    if merged_hist_days:
+                        plan["_cumulative_invalidation_deleted_hist_sessions"] = set(
+                            merged_hist_days
+                        )
+
             for seg in session_segments:
                 seg_set = set(seg)
                 sub_plan = dict(plan)
@@ -14899,14 +14942,21 @@ def _execute_baostock_source_stage(
                 ]
                 sub_plan["_baostock_price_subsegment"] = True
                 sub_plan["_skip_exdiv_rebase_in_subsegment"] = True
-                seg_res = _execute_baostock_source_stage(
-                    config=config,
-                    job_id=job_id,
-                    plan=sub_plan,
-                    official_sessions=official_sessions,
-                    progress_callback=progress_callback,
-                    begin_callback=begin_callback,
+                sub_plan["_price_revision_invalidation_recompute"] = {}
+                sub_plan["_cumulative_invalidation_deleted_hist_sessions"] = set(
+                    merged_hist_days
                 )
+                try:
+                    seg_res = _execute_baostock_source_stage(
+                        config=config,
+                        job_id=job_id,
+                        plan=sub_plan,
+                        official_sessions=official_sessions,
+                        progress_callback=progress_callback,
+                        begin_callback=begin_callback,
+                    )
+                finally:
+                    _sync_sub_invalidation_to_parent(sub_plan)
                 if not isinstance(seg_res, Mapping) or seg_res.get("status") not in {
                     "COMPLETED",
                     "ALREADY_COMPLETE",
@@ -14924,9 +14974,7 @@ def _execute_baostock_source_stage(
             final_px_check = _check_baostock_prices_window_complete(
                 config, sessions=sessions, cutoff=cutoff
             )
-            resolved_target_capture = final_px_check.get(
-                "target_capture_id"
-            ) or last_seg_res.get("source_capture_id")
+            resolved_target_capture = final_px_check.get("target_capture_id")
             from stock_a.application.data_jobs_exdiv import (
                 run_ex_dividend_rebase_in_source_stage,
             )
@@ -14950,7 +14998,11 @@ def _execute_baostock_source_stage(
             )
             if isinstance(plan, dict):
                 plan["_paired_source_capture_id"] = resolved_target_capture
-                if last_seg_res.get("capture_uuid"):
+                if (
+                    final_px_check.get("complete")
+                    and last_seg_res.get("capture_uuid")
+                    and resolved_target_capture is not None
+                ):
                     plan["_paired_capture_uuid"] = str(last_seg_res["capture_uuid"])
                 if combined_universe:
                     plan["_source_symbols"] = tuple(sorted(combined_universe))
@@ -14976,10 +15028,36 @@ def _execute_baostock_source_stage(
                     "reason_code": ex_div_failure_code,
                     "reason_detail": ex_div_failure_detail,
                 }
+            if not isinstance(final_px_check, Mapping) or not final_px_check.get(
+                "complete"
+            ):
+                incomplete_reasons = (
+                    list(final_px_check.get("incomplete_reasons") or ())
+                    if isinstance(final_px_check, Mapping)
+                    else ["PRICE_WINDOW_CHECK_MISSING"]
+                )
+                return {
+                    "status": "INCOMPLETE",
+                    "source_capture_id": resolved_target_capture,
+                    "capture_uuid": None,
+                    "universe_count": len(combined_universe)
+                    or int(last_seg_res.get("universe_count") or 0),
+                    "identity_scope": last_seg_res.get("identity_scope"),
+                    "batch_results": combined_batches,
+                    "names_result": last_seg_res.get("names_result"),
+                    "price_window_state": final_px_check,
+                    "ex_dividend_qfq_backfill": ex_div_backfill,
+                    "reason_code": "BAOSTOCK_PRICE_WINDOW_INCOMPLETE",
+                    "reason_detail": (
+                        f"分段采集完成后最终双坐标窗口复核未完整（{incomplete_reasons[:5]}）；不能判为已完成。"
+                    ),
+                }
             return {
                 "status": "COMPLETED",
                 "source_capture_id": resolved_target_capture,
-                "capture_uuid": last_seg_res.get("capture_uuid"),
+                "capture_uuid": last_seg_res.get("capture_uuid")
+                if resolved_target_capture is not None
+                else None,
                 "universe_count": len(combined_universe)
                 or int(last_seg_res.get("universe_count") or 0),
                 "identity_scope": last_seg_res.get("identity_scope"),
@@ -15542,6 +15620,13 @@ def _execute_baostock_source_stage(
                     if isinstance(plan.get("_large_invalidation_fingerprint"), str)
                     else None
                 )
+                prior_hist = (
+                    set(
+                        plan.get("_cumulative_invalidation_deleted_hist_sessions") or ()
+                    )
+                    if isinstance(plan, Mapping)
+                    else set()
+                )
                 try:
                     inv_res = (
                         data_job_pg.invalidate_derived_for_raw_price_changes_in_cursor(
@@ -15553,22 +15638,14 @@ def _execute_baostock_source_stage(
                             current_job_id=job_id,
                             max_unconfirmed_invalidation_days=guard_days,
                             confirmed_invalidation_fingerprint=confirmed_fp,
+                            prior_deleted_sessions=prior_hist or None,
                             limit_qfq_changed_keys=limit_qfq_keys or None,
                             limit_raw_changed_keys=limit_raw_keys or None,
                             limit_activity_changed_keys=limit_act_keys or None,
                         )
                     )
-                    if isinstance(inv_res, Mapping) and isinstance(plan, dict):
-                        rec_tbls = inv_res.get("recompute_sessions_by_table")
-                        if isinstance(rec_tbls, Mapping):
-                            acc_rec = plan.setdefault(
-                                "_price_revision_invalidation_recompute", {}
-                            )
-                            for tbl_k, d_vals in rec_tbls.items():
-                                if d_vals:
-                                    acc_rec.setdefault(str(tbl_k), set()).update(
-                                        str(d) for d in d_vals if d
-                                    )
+                    if isinstance(inv_res, Mapping):
+                        pending_tx_inv["res"] = inv_res
                     return inv_res
                 except LargeInvalidationConfirmationRequiredError as guard_err:
                     raise DataJobError(
@@ -15590,6 +15667,13 @@ def _execute_baostock_source_stage(
                     plan.get("_large_invalidation_fingerprint")
                     if isinstance(plan.get("_large_invalidation_fingerprint"), str)
                     else None
+                )
+                prior_hist = (
+                    set(
+                        plan.get("_cumulative_invalidation_deleted_hist_sessions") or ()
+                    )
+                    if isinstance(plan, Mapping)
+                    else set()
                 )
                 try:
                     limit_rep = invalidate_limit_price_revisions(
@@ -15616,20 +15700,12 @@ def _execute_baostock_source_stage(
                         ),
                         max_unconfirmed_invalidation_days=guard_days,
                         confirmed_invalidation_fingerprint=confirmed_fp,
+                        prior_deleted_sessions=prior_hist or None,
                         reason_message="股票日线价格或活跃度发生业务变化，涨停专题派生结果已失效。",
                         require_source_anchor=True,
                     )
-                    if isinstance(inv_res, Mapping) and isinstance(plan, dict):
-                        rec_tbls = inv_res.get("recompute_sessions_by_table")
-                        if isinstance(rec_tbls, Mapping):
-                            acc_rec = plan.setdefault(
-                                "_price_revision_invalidation_recompute", {}
-                            )
-                            for tbl_k, d_vals in rec_tbls.items():
-                                if d_vals:
-                                    acc_rec.setdefault(str(tbl_k), set()).update(
-                                        str(d) for d in d_vals if d
-                                    )
+                    if isinstance(inv_res, Mapping):
+                        pending_tx_inv["res"] = inv_res
                     return inv_res
                 except LargeInvalidationConfirmationRequiredError as guard_err:
                     raise DataJobError(
@@ -15638,6 +15714,7 @@ def _execute_baostock_source_stage(
                         status=409,
                     ) from guard_err
 
+        pending_tx_inv: dict[str, Any] = {}
         persisted = baostock_price_facts.persist_baostock_price_batch(
             dict(config),
             source_capture_id=source_capture_id,
@@ -15650,6 +15727,33 @@ def _execute_baostock_source_stage(
             on_persisted_in_tx=_invalidate_in_tx,
             allow_revision=explicit_recompute,
         )
+        # 仅在 PG 事务真正提交成功后才累加实际失效日期，防止回滚批次污染计划
+        committed_inv = pending_tx_inv.get("res")
+        if isinstance(committed_inv, Mapping) and isinstance(plan, dict):
+            rec_tbls = committed_inv.get("recompute_sessions_by_table")
+            if isinstance(rec_tbls, Mapping):
+                acc_rec = plan.setdefault("_price_revision_invalidation_recompute", {})
+                for tbl_k, d_vals in rec_tbls.items():
+                    if d_vals:
+                        acc_rec.setdefault(str(tbl_k), set()).update(
+                            str(d) for d in d_vals if d
+                        )
+            inv_sessions = committed_inv.get("invalidated_sessions") or ()
+            if inv_sessions:
+                acc_hist = plan.setdefault(
+                    "_cumulative_invalidation_deleted_hist_sessions", set()
+                )
+                for s_item in inv_sessions:
+                    try:
+                        d_item = (
+                            s_item
+                            if type(s_item) is date
+                            else date.fromisoformat(str(s_item))
+                        )
+                    except ValueError:
+                        continue
+                    if d_item != cutoff:
+                        acc_hist.add(d_item)
         if count_login_batches:
             login_used += int(
                 outcome.get("login_budget_batches", outcome.get("login_batches", 0))

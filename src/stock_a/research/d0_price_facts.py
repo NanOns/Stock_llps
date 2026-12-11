@@ -259,10 +259,10 @@ _REASONS = {
 }
 
 _D0_LIQ20_THRESHOLD_CNY = Fraction(20_000_000)
-# 实测 BaoStock adjustflag=2 前复权因子存在 1e-6 ~ 4e-5 级尾差，用于复权因子比例校验的舍入容差。
+# 实测 BaoStock adjustflag=2 前复权因子存在 1e-6 ~ 4e-5 级尾差，用于复权因子比例校验的无量纲舍入容差。
 BAOSTOCK_QFQ_ROUNDING_TOLERANCE = Fraction(1, 10000)
-# 前复权价格连续性/除权断口价格比较容差：精确到分（0.01 元）。
-BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE = Fraction(1, 100)
+# 前复权价格连续性/锚点对齐比较容差：0.005 元（半分钱）；RAW3 未复权价格须精确相等（零容差）。
+BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE = Fraction(5, 1000)
 
 
 def _to_fraction(value: Any) -> Fraction | None:
@@ -363,12 +363,12 @@ def qfq_pair_economically_comparable(
 
     前置必须同时满足同证券、时间非倒序、双边合法QFQ观测质量与响应身份；
     除同有效显式坐标或同qfq_source_capture_id外，跨捕获放行须满足：
-    1) 常规无除权日：prev_raw_close == cur_raw_preclose，且 prev_qfq_close 与
-       cur_qfq_preclose 一致（允许 BaoStock 供应方舍入容差 <= 1e-4），且前后日
-       复权因子一致；
-    2) 已完成定向换基除权日：prev_raw_close != cur_raw_preclose，且前日已按最新
-       基准复权（prev_qfq_close != prev_raw_close）并与 cur_qfq_preclose 衔接
-       在舍入容差 <= 1e-4 内。
+    1) 常规无除权日：prev_raw_close == cur_raw_preclose（RAW3 精确相等、零容差），
+       且 prev_qfq_close 与 cur_qfq_preclose 一致（允许 QFQ2 半分钱容差 <= 0.005 元），
+       且前后日复权因子一致（无量纲因子舍入容差 <= 1e-4）；
+    2) 已完成定向换基除权日：prev_raw_close != cur_raw_preclose（RAW3 精确不等），
+       且前日已按最新基准复权（prev_qfq_close != prev_raw_close）并与 cur_qfq_preclose
+       衔接在半分钱容差 <= 0.005 元内。
     不以单个价差替代完整前提校验；任一价格/质量/身份缺失或未换基除权跳口均返回False。
     """
     if not _row_has_valid_qfq_identity(prev_row) or not _row_has_valid_qfq_identity(
@@ -448,10 +448,10 @@ def qfq_pair_economically_comparable(
         or cur_qfq_preclose is None
     ):
         return False
-    # 情况1：无除权除息常规日，前日未复权收盘等于当日未复权昨收（价格比较精确到分 0.01 元），
-    # 且前后日 QFQ 昨收连续（精确到分 0.01 元）、前后日复权因子相等
+    # 情况1：无除权除息常规日，前日未复权收盘精确等于当日未复权昨收（RAW3 零容差），
+    # 且前后日 QFQ 昨收连续（半分钱容差 <= 0.005 元）、前后日复权因子相等
     if (
-        abs(prev_raw_close - cur_raw_preclose) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+        prev_raw_close == cur_raw_preclose
         and abs(prev_qfq_close - cur_qfq_preclose)
         <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
         and (
@@ -462,11 +462,12 @@ def qfq_pair_economically_comparable(
     ):
         return True
     # 情况2：除权除息日已定向用 BaoStock adjustflag=2 刷新新基准历史，
-    # 表现为未复权昨收发生跳变（差值 > 0.01 元），且前日 qfq_close 已对齐至当日 qfq_preclose
-    # （价格比较精确到分 0.01 元），同时前日 qfq_close 与 prev_raw_close 差值 > 0.01 元（已复权而非旧原值）。
+    # 表现为未复权昨收发生精确跳变（prev_raw_close != cur_raw_preclose），且前日 qfq_close
+    # 已对齐至当日 qfq_preclose（半分钱容差 <= 0.005 元），同时前日 qfq_close != prev_raw_close
+    # （已复权而非旧原值）。
     if (
-        abs(prev_raw_close - cur_raw_preclose) > BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
-        and abs(prev_qfq_close - prev_raw_close) > BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+        prev_raw_close != cur_raw_preclose
+        and prev_qfq_close != prev_raw_close
         and abs(prev_qfq_close - cur_qfq_preclose)
         <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
     ):
@@ -592,8 +593,7 @@ def qfq_series_comparable_without_rebase(
             if (
                 prev_raw_close is None
                 or cur_raw_preclose is None
-                or abs(prev_raw_close - cur_raw_preclose)
-                > BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+                or prev_raw_close != cur_raw_preclose
             ):
                 return False
         prev_actual = item

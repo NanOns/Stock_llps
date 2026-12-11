@@ -766,22 +766,22 @@ def persist_sector_source_snapshots(
                     obs_row = cursor.fetchone()
                     if obs_row is not None and isinstance(obs_row[0], datetime):
                         existing_observed_at[snapshot.source_kind] = obs_row[0]
-            # 成对采集（行业 + GN 概念）的同一次观察必须保持双侧 observed_at 一致：
-            # 若仅一侧文件变化、或两侧复用的旧快照 observed_at 不同，则对较旧一侧按统一 observed_at 成对落库。
-            effective_snapshots = list(snapshots)
+            # 成对采集（行业 + GN 概念）的同一次真实观察必须保持双侧 observed_at 一致，且严禁倒签历史时钟：
+            # 仅当本次确实在同一真实观察时点 C 完整取得双侧来源时，若仅一侧新增或两侧命中的旧快照
+            # observed_at 不同（历史未配对），才以本次真实观察时点 C（s.observed_at 原值）成对落库；
+            # 若两侧本身并非同一观察时点（如单侧旧缓存+单侧新观察），绝不强改时钟或伪造配对。
             if (
-                len(effective_snapshots) == 2
-                and effective_snapshots[0].observed_at
-                == effective_snapshots[1].observed_at
+                len(snapshots) == 2
+                and snapshots[0].observed_at == snapshots[1].observed_at
             ):
                 missing_kinds = [
                     s.source_kind
-                    for s in effective_snapshots
+                    for s in snapshots
                     if s.source_kind not in snapshot_ids
                 ]
                 if len(missing_kinds) == 1:
-                    # 仅一侧新增：另一侧若复用了更早观察时点的旧快照，须以本批 observed_at 成对写入
-                    for idx_s, s in enumerate(effective_snapshots):
+                    # 仅一侧新增：另一侧若复用了更早观察时点的旧快照，以本次真实 observed_at 成对写入
+                    for s in snapshots:
                         if (
                             s.source_kind in snapshot_ids
                             and existing_observed_at.get(s.source_kind) != s.observed_at
@@ -789,24 +789,18 @@ def persist_sector_source_snapshots(
                             snapshot_ids.pop(s.source_kind, None)
                 elif len(missing_kinds) == 0:
                     obs_pair = [
-                        existing_observed_at.get(s.source_kind)
-                        for s in effective_snapshots
+                        existing_observed_at.get(s.source_kind) for s in snapshots
                     ]
                     if (
                         obs_pair[0] is not None
                         and obs_pair[1] is not None
                         and obs_pair[0] != obs_pair[1]
                     ):
-                        from dataclasses import replace as _dc_replace
-
-                        target_obs = max(obs_pair[0], obs_pair[1])
-                        for idx_s, s in enumerate(effective_snapshots):
-                            if existing_observed_at.get(s.source_kind) != target_obs:
+                        # 历史两侧时钟不一致（未形成同次配对）：严禁倒签为 max(obs_pair)，
+                        # 而是按本次真实观察时点 s.observed_at（C）落库合法当前配对。
+                        for s in snapshots:
+                            if existing_observed_at.get(s.source_kind) != s.observed_at:
                                 snapshot_ids.pop(s.source_kind, None)
-                                effective_snapshots[idx_s] = _dc_replace(
-                                    s, observed_at=target_obs
-                                )
-            snapshots = tuple(effective_snapshots)
             to_insert = [
                 item for item in snapshots if item.source_kind not in snapshot_ids
             ]

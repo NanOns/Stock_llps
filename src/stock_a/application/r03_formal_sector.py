@@ -574,12 +574,11 @@ def _load_endpoint_observations(
                                 and Fraction(str(h_rc)) > 0
                                 else None
                             )
-                            # 停牌期间无新除权：昨收与停牌前最后实际收盘在分精度内一致
+                            # 停牌期间无新除权：RAW3 精确相等，QFQ2 昨收连续在半分钱容差内
                             if (
                                 cur_raw_pre is not None
                                 and h_rc_f is not None
-                                and abs(cur_raw_pre - h_rc_f)
-                                <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+                                and cur_raw_pre == h_rc_f
                                 and abs(h_qc_f - cur_qfq_pre)
                                 <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
                             ):
@@ -587,10 +586,8 @@ def _load_endpoint_observations(
                             elif (
                                 cur_raw_pre is not None
                                 and h_rc_f is not None
-                                and abs(cur_raw_pre - h_rc_f)
-                                > BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
-                                and abs(h_qc_f - h_rc_f)
-                                > BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+                                and cur_raw_pre != h_rc_f
+                                and h_qc_f != h_rc_f
                                 and abs(h_qc_f - cur_qfq_pre)
                                 <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
                             ):
@@ -2212,17 +2209,7 @@ def _resolve_rotation_basket_coordinate_alignment(
             continue
         frozen_b = basket.b_prices[eid]
         frozen_p = basket.p_prices[eid]
-        matches_frozen = (
-            abs(pg_b - frozen_b) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
-            and abs(pg_p - frozen_p) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
-        )
-        if matches_frozen and qfq_series_comparable_without_rebase(
-            sym_rows,
-            t0_minus_1_day,
-            target_session,
-            official_sessions=window_sessions,
-        ):
-            continue
+        # 优先识别已证供应方除权换基，防止旧/新价格差 <= 0.005 元时误沿用旧冻结价
         is_supplier_rebased = (
             rec_b.get("parser_contract") == "BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1"
             and bool(rec_b.get("unit_contract_version"))
@@ -2239,6 +2226,17 @@ def _resolve_rotation_basket_coordinate_alignment(
             eval_b_prices[eid] = pg_b
             eval_p_prices[eid] = pg_p
             any_rebased = True
+            continue
+        matches_frozen = (
+            abs(pg_b - frozen_b) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+            and abs(pg_p - frozen_p) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+        )
+        if matches_frozen and qfq_series_comparable_without_rebase(
+            sym_rows,
+            t0_minus_1_day,
+            target_session,
+            official_sessions=window_sessions,
+        ):
             continue
         incomparable_members.add(eid)
 

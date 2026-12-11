@@ -74,6 +74,27 @@ export async function readCurrentResearchStatus(signal) {
 }
 
 export function currentResearchStatusBlock(auto) {
+  const budget = auto?.daily_research_budget;
+  const limits = budget?.budget_limits;
+  const used = budget?.budget_used;
+  const budgetRows =
+    budget && limits && used
+      ? [
+          [
+            "单日深研硬上限",
+            `市场 ${used.market_overview ?? 0}/${limits.market_overview_max} · 主线 ${used.themes ?? 0}/${limits.themes_max}（每线≤${limits.stocks_per_theme_max}股） · 深研股 ${used.total_deep_research_stocks ?? 0}/${limits.total_deep_research_stocks_max}（独立≤${limits.independent_catalyst_stocks_max} · 历史复核≤${limits.historical_reviews ?? 0}/${limits.historical_review_max}）`,
+          ],
+          [
+            "全量确证 / 选中深研 / 未入选",
+            `${budget.confirmed_total_count ?? auto.confirmed_t0_total ?? 0} / ${budget.selected_t0_target ?? budget.selected_stock_count ?? 0} / ${budget.not_selected_count ?? auto.not_selected_t0_count ?? 0}${budget.budget_exhausted ? "（当日额度已用尽）" : ""}`,
+          ],
+          [
+            "预算说明",
+            budget.budget_policy_note ||
+              "预算限额内择重点深研，未入选或预算耗尽不等于数据缺失，全量涨停与量化期限仍完整保留。",
+          ],
+        ]
+      : [];
   const rows = auto
     ? [
         ["研究自然日", auto.research_date],
@@ -84,6 +105,7 @@ export function currentResearchStatusBlock(auto) {
           "四域市场覆盖（截至检索时钟）",
           statusLabel(auto.market_coverage_status),
         ],
+        ...budgetRows,
         [
           "当前候选",
           [

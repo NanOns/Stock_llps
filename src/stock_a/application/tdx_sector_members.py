@@ -133,7 +133,11 @@ def refresh_remote_tdx_sector_members(
     ]
 
     persist_candidates = list(insert_candidates)
-    if not blocked and len(snapshots) == 2:
+    if (
+        not blocked
+        and len(snapshots) == 2
+        and snapshots[0].observed_at == snapshots[1].observed_at
+    ):
         if len(insert_candidates) == 1:
             if any(
                 decisions[s.source_kind]["decision"] == "REUSE_IDENTICAL_VERSION"

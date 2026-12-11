@@ -1371,6 +1371,51 @@ def _auto_t0_counts(
     }
 
 
+def _read_today_admitted_deep_research(
+    cursor: Any,
+    *,
+    research_date: date,
+) -> dict[str, Any]:
+    """读取北京时间单研究自然日已占用的主题与个股深研集合（用于跨页/重启不破硬上限）。"""
+    from stock_a.research.auto_research_budget import stock_dedup_key
+
+    cursor.execute(
+        """
+        SELECT DISTINCT theme_id
+        FROM stock.catalyst_theme_day
+        WHERE research_date = %s
+        """,
+        (research_date,),
+    )
+    theme_ids = {int(row[0]) for row in cursor.fetchall() if row[0] is not None}
+
+    cursor.execute(
+        """
+        SELECT source_symbol, listing_start
+        FROM stock.catalyst_stock_day
+        WHERE research_date = %s
+        UNION
+        SELECT e.source_symbol, e.listing_start
+        FROM stock.limit_catalyst_assessment a
+        JOIN stock.limit_research_event e ON e.limit_event_id = a.limit_event_id
+        WHERE a.research_date = %s
+        """,
+        (research_date, research_date),
+    )
+    stock_keys = {
+        stock_dedup_key(row[0], row[1])
+        for row in cursor.fetchall()
+        if row[0] is not None
+    }
+    return {
+        "theme_ids": theme_ids,
+        "theme_keys": [str(tid) for tid in sorted(theme_ids)],
+        "stock_keys": sorted(stock_keys),
+        "stock_key_set": stock_keys,
+        "market_overview_count": 1 if (theme_ids or stock_keys) else 0,
+    }
+
+
 def read_auto_status(config: Mapping[str, Any], *, cutoff: date) -> dict[str, Any]:
     """返回实际已接收时钟、分域覆盖与当前待核样本数量。"""
     clock = datetime.now(timezone.utc)
@@ -1441,6 +1486,28 @@ def read_auto_status(config: Mapping[str, Any], *, cutoff: date) -> dict[str, An
             after_change_symbol=None,
             limit=1,
         )
+        from stock_a.research.auto_research_budget import (
+            load_auto_research_budget,
+            select_daily_research_admission,
+        )
+
+        daily_budget_cfg = load_auto_research_budget(config)
+        today_admitted = _read_today_admitted_deep_research(cursor, research_date=day)
+        # 轻量汇总当日预算占用与上限状态（不触发全池深研）
+        budget_summary = select_daily_research_admission(
+            research_date=day,
+            budget=daily_budget_cfg,
+            already_admitted_today=today_admitted,
+        )
+        confirmed_t0_total = int(t0["new_t0_pending"] or 0) + int(
+            t0["new_t0_reviewed"] or 0
+        )
+        selected_stock_cap = daily_budget_cfg.total_deep_research_stocks_max
+        selected_t0_target = min(confirmed_t0_total, selected_stock_cap)
+        not_selected_t0_count = max(0, confirmed_t0_total - selected_t0_target)
+        budget_summary["confirmed_total_count"] = confirmed_t0_total
+        budget_summary["selected_t0_target"] = selected_t0_target
+        budget_summary["not_selected_count"] = not_selected_t0_count
     return {
         "stage_code": "CATALYST_RESEARCH",
         "status": "PARTIAL"
@@ -1485,6 +1552,9 @@ def read_auto_status(config: Mapping[str, Any], *, cutoff: date) -> dict[str, An
         "has_theme_research_candidates": bool(themes),
         "has_financial_review_candidates": bool(finance),
         "has_market_change_candidates": bool(changes),
+        "daily_research_budget": budget_summary,
+        "confirmed_t0_total": confirmed_t0_total,
+        "not_selected_t0_count": not_selected_t0_count,
         **t0,
     }
 
@@ -1928,8 +1998,8 @@ def read_auto_context(
         )
         cursor.execute(
             f"""
-            SELECT e.limit_event_id, e.source_symbol, e.t0_session, e.board_at_t0,
-                   e.raw_limit_price, e.t0_evidence_quality
+            SELECT e.limit_event_id, e.source_symbol, e.listing_start, e.t0_session,
+                   e.board_at_t0, e.raw_limit_price, e.t0_evidence_quality
             FROM stock.limit_research_event e
             JOIN stock.limit_research_coverage_day c ON c.trade_date = e.t0_session AND NOT c.needs_refresh
             WHERE e.currently_confirmed AND e.limit_event_id <= %s
@@ -1957,7 +2027,41 @@ def read_auto_context(
             ),
         )
         columns = [column.name for column in cursor.description]
-        rows = [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
+        raw_rows = [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
+        from stock_a.research.auto_research_budget import (
+            load_auto_research_budget,
+            select_daily_research_admission,
+            stock_dedup_key,
+        )
+
+        daily_budget_cfg = load_auto_research_budget(config)
+        today_admitted = _read_today_admitted_deep_research(
+            cursor, research_date=research_day
+        )
+        today_stock_set = set(today_admitted["stock_key_set"])
+        remaining_stock_slots = max(
+            0, daily_budget_cfg.total_deep_research_stocks_max - len(today_stock_set)
+        )
+        # 在当日硬上限内过滤本页准入样本：已入选对象允许继续，新对象严格不超过剩余总额；
+        # 绝不允许通过翻页或切换游标扩大当日深研股票准入总量。
+        admitted_rows: list[dict[str, Any]] = []
+        page_new_stocks: set[tuple[str, str]] = set()
+        for row in raw_rows:
+            sk = stock_dedup_key(row.get("source_symbol"), row.get("listing_start"))
+            if sk in today_stock_set or sk in page_new_stocks:
+                admitted_rows.append(row)
+            elif len(page_new_stocks) < remaining_stock_slots:
+                page_new_stocks.add(sk)
+                admitted_rows.append(row)
+            if len(admitted_rows) > limit:
+                break
+        rows = admitted_rows
+        budget_summary = select_daily_research_admission(
+            research_date=research_day,
+            budget=daily_budget_cfg,
+            limit_up_samples=raw_rows[:limit],
+            already_admitted_today=today_admitted,
+        )
         change_session = change_session or min(
             research_cutoff, clock.astimezone(_CHINA_TIME).date()
         )
@@ -1976,7 +2080,7 @@ def read_auto_context(
                 (clock,),
             )
             (upper_theme_id,) = cursor.fetchone()
-        check_nodes = _auto_theme_candidates(
+        raw_check_nodes = _auto_theme_candidates(
             cursor,
             clock=clock,
             market_session=market_session,
@@ -1984,6 +2088,21 @@ def read_auto_context(
             after_theme_id=after_theme_id,
             limit=limit + 1,
         )
+        today_theme_set = set(today_admitted["theme_ids"])
+        remaining_theme_slots = max(
+            0, daily_budget_cfg.themes_max - len(today_theme_set)
+        )
+        check_nodes: list[dict[str, Any]] = []
+        page_new_themes: set[int] = set()
+        for node in raw_check_nodes:
+            tid = int(node["theme_id"])
+            if tid in today_theme_set or tid in page_new_themes:
+                check_nodes.append(node)
+            elif len(page_new_themes) < remaining_theme_slots:
+                page_new_themes.add(tid)
+                check_nodes.append(node)
+            if len(check_nodes) > limit:
+                break
         cursor.execute(
             """
             SELECT wanted.theme_id, related.catalyst_event_id, related.role, related.title,
@@ -2046,6 +2165,8 @@ def read_auto_context(
         else None,
         "upper_limit_event_id": upper_id,
         "t0_scope": t0_scope,
+        "daily_research_budget": budget_summary,
+        "selected_limit_event_ids": [int(r["limit_event_id"]) for r in rows[:limit]],
         **t0,
         "items": rows[:limit],
         "next_cursor": next_cursor,
@@ -3870,7 +3991,21 @@ def submit_research_facts(
         raise ValueError("同批 client_ref 必须唯一")
     # INSERT 的数据库事务时钟必须晚于应用接收时钟。
     received = datetime.now(timezone.utc)
+    submission_research_day = received.astimezone(_CHINA_TIME).date()
+    from stock_a.research.auto_research_budget import (
+        check_stock_submission_budget,
+        check_theme_submission_budget,
+        load_auto_research_budget,
+        stock_dedup_key,
+    )
+
+    daily_budget_cfg = load_auto_research_budget(config)
     with _transaction(config, write=True) as (_, cursor, _):
+        today_admitted = _read_today_admitted_deep_research(
+            cursor, research_date=submission_research_day
+        )
+        today_theme_ids: set[int] = set(today_admitted["theme_ids"])
+        today_stock_keys: set[tuple[str, str]] = set(today_admitted["stock_key_set"])
         market_session = _market_anchor(cursor, cutoff=cutoff, clock=received)
         accepted = []
         rejected: list[dict[str, Any]] = []
@@ -4058,14 +4193,21 @@ def submit_research_facts(
             def save_theme():
                 validate_dependencies(item)
                 theme_id = _resolve_theme(cursor, item, received)
-                return theme_id, _save_theme(
+                check_theme_submission_budget(
+                    theme_id=theme_id,
+                    existing_today_theme_ids=today_theme_ids,
+                    budget=daily_budget_cfg,
+                )
+                saved_theme = _save_theme(
                     cursor, item, theme_id, received, events_by_ref, market_session
                 )
+                return theme_id, saved_theme
 
             saved = save_object(
                 "themes", {"index": index}, save_theme, identity=lambda row: row[0]
             )
             if saved is not None:
+                today_theme_ids.add(int(saved[0]))
                 theme_ids.append(saved[0])
                 theme_rows.append(saved[1])
 
@@ -4101,13 +4243,20 @@ def submit_research_facts(
 
             def save_review():
                 validate_dependencies(item)
-                return _save_stock_review(
+                res = _save_stock_review(
                     cursor,
                     item,
                     received=received,
                     market_session=market_session,
                     rejected_relations=rejected_relations,
                 )
+                sk = stock_dedup_key(res["source_symbol"], res["listing_start"])
+                check_stock_submission_budget(
+                    stock_key=sk,
+                    existing_today_stock_keys=today_stock_keys,
+                    budget=daily_budget_cfg,
+                )
+                return res
 
             saved = save_object(
                 "stock_reviews",
@@ -4116,6 +4265,9 @@ def submit_research_facts(
                 identity=lambda row: (row["source_symbol"], row["listing_start"]),
             )
             if saved is not None:
+                today_stock_keys.add(
+                    stock_dedup_key(saved["source_symbol"], saved["listing_start"])
+                )
                 stock_review_rows.append(saved)
         stock_review_keys = [
             (row["source_symbol"], row["listing_start"]) for row in stock_review_rows
@@ -4126,7 +4278,7 @@ def submit_research_facts(
 
             def save_assessment():
                 validate_dependencies(item)
-                return _save_limit_assessment(
+                res = _save_limit_assessment(
                     cursor,
                     item,
                     received,
@@ -4134,15 +4286,35 @@ def submit_research_facts(
                     market_session,
                     rejected_relations=rejected_relations,
                 )
+                cursor.execute(
+                    """
+                    SELECT source_symbol, listing_start
+                    FROM stock.limit_research_event
+                    WHERE limit_event_id = %s
+                    """,
+                    (res[0],),
+                )
+                ev_row = cursor.fetchone()
+                if ev_row is not None:
+                    sk = stock_dedup_key(ev_row[0], ev_row[1])
+                    check_stock_submission_budget(
+                        stock_key=sk,
+                        existing_today_stock_keys=today_stock_keys,
+                        budget=daily_budget_cfg,
+                    )
+                return res, ev_row
 
             saved = save_object(
                 "assessments",
                 {"index": index},
                 save_assessment,
-                identity=lambda row: row[0],
+                identity=lambda row: row[0][0],
             )
             if saved is not None:
-                assessment_rows.append(saved)
+                res_tuple, ev_row = saved
+                if ev_row is not None:
+                    today_stock_keys.add(stock_dedup_key(ev_row[0], ev_row[1]))
+                assessment_rows.append(res_tuple)
         assessment_ids = [limit_id for limit_id, _, _ in assessment_rows]
     expected_assessment_links = set().union(*(links for _, links, _ in assessment_rows))
     expected_theme_links = set().union(*(links for _, links, _ in theme_rows))

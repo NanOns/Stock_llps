@@ -92,14 +92,14 @@ def detect_ex_dividend_events_in_cursor(
             LIMIT 1
         ) prev
         WHERE (
-            abs(t.qfq_preclose - prev.prev_qfq_close) > 0.01
+            abs(t.qfq_preclose - prev.prev_qfq_close) > 0.005
             OR (
-                abs(t.raw_preclose - prev.prev_raw_close) > 0.01
+                t.raw_preclose <> prev.prev_raw_close
                 AND t.qfq_source_capture_id IS DISTINCT FROM prev.prev_qfq_source_capture_id
-                AND abs(prev.prev_qfq_close - prev.prev_raw_close) <= 0.01
+                AND prev.prev_qfq_close = prev.prev_raw_close
             )
             OR (
-                abs(t.raw_preclose - prev.prev_raw_close) <= 0.01
+                t.raw_preclose = prev.prev_raw_close
                 AND t.qfq_source_capture_id IS DISTINCT FROM prev.prev_qfq_source_capture_id
                 AND abs(
                     (prev.prev_qfq_close / prev.prev_raw_close)

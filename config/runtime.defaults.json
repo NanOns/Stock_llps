@@ -177,6 +177,15 @@
     "original_source_locator_is_runtime_dependency": false,
     "default_daily_source_archive_enabled": false
   },
+  "research_auto_budget": {
+    "market_overview_max": 1,
+    "themes_max": 8,
+    "stocks_per_theme_max": 3,
+    "independent_catalyst_stocks_max": 6,
+    "total_deep_research_stocks_max": 30,
+    "historical_review_max": 5,
+    "note": "单研究自然日（北京时间）默认AI深研运行预算硬上限，可按需调整；不构成选股条件或算法公式"
+  },
   "application_identity": {
     "application_id": "STOCK_A",
     "migration_lineage": "STOCK_A_INITIAL_R1",

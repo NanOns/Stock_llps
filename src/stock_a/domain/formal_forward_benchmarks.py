@@ -349,6 +349,35 @@ INCOMPLETE_FORWARD_OUTPUT_REASONS: frozenset[str] = frozenset(
     }
 )
 
+PERMANENT_UNKNOWN_REASONS_BY_BENCHMARK_KIND: dict[str, frozenset[str]] = {
+    "SUPPORT_CONCEPT": frozenset(
+        {
+            "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT",
+            "COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED",
+            "SUPPORT_CONCEPT_T0_MEMBER_IDENTITY_UNKNOWN",
+            "SUPPORT_CONCEPT_BOARD_ABSENT_FROM_T0_SNAPSHOT",
+            "SUPPORT_CONCEPT_T0_BOARD_HAS_NO_MEMBERS",
+        }
+    ),
+    "PRIMARY_INDUSTRY": frozenset(
+        {
+            "COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED",
+            "PRIMARY_INDUSTRY_T0_MEMBER_IDENTITY_UNKNOWN",
+            "PRIMARY_INDUSTRY_BOARD_ABSENT_FROM_T0_SNAPSHOT",
+            "PRIMARY_INDUSTRY_T0_BOARD_HAS_NO_MEMBERS",
+        }
+    ),
+    "SELF_BASKET": frozenset(
+        {
+            "COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED",
+            "SELF_BASKET_T0_MEMBER_IDENTITY_UNKNOWN",
+            "SELF_BASKET_BOARD_ABSENT_FROM_T0_SNAPSHOT",
+            "SELF_BASKET_T0_BOARD_HAS_NO_MEMBERS",
+        }
+    ),
+    "MARKET": frozenset({"COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE"}),
+}
+
 _PERMANENT_UNKNOWN_REASONS_ALL: frozenset[str] = frozenset(
     {
         "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT",
@@ -361,6 +390,11 @@ _PERMANENT_UNKNOWN_REASONS_ALL: frozenset[str] = frozenset(
         "COMPLETE_UNKNOWN_RELATIVE_RETURN_TARGET_UNAVAILABLE",
         "COMPLETE_UNKNOWN_TARGET_ENDPOINT_EXCESS_NOT_COMPUTED",
         "COMPLETE_UNKNOWN_DELISTING_TERMINAL_VALUE_MISSING",
+        *(
+            reason
+            for kind_reasons in PERMANENT_UNKNOWN_REASONS_BY_BENCHMARK_KIND.values()
+            for reason in kind_reasons
+        ),
     }
 )
 
@@ -370,19 +404,14 @@ def is_permanent_unknown_forward_reasons(
     *,
     benchmark_kind: str | None = None,
 ) -> bool:
-    """仅将已证永久不可知或合法不适用视作完成态，绝不按泛化前缀锁死暂缺前置。"""
+    """仅将已证永久不可知或合法不适用视作完成态，绝不锁死暂缺前置或已失效重算行。"""
     reason_set = {str(reason) for reason in (reasons or ())}
-    if not reason_set:
+    if not reason_set or "BENCHMARK_INPUT_RESTATED" in reason_set:
         return False
-    if benchmark_kind == "SUPPORT_CONCEPT":
-        return (
-            "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT" in reason_set
-            or "COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED" in reason_set
+    if benchmark_kind in PERMANENT_UNKNOWN_REASONS_BY_BENCHMARK_KIND:
+        return bool(
+            reason_set & PERMANENT_UNKNOWN_REASONS_BY_BENCHMARK_KIND[benchmark_kind]
         )
-    if benchmark_kind == "MARKET":
-        return "COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE" in reason_set
-    if benchmark_kind in {"PRIMARY_INDUSTRY", "SELF_BASKET"}:
-        return "COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED" in reason_set
     return bool(reason_set & _PERMANENT_UNKNOWN_REASONS_ALL)
 
 

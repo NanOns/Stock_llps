@@ -11784,6 +11784,7 @@ def _read_formal_maturation_work_scope_incremental_locked(
         #    仅扫描候选闭合 T0；对无法在聚合中证明的 honest-unknown 特殊 T0 局部回退严格复核。
         from stock_a.domain.formal_forward_benchmarks import (
             INCOMPLETE_FORWARD_OUTPUT_REASONS,
+            PERMANENT_UNKNOWN_REASONS_BY_BENCHMARK_KIND,
             _PERMANENT_UNKNOWN_REASONS_ALL,
             frozen_benchmark_members_have_complete_p0,
             is_forward_output_complete,
@@ -11794,6 +11795,18 @@ def _read_formal_maturation_work_scope_incremental_locked(
 
         incomplete_reasons_list = sorted(INCOMPLETE_FORWARD_OUTPUT_REASONS)
         perm_unknown_all_list = sorted(_PERMANENT_UNKNOWN_REASONS_ALL)
+        perm_unknown_support_list = sorted(
+            PERMANENT_UNKNOWN_REASONS_BY_BENCHMARK_KIND["SUPPORT_CONCEPT"]
+        )
+        perm_unknown_primary_list = sorted(
+            PERMANENT_UNKNOWN_REASONS_BY_BENCHMARK_KIND["PRIMARY_INDUSTRY"]
+        )
+        perm_unknown_self_list = sorted(
+            PERMANENT_UNKNOWN_REASONS_BY_BENCHMARK_KIND["SELF_BASKET"]
+        )
+        perm_unknown_market_list = sorted(
+            PERMANENT_UNKNOWN_REASONS_BY_BENCHMARK_KIND["MARKET"]
+        )
         horizons_list = list(horizons)
 
         bm_member_cnt: dict[date, int] = {}
@@ -12079,6 +12092,7 @@ def _read_formal_maturation_work_scope_incremental_locked(
                                         )
                                         OR (
                                             o.outcome_quality = 'UNKNOWN'
+                                            AND NOT ('BENCHMARK_INPUT_RESTATED' = ANY(COALESCE(o.reason_codes, ARRAY[]::text[])))
                                             AND COALESCE(o.reason_codes, ARRAY[]::text[]) && %s::text[]
                                         )
                                     )
@@ -12098,6 +12112,7 @@ def _read_formal_maturation_work_scope_incremental_locked(
                                             )
                                             OR (
                                                 o.outcome_quality = 'UNKNOWN'
+                                                AND NOT ('BENCHMARK_INPUT_RESTATED' = ANY(COALESCE(o.reason_codes, ARRAY[]::text[])))
                                                 AND COALESCE(o.reason_codes, ARRAY[]::text[]) && %s::text[]
                                             )
                                         )
@@ -12187,16 +12202,16 @@ def _read_formal_maturation_work_scope_incremental_locked(
                                         )
                                         OR (
                                             b.outcome_quality = 'UNKNOWN'
+                                            AND NOT ('BENCHMARK_INPUT_RESTATED' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
                                             AND (
                                                 (b.benchmark_kind = 'SUPPORT_CONCEPT'
-                                                 AND COALESCE(b.reason_codes, ARRAY[]::text[]) && ARRAY[
-                                                     'T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT',
-                                                     'COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED'
-                                                 ]::text[])
-                                                OR (b.benchmark_kind IN ('PRIMARY_INDUSTRY', 'SELF_BASKET')
-                                                 AND 'COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
+                                                 AND COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
+                                                OR (b.benchmark_kind = 'PRIMARY_INDUSTRY'
+                                                 AND COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
+                                                OR (b.benchmark_kind = 'SELF_BASKET'
+                                                 AND COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
                                                 OR (b.benchmark_kind = 'MARKET'
-                                                 AND 'COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
+                                                 AND COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
                                                 OR (b.benchmark_kind NOT IN ('SUPPORT_CONCEPT', 'MARKET', 'PRIMARY_INDUSTRY', 'SELF_BASKET')
                                                  AND COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
                                             )
@@ -12237,16 +12252,16 @@ def _read_formal_maturation_work_scope_incremental_locked(
                                             )
                                             OR (
                                                 b.outcome_quality = 'UNKNOWN'
+                                                AND NOT ('BENCHMARK_INPUT_RESTATED' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
                                                 AND (
                                                     (b.benchmark_kind = 'SUPPORT_CONCEPT'
-                                                     AND COALESCE(b.reason_codes, ARRAY[]::text[]) && ARRAY[
-                                                         'T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT',
-                                                         'COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED'
-                                                     ]::text[])
-                                                    OR (b.benchmark_kind IN ('PRIMARY_INDUSTRY', 'SELF_BASKET')
-                                                     AND 'COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
+                                                     AND COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
+                                                    OR (b.benchmark_kind = 'PRIMARY_INDUSTRY'
+                                                     AND COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
+                                                    OR (b.benchmark_kind = 'SELF_BASKET'
+                                                     AND COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
                                                     OR (b.benchmark_kind = 'MARKET'
-                                                     AND 'COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
+                                                     AND COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
                                                     OR (b.benchmark_kind NOT IN ('SUPPORT_CONCEPT', 'MARKET', 'PRIMARY_INDUSTRY', 'SELF_BASKET')
                                                      AND COALESCE(b.reason_codes, ARRAY[]::text[]) && %s::text[])
                                                 )
@@ -12271,9 +12286,17 @@ def _read_formal_maturation_work_scope_incremental_locked(
                     ep_due_arr,
                     horizons_list,
                     incomplete_reasons_list,
+                    perm_unknown_support_list,
+                    perm_unknown_primary_list,
+                    perm_unknown_self_list,
+                    perm_unknown_market_list,
                     perm_unknown_all_list,
                     cutoff,
                     incomplete_reasons_list,
+                    perm_unknown_support_list,
+                    perm_unknown_primary_list,
+                    perm_unknown_self_list,
+                    perm_unknown_market_list,
                     perm_unknown_all_list,
                     mature_kinds_list,
                     bm_candidate_days,
@@ -12434,6 +12457,7 @@ def _read_formal_maturation_work_scope_incremental_locked(
                                     )
                                     OR (
                                         o.outcome_quality = 'UNKNOWN'
+                                        AND NOT ('BENCHMARK_INPUT_RESTATED' = ANY(COALESCE(o.reason_codes, ARRAY[]::text[])))
                                         AND COALESCE(o.reason_codes, ARRAY[]::text[]) && %s::text[]
                                     )
                                 )
@@ -12447,6 +12471,7 @@ def _read_formal_maturation_work_scope_incremental_locked(
                                     )
                                     OR (
                                         o.outcome_quality = 'UNKNOWN'
+                                        AND NOT ('BENCHMARK_INPUT_RESTATED' = ANY(COALESCE(o.reason_codes, ARRAY[]::text[])))
                                         AND COALESCE(o.reason_codes, ARRAY[]::text[]) && %s::text[]
                                     )
                                 )
