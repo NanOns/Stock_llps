@@ -146,9 +146,18 @@ def _source_domains_for_progress_row(
         return ("BAOSTOCK_UNIVERSE", "BAOSTOCK_STOCK_BASIC")
     if stage_code == "SOURCE_BAOSTOCK_MARKET_INDICES":
         return ("BAOSTOCK_MARKET_INDICES",)
-    if stage_code == "SOURCE_TDX_SECTORS":
+    if stage_code == "SOURCE_SECTOR_MEMBERS":
         return ("TDX_SECTOR_MEMBERS",)
     return ()
+
+
+_COHORT_STATS_REQUIRED_SCOPES = (
+    "LAUNCH_CONFIRM",
+    "RECOVERY_TURN",
+    "s1",
+    "s2",
+    "seed",
+)
 
 
 def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
@@ -170,6 +179,7 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
        禁止用全历史任意 STALE 行攀扯无关任务。
     """
     from . import completeness_ledger
+    from .formal_cohort import ALL_FORMAL_COHORT_RULES
 
     cursor.execute(
         """SELECT mode, created_at
@@ -250,9 +260,16 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
             table_to_derived_module.setdefault(tbl_name, mod_code)
 
     # 每个 (旧任务, 历史删除日) 的真实恢复需求集合
-    # (req_sources, req_exact_mod_keys, req_dynamic_scope_mods, has_open_non_ledger_unit)
+    # (req_sources, req_exact_mod_keys, req_prefix_mod_keys, req_strict_all_mods, has_open_non_ledger_unit)
     recovery_checks: list[
-        tuple[date, set[str], set[tuple[str, str]], set[str], bool]
+        tuple[
+            date,
+            set[str],
+            set[tuple[str, str]],
+            set[tuple[str, str]],
+            set[str],
+            bool,
+        ]
     ] = []
     all_candidate_days: set[date] = set()
     prior_reliable = True
@@ -346,7 +363,8 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
         }
         day_sources: dict[date, set[str]] = {}
         day_exact_mods: dict[date, set[tuple[str, str]]] = {}
-        day_dynamic_mods: dict[date, set[str]] = {}
+        day_prefix_mods: dict[date, set[tuple[str, str]]] = {}
+        day_strict_all_mods: dict[date, set[str]] = {}
         day_open_non_ledger: set[date] = set()
 
         for st_code, tgt_sess, b_tbl, r_status, _ in job_rows:
@@ -361,7 +379,11 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
                             ("FORMAL_COHORT", rule_id)
                         )
                     else:
-                        day_dynamic_mods.setdefault(tgt_sess, set()).add(
+                        for req_rule in ALL_FORMAL_COHORT_RULES:
+                            day_exact_mods.setdefault(tgt_sess, set()).add(
+                                ("FORMAL_COHORT", req_rule)
+                            )
+                        day_strict_all_mods.setdefault(tgt_sess, set()).add(
                             "FORMAL_COHORT"
                         )
                 continue
@@ -385,8 +407,51 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
             if mod_code is not None:
                 job_level_derived_mods.add(mod_code)
                 if type(tgt_sess) is date:
-                    if mod_code in {"FORMAL_COHORT", "FEP_BASELINE"}:
-                        day_dynamic_mods.setdefault(tgt_sess, set()).add(mod_code)
+                    if mod_code == "MARKET_BREADTH":
+                        if b_tbl == "stock.r03_formal_market_breadth_facts":
+                            day_exact_mods.setdefault(tgt_sess, set()).add(
+                                ("MARKET_BREADTH", "FORMAL_R03")
+                            )
+                        else:
+                            day_exact_mods.setdefault(tgt_sess, set()).add(
+                                ("MARKET_BREADTH", "SOURCE")
+                            )
+                    elif mod_code == "FOCUS_RESEARCH_CONTEXT":
+                        if b_tbl == "stock.source_t0_early_observation_facts":
+                            day_exact_mods.setdefault(tgt_sess, set()).add(
+                                ("FOCUS_RESEARCH_CONTEXT", "EARLY")
+                            )
+                        else:
+                            day_prefix_mods.setdefault(tgt_sess, set()).add(
+                                ("FOCUS_RESEARCH_CONTEXT", "RULE:")
+                            )
+                    elif mod_code == "COHORT_STATS":
+                        for req_rule in _COHORT_STATS_REQUIRED_SCOPES:
+                            day_exact_mods.setdefault(tgt_sess, set()).add(
+                                ("COHORT_STATS", req_rule)
+                            )
+                        day_strict_all_mods.setdefault(tgt_sess, set()).add(
+                            "COHORT_STATS"
+                        )
+                    elif mod_code == "FORWARD_PATH":
+                        day_exact_mods.setdefault(tgt_sess, set()).add(
+                            ("FORWARD_PATH", "DEFAULT")
+                        )
+                        day_strict_all_mods.setdefault(tgt_sess, set()).add(
+                            "FORWARD_PATH"
+                        )
+                    elif mod_code == "FORMAL_COHORT":
+                        for req_rule in ALL_FORMAL_COHORT_RULES:
+                            day_exact_mods.setdefault(tgt_sess, set()).add(
+                                ("FORMAL_COHORT", req_rule)
+                            )
+                        day_strict_all_mods.setdefault(tgt_sess, set()).add(
+                            "FORMAL_COHORT"
+                        )
+                    elif mod_code == "FEP_BASELINE":
+                        day_strict_all_mods.setdefault(tgt_sess, set()).add(
+                            "FEP_BASELINE"
+                        )
                     else:
                         day_exact_mods.setdefault(tgt_sess, set()).add(
                             (mod_code, "DEFAULT")
@@ -398,21 +463,51 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
             if not req_sources and anchor_source_domains:
                 req_sources = set(anchor_source_domains)
             req_exact = set(day_exact_mods.get(d, ()))
-            req_dynamic = set(day_dynamic_mods.get(d, ()))
-            if not req_exact and not req_dynamic and job_level_derived_mods:
+            req_prefix = set(day_prefix_mods.get(d, ()))
+            req_strict_all = set(day_strict_all_mods.get(d, ()))
+            if (
+                not req_exact
+                and not req_prefix
+                and not req_strict_all
+                and job_level_derived_mods
+            ):
                 for mod_code in job_level_derived_mods:
-                    if mod_code == "FORMAL_COHORT":
-                        if job_level_cohort_rules:
-                            for rule_id in job_level_cohort_rules:
-                                req_exact.add(("FORMAL_COHORT", rule_id))
-                        else:
-                            req_dynamic.add("FORMAL_COHORT")
+                    if mod_code == "MARKET_BREADTH":
+                        req_exact.add(("MARKET_BREADTH", "SOURCE"))
+                        req_exact.add(("MARKET_BREADTH", "FORMAL_R03"))
+                    elif mod_code == "FOCUS_RESEARCH_CONTEXT":
+                        req_exact.add(("FOCUS_RESEARCH_CONTEXT", "EARLY"))
+                        req_prefix.add(("FOCUS_RESEARCH_CONTEXT", "RULE:"))
+                    elif mod_code == "COHORT_STATS":
+                        for req_rule in _COHORT_STATS_REQUIRED_SCOPES:
+                            req_exact.add(("COHORT_STATS", req_rule))
+                        req_strict_all.add("COHORT_STATS")
+                    elif mod_code == "FORWARD_PATH":
+                        req_exact.add(("FORWARD_PATH", "DEFAULT"))
+                        req_strict_all.add("FORWARD_PATH")
+                    elif mod_code == "FORMAL_COHORT":
+                        target_rules = (
+                            job_level_cohort_rules
+                            if job_level_cohort_rules
+                            else ALL_FORMAL_COHORT_RULES
+                        )
+                        for rule_id in target_rules:
+                            req_exact.add(("FORMAL_COHORT", rule_id))
+                        if not job_level_cohort_rules:
+                            req_strict_all.add("FORMAL_COHORT")
                     elif mod_code == "FEP_BASELINE":
-                        req_dynamic.add("FEP_BASELINE")
+                        req_strict_all.add("FEP_BASELINE")
                     else:
                         req_exact.add((mod_code, "DEFAULT"))
             recovery_checks.append(
-                (d, req_sources, req_exact, req_dynamic, d in day_open_non_ledger)
+                (
+                    d,
+                    req_sources,
+                    req_exact,
+                    req_prefix,
+                    req_strict_all,
+                    d in day_open_non_ledger,
+                )
             )
 
     if not all_candidate_days:
@@ -438,7 +533,7 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
         (ordered_candidates,),
     )
     module_exact_ledger: dict[tuple[str, str, date], str] = {}
-    module_by_mod_day: dict[tuple[str, date], list[str]] = {}
+    module_scopes_by_mod_day: dict[tuple[str, date], dict[str, str]] = {}
     module_by_day: dict[date, list[str]] = {}
     for mod_code, scope_key, sess, st in cursor.fetchall():
         if type(sess) is not date:
@@ -447,11 +542,47 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
         norm_scope = str(scope_key or "")
         norm_st = str(st or "")
         module_exact_ledger[(norm_mod, norm_scope, sess)] = norm_st
-        module_by_mod_day.setdefault((norm_mod, sess), []).append(norm_st)
+        module_scopes_by_mod_day.setdefault((norm_mod, sess), {})[norm_scope] = norm_st
         module_by_day.setdefault(sess, []).append(norm_st)
 
+    # 若存在 FEP_BASELINE 需求，额外核查覆盖候选日的跨日 EQUAL_DATE 非 COMPLETE 台账键
+    fep_covering_unclosed_days: set[date] = set()
+    if any("FEP_BASELINE" in r_strict for _, _, _, _, r_strict, _ in recovery_checks):
+        cursor.execute(
+            """SELECT scope_key, target_session
+               FROM stock.module_session_completeness
+               WHERE module_code = 'FEP_BASELINE'
+                 AND target_session >= %s
+                 AND completeness_status <> 'COMPLETE'""",
+            (ordered_candidates[0],),
+        )
+        for raw_scope, t_day in cursor.fetchall():
+            if type(t_day) is not date:
+                continue
+            scope_text = str(raw_scope or "")
+            parts = scope_text.split(":")
+            if len(parts) >= 2 and parts[0] == "EQUAL_DATE" and ".." in parts[1]:
+                start_s, end_s = parts[1].split("..", 1)
+                try:
+                    s_d = date.fromisoformat(start_s)
+                    e_d = date.fromisoformat(end_s)
+                except ValueError:
+                    continue
+                for cand_d in ordered_candidates:
+                    if s_d <= cand_d <= e_d:
+                        fep_covering_unclosed_days.add(cand_d)
+            elif t_day in all_candidate_days:
+                fep_covering_unclosed_days.add(t_day)
+
     still_unclosed_days: set[date] = set()
-    for d, req_sources, req_exact, req_dynamic, has_open_non_ledger in recovery_checks:
+    for (
+        d,
+        req_sources,
+        req_exact,
+        req_prefix,
+        req_strict_all,
+        has_open_non_ledger,
+    ) in recovery_checks:
         if d in still_unclosed_days:
             continue
         if has_open_non_ledger:
@@ -474,16 +605,41 @@ def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
             still_unclosed_days.add(d)
             continue
 
-        if req_exact or req_dynamic:
+        if req_exact or req_prefix or req_strict_all:
             modules_ok = True
             for mod_code, scope_key in req_exact:
                 if module_exact_ledger.get((mod_code, scope_key, d)) != "COMPLETE":
                     modules_ok = False
                     break
+                if mod_code == "FORMAL_COHORT":
+                    lane_prefix = f"{scope_key}:"
+                    day_mod_scopes = module_scopes_by_mod_day.get((mod_code, d), {})
+                    if any(
+                        sk.startswith(lane_prefix) and st != "COMPLETE"
+                        for sk, st in day_mod_scopes.items()
+                    ):
+                        modules_ok = False
+                        break
             if modules_ok:
-                for mod_code in req_dynamic:
-                    statuses = module_by_mod_day.get((mod_code, d), [])
-                    if not statuses or any(st != "COMPLETE" for st in statuses):
+                for mod_code, sk_prefix in req_prefix:
+                    day_mod_scopes = module_scopes_by_mod_day.get((mod_code, d), {})
+                    matched_sts = [
+                        st
+                        for sk, st in day_mod_scopes.items()
+                        if sk.startswith(sk_prefix)
+                    ]
+                    if not matched_sts or any(st != "COMPLETE" for st in matched_sts):
+                        modules_ok = False
+                        break
+            if modules_ok:
+                for mod_code in req_strict_all:
+                    if mod_code == "FEP_BASELINE" and d in fep_covering_unclosed_days:
+                        modules_ok = False
+                        break
+                    day_mod_scopes = module_scopes_by_mod_day.get((mod_code, d), {})
+                    if not day_mod_scopes or any(
+                        st != "COMPLETE" for st in day_mod_scopes.values()
+                    ):
                         modules_ok = False
                         break
             if not modules_ok:

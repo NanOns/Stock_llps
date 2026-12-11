@@ -1243,6 +1243,7 @@ def sync_plan_with_persisted_progress(
     )
     persisted_closed_map: dict[tuple[str, date, str], str] = {}
     persisted_open_rows: dict[tuple[str, date, str], Mapping[str, Any]] = {}
+    persisted_status_by_key: dict[tuple[str, date, str], str] = {}
     for p_unit in persisted_progress:
         if not isinstance(p_unit, Mapping):
             continue
@@ -1257,6 +1258,7 @@ def sync_plan_with_persisted_progress(
             p_sess,
             str(p_unit.get("business_table") or ""),
         )
+        persisted_status_by_key[p_key] = p_status
         if _is_persisted_progress_row_closed(p_unit):
             persisted_closed_map[p_key] = p_status
         elif p_status in open_statuses:
@@ -1324,84 +1326,92 @@ def sync_plan_with_persisted_progress(
         if p_key not in seen_keys:
             unmapped_open_source_units.append((p_key, p_unit))
 
+    def _unit_key_of(u: Mapping[str, Any]) -> tuple[str, date, str] | None:
+        u_sess = u.get("target_session")
+        if isinstance(u_sess, str) and u_sess:
+            u_sess = date.fromisoformat(u_sess)
+        if not isinstance(u_sess, date):
+            return None
+        return (
+            str(u.get("stage_code") or ""),
+            u_sess,
+            str(u.get("business_table") or ""),
+        )
+
     pending_dynamic_progress_units: list[dict[str, Any]] = []
     all_dyn_days: list[date] = []
     if recompute_by_table:
         base_mods = set(updated_plan.get("base_modules") or ())
         research_mods = set(updated_plan.get("research_modules") or ())
-        dyn_units_to_register, all_dyn_days, _ = _apply_dynamic_recompute_units_to_plan(
-            updated_plan,
-            recompute_sessions_by_table={
-                tbl: sorted(days) for tbl, days in recompute_by_table.items()
-            },
-            base_modules=base_mods,
-            research_modules=research_mods,
-            cohort_rule_ids_by_session={
-                day_iso: sorted(rules)
-                for day_iso, rules in cohort_rules_by_session.items()
-            }
-            or None,
+        _dyn_units_to_register, all_dyn_days, _ = (
+            _apply_dynamic_recompute_units_to_plan(
+                updated_plan,
+                recompute_sessions_by_table={
+                    tbl: sorted(days) for tbl, days in recompute_by_table.items()
+                },
+                base_modules=base_mods,
+                research_modules=research_mods,
+                cohort_rule_ids_by_session={
+                    day_iso: sorted(rules)
+                    for day_iso, rules in cohort_rules_by_session.items()
+                }
+                or None,
+            )
         )
         updated_plan["base_modules"] = sorted(base_mods)
         updated_plan["research_modules"] = sorted(research_mods)
 
-        def _unit_key_of(u: Mapping[str, Any]) -> tuple[str, date, str] | None:
-            u_sess = u.get("target_session")
-            if isinstance(u_sess, str) and u_sess:
-                u_sess = date.fromisoformat(u_sess)
-            if not isinstance(u_sess, date):
-                return None
-            return (
-                str(u.get("stage_code") or ""),
-                u_sess,
-                str(u.get("business_table") or ""),
-            )
-
-        # 保护 PG 中独立有效的已完成兄弟键，禁止被动态补齐误重开
-        protected_units: list[Any] = []
-        for u in updated_plan.get("stage_units", ()):
-            if isinstance(u, Mapping):
-                uk = _unit_key_of(u)
-                if (
-                    uk is not None
-                    and uk in persisted_closed_map
-                    and uk not in persisted_open_rows
-                    and u.get("status") in open_statuses
-                ):
-                    restored_u = dict(u)
-                    restored_u["status"] = persisted_closed_map[uk]
-                    protected_units.append(restored_u)
-                    continue
-            protected_units.append(u)
-        updated_plan["stage_units"] = protected_units
-        updated_plan["planned_unit_count"] = len(protected_units)
-
-        # 仅对 PG 缺失（既非已有开放键也非已核验闭合键）的必需动态单元排队登记，确保二次恢复幂等
-        seen_pending_keys: set[tuple[str, date, str]] = set()
-        for dyn_u in dyn_units_to_register:
-            if not isinstance(dyn_u, Mapping):
+    # 保护 PG 中独立有效的已完成兄弟键，禁止被动态补齐误重开
+    protected_units: list[Any] = []
+    for u in updated_plan.get("stage_units", ()):
+        if isinstance(u, Mapping):
+            uk = _unit_key_of(u)
+            if (
+                uk is not None
+                and uk in persisted_closed_map
+                and uk not in persisted_open_rows
+                and u.get("status") in open_statuses
+            ):
+                restored_u = dict(u)
+                restored_u["status"] = persisted_closed_map[uk]
+                protected_units.append(restored_u)
                 continue
-            uk = _unit_key_of(dyn_u)
-            if uk is None or uk in seen_pending_keys:
-                continue
-            if uk in persisted_open_rows or uk in persisted_closed_map:
-                continue
-            seen_pending_keys.add(uk)
-            pending_dynamic_progress_units.append(dict(dyn_u))
+        protected_units.append(u)
+    updated_plan["stage_units"] = protected_units
+    updated_plan["planned_unit_count"] = len(protected_units)
 
     if unmapped_open_source_units:
         stage_units_list = list(updated_plan.get("stage_units") or ())
-        for (st_code, sess_d, b_tbl), p_unit in unmapped_open_source_units:
+        for (st_code, sess_d, b_tbl), _p_unit in unmapped_open_source_units:
             _unit(
                 stage_units_list,
                 stage=st_code,
                 target_session=sess_d,
                 business_table=b_tbl,
-                planned_units=int(p_unit.get("planned_units") or 1),
                 status="NOT_STARTED",
             )
         updated_plan["stage_units"] = stage_units_list
         updated_plan["planned_unit_count"] = len(stage_units_list)
+
+    # G03：按最终实际待执行键与 PG 持久进度键比较，确保已存在于内存但尚未在 PG 登记的
+    # NOT_STARTED / 开放待执行单元不被遗漏，同时保护合法完成单元与 RUNNING 单元并确保重复恢复幂等。
+    seen_pending_keys: set[tuple[str, date, str]] = set()
+    for final_u in updated_plan.get("stage_units", ()):
+        if not isinstance(final_u, Mapping):
+            continue
+        if final_u.get("status") not in open_statuses:
+            continue
+        uk = _unit_key_of(final_u)
+        if uk is None or uk in seen_pending_keys:
+            continue
+        if (
+            uk in persisted_open_rows
+            or uk in persisted_closed_map
+            or persisted_status_by_key.get(uk) == "RUNNING"
+        ):
+            continue
+        seen_pending_keys.add(uk)
+        pending_dynamic_progress_units.append(dict(final_u))
 
     if pending_dynamic_progress_units:
         updated_plan["_pending_dynamic_progress_units"] = pending_dynamic_progress_units
@@ -1499,9 +1509,8 @@ def sync_plan_with_persisted_progress(
     if dyn_r03_days:
         _restore_persisted_dynamic_historical_r03_snapshot_bindings(
             config,
-            job_id=job_id,
-            plan=updated_plan,
-            dynamic_r03_days=dyn_r03_days,
+            updated_plan,
+            exclude_job_id=job_id,
         )
 
     # 同步剔除已闭合的前段价格日期：仅当该日在 PG 进度闭合、不在开放集合、且双坐标台账均 COMPLETE 无脏边时才剔除

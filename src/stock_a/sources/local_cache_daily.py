@@ -40,23 +40,10 @@ from stock_a.sources.local_cache_core import (
 )
 
 # ---------------------------------------------------------------------------
-# 1b. BaoStock 按日全市场日线（query_daily_history_k_AStock）与每日复权因子
-#     （query_daily_adjust_factor）原始响应缓存
-# ---------------------------------------------------------------------------
-
-_BAOSTOCK_MARKET_DAY_K_SCHEMA = "BAOSTOCK_MARKET_DAY_K_RAW_CACHE/R1"
-_BAOSTOCK_MARKET_DAY_ADJ_SCHEMA = "BAOSTOCK_MARKET_DAY_ADJUST_FACTOR_RAW_CACHE/R1"
-_MARKET_DAY_K_REQUIRED_FIELDS = frozenset(
-    ("date", "code", "open", "high", "low", "close", "preclose", "adjustflag")
-)
-_MARKET_DAY_ADJ_REQUIRED_FIELDS = frozenset(("code", "dividOperateDate"))
-
-# ---------------------------------------------------------------------------
-# 6. 本地原始缓存目录二级分桶整理与过期/冗余碎片清理（安全同盘操作）
+# 1. BaoStock 单证券日线分段原始响应缓存
 # ---------------------------------------------------------------------------
 
 
-@contextmanager
 def _baostock_daily_path(
     root: Path,
     *,

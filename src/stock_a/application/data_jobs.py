@@ -1565,13 +1565,17 @@ class DataJobCoordinator:
     def _compute_auto_daily_scope(
         self,
         *,
-        effective_cutoff: date,
-        selected_modules: Sequence[str] | None = None,
+        coverage: Mapping[str, Any],
+        official_sessions: Sequence[date],
+        target: date,
+        cutoff: date | None = None,
     ) -> dict[str, Any]:
         return compute_auto_daily_scope(
             self,
-            effective_cutoff=effective_cutoff,
-            selected_modules=selected_modules,
+            coverage=coverage,
+            official_sessions=official_sessions,
+            target=target,
+            cutoff=cutoff,
         )
 
     def clear_capabilities_cache(self) -> None:
@@ -2426,42 +2430,22 @@ class DataJobCoordinator:
 
     def _complete_plan(
         self,
+        plan: dict[str, Any],
+        request: Mapping[str, Any],
+        coverage: Mapping[str, Any],
+        sector_pair: Mapping[str, Any],
+        forward_path_seed_availability: Mapping[str, bool],
         *,
-        mode: str,
-        payload: Mapping[str, Any],
-        operation: str,
-        initialization_mode: str,
-        daily_mode: str,
-        source_session_count: int | None,
-        business_session_count: int | None,
-        window_mode: str,
-        base_modules: Sequence[str],
-        research_modules: Sequence[str],
-        selected_modules: Sequence[str] | None,
-        official_sessions: Sequence[date],
-        effective_cutoff: date,
-        auto_daily_scope: Mapping[str, Any] | None = None,
-        allow_reset_all_business_facts: bool = False,
-        reset_confirm_token: str | None = None,
+        plan_reuse: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         return complete_plan(
             self,
-            mode=mode,
-            payload=payload,
-            operation=operation,
-            initialization_mode=initialization_mode,
-            daily_mode=daily_mode,
-            source_session_count=source_session_count,
-            business_session_count=business_session_count,
-            window_mode=window_mode,
-            base_modules=base_modules,
-            research_modules=research_modules,
-            selected_modules=selected_modules,
-            official_sessions=official_sessions,
-            effective_cutoff=effective_cutoff,
-            auto_daily_scope=auto_daily_scope,
-            allow_reset_all_business_facts=allow_reset_all_business_facts,
-            reset_confirm_token=reset_confirm_token,
+            plan,
+            request,
+            coverage,
+            sector_pair,
+            forward_path_seed_availability,
+            plan_reuse=plan_reuse,
         )
 
     @staticmethod
