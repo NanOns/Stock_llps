@@ -206,6 +206,7 @@ def persist_baostock_stock_basic(
     current_job_id: UUID | None = None,
     max_unconfirmed_invalidation_days: int | None = None,
     confirmed_invalidation_fingerprint: str | None = None,
+    prior_deleted_sessions: Iterable[date] | None = None,
 ) -> dict[str, Any]:
     """单事务幂等写入 stock.source_baostock_stock_basic；同键异内容拒绝回滚。"""
     if type(source_capture_id) is not int or source_capture_id <= 0:
@@ -361,10 +362,21 @@ def persist_baostock_stock_basic(
         record_catalog_readback(cursor, expected)
         invalidation_report: dict[str, Any] | None = None
         existing_map = {row[0]: tuple(row[1:]) for row in existing_rows}
+        prior_hist_arg = (
+            {d for d in prior_deleted_sessions if type(d) is date}
+            if prior_deleted_sessions is not None
+            else None
+        )
 
         def _structural_key(rec: tuple[Any, ...]) -> tuple[Any, ...]:
-            # 排除 rec[2]（code_name），单纯名称修改不触发价格覆盖失效或研究删除。
-            return (rec[0], rec[1], rec[3], rec[4], rec[5], rec[6], rec[7])
+            # S01：排除 rec[2]（code_name）及 rec[4]（当前 listing_status 字符串）；
+            # 若退市缺 out_date，normalize 阶段已将 rec[7] 置为 PARTIAL_UNKNOWN；
+            # 若给出 out_date，rec[6] 变化会精确作用于 day >= out_date，不把当前状态字符串变化等同全上市期身份改变。
+            return (rec[0], rec[1], rec[3], rec[5], rec[6], rec[7])
+
+        def _active_meta(rec: tuple[Any, ...]) -> tuple[Any, ...]:
+            # 日期有效消费者仅依赖 market/board/security_type/field_quality，不因当前 listing_status 字符串向前清史。
+            return (rec[0], rec[1], rec[3], rec[7])
 
         structural_changed = sorted(
             sym
@@ -373,6 +385,8 @@ def persist_baostock_stock_basic(
             or (new := expected.get(sym)) is None
             or _structural_key(old) != _structural_key(new)
         )
+        confirmed_conflict_start_by_sym: dict[str, date] = {}
+        identity_invalidated_syms: set[str] = set()
         if structural_changed:
             # D03：同时覆盖完整度台账、已存行情会话与已存画像会话，确保台账为 0 行或部分校准时仍能定位历史业务日。
             cursor.execute(
@@ -391,10 +405,37 @@ def persist_baostock_stock_basic(
             )
             known_price_days = [r[0] for r in cursor.fetchall() if type(r[0]) is date]
             if known_price_days:
-                affected_pairs: list[tuple[str, date]] = []
-                affected_days: set[date] = set()
-                affected_syms: set[str] = set()
+                # S01 三类严格分离：
+                # 1. coverage_refresh_days：仅刷新价格覆盖度台账（如存量缺Bar、今日新股未采价），不标QFQ脏边、不触发派生失效；
+                # 2. identity_invalidated_days/syms：已证真实身份/上市段/分母/冲突修订，触发受影响派生失效；
+                # 3. raw_limit_sensitive_days/pairs：仅真正影响已存行情或限价规则的日期/键，才传入 raw_changed_sessions 与 QFQ 脏边。
+                coverage_refresh_days: set[date] = set()
+                identity_invalidated_days: set[date] = set()
+                raw_limit_sensitive_days: set[date] = set()
+                raw_limit_sensitive_pairs: list[tuple[str, date]] = []
+
                 if existing_rows:
+                    cursor.execute(
+                        """SELECT source_symbol, session_date
+                           FROM stock.source_raw_daily
+                           WHERE source_symbol = ANY(%s::text[])
+                             AND session_date = ANY(%s::date[])""",
+                        (structural_changed, known_price_days),
+                    )
+                    stored_raw_pairs = {
+                        (str(r[0]), r[1])
+                        for r in cursor.fetchall()
+                        if r[0] and type(r[1]) is date
+                    }
+                    cursor.execute(
+                        """SELECT DISTINCT target_session
+                           FROM stock.source_symbol_price_profiles
+                           WHERE target_session = ANY(%s::date[])""",
+                        (known_price_days,),
+                    )
+                    days_with_profiles = {
+                        r[0] for r in cursor.fetchall() if type(r[0]) is date
+                    }
                     for sym in structural_changed:
                         old = existing_map.get(sym)
                         new = expected.get(sym)
@@ -402,15 +443,17 @@ def persist_baostock_stock_basic(
                         old_out = old[6] if old is not None else None
                         new_ipo = new[5] if new is not None else None
                         new_out = new[6] if new is not None else None
-                        old_active_meta = (
-                            (old[0], old[1], old[3], old[4], old[7])
-                            if old is not None
-                            else None
-                        )
-                        new_active_meta = (
-                            (new[0], new[1], new[3], new[4], new[7])
-                            if new is not None
-                            else None
+                        old_meta = _active_meta(old) if old is not None else None
+                        new_meta = _active_meta(new) if new is not None else None
+                        limit_rule_changed = (
+                            old is not None
+                            and new is not None
+                            and (
+                                old[0] != new[0]
+                                or old[1] != new[1]
+                                or old[3] != new[3]
+                                or old[5] != new[5]
+                            )
                         )
                         # 有界切片：按旧新上市区间的最小左界与最大右界裁剪扫描窗口，避免全集笛卡尔循环。
                         lo_idx = 0
@@ -452,15 +495,32 @@ def persist_baostock_stock_basic(
                                 and (new_ipo is None or day >= new_ipo)
                                 and (new_out is None or day < new_out)
                             )
-                            if in_old != in_new or (
-                                in_old and in_new and old_active_meta != new_active_meta
+                            if not (
+                                in_old != in_new
+                                or (in_old and in_new and old_meta != new_meta)
                             ):
-                                affected_days.add(day)
-                                affected_pairs.append((sym, day))
-                                affected_syms.add(sym)
+                                continue
+                            has_stored_raw = (sym, day) in stored_raw_pairs
+                            # 新增今日上市/新区间且尚无已存行情与当日已存画像：属于覆盖待核，不冒充RAW修订、不清历史。
+                            if (
+                                not in_old
+                                and in_new
+                                and not has_stored_raw
+                                and day not in days_with_profiles
+                            ):
+                                coverage_refresh_days.add(day)
+                                continue
+                            # 真实身份/上市段/分母变化：
+                            identity_invalidated_days.add(day)
+                            identity_invalidated_syms.add(sym)
+                            if has_stored_raw or limit_rule_changed:
+                                raw_limit_sensitive_days.add(day)
+                                raw_limit_sensitive_pairs.append((sym, day))
                 else:
-                    # 首次建立基础资料但库里已存在旧行情/派生会话：
-                    # 仅针对“新上市区间应有但旧行情缺失”或“新资料排除/退市/未上市/非股票/隔离但旧行情已存”的真实差异触发。
+                    # S01：首次建立 basic 但库里已存在旧行情/派生会话：
+                    # 严格分离 expected - stored（覆盖待核，如存量缺Bar/今日新股未采）与
+                    # stored - expected（合法性待核，仅权威证据确证冲突才按实际依赖失效），
+                    # 绝不使用 exp_syms ^ cur_syms 并将覆盖缺口冒充 RAW 修订。
                     cursor.execute(
                         """SELECT source_symbol, session_date
                            FROM stock.source_raw_daily
@@ -471,6 +531,18 @@ def persist_baostock_stock_basic(
                     for raw_sym, raw_day in cursor.fetchall():
                         if type(raw_day) is date and raw_sym:
                             stored_by_day.setdefault(raw_day, set()).add(str(raw_sym))
+                    cursor.execute(
+                        """SELECT source_symbol, target_session
+                           FROM stock.source_symbol_price_profiles
+                           WHERE target_session = ANY(%s::date[])""",
+                        (known_price_days,),
+                    )
+                    profiles_by_day: dict[date, set[str]] = {}
+                    for prof_sym, prof_day in cursor.fetchall():
+                        if type(prof_day) is date and prof_sym:
+                            profiles_by_day.setdefault(prof_day, set()).add(
+                                str(prof_sym)
+                            )
                     expected_eligible_by_day: dict[date, set[str]] = {}
                     for sym, rec in expected.items():
                         if (
@@ -491,111 +563,102 @@ def persist_baostock_stock_basic(
                     for day in known_price_days:
                         exp_syms = expected_eligible_by_day.get(day, set())
                         cur_syms = stored_by_day.get(day, set())
-                        diff_syms = exp_syms ^ cur_syms
-                        if diff_syms:
-                            affected_days.add(day)
-                            for sym in sorted(diff_syms):
-                                affected_pairs.append((sym, day))
-                                affected_syms.add(sym)
+                        prof_syms = profiles_by_day.get(day, set())
+                        # 1) expected - stored：覆盖待核集合（原缺Bar/新股未采）
+                        coverage_gap_syms = exp_syms - cur_syms
+                        if coverage_gap_syms:
+                            coverage_refresh_days.add(day)
+                            # 仅当无行情但已有异常孤儿画像时才计为真实研究冲突
+                            orphan_prof_syms = coverage_gap_syms & prof_syms
+                            for sym in sorted(orphan_prof_syms):
+                                identity_invalidated_days.add(day)
+                                identity_invalidated_syms.add(sym)
+                                prev_d = confirmed_conflict_start_by_sym.get(sym)
+                                if prev_d is None or day < prev_d:
+                                    confirmed_conflict_start_by_sym[sym] = day
+                        # 2) stored - expected：合法性待核集合（仅权威资料明确排除才确证冲突）
+                        stored_extra_syms = cur_syms - exp_syms
+                        for sym in sorted(stored_extra_syms):
+                            rec = expected.get(sym)
+                            if rec is None or rec[7] == "CONFLICT_QUARANTINED":
+                                # basic 缺失该股或本身冲突隔离，证据不足：仅刷新覆盖质量，不盲清研究
+                                coverage_refresh_days.add(day)
+                                continue
+                            confirmed_excluded = (
+                                rec[3] != "STOCK"
+                                or rec[1] not in _A_SHARE_STOCK_BOARDS
+                                or (rec[5] is not None and day < rec[5])
+                                or (rec[6] is not None and day >= rec[6])
+                            )
+                            if confirmed_excluded:
+                                identity_invalidated_days.add(day)
+                                identity_invalidated_syms.add(sym)
+                                raw_limit_sensitive_days.add(day)
+                                raw_limit_sensitive_pairs.append((sym, day))
+                                prev_d = confirmed_conflict_start_by_sym.get(sym)
+                                if prev_d is None or day < prev_d:
+                                    confirmed_conflict_start_by_sym[sym] = day
+                            else:
+                                # 如 ipo_date 缺失等非排除态：仅刷新覆盖度，不臆断非法
+                                coverage_refresh_days.add(day)
 
-                if affected_days:
-                    ordered_days = sorted(affected_days)
+                dirty: tuple[date, ...] = ()
+                if raw_limit_sensitive_pairs:
                     dirty = completeness_ledger.mark_qfq_exdiv_dirty_edges_in_cursor(
                         cursor,
-                        dirty_symbol_dates=affected_pairs,
+                        dirty_symbol_dates=raw_limit_sensitive_pairs,
                         reason="BAOSTOCK_STOCK_BASIC_INTERVAL_CHANGED",
                     )
+                all_refresh_days = sorted(
+                    coverage_refresh_days | identity_invalidated_days
+                )
+                if all_refresh_days:
                     completeness_ledger.refresh_price_domain_completeness_in_cursor(
                         cursor,
-                        sessions=ordered_days,
+                        sessions=all_refresh_days,
                         dirty_qfq_sessions=dirty,
                     )
+                if identity_invalidated_days:
+                    ordered_days = sorted(identity_invalidated_days)
                     from stock_a.storage.postgres.data_jobs_invalidation import (
                         invalidate_derived_for_raw_price_changes_in_cursor,
                     )
 
                     eff_cutoff = cutoff if type(cutoff) is date else ordered_days[-1]
-                    identity_columns = (0, 1, 3, 4, 5, 6, 7)
-                    early_changed_periods = []
-                    for symbol, values in expected.items():
-                        prior = existing.get(symbol)
-                        if prior is None:
-                            early_changed_periods.append((symbol, values[5]))
-                            continue
-                        differences = {
-                            index
-                            for index in identity_columns
-                            if values[index] != prior[index]
-                        }
-                        if not differences:
-                            continue
-                        if differences <= {4, 6} and prior[6] != values[6]:
-                            starts = (prior[6], values[6])
-                        elif (
-                            prior[5] != values[5]
-                            and prior[6]
-                            and values[5]
-                            and prior[6] <= values[5]
-                        ):
-                            starts = (prior[6],)
-                        else:
-                            starts = (prior[5], values[5])
-                        early_changed_periods.append(
-                            (
-                                symbol,
-                                min(
-                                    (day for day in starts if day is not None),
-                                    default=None,
-                                ),
-                            )
-                        )
+                    early_changed_periods = _build_limit_identity_periods(
+                        existing=existing,
+                        expected=expected,
+                        has_existing_rows=bool(existing_rows),
+                        identity_invalidated_syms=identity_invalidated_syms,
+                        confirmed_conflict_start_by_sym=confirmed_conflict_start_by_sym,
+                    )
                     limit_identity_ready = bool(
                         early_changed_periods
                     ) and has_applied_migration(config, 126)
                     invalidation_report = invalidate_derived_for_raw_price_changes_in_cursor(
                         cursor,
                         changed_sessions=ordered_days,
-                        raw_changed_sessions=ordered_days,
-                        changed_symbols=sorted(affected_syms) or structural_changed,
+                        raw_changed_sessions=sorted(raw_limit_sensitive_days),
+                        changed_symbols=sorted(identity_invalidated_syms)
+                        or structural_changed,
                         cutoff=eff_cutoff,
                         current_job_id=current_job_id,
                         max_unconfirmed_invalidation_days=effective_guard_days,
                         confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
+                        prior_deleted_sessions=prior_hist_arg,
                         limit_identity_periods=early_changed_periods
                         if limit_identity_ready
                         else None,
                     )
 
         if invalidation_report is None:
-            identity_columns = (0, 1, 3, 4, 5, 6, 7)
-            changed_periods = []
-            for symbol, values in expected.items():
-                prior = existing.get(symbol)
-                if prior is None:
-                    changed_periods.append((symbol, values[5]))
-                    continue
-                differences = {
-                    index for index in identity_columns if values[index] != prior[index]
-                }
-                if not differences:
-                    continue
-                if differences <= {4, 6} and prior[6] != values[6]:
-                    starts = (prior[6], values[6])
-                elif (
-                    prior[5] != values[5]
-                    and prior[6]
-                    and values[5]
-                    and prior[6] <= values[5]
-                ):
-                    starts = (prior[6],)
-                else:
-                    starts = (prior[5], values[5])
-                changed_periods.append(
-                    (
-                        symbol,
-                        min((day for day in starts if day is not None), default=None),
-                    )
-                )
+            changed_periods = _build_limit_identity_periods(
+                existing=existing,
+                expected=expected,
+                has_existing_rows=bool(existing_rows),
+                identity_invalidated_syms=identity_invalidated_syms,
+                confirmed_conflict_start_by_sym=confirmed_conflict_start_by_sym,
+            )
             if changed_periods and has_applied_migration(config, 126):
                 from stock_a.storage.postgres.data_jobs_invalidation import (
                     finalize_limit_invalidation_in_cursor,
@@ -631,6 +694,7 @@ def persist_baostock_stock_basic(
                         changed_symbols=sorted({sym for sym, _ in changed_periods}),
                         max_unconfirmed_invalidation_days=effective_guard_days,
                         confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
+                        prior_deleted_sessions=prior_hist_arg,
                         reason_message="证券主资料身份发生业务变化，涨停专题派生结果已失效。",
                         require_source_anchor=True,
                     )
@@ -641,6 +705,48 @@ def persist_baostock_stock_basic(
         "row_count": len(normalized),
         "invalidation": invalidation_report,
     }
+
+
+def _build_limit_identity_periods(
+    *,
+    existing: Mapping[str, tuple[Any, ...]],
+    expected: Mapping[str, tuple[Any, ...]],
+    has_existing_rows: bool,
+    identity_invalidated_syms: set[str],
+    confirmed_conflict_start_by_sym: Mapping[str, date],
+) -> list[tuple[str, date | None]]:
+    """S01：精准构造涨停专题身份失效区间，不将首次建basic或仅listing_status/新股未采价扩成全市场清史。"""
+    if not has_existing_rows:
+        return [
+            (sym, start_day)
+            for sym, start_day in sorted(confirmed_conflict_start_by_sym.items())
+        ]
+    identity_columns = (0, 1, 3, 5, 6, 7)
+    changed_periods: list[tuple[str, date | None]] = []
+    for symbol, values in expected.items():
+        prior = existing.get(symbol)
+        if prior is None:
+            if symbol in identity_invalidated_syms:
+                changed_periods.append((symbol, values[5]))
+            continue
+        differences = {
+            index for index in identity_columns if values[index] != prior[index]
+        }
+        if not differences:
+            continue
+        if differences == {6}:
+            starts = (prior[6], values[6])
+        elif prior[5] != values[5] and prior[6] and values[5] and prior[6] <= values[5]:
+            starts = (prior[6],)
+        else:
+            starts = (prior[5], values[5])
+        changed_periods.append(
+            (
+                symbol,
+                min((day for day in starts if day is not None), default=None),
+            )
+        )
+    return changed_periods
 
 
 def refresh_baostock_basic_names_completeness_in_cursor(cursor: Any) -> None:
@@ -762,6 +868,7 @@ def persist_baostock_session_directory(
     current_job_id: UUID | None = None,
     max_unconfirmed_invalidation_days: int | None = None,
     confirmed_invalidation_fingerprint: str | None = None,
+    prior_deleted_sessions: Iterable[date] | None = None,
 ) -> dict[str, Any]:
     """以完整的逐日供应方响应原子替换名录；不完整响应不触碰既有集合。"""
     if type(source_capture_id) is not int or source_capture_id <= 0:
@@ -950,6 +1057,11 @@ def persist_baostock_session_directory(
                     invalidate_derived_for_raw_price_changes_in_cursor,
                 )
 
+                prior_hist_arg = (
+                    {d for d in prior_deleted_sessions if type(d) is date}
+                    if prior_deleted_sessions is not None
+                    else None
+                )
                 eff_cutoff = cutoff if type(cutoff) is date else session_date
                 invalidation_report = invalidate_derived_for_raw_price_changes_in_cursor(
                     cursor,
@@ -960,6 +1072,7 @@ def persist_baostock_session_directory(
                     current_job_id=current_job_id,
                     max_unconfirmed_invalidation_days=effective_guard_days,
                     confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
+                    prior_deleted_sessions=prior_hist_arg,
                     limit_directory_sessions=(session_date,)
                     if limit_dir_ready
                     else None,
@@ -977,6 +1090,11 @@ def persist_baostock_session_directory(
                 if limit_rep.get("deleted_by_table") or limit_rep.get(
                     "invalidated_days_by_table"
                 ):
+                    prior_hist_arg = (
+                        {d for d in prior_deleted_sessions if type(d) is date}
+                        if prior_deleted_sessions is not None
+                        else None
+                    )
                     eff_cutoff = cutoff if type(cutoff) is date else session_date
                     invalidation_report = finalize_limit_invalidation_in_cursor(
                         cursor,
@@ -986,6 +1104,7 @@ def persist_baostock_session_directory(
                         changed_symbols=affected,
                         max_unconfirmed_invalidation_days=effective_guard_days,
                         confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
+                        prior_deleted_sessions=prior_hist_arg,
                         reason_message="逐日全A名录发生业务变化，涨停专题派生结果已失效。",
                         require_source_anchor=True,
                     )

@@ -2143,62 +2143,94 @@ def read_baostock_stock_basic_cache(
         if not path.is_file():
             continue
         payload = _read_json_gz(path)
-        if (
-            payload is None
-            or payload.get("cache_schema") != _BAOSTOCK_BASIC_SCHEMA
-            or payload.get("source") != "BAOSTOCK"
-            or payload.get("api") != "query_stock_basic"
-            or payload.get("target_symbol") != target_symbol
-            or payload.get("observation_context") != candidate_obs
-            or payload.get("complete") is not True
-            or payload.get("query_error_code") != "0"
-            or not _is_valid_tz_iso(payload.get("request_started_at"))
-            or not _is_valid_tz_iso(payload.get("request_completed_at"))
-        ):
-            _track_inc("cache_corrupt", 1)
-            continue
-        fields = payload.get("response_fields")
-        raw_rows = payload.get("raw_row_values")
-        if (
-            not isinstance(fields, list)
-            or not fields
-            or len(fields) != len(set(fields))
-            or any(not isinstance(f, str) for f in fields)
-            or not set(required_fields).issubset(fields)
-            or not isinstance(raw_rows, list)
-            or not raw_rows
-        ):
-            _track_inc("cache_corrupt", 1)
-            continue
-        rows: list[dict[str, str]] = []
-        corrupt_row = False
-        for item in raw_rows:
-            if (
-                not isinstance(item, list)
-                or len(item) != len(fields)
-                or any(not isinstance(cell, str) for cell in item)
-            ):
-                corrupt_row = True
-                break
-            rows.append(dict(zip(fields, item, strict=True)))
-        if corrupt_row or (rows_valid is not None and not rows_valid(rows)):
+        validated = _validate_baostock_stock_basic_payload(
+            payload,
+            target_symbol=target_symbol,
+            observation_context=candidate_obs,
+            required_fields=required_fields,
+            rows_valid=rows_valid,
+        )
+        if validated is None:
             _track_inc("cache_corrupt", 1)
             continue
         _track_inc("cache_hits", 1)
-        return {
-            "status": "RESPONSE_RECEIVED",
-            "complete": True,
-            "query_calls": 0,
-            "request_started_at": str(payload["request_started_at"]),
-            "request_completed_at": str(payload["request_completed_at"]),
-            "response_fields": list(fields),
-            "rows": rows,
-            "sdk_version": payload.get("sdk_version"),
-            "reason": None,
-            "from_local_cache": True,
-        }
+        return validated
     _track_inc("cache_misses", 1)
     return None
+
+
+def _validate_baostock_stock_basic_payload(
+    payload: Mapping[str, Any] | None,
+    *,
+    target_symbol: str | None,
+    observation_context: str,
+    required_fields: Sequence[str] = (
+        "code",
+        "code_name",
+        "ipoDate",
+        "outDate",
+        "type",
+        "status",
+    ),
+    rows_valid: Callable[[Sequence[dict[str, str]]], bool] | None = None,
+) -> dict[str, Any] | None:
+    """S06：stock_basic 缓存写前与读时共用校验原语。"""
+    if (
+        payload is None
+        or not isinstance(payload, Mapping)
+        or payload.get("cache_schema") != _BAOSTOCK_BASIC_SCHEMA
+        or payload.get("source") != "BAOSTOCK"
+        or payload.get("api") != "query_stock_basic"
+        or payload.get("target_symbol") != target_symbol
+        or payload.get("observation_context") != observation_context
+        or payload.get("complete") is not True
+        or payload.get("query_error_code") != "0"
+        or not _is_valid_tz_iso(payload.get("request_started_at"))
+        or not _is_valid_tz_iso(payload.get("request_completed_at"))
+    ):
+        return None
+    try:
+        started_dt = datetime.fromisoformat(str(payload["request_started_at"]))
+        completed_dt = datetime.fromisoformat(str(payload["request_completed_at"]))
+    except ValueError:
+        return None
+    if completed_dt < started_dt:
+        return None
+    fields = payload.get("response_fields")
+    raw_rows = payload.get("raw_row_values")
+    if (
+        not isinstance(fields, list)
+        or not fields
+        or len(fields) != len(set(fields))
+        or any(not isinstance(f, str) or not f for f in fields)
+        or not set(required_fields).issubset(fields)
+        or not isinstance(raw_rows, list)
+        or not raw_rows
+    ):
+        return None
+    rows: list[dict[str, str]] = []
+    for item in raw_rows:
+        if (
+            not isinstance(item, list)
+            or len(item) != len(fields)
+            or any(not isinstance(cell, str) for cell in item)
+        ):
+            return None
+        rows.append(dict(zip(fields, item, strict=True)))
+    if rows_valid is not None and not rows_valid(rows):
+        return None
+    return {
+        "status": "RESPONSE_RECEIVED",
+        "complete": True,
+        "query_calls": 0,
+        "request_started_at": str(payload["request_started_at"]),
+        "request_completed_at": str(payload["request_completed_at"]),
+        "response_fields": list(fields),
+        "rows": rows,
+        "sdk_version": payload.get("sdk_version"),
+        "reason": None,
+        "from_local_cache": True,
+    }
 
 
 def write_baostock_stock_basic_cache(
@@ -2222,6 +2254,8 @@ def write_baostock_stock_basic_cache(
         root, target_symbol=target_symbol, observation_context=obs_ctx
     )
     fields_list = [str(f) for f in response_fields]
+    if any(not isinstance(row, Mapping) for row in rows):
+        return None
     raw_rows = [[str(row.get(f, "")) for f in fields_list] for row in rows]
     payload = {
         "cache_schema": _BAOSTOCK_BASIC_SCHEMA,
@@ -2242,6 +2276,15 @@ def write_baostock_stock_basic_cache(
         "request_completed_at": request_completed_at,
         "raw_row_values": raw_rows,
     }
+    if (
+        _validate_baostock_stock_basic_payload(
+            payload,
+            target_symbol=target_symbol,
+            observation_context=obs_ctx,
+        )
+        is None
+    ):
+        return None
     _track_phase("CACHE_WRITE")
     _atomic_write_json_gz(target, payload)
     _register_cached_symbol_file(target)
@@ -2309,8 +2352,31 @@ def read_baostock_all_stock_cache(
         _track_inc("cache_misses", 1)
         return None
     payload = _read_json_gz(path)
+    validated = _validate_baostock_all_stock_payload(
+        payload,
+        session_date=session_date,
+        required_fields=required_fields,
+        rows_valid=rows_valid,
+    )
+    if validated is None:
+        _track_inc("cache_corrupt", 1)
+        _track_inc("cache_misses", 1)
+        return None
+    _track_inc("cache_hits", 1)
+    return validated
+
+
+def _validate_baostock_all_stock_payload(
+    payload: Mapping[str, Any] | None,
+    *,
+    session_date: str,
+    required_fields: Sequence[str] = ("code", "tradeStatus", "code_name"),
+    rows_valid: Callable[[Sequence[dict[str, str]]], bool] | None = None,
+) -> dict[str, Any] | None:
+    """S06：all_stock 逐日名录缓存写前与读时共用校验原语。"""
     if (
         payload is None
+        or not isinstance(payload, Mapping)
         or payload.get("cache_schema") != _BAOSTOCK_ALL_STOCK_SCHEMA
         or payload.get("source") != "BAOSTOCK"
         or payload.get("api") != "query_all_stock"
@@ -2320,8 +2386,14 @@ def read_baostock_all_stock_cache(
         or not _is_valid_tz_iso(payload.get("request_started_at"))
         or not _is_valid_tz_iso(payload.get("request_completed_at"))
     ):
-        _track_inc("cache_corrupt", 1)
-        _track_inc("cache_misses", 1)
+        return None
+    try:
+        _validate_iso_date(session_date)
+        started_dt = datetime.fromisoformat(str(payload["request_started_at"]))
+        completed_dt = datetime.fromisoformat(str(payload["request_completed_at"]))
+    except (SourceCacheError, ValueError):
+        return None
+    if completed_dt < started_dt:
         return None
     fields = payload.get("response_fields")
     raw_rows = payload.get("raw_row_values")
@@ -2329,13 +2401,11 @@ def read_baostock_all_stock_cache(
         not isinstance(fields, list)
         or not fields
         or len(fields) != len(set(fields))
-        or any(not isinstance(f, str) for f in fields)
+        or any(not isinstance(f, str) or not f for f in fields)
         or not set(required_fields).issubset(fields)
         or not isinstance(raw_rows, list)
         or not raw_rows
     ):
-        _track_inc("cache_corrupt", 1)
-        _track_inc("cache_misses", 1)
         return None
     rows: list[dict[str, str]] = []
     for item in raw_rows:
@@ -2344,15 +2414,10 @@ def read_baostock_all_stock_cache(
             or len(item) != len(fields)
             or any(not isinstance(cell, str) for cell in item)
         ):
-            _track_inc("cache_corrupt", 1)
-            _track_inc("cache_misses", 1)
             return None
         rows.append(dict(zip(fields, item, strict=True)))
     if rows_valid is not None and not rows_valid(rows):
-        _track_inc("cache_corrupt", 1)
-        _track_inc("cache_misses", 1)
         return None
-    _track_inc("cache_hits", 1)
     return {
         "session_date": session_date,
         "response_fields": list(fields),
@@ -2381,6 +2446,8 @@ def write_baostock_all_stock_cache(
         return None
     target = _baostock_all_stock_path(root, session_date=session_date)
     fields_list = [str(f) for f in response_fields]
+    if any(not isinstance(row, Mapping) for row in rows):
+        return None
     raw_rows = [[str(row.get(f, "")) for f in fields_list] for row in rows]
     payload = {
         "cache_schema": _BAOSTOCK_ALL_STOCK_SCHEMA,
@@ -2395,6 +2462,14 @@ def write_baostock_all_stock_cache(
         "request_completed_at": request_completed_at,
         "raw_row_values": raw_rows,
     }
+    if (
+        _validate_baostock_all_stock_payload(
+            payload,
+            session_date=session_date,
+        )
+        is None
+    ):
+        return None
     _track_phase("CACHE_WRITE")
     _atomic_write_json_gz(target, payload)
     _register_cached_symbol_file(target)

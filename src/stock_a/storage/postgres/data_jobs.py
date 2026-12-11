@@ -16764,7 +16764,11 @@ def read_business_table_count(
 def set_job_source_capture(
     config: Mapping[str, Any], *, job_id: UUID, source_capture_id: int
 ) -> None:
-    """将运行任务绑定到一条真实BaoStock或TDX通用来源捕获。"""
+    """S09：记录运行任务的首个合法来源捕获作为任务头有限展示参考，解除错误单捕获阻断门槛。
+
+    真实逐事实/逐请求/逐进度行的来源捕获与业务坐标归属保存在各自事实表与进度表中；
+    任务头仅在为空时记录首个观测捕获 ID，既不因跨段/续跑多捕获抛冲突阻断，也不以最后捕获覆盖冒充整任务唯一来源。
+    """
     if (
         not isinstance(job_id, UUID)
         or type(source_capture_id) is not int
@@ -16785,11 +16789,6 @@ def set_job_source_capture(
             raise DataJobPgError(
                 "DATA_JOB_STATE_CONFLICT", "只有运行任务可绑定来源捕获"
             )
-        if row[0] is not None and int(row[0]) != source_capture_id:
-            raise DataJobPgError(
-                "DATA_JOB_SOURCE_CAPTURE_CONFLICT",
-                "同一任务已绑定不同来源捕获；拒绝混用并要求显式新任务",
-            )
         cursor.execute(
             "SELECT provider FROM stock.source_captures WHERE capture_id=%s",
             (source_capture_id,),
@@ -16799,13 +16798,16 @@ def set_job_source_capture(
             raise DataJobPgError(
                 "DATA_JOB_SOURCE_CAPTURE_NOT_FOUND", "来源捕获不存在或提供方身份无效"
             )
+        if row[0] is not None:
+            # 任务头已记录首个合法捕获展示锚，多段/多捕获场景保留首锚、不覆盖、不阻断。
+            return
         cursor.execute(
             """UPDATE stock.data_jobs
                SET source_capture_id=%s,
                    updated_at=clock_timestamp()
                WHERE job_id=%s AND status='RUNNING'
-                 AND (source_capture_id IS NULL OR source_capture_id=%s)""",
-            (source_capture_id, job_id, source_capture_id),
+                 AND source_capture_id IS NULL""",
+            (source_capture_id, job_id),
         )
         if cursor.rowcount != 1:
             raise DataJobPgError(

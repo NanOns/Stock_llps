@@ -197,6 +197,54 @@ def _read_job_prior_deleted_sessions_in_cursor(
         for d in persisted:
             if type(d) is date and d != cutoff:
                 prior_set.add(d)
+    # S02/S10：跨进程重启新建 MANUAL_DAILY 续跑任务时，累计同 cutoff 自最近一次 COMPLETED/NO_CHANGE 之后的
+    # 未闭合（FAILED/INTERRUPTED/INCOMPLETE/BLOCKED）日更任务中已提交物理清理的历史日，防止借重启绕过 15 日安全边界。
+    cursor.execute(
+        """SELECT mode, created_at
+           FROM stock.data_jobs
+           WHERE job_id = %s""",
+        (current_job_id,),
+    )
+    cur_job_meta = cursor.fetchone()
+    if cur_job_meta is not None and str(cur_job_meta[0] or "") == "MANUAL_DAILY":
+        cur_created_at = cur_job_meta[1]
+        cursor.execute(
+            f"""WITH last_closed AS (
+                    SELECT MAX(created_at) AS closed_at
+                    FROM stock.data_jobs
+                    WHERE mode = 'MANUAL_DAILY'
+                      AND research_cutoff = %s
+                      AND status IN ('COMPLETED', 'NO_CHANGE')
+                      AND job_id <> %s
+                      AND created_at <= %s
+                )
+                SELECT p.followup_target_sessions
+                FROM stock.data_jobs j
+                JOIN stock.data_job_progress p ON p.job_id = j.job_id
+                CROSS JOIN last_closed lc
+                WHERE j.mode = 'MANUAL_DAILY'
+                  AND j.research_cutoff = %s
+                  AND j.job_id <> %s
+                  AND j.status IN ('FAILED', 'INTERRUPTED', 'INCOMPLETE', 'BLOCKED')
+                  AND j.created_at <= %s
+                  AND (lc.closed_at IS NULL OR j.created_at > lc.closed_at)
+                  AND p.followup_target_sessions IS NOT NULL
+                  AND ({_SOURCE_DELETION_ANCHOR_SQL} OR {_BUSINESS_ONLY_FALLBACK_ANCHOR_SQL})""",
+            (
+                cutoff,
+                current_job_id,
+                cur_created_at,
+                cutoff,
+                current_job_id,
+                cur_created_at,
+            ),
+        )
+        for (prev_days,) in cursor.fetchall():
+            if not prev_days:
+                continue
+            for d in prev_days:
+                if type(d) is date and d != cutoff:
+                    prior_set.add(d)
     return prior_set, True, evidence_reliable
 
 

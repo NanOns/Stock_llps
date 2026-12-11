@@ -91,6 +91,26 @@ def run_ex_dividend_rebase_in_source_stage(
         else sessions[-1]
     )
     check_sessions = tuple(sorted({*sessions, target_day}))
+    # S08：合并台账中已证 PENDING/REBASE_REQUIRED 的历史脏边日，不因区间跨度长扫描无关 CLEAN 日期，
+    # 也不漏掉稀疏缺口之外但已被标记脏边的真实除权断口。
+    from stock_a.storage.postgres import completeness_ledger as _exdiv_ledger
+
+    _pending_ledger_rows = _exdiv_ledger.read_source_session_completeness(
+        config,
+        source_domain="BAOSTOCK_QFQ",
+        sessions=[d for d in official_sessions if d <= cutoff],
+    )
+    _dirty_exdiv_sessions = tuple(
+        sorted(
+            d
+            for d, row in _pending_ledger_rows.items()
+            if type(d) is date
+            and d <= cutoff
+            and str(row.get("exdiv_check_status") or "")
+            in {"PENDING", "REBASE_REQUIRED"}
+        )
+    )
+    exdiv_scan_sessions = tuple(sorted({*check_sessions, *_dirty_exdiv_sessions}))
     prev_day: date | None = None
     if target_day in official_sessions:
         t_idx = official_sessions.index(target_day)
@@ -277,7 +297,7 @@ def run_ex_dividend_rebase_in_source_stage(
         target_session=target_day,
         prev_session=prev_day,
         cutoff=cutoff,
-        target_sessions=sessions,
+        target_sessions=exdiv_scan_sessions,
         official_sessions=official_sessions,
         transport=plan.get("_baostock_transport"),
         enforce_quota=True,
@@ -286,6 +306,29 @@ def run_ex_dividend_rebase_in_source_stage(
     )
 
     status = str(ex_div_backfill.get("status") or "")
+    # S02/S08：仅在换基事务提交成功后，将实际已提交的历史失效日累加进内存累计集合，防止后续阶段或跨段丢失 15 日安全边界。
+    tx_inv_report = ex_div_backfill.get("in_tx_invalidation_report")
+    if (
+        status in {"BACKFILLED", "PARTIAL_BACKFILLED"}
+        and isinstance(tx_inv_report, Mapping)
+        and isinstance(plan, dict)
+    ):
+        inv_days = tx_inv_report.get("invalidated_sessions") or ()
+        if inv_days:
+            acc_hist = plan.setdefault(
+                "_cumulative_invalidation_deleted_hist_sessions", set()
+            )
+            for s_item in inv_days:
+                try:
+                    d_item = (
+                        s_item
+                        if type(s_item) is date
+                        else date.fromisoformat(str(s_item))
+                    )
+                except ValueError:
+                    continue
+                if d_item != cutoff:
+                    acc_hist.add(d_item)
     if ex_div_backfill.get("symbols"):
         # 同事务提交成功后清除水位缓存并重核价格窗口覆盖状态
         data_job_pg.clear_watermark_caches()

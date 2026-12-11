@@ -791,8 +791,22 @@ def _query_daily_rows_impl(
                         reason = f"BaoStock响应超过{max_rows}行上限"
                         break
                 else:
-                    status = "RESPONSE_RECEIVED"
-                    reason = "单日来源响应完成"
+                    closed_err = _verify_sdk_iteration_closed(
+                        response,
+                        sdk_page_size=_resolve_sdk_page_size(
+                            response, injected_transport=transport is not None
+                        ),
+                    )
+                    if closed_err is not None:
+                        if transport is None:
+                            from stock_a.sources.baostock import session_pool
+
+                            session_pool.invalidate_persistent_session()
+                        status = "RESPONSE_INCOMPLETE"
+                        reason = f"BaoStock单日响应迭代未正常结束:{closed_err}"
+                    else:
+                        status = "RESPONSE_RECEIVED"
+                        reason = "单日来源响应完成"
                 if status == "RESPONSE_RECEIVED" and len(rows) > 1:
                     status = "PROTOCOL_INVALID"
                     reason = "BaoStock单日响应包含重复日期行"
@@ -3051,6 +3065,23 @@ def _query_daily_range_rows_impl(
                                     local_error = local_error or (
                                         "RESPONSE_ROW_KEY_OR_COORDINATE_MISMATCH"
                                     )
+                                if complete:
+                                    closed_err = _verify_sdk_iteration_closed(
+                                        result,
+                                        sdk_page_size=_resolve_sdk_page_size(
+                                            result,
+                                            injected_transport=transport is not None,
+                                        ),
+                                    )
+                                    if closed_err is not None:
+                                        complete = False
+                                        local_error = local_error or closed_err
+                                        if transport is None:
+                                            from stock_a.sources.baostock import (
+                                                session_pool,
+                                            )
+
+                                            session_pool.invalidate_persistent_session()
                             except Exception as error:
                                 complete = False
                                 local_error = local_error or (
@@ -3407,6 +3438,55 @@ def _run_with_baostock_guard(
         return result
 
 
+def _resolve_sdk_page_size(result_set: Any, *, injected_transport: bool) -> int | None:
+    """S05：统一提取 BaoStock SDK 分页大小（优先真实 SDK 常量，注入传输读取 per_page_count）。"""
+    if not injected_transport:
+        try:
+            page_size = int(
+                importlib.import_module(
+                    "baostock.common.contants"
+                ).BAOSTOCK_PER_PAGE_COUNT
+            )
+            return page_size if page_size > 0 else None
+        except Exception:  # noqa: BLE001
+            pass
+    raw_page_size = getattr(result_set, "per_page_count", None)
+    try:
+        parsed_page_size = (
+            int(raw_page_size) if raw_page_size not in (None, "") else None
+        )
+    except (TypeError, ValueError):
+        parsed_page_size = None
+    return (
+        parsed_page_size
+        if parsed_page_size is not None and parsed_page_size > 0
+        else None
+    )
+
+
+def _verify_sdk_iteration_closed(
+    result_set: Any, *, sdk_page_size: int | None
+) -> str | None:
+    """S05：共用 SDK 迭代终止核验原语；检测迭代错误码与满页下一页未收到的静默截断。
+
+    返回 None 表示已证实正常结束；否则返回明确错误原因码。
+    """
+    err_code = _code(result_set)
+    if err_code not in (None, "0"):
+        return f"SDK_ITERATION_ERROR:{err_code}"
+    if sdk_page_size is not None and sdk_page_size > 0:
+        page_data = getattr(result_set, "data", None)
+        cur_row_num = getattr(result_set, "cur_row_num", None)
+        if (
+            isinstance(page_data, (list, tuple))
+            and isinstance(cur_row_num, int)
+            and len(page_data) == sdk_page_size
+            and cur_row_num >= sdk_page_size
+        ):
+            return "SDK_NEXT_PAGE_NOT_RECEIVED"
+    return None
+
+
 def _collect_sdk_rows(
     result_set: Any,
     *,
@@ -3435,13 +3515,11 @@ def _collect_sdk_rows(
         if err_code not in (None, "0"):
             return (fields, rows, False, f"SDK_ITERATION_ERROR:{err_code}")
         if not has_next:
-            # SDK 接收下一页失败时可能返回 False 并保留上一页及成功码。
-            if (
-                sdk_page_size is not None
-                and len(result_set.data) == sdk_page_size
-                and result_set.cur_row_num >= sdk_page_size
-            ):
-                return (fields, rows, False, "SDK_NEXT_PAGE_NOT_RECEIVED")
+            closed_err = _verify_sdk_iteration_closed(
+                result_set, sdk_page_size=sdk_page_size
+            )
+            if closed_err is not None:
+                return (fields, rows, False, closed_err)
             return (fields, rows, True, None)
         raw_row = result_set.get_row_data()
         if not isinstance(raw_row, (list, tuple)) or len(raw_row) != len(fields):
@@ -3451,15 +3529,9 @@ def _collect_sdk_rows(
     # 达到 max_rows 后探查是否还有剩余行，防止静默截断被当成完整总体
     if bool(result_set.next()):
         return (fields, rows, False, "SDK_RESPONSE_TRUNCATED_AT_MAX_ROWS")
-    err_code = _code(result_set)
-    if err_code not in (None, "0"):
-        return (fields, rows, False, f"SDK_ITERATION_ERROR:{err_code}")
-    if (
-        sdk_page_size is not None
-        and len(result_set.data) == sdk_page_size
-        and result_set.cur_row_num >= sdk_page_size
-    ):
-        return (fields, rows, False, "SDK_NEXT_PAGE_NOT_RECEIVED")
+    closed_err = _verify_sdk_iteration_closed(result_set, sdk_page_size=sdk_page_size)
+    if closed_err is not None:
+        return (fields, rows, False, closed_err)
     return (fields, rows, True, None)
 
 
@@ -3568,25 +3640,9 @@ def query_stock_basic_catalog(
                     "rows": [],
                     "reason": err_msg,
                 }
-            if transport is None:
-                sdk_page_size: int | None = int(
-                    importlib.import_module(
-                        "baostock.common.contants"
-                    ).BAOSTOCK_PER_PAGE_COUNT
-                )
-            else:
-                raw_page_size = getattr(rs, "per_page_count", None)
-                try:
-                    parsed_page_size = (
-                        int(raw_page_size) if raw_page_size not in (None, "") else None
-                    )
-                except (TypeError, ValueError):
-                    parsed_page_size = None
-                sdk_page_size = (
-                    parsed_page_size
-                    if parsed_page_size is not None and parsed_page_size > 0
-                    else None
-                )
+            sdk_page_size = _resolve_sdk_page_size(
+                rs, injected_transport=transport is not None
+            )
             fields, rows, complete, err_reason = _collect_sdk_rows(
                 rs,
                 max_rows=max_rows,
@@ -4278,8 +4334,15 @@ def query_index_daily_range(
                         "close",
                         "preclose",
                     ),
+                    sdk_page_size=_resolve_sdk_page_size(
+                        rs, injected_transport=transport is not None
+                    ),
                 )
                 if not complete:
+                    if err_reason == "SDK_NEXT_PAGE_NOT_RECEIVED" and transport is None:
+                        from stock_a.sources.baostock import session_pool
+
+                        session_pool.invalidate_persistent_session()
                     return {
                         "status": "RESPONSE_INCOMPLETE",
                         "complete": False,
@@ -4494,23 +4557,57 @@ def _query_daily_market_snapshot(
                     "login_batches": login_batches,
                 }
 
-            fields = tuple(str(f) for f in (getattr(rs, "fields", None) or ()))
-            raw_rows: list[list[str]] = []
-            while getattr(rs, "error_code", "0") == "0" and rs.next():
-                raw_rows.append([str(v) for v in rs.get_row_data()])
+            req_fields = (
+                (
+                    "date",
+                    "code",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "preclose",
+                    "adjustflag",
+                )
+                if api_name == "query_daily_history_k_AStock"
+                else ("code", "dividOperateDate")
+            )
+            sdk_page_size = _resolve_sdk_page_size(
+                rs, injected_transport=not use_real_sdk
+            )
+            collected_fields, collected_rows, complete, err_reason = _collect_sdk_rows(
+                rs,
+                max_rows=20000,
+                required_fields=req_fields,
+                sdk_page_size=sdk_page_size,
+            )
+            fields = tuple(collected_fields)
             post_code = _code(rs)
             post_msg = _error_message(rs)
-            if post_code != "0":
-                risk_blocked = _is_baostock_risk_control_10001011(post_code, post_msg)
+            if not complete or post_code not in (None, "0"):
+                eff_code = post_code if post_code not in (None, "0") else "0"
+                eff_msg = (
+                    f"{err_reason or ''}{(' ' + post_msg) if post_msg else ''}".strip()
+                    or "SDK_MARKET_SNAPSHOT_INCOMPLETE"
+                )
+                risk_blocked = _is_baostock_risk_control_10001011(eff_code, eff_msg)
                 if risk_blocked:
-                    record_baostock_risk_control_block(error_message=post_msg)
+                    record_baostock_risk_control_block(error_message=eff_msg)
+                if use_real_sdk and (
+                    err_reason == "SDK_NEXT_PAGE_NOT_RECEIVED"
+                    or session_pool.is_transient_session_error(eff_code, eff_msg)
+                ):
+                    session_pool.invalidate_persistent_session()
                 return {
-                    "status": "QUERY_FAILED",
+                    "status": (
+                        "QUERY_FAILED"
+                        if post_code not in (None, "0")
+                        else "RESPONSE_INCOMPLETE"
+                    ),
                     "complete": False,
                     "risk_control_blocked": risk_blocked,
                     "session_date": day_iso,
-                    "query_error_code": post_code,
-                    "query_error_message": post_msg,
+                    "query_error_code": eff_code,
+                    "query_error_message": eff_msg,
                     "response_fields": fields,
                     "raw_row_values": [],
                     "request_started_at": started_at,
@@ -4519,6 +4616,7 @@ def _query_daily_market_snapshot(
                     "api_calls": calls,
                     "login_batches": login_batches,
                 }
+            raw_rows = [[str(row.get(f, "")) for f in fields] for row in collected_rows]
             return {
                 "status": "RESPONSE_RECEIVED",
                 "complete": True,

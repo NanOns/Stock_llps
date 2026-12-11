@@ -65,6 +65,88 @@ class BaoStockDailyJobError(ValueError):
         super().__init__(message)
 
 
+def _sanitize_error_text(raw: Any, *, max_len: int = 240) -> str:
+    """精炼并脱敏错误文本，避免泄露口令、令牌或私密连接串。"""
+    import re
+
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    text = re.sub(
+        r"(?i)(password|passwd|pwd|token|secret|api_key)\s*[=:]\s*[^\s,;'\"]+",
+        r"\1=***",
+        text,
+    )
+    text = re.sub(r"postgresql://[^@\s]+@", "postgresql://***@", text)
+    return text[:max_len]
+
+
+def _classify_baostock_batch_exception(error: Exception) -> tuple[str, str, bool]:
+    """S03：按可恢复网络/分页、合同/SQL/配置不可恢复、未知客户端异常三类精确归类。
+
+    返回 (status_code, original_error_code, retryable)。
+    """
+    orig_code = str(getattr(error, "code", "") or type(error).__name__)
+    err_type = type(error).__name__
+    msg_l = str(error or "").lower()
+    # 1. 合同、响应解析、参数、SQL、配置等确定性不可恢复错误：绝不吞为 CLIENT_EXCEPTION，绝不盲目重试
+    non_retryable_types = (
+        ContractError,
+        BaoStockResponseContractError,
+        BaoStockDailyJobError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        SyntaxError,
+    )
+    is_pg_error = "psycopg" in type(error).__module__.lower() or any(
+        tok in err_type.lower()
+        for tok in (
+            "undefinedcolumn",
+            "undefinedtable",
+            "checkviolation",
+            "uniqueviolation",
+            "foreignkeyviolation",
+            "syntaxerror",
+            "programmingerror",
+            "dataerror",
+            "integrityerror",
+        )
+    )
+    if isinstance(error, non_retryable_types) or is_pg_error:
+        return (orig_code, orig_code, False)
+    # 2. 明确可恢复的传输/连接/超时/分页异常：允许按现役有界策略重试
+    is_transport = isinstance(
+        error,
+        (
+            TimeoutError,
+            ConnectionError,
+            BrokenPipeError,
+            ConnectionResetError,
+            OSError,
+        ),
+    ) or any(
+        kw in msg_l
+        for kw in (
+            "timed out",
+            "timeout",
+            "连接超时",
+            "网络",
+            "socket",
+            "10002007",
+            "connection reset",
+            "temporarily unavailable",
+            "eof",
+            "next_page",
+        )
+    )
+    if is_transport:
+        return ("TRANSPORT_EXCEPTION", orig_code, True)
+    # 3. 真正未知客户端异常：保留原错误码与异常类型，使用兜底码但标记不可盲目重试
+    return ("CLIENT_EXCEPTION", orig_code, False)
+
+
 @dataclass(frozen=True)
 class BaoStockQfqOhlc:
     """BaoStock前复权价格坐标，保持原始精度并与未复权事实隔离。"""
@@ -1055,23 +1137,36 @@ def fetch_baostock_price_window(
                         login_budget_batches += 1
                         login_batch_count_unknown += 1
                         api_call_count_unknown_batches += 1
-                        err_detail = f"{type(error).__name__}:{str(error)[:120]}"
+                        status_code, orig_err_code, retryable = (
+                            _classify_baostock_batch_exception(error)
+                        )
+                        sanitized_msg = _sanitize_error_text(error, max_len=240)
+                        err_detail = f"{orig_err_code}:{sanitized_msg[:120]}"
                         for symbol in symbols_to_query:
                             request_attempt = request_attempts[coordinate][symbol]
                             request_attempt["attempt_count"] += 1
-                            request_attempt["status"] = "CLIENT_EXCEPTION"
+                            request_attempt["status"] = status_code
                             request_attempt["local_error"] = err_detail
                         errors.append(
                             {
                                 "adjustflag": adjustflag,
                                 "coordinate": coordinate,
                                 "attempt": attempt,
+                                "session_range": (
+                                    f"{session_segments[0][0].isoformat()}..{session_segments[-1][-1].isoformat()}"
+                                    if session_segments
+                                    else None
+                                ),
                                 "symbols": list(symbols_to_query),
-                                "status": "CLIENT_EXCEPTION",
+                                "status": status_code,
+                                "error_code": orig_err_code,
                                 "error_type": type(error).__name__,
-                                "error_message": str(error)[:240],
+                                "error_message": sanitized_msg,
+                                "retryable": retryable,
                             }
                         )
+                        if not retryable:
+                            break
                         continue
                     if not isinstance(network_response, Mapping):
                         network_response = {}

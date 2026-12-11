@@ -10351,6 +10351,9 @@ class DataJobCoordinator:
         task["unit_counts"] = unit_counts
         task["stage_summary"] = stage_summary
         task["recent_activity"] = self._recent_activity(all_rows, limit=8)
+        task["error_summary"] = self._build_job_error_summary(
+            task, unit_counts=unit_counts, stage_summary=stage_summary
+        )
         if task.get("status") == "RUNNING":
             live = self._get_live_progress(task["job_id"])
             if live is not None:
@@ -10812,6 +10815,147 @@ class DataJobCoordinator:
         }
 
     @staticmethod
+    def _sanitize_error_message(raw_message: Any, *, max_len: int = 1000) -> str:
+        """S03：脱敏错误说明，不暴露口令、令牌或私密连接串。"""
+        import re
+
+        text = str(raw_message or "").strip()
+        if not text:
+            return ""
+        text = re.sub(
+            r"(?i)(password|passwd|pwd|token|secret|api_key)\s*[=:]\s*[^\s,;'\"]+",
+            r"\1=***",
+            text,
+        )
+        text = re.sub(r"postgresql://[^@\s]+@", "postgresql://***@", text)
+        return text[:max_len]
+
+    @classmethod
+    def _build_job_error_summary(
+        cls,
+        task: Mapping[str, Any],
+        *,
+        unit_counts: Mapping[str, Any],
+        stage_summary: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """S03/S04：基于现役任务状态与阶段进度只读生成结构化错误诊断摘要，不新增表列。"""
+        job_status = str(task.get("status") or "").upper()
+        err_code = str(task.get("last_error_code") or "").strip()
+        err_msg = cls._sanitize_error_message(task.get("last_error_message") or "")
+        failed_stages: list[dict[str, Any]] = []
+        completed_stages = 0
+        for st in stage_summary:
+            f_cnt = int(st.get("failed") or 0)
+            inc_cnt = int(st.get("incomplete") or 0)
+            tot = int(st.get("total") or 0)
+            done = int(st.get("succeeded") or 0) + int(st.get("not_due") or 0)
+            if f_cnt > 0 or inc_cnt > 0:
+                failed_stages.append(
+                    {
+                        "stage_code": st.get("stage_code"),
+                        "stage_label": st.get("stage_label") or st.get("stage_code"),
+                        "failed_count": f_cnt,
+                        "incomplete_count": inc_cnt,
+                        "first_session": st.get("first_session"),
+                        "last_session": st.get("last_session"),
+                        "first_error": cls._sanitize_error_message(
+                            st.get("first_error") or "", max_len=300
+                        )
+                        or None,
+                    }
+                )
+            elif tot > 0 and done >= tot:
+                completed_stages += 1
+
+        has_error = bool(err_code or err_msg or failed_stages) or job_status in {
+            "FAILED",
+            "INCOMPLETE",
+            "BLOCKED",
+            "INTERRUPTED",
+        }
+        if not has_error:
+            return {
+                "has_error": False,
+                "category": "NONE",
+                "retryable": False,
+                "error_code": None,
+                "message": None,
+                "action_hint": None,
+                "failed_stages": [],
+                "completed_summary": (
+                    f"已完成 {completed_stages}/{len(stage_summary)} 个阶段"
+                    if stage_summary
+                    else None
+                ),
+            }
+
+        effective_code = err_code
+        effective_msg = err_msg
+        if not effective_msg and failed_stages:
+            first_stage_err = next(
+                (s["first_error"] for s in failed_stages if s.get("first_error")), ""
+            )
+            effective_msg = first_stage_err or ""
+
+        err_kind, _ = cls._classify_baostock_retry_error(effective_code, effective_msg)
+        code_u = effective_code.upper()
+        if (
+            code_u == "LARGE_INVALIDATION_CONFIRMATION_REQUIRED"
+            or "LARGE_INVALIDATION_CONFIRMATION_REQUIRED" in effective_msg
+        ):
+            category = "CONFIRMATION_REQUIRED"
+            retryable = True
+            action_hint = "触发大范围历史清空安全熔断：请核对受影响日期与对象范围，确认无异常后点击确认按钮继续，或在排查后重新运行。"
+        elif err_kind == "BLACKLIST_STOP":
+            category = "RATE_LIMIT_OR_RISK"
+            retryable = False
+            action_hint = "BaoStock 触发风控限流/黑名单保护：请勿短时间重复重试，建议间隔数小时或次日再试。"
+        elif job_status == "INTERRUPTED":
+            category = "RETRYABLE_INTERRUPTED"
+            retryable = True
+            action_hint = "任务曾因进程中断停止：已提交合法来源与研究均已保留，可直接再次点击日更/初始化从真实缺口续跑。"
+        elif err_kind == "TRANSIENT_RETRY" or code_u in {
+            "BAOSTOCK_RETRY_EXHAUSTED",
+            "TRANSPORT_EXCEPTION",
+        }:
+            category = "RETRYABLE_NETWORK"
+            retryable = True
+            action_hint = "外部来源网络/分页临时异常：已提交的前序阶段不会重做，排查网络后可直接再次点击日更从断点续跑。"
+        elif job_status == "BLOCKED" or code_u.startswith(
+            ("BLOCKED_", "NOT_AUTHORIZED")
+        ):
+            category = "BLOCKED_AUTHORIZATION"
+            retryable = False
+            action_hint = (
+                "当前受权限或前置依赖阻断：请按说明开启对应授权或补齐前置条件后再运行。"
+            )
+        elif job_status == "INCOMPLETE" and not err_code:
+            category = "PARTIAL_INCOMPLETE"
+            retryable = True
+            action_hint = "部分阶段因依赖或来源缺证未闭合，独立已完成阶段已保留；补齐缺失输入后再次点击日更即可仅补剩余缺口。"
+        else:
+            category = "CONTRACT_OR_CONFIG"
+            retryable = False
+            action_hint = "数据合同、SQL 或配置类不可恢复错误：已提交合法历史受保护，不建议盲目重试，请根据错误码排查修复后再运行。"
+
+        done_units = int(unit_counts.get("succeeded") or 0) + int(
+            unit_counts.get("not_due") or 0
+        )
+        total_units = int(unit_counts.get("total") or 0)
+        return {
+            "has_error": True,
+            "category": category,
+            "retryable": retryable,
+            "error_code": effective_code or None,
+            "message": effective_msg or None,
+            "action_hint": action_hint,
+            "failed_stages": failed_stages[:8],
+            "completed_summary": (
+                f"已闭合 {completed_stages}/{len(stage_summary)} 个阶段（{done_units}/{total_units} 单元）"
+            ),
+        }
+
+    @staticmethod
     def _classify_baostock_retry_error(
         error_code: str, error_message: str
     ) -> tuple[str, str]:
@@ -10827,6 +10971,21 @@ class DataJobCoordinator:
             "BLOCKED_",
             "NOT_AUTHORIZED",
             "DATA_JOB_",
+            "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
+            "CONTRACT_ERROR",
+            "CONTRACTERROR",
+            "VALUEERROR",
+            "TYPEERROR",
+            "KEYERROR",
+            "ATTRIBUTEERROR",
+            "SYNTAXERROR",
+            "PROGRAMMINGERROR",
+            "INTEGRITYERROR",
+            "UNDEFINEDCOLUMN",
+            "UNDEFINEDTABLE",
+            "CHECKVIOLATION",
+            "UNIQUEVIOLATION",
+            "FOREIGNKEYVIOLATION",
             "BAOSTOCK_TARGET_BASIC_MISMATCH",
             "RESET_BAOSTOCK_TARGET_BASIC_MISMATCH",
             "BAOSTOCK_BASIC_",
@@ -10842,6 +11001,8 @@ class DataJobCoordinator:
             "BAOSTOCK_STOCK_BASIC_TYPE_",
             "BAOSTOCK_STOCK_BASIC_STATUS_",
             "BAOSTOCK_STOCK_BASIC_DATE_",
+            "BAOSTOCK_REQUEST_CLOCK_INVALID",
+            "CAPTURE_REQUEST_READBACK_MISMATCH",
         )
         if code_u.startswith(deterministic_fatal_prefixes) or (
             code_u.startswith("EX_DIVIDEND_")
@@ -10909,28 +11070,32 @@ class DataJobCoordinator:
             resumed.get("progress", ()) if isinstance(resumed, Mapping) else ()
         )
         persisted_closed_map: dict[tuple[str, date, str], str] = {}
+        persisted_open_rows: dict[tuple[str, date, str], Mapping[str, Any]] = {}
         for p_unit in persisted_progress:
             if not isinstance(p_unit, Mapping):
                 continue
-            p_status = p_unit.get("status")
+            p_status = str(p_unit.get("status") or "")
+            p_sess = p_unit.get("target_session")
+            if isinstance(p_sess, str):
+                p_sess = date.fromisoformat(p_sess)
+            if not isinstance(p_sess, date):
+                continue
+            p_key = (
+                str(p_unit.get("stage_code") or ""),
+                p_sess,
+                str(p_unit.get("business_table") or ""),
+            )
             if p_status in closed_statuses and (
                 p_status in {"NOT_DUE", "SKIPPED_BY_USER", "SKIPPED_NOT_IMPLEMENTED"}
                 or p_unit.get("verified_at") is not None
             ):
-                p_sess = p_unit.get("target_session")
-                if isinstance(p_sess, str):
-                    p_sess = date.fromisoformat(p_sess)
-                if isinstance(p_sess, date):
-                    persisted_closed_map[
-                        (
-                            str(p_unit.get("stage_code") or ""),
-                            p_sess,
-                            str(p_unit.get("business_table") or ""),
-                        )
-                    ] = str(p_status)
-        if not persisted_closed_map:
+                persisted_closed_map[p_key] = p_status
+            elif p_status in {"NOT_STARTED", "INCOMPLETE", "FAILED", "INTERRUPTED"}:
+                persisted_open_rows[p_key] = p_unit
+        if not persisted_closed_map and not persisted_open_rows:
             return dict(plan)
-        synced_units = []
+        synced_units: list[Any] = []
+        seen_keys: set[tuple[str, date, str]] = set()
         for unit in plan.get("stage_units", ()):
             if isinstance(unit, Mapping):
                 u_sess = unit.get("target_session")
@@ -10941,14 +11106,48 @@ class DataJobCoordinator:
                     u_sess,
                     str(unit.get("business_table") or ""),
                 )
+                if isinstance(u_sess, date):
+                    seen_keys.add(u_key)
                 closed_st = persisted_closed_map.get(u_key)
-                if closed_st is not None and unit.get("status") == "NOT_STARTED":
+                if closed_st is not None and unit.get("status") in {
+                    "NOT_STARTED",
+                    "INCOMPLETE",
+                    "FAILED",
+                    "INTERRUPTED",
+                }:
                     updated_unit = dict(unit)
                     updated_unit["status"] = closed_st
                     synced_units.append(updated_unit)
                     continue
             synced_units.append(unit)
-        return {**plan, "stage_units": synced_units}
+        # S10：若前序阶段已将动态重算单元持久化至 data_job_progress，断点续跑时补回内存 plan，避免丢失动态失效工作。
+        for p_key, p_unit in persisted_open_rows.items():
+            if p_key not in seen_keys:
+                synced_units.append(
+                    {
+                        "stage_order": int(p_unit.get("stage_order") or 99),
+                        "stage_code": p_key[0],
+                        "target_session": p_key[1],
+                        "business_table": p_key[2],
+                        "planned_units": int(p_unit.get("planned_units") or 1),
+                        "status": "NOT_STARTED",
+                    }
+                )
+        updated_plan = {**plan, "stage_units": synced_units}
+        # 同步剔除已闭合的前段价格日期，避免自动断点续跑重复进入已提交前段
+        raw_price_out = updated_plan.get("baostock_price_output_sessions")
+        if isinstance(raw_price_out, (list, tuple)):
+            closed_price_days = {
+                k[1].isoformat()
+                for k in persisted_closed_map
+                if k[0] == "SOURCE_BAOSTOCK_PRICES"
+            }
+            if closed_price_days:
+                remaining_price_days = [
+                    d for d in raw_price_out if str(d) not in closed_price_days
+                ]
+                updated_plan["baostock_price_output_sessions"] = remaining_price_days
+        return updated_plan
 
     def _execute_job(self, job_id: UUID, plan: Mapping[str, Any]) -> None:
         from stock_a.sources import local_cache
@@ -11168,7 +11367,9 @@ class DataJobCoordinator:
                         return
                     except Exception as error:  # noqa: BLE001
                         error_code = str(getattr(error, "code", type(error).__name__))
-                        error_message = str(error)[:1000]
+                        error_message = self._sanitize_error_message(
+                            error, max_len=1000
+                        )
                         err_kind, friendly_msg = self._classify_baostock_retry_error(
                             error_code, error_message
                         )
@@ -14046,6 +14247,22 @@ def _execute_baostock_universe_stage(
                     universe_deleted_by_tbl[str(tbl_k)] = universe_deleted_by_tbl.get(
                         str(tbl_k), 0
                     ) + int(cnt_v)
+        inv_sessions = inv_report.get("invalidated_sessions") or ()
+        if inv_sessions and isinstance(plan, dict):
+            acc_hist = plan.setdefault(
+                "_cumulative_invalidation_deleted_hist_sessions", set()
+            )
+            for s_item in inv_sessions:
+                try:
+                    d_item = (
+                        s_item
+                        if type(s_item) is date
+                        else date.fromisoformat(str(s_item))
+                    )
+                except ValueError:
+                    continue
+                if d_item != cutoff:
+                    acc_hist.add(d_item)
 
     if basic_unit is not None and basic_names_only_repair:
         from stock_a.storage.postgres import baostock_price_facts
@@ -14145,6 +14362,9 @@ def _execute_baostock_universe_stage(
                 current_job_id=job_id,
                 max_unconfirmed_invalidation_days=guard_days,
                 confirmed_invalidation_fingerprint=confirmed_fp,
+                prior_deleted_sessions=(
+                    plan.get("_cumulative_invalidation_deleted_hist_sessions") or None
+                ),
             )
         except LargeInvalidationConfirmationRequiredError as guard_err:
             raise DataJobError(
@@ -14406,6 +14626,9 @@ def _execute_baostock_universe_stage(
                 current_job_id=job_id,
                 max_unconfirmed_invalidation_days=guard_days,
                 confirmed_invalidation_fingerprint=confirmed_fp,
+                prior_deleted_sessions=(
+                    plan.get("_cumulative_invalidation_deleted_hist_sessions") or None
+                ),
             )
         except LargeInvalidationConfirmationRequiredError as guard_err:
             raise DataJobError(
@@ -15364,6 +15587,7 @@ def _execute_baostock_source_stage(
             "paired capture已存请求代码不属于当前BaoStock动态总体。",
             status=409,
         )
+    roster_window_changed_symbols: set[str] = set()
     for symbol, roster_item in roster_by_symbol.items():
         eligible = tuple(eligible_sessions_by_symbol[symbol])
         if (
@@ -15371,15 +15595,13 @@ def _execute_baostock_source_stage(
             or roster_item.get("eligible_start_session") != eligible[0].isoformat()
             or roster_item.get("eligible_end_session") != eligible[-1].isoformat()
         ):
-            raise DataJobError(
-                "BAOSTOCK_CAPTURE_ROSTER_ELIGIBLE_WINDOW_MISMATCH",
-                f"paired capture代码{symbol}上市有效窗口与当前BaoStock名单不同。",
-                status=409,
-            )
-    if not bool(plan.get("_baostock_price_subsegment")):
-        data_job_pg.set_job_source_capture(
-            config, job_id=job_id, source_capture_id=source_capture_id
-        )
+            # S07：主资料合法更新上市/退市边界后，不因旧 roster 窗口元数据直接 409 死锁续跑；
+            # 仅标记该股需按最新有效窗重核实际 PG 覆盖，绝不误拒其他正常股票。
+            roster_window_changed_symbols.add(symbol)
+    # S09：任务头 source_capture_id 仅作有限展示参考，不再充当跨段/续跑单捕获阻断门槛。
+    data_job_pg.set_job_source_capture(
+        config, job_id=job_id, source_capture_id=source_capture_id
+    )
     names_result = baostock_price_facts.persist_baostock_basic_names(
         dict(config),
         source_capture_id=source_capture_id,
@@ -15450,9 +15672,9 @@ def _execute_baostock_source_stage(
             for coord in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED")
             if pre_coord_complete.get(coord) is not True
         ]
-        if incomplete_coords and any(
-            request_complete_symbols[c] for c in incomplete_coords
-        ):
+        # S07：PG 完整优先——无论是否复用旧 capture_id，普通补缺均按实际 (source_symbol, session_date, coordinate)
+        # 核对 PG 已存合法行，仅对真实缺行证券发起补采，绝不因单股缺行或同日异捕获把已完整的全市场股票踢出重采。
+        if incomplete_coords:
             from stock_a.storage.postgres import source_raw as _sr_verify
 
             with _sr_verify._transaction(
@@ -15471,10 +15693,6 @@ def _execute_baostock_source_stage(
                     "RAW_UNADJUSTED": {},
                     "FORWARD_ADJUSTED": {},
                 }
-                caps_by_coord_day: dict[str, dict[date, set[int]]] = {
-                    "RAW_UNADJUSTED": {},
-                    "FORWARD_ADJUSTED": {},
-                }
                 for (
                     sym_v,
                     day_v,
@@ -15488,53 +15706,33 @@ def _execute_baostock_source_stage(
                         present_days["RAW_UNADJUSTED"].setdefault(sym_str, set()).add(
                             day_v
                         )
-                        caps_by_coord_day["RAW_UNADJUSTED"].setdefault(
-                            day_v, set()
-                        ).add(int(raw_cap_v))
                     if qfq_cap_v is not None and qfq_qual_v is not None:
                         present_days["FORWARD_ADJUSTED"].setdefault(sym_str, set()).add(
                             day_v
                         )
-                        caps_by_coord_day["FORWARD_ADJUSTED"].setdefault(
-                            day_v, set()
-                        ).add(int(qfq_cap_v))
             for coordinate in incomplete_coords:
-                missing_days_in_coord: set[date] = set()
-                for symbol in list(request_complete_symbols[coordinate]):
+                for symbol in universe:
+                    needed_days = set(eligible_sessions_by_symbol.get(symbol, ()))
+                    if not needed_days:
+                        request_complete_symbols[coordinate].add(symbol)
+                        continue
+                    actual_days = present_days[coordinate].get(symbol, set())
+                    missing = needed_days - actual_days
+                    if not missing:
+                        # 该股在本段全部应有交易日已有合法 PG 行，直接跳过外采与缓存读
+                        request_complete_symbols[coordinate].add(symbol)
+                        continue
                     req_row = (
                         roster_by_symbol.get(symbol, {})
                         .get("coordinates", {})
                         .get(coordinate, {})
                     )
-                    if req_row.get("request_status") == "NO_DATA":
-                        continue
-                    needed_days = set(eligible_sessions_by_symbol.get(symbol, ()))
-                    actual_days = present_days[coordinate].get(symbol, set())
-                    missing = needed_days - actual_days
-                    if missing:
-                        request_complete_symbols[coordinate].discard(symbol)
-                        missing_days_in_coord.update(missing)
-                # 若缺行日（或同日已有不同捕获）包含不属于本次 source_capture_id 的旧捕获，
-                # 仅补单股会导致同日同坐标出现多捕获冲突，须统一重取该坐标以保持唯一捕获闭合。
-                conflict_days = {
-                    d
-                    for d in sessions
                     if (
-                        d in missing_days_in_coord
-                        and any(
-                            cid != source_capture_id
-                            for cid in caps_by_coord_day[coordinate].get(d, ())
-                        )
-                    )
-                    or len(caps_by_coord_day[coordinate].get(d, ())) > 1
-                }
-                if conflict_days:
-                    for symbol in list(request_complete_symbols[coordinate]):
-                        if any(
-                            d in conflict_days
-                            for d in eligible_sessions_by_symbol.get(symbol, ())
-                        ):
-                            request_complete_symbols[coordinate].discard(symbol)
+                        req_row.get("request_status") == "NO_DATA"
+                        and symbol not in roster_window_changed_symbols
+                    ):
+                        continue
+                    request_complete_symbols[coordinate].discard(symbol)
     persisted_attempts: dict[str, dict[str, Mapping[str, Any]]] = {
         "RAW_UNADJUSTED": {},
         "FORWARD_ADJUSTED": {},

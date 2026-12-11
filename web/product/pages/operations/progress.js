@@ -1018,30 +1018,37 @@ export function mountJobProgressPanel(container, { mode }) {
 
     body.appendChild(hero);
 
-    // 失败时醒目报错条（含大范围历史清空安全熔断确认入口）
-    if (errorText) {
+    // 失败或部分未完成时醒目报错条（含分类、失败范围、已完成范围、可重试建议及大范围清空熔断确认入口）
+    const errSummary = job.error_summary || null;
+    if (errorText || errSummary?.has_error) {
       const errBox = document.createElement("div");
       errBox.className = "ops-error-banner text-sm";
+      const displayErrText =
+        errorText ||
+        (errSummary?.error_code && errSummary?.message
+          ? `[${errSummary.error_code}] ${errSummary.message}`
+          : errSummary?.message || errSummary?.error_code || "存在未完成阶段");
       const isLargeInvalidationGuard =
         job.last_error_code === "LARGE_INVALIDATION_CONFIRMATION_REQUIRED" ||
-        String(errorText).includes(
+        errSummary?.category === "CONFIRMATION_REQUIRED" ||
+        String(displayErrText).includes(
           "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
         ) ||
-        String(errorText).includes("安全熔断保护");
+        String(displayErrText).includes("安全熔断保护");
       if (isLargeInvalidationGuard) {
         const msgSpan = document.createElement("span");
-        msgSpan.textContent = `⚠️ ${errorText}`;
+        msgSpan.textContent = `⚠️ ${displayErrText}`;
         const confirmBtn = document.createElement("button");
         confirmBtn.type = "button";
         confirmBtn.className = "btn btn-sm btn-danger";
         confirmBtn.style.marginLeft = "12px";
         confirmBtn.textContent = "确认大范围清空并继续";
-        const fpMatch = String(errorText).match(/invfp:[0-9a-f]{16}/i);
+        const fpMatch = String(displayErrText).match(/invfp:[0-9a-f]{16}/i);
         const invalidationFingerprint = fpMatch ? fpMatch[0] : null;
         confirmBtn.addEventListener("click", () => {
           openConfirmModal({
             title: "⚠️ 确认继续执行大范围历史清空与重算",
-            bodyText: `${errorText}\n\n点击「确认继续」将按以上确认指纹放行本次大范围历史下游清空并继续恢复原任务范围（若实际范围或对象变化将自动重新拦截）；若怀疑存在异常，请点击「取消」先排查。`,
+            bodyText: `${displayErrText}\n\n点击「确认继续」将按以上确认指纹放行本次大范围历史下游清空并继续恢复原任务范围（若实际范围或对象变化将自动重新拦截）；若怀疑存在异常，请点击「取消」先排查。`,
             confirmLabel: "确认继续",
             cancelLabel: "取消（先排查）",
             danger: true,
@@ -1058,7 +1065,48 @@ export function mountJobProgressPanel(container, { mode }) {
         });
         errBox.append(msgSpan, confirmBtn);
       } else {
-        errBox.textContent = `失败原因：${errorText}`;
+        const topLine = document.createElement("div");
+        const retryPill = document.createElement("span");
+        retryPill.className = `ops-stage-pill ${errSummary?.retryable ? "is-incomplete" : "is-failed"}`;
+        retryPill.style.marginRight = "8px";
+        retryPill.textContent =
+          errSummary?.category === "RATE_LIMIT_OR_RISK"
+            ? "风控保护·勿频繁重试"
+            : errSummary?.retryable
+              ? "可断点续跑"
+              : "需排查修复";
+        const reasonSpan = document.createElement("span");
+        reasonSpan.textContent = `失败/未完原因：${displayErrText}`;
+        topLine.append(retryPill, reasonSpan);
+        errBox.appendChild(topLine);
+        const metaParts = [];
+        if (
+          Array.isArray(errSummary?.failed_stages) &&
+          errSummary.failed_stages.length > 0
+        ) {
+          const scopeText = errSummary.failed_stages
+            .slice(0, 3)
+            .map(
+              (s) =>
+                `${s.stage_label || s.stage_code}（${formatDateRange(s.first_session, s.last_session)}）`,
+            )
+            .join("、");
+          metaParts.push(`受影响范围：${scopeText}`);
+        }
+        if (errSummary?.completed_summary) {
+          metaParts.push(errSummary.completed_summary);
+        }
+        if (errSummary?.action_hint) {
+          metaParts.push(`建议：${errSummary.action_hint}`);
+        }
+        if (metaParts.length > 0) {
+          const hintLine = document.createElement("div");
+          hintLine.className = "mono";
+          hintLine.style.marginTop = "4px";
+          hintLine.style.opacity = "0.9";
+          hintLine.textContent = metaParts.join(" ｜ ");
+          errBox.appendChild(hintLine);
+        }
       }
       body.appendChild(errBox);
     }
@@ -1208,6 +1256,12 @@ export function mountJobProgressPanel(container, { mode }) {
           ["开始时间", formatTimestamp(job.started_at)],
           ["完成时间", formatTimestamp(job.completed_at || job.finished_at)],
           ["首错信息", errorText || "无"],
+          [
+            "错误分类 / 重试建议",
+            errSummary?.has_error
+              ? `${errSummary.category}（${errSummary.retryable ? "可断点续跑" : "不可盲目重试"}）${errSummary.action_hint ? ` · ${errSummary.action_hint}` : ""}`
+              : "无异常",
+          ],
         ],
       }),
     );
