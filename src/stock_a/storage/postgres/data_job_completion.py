@@ -1641,7 +1641,11 @@ def _compute_module_completion_watermarks_in_cursor(
                 )
             ]
         existing_tables: set[str] = set()
-        raw_counts_by_capture_session: dict[tuple[int, date], int] = {}
+        price_ledger_invalidated_days: set[date] = set()
+        price_ledger_complete_counts: dict[date, int] = {}
+        price_total_rows_by_session: dict[date, int] = {}
+        price_verified_raw_by_session: dict[date, int] = {}
+        price_verified_qfq_by_session: dict[date, int] = {}
         fact_counts_by_table_session: dict[str, dict[date, int]] = {}
         cumulative_counts_by_capture: dict[str, dict[int, dict[date, int]]] = {}
         pb_cont_incomplete_sessions: set[date] = set()
@@ -1687,31 +1691,158 @@ def _compute_module_completion_watermarks_in_cursor(
                     "stock.source_d0_formal_admission_day_facts",
                 }
             )
-        if "stock.source_raw_daily" in existing_tables and (
-            not fast_plan_mode or "stock.source_raw_daily" in completed_progress_tables
-        ):
-            cursor.execute(
-                """SELECT source_capture_id,session_date,count(*)::bigint
-                   FROM stock.source_raw_daily
-                   WHERE session_date<=%s
-                   GROUP BY source_capture_id,session_date""",
-                (cutoff,),
-            )
-            raw_counts_by_capture_session = {
-                (int(capture_id), session): int(count)
-                for capture_id, session, count in cursor.fetchall()
-                if capture_id is not None and session is not None
+        price_progress_sessions: list[date] = sorted(
+            {
+                r[1]
+                for r in rows
+                if r[2] == "stock.source_raw_daily"
+                and r[3] in _COMPLETE_PROGRESS_STATUSES
+                and r[4] is not None
+                and r[5] is not None
+                and int(r[4]) == int(r[5])
+                and isinstance(r[1], date)
             }
+        )
+        if "stock.source_raw_daily" in existing_tables and price_progress_sessions:
+            raw_source_ledger: dict[date, dict[str, Any]] = {}
+            qfq_source_ledger: dict[date, dict[str, Any]] = {}
+            if "stock.source_session_completeness" in existing_tables:
+                raw_source_ledger = (
+                    completeness_ledger.read_source_session_completeness_in_cursor(
+                        cursor,
+                        source_domain="BAOSTOCK_RAW",
+                        sessions=price_progress_sessions,
+                        cutoff=cutoff,
+                    )
+                )
+                qfq_source_ledger = (
+                    completeness_ledger.read_source_session_completeness_in_cursor(
+                        cursor,
+                        source_domain="BAOSTOCK_QFQ",
+                        sessions=price_progress_sessions,
+                        cutoff=cutoff,
+                    )
+                )
+            for day in price_progress_sessions:
+                raw_rec = raw_source_ledger.get(day)
+                qfq_rec = qfq_source_ledger.get(day)
+                coord_invalid = False
+                for coord_rec in (raw_rec, qfq_rec):
+                    if coord_rec is None:
+                        continue
+                    c_status = coord_rec.get("completeness_status")
+                    c_reason = coord_rec.get("invalidated_reason")
+                    c_through = coord_rec.get("input_through_session")
+                    c_expected = coord_rec.get("expected_entity_count")
+                    if (
+                        c_status == "STALE"
+                        or c_reason == "PRICE_UNIVERSE_SOURCE_CONFLICT"
+                        or (
+                            c_status == "INCOMPLETE"
+                            and c_expected is not None
+                            and c_reason != "PRICE_UNIVERSE_EVIDENCE_MISSING"
+                        )
+                        or (
+                            c_status == "COMPLETE"
+                            and (c_through is None or c_through > cutoff)
+                        )
+                    ):
+                        coord_invalid = True
+                        break
+                if coord_invalid:
+                    price_ledger_invalidated_days.add(day)
+                    continue
+                if (
+                    raw_rec is not None
+                    and qfq_rec is not None
+                    and raw_rec.get("completeness_status") == "COMPLETE"
+                    and qfq_rec.get("completeness_status") == "COMPLETE"
+                    and raw_rec.get("expected_entity_count") is not None
+                    and qfq_rec.get("expected_entity_count") is not None
+                    and int(raw_rec["actual_entity_count"])
+                    == int(raw_rec["expected_entity_count"])
+                    and int(qfq_rec["actual_entity_count"])
+                    == int(qfq_rec["expected_entity_count"])
+                    and int(raw_rec["actual_entity_count"])
+                    == int(qfq_rec["actual_entity_count"])
+                ):
+                    price_ledger_complete_counts[day] = int(
+                        raw_rec["actual_entity_count"]
+                    )
+
+            price_sql_verify_sessions = [
+                day
+                for day in price_progress_sessions
+                if day not in price_ledger_invalidated_days
+                and (not fast_plan_mode or day not in price_ledger_complete_counts)
+            ]
+            if price_sql_verify_sessions:
+                raw_join_sql, raw_where_sql = (
+                    completeness_ledger._build_verified_price_join_and_where_sql(
+                        raw=True, day_expr="p.session_date"
+                    )
+                )
+                qfq_join_sql, qfq_where_sql = (
+                    completeness_ledger._build_verified_price_join_and_where_sql(
+                        raw=False, day_expr="p.session_date"
+                    )
+                )
+                cursor.execute(
+                    """SELECT p.session_date, count(*)::bigint
+                       FROM stock.source_raw_daily p
+                       WHERE p.session_date = ANY(%s::date[])
+                       GROUP BY p.session_date""",
+                    (price_sql_verify_sessions,),
+                )
+                for sess, cnt in cursor.fetchall():
+                    if sess is not None:
+                        price_total_rows_by_session[sess] = int(cnt)
+                # 防止 PG 优化器低估 source_capture_requests 行数退化为 Nested Loop 全表重扫，
+                # 仅在当前批量双坐标核验期间临时关闭 nestloop 并随即恢复。
+                cursor.execute("SHOW enable_nestloop")
+                prev_nestloop_row = cursor.fetchone()
+                prev_nestloop = (
+                    str(prev_nestloop_row[0]).lower()
+                    if prev_nestloop_row and prev_nestloop_row[0] is not None
+                    else "on"
+                )
+                try:
+                    cursor.execute("SET LOCAL enable_nestloop = off")
+                    cursor.execute("SET LOCAL work_mem = '64MB'")
+                    cursor.execute(
+                        f"""SELECT p.session_date, count(DISTINCT p.source_symbol)::bigint
+                            FROM stock.source_raw_daily p
+                            {raw_join_sql}
+                            WHERE p.session_date = ANY(%s::date[])
+                              AND c.range_end_session <= %s
+                              AND {raw_where_sql}
+                            GROUP BY p.session_date""",
+                        ("RAW_UNADJUSTED", "3", price_sql_verify_sessions, cutoff),
+                    )
+                    for sess, cnt in cursor.fetchall():
+                        if sess is not None:
+                            price_verified_raw_by_session[sess] = int(cnt)
+                    cursor.execute(
+                        f"""SELECT p.session_date, count(DISTINCT p.source_symbol)::bigint
+                            FROM stock.source_raw_daily p
+                            {qfq_join_sql}
+                            WHERE p.session_date = ANY(%s::date[])
+                              AND c.range_end_session <= %s
+                              AND {qfq_where_sql}
+                            GROUP BY p.session_date""",
+                        ("FORWARD_ADJUSTED", "2", price_sql_verify_sessions, cutoff),
+                    )
+                    for sess, cnt in cursor.fetchall():
+                        if sess is not None:
+                            price_verified_qfq_by_session[sess] = int(cnt)
+                finally:
+                    cursor.execute(
+                        "SET LOCAL enable_nestloop = on"
+                        if prev_nestloop == "on"
+                        else "SET LOCAL enable_nestloop = off"
+                    )
 
         fact_counts_by_table_session: dict[str, dict[date, int]] = {}
-        if (
-            "stock.source_raw_daily" in existing_tables
-            and raw_counts_by_capture_session
-        ):
-            by_day_raw: dict[date, int] = {}
-            for (_cid, sess), cnt in raw_counts_by_capture_session.items():
-                by_day_raw[sess] = by_day_raw.get(sess, 0) + cnt
-            fact_counts_by_table_session["stock.source_raw_daily"] = by_day_raw
         cumulative_counts_by_capture: dict[str, dict[int, dict[date, int]]] = {}
         for table_name in (
             "source_baostock_session_directory",
@@ -2438,11 +2569,25 @@ def _compute_module_completion_watermarks_in_cursor(
                     if cap_id is not None:
                         actual_cnt = basic_counts_by_capture.get(int(cap_id), 0)
                 elif tbl == "stock.source_raw_daily":
-                    cap_id = rec.get("source_capture_id")
-                    if cap_id is not None:
-                        actual_cnt = raw_counts_by_capture_session.get(
-                            (int(cap_id), target_session), 0
-                        )
+                    # K01：按业务日与合法双坐标覆盖核验完成状态，代表捕获 ID 仅作来源追溯，不作为全日过滤键。
+                    if target_session in price_ledger_invalidated_days:
+                        actual_cnt = -1
+                    elif (
+                        fast_plan_mode
+                        and target_session in price_ledger_complete_counts
+                    ):
+                        actual_cnt = price_ledger_complete_counts[target_session]
+                    else:
+                        total_cnt = price_total_rows_by_session.get(target_session, 0)
+                        raw_cnt = price_verified_raw_by_session.get(target_session, 0)
+                        qfq_cnt = price_verified_qfq_by_session.get(target_session, 0)
+                        if total_cnt == raw_cnt == qfq_cnt and (
+                            target_session not in price_ledger_complete_counts
+                            or price_ledger_complete_counts[target_session] == total_cnt
+                        ):
+                            actual_cnt = total_cnt
+                        else:
+                            actual_cnt = -1
                 elif tbl in {
                     "stock.source_baostock_session_directory",
                     "stock.source_market_index_daily",
