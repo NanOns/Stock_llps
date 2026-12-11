@@ -3272,11 +3272,9 @@ class DataJobCoordinator:
         }
 
     @staticmethod
-    @staticmethod
     def _sanitize_error_message(raw_message: Any, *, max_len: int = 1000) -> str:
         return sanitize_error_text(raw_message, max_len=max_len)
 
-    @classmethod
     @classmethod
     def _build_job_error_summary(
         cls,
@@ -3289,7 +3287,6 @@ class DataJobCoordinator:
             task, unit_counts=unit_counts, stage_summary=stage_summary
         )
 
-    @staticmethod
     @staticmethod
     def _classify_baostock_retry_error(
         error_code: str, error_message: str
@@ -3343,6 +3340,16 @@ class DataJobCoordinator:
                         },
                     )
                     try:
+                        pending_dynamic_units = execution_plan.pop(
+                            "_pending_dynamic_progress_units", None
+                        )
+                        if pending_dynamic_units:
+                            data_job_pg.register_dynamic_progress_units(
+                                self.config,
+                                job_id=job_id,
+                                units=pending_dynamic_units,
+                            )
+                            current_plan.pop("_pending_dynamic_progress_units", None)
                         if (
                             current_plan.get("mode") == "INITIALIZE"
                             and current_plan.get("initialization_mode")

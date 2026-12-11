@@ -44,7 +44,6 @@ from stock_a.sources.baostock.sdk_protocol import (
     _timestamp,
     _unavailable_result,
     _validate_adjustflag,
-    _verify_sdk_iteration_closed,
 )
 
 
@@ -1378,6 +1377,7 @@ def _query_daily_range_rows_impl(
                             seen_dates: set[str] = set()
                             skipped_unadjusted_in_qfq = 0
                             matched_qfq_rows = 0
+                            iteration_closed = False
                             try:
                                 for _ev_kind, _ev_payload in _iter_sdk_rows(
                                     result,
@@ -1411,6 +1411,7 @@ def _query_daily_range_rows_impl(
                                             session_pool.invalidate_persistent_session()
                                         break
                                     if _ev_kind == "CLOSED":
+                                        iteration_closed = True
                                         break
                                     values = _ev_payload
                                     if isinstance(values, (list, tuple)):
@@ -1503,23 +1504,11 @@ def _query_daily_range_rows_impl(
                                     local_error = local_error or (
                                         "RESPONSE_ROW_KEY_OR_COORDINATE_MISMATCH"
                                     )
-                                if complete:
-                                    closed_err = _verify_sdk_iteration_closed(
-                                        result,
-                                        sdk_page_size=_resolve_sdk_page_size(
-                                            result,
-                                            injected_transport=transport is not None,
-                                        ),
+                                if complete and not iteration_closed:
+                                    complete = False
+                                    local_error = (
+                                        local_error or "RESPONSE_ITERATION_NOT_CLOSED"
                                     )
-                                    if closed_err is not None:
-                                        complete = False
-                                        local_error = local_error or closed_err
-                                        if transport is None:
-                                            from stock_a.sources.baostock import (
-                                                session_pool,
-                                            )
-
-                                            session_pool.invalidate_persistent_session()
                             except Exception as error:
                                 complete = False
                                 local_error = local_error or (

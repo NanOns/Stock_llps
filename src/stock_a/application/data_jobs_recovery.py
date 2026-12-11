@@ -1193,30 +1193,50 @@ def _resolve_r03_session_snapshots_for_execution(
     return resolved_snapshots, snaps_for_endpoints
 
 
+def _is_persisted_progress_row_closed(row: Mapping[str, Any]) -> bool:
+    """判定 PG 持久进度行是否已合法闭合，不因 verified_at 单字段替代完整核验。"""
+    status = str(row.get("status") or "")
+    if status in {"NOT_DUE", "SKIPPED_BY_USER", "SKIPPED_NOT_IMPLEMENTED"}:
+        return True
+    verified_at = row.get("verified_at")
+    completed_at = row.get("completed_at")
+    if status == "CLEARED":
+        return verified_at is not None and completed_at is not None
+    if status in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}:
+        if verified_at is None or completed_at is None:
+            return False
+        verified_rows = row.get("verified_rows")
+        if type(verified_rows) is not int or verified_rows < 0:
+            return False
+        expected_rows = row.get("expected_rows")
+        if expected_rows is not None and (
+            type(expected_rows) is not int
+            or expected_rows < 0
+            or verified_rows != expected_rows
+        ):
+            return False
+        return True
+    return False
+
+
 def sync_plan_with_persisted_progress(
     config: Mapping[str, Any],
     *,
     job_id: UUID,
     plan: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """S10：断点续跑前将 PG 已核验落盘的完成单元与动态开放单元同步回内存 plan。
+    """S10/F02：断点续跑前将 PG 已核验落盘的完成单元与动态开放单元同步回内存 plan（纯只读）。
 
-    1. 已核验闭合单元（含 NOT_DUE / SKIPPED_* 或 verified_at 非空）同步为闭合态；
+    1. 已核验闭合单元（跳过态，或同时满足 verified_at/completed_at/行数核验）同步为闭合态；
     2. 原 plan 中为完成态、但在 PG 中因动态失效重开（NOT_STARTED/INCOMPLETE/FAILED/INTERRUPTED）的单元复位为 NOT_STARTED；
-    3. 缺失于原 plan 的动态开放业务单元一律通过 _apply_dynamic_recompute_units_to_plan 恢复真实规则键（如 formal_cohort_rule_id）、
-       module_output_sessions 及模块集合，禁止手工拼接 5 字段裸单元，亦禁止 SOURCE_ONLY 无授权扩研究；
-    4. 仅当 SOURCE_BAOSTOCK_PRICES 对应日期在 PG 中已闭合且双坐标台账均 COMPLETE 无脏边时，才从 baostock_price_output_sessions 剔除。
+    3. 缺失于原 plan 的动态开放业务单元复用 _apply_dynamic_recompute_units_to_plan 恢复真实规则键（如 formal_cohort_rule_id）、
+       module_output_sessions 及模块集合；
+    4. 保持 PG 中独立有效的已完成兄弟键不被误重开，不重复登记已存在的开放键，仅将 PG 缺失的必需动态单元输出到
+       updated_plan['_pending_dynamic_progress_units'] 供续跑 Coordinator 在执行前落库；
+    5. 同步恢复动态日期所需的价格捕获映射、画像窗口及历史 R03 快照绑定，不扩正式输出范围；
+    6. 仅当 SOURCE_BAOSTOCK_PRICES 对应日期在 PG 中已闭合且双坐标台账均 COMPLETE 无脏边时，才从 baostock_price_output_sessions 剔除。
     """
     resumed = data_job_pg.read_job(config, job_id=job_id)
-    closed_statuses = {
-        "COMPLETED",
-        "ALREADY_COMPLETE",
-        "NO_CHANGE",
-        "CLEARED",
-        "NOT_DUE",
-        "SKIPPED_BY_USER",
-        "SKIPPED_NOT_IMPLEMENTED",
-    }
     open_statuses = {"NOT_STARTED", "INCOMPLETE", "FAILED", "INTERRUPTED"}
     persisted_progress = (
         resumed.get("progress", ()) if isinstance(resumed, Mapping) else ()
@@ -1237,17 +1257,17 @@ def sync_plan_with_persisted_progress(
             p_sess,
             str(p_unit.get("business_table") or ""),
         )
-        if p_status in closed_statuses and (
-            p_status in {"NOT_DUE", "SKIPPED_BY_USER", "SKIPPED_NOT_IMPLEMENTED"}
-            or p_unit.get("verified_at") is not None
-        ):
+        if _is_persisted_progress_row_closed(p_unit):
             persisted_closed_map[p_key] = p_status
         elif p_status in open_statuses:
             persisted_open_rows[p_key] = p_unit
     if not persisted_closed_map and not persisted_open_rows:
-        return dict(plan)
+        cleaned = dict(plan)
+        cleaned.pop("_pending_dynamic_progress_units", None)
+        return cleaned
 
     updated_plan: dict[str, Any] = dict(plan)
+    updated_plan.pop("_pending_dynamic_progress_units", None)
     synced_units: list[Any] = []
     seen_keys: set[tuple[str, date, str]] = set()
     for unit in plan.get("stage_units", ()):
@@ -1283,7 +1303,7 @@ def sync_plan_with_persisted_progress(
         synced_units.append(unit)
     updated_plan["stage_units"] = synced_units
 
-    # S10：对缺失于原 plan 或已重开的动态开放单元，统一复用 _apply_dynamic_recompute_units_to_plan 恢复完整可执行结构
+    # S10/F02：对缺失于原 plan 或已重开的动态开放单元，统一复用 _apply_dynamic_recompute_units_to_plan 恢复完整可执行结构
     recompute_by_table: dict[str, set[str]] = {}
     cohort_rules_by_session: dict[str, set[str]] = {}
     unmapped_open_source_units: list[
@@ -1304,10 +1324,12 @@ def sync_plan_with_persisted_progress(
         if p_key not in seen_keys:
             unmapped_open_source_units.append((p_key, p_unit))
 
+    pending_dynamic_progress_units: list[dict[str, Any]] = []
+    all_dyn_days: list[date] = []
     if recompute_by_table:
         base_mods = set(updated_plan.get("base_modules") or ())
         research_mods = set(updated_plan.get("research_modules") or ())
-        _apply_dynamic_recompute_units_to_plan(
+        dyn_units_to_register, all_dyn_days, _ = _apply_dynamic_recompute_units_to_plan(
             updated_plan,
             recompute_sessions_by_table={
                 tbl: sorted(days) for tbl, days in recompute_by_table.items()
@@ -1323,6 +1345,50 @@ def sync_plan_with_persisted_progress(
         updated_plan["base_modules"] = sorted(base_mods)
         updated_plan["research_modules"] = sorted(research_mods)
 
+        def _unit_key_of(u: Mapping[str, Any]) -> tuple[str, date, str] | None:
+            u_sess = u.get("target_session")
+            if isinstance(u_sess, str) and u_sess:
+                u_sess = date.fromisoformat(u_sess)
+            if not isinstance(u_sess, date):
+                return None
+            return (
+                str(u.get("stage_code") or ""),
+                u_sess,
+                str(u.get("business_table") or ""),
+            )
+
+        # 保护 PG 中独立有效的已完成兄弟键，禁止被动态补齐误重开
+        protected_units: list[Any] = []
+        for u in updated_plan.get("stage_units", ()):
+            if isinstance(u, Mapping):
+                uk = _unit_key_of(u)
+                if (
+                    uk is not None
+                    and uk in persisted_closed_map
+                    and uk not in persisted_open_rows
+                    and u.get("status") in open_statuses
+                ):
+                    restored_u = dict(u)
+                    restored_u["status"] = persisted_closed_map[uk]
+                    protected_units.append(restored_u)
+                    continue
+            protected_units.append(u)
+        updated_plan["stage_units"] = protected_units
+        updated_plan["planned_unit_count"] = len(protected_units)
+
+        # 仅对 PG 缺失（既非已有开放键也非已核验闭合键）的必需动态单元排队登记，确保二次恢复幂等
+        seen_pending_keys: set[tuple[str, date, str]] = set()
+        for dyn_u in dyn_units_to_register:
+            if not isinstance(dyn_u, Mapping):
+                continue
+            uk = _unit_key_of(dyn_u)
+            if uk is None or uk in seen_pending_keys:
+                continue
+            if uk in persisted_open_rows or uk in persisted_closed_map:
+                continue
+            seen_pending_keys.add(uk)
+            pending_dynamic_progress_units.append(dict(dyn_u))
+
     if unmapped_open_source_units:
         stage_units_list = list(updated_plan.get("stage_units") or ())
         for (st_code, sess_d, b_tbl), p_unit in unmapped_open_source_units:
@@ -1336,6 +1402,89 @@ def sync_plan_with_persisted_progress(
             )
         updated_plan["stage_units"] = stage_units_list
         updated_plan["planned_unit_count"] = len(stage_units_list)
+
+    if pending_dynamic_progress_units:
+        updated_plan["_pending_dynamic_progress_units"] = pending_dynamic_progress_units
+
+    # F02：同步动态日期所需的价格捕获映射与画像窗口依赖（仅补缺，不扩正式输出范围）
+    if all_dyn_days:
+        raw_cutoff = updated_plan.get("research_cutoff")
+        cutoff_d = (
+            raw_cutoff
+            if isinstance(raw_cutoff, date)
+            else (
+                date.fromisoformat(raw_cutoff)
+                if isinstance(raw_cutoff, str) and raw_cutoff
+                else None
+            )
+        )
+        existing_ep_by_sess = dict(
+            updated_plan.get("endpoint_capture_ids_by_session") or {}
+        )
+        missing_ep_days = [
+            d for d in all_dyn_days if d.isoformat() not in existing_ep_by_sess
+        ]
+        if missing_ep_days and cutoff_d is not None:
+            from stock_a.application.data_jobs_price_stage import (
+                _check_baostock_prices_window_complete,
+            )
+
+            dyn_px = _check_baostock_prices_window_complete(
+                config,
+                sessions=missing_ep_days,
+                cutoff=cutoff_d,
+            )
+            existing_ep_by_coord = {
+                str(ck): dict(smap)
+                for ck, smap in (
+                    updated_plan.get("endpoint_capture_ids_by_session_coordinate") or {}
+                ).items()
+                if isinstance(smap, Mapping)
+            }
+            for ck, smap in dyn_px[
+                "endpoint_capture_ids_by_session_coordinate"
+            ].items():
+                coord_bucket = existing_ep_by_coord.setdefault(str(ck), {})
+                for s_iso, cap_val in smap.items():
+                    coord_bucket.setdefault(s_iso, cap_val)
+            updated_plan["endpoint_capture_ids_by_session_coordinate"] = (
+                existing_ep_by_coord
+            )
+            for s_iso, cap_val in dyn_px["endpoint_capture_ids_by_session"].items():
+                existing_ep_by_sess.setdefault(s_iso, cap_val)
+            updated_plan["endpoint_capture_ids_by_session"] = existing_ep_by_sess
+
+        raw_official_sessions = updated_plan.get("official_sessions")
+        base_prof_win = int(updated_plan.get("profile_history_session_count") or 0)
+        if (
+            isinstance(raw_official_sessions, Sequence)
+            and not isinstance(raw_official_sessions, (str, bytes))
+            and base_prof_win > 0
+        ):
+            off_idx_map: dict[date, int] = {}
+            for idx, item in enumerate(raw_official_sessions):
+                d_val = (
+                    item
+                    if isinstance(item, date)
+                    else (
+                        date.fromisoformat(item)
+                        if isinstance(item, str) and item
+                        else None
+                    )
+                )
+                if d_val is not None:
+                    off_idx_map[d_val] = idx
+            prof_win_map = dict(
+                updated_plan.get("profile_history_session_counts_by_session") or {}
+            )
+            changed_prof_win = False
+            for d_obj in all_dyn_days:
+                d_iso = d_obj.isoformat()
+                if d_iso not in prof_win_map and d_obj in off_idx_map:
+                    prof_win_map[d_iso] = min(base_prof_win, off_idx_map[d_obj] + 1)
+                    changed_prof_win = True
+            if changed_prof_win:
+                updated_plan["profile_history_session_counts_by_session"] = prof_win_map
 
     # 若动态恢复包含历史 R03 研究日，同步恢复原历史已完成快照绑定（避免退回当日快照）
     r03_tables = set(_R03_TABLE_BY_MODULE.values())

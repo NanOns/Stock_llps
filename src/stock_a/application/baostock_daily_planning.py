@@ -65,6 +65,7 @@ class BaoStockDailyJobError(ValueError):
         super().__init__(message)
 
 
+@dataclass(frozen=True)
 class BaoStockQfqOhlc:
     """BaoStock前复权价格坐标，保持原始精度并与未复权事实隔离。"""
 
@@ -75,6 +76,7 @@ class BaoStockQfqOhlc:
     preclose: FieldValue
 
 
+@dataclass(frozen=True)
 class BaoStockPriceWindowRecord:
     """一证券一官方会话的双坐标内存配对；缺Bar保持未知，不推断停牌。"""
 
@@ -93,6 +95,7 @@ class BaoStockPriceWindowRecord:
     valuation: BaoStockDailyValuation | None = None
 
 
+@dataclass(frozen=True)
 class BaoStockDailyValuation:
     captured_at: datetime
     values: Mapping[str, Decimal | None]

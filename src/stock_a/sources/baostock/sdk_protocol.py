@@ -52,6 +52,7 @@ def _invoke_sdk_call(
     return request_sdk_call(call, quota_counted=quota_counted)
 
 
+@dataclass(frozen=True)
 class BaoStockDailySourceCapture:
     """本进程内由真实SDK成功响应签发的单代码/单日/坐标原始行绑定。"""
 
@@ -65,6 +66,7 @@ class BaoStockDailySourceCapture:
     captured_at: datetime
 
 
+@dataclass(frozen=True)
 class BaoStockIdentitySourceCapture:
     """本进程内由真实SDK成功身份接口响应签发的内容摘要绑定。"""
 
@@ -642,15 +644,21 @@ def _resolve_sdk_page_size(result_set: Any, *, injected_transport: bool) -> int 
 def _has_explicit_sdk_eof_evidence(
     result_set: Any, *, observed_row_count: int | None = None
 ) -> bool:
-    """S05：检查结果集是否提供明确的合法整页终止证据（不虚构未知 SDK 标志）。"""
+    """S05/F04：检查结果集是否提供显式终止证据。
+
+    静态核查 baostock 0.9.3 resultset.py：真实 ResultData 无 page_eof/has_next_page/
+    expected_row_count/total_rows 属性（真实 SDK 满页正常结束时会请求下一页并将 data 置空、
+    cur_row_num 归零；若下一页空包断连则保持满页 data 与 cur_row_num >= page_size）。
+    以下属性仅在显式提供该合同的注入传输对象上生效，不代表真实 SDK 0.9.3 合同。
+    """
     if getattr(result_set, "page_eof", None) is True:
         return True
     if getattr(result_set, "has_next_page", None) is False:
         return True
-    if observed_row_count is not None:
+    if type(observed_row_count) is int and observed_row_count >= 0:
         for attr in ("expected_row_count", "total_rows"):
             val = getattr(result_set, attr, None)
-            if isinstance(val, int) and val == observed_row_count:
+            if type(val) is int and val == observed_row_count:
                 return True
     return False
 

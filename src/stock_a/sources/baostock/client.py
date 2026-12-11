@@ -81,6 +81,7 @@ from stock_a.sources.baostock.sdk_protocol import (
 )
 
 
+@dataclass(frozen=True)
 class BaoStockQuarterResponse:
     status: str
     captured_at: datetime

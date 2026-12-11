@@ -606,74 +606,52 @@ def read_source_session_completeness_in_cursor(
     return out
 
 
-def read_verified_price_symbol_days_in_cursor(
-    cursor: Any,
+def _build_verified_price_join_and_where_sql(
     *,
-    coordinate: str,
-    sessions: Sequence[date],
-    symbols: Sequence[str],
-) -> dict[str, set[date]]:
-    """S07：按与 completeness_ledger 完全同口径的合法性判据，批量读取各证券已核验合法覆盖的交易日集合。
+    raw: bool,
+    day_expr: str,
+) -> tuple[str, str]:
+    """S07/F05：构造逐键覆盖 Reader 与聚合台账共用的核心合法价格覆盖 JOIN/WHERE 谓词。
 
-    严格核验：
-    1. stock.source_captures（provider/capture_uuid/source_time_quality/source_clock_role/
-       source_available_at/unit_contract_version/validated_at/price_coordinates/日期范围）；
-    2. stock.source_capture_requests（capture_id/source_code/adjustment_flag/attempt_count/
-       时钟顺序/range与eligible有效窗）；
-    3. 三条合法覆盖分支之一：
-       (a) COMPLETED + response_row_count>0 + completed_through>=eligible_end + TARGET_PRESENT + (OBSERVED 或确认停牌 tradestatus=0)；
-       (b) TARGET_MISSING + UNKNOWN + 完整 BAOSTOCK_UNIVERSE 确证停牌（SUSPENDED）+ 合法 NO_DATA/COMPLETED 请求；
-       (c) 仅 FORWARD_ADJUSTED：已证 IPO 当日 RAW TARGET_PRESENT 且 QFQ TARGET_MISSING(QFQ_BAR_NOT_RETURNED) 合法例外。
-    无证缺 Bar、坏质量、失败/过期请求占位均不计入合法覆盖。
+    保证两处共享同一套：
+    1. p.source_code 与 p.source_symbol 规范化一致（lower(p.source_code)=lower(p.source_symbol)）；
+    2. source_captures 捕获质量/时钟/坐标/日期范围约束；
+    3. source_capture_requests 请求代码/坐标/尝试时钟/range与eligible有效窗自洽约束；
+    4. 三条合法覆盖分支（正常 PRESENT+质量/停牌、确证停牌 TARGET_MISSING、IPO 首日合法 QFQ 缺失）。
+    调用方须按顺序提供两个占位参数：(coord, flag)。
     """
-    ordered_days = sorted({d for d in sessions if type(d) is date})
-    ordered_syms = sorted(
-        {str(s).strip().upper() for s in symbols if isinstance(s, str) and s.strip()}
-    )
-    if not ordered_days or not ordered_syms:
-        return {}
-    coord_u = str(coordinate or "").strip().upper()
-    if coord_u not in {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}:
-        raise ValueError(f"非法价格坐标: {coordinate}")
-    raw = coord_u == "RAW_UNADJUSTED"
-    flag = "3" if raw else "2"
     cap = "raw_source_capture_id" if raw else "qfq_source_capture_id"
     bar = "bar_status" if raw else "qfq_bar_status"
     quality = "price_quality" if raw else "qfq_price_quality"
     prefix = "raw" if raw else "qfq"
-
-    verified_by_symbol: dict[str, set[date]] = {}
-    for start in range(0, len(ordered_days), 60):
-        day_chunk = ordered_days[start : start + 60]
-        cursor.execute(
-            f"""SELECT p.source_symbol, p.session_date
-                FROM stock.source_raw_daily p
+    join_sql = f"""
                 JOIN stock.source_captures c ON c.capture_id = p.{cap}
                   AND c.provider = 'BAOSTOCK' AND c.capture_uuid IS NOT NULL
                   AND c.source_time_quality = 'NON_PIT_OBSERVED'
                   AND c.source_clock_role = 'BAOSTOCK_QUERY_CAPTURED_NON_PIT'
                   AND c.source_available_at IS NULL AND c.unit_contract_version IS NOT NULL
                   AND c.validated_at IS NOT NULL AND c.price_coordinates @> ARRAY[%s]::text[]
-                  AND p.session_date BETWEEN c.range_start_session AND c.range_end_session
+                  AND {day_expr} BETWEEN c.range_start_session AND c.range_end_session
                 JOIN stock.source_capture_requests r
                   ON r.capture_id = c.capture_id AND r.source_code = p.source_code
+                 AND lower(p.source_code) = lower(p.source_symbol)
                  AND r.adjustment_flag = %s AND r.attempt_count > 0
                  AND r.last_attempt_started_at IS NOT NULL
                  AND r.last_attempt_completed_at >= r.last_attempt_started_at
                  AND r.range_start_session = c.range_start_session
                  AND r.range_end_session = c.range_end_session
-                 AND p.session_date BETWEEN r.eligible_start_session AND r.eligible_end_session
+                 AND r.eligible_start_session BETWEEN c.range_start_session AND c.range_end_session
+                 AND r.eligible_end_session BETWEEN r.eligible_start_session AND c.range_end_session
+                 AND {day_expr} BETWEEN r.eligible_start_session AND r.eligible_end_session
                 LEFT JOIN stock.source_baostock_session_directory d
-                  ON d.session_date = p.session_date AND d.source_symbol = p.source_symbol
+                  ON d.session_date = {day_expr} AND d.source_symbol = p.source_symbol
                 LEFT JOIN stock.source_session_completeness u
-                  ON u.source_domain = 'BAOSTOCK_UNIVERSE' AND u.session_date = p.session_date
+                  ON u.source_domain = 'BAOSTOCK_UNIVERSE' AND u.session_date = {day_expr}
                  AND u.completeness_status = 'COMPLETE' AND u.scope_capture_id = d.source_capture_id
                 LEFT JOIN stock.source_baostock_stock_basic ipo_b
                   ON ipo_b.source_symbol = p.source_symbol
-                 AND ipo_b.ipo_date = p.session_date
-                WHERE p.session_date = ANY(%s::date[])
-                  AND p.source_symbol = ANY(%s::text[])
-                  AND (
+                 AND ipo_b.ipo_date = {day_expr}"""
+    where_sql = f"""(
                       (
                           r.request_status = 'COMPLETED' AND r.response_row_count > 0
                           AND r.completed_through_session >= r.eligible_end_session
@@ -697,7 +675,55 @@ def read_verified_price_symbol_days_in_cursor(
                           AND r.request_status = 'COMPLETED' AND r.response_row_count > 0
                           AND r.completed_through_session >= r.eligible_end_session
                       )
-                  )""",
+                  )"""
+    return join_sql, where_sql
+
+
+def read_verified_price_symbol_days_in_cursor(
+    cursor: Any,
+    *,
+    coordinate: str,
+    sessions: Sequence[date],
+    symbols: Sequence[str],
+) -> dict[str, set[date]]:
+    """S07/F05：按与 completeness_ledger 聚合台账共用同一核心谓词的合法性判据，批量读取各证券已核验合法覆盖的交易日集合。
+
+    严格核验：
+    1. stock.source_captures（provider/capture_uuid/source_time_quality/source_clock_role/
+       source_available_at/unit_contract_version/validated_at/price_coordinates/日期范围）；
+    2. stock.source_capture_requests（capture_id/source_code/lower(source_code)=lower(source_symbol)/
+       adjustment_flag/attempt_count/时钟顺序/range与eligible有效窗自洽）；
+    3. 三条合法覆盖分支之一：
+       (a) COMPLETED + response_row_count>0 + completed_through>=eligible_end + TARGET_PRESENT + (OBSERVED 或确认停牌 tradestatus=0)；
+       (b) TARGET_MISSING + UNKNOWN + 完整 BAOSTOCK_UNIVERSE 确证停牌（SUSPENDED）+ 合法 NO_DATA/COMPLETED 请求；
+       (c) 仅 FORWARD_ADJUSTED：已证 IPO 当日 RAW TARGET_PRESENT 且 QFQ TARGET_MISSING(QFQ_BAR_NOT_RETURNED) 合法例外。
+    无证缺 Bar、坏质量、错源代码/错坐标、失败/过期请求占位均不计入合法覆盖。
+    """
+    ordered_days = sorted({d for d in sessions if type(d) is date})
+    ordered_syms = sorted(
+        {str(s).strip().upper() for s in symbols if isinstance(s, str) and s.strip()}
+    )
+    if not ordered_days or not ordered_syms:
+        return {}
+    coord_u = str(coordinate or "").strip().upper()
+    if coord_u not in {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}:
+        raise ValueError(f"非法价格坐标: {coordinate}")
+    raw = coord_u == "RAW_UNADJUSTED"
+    flag = "3" if raw else "2"
+    verified_join_sql, verified_where_sql = _build_verified_price_join_and_where_sql(
+        raw=raw, day_expr="p.session_date"
+    )
+
+    verified_by_symbol: dict[str, set[date]] = {}
+    for start in range(0, len(ordered_days), 60):
+        day_chunk = ordered_days[start : start + 60]
+        cursor.execute(
+            f"""SELECT p.source_symbol, p.session_date
+                FROM stock.source_raw_daily p
+                {verified_join_sql}
+                WHERE p.session_date = ANY(%s::date[])
+                  AND p.source_symbol = ANY(%s::text[])
+                  AND {verified_where_sql}""",
             (coord_u, flag, day_chunk, ordered_syms),
         )
         for sym_v, day_v in cursor.fetchall():
@@ -1380,10 +1406,10 @@ def refresh_price_domain_completeness_in_cursor(
         if not raw and domain != "BAOSTOCK_QFQ":
             raise ValueError("非法价格来源域")
         cap = "raw_source_capture_id" if raw else "qfq_source_capture_id"
-        bar = "bar_status" if raw else "qfq_bar_status"
-        quality = "price_quality" if raw else "qfq_price_quality"
-        prefix = "raw" if raw else "qfq"
         coord, flag = ("RAW_UNADJUSTED", "3") if raw else ("FORWARD_ADJUSTED", "2")
+        agg_verified_join_sql, agg_verified_where_sql = (
+            _build_verified_price_join_and_where_sql(raw=raw, day_expr="e.day")
+        )
         cursor.execute(
             """SELECT c.capture_id,c.capture_uuid,c.range_start_session,c.range_end_session,
                       array_agg(upper(r.source_code) ORDER BY upper(r.source_code) COLLATE "C")
@@ -1607,51 +1633,8 @@ def refresh_price_domain_completeness_in_cursor(
                        JOIN stock.source_raw_daily p
                          ON p.session_date=e.day AND p.source_symbol=e.symbol_upper
                         AND lower(p.source_code)=lower(e.source_code)
-                       JOIN stock.source_captures c ON c.capture_id=p.{cap}
-                         AND c.provider='BAOSTOCK' AND c.capture_uuid IS NOT NULL
-                         AND c.source_time_quality='NON_PIT_OBSERVED'
-                         AND c.source_clock_role='BAOSTOCK_QUERY_CAPTURED_NON_PIT'
-                         AND c.source_available_at IS NULL AND c.unit_contract_version IS NOT NULL
-                         AND c.validated_at IS NOT NULL AND c.price_coordinates @> ARRAY[%s]::text[]
-                         AND e.day BETWEEN c.range_start_session AND c.range_end_session
-                       JOIN stock.source_capture_requests r
-                         ON r.capture_id=c.capture_id AND r.source_code=p.source_code
-                        AND r.adjustment_flag=%s AND r.attempt_count>0
-                        AND r.last_attempt_started_at IS NOT NULL
-                        AND r.last_attempt_completed_at>=r.last_attempt_started_at
-                        AND r.range_start_session=c.range_start_session
-                        AND r.range_end_session=c.range_end_session
-                        AND e.day BETWEEN r.eligible_start_session AND r.eligible_end_session
-                       LEFT JOIN stock.source_baostock_session_directory d
-                         ON d.session_date=e.day AND d.source_symbol=p.source_symbol
-                       LEFT JOIN stock.source_session_completeness u
-                         ON u.source_domain='BAOSTOCK_UNIVERSE' AND u.session_date=e.day
-                        AND u.completeness_status='COMPLETE' AND u.scope_capture_id=d.source_capture_id
-                       LEFT JOIN stock.source_baostock_stock_basic ipo_b
-                         ON ipo_b.source_symbol=p.source_symbol
-                        AND ipo_b.ipo_date=e.day
-                       WHERE (
-                           r.request_status='COMPLETED' AND r.response_row_count>0
-                           AND r.completed_through_session>=r.eligible_end_session
-                           AND p.{bar}='TARGET_PRESENT'
-                           AND (p.{quality}='OBSERVED'
-                                OR (p.{prefix}_tradestatus_quality='OBSERVED' AND p.{prefix}_tradestatus_value::text='0'))
-                       ) OR (
-                           p.{bar}='TARGET_MISSING' AND p.{quality}='UNKNOWN'
-                           AND u.id IS NOT NULL AND d.trade_status='SUSPENDED'
-                           AND ((r.request_status='NO_DATA' AND r.response_row_count=0)
-                                OR (r.request_status='COMPLETED' AND r.response_row_count>0
-                                    AND r.completed_through_session>=r.eligible_end_session))
-                       ) OR (
-                           {"TRUE" if not raw else "FALSE"}
-                           AND ipo_b.source_symbol IS NOT NULL
-                           AND p.bar_status='TARGET_PRESENT'
-                           AND p.qfq_bar_status='TARGET_MISSING'
-                           AND p.qfq_bar_reason='QFQ_BAR_NOT_RETURNED'
-                           AND p.qfq_price_quality='UNKNOWN'
-                           AND r.request_status='COMPLETED' AND r.response_row_count>0
-                           AND r.completed_through_session>=r.eligible_end_session
-                       )
+                       {agg_verified_join_sql}
+                       WHERE {agg_verified_where_sql}
                        GROUP BY e.day
                    ), extra_days AS (
                        SELECT DISTINCT extra.session_date AS day
