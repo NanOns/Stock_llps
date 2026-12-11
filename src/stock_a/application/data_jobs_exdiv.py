@@ -1116,6 +1116,31 @@ _DYNAMIC_RECOMPUTE_TABLE_TO_STAGE_MOD: dict[str, tuple[str, str, str]] = {
         "FOCUS_FORMAL",
         "RESEARCH",
     ),
+    "stock.source_sector_cross_period_pulse_facts": (
+        "SECTOR_PULSE",
+        "SECTOR_PULSE",
+        "RESEARCH",
+    ),
+    "stock.source_sector_pulse_adjacent_transitions": (
+        "SECTOR_TRANSITION",
+        "SECTOR_TRANSITION",
+        "RESEARCH",
+    ),
+    "stock.source_sector_pulse_followup_facts": (
+        "SECTOR_FOLLOWUP",
+        "SECTOR_FOLLOWUP",
+        "RESEARCH",
+    ),
+    "stock.source_sector_pulse_cohort_group_facts": (
+        "SECTOR_FOLLOWUP",
+        "SECTOR_FOLLOWUP",
+        "RESEARCH",
+    ),
+    "stock.source_sector_pulse_cohort_reason_facts": (
+        "SECTOR_FOLLOWUP",
+        "SECTOR_FOLLOWUP",
+        "RESEARCH",
+    ),
     "stock.source_rule_evaluations": (
         "FOCUS_RESEARCH_CONTEXT",
         "FOCUS_FORMAL",

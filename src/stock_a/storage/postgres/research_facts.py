@@ -825,7 +825,8 @@ def write_forward_path_rows(
             raise ResearchFactConflict("Forward端点与官方会话不一致")
         cursor.execute(
             """SELECT f.horizon,f.source_symbol,f.endpoint_session,f.calendar_revision,
-                      f.maturity,f.path_quality,f.endpoint_quality,c.range_end_session
+                      f.maturity,f.path_quality,f.endpoint_quality,f.endpoint_reason,
+                      c.range_end_session
                FROM stock.source_forward_path_facts f
                JOIN stock.source_captures c ON c.capture_id=f.source_capture_id
                WHERE f.target_session=%s
@@ -844,6 +845,7 @@ def write_forward_path_rows(
             maturity,
             quality,
             endpoint_quality,
+            endpoint_reason,
             capture_end,
         ) in cursor.fetchall():
             all_keys.setdefault(h, set()).add(symbol)
@@ -852,7 +854,13 @@ def write_forward_path_rows(
                 and endpoint <= research_cutoff
                 and capture_end is not None
                 and capture_end <= research_cutoff
-                and maturity in {"ENDPOINT_OBSERVED_NON_PIT", "ENDPOINT_UNKNOWN"}
+                and (
+                    maturity in {"ENDPOINT_OBSERVED_NON_PIT", "ENDPOINT_UNKNOWN"}
+                    or (
+                        maturity == "NOT_COMPUTED"
+                        and endpoint_reason == "TRADE_STATUS_CONFIRMED_SUSPENSION"
+                    )
+                )
                 and quality in {"OBSERVED", "PARTIAL", "UNKNOWN"}
                 and endpoint_quality in {"OBSERVED", "UNKNOWN"}
                 and forward_calendar_revision_compatible(

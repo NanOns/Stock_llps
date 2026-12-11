@@ -268,6 +268,24 @@ def _t0_price_info(
     values = {item[0] for item in candidates}
     units = {item[2] for item in candidates}
     if len(values) != 1:
+        confirmed_suspended = False
+        if not values:
+            t0_rows = qfq_rows_by_symbol_session.get((source_symbol, t0_session), ())
+            if directory_status == "SUSPENDED":
+                confirmed_suspended = True
+            elif t0_rows:
+                has_susp = False
+                has_trading = False
+                for r in t0_rows:
+                    q_ok = r.get("qfq_tradestatus_quality") == "OBSERVED"
+                    q_val = str(r.get("qfq_tradestatus_value")) if q_ok else None
+                    r_ok = r.get("raw_tradestatus_quality") == "OBSERVED"
+                    r_val = str(r.get("raw_tradestatus_value")) if r_ok else None
+                    if q_val == "1" or r_val == "1":
+                        has_trading = True
+                    elif q_val == "0" or r_val == "0":
+                        has_susp = True
+                confirmed_suspended = has_susp and not has_trading
         return {
             "p0": None,
             "p0_quality": "UNKNOWN",
@@ -275,7 +293,9 @@ def _t0_price_info(
             "coordinate_quality": "UNKNOWN",
             "price_source_capture_id": None,
             "reason_codes": [
-                "T0_QFQ_PRICE_MISSING"
+                "T0_MEMBER_CONFIRMED_SUSPENDED"
+                if confirmed_suspended
+                else "T0_QFQ_PRICE_MISSING"
                 if not values
                 else "T0_QFQ_PRICE_CAPTURE_CONFLICT"
             ],
@@ -442,7 +462,7 @@ def _verified_qfq_close_with_basis(
 
     # 连续多捕获路径（§11.9）：经统一跨捕获经济坐标证明核验 [t0_session, session] 相邻实际交易日同基准
     from stock_a.research.d0_price_facts import (
-        BAOSTOCK_QFQ_ROUNDING_TOLERANCE,
+        BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE,
         qfq_series_economically_comparable,
     )
 
@@ -469,7 +489,7 @@ def _verified_qfq_close_with_basis(
     if not comparable_span:
         return None, None, "QFQ_ENDPOINT_MISSING_OR_COORDINATE_UNPROVEN"
 
-    if abs(t0_close - frozen_p0) <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE:
+    if abs(t0_close - frozen_p0) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE:
         return (
             frozen_p0,
             ep_close,
@@ -632,7 +652,7 @@ def _verified_full_qfq_path(
 
     # 连续多捕获路径回退：严格核验 [t0_session, endpoint_session] 全路径连续经济可比
     from stock_a.research.d0_price_facts import (
-        BAOSTOCK_QFQ_ROUNDING_TOLERANCE,
+        BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE,
         qfq_series_economically_comparable,
     )
 
@@ -647,7 +667,7 @@ def _verified_full_qfq_path(
     t0_close = _row_is_actual_qfq(t0_row, directory_trade_status=t0_directory_status)
     if t0_close is None:
         return None
-    if abs(t0_close - frozen_p0) <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE:
+    if abs(t0_close - frozen_p0) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE:
         effective_p0 = frozen_p0
     else:
         t0_cap = t0_row.get("qfq_source_capture_id")
@@ -1049,6 +1069,26 @@ def _basket_endpoint(
     )
     if initial_p0_incomplete:
         reasons = sorted(set(reasons) | {"BASKET_INITIAL_T0_P0_INCOMPLETE"})
+        missing_p0_members = [
+            m
+            for m in members
+            if m.get("p0_quality") != "OBSERVED" or m.get("p0") is None
+        ]
+        if missing_p0_members and all(
+            "T0_MEMBER_CONFIRMED_SUSPENDED" in set(m.get("reason_codes") or ())
+            and not (
+                set(m.get("reason_codes") or ())
+                & {
+                    "T0_QFQ_PRICE_MISSING",
+                    "T0_QFQ_PRICE_CAPTURE_CONFLICT",
+                    "T0_OFFICIAL_TRADE_STATUS_CONFLICT",
+                }
+            )
+            for m in missing_p0_members
+        ):
+            reasons = sorted(
+                set(reasons) | {"COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED"}
+            )
 
     # 严格路径指标只用每个会话均有同T0锚定坐标的实际收盘；估值不填造OHLC/close。
     closes: dict[str, dict[date, tuple[Fraction | None, str | None, str]]] = {}
@@ -2469,6 +2509,35 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     continue
                 pinfo = price_info_by_symbol.get(m_symbol, {})
                 if pinfo.get("p0_quality") != "OBSERVED" or pinfo.get("p0") is None:
+                    pinfo_reasons = set(pinfo.get("reason_codes") or ())
+                    old_reasons = list(member.get("reason_codes") or ())
+                    if (
+                        "T0_MEMBER_CONFIRMED_SUSPENDED" in pinfo_reasons
+                        and "T0_MEMBER_CONFIRMED_SUSPENDED" not in old_reasons
+                    ):
+                        merged_susp_reasons = sorted(
+                            (set(old_reasons) - {"T0_QFQ_PRICE_MISSING"})
+                            | {"T0_MEMBER_CONFIRMED_SUSPENDED"}
+                        )
+                        cursor.execute(
+                            """UPDATE stock.formal_forward_benchmark_members
+                               SET reason_codes=%s,
+                                   updated_at=now()
+                               WHERE t0_session=%s
+                                 AND benchmark_kind=%s
+                                 AND benchmark_ref_id=%s
+                                 AND member_entity_id=%s
+                                 AND t0_p0_quality<>'OBSERVED'""",
+                            (
+                                merged_susp_reasons,
+                                t0_session,
+                                kind,
+                                ref_id,
+                                m_entity,
+                            ),
+                        )
+                        member["reason_codes"] = merged_susp_reasons
+                        p0_backfilled_scopes.add((kind, ref_id))
                     continue
                 p0_num, p0_den = _pair(pinfo.get("p0"))
                 merged_reasons = sorted(
@@ -2817,8 +2886,18 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         controls_p0_updated += cursor.rowcount
                         rebuilt_m5_obs_ids.add(obs_id)
                 continue
-            if existing_obs_controls or any(
-                key[0] == obs_id for key in existing_m5_by_key
+            is_unknown_placeholder = (
+                bool(existing_obs_controls)
+                and len(existing_obs_controls) == 1
+                and int(existing_obs_controls[0][0]) == 0
+                and existing_obs_controls[0][1] is None
+                and existing_obs_controls[0][2] is None
+                and str(existing_obs_controls[0][3]) == "UNKNOWN"
+                and int(existing_obs_controls[0][4]) == 0
+            )
+            if (existing_obs_controls and not is_unknown_placeholder) or (
+                not is_unknown_placeholder
+                and any(key[0] == obs_id for key in existing_m5_by_key)
             ):
                 # 原组不齐时冻结身份或原权重无法证明，待修结果输出 UNKNOWN。
                 m5_match_reason_by_observation[obs_id] = (
@@ -3023,6 +3102,16 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         None,
                     )
                 )
+            if is_unknown_placeholder:
+                rebuilt_m5_obs_ids.add(obs_id)
+                if str(match["match_status"]) != "UNKNOWN":
+                    cursor.execute(
+                        """DELETE FROM stock.formal_m5_matched_controls
+                           WHERE observation_id=%s
+                             AND control_rank=0
+                             AND match_status='UNKNOWN'""",
+                        (obs_id,),
+                    )
             cursor.executemany(
                 """INSERT INTO stock.formal_m5_matched_controls (
                     observation_id,t0_session,rule_id,target_entity_id,control_rank,
@@ -3576,6 +3665,16 @@ def produce_formal_benchmarks_and_m5_for_t0(
                                     )
                                 ]
                             )
+                            if (
+                                universe_complete
+                                and "M5_POTENTIAL_CONTROL_HAS_UNKNOWN_REQUIRED_FACT"
+                                in m5_reasons
+                                and "COMPLETE_UNKNOWN_M5_POTENTIAL_CONTROL_UNKNOWN"
+                                not in m5_reasons
+                            ):
+                                m5_reasons.append(
+                                    "COMPLETE_UNKNOWN_M5_POTENTIAL_CONTROL_UNKNOWN"
+                                )
                         m5_outcome_rows.append(
                             (
                                 obs_id,
@@ -3599,6 +3698,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         dict(control) for control in frozen_control_members
                     ]
                     clean_state_unknown = False
+                    clean_state_missing = False
                     if variant == "CLEAN_SENSITIVITY":
                         clean_controls = []
                         for control in selected_controls:
@@ -3615,6 +3715,12 @@ def produce_formal_benchmarks_and_m5_for_t0(
                                 for session in path_sessions
                             ):
                                 clean_state_unknown = True
+                                if any(
+                                    daily_states.get(session)
+                                    not in {"FALSE", "UNKNOWN"}
+                                    for session in path_sessions
+                                ):
+                                    clean_state_missing = True
                                 continue
                             clean_controls.append(control)
                         selected_controls = clean_controls
@@ -3622,6 +3728,11 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         continue
                     stored_m5 = existing_m5_by_key.get((obs_id, horizon, variant))
                     if variant == "CLEAN_SENSITIVITY" and clean_state_unknown:
+                        clean_unk_reasons = ["CLEAN_CONTROL_CONVERSION_STATE_UNKNOWN"]
+                        if not clean_state_missing:
+                            clean_unk_reasons.append(
+                                "COMPLETE_UNKNOWN_M5_CLEAN_CONVERSION_UNKNOWN"
+                            )
                         m5_outcome_rows.append(
                             (
                                 obs_id,
@@ -3634,7 +3745,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
                                 None,
                                 None,
                                 "UNKNOWN",
-                                ["CLEAN_CONTROL_CONVERSION_STATE_UNKNOWN"],
+                                clean_unk_reasons,
                                 0,
                                 None,
                             )

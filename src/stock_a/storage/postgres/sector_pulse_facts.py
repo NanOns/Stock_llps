@@ -1198,10 +1198,46 @@ def read_stored_sector_pulse_snapshots_by_session(
     }
 
 
+def read_stored_sector_pulse_capture_ids_by_session(
+    config: Mapping[str, Any],
+    *,
+    sessions: Sequence[date],
+) -> dict[date, set[int]]:
+    """只读查询指定会话在PG中已落库PULSE事实绑定的source_capture_id集合。"""
+    unique_sessions = sorted({day for day in sessions if type(day) is date})
+    if not unique_sessions:
+        return {}
+    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
+        _,
+        cursor,
+        _,
+    ):
+        cursor.execute(
+            f"""SELECT p.target_session,
+                       array_agg(DISTINCT p.source_capture_id ORDER BY p.source_capture_id)
+                FROM {_TABLE} p
+                WHERE p.target_session=ANY(%s::date[])
+                  AND p.algorithm_contract=%s
+                  AND p.calculation_status='COMPLETE'
+                  AND p.price_coordinate='FORWARD_ADJUSTED'
+                GROUP BY p.target_session""",
+            (unique_sessions, _ALGORITHM),
+        )
+        result: dict[date, set[int]] = {}
+        for target_session, capture_ids in cursor.fetchall():
+            if target_session is None:
+                continue
+            valid_caps = {int(cid) for cid in (capture_ids or ()) if cid is not None}
+            if valid_caps:
+                result[target_session] = valid_caps
+    return result
+
+
 __all__ = [
     "SectorPulsePgError",
     "persist_source_sector_pulse_day",
     "read_source_sector_pulse_day",
     "read_source_sector_pulse_for_boards",
+    "read_stored_sector_pulse_capture_ids_by_session",
     "read_stored_sector_pulse_snapshots_by_session",
 ]

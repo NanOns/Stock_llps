@@ -259,8 +259,10 @@ _REASONS = {
 }
 
 _D0_LIQ20_THRESHOLD_CNY = Fraction(20_000_000)
-# 实测 BaoStock adjustflag=2 前复权因子存在 1e-6 ~ 4e-5 级尾差，用于已证同股连续换基校验的舍入容差。
+# 实测 BaoStock adjustflag=2 前复权因子存在 1e-6 ~ 4e-5 级尾差，用于复权因子比例校验的舍入容差。
 BAOSTOCK_QFQ_ROUNDING_TOLERANCE = Fraction(1, 10000)
+# 前复权价格连续性/除权断口价格比较容差：精确到分（0.01 元）。
+BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE = Fraction(1, 100)
 
 
 def _to_fraction(value: Any) -> Fraction | None:
@@ -446,11 +448,12 @@ def qfq_pair_economically_comparable(
         or cur_qfq_preclose is None
     ):
         return False
-    # 情况1：无除权除息常规日，前日未复权收盘严格等于当日未复权昨收，
-    # 且前后日 QFQ 昨收连续、前后日复权因子相等（允许供应方 1e-4 舍入尾差）
+    # 情况1：无除权除息常规日，前日未复权收盘等于当日未复权昨收（价格比较精确到分 0.01 元），
+    # 且前后日 QFQ 昨收连续（精确到分 0.01 元）、前后日复权因子相等
     if (
-        prev_raw_close == cur_raw_preclose
-        and abs(prev_qfq_close - cur_qfq_preclose) <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+        abs(prev_raw_close - cur_raw_preclose) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+        and abs(prev_qfq_close - cur_qfq_preclose)
+        <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
         and (
             prev_qfq_close * cur_raw_close == cur_qfq_close * prev_raw_close
             or abs(prev_qfq_close / prev_raw_close - cur_qfq_close / cur_raw_close)
@@ -459,12 +462,13 @@ def qfq_pair_economically_comparable(
     ):
         return True
     # 情况2：除权除息日已定向用 BaoStock adjustflag=2 刷新新基准历史，
-    # 表现为 prev_raw_close != cur_raw_preclose（发生除权），且前日 qfq_close 已对齐至当日 qfq_preclose
-    # （容忍 BaoStock 前复权因子小数舍入误差 <= 1e-4），同时前日 qfq_close != prev_raw_close（已复权而非旧原值）。
+    # 表现为未复权昨收发生跳变（差值 > 0.01 元），且前日 qfq_close 已对齐至当日 qfq_preclose
+    # （价格比较精确到分 0.01 元），同时前日 qfq_close 与 prev_raw_close 差值 > 0.01 元（已复权而非旧原值）。
     if (
-        prev_raw_close != cur_raw_preclose
-        and prev_qfq_close != prev_raw_close
-        and abs(prev_qfq_close - cur_qfq_preclose) <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+        abs(prev_raw_close - cur_raw_preclose) > BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+        and abs(prev_qfq_close - prev_raw_close) > BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+        and abs(prev_qfq_close - cur_qfq_preclose)
+        <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
     ):
         return True
     return False
@@ -588,7 +592,8 @@ def qfq_series_comparable_without_rebase(
             if (
                 prev_raw_close is None
                 or cur_raw_preclose is None
-                or prev_raw_close != cur_raw_preclose
+                or abs(prev_raw_close - cur_raw_preclose)
+                > BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
             ):
                 return False
         prev_actual = item
@@ -1323,6 +1328,7 @@ def calculate_d0_severe_drop(
 
 
 __all__ = [
+    "BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE",
     "BAOSTOCK_QFQ_ROUNDING_TOLERANCE",
     "D0FirstDayDamage",
     "D0Liq20Result",

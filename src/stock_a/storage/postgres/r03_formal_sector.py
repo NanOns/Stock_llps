@@ -2232,6 +2232,26 @@ def write_r03_loo_day_batch(
             row_count=len(targets_and_results),
             expected_row_count=len(targets_and_results),
         )
+        if inserted > 0 or updated > 0:
+            cur.execute(
+                """SELECT DISTINCT rule_id
+                   FROM stock.formal_research_observations
+                   WHERE t0_session=%s
+                     AND entity_type='STOCK'
+                     AND t0_industry_id IS NULL""",
+                (trade_date,),
+            )
+            stale_cohort_rules = sorted(
+                {str(r[0]) for r in cur.fetchall() if r[0] is not None}
+            )
+            for stale_rule in stale_cohort_rules:
+                completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                    cur,
+                    module_code="FORMAL_COHORT",
+                    target_sessions=(trade_date,),
+                    scope_key=stale_rule,
+                    invalidated_reason="R03_LOO_INDUSTRY_BACKFILLED",
+                )
     return {"inserted": inserted, "updated": updated, "skipped": skipped}
 
 

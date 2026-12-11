@@ -525,6 +525,15 @@ def inspect_remote_sector_source_revisions(
             snapshot_count, catalog_count, member_count = map(int, cursor.fetchone())
             for snapshot in snapshots:
                 existing_id = _assert_existing_snapshot(cursor, snapshot)
+                existing_observed_at: datetime | None = None
+                if existing_id is not None:
+                    cursor.execute(
+                        "SELECT observed_at FROM stock.tdx_sector_source_snapshots WHERE snapshot_id=%s",
+                        (existing_id,),
+                    )
+                    obs_row = cursor.fetchone()
+                    if obs_row is not None and isinstance(obs_row[0], datetime):
+                        existing_observed_at = obs_row[0]
                 revisions.append(
                     {
                         "source_input_key": [
@@ -540,6 +549,7 @@ def inspect_remote_sector_source_revisions(
                             else "NEW_VERSION"
                         ),
                         "existing_snapshot_id": existing_id,
+                        "existing_observed_at": existing_observed_at,
                     }
                 )
     except TdxSectorMembersPgError:
@@ -744,10 +754,59 @@ def persist_sector_source_snapshots(
                 raise TdxSectorMembersPgError(
                     "MIGRATION_0009_REQUIRED", "必须先按本批任务范围应用迁移0009"
                 )
+            existing_observed_at: dict[str, datetime] = {}
             for snapshot in snapshots:
                 existing_id = _assert_existing_snapshot(cursor, snapshot)
                 if existing_id is not None:
                     snapshot_ids[snapshot.source_kind] = existing_id
+                    cursor.execute(
+                        "SELECT observed_at FROM stock.tdx_sector_source_snapshots WHERE snapshot_id=%s",
+                        (existing_id,),
+                    )
+                    obs_row = cursor.fetchone()
+                    if obs_row is not None and isinstance(obs_row[0], datetime):
+                        existing_observed_at[snapshot.source_kind] = obs_row[0]
+            # 成对采集（行业 + GN 概念）的同一次观察必须保持双侧 observed_at 一致：
+            # 若仅一侧文件变化、或两侧复用的旧快照 observed_at 不同，则对较旧一侧按统一 observed_at 成对落库。
+            effective_snapshots = list(snapshots)
+            if (
+                len(effective_snapshots) == 2
+                and effective_snapshots[0].observed_at
+                == effective_snapshots[1].observed_at
+            ):
+                missing_kinds = [
+                    s.source_kind
+                    for s in effective_snapshots
+                    if s.source_kind not in snapshot_ids
+                ]
+                if len(missing_kinds) == 1:
+                    # 仅一侧新增：另一侧若复用了更早观察时点的旧快照，须以本批 observed_at 成对写入
+                    for idx_s, s in enumerate(effective_snapshots):
+                        if (
+                            s.source_kind in snapshot_ids
+                            and existing_observed_at.get(s.source_kind) != s.observed_at
+                        ):
+                            snapshot_ids.pop(s.source_kind, None)
+                elif len(missing_kinds) == 0:
+                    obs_pair = [
+                        existing_observed_at.get(s.source_kind)
+                        for s in effective_snapshots
+                    ]
+                    if (
+                        obs_pair[0] is not None
+                        and obs_pair[1] is not None
+                        and obs_pair[0] != obs_pair[1]
+                    ):
+                        from dataclasses import replace as _dc_replace
+
+                        target_obs = max(obs_pair[0], obs_pair[1])
+                        for idx_s, s in enumerate(effective_snapshots):
+                            if existing_observed_at.get(s.source_kind) != target_obs:
+                                snapshot_ids.pop(s.source_kind, None)
+                                effective_snapshots[idx_s] = _dc_replace(
+                                    s, observed_at=target_obs
+                                )
+            snapshots = tuple(effective_snapshots)
             to_insert = [
                 item for item in snapshots if item.source_kind not in snapshot_ids
             ]
@@ -811,7 +870,10 @@ def persist_sector_source_snapshots(
                 proof = cursor.fetchone()
                 q_ok = bool(
                     proof is not None
-                    and proof[2] == snapshot.observed_at
+                    and (
+                        proof[2] == snapshot.observed_at
+                        or snapshot.source_kind not in new_source_kinds
+                    )
                     and proof[3] == len(snapshot.catalog_rows)
                     and proof[4] == len(snapshot.member_rows)
                     and is_tdx_snapshot_side_complete(
@@ -823,15 +885,20 @@ def persist_sector_source_snapshots(
                     )
                 )
                 side_st = "COMPLETE" if (sid is not None and q_ok) else "INCOMPLETE"
+                actual_obs = (
+                    proof[2]
+                    if proof is not None
+                    else getattr(snapshot, "observed_at", None)
+                )
                 if snapshot.source_kind == TDX_INDUSTRY_SOURCE_KIND:
                     bucket["ind_id"] = sid
                     bucket["ind_st"] = side_st
-                    bucket["ind_obs"] = getattr(snapshot, "observed_at", None)
+                    bucket["ind_obs"] = actual_obs
                     bucket["ind_members"] = len(snapshot.member_rows)
                 elif snapshot.source_kind == TDX_CONCEPT_SOURCE_KIND:
                     bucket["con_id"] = sid
                     bucket["con_st"] = side_st
-                    bucket["con_obs"] = getattr(snapshot, "observed_at", None)
+                    bucket["con_obs"] = actual_obs
                     bucket["con_members"] = len(snapshot.member_rows)
 
             if by_day:

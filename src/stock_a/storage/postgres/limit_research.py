@@ -1278,7 +1278,11 @@ def read_limit_refresh_days(
     Q03 契约：outcome_candidates 仅参与到期期限缺键检查（due_check_days），绝不混入出生或 DAY 候选。
     """
     restricted = list(repair_scope) if repair_scope is not None else None
-    with _transaction(config, write=False) as (_, cursor, _):
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
+        _,
+        cursor,
+        _,
+    ):
         cursor.execute(
             f"""
             SELECT coverage.trade_date FROM stock.limit_research_coverage_day coverage
@@ -1423,17 +1427,28 @@ def read_limit_refresh_days(
             birth_days, horizons, due_days = map(list, zip(*expected, strict=True))
             cursor.execute(
                 f"""
-                SELECT DISTINCT k.due
-                FROM unnest(%s::date[], %s::smallint[], %s::date[]) AS k(birth, horizon, due)
-                JOIN stock.limit_research_event e
-                  ON e.t0_session = k.birth AND e.currently_confirmed
-                JOIN stock.limit_research_coverage_day d
-                  ON d.trade_date = k.birth AND NOT d.needs_refresh
-                LEFT JOIN stock.limit_research_outcome o
-                  ON o.limit_event_id = e.limit_event_id AND o.horizon = k.horizon
-                 AND o.due_session = k.due
-                WHERE (o.limit_event_id IS NULL OR ({_OUTCOME_PENDING}))
-                  AND ({_BIRTH_COVERAGE_KEYS_COMPLETE})
+                WITH pending_pairs AS (
+                    SELECT DISTINCT k.birth, k.due
+                    FROM unnest(%s::date[], %s::smallint[], %s::date[]) AS k(birth, horizon, due)
+                    JOIN stock.limit_research_event e
+                      ON e.t0_session = k.birth AND e.currently_confirmed
+                    JOIN stock.limit_research_coverage_day d
+                      ON d.trade_date = k.birth AND NOT d.needs_refresh
+                    LEFT JOIN stock.limit_research_outcome o
+                      ON o.limit_event_id = e.limit_event_id AND o.horizon = k.horizon
+                     AND o.due_session = k.due
+                    WHERE o.limit_event_id IS NULL OR ({_OUTCOME_PENDING})
+                ),
+                valid_births AS (
+                    SELECT d.trade_date
+                    FROM (SELECT DISTINCT birth FROM pending_pairs) pb
+                    JOIN stock.limit_research_coverage_day d
+                      ON d.trade_date = pb.birth AND NOT d.needs_refresh
+                    WHERE ({_BIRTH_COVERAGE_KEYS_COMPLETE})
+                )
+                SELECT DISTINCT pp.due
+                FROM pending_pairs pp
+                JOIN valid_births vb ON vb.trade_date = pp.birth
                 """,
                 (birth_days, horizons, due_days, cutoff),
             )
@@ -1449,32 +1464,41 @@ def read_limit_birth_warmup_days(
     """列出有合法已存输入的前置日，值表示已有现役限价可直接消费。"""
     if not candidates:
         return {}
-    with _transaction(config, write=False) as (_, cursor, _):
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
+        _,
+        cursor,
+        _,
+    ):
         cursor.execute(
             f"""
-            WITH raw_keys AS (
-                  SELECT r.session_date, r.source_symbol, r.raw_source_capture_id
-                  FROM stock.source_raw_daily r
-                  JOIN stock.source_captures c ON c.capture_id = r.raw_source_capture_id
-                  JOIN stock.source_capture_requests q ON q.capture_id = r.raw_source_capture_id
-                    AND q.source_code = r.source_code AND q.adjustment_flag = '3'
-                  WHERE r.session_date = ANY(%s::date[]) AND c.provider = 'BAOSTOCK'
-                    AND c.range_end_session <= %s
-                    AND (q.request_status = 'NO_DATA' OR (
-                        q.request_status = 'COMPLETED'
-                        AND q.completed_through_session >= q.range_end_session
-                    ))
+            WITH missing_days AS (
+                SELECT wanted.day
+                FROM unnest(%s::date[]) AS wanted(day)
+                LEFT JOIN stock.limit_research_coverage_day d ON d.trade_date = wanted.day
+                WHERE d.trade_date IS NULL OR d.needs_refresh OR NOT ({_BIRTH_COVERAGE_KEYS_COMPLETE})
+            ),
+            raw_keys AS (
+                SELECT r.session_date, r.source_symbol, r.raw_source_capture_id
+                FROM missing_days m
+                JOIN stock.source_raw_daily r ON r.session_date = m.day
+                JOIN stock.source_captures c ON c.capture_id = r.raw_source_capture_id
+                JOIN stock.source_capture_requests q ON q.capture_id = r.raw_source_capture_id
+                  AND q.source_code = r.source_code AND q.adjustment_flag = '3'
+                WHERE c.provider = 'BAOSTOCK'
+                  AND c.range_end_session <= %s
+                  AND (q.request_status = 'NO_DATA' OR (
+                      q.request_status = 'COMPLETED'
+                      AND q.completed_through_session >= q.range_end_session
+                  ))
             )
-            SELECT wanted.day, NOT EXISTS (
-                SELECT 1 FROM raw_keys r WHERE r.session_date = wanted.day AND NOT EXISTS (
-                    SELECT 1 FROM stock.source_price_limit_day_facts l
-                    WHERE l.target_session = r.session_date AND l.source_symbol = r.source_symbol
-                      AND l.source_capture_id = r.raw_source_capture_id
-                )
-            ) AS has_limits
-            FROM (SELECT DISTINCT session_date AS day FROM raw_keys) wanted
-            LEFT JOIN stock.limit_research_coverage_day d ON d.trade_date = wanted.day
-            WHERE d.trade_date IS NULL OR d.needs_refresh OR NOT ({_BIRTH_COVERAGE_KEYS_COMPLETE})
+            SELECT r.session_date AS day,
+                   bool_and(l.target_session IS NOT NULL) AS has_limits
+            FROM raw_keys r
+            LEFT JOIN stock.source_price_limit_day_facts l
+              ON l.target_session = r.session_date
+             AND l.source_symbol = r.source_symbol
+             AND l.source_capture_id = r.raw_source_capture_id
+            GROUP BY r.session_date
             """,
             (list(candidates), cutoff, cutoff),
         )
@@ -1483,7 +1507,7 @@ def read_limit_birth_warmup_days(
 
 def mark_limit_tracking_current(config: Mapping[str, Any], *, session: date) -> None:
     """两步生产完成后开放当日观察读回。"""
-    with _transaction(config, write=True) as (_, cursor, _):
+    with _transaction(config, write=True, statement_timeout_ms=60000) as (_, cursor, _):
         cursor.execute(
             """
             UPDATE stock.limit_tracking_day SET needs_refresh = FALSE
@@ -1527,7 +1551,11 @@ def read_limit_stage_coverage(
 ) -> dict[str, Any]:
     """按同一快照报告出生、观察及已到期短键的实际覆盖。"""
     birth_horizons = _limit_birth_horizons(sessions, (session,))[session]
-    with _transaction(config, write=False) as (_, cursor, _):
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
+        _,
+        cursor,
+        _,
+    ):
         cursor.execute(
             f"""
             SELECT d.assessment_status,
@@ -1636,7 +1664,11 @@ def read_limit_outcome_dates_for_birth(
     sessions: Sequence[date] | None = None,
 ) -> tuple[date, ...]:
     """按真实保留的出生事件与官方交易日历推导已到期期限日（不依赖已被物理删除的 outcome 行）。"""
-    with _transaction(config, write=False) as (_, cursor, _):
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
+        _,
+        cursor,
+        _,
+    ):
         cursor.execute(
             """
             SELECT 1 FROM stock.limit_research_event
@@ -1831,7 +1863,7 @@ def persist_limit_outcomes(
         ),
         {},
     )
-    with _transaction(config, write=True) as (_, cursor, _):
+    with _transaction(config, write=True, statement_timeout_ms=60000) as (_, cursor, _):
         cursor.execute(
             """
             SELECT e.limit_event_id, e.source_symbol, e.t0_session, birth.qfq_source_capture_id,
@@ -2213,7 +2245,11 @@ def persist_limit_outcomes(
             tuple(map(list, zip(*inserts, strict=True))),
         )
 
-    with _transaction(config, write=False) as (_, cursor, _):
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
+        _,
+        cursor,
+        _,
+    ):
         cursor.execute(
             """
             SELECT outcome.limit_event_id, outcome.horizon, outcome.due_session,
@@ -2919,7 +2955,11 @@ def persist_limit_stock_day(
         cutoff=cutoff,
         stock_basic_capture_id=stock_basic_capture_id,
     )
-    with _transaction(config, write=False) as (_, cursor, _):
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
+        _,
+        cursor,
+        _,
+    ):
         cursor.execute(
             """
             SELECT limit_event_id, current_symbol, age, identity_state
@@ -2951,7 +2991,7 @@ def _write_limit_stock_day(
     index = sessions.index(session)
     window = sessions[max(0, index - ACTIVE_SESSION_COUNT) : index + 1]
     previous = sessions[index - 1] if index else None
-    with _transaction(config, write=True) as (_, cursor, _):
+    with _transaction(config, write=True, statement_timeout_ms=60000) as (_, cursor, _):
         cursor.execute(
             """
             SELECT e.limit_event_id, e.source_symbol, e.t0_session, e.listing_start,
@@ -3270,7 +3310,7 @@ def persist_limit_birth_from_source(
         if max_unconfirmed_invalidation_days is not None or current_job_id is not None
         else 15
     )
-    with _transaction(config, write=True) as (_, cursor, _):
+    with _transaction(config, write=True, statement_timeout_ms=60000) as (_, cursor, _):
         cursor.execute(
             """
             SELECT d.source_symbol, d.board
@@ -3939,7 +3979,11 @@ def read_limit_event(
     if saved_before is not None:
         saved_before = min(saved_before, saved_cutoff) if saved_cutoff else saved_before
         clock = saved_before
-    with _transaction(config, write=False) as (_, cursor, _):
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
+        _,
+        cursor,
+        _,
+    ):
 
         def rows() -> list[dict[str, Any]]:
             columns = [column.name for column in cursor.description]
@@ -4538,7 +4582,11 @@ def read_limit_history(
         saved_before,
         saved_before,
     )
-    with _transaction(config, write=False) as (_, cursor, _):
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
+        _,
+        cursor,
+        _,
+    ):
         if sample_group is not None:
             cursor.execute(
                 f"""
@@ -4863,7 +4911,11 @@ def read_limit_birth_keys(
     config: Mapping[str, Any], *, session: date, cutoff: date
 ) -> tuple[str, frozenset[str]] | None:
     """独立读回事实名录的确认键，区分未生产与合法空集。"""
-    with _transaction(config, write=False) as (_, cursor, _):
+    with _transaction(config, write=False, statement_timeout_ms=60000) as (
+        _,
+        cursor,
+        _,
+    ):
         cursor.execute(
             f"""
             SELECT d.assessment_status, d.confirmed_total, e.source_symbol

@@ -353,8 +353,11 @@ _PERMANENT_UNKNOWN_REASONS_ALL: frozenset[str] = frozenset(
     {
         "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT",
         "COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE",
+        "COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED",
         "COMPLETE_UNKNOWN_M5_INSUFFICIENT_MATCH",
         "COMPLETE_UNKNOWN_M5_CLEAN_SET_UNDER_MINIMUM",
+        "COMPLETE_UNKNOWN_M5_POTENTIAL_CONTROL_UNKNOWN",
+        "COMPLETE_UNKNOWN_M5_CLEAN_CONVERSION_UNKNOWN",
         "COMPLETE_UNKNOWN_RELATIVE_RETURN_TARGET_UNAVAILABLE",
         "COMPLETE_UNKNOWN_TARGET_ENDPOINT_EXCESS_NOT_COMPUTED",
         "COMPLETE_UNKNOWN_DELISTING_TERMINAL_VALUE_MISSING",
@@ -372,11 +375,14 @@ def is_permanent_unknown_forward_reasons(
     if not reason_set:
         return False
     if benchmark_kind == "SUPPORT_CONCEPT":
-        return "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT" in reason_set
+        return (
+            "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT" in reason_set
+            or "COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED" in reason_set
+        )
     if benchmark_kind == "MARKET":
         return "COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE" in reason_set
     if benchmark_kind in {"PRIMARY_INDUSTRY", "SELF_BASKET"}:
-        return False
+        return "COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED" in reason_set
     return bool(reason_set & _PERMANENT_UNKNOWN_REASONS_ALL)
 
 

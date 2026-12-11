@@ -138,7 +138,13 @@ def persist_cohort_stats(
                     len(rows) == count
                     and all(
                         row[4] == calendar[idx]
-                        and row[5] in {"ENDPOINT_OBSERVED_NON_PIT", "ENDPOINT_UNKNOWN"}
+                        and (
+                            row[5] in {"ENDPOINT_OBSERVED_NON_PIT", "ENDPOINT_UNKNOWN"}
+                            or (
+                                row[5] == "NOT_COMPUTED"
+                                and row[7] == "TRADE_STATUS_CONFIRMED_SUSPENSION"
+                            )
+                        )
                         and row[10] in {"OBSERVED", "PARTIAL", "UNKNOWN"}
                         for row in rows
                     )

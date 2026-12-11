@@ -1210,21 +1210,40 @@ ORDER BY c.board_kind,c.board_native_id COLLATE "C",f.horizon_sessions""",
                 }
                 continue
             kind_facts, statuses = {}, []
+            calendar_covers_cutoff = any(
+                type(d) is date and d >= research_cutoff
+                for d in horizon_targets.values()
+            )
             for board_id, pulse in pulse_facts.items():
                 horizons = []
                 for horizon in _HORIZONS:
                     target = horizon_targets.get(horizon)
                     row = saved_by_board[kind].get(board_id, {}).get(horizon)
                     if target is None:
-                        item = {
-                            "status": "INCOMPLETE",
-                            "horizon_sessions": horizon,
-                            "target_session": None,
-                            "fixed_member_denominator": pulse.get("member_count"),
-                            "observed_member_count": None,
-                            "unknown_member_count": None,
-                            "reason_codes": ["OFFICIAL_CALENDAR_WINDOW_UNAVAILABLE"],
-                        }
+                        if calendar_covers_cutoff:
+                            item = {
+                                "status": "NOT_DUE",
+                                "horizon_sessions": horizon,
+                                "target_session": None,
+                                "fixed_member_denominator": int(pulse["member_count"]),
+                                "observed_member_count": None,
+                                "unknown_member_count": None,
+                                "reason_codes": [
+                                    "FOLLOWUP_HORIZON_BEYOND_OFFICIAL_CALENDAR_NOT_DUE"
+                                ],
+                            }
+                        else:
+                            item = {
+                                "status": "INCOMPLETE",
+                                "horizon_sessions": horizon,
+                                "target_session": None,
+                                "fixed_member_denominator": pulse.get("member_count"),
+                                "observed_member_count": None,
+                                "unknown_member_count": None,
+                                "reason_codes": [
+                                    "OFFICIAL_CALENDAR_WINDOW_UNAVAILABLE"
+                                ],
+                            }
                     elif target > research_cutoff:
                         item = {
                             "status": "NOT_DUE",

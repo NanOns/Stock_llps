@@ -1868,6 +1868,14 @@ def _apply_dynamic_recompute_units_to_plan(
             plan["d1_output_sessions"] = sorted(
                 set(plan.get("d1_output_sessions", ())) | d_isos
             )
+        elif mod_code == "SECTOR_PULSE":
+            plan["sector_pulse_sessions"] = sorted(
+                set(plan.get("sector_pulse_sessions", ())) | d_isos
+            )
+        elif mod_code == "SECTOR_FOLLOWUP":
+            plan["sector_followup_sessions"] = sorted(
+                set(plan.get("sector_followup_sessions", ())) | d_isos
+            )
 
         if st_code == "FORMAL_COHORT":
             cohort_tables = _STAGE_TABLES["FORMAL_COHORT"]
@@ -3516,7 +3524,7 @@ def build_data_job_plan(
     sector_transition_pairs: dict[str, str | None] = {}
     if "SECTOR_TRANSITION" in selected_research_modules:
         transition_targets = module_output_sessions.get("SECTOR_TRANSITION", ())
-        if not transition_targets:
+        if not transition_targets and not use_auto_daily:
             transition_targets = module_output_sessions.get("SECTOR_PULSE", ())
         for target_day in transition_targets:
             previous = tuple(session for session in eligible if session < target_day)
@@ -6464,8 +6472,10 @@ class DataJobCoordinator:
         ]
         from stock_a.application.source_sector_pulse import (
             resolve_source_sector_snapshot_pair,
+            resolve_source_sector_snapshot_pairs_by_session,
         )
         from stock_a.storage.postgres.sector_pulse_facts import (
+            read_stored_sector_pulse_capture_ids_by_session,
             read_stored_sector_pulse_snapshots_by_session,
         )
 
@@ -6491,6 +6501,47 @@ class DataJobCoordinator:
         stored_pulse_snaps = read_stored_sector_pulse_snapshots_by_session(
             self.config, sessions=sorted(pulse_check_days)
         )
+        resolved_pulse_snaps = resolve_source_sector_snapshot_pairs_by_session(
+            self.config, sorted(pulse_check_days)
+        )
+        stored_pulse_captures = read_stored_sector_pulse_capture_ids_by_session(
+            self.config, sessions=biz_expected_days
+        )
+        px_ep_caps: dict[str, int] = {
+            str(k): int(v)
+            for k, v in (
+                px_window_check.get("endpoint_capture_ids_by_session") or {}
+            ).items()
+            if type(v) is int and v > 0
+        }
+        for pv_item in coverage.get("price_coordinate_versions") or ():
+            if (
+                isinstance(pv_item, Mapping)
+                and pv_item.get("price_coordinate") == "FORWARD_ADJUSTED"
+            ):
+                pv_day = str(pv_item.get("session_date") or "")
+                pv_cap = pv_item.get("source_capture_id")
+                if not (type(pv_cap) is int and pv_cap > 0):
+                    pv_cap = pv_item.get("scope_capture_id")
+                if (
+                    pv_day
+                    and pv_day not in px_ep_caps
+                    and type(pv_cap) is int
+                    and pv_cap > 0
+                ):
+                    px_ep_caps[pv_day] = pv_cap
+        stale_pulse_capture_days: set[str] = set()
+        for d in biz_expected_days:
+            d_iso = d.isoformat()
+            expected_qfq_cap = px_ep_caps.get(d_iso)
+            stored_caps = stored_pulse_captures.get(d)
+            if (
+                type(expected_qfq_cap) is int
+                and expected_qfq_cap > 0
+                and stored_caps
+                and stored_caps != {expected_qfq_cap}
+            ):
+                stale_pulse_capture_days.add(d_iso)
 
         # 检查每个业务模块在 [biz_anchor, target] 的缺失日
         missing_by_module: dict[str, set[str]] = {}
@@ -6498,6 +6549,10 @@ class DataJobCoordinator:
         sector_transition_boundary_sessions: dict[str, str] = {}
         for mod in (*_ALL_BASE_MODULES, *_ALL_RESEARCH_MODULES):
             done_set = _mod_done(mod)
+            if mod == "FOCUS_FORMAL":
+                # FOCUS_RESEARCH_CONTEXT（冻结规则评价与T0早期板内观察）挂在 FOCUS_FORMAL 输出日期下执行，
+                # 两者任一未完成或被标为 STALE 时均须纳入 FOCUS_FORMAL 待补齐集合。
+                done_set = done_set & _mod_done("FOCUS_RESEARCH_CONTEXT")
             if mod in {"FORWARD_PATH", "SECTOR_FOLLOWUP", "FORMAL_STRUCTURE_EVENTS"}:
                 expected_for_mod = {
                     d.isoformat()
@@ -6527,11 +6582,17 @@ class DataJobCoordinator:
                             "PRIOR_SESSION_OUTSIDE_INITIALIZED_BASE_SCOPE"
                         )
                         continue
+                    prev_snap_pair = stored_pulse_snaps.get(
+                        prev_d
+                    ) or resolved_pulse_snaps.get(prev_d.isoformat())
+                    curr_snap_pair = stored_pulse_snaps.get(
+                        d
+                    ) or resolved_pulse_snaps.get(d_iso)
                     if (
                         (not tdx_needed or d < target)
-                        and prev_d in stored_pulse_snaps
-                        and d in stored_pulse_snaps
-                        and stored_pulse_snaps[prev_d] != stored_pulse_snaps[d]
+                        and prev_snap_pair is not None
+                        and curr_snap_pair is not None
+                        and prev_snap_pair != curr_snap_pair
                     ):
                         sector_transition_boundary_sessions[d_iso] = (
                             "ADJACENT_SNAPSHOT_INCOMPARABLE"
@@ -6545,6 +6606,10 @@ class DataJobCoordinator:
             else:
                 expected_for_mod = set(biz_expected_isos)
             mod_missing = expected_for_mod - done_set
+            if mod == "SECTOR_PULSE" and stale_pulse_capture_days:
+                mod_missing |= stale_pulse_capture_days & expected_for_mod
+            elif mod == "SECTOR_FOLLOWUP" and stale_pulse_capture_days:
+                mod_missing |= stale_pulse_capture_days & expected_for_mod
             missing_by_module[mod] = mod_missing
             fully_complete_biz_days -= mod_missing
 
@@ -6959,7 +7024,10 @@ class DataJobCoordinator:
                 module_sessions["SECTOR_FOLLOWUP"] = sorted(
                     set(module_sessions.get("SECTOR_FOLLOWUP", ())) | {d.isoformat()}
                 )
-            elif d.isoformat() not in biz_missing_from_base:
+            elif (
+                d.isoformat() not in biz_missing_from_base
+                and d.isoformat() not in stale_pulse_capture_days
+            ):
                 module_sessions["SECTOR_FOLLOWUP"] = [
                     x
                     for x in module_sessions.get("SECTOR_FOLLOWUP", ())
@@ -7001,12 +7069,18 @@ class DataJobCoordinator:
             valid_days = {d for d in days_to_add if d in biz_expected_isos}
             if not valid_days:
                 return
-            module_sessions[mod_name] = sorted(
-                set(module_sessions.get(mod_name, ())) | valid_days
+            target_mods = (
+                (mod_name, "FOCUS_FORMAL")
+                if mod_name == "FOCUS_RESEARCH_CONTEXT"
+                else (mod_name,)
             )
-            fep_upstream_recompute_by_module.setdefault(mod_name, set()).update(
-                valid_days
-            )
+            for target_mod in target_mods:
+                module_sessions[target_mod] = sorted(
+                    set(module_sessions.get(target_mod, ())) | valid_days
+                )
+                fep_upstream_recompute_by_module.setdefault(target_mod, set()).update(
+                    valid_days
+                )
             fully_complete_biz_days.difference_update(valid_days)
 
         if biz_expected_days:
@@ -13940,20 +14014,61 @@ def _execute_baostock_universe_stage(
             calendar_revision=plan.get("calendar_revision"),
         )
     elif basic_unit is not None:
-        basic_res = query_stock_basic_catalog(
-            config=config,
-            transport=transport,
-            enforce_quota=True,
-            bypass_cache=(plan.get("operation") == "RECOMPUTE"),
-            rows_valid=_basic_cache_rows_valid,
-        )
+        from time import sleep
+
+        basic_budget = config["source_policy"]["baostock_primary"]["request_budget"]
+        basic_retry_limit = int(basic_budget["max_retry_attempts"])
+        basic_retry_backoff = float(basic_budget["retry_backoff_seconds"])
+        basic_timeout_seconds = float(basic_budget["query_timeout_seconds"])
+        basic_res: dict[str, Any] = {}
+        basic_attempt = 0
+        for basic_attempt in range(basic_retry_limit + 1):
+            basic_res = query_stock_basic_catalog(
+                config=config,
+                transport=transport,
+                enforce_quota=True,
+                timeout_seconds=basic_timeout_seconds,
+                bypass_cache=(plan.get("operation") == "RECOMPUTE"),
+                rows_valid=_basic_cache_rows_valid,
+            )
+            if (
+                basic_res.get("complete")
+                and basic_res.get("status") == "RESPONSE_RECEIVED"
+            ):
+                break
+            b_status = str(basic_res.get("status") or "")
+            b_reason = str(basic_res.get("reason") or "")
+            retryable_basic_incomplete = (
+                b_status == "RESPONSE_INCOMPLETE"
+                and b_reason == "SDK_NEXT_PAGE_NOT_RECEIVED"
+            )
+            retryable_basic_network = b_status == "QUERY_FAILED" and any(
+                token in b_reason.lower()
+                for token in (
+                    "网络接收错误",
+                    "网络",
+                    "timeout",
+                    "timed out",
+                    "connection",
+                    "reset",
+                    "broken pipe",
+                    "eof",
+                )
+            )
+            if basic_attempt == basic_retry_limit or not (
+                retryable_basic_incomplete or retryable_basic_network
+            ):
+                break
+            if basic_retry_backoff:
+                sleep(basic_retry_backoff)
         if (
             not basic_res.get("complete")
             or basic_res.get("status") != "RESPONSE_RECEIVED"
         ):
             raise DataJobError(
                 "BAOSTOCK_STOCK_BASIC_FETCH_FAILED",
-                f"BaoStock证券基本资料采集未完成: {basic_res.get('status')} ({basic_res.get('reason')})",
+                f"BaoStock证券基本资料采集未完成: {basic_res.get('status')} ({basic_res.get('reason')})；"
+                f"已重连重试 {basic_attempt} 次。",
                 status=502,
             )
         expected_basic_symbols = _validate_basic_catalog_response(basic_res.get("rows"))
@@ -14689,6 +14804,7 @@ def _execute_baostock_source_stage(
     from stock_a.application.baostock_daily_jobs import (
         BaoStockPriceWindowRecord,
         _cacheable_daily_response,
+        _split_sessions_for_daily_range_query,
         fetch_baostock_price_window,
     )
     from stock_a.sources import local_cache
@@ -14760,6 +14876,119 @@ def _execute_baostock_source_stage(
         if unit.get("stage_code") == "SOURCE_BAOSTOCK_PRICES"
         and unit.get("status") == "NOT_STARTED"
     ]
+    if not isinstance(prepared, Mapping) and not bool(
+        plan.get("_baostock_price_subsegment")
+    ):
+        session_segments = _split_sessions_for_daily_range_query(sessions)
+        if len(session_segments) > 1:
+            combined_batches: list[dict[str, Any]] = []
+            combined_eligible: dict[str, set[date]] = {}
+            combined_universe: set[str] = set()
+            last_seg_res: dict[str, Any] = {}
+            for seg in session_segments:
+                seg_set = set(seg)
+                sub_plan = dict(plan)
+                sub_plan["baostock_price_output_sessions"] = [
+                    d.isoformat() for d in seg
+                ]
+                sub_plan["stage_units"] = [
+                    u
+                    for u in plan.get("stage_units", ())
+                    if u.get("stage_code") != "SOURCE_BAOSTOCK_PRICES"
+                    or u.get("target_session") in seg_set
+                ]
+                sub_plan["_baostock_price_subsegment"] = True
+                sub_plan["_skip_exdiv_rebase_in_subsegment"] = True
+                seg_res = _execute_baostock_source_stage(
+                    config=config,
+                    job_id=job_id,
+                    plan=sub_plan,
+                    official_sessions=official_sessions,
+                    progress_callback=progress_callback,
+                    begin_callback=begin_callback,
+                )
+                if not isinstance(seg_res, Mapping) or seg_res.get("status") not in {
+                    "COMPLETED",
+                    "ALREADY_COMPLETE",
+                }:
+                    return dict(seg_res) if isinstance(seg_res, Mapping) else seg_res
+                last_seg_res = dict(seg_res)
+                if isinstance(seg_res.get("batch_results"), list):
+                    combined_batches.extend(seg_res["batch_results"])
+                for s_sym in sub_plan.get("_source_symbols") or ():
+                    combined_universe.add(str(s_sym))
+                for s_sym, s_days in (
+                    sub_plan.get("_eligible_sessions_by_symbol") or {}
+                ).items():
+                    combined_eligible.setdefault(str(s_sym), set()).update(s_days)
+            final_px_check = _check_baostock_prices_window_complete(
+                config, sessions=sessions, cutoff=cutoff
+            )
+            resolved_target_capture = final_px_check.get(
+                "target_capture_id"
+            ) or last_seg_res.get("source_capture_id")
+            from stock_a.application.data_jobs_exdiv import (
+                run_ex_dividend_rebase_in_source_stage,
+            )
+
+            (
+                ex_div_backfill,
+                final_px_check,
+                resolved_target_capture,
+                ex_div_failure_code,
+                ex_div_failure_detail,
+            ) = run_ex_dividend_rebase_in_source_stage(
+                config=config,
+                job_id=job_id,
+                plan=plan,
+                sessions=sessions,
+                official_sessions=official_sessions,
+                cutoff=cutoff,
+                batch_results=combined_batches,
+                final_px_check=final_px_check,
+                resolved_target_capture=resolved_target_capture,
+            )
+            if isinstance(plan, dict):
+                plan["_paired_source_capture_id"] = resolved_target_capture
+                if last_seg_res.get("capture_uuid"):
+                    plan["_paired_capture_uuid"] = str(last_seg_res["capture_uuid"])
+                if combined_universe:
+                    plan["_source_symbols"] = tuple(sorted(combined_universe))
+                if combined_eligible:
+                    plan["_eligible_sessions_by_symbol"] = {
+                        k: tuple(sorted(v))
+                        for k, v in sorted(combined_eligible.items())
+                    }
+                if ex_div_backfill is not None:
+                    plan["_ex_dividend_qfq_backfill"] = ex_div_backfill
+            if ex_div_failure_code is not None:
+                return {
+                    "status": "INCOMPLETE",
+                    "source_capture_id": resolved_target_capture,
+                    "capture_uuid": last_seg_res.get("capture_uuid"),
+                    "universe_count": len(combined_universe)
+                    or int(last_seg_res.get("universe_count") or 0),
+                    "identity_scope": last_seg_res.get("identity_scope"),
+                    "batch_results": combined_batches,
+                    "names_result": last_seg_res.get("names_result"),
+                    "price_window_state": final_px_check,
+                    "ex_dividend_qfq_backfill": ex_div_backfill,
+                    "reason_code": ex_div_failure_code,
+                    "reason_detail": ex_div_failure_detail,
+                }
+            return {
+                "status": "COMPLETED",
+                "source_capture_id": resolved_target_capture,
+                "capture_uuid": last_seg_res.get("capture_uuid"),
+                "universe_count": len(combined_universe)
+                or int(last_seg_res.get("universe_count") or 0),
+                "identity_scope": last_seg_res.get("identity_scope"),
+                "batch_results": combined_batches,
+                "names_result": last_seg_res.get("names_result"),
+                "price_window_state": final_px_check,
+                "ex_dividend_qfq_backfill": ex_div_backfill,
+            }
+
     if not isinstance(prepared, Mapping) and (
         not pending_price_units or bool(plan.get("_pending_exdiv_rebase_only"))
     ):
@@ -15011,9 +15240,10 @@ def _execute_baostock_source_stage(
                 f"paired capture代码{symbol}上市有效窗口与当前BaoStock名单不同。",
                 status=409,
             )
-    data_job_pg.set_job_source_capture(
-        config, job_id=job_id, source_capture_id=source_capture_id
-    )
+    if not bool(plan.get("_baostock_price_subsegment")):
+        data_job_pg.set_job_source_capture(
+            config, job_id=job_id, source_capture_id=source_capture_id
+        )
     names_result = baostock_price_facts.persist_baostock_basic_names(
         dict(config),
         source_capture_id=source_capture_id,
@@ -15976,27 +16206,32 @@ def _execute_baostock_source_stage(
     resolved_target_capture = (
         final_px_check.get("target_capture_id") or source_capture_id
     )
-    from stock_a.application.data_jobs_exdiv import (
-        run_ex_dividend_rebase_in_source_stage,
-    )
+    if bool(plan.get("_skip_exdiv_rebase_in_subsegment")):
+        ex_div_backfill = None
+        ex_div_failure_code = None
+        ex_div_failure_detail = None
+    else:
+        from stock_a.application.data_jobs_exdiv import (
+            run_ex_dividend_rebase_in_source_stage,
+        )
 
-    (
-        ex_div_backfill,
-        final_px_check,
-        resolved_target_capture,
-        ex_div_failure_code,
-        ex_div_failure_detail,
-    ) = run_ex_dividend_rebase_in_source_stage(
-        config=config,
-        job_id=job_id,
-        plan=plan,
-        sessions=sessions,
-        official_sessions=official_sessions,
-        cutoff=cutoff,
-        batch_results=batch_results,
-        final_px_check=final_px_check,
-        resolved_target_capture=resolved_target_capture,
-    )
+        (
+            ex_div_backfill,
+            final_px_check,
+            resolved_target_capture,
+            ex_div_failure_code,
+            ex_div_failure_detail,
+        ) = run_ex_dividend_rebase_in_source_stage(
+            config=config,
+            job_id=job_id,
+            plan=plan,
+            sessions=sessions,
+            official_sessions=official_sessions,
+            cutoff=cutoff,
+            batch_results=batch_results,
+            final_px_check=final_px_check,
+            resolved_target_capture=resolved_target_capture,
+        )
     if isinstance(plan, dict):
         plan["_paired_source_capture_id"] = resolved_target_capture
         plan["_paired_capture_uuid"] = str(capture_uuid)
@@ -20672,6 +20907,16 @@ def _execute_shared_production_chain_impl(
                         for kind in ("INDUSTRY", "CONCEPT")
                     }
                     expected_rows = sum(expected_by_kind.values())
+                    stored_fact_capture_ids = {
+                        fact.get("source_capture_id")
+                        for kind in ("INDUSTRY", "CONCEPT")
+                        for fact in (
+                            pulse_readback.get("by_kind", {})
+                            .get(kind, {})
+                            .get("facts", {})
+                            .values()
+                        )
+                    }
                     actual_rows = data_job_pg.read_business_table_count(
                         config,
                         business_table=day_units[0]["business_table"],
@@ -20683,6 +20928,7 @@ def _execute_shared_production_chain_impl(
                     if (
                         pulse_readback.get("status") == "AVAILABLE"
                         and pulse_readback.get("source_capture_id") == day_cap
+                        and stored_fact_capture_ids == {day_cap}
                         and all(value > 0 for value in expected_by_kind.values())
                         and actual_rows == expected_rows
                     ):
@@ -20765,6 +21011,12 @@ def _execute_shared_production_chain_impl(
                 }
                 for group in readback["by_kind"].values():
                     for fact in group.get("facts", {}).values():
+                        if fact.get("source_capture_id") != day_cap:
+                            raise DataJobError(
+                                "SECTOR_PULSE_READBACK_CAPTURE_MISMATCH",
+                                "PULSE独立读回的已存事实source_capture_id与本次预期QFQ捕获不一致。",
+                                status=409,
+                            )
                         state = fact.get("state")
                         if state not in readback_state_counts:
                             raise DataJobError(
@@ -23142,7 +23394,11 @@ def _execute_shared_production_chain_impl(
                         in {"FILL_MISSING", "RECOMPUTE", "CLEAR_AND_REGENERATE"}
                     ),
                     cross_capture=True,
-                    allow_revision=bool(plan.get("allow_revision", False)),
+                    allow_revision=bool(
+                        plan.get("allow_revision", False)
+                        or plan.get("operation")
+                        in {"FILL_MISSING", "RECOMPUTE", "CLEAR_AND_REGENERATE"}
+                    ),
                 )
                 for unit in seg_units:
                     target_key = unit["target_session"].isoformat()

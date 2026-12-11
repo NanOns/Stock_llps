@@ -504,7 +504,9 @@ def _load_endpoint_observations(
                 (suspended_syms, expected_desc[-1], session),
             )
             hist_by_sym_day = {(str(r[0]), r[1]): r for r in cur.fetchall()}
-            from stock_a.research.d0_price_facts import BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+            from stock_a.research.d0_price_facts import (
+                BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE,
+            )
 
             for sym in suspended_syms:
                 cur_row = hist_by_sym_day.get((sym, session))
@@ -572,22 +574,25 @@ def _load_endpoint_observations(
                                 and Fraction(str(h_rc)) > 0
                                 else None
                             )
-                            # 停牌期间无新除权：昨收与停牌前最后实际收盘在容差内一致
+                            # 停牌期间无新除权：昨收与停牌前最后实际收盘在分精度内一致
                             if (
                                 cur_raw_pre is not None
                                 and h_rc_f is not None
-                                and cur_raw_pre == h_rc_f
+                                and abs(cur_raw_pre - h_rc_f)
+                                <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
                                 and abs(h_qc_f - cur_qfq_pre)
-                                <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+                                <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
                             ):
                                 cross_cap_ok = True
                             elif (
                                 cur_raw_pre is not None
                                 and h_rc_f is not None
-                                and cur_raw_pre != h_rc_f
-                                and h_qc_f != h_rc_f
+                                and abs(cur_raw_pre - h_rc_f)
+                                > BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+                                and abs(h_qc_f - h_rc_f)
+                                > BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
                                 and abs(h_qc_f - cur_qfq_pre)
-                                <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+                                <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
                             ):
                                 cross_cap_ok = True
                         if same_cap or cross_cap_ok:
@@ -2099,7 +2104,7 @@ def _resolve_rotation_basket_coordinate_alignment(
     from dataclasses import replace as _dc_replace
 
     from stock_a.research.d0_price_facts import (
-        BAOSTOCK_QFQ_ROUNDING_TOLERANCE,
+        BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE,
         qfq_series_comparable_without_rebase,
         qfq_series_economically_comparable,
     )
@@ -2208,8 +2213,8 @@ def _resolve_rotation_basket_coordinate_alignment(
         frozen_b = basket.b_prices[eid]
         frozen_p = basket.p_prices[eid]
         matches_frozen = (
-            abs(pg_b - frozen_b) <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE
-            and abs(pg_p - frozen_p) <= BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+            abs(pg_b - frozen_b) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+            and abs(pg_p - frozen_p) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
         )
         if matches_frozen and qfq_series_comparable_without_rebase(
             sym_rows,

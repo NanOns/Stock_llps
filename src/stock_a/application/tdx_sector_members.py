@@ -132,12 +132,33 @@ def refresh_remote_tdx_sector_members(
         if item["decision"] == "BLOCKED_REVISION_KEY"
     ]
 
+    persist_candidates = list(insert_candidates)
+    if not blocked and len(snapshots) == 2:
+        if len(insert_candidates) == 1:
+            if any(
+                decisions[s.source_kind]["decision"] == "REUSE_IDENTICAL_VERSION"
+                and decisions[s.source_kind].get("existing_observed_at")
+                != s.observed_at
+                for s in snapshots
+            ):
+                persist_candidates = list(snapshots)
+        elif len(insert_candidates) == 0:
+            existing_obs_list = [
+                decisions[s.source_kind].get("existing_observed_at") for s in snapshots
+            ]
+            if (
+                existing_obs_list[0] is not None
+                and existing_obs_list[1] is not None
+                and existing_obs_list[0] != existing_obs_list[1]
+            ):
+                persist_candidates = list(snapshots)
+
     inserted: dict[str, Any] | None = None
-    if not validate_only and insert_candidates:
-        insert_catalog = sum(len(item.catalog_rows) for item in insert_candidates)
-        insert_members = sum(len(item.member_rows) for item in insert_candidates)
+    if not validate_only and persist_candidates:
+        insert_catalog = sum(len(item.catalog_rows) for item in persist_candidates)
+        insert_members = sum(len(item.member_rows) for item in persist_candidates)
         if (
-            len(insert_candidates) > 2
+            len(persist_candidates) > 2
             or insert_catalog > 12_000
             or insert_members > 500_000
         ):
@@ -147,7 +168,7 @@ def refresh_remote_tdx_sector_members(
             )
         inserted = persist_sector_source_snapshots(
             config,
-            insert_candidates,
+            persist_candidates,
             on_inserted_in_transaction=on_inserted_in_transaction,
         )
 

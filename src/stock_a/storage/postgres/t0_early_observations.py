@@ -683,6 +683,47 @@ ORDER BY o.enrollment_id,o.hypothesis_version COLLATE "C",o.board_context_key CO
         cursor,
         _,
     ):
+        from stock_a.storage.postgres import completeness_ledger
+
+        early_ledger = completeness_ledger.read_module_session_completeness_in_cursor(
+            cursor,
+            module_code="FOCUS_RESEARCH_CONTEXT",
+            sessions=(target_session,),
+            scope_key="EARLY",
+        ).get(("EARLY", target_session))
+        if early_ledger is not None and early_ledger.get("completeness_status") in {
+            "STALE",
+            "INCOMPLETE",
+        }:
+            cursor.execute(
+                """SELECT id FROM stock.source_t0_early_observation_facts
+                   WHERE target_session=%s
+                     AND hypothesis_version='EARLY_BOARD_RELATIVE_T0_R1'""",
+                (target_session,),
+            )
+            stale_early_ids = [int(r[0]) for r in cursor.fetchall()]
+            if stale_early_ids:
+                cursor.execute(
+                    """SELECT to_regclass('stock.source_rps_pulse_t0_change_facts') IS NOT NULL"""
+                )
+                if cursor.fetchone() == (True,):
+                    cursor.execute(
+                        """DELETE FROM stock.source_rps_pulse_t0_change_facts
+                           WHERE source_t0_fact_id=ANY(%s::bigint[])""",
+                        (stale_early_ids,),
+                    )
+                    if cursor.rowcount:
+                        completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                            cursor,
+                            module_code="RPS_PULSE_GROUPS",
+                            target_sessions=(target_session,),
+                            invalidated_reason="T0_EARLY_STALE_REPLACED",
+                        )
+                cursor.execute(
+                    """DELETE FROM stock.source_t0_early_observation_facts
+                       WHERE id=ANY(%s::bigint[])""",
+                    (stale_early_ids,),
+                )
         inserted = 0
         if normalized:
             cursor.executemany(insert_sql, normalized)
@@ -731,7 +772,6 @@ ORDER BY o.enrollment_id,o.hypothesis_version COLLATE "C",o.board_context_key CO
                     "T0_EARLY_READBACK_MISMATCH",
                     "T0板内观察事实纠错后同事务读回与期望内容不一致；事务已回滚",
                 )
-        from stock_a.storage.postgres import completeness_ledger
 
         cursor.execute(
             """SELECT e.id FROM stock.source_research_enrollments e

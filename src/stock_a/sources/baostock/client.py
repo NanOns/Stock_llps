@@ -3530,17 +3530,35 @@ def query_stock_basic_catalog(
                     "reason": _error_message(login_res),
                 }
         try:
+            # 登录会创建新连接，分页读取必须使用登录后的连接超时。
+            _set_sdk_socket_timeout(
+                float(timeout_seconds), injected_transport=transport is not None
+            )
             rs = _invoke_sdk_call(
                 request_sdk_call,
                 lambda: sdk.query_stock_basic(code=""),
                 quota_counted=True,
             )
             if _code(rs) != "0":
+                err_msg = _error_message(rs)
                 if transport is None:
                     from stock_a.sources.baostock import session_pool
 
+                    err_low = str(err_msg or "").lower()
                     if session_pool.is_transient_session_error(
-                        _code(rs), _error_message(rs)
+                        _code(rs), err_msg
+                    ) or any(
+                        token in err_low
+                        for token in (
+                            "网络接收错误",
+                            "网络",
+                            "timeout",
+                            "timed out",
+                            "connection",
+                            "reset",
+                            "broken pipe",
+                            "eof",
+                        )
                     ):
                         session_pool.invalidate_persistent_session()
                 return {
@@ -3548,8 +3566,27 @@ def query_stock_basic_catalog(
                     "complete": False,
                     "query_calls": 1,
                     "rows": [],
-                    "reason": _error_message(rs),
+                    "reason": err_msg,
                 }
+            if transport is None:
+                sdk_page_size: int | None = int(
+                    importlib.import_module(
+                        "baostock.common.contants"
+                    ).BAOSTOCK_PER_PAGE_COUNT
+                )
+            else:
+                raw_page_size = getattr(rs, "per_page_count", None)
+                try:
+                    parsed_page_size = (
+                        int(raw_page_size) if raw_page_size not in (None, "") else None
+                    )
+                except (TypeError, ValueError):
+                    parsed_page_size = None
+                sdk_page_size = (
+                    parsed_page_size
+                    if parsed_page_size is not None and parsed_page_size > 0
+                    else None
+                )
             fields, rows, complete, err_reason = _collect_sdk_rows(
                 rs,
                 max_rows=max_rows,
@@ -3561,7 +3598,16 @@ def query_stock_basic_catalog(
                     "type",
                     "status",
                 ),
+                sdk_page_size=sdk_page_size,
             )
+            if (
+                not complete
+                and err_reason == "SDK_NEXT_PAGE_NOT_RECEIVED"
+                and transport is None
+            ):
+                from stock_a.sources.baostock import session_pool
+
+                session_pool.invalidate_persistent_session()
             completed_at = _timestamp()
             if (
                 complete

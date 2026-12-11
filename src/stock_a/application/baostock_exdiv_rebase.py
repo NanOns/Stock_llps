@@ -20,7 +20,7 @@ from typing import Any
 from uuid import uuid4
 
 from stock_a.research.d0_price_facts import (
-    BAOSTOCK_QFQ_ROUNDING_TOLERANCE,
+    BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE,
     qfq_series_economically_comparable,
 )
 from stock_a.research.exdiv_rebase_classifier import classify_batch_qfq_rebase
@@ -92,14 +92,14 @@ def detect_ex_dividend_events_in_cursor(
             LIMIT 1
         ) prev
         WHERE (
-            abs(t.qfq_preclose - prev.prev_qfq_close) > 0.0001
+            abs(t.qfq_preclose - prev.prev_qfq_close) > 0.01
             OR (
-                t.raw_preclose <> prev.prev_raw_close
+                abs(t.raw_preclose - prev.prev_raw_close) > 0.01
                 AND t.qfq_source_capture_id IS DISTINCT FROM prev.prev_qfq_source_capture_id
-                AND prev.prev_qfq_close = prev.prev_raw_close
+                AND abs(prev.prev_qfq_close - prev.prev_raw_close) <= 0.01
             )
             OR (
-                t.raw_preclose = prev.prev_raw_close
+                abs(t.raw_preclose - prev.prev_raw_close) <= 0.01
                 AND t.qfq_source_capture_id IS DISTINCT FROM prev.prev_qfq_source_capture_id
                 AND abs(
                     (prev.prev_qfq_close / prev.prev_raw_close)
@@ -661,7 +661,7 @@ def backfill_ex_dividend_qfq_history(
             anchor_close_f is None
             or parsed_anchor_close is None
             or abs(parsed_anchor_close - anchor_close_f)
-            > BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+            > BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
         ):
             failed_symbols[sym] = "EX_DIVIDEND_QFQ_TARGET_ANCHOR_MISMATCH"
             continue
@@ -677,7 +677,7 @@ def backfill_ex_dividend_qfq_history(
             if (
                 prev_parsed_close is None
                 or abs(prev_parsed_close - anchor_preclose_f)
-                > BAOSTOCK_QFQ_ROUNDING_TOLERANCE
+                > BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
             ):
                 failed_symbols[sym] = "EX_DIVIDEND_QFQ_PRECLOSE_CONTINUITY_MISMATCH"
                 continue

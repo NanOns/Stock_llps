@@ -84,6 +84,14 @@ def _read_rule_day_contexts(
                             AND (request_status='NO_DATA'
                                  OR completed_through_session>=range_end_session)
                         ) AS complete,
+                      bool_and(
+                          adjustment_flag<>'2'
+                          OR (
+                              request_status IN ('COMPLETED','NO_DATA')
+                              AND (request_status='NO_DATA'
+                                   OR completed_through_session>=range_end_session)
+                          )
+                      ) AS qfq_complete,
                       min(eligible_start_session) AS eligible_start,
                       max(eligible_end_session) AS eligible_end
                FROM source_capture_requests
@@ -93,13 +101,27 @@ def _read_rule_day_contexts(
                SELECT unnest(%s::date[]) AS target_session
            ), raw_scoped AS (
                SELECT r.id,r.session_date,r.source_capture_id,
-                      r.source_symbol,r.source_code,r.board
+                      r.raw_source_capture_id,r.qfq_source_capture_id,
+                      r.source_symbol,r.source_code,r.board,
+                      EXISTS (
+                          SELECT 1 FROM source_capture_requests rq_raw
+                          WHERE rq_raw.capture_id=r.raw_source_capture_id
+                            AND rq_raw.source_code=r.source_code
+                            AND rq_raw.adjustment_flag='3'
+                            AND rq_raw.request_status IN ('COMPLETED','NO_DATA')
+                            AND (rq_raw.request_status='NO_DATA'
+                                 OR rq_raw.completed_through_session>=rq_raw.range_end_session)
+                      ) AS raw_coord_complete
                FROM source_raw_daily r
                WHERE r.session_date=ANY(%s::date[])
            ), day_captures AS (
                SELECT DISTINCT r.session_date AS target_session,
-                               r.source_capture_id AS capture_id
+                               c_cand.capture_id
                FROM raw_scoped r
+               JOIN source_captures c_cand
+                 ON c_cand.capture_id IN (r.source_capture_id, r.qfq_source_capture_id)
+                AND c_cand.provider='BAOSTOCK'
+                AND c_cand.parser_contract='STOCK_A_BAOSTOCK_DUAL_COORDINATE_DAILY_R2'
            )
            SELECT s.target_session,c.capture_id,c.parser_contract,
                   c.source_time_quality,c.source_clock_role,
@@ -108,7 +130,9 @@ def _read_rule_day_contexts(
                   count(r.id) FILTER (WHERE r.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD'))::bigint
                       AS research_raw_count,
                   count(q.source_code)::bigint AS expected_count,
-                  count(q.source_code) FILTER (WHERE q.complete)::bigint
+                  count(q.source_code) FILTER (
+                      WHERE q.complete OR (q.qfq_complete AND COALESCE(r.raw_coord_complete, FALSE))
+                  )::bigint
                       AS complete_requests
            FROM selected_sessions s
            JOIN day_captures dc ON dc.target_session=s.target_session
@@ -122,8 +146,17 @@ def _read_rule_day_contexts(
             AND s.target_session BETWEEN q.eligible_start AND q.eligible_end
            LEFT JOIN raw_scoped r
              ON r.session_date=s.target_session
-            AND r.source_capture_id=c.capture_id
             AND r.source_code=q.source_code
+            AND (
+                r.source_capture_id=c.capture_id
+                OR r.qfq_source_capture_id=c.capture_id
+                OR r.raw_source_capture_id=c.capture_id
+                OR EXISTS (
+                    SELECT 1 FROM source_captures c_reb
+                    WHERE c_reb.capture_id=r.qfq_source_capture_id
+                      AND c_reb.parser_contract='BAOSTOCK_EX_DIVIDEND_QFQ_REBASE_R1'
+                )
+            )
            GROUP BY s.target_session,c.capture_id,c.parser_contract,
                     c.source_time_quality,c.source_clock_role
            ORDER BY s.target_session,c.capture_id""",

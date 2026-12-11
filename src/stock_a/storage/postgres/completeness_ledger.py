@@ -1504,6 +1504,9 @@ def refresh_price_domain_completeness_in_cursor(
                        LEFT JOIN stock.source_session_completeness u
                          ON u.source_domain='BAOSTOCK_UNIVERSE' AND u.session_date=e.day
                         AND u.completeness_status='COMPLETE' AND u.scope_capture_id=d.source_capture_id
+                       LEFT JOIN stock.source_baostock_stock_basic ipo_b
+                         ON ipo_b.source_symbol=p.source_symbol
+                        AND ipo_b.ipo_date=e.day
                        WHERE (
                            r.request_status='COMPLETED' AND r.response_row_count>0
                            AND r.completed_through_session>=r.eligible_end_session
@@ -1516,6 +1519,15 @@ def refresh_price_domain_completeness_in_cursor(
                            AND ((r.request_status='NO_DATA' AND r.response_row_count=0)
                                 OR (r.request_status='COMPLETED' AND r.response_row_count>0
                                     AND r.completed_through_session>=r.eligible_end_session))
+                       ) OR (
+                           {"TRUE" if not raw else "FALSE"}
+                           AND ipo_b.source_symbol IS NOT NULL
+                           AND p.bar_status='TARGET_PRESENT'
+                           AND p.qfq_bar_status='TARGET_MISSING'
+                           AND p.qfq_bar_reason='QFQ_BAR_NOT_RETURNED'
+                           AND p.qfq_price_quality='UNKNOWN'
+                           AND r.request_status='COMPLETED' AND r.response_row_count>0
+                           AND r.completed_through_session>=r.eligible_end_session
                        )
                        GROUP BY e.day
                    ), extra_days AS (

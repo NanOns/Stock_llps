@@ -532,6 +532,161 @@ def _normalize_daily_response_rows(
     return observations, None
 
 
+def _split_sessions_for_daily_range_query(
+    sessions: Sequence[date],
+) -> tuple[tuple[date, ...], ...]:
+    """按 BaoStock 范围查询跨度合同把稀疏非连续目标日拆分为若干紧凑子段。
+
+    client.query_daily_range_rows 要求 calendar_day_span <= (len(seg) * 7 + 4) // 5 + 30。
+    正常连续交易日窗口恒返回单段 (tuple(sessions),)，零额外调用。
+    """
+    ordered = tuple(sessions)
+    if len(ordered) <= 1:
+        return (ordered,) if ordered else ()
+
+    def _fits(seg: Sequence[date]) -> bool:
+        span = (seg[-1] - seg[0]).days + 1
+        return span <= (len(seg) * 7 + 4) // 5 + 30
+
+    if _fits(ordered):
+        return (ordered,)
+    segments: list[tuple[date, ...]] = []
+    current: list[date] = [ordered[0]]
+    for day in ordered[1:]:
+        candidate = [*current, day]
+        if _fits(candidate):
+            current = candidate
+        else:
+            segments.append(tuple(current))
+            current = [day]
+    if current:
+        segments.append(tuple(current))
+    return tuple(segments)
+
+
+def _merge_segmented_range_responses(
+    symbols: Sequence[str],
+    segment_responses: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """合并多个紧凑子段的 query_daily_range_rows 响应为单批次统一视图。"""
+    if len(segment_responses) == 1 and isinstance(segment_responses[0], Mapping):
+        return dict(segment_responses[0])
+    merged_responses: dict[str, dict[str, Any]] = {}
+    cached_syms: set[str] = set()
+    network_syms: set[str] = set()
+    login_attempted = False
+    login_calls = 0
+    query_calls = 0
+    cache_hits = 0
+    cache_misses = 0
+    extra_rebase_calls = 0
+    logout_failed = False
+    logout_error_code = None
+    last_status = "RESPONSE_RECEIVED"
+
+    for seg_res in segment_responses:
+        if not isinstance(seg_res, Mapping):
+            continue
+        if seg_res.get("status") == "LOGOUT_FAILED":
+            logout_failed = True
+            logout_error_code = seg_res.get("logout_error_code") or logout_error_code
+        elif seg_res.get("status") and seg_res.get("status") != "RESPONSE_RECEIVED":
+            last_status = str(seg_res.get("status"))
+        if seg_res.get("login_attempted") is True:
+            login_attempted = True
+        raw_lc = seg_res.get("login_calls")
+        if type(raw_lc) is int and raw_lc >= 0:
+            login_calls += raw_lc
+        elif seg_res.get("login_attempted") is True:
+            login_calls += 1
+        raw_qc = seg_res.get("query_calls")
+        if type(raw_qc) is int and raw_qc >= 0:
+            query_calls += raw_qc
+        raw_er = seg_res.get("qfq_rebase_refetch_calls")
+        if type(raw_er) is int and raw_er >= 0:
+            extra_rebase_calls += raw_er
+        seg_cached = set(seg_res.get("cached_symbols") or ())
+        seg_net = set(seg_res.get("network_symbols") or ())
+        cached_syms.update(seg_cached)
+        network_syms.update(seg_net)
+        cache_hits += int(seg_res.get("cache_hits") or len(seg_cached))
+        cache_misses += int(seg_res.get("cache_misses") or len(seg_net))
+
+    for sym in symbols:
+        sym_seg_resps = [
+            seg_res.get("responses", {}).get(sym)
+            for seg_res in segment_responses
+            if isinstance(seg_res, Mapping)
+            and isinstance(seg_res.get("responses"), Mapping)
+        ]
+        if not sym_seg_resps or any(
+            not isinstance(item, Mapping) for item in sym_seg_resps
+        ):
+            continue
+        failed_item = next(
+            (
+                item
+                for item in sym_seg_resps
+                if item.get("status") != "RESPONSE_RECEIVED"
+                or item.get("complete") is not True
+            ),
+            None,
+        )
+        if failed_item is not None:
+            merged_responses[sym] = dict(failed_item)
+            continue
+        combined_rows: list[Any] = []
+        seen_dates: set[str] = set()
+        started_vals: list[str] = []
+        completed_vals: list[str] = []
+        row_clocks: dict[str, str] = {}
+        base = dict(sym_seg_resps[-1])
+        for item in sym_seg_resps:
+            if isinstance(item.get("request_started_at"), str):
+                started_vals.append(item["request_started_at"])
+            if isinstance(item.get("request_completed_at"), str):
+                completed_vals.append(item["request_completed_at"])
+            item_row_clocks = item.get("row_completed_at_by_date")
+            if isinstance(item_row_clocks, Mapping):
+                for d_k, clk_v in item_row_clocks.items():
+                    if isinstance(d_k, str) and isinstance(clk_v, str):
+                        row_clocks[d_k] = clk_v
+            for row in item.get("rows") or ():
+                if isinstance(row, Mapping):
+                    d_str = str(row.get("date") or "")
+                    if d_str and d_str in seen_dates:
+                        continue
+                    if d_str:
+                        seen_dates.add(d_str)
+                        if d_str not in row_clocks and isinstance(
+                            item.get("request_completed_at"), str
+                        ):
+                            row_clocks[d_str] = item["request_completed_at"]
+                combined_rows.append(row)
+        base["rows"] = combined_rows
+        if started_vals:
+            base["request_started_at"] = min(started_vals)
+        if completed_vals:
+            base["request_completed_at"] = max(completed_vals)
+        if row_clocks:
+            base["row_completed_at_by_date"] = row_clocks
+        merged_responses[sym] = base
+
+    return {
+        "status": "LOGOUT_FAILED" if logout_failed else last_status,
+        "logout_error_code": logout_error_code,
+        "login_attempted": login_attempted,
+        "login_calls": login_calls,
+        "query_calls": query_calls,
+        "qfq_rebase_refetch_calls": extra_rebase_calls,
+        "cached_symbols": sorted(cached_syms - network_syms),
+        "network_symbols": sorted(network_syms),
+        "cache_hits": cache_hits,
+        "cache_misses": cache_misses,
+        "responses": merged_responses,
+    }
+
+
 def fetch_baostock_price_window(
     symbols: Sequence[str],
     official_sessions: Sequence[date],
@@ -609,6 +764,7 @@ def fetch_baostock_price_window(
         )
 
     target_sessions = tuple(official_sessions)
+    session_segments = _split_sessions_for_daily_range_query(target_sessions)
     source_symbols = tuple(normalized_symbols)
     all_coordinate_specs = (
         ("3", "RAW_UNADJUSTED"),
@@ -819,42 +975,92 @@ def fetch_baostock_price_window(
                         break
                     remaining_login_batches = max_login_batches - login_budget_batches
                     try:
-                        network_response = query_daily_range_rows(
-                            symbols=tuple(symbols_to_query),
-                            start_date=target_sessions[0].isoformat(),
-                            end_date=target_sessions[-1].isoformat(),
-                            timeout_seconds=float(query_timeout_seconds),
-                            max_rows_per_symbol=_MAX_RAW_SOURCE_ROWS_PER_SYMBOL,
-                            adjustflag=adjustflag,
-                            max_api_calls=max_api_calls_per_batch,
-                            target_session_count=len(target_sessions),
-                            transport=transport,
-                            config=config,
-                            enforce_quota=enforce_quota,
-                            bypass_cache=bypass_cache,
-                            observation_context=observation_context,
-                            cache_response_valid=lambda symbol, response: (
-                                _cacheable_daily_response(
-                                    symbol,
-                                    response,
-                                    sessions=target_sessions,
-                                    cutoff=cutoff,
-                                    units=units,
+                        if len(session_segments) == 1:
+                            seg = session_segments[0]
+                            network_response = query_daily_range_rows(
+                                symbols=tuple(symbols_to_query),
+                                start_date=seg[0].isoformat(),
+                                end_date=seg[-1].isoformat(),
+                                timeout_seconds=float(query_timeout_seconds),
+                                max_rows_per_symbol=_MAX_RAW_SOURCE_ROWS_PER_SYMBOL,
+                                adjustflag=adjustflag,
+                                max_api_calls=max_api_calls_per_batch,
+                                target_session_count=len(seg),
+                                transport=transport,
+                                config=config,
+                                enforce_quota=enforce_quota,
+                                bypass_cache=bypass_cache,
+                                observation_context=observation_context,
+                                cache_response_valid=lambda symbol, response, _s=seg: (
+                                    _cacheable_daily_response(
+                                        symbol,
+                                        response,
+                                        sessions=_s,
+                                        cutoff=cutoff,
+                                        units=units,
+                                        adjustflag=adjustflag,
+                                    )
+                                ),
+                                required_sessions=seg,
+                                max_login_batches=remaining_login_batches,
+                            )
+                        else:
+                            seg_results: list[Mapping[str, Any]] = []
+                            seg_login_left = remaining_login_batches
+                            for seg in session_segments:
+                                seg_res = query_daily_range_rows(
+                                    symbols=tuple(symbols_to_query),
+                                    start_date=seg[0].isoformat(),
+                                    end_date=seg[-1].isoformat(),
+                                    timeout_seconds=float(query_timeout_seconds),
+                                    max_rows_per_symbol=_MAX_RAW_SOURCE_ROWS_PER_SYMBOL,
                                     adjustflag=adjustflag,
+                                    max_api_calls=max_api_calls_per_batch,
+                                    target_session_count=len(seg),
+                                    transport=transport,
+                                    config=config,
+                                    enforce_quota=enforce_quota,
+                                    bypass_cache=bypass_cache,
+                                    observation_context=observation_context,
+                                    cache_response_valid=lambda symbol, response, _s=seg: (
+                                        _cacheable_daily_response(
+                                            symbol,
+                                            response,
+                                            sessions=_s,
+                                            cutoff=cutoff,
+                                            units=units,
+                                            adjustflag=adjustflag,
+                                        )
+                                    ),
+                                    required_sessions=seg,
+                                    max_login_batches=max(0, seg_login_left),
                                 )
-                            ),
-                            required_sessions=target_sessions,
-                            max_login_batches=remaining_login_batches,
-                        )
+                                seg_results.append(seg_res)
+                                if isinstance(seg_res, Mapping):
+                                    raw_slc = seg_res.get("login_calls")
+                                    used_slc = (
+                                        raw_slc
+                                        if type(raw_slc) is int and raw_slc >= 0
+                                        else (
+                                            1
+                                            if seg_res.get("login_attempted") is True
+                                            else 0
+                                        )
+                                    )
+                                    seg_login_left = max(0, seg_login_left - used_slc)
+                            network_response = _merge_segmented_range_responses(
+                                symbols_to_query, seg_results
+                            )
                     except Exception as error:
                         login_budget_batches += 1
                         login_batch_count_unknown += 1
                         api_call_count_unknown_batches += 1
+                        err_detail = f"{type(error).__name__}:{str(error)[:120]}"
                         for symbol in symbols_to_query:
                             request_attempt = request_attempts[coordinate][symbol]
                             request_attempt["attempt_count"] += 1
                             request_attempt["status"] = "CLIENT_EXCEPTION"
-                            request_attempt["local_error"] = type(error).__name__
+                            request_attempt["local_error"] = err_detail
                         errors.append(
                             {
                                 "adjustflag": adjustflag,
@@ -863,6 +1069,7 @@ def fetch_baostock_price_window(
                                 "symbols": list(symbols_to_query),
                                 "status": "CLIENT_EXCEPTION",
                                 "error_type": type(error).__name__,
+                                "error_message": str(error)[:240],
                             }
                         )
                         continue
@@ -881,13 +1088,16 @@ def fetch_baostock_price_window(
                     extra_rebase_calls = network_response.get(
                         "qfq_rebase_refetch_calls", 0
                     )
+                    seg_count = len(session_segments)
                     max_allowed_calls = min(
-                        max_api_calls_per_batch,
-                        len(symbols_to_query)
+                        max_api_calls_per_batch * seg_count,
+                        len(symbols_to_query) * seg_count
                         + (
                             extra_rebase_calls
                             if type(extra_rebase_calls) is int
-                            and 0 <= extra_rebase_calls <= len(symbols_to_query)
+                            and 0
+                            <= extra_rebase_calls
+                            <= len(symbols_to_query) * seg_count
                             else 0
                         ),
                     )

@@ -250,7 +250,7 @@ def extract_raw_ex_dividend_event_sessions(
                 if (
                     cur_raw_preclose is not None
                     and cur_raw_preclose > 0
-                    and cur_raw_preclose != prev_raw_close
+                    and abs(cur_raw_preclose - prev_raw_close) > Fraction(1, 100)
                 ):
                     events.append(sdate)
         prev_raw_close = cur_raw_close

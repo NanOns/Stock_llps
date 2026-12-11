@@ -12189,7 +12189,12 @@ def _read_formal_maturation_work_scope_incremental_locked(
                                             b.outcome_quality = 'UNKNOWN'
                                             AND (
                                                 (b.benchmark_kind = 'SUPPORT_CONCEPT'
-                                                 AND 'T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
+                                                 AND COALESCE(b.reason_codes, ARRAY[]::text[]) && ARRAY[
+                                                     'T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT',
+                                                     'COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED'
+                                                 ]::text[])
+                                                OR (b.benchmark_kind IN ('PRIMARY_INDUSTRY', 'SELF_BASKET')
+                                                 AND 'COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
                                                 OR (b.benchmark_kind = 'MARKET'
                                                  AND 'COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
                                                 OR (b.benchmark_kind NOT IN ('SUPPORT_CONCEPT', 'MARKET', 'PRIMARY_INDUSTRY', 'SELF_BASKET')
@@ -12234,7 +12239,12 @@ def _read_formal_maturation_work_scope_incremental_locked(
                                                 b.outcome_quality = 'UNKNOWN'
                                                 AND (
                                                     (b.benchmark_kind = 'SUPPORT_CONCEPT'
-                                                     AND 'T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
+                                                     AND COALESCE(b.reason_codes, ARRAY[]::text[]) && ARRAY[
+                                                         'T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT',
+                                                         'COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED'
+                                                     ]::text[])
+                                                    OR (b.benchmark_kind IN ('PRIMARY_INDUSTRY', 'SELF_BASKET')
+                                                     AND 'COMPLETE_UNKNOWN_BASKET_T0_CONFIRMED_SUSPENDED' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
                                                     OR (b.benchmark_kind = 'MARKET'
                                                      AND 'COMPLETE_UNKNOWN_MARKET_BASKET_COVERAGE' = ANY(COALESCE(b.reason_codes, ARRAY[]::text[])))
                                                     OR (b.benchmark_kind NOT IN ('SUPPORT_CONCEPT', 'MARKET', 'PRIMARY_INDUSTRY', 'SELF_BASKET')

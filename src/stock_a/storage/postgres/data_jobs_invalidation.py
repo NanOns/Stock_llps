@@ -1826,6 +1826,28 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             len(seed_del_rows),
             actual_deleted_days={r[0] for r in seed_del_rows if type(r[0]) is date},
         )
+        pulse_cand_days = (
+            {r[0] for r in seed_del_rows if type(r[0]) is date}
+            if ex_dividend_targeted
+            else set(d0_focus_sessions)
+        )
+        if pulse_cand_days:
+            cursor.execute(
+                """SELECT DISTINCT target_session
+                   FROM stock.source_sector_cross_period_pulse_facts
+                   WHERE target_session = ANY(%s::date[])""",
+                (sorted(pulse_cand_days),),
+            )
+            pulse_affected_days = {
+                r[0] for r in cursor.fetchall() if type(r[0]) is date
+            }
+            if pulse_affected_days:
+                _mark(
+                    "stock.source_sector_cross_period_pulse_facts",
+                    pulse_affected_days,
+                    0,
+                    actual_deleted_days=pulse_affected_days,
+                )
         d0s_del_total = 0
         d0s_del_days: set[date] = set()
         for d0_day in d0_list:
