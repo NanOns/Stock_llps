@@ -156,6 +156,8 @@ _PORT = 28766
 _MAX_BODY_BYTES = 8192
 _RESEARCH_AUTO_MAX_BODY_BYTES = 64 * 1024
 _RESEARCH_AUTO_SUBMIT = "/api/product/research-auto/submit"
+_RESEARCH_AUTO_ADMIT = "/api/product/research-auto/admit"
+_RESEARCH_AUTO_POST_ROUTES = frozenset({_RESEARCH_AUTO_SUBMIT, _RESEARCH_AUTO_ADMIT})
 _MAX_PAGE_SIZE = 50
 _MAX_OFFSET = 2**31 - 1
 _D1_MATERIAL_FACTS_CACHE_TTL_SECONDS = 30
@@ -10972,6 +10974,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
             "/api/product/data-jobs/retry-now",
             "/api/product/data-jobs/cancel-retry",
             _RESEARCH_AUTO_SUBMIT,
+            _RESEARCH_AUTO_ADMIT,
         }:
             self._error(
                 PreviewHttpError(
@@ -11047,7 +11050,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 )
             )
             return
-        if post_path == _RESEARCH_AUTO_SUBMIT:
+        if post_path in _RESEARCH_AUTO_POST_ROUTES:
             token = os.environ.get("STOCK_A_RESEARCH_AUTO_TOKEN")
             supplied = self.headers.get("Authorization", "")
             if self.path != post_path or origin is not None:
@@ -11090,7 +11093,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
         length = int(length_text)
         body_limit = (
             _RESEARCH_AUTO_MAX_BODY_BYTES
-            if post_path == _RESEARCH_AUTO_SUBMIT
+            if post_path in _RESEARCH_AUTO_POST_ROUTES
             else _MAX_BODY_BYTES
         )
         if length > body_limit:
@@ -11129,6 +11132,14 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     "RETIRED_PRICE_IDENTITY_REJECTED",
                     f"请求含已退役的TDX行情包身份（{retired_path}）；请使用BaoStock捕获ID和板块快照ID。",
                 )
+            if post_path == _RESEARCH_AUTO_ADMIT:
+                if not isinstance(body, Mapping):
+                    raise PreviewHttpError(
+                        400, "RESEARCH_AUTO_PAYLOAD_INVALID", "研究准入须为JSON对象。"
+                    )
+                result = self.preview_server.state.data_jobs.admit_research_auto(body)
+                self._send_json(200, {"ok": True, **result})
+                return
             if post_path == _RESEARCH_AUTO_SUBMIT:
                 if not isinstance(body, Mapping):
                     raise PreviewHttpError(

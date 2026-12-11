@@ -11,7 +11,15 @@ _ALLOWED_RELATION_KINDS = frozenset({"DIRECT", "INDIRECT", "CONCEPT", "UNKNOWN"}
 _ALLOWED_STREAKS = frozenset({"FIRST", "MULTI", "UNKNOWN"})
 _ALLOWED_ONE_WORD = frozenset({"TRUE", "FALSE", "UNKNOWN"})
 _ALLOWED_REVIEW_STATUSES = frozenset(
-    {"PENDING", "PARTIAL", "FAILED", "REVIEWED", "SHARED_REVIEW", "NO_FINDING"}
+    {
+        "PENDING",
+        "PARTIAL",
+        "FAILED",
+        "REVIEWED",
+        "SHARED_REVIEW",
+        "NO_FINDING",
+        "NOT_SELECTED",
+    }
 )
 _ALLOWED_CHANGES = frozenset(
     {

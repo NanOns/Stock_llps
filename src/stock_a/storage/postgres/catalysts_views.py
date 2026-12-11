@@ -171,18 +171,43 @@ def read_catalyst_discoveries(
             cursor, cutoff=min(research_date, market_cutoff), clock=end
         )
         pending_t0_count = None
+        unverified_t0_count = None
         if market_session is not None:
+            from .auto_research_admission import admission_tables_ready
+
+            has_admission = admission_tables_ready(cursor)
+            pending_sql = (
+                f"""
+                COUNT(*) FILTER (
+                    WHERE ({_T0_REVIEW_PENDING})
+                      AND EXISTS (
+                          SELECT 1 FROM stock.auto_research_admission_stock adm
+                          WHERE adm.research_date = %s
+                            AND adm.source_symbol = e.source_symbol
+                            AND adm.listing_start_key = COALESCE(e.listing_start::text, '')
+                      )
+                )
+                """
+                if has_admission
+                else "0::bigint"
+            )
+            params = (
+                (end, end, research_date, end, min(research_date, market_cutoff), end)
+                if has_admission
+                else (end, end, min(research_date, market_cutoff), end)
+            )
             cursor.execute(
                 f"""
-                SELECT COUNT(*) FROM stock.limit_research_event e
+                SELECT COUNT(*) FILTER (WHERE {_T0_REVIEW_PENDING}),
+                       {pending_sql}
+                FROM stock.limit_research_event e
                 JOIN stock.limit_research_coverage_day c ON c.trade_date = e.t0_session
                 WHERE e.currently_confirmed AND NOT c.needs_refresh AND c.computed_at < %s
                   AND e.t0_session <= %s AND e.first_recorded_at < %s
-                  AND ({_T0_REVIEW_PENDING})
                 """,
-                (end, min(research_date, market_cutoff), end, end),
+                params,
             )
-            (pending_t0_count,) = cursor.fetchone()
+            unverified_t0_count, pending_t0_count = cursor.fetchone()
     return {
         "research_date": research_date,
         "view": view,
@@ -194,6 +219,7 @@ def read_catalyst_discoveries(
         "window_start": start,
         "historical_coverage_recoverable": False,
         "market_session": market_session,
+        "unverified_t0_count": unverified_t0_count,
         "pending_t0_count": pending_t0_count,
         "status": "COMPLETE"
         if all(row["coverage_status"] == "COMPLETE" for row in market_coverage)

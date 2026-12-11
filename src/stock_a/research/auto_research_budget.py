@@ -1,18 +1,18 @@
-"""涨停专题与事件催化 Auto 单研究自然日深研预算与有限准入纯核（零 IO / 零 PG）。
+"""涨停专题与事件催化 Auto 单研究自然日深研预算、有限准入与全维度提交校验纯核（零 IO / 零 PG）。
 
-设计原则（TASK_DEV_REAL_USE_A01_A05 A05）：
-1. 本模块仅提供可调整的运行预算默认值与有限准入排序/去重/校验逻辑，不构成选股条件、
-   不修改核心确定性算法或全量涨停样本与量化期限分母；
-2. 预算按北京时间单研究自然日（research_date）唯一锚定，跨分页、改变游标/NEW/BACKLOG、
-   重复运行或进程重启均不可绕开当日硬上限；
-3. 初始默认硬上限（可由 config['research_auto_budget'] 调整）：
+设计原则（TASK_DEV_AUTO_RESEARCH_FINAL_CLOSURE_20261211 B01-B05）：
+1. 本模块仅提供可调整的运行预算默认值、有限准入排序/去重逻辑与全维度提交校验，
+   不构成选股条件、不修改核心确定性算法或全量涨停样本与量化期限分母；
+2. 预算按服务端北京时间单研究自然日（research_date）唯一锚定，准入发生于 AI 深研之前，
+   跨分页、改变游标/NEW/BACKLOG、查询旧日期、重复运行或进程重启均不可扩大当日准入范围；
+3. 初始默认硬上限（唯一有效配置槽位：config/runtime.defaults.json::research_auto_budget）：
    - 市场整体深度复盘：<= 1 份
    - 去重主线/主题：<= 8 条
    - 每条主线深研代表股：<= 3 只
    - 主线外独立催化深研：<= 6 只
    - 深研股票总数（两菜单共享，按 (source_symbol, listing_start) 去重）：<= 30 只
    - 历史重点复核：<= 5 个（涉及主题或个股深研时计入对应总额，不另开额度）
-4. 不强制凑数；同股多主题共享一次深研并复用；选中但失败/部分研究可继续同一对象；
+4. 不强制凑数；同股多主题共享一次深研并复用；失败/部分/未提交仍占用原对象名额；
    普通未入选样本标为 NOT_SELECTED，不入永久待查积压，不要求生成虚假 NO_FINDING/COMPLETE。
 """
 
@@ -48,6 +48,18 @@ class AutoResearchBudget:
 
 DEFAULT_AUTO_RESEARCH_BUDGET = AutoResearchBudget()
 
+_BUDGET_ALLOWED_KEYS = frozenset(
+    {
+        "market_overview_max",
+        "themes_max",
+        "stocks_per_theme_max",
+        "independent_catalyst_stocks_max",
+        "total_deep_research_stocks_max",
+        "historical_review_max",
+        "note",
+    }
+)
+
 
 def _positive_int(raw: Any, default: int, *, name: str) -> int:
     if raw is None:
@@ -60,11 +72,20 @@ def _positive_int(raw: Any, default: int, *, name: str) -> int:
 def load_auto_research_budget(
     config: Mapping[str, Any] | None = None,
 ) -> AutoResearchBudget:
-    """从现役配置槽位读取单日深研预算；未显式配置时使用默认初始硬上限。"""
-    raw = config.get("research_auto_budget") if isinstance(config, Mapping) else None
-    if not isinstance(raw, Mapping):
+    """从现役运行配置槽位读取并校验单日深研预算；缺省时使用默认硬上限。"""
+    if config is None or not isinstance(config, Mapping):
         return DEFAULT_AUTO_RESEARCH_BUDGET
-    return AutoResearchBudget(
+    if "research_auto_budget" not in config or config["research_auto_budget"] is None:
+        return DEFAULT_AUTO_RESEARCH_BUDGET
+    raw = config["research_auto_budget"]
+    if not isinstance(raw, Mapping):
+        raise ValueError("research_auto_budget 必须为对象")
+    unknown = set(raw) - _BUDGET_ALLOWED_KEYS
+    if unknown:
+        raise ValueError(
+            f"research_auto_budget 包含未登记字段：{', '.join(sorted(unknown))}"
+        )
+    budget = AutoResearchBudget(
         market_overview_max=_positive_int(
             raw.get("market_overview_max"),
             DEFAULT_AUTO_RESEARCH_BUDGET.market_overview_max,
@@ -96,6 +117,15 @@ def load_auto_research_budget(
             name="historical_review_max",
         ),
     )
+    if budget.stocks_per_theme_max > budget.total_deep_research_stocks_max:
+        raise ValueError(
+            "research_auto_budget.stocks_per_theme_max 不得超过 total_deep_research_stocks_max"
+        )
+    if budget.independent_catalyst_stocks_max > budget.total_deep_research_stocks_max:
+        raise ValueError(
+            "research_auto_budget.independent_catalyst_stocks_max 不得超过 total_deep_research_stocks_max"
+        )
+    return budget
 
 
 def stock_dedup_key(
@@ -112,43 +142,96 @@ def stock_dedup_key(
     return (sym, ls)
 
 
-def _num_score(value: Any) -> float:
+def _int_metric(value: Any) -> int:
     if value is None or isinstance(value, bool):
-        return 0.0
+        return 0
     try:
-        return float(value)
+        return int(value)
     except (TypeError, ValueError):
-        return 0.0
+        return 0
 
 
 def _sample_rank_key(sample: Mapping[str, Any]) -> tuple[Any, ...]:
-    """按实际量化变化、连板辨识度、独立催化及已有缺口优先度排序（不强制凑数）。"""
-    status = str(sample.get("review_state") or "")
-    # 当日已选中但部分/失败的对象优先续做，不重复扣新额度
+    """按真实可供给字段排序：已选未完续做→共享线索→连板辨识度→产业关联→独立催化/新变化→稳定键。"""
+    status = str(sample.get("review_state") or "").upper()
     partial_first = 1 if status in {"PARTIAL", "FAILED", "PARTIAL_OR_FAILED"} else 0
-    streak = _num_score(sample.get("streak_count"))
-    change_score = _num_score(sample.get("change_score"))
+    shared_clue = 1 if sample.get("has_shared_theme_evidence") else 0
+    streak = _int_metric(sample.get("streak_count"))
+    industry_rel = 1 if sample.get("has_industry_relation") else 0
     has_ind = 1 if sample.get("has_independent_catalyst") else 0
-    ev_id = int(sample.get("limit_event_id") or 0)
+    has_change = 1 if sample.get("has_new_change") else 0
+    ev_id = _int_metric(sample.get("limit_event_id"))
     sym = str(sample.get("source_symbol") or "").upper()
-    return (-partial_first, -streak, -change_score, -has_ind, ev_id, sym)
+    return (
+        -partial_first,
+        -shared_clue,
+        -streak,
+        -industry_rel,
+        -has_ind,
+        -has_change,
+        ev_id,
+        sym,
+    )
 
 
 def _theme_rank_key(theme: Mapping[str, Any]) -> tuple[Any, ...]:
+    """按真实可供给字段排序：续做→新反证→真实触发(新事实/到期/条件)→板块涨停聚集→关联证据股数→稳定键。"""
     partial_first = (
         1
-        if str(theme.get("review_state") or "")
+        if str(theme.get("review_state") or "").upper()
         in {"PARTIAL", "FAILED", "PARTIAL_OR_FAILED"}
         else 0
     )
-    member_cnt = _num_score(
-        theme.get("limit_up_count") or len(theme.get("stocks") or ())
+    has_counter = 1 if theme.get("has_new_counter") else 0
+    has_trigger = (
+        1
+        if (
+            theme.get("has_new_fact")
+            or theme.get("time_due")
+            or theme.get("condition_pending")
+        )
+        else 0
     )
-    score = _num_score(theme.get("score") or theme.get("trigger_priority"))
-    tid = str(
+    limit_up_cnt = _int_metric(
+        theme.get("limit_up_count")
+        if theme.get("limit_up_count") is not None
+        else len(theme.get("stocks") or ())
+    )
+    evidence_cnt = _int_metric(theme.get("evidence_stock_count"))
+    tkey = str(
         theme.get("theme_key") or theme.get("theme_id") or theme.get("name") or ""
     )
-    return (-partial_first, -score, -member_cnt, tid)
+    return (
+        -partial_first,
+        -has_counter,
+        -has_trigger,
+        -limit_up_cnt,
+        -evidence_cnt,
+        tkey,
+    )
+
+
+def _normalize_stock_key(raw_sk: Any) -> tuple[str, str]:
+    if isinstance(raw_sk, Mapping):
+        return stock_dedup_key(raw_sk.get("source_symbol"), raw_sk.get("listing_start"))
+    if isinstance(raw_sk, (tuple, list)) and len(raw_sk) >= 2:
+        return stock_dedup_key(raw_sk[0], raw_sk[1])
+    return stock_dedup_key(raw_sk, None)
+
+
+def _qualifies_for_independent_admission(
+    sample: Mapping[str, Any], *, has_themes: bool
+) -> bool:
+    """不把无线索普通首板无条件补满独立催化额度。"""
+    if sample.get("has_independent_catalyst"):
+        return True
+    if sample.get("has_new_change"):
+        return True
+    if _int_metric(sample.get("streak_count")) >= 2:
+        return True
+    if not has_themes and sample.get("has_industry_relation"):
+        return True
+    return False
 
 
 def select_daily_research_admission(
@@ -160,61 +243,163 @@ def select_daily_research_admission(
     independent_stock_candidates: Sequence[Mapping[str, Any]] = (),
     historical_review_candidates: Sequence[Mapping[str, Any]] = (),
     already_admitted_today: Mapping[str, Any] | None = None,
+    has_started: bool = True,
+    freeze_admitted_set: bool = False,
 ) -> dict[str, Any]:
-    """在单研究自然日硬上限内生成唯一有限深研准入集合。
+    """在单研究自然日硬上限内生成或增量复用当日唯一有限深研准入集合。
 
-    返回结构区分全量确证样本、当日选中深研集合、已核证/复用、已选待查、部分/失败与未入选，
-    保留全量样本计数，绝不因超限或未入选丢弃任何确定性涨停事实。
+    不变量：
+    - 当日已准入的对象（即使失败、部分或未提交）原样保留且继续占额，绝不删除替换；
+    - 同日新增候选仅可使用剩余额度，且严格遵守市场/主题/每主题代表股/独立/历史/总去重股全部硬上限；
+    - 全量涨停样本与事件数、去重股数分别保留，绝不因超限或未入选丢弃任何确定性涨停事实。
     """
     admitted = (
         already_admitted_today if isinstance(already_admitted_today, Mapping) else {}
     )
-    used_market_overview = min(
-        budget.market_overview_max,
-        max(0, int(admitted.get("market_overview_count") or 0)),
-    )
+    used_market_overview = 1 if admitted.get("market_overview_admitted") else 0
+    if (
+        not used_market_overview
+        and _int_metric(admitted.get("market_overview_count")) > 0
+    ):
+        used_market_overview = 1
+
+    # 1. 恢复当日已有准入主题及每主题已准入代表股映射
     admitted_theme_keys: list[str] = []
-    admitted_theme_set: set[str] = set()
+    admitted_theme_meta: dict[str, dict[str, Any]] = {}
+    theme_stock_members: dict[str, list[tuple[str, str]]] = {}
+    stock_linked_themes: dict[tuple[str, str], list[str]] = {}
+
+    for raw_t in admitted.get("themes") or ():
+        if not isinstance(raw_t, Mapping):
+            continue
+        tkey = str(
+            raw_t.get("theme_key") or raw_t.get("theme_id") or raw_t.get("name") or ""
+        ).strip()
+        if not tkey or tkey in admitted_theme_meta:
+            continue
+        admitted_theme_keys.append(tkey)
+        admitted_theme_meta[tkey] = {
+            "theme_key": tkey,
+            "theme_id": raw_t.get("theme_id"),
+            "name": raw_t.get("name") or raw_t.get("theme_name") or tkey,
+            "candidate_kind": raw_t.get("candidate_kind")
+            or ("EXISTING_THEME" if raw_t.get("theme_id") else "MARKET_CANDIDATE"),
+            "board_kind": raw_t.get("board_kind"),
+            "board_native_id": raw_t.get("board_native_id"),
+            "is_historical_review": bool(raw_t.get("is_historical_review")),
+        }
+        theme_stock_members[tkey] = []
     for raw_tk in admitted.get("theme_keys") or ():
         tk = str(raw_tk).strip()
-        if tk and tk not in admitted_theme_set:
-            admitted_theme_set.add(tk)
+        if tk and tk not in admitted_theme_meta:
             admitted_theme_keys.append(tk)
+            admitted_theme_meta[tk] = {
+                "theme_key": tk,
+                "theme_id": int(tk) if tk.isdigit() else None,
+                "name": tk,
+                "candidate_kind": "EXISTING_THEME"
+                if tk.isdigit()
+                else "MARKET_CANDIDATE",
+                "board_kind": None,
+                "board_native_id": None,
+                "is_historical_review": False,
+            }
+            theme_stock_members[tk] = []
 
     admitted_stock_keys: list[tuple[str, str]] = []
-    admitted_stock_set: set[tuple[str, str]] = set()
-    for raw_sk in admitted.get("stock_keys") or ():
-        if isinstance(raw_sk, (tuple, list)) and len(raw_sk) >= 2:
-            sk = stock_dedup_key(raw_sk[0], raw_sk[1])
-        else:
-            sk = stock_dedup_key(raw_sk, None)
-        if sk[0] and sk not in admitted_stock_set:
-            admitted_stock_set.add(sk)
-            admitted_stock_keys.append(sk)
-
+    admitted_stock_meta: dict[tuple[str, str], dict[str, Any]] = {}
     admitted_ind_set: set[tuple[str, str]] = set()
-    for raw_sk in admitted.get("independent_stock_keys") or ():
-        if isinstance(raw_sk, (tuple, list)) and len(raw_sk) >= 2:
-            sk = stock_dedup_key(raw_sk[0], raw_sk[1])
-        else:
-            sk = stock_dedup_key(raw_sk, None)
-        if sk[0]:
-            admitted_ind_set.add(sk)
-
     admitted_hist_set: set[str] = {
         str(k).strip()
         for k in (admitted.get("historical_review_keys") or ())
         if str(k).strip()
     }
+    for tkey, meta in admitted_theme_meta.items():
+        if meta["is_historical_review"]:
+            admitted_hist_set.add(f"THEME:{tkey}")
 
-    # 建立全量样本按去重股键索引（保留全量 420+ 样本用于分母与关联查询）
+    for raw_s in admitted.get("stocks") or ():
+        if not isinstance(raw_s, Mapping):
+            continue
+        sk = _normalize_stock_key(raw_s)
+        if not sk[0] or sk in admitted_stock_meta:
+            continue
+        role = str(raw_s.get("admission_role") or "THEME_REP").upper()
+        is_hist = bool(raw_s.get("is_historical_review")) or role == "HISTORICAL_STOCK"
+        admitted_stock_keys.append(sk)
+        admitted_stock_meta[sk] = {
+            "source_symbol": sk[0],
+            "listing_start": sk[1] or None,
+            "admission_role": role,
+            "is_historical_review": is_hist,
+            "primary_limit_event_id": raw_s.get("primary_limit_event_id"),
+        }
+        if role == "INDEPENDENT":
+            admitted_ind_set.add(sk)
+        if is_hist:
+            admitted_hist_set.add(f"STOCK:{sk[0]}:{sk[1]}")
+
+    for raw_sk in admitted.get("stock_keys") or ():
+        sk = _normalize_stock_key(raw_sk)
+        if sk[0] and sk not in admitted_stock_meta:
+            admitted_stock_keys.append(sk)
+            admitted_stock_meta[sk] = {
+                "source_symbol": sk[0],
+                "listing_start": sk[1] or None,
+                "admission_role": "THEME_REP",
+                "is_historical_review": False,
+                "primary_limit_event_id": None,
+            }
+
+    for raw_sk in admitted.get("independent_stock_keys") or ():
+        sk = _normalize_stock_key(raw_sk)
+        if sk[0]:
+            admitted_ind_set.add(sk)
+            if sk not in admitted_stock_meta:
+                admitted_stock_keys.append(sk)
+                admitted_stock_meta[sk] = {
+                    "source_symbol": sk[0],
+                    "listing_start": sk[1] or None,
+                    "admission_role": "INDEPENDENT",
+                    "is_historical_review": False,
+                    "primary_limit_event_id": None,
+                }
+
+    raw_ts_map = admitted.get("theme_stock_members")
+    if isinstance(raw_ts_map, Mapping):
+        for tkey, raw_members in raw_ts_map.items():
+            tk = str(tkey).strip()
+            if tk not in theme_stock_members:
+                continue
+            for raw_m in raw_members or ():
+                sk = _normalize_stock_key(raw_m)
+                if (
+                    sk[0]
+                    and sk in admitted_stock_meta
+                    and sk not in theme_stock_members[tk]
+                ):
+                    theme_stock_members[tk].append(sk)
+                    stock_linked_themes.setdefault(sk, [])
+                    if tk not in stock_linked_themes[sk]:
+                        stock_linked_themes[sk].append(tk)
+
+    # 2. 索引全量涨停样本（保留全量 420+ 样本用于分母与事件关联）
     samples_by_stock: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     for sample in limit_up_samples:
         sk = stock_dedup_key(sample.get("source_symbol"), sample.get("listing_start"))
         if sk[0]:
             samples_by_stock.setdefault(sk, []).append(sample)
 
-    # 1. 市场整体深度复盘（<= 1 份，仅当存在研究候选或尚未完成时安排，不强制凑数）
+    def _primary_event_id(sk: tuple[str, str], explicit: Any = None) -> int | None:
+        if type(explicit) is int and explicit > 0:
+            return explicit
+        rows = samples_by_stock.get(sk)
+        if rows:
+            ev = _int_metric(rows[0].get("limit_event_id"))
+            return ev if ev > 0 else None
+        return None
+
+    # 3. 市场整体深度复盘（<= 1 份，仅当已开始且存在真实候选或此前已准入）
     has_any_candidates = bool(
         limit_up_samples
         or theme_candidates
@@ -222,203 +407,330 @@ def select_daily_research_admission(
         or historical_review_candidates
     )
     market_overview_admitted = (
-        1 if (used_market_overview >= 1 or has_any_candidates) else 0
+        1
+        if (
+            used_market_overview >= 1
+            or (
+                has_started
+                and not freeze_admitted_set
+                and has_any_candidates
+                and budget.market_overview_max >= 1
+            )
+        )
+        else 0
     )
 
-    # 2. 去重主线/主题（<= 8 条）与每条主线代表股（<= 3 只，共享总股数 <= 30）
-    selected_themes: list[dict[str, Any]] = []
-    theme_stock_members: dict[str, list[tuple[str, str]]] = {}
-    stock_linked_themes: dict[tuple[str, str], list[str]] = {}
+    # 4. 去重主线/主题（<= 8 条）与每条主线代表股（<= 3 只，共享总去重股 <= 30）
+    if has_started and not freeze_admitted_set:
+        ordered_themes = sorted(theme_candidates, key=_theme_rank_key)
+        seen_candidate_theme_keys: set[str] = set()
+        for theme in ordered_themes:
+            tkey = str(
+                theme.get("theme_key")
+                or (
+                    f"THEME:{theme['theme_id']}"
+                    if theme.get("theme_id") is not None
+                    else theme.get("name") or ""
+                )
+            ).strip()
+            if not tkey or tkey in seen_candidate_theme_keys:
+                continue
+            seen_candidate_theme_keys.add(tkey)
+            is_existing = tkey in admitted_theme_meta
+            is_hist = bool(theme.get("is_historical_review"))
+            if not is_existing:
+                if len(admitted_theme_meta) >= budget.themes_max:
+                    continue
+                if is_hist and len(admitted_hist_set) >= budget.historical_review_max:
+                    continue
+                admitted_theme_keys.append(tkey)
+                admitted_theme_meta[tkey] = {
+                    "theme_key": tkey,
+                    "theme_id": theme.get("theme_id"),
+                    "name": theme.get("name") or tkey,
+                    "candidate_kind": theme.get("candidate_kind")
+                    or (
+                        "EXISTING_THEME"
+                        if theme.get("theme_id") is not None
+                        else "BOARD_CLUSTER"
+                        if theme.get("board_native_id")
+                        else "MARKET_CANDIDATE"
+                    ),
+                    "board_kind": theme.get("board_kind"),
+                    "board_native_id": theme.get("board_native_id"),
+                    "is_historical_review": is_hist,
+                }
+                theme_stock_members[tkey] = []
+                if is_hist:
+                    admitted_hist_set.add(f"THEME:{tkey}")
 
-    # 按优先级排序并去重主题
-    ordered_themes = sorted(theme_candidates, key=_theme_rank_key)
-    seen_candidate_theme_keys: set[str] = set()
-    for theme in ordered_themes:
-        tkey = str(
-            theme.get("theme_key") or theme.get("theme_id") or theme.get("name") or ""
-        ).strip()
-        if not tkey or tkey in seen_candidate_theme_keys:
-            continue
-        seen_candidate_theme_keys.add(tkey)
-        is_existing = tkey in admitted_theme_set
-        is_hist = bool(theme.get("is_historical_review"))
-        if not is_existing:
-            if len(admitted_theme_set) >= budget.themes_max:
-                continue
-            if is_hist and len(admitted_hist_set) >= budget.historical_review_max:
-                continue
-            admitted_theme_set.add(tkey)
-            admitted_theme_keys.append(tkey)
-            if is_hist:
-                admitted_hist_set.add(f"THEME:{tkey}")
-
-        # 选出该主题内最多 stocks_per_theme_max (3) 只代表股（同股多主题共享，不重复占总股数）
-        raw_members = list(theme.get("stocks") or ())
-        raw_members.sort(key=_sample_rank_key)
-        reps: list[tuple[str, str]] = []
-        for member in raw_members:
-            if len(reps) >= budget.stocks_per_theme_max:
-                break
-            sk = stock_dedup_key(
-                member.get("source_symbol"), member.get("listing_start")
-            )
-            if not sk[0] or sk in reps:
-                continue
-            if sk in admitted_stock_set:
-                # 同股多主题：复用已选股票，不重复消耗总股数额度
+            # 选出该主题内最多 stocks_per_theme_max (3) 只代表股（已有代表股保留，同股多主题共享复用）
+            reps = theme_stock_members.setdefault(tkey, [])
+            raw_members = list(theme.get("stocks") or ())
+            raw_members.sort(key=_sample_rank_key)
+            for member in raw_members:
+                if len(reps) >= budget.stocks_per_theme_max:
+                    break
+                sk = stock_dedup_key(
+                    member.get("source_symbol"), member.get("listing_start")
+                )
+                if not sk[0] or sk in reps:
+                    continue
+                if sk in admitted_stock_meta:
+                    reps.append(sk)
+                    stock_linked_themes.setdefault(sk, [])
+                    if tkey not in stock_linked_themes[sk]:
+                        stock_linked_themes[sk].append(tkey)
+                    continue
+                if len(admitted_stock_meta) >= budget.total_deep_research_stocks_max:
+                    continue
+                admitted_stock_keys.append(sk)
+                admitted_stock_meta[sk] = {
+                    "source_symbol": sk[0],
+                    "listing_start": sk[1] or None,
+                    "admission_role": "THEME_REP",
+                    "is_historical_review": False,
+                    "primary_limit_event_id": _primary_event_id(
+                        sk, member.get("limit_event_id")
+                    ),
+                }
                 reps.append(sk)
-                stock_linked_themes.setdefault(sk, []).append(tkey)
-                continue
-            if len(admitted_stock_set) >= budget.total_deep_research_stocks_max:
-                continue
-            admitted_stock_set.add(sk)
-            admitted_stock_keys.append(sk)
-            reps.append(sk)
-            stock_linked_themes.setdefault(sk, []).append(tkey)
+                stock_linked_themes.setdefault(sk, [])
+                if tkey not in stock_linked_themes[sk]:
+                    stock_linked_themes[sk].append(tkey)
 
-        theme_stock_members[tkey] = reps
+        # 5. 主线之外独立催化深研（<= 6 只，计入总去重股 <= 30，排除已入选个股）
+        ordered_ind = sorted(independent_stock_candidates, key=_sample_rank_key)
+        for item in ordered_ind:
+            sk = stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
+            if not sk[0] or sk in admitted_stock_meta:
+                continue
+            if len(admitted_ind_set) >= budget.independent_catalyst_stocks_max:
+                break
+            if len(admitted_stock_meta) >= budget.total_deep_research_stocks_max:
+                break
+            admitted_stock_keys.append(sk)
+            admitted_stock_meta[sk] = {
+                "source_symbol": sk[0],
+                "listing_start": sk[1] or None,
+                "admission_role": "INDEPENDENT",
+                "is_historical_review": False,
+                "primary_limit_event_id": _primary_event_id(
+                    sk, item.get("limit_event_id")
+                ),
+            }
+            admitted_ind_set.add(sk)
+
+        # 6. 若独立催化与总股数仍有剩余额度，仅从具备真实独立线索/异动/高辨识度连板的涨停样本补选
+        if (
+            len(admitted_ind_set) < budget.independent_catalyst_stocks_max
+            and len(admitted_stock_meta) < budget.total_deep_research_stocks_max
+        ):
+            has_themes = bool(admitted_theme_meta)
+            for sample in sorted(limit_up_samples, key=_sample_rank_key):
+                if len(admitted_ind_set) >= budget.independent_catalyst_stocks_max:
+                    break
+                if len(admitted_stock_meta) >= budget.total_deep_research_stocks_max:
+                    break
+                if not _qualifies_for_independent_admission(
+                    sample, has_themes=has_themes
+                ):
+                    continue
+                sk = stock_dedup_key(
+                    sample.get("source_symbol"), sample.get("listing_start")
+                )
+                if not sk[0] or sk in admitted_stock_meta:
+                    continue
+                admitted_stock_keys.append(sk)
+                admitted_stock_meta[sk] = {
+                    "source_symbol": sk[0],
+                    "listing_start": sk[1] or None,
+                    "admission_role": "INDEPENDENT",
+                    "is_historical_review": False,
+                    "primary_limit_event_id": _primary_event_id(
+                        sk, sample.get("limit_event_id")
+                    ),
+                }
+                admitted_ind_set.add(sk)
+
+        # 7. 历史重点复核（<= 5 个，计入对应主题/股票总额，不另开额度）
+        ordered_hist = sorted(historical_review_candidates, key=_sample_rank_key)
+        for item in ordered_hist:
+            kind = str(item.get("kind") or "STOCK").upper()
+            if kind == "THEME":
+                tkey = str(
+                    item.get("theme_key")
+                    or (
+                        f"THEME:{item['theme_id']}"
+                        if item.get("theme_id") is not None
+                        else item.get("name") or ""
+                    )
+                ).strip()
+                hkey = f"THEME:{tkey}"
+                if not tkey:
+                    continue
+                already_hist = hkey in admitted_hist_set
+                if (
+                    not already_hist
+                    and len(admitted_hist_set) >= budget.historical_review_max
+                ):
+                    break
+                if tkey not in admitted_theme_meta:
+                    if len(admitted_theme_meta) >= budget.themes_max:
+                        continue
+                    admitted_theme_keys.append(tkey)
+                    admitted_theme_meta[tkey] = {
+                        "theme_key": tkey,
+                        "theme_id": item.get("theme_id"),
+                        "name": item.get("name") or tkey,
+                        "candidate_kind": "EXISTING_THEME"
+                        if item.get("theme_id") is not None
+                        else "MARKET_CANDIDATE",
+                        "board_kind": item.get("board_kind"),
+                        "board_native_id": item.get("board_native_id"),
+                        "is_historical_review": True,
+                    }
+                    theme_stock_members[tkey] = []
+                else:
+                    admitted_theme_meta[tkey]["is_historical_review"] = True
+                admitted_hist_set.add(hkey)
+            else:
+                sk = stock_dedup_key(
+                    item.get("source_symbol"), item.get("listing_start")
+                )
+                hkey = f"STOCK:{sk[0]}:{sk[1]}"
+                if not sk[0]:
+                    continue
+                already_hist = hkey in admitted_hist_set
+                if (
+                    not already_hist
+                    and len(admitted_hist_set) >= budget.historical_review_max
+                ):
+                    break
+                if sk not in admitted_stock_meta:
+                    if (
+                        len(admitted_stock_meta)
+                        >= budget.total_deep_research_stocks_max
+                    ):
+                        continue
+                    admitted_stock_keys.append(sk)
+                    admitted_stock_meta[sk] = {
+                        "source_symbol": sk[0],
+                        "listing_start": sk[1] or None,
+                        "admission_role": "HISTORICAL_STOCK",
+                        "is_historical_review": True,
+                        "primary_limit_event_id": _primary_event_id(
+                            sk, item.get("limit_event_id")
+                        ),
+                    }
+                else:
+                    admitted_stock_meta[sk]["is_historical_review"] = True
+                admitted_hist_set.add(hkey)
+
+    # 8. 构建选中主线、独立股与历史复核结构
+    selected_themes: list[dict[str, Any]] = []
+    for tkey in admitted_theme_keys:
+        meta = admitted_theme_meta[tkey]
+        reps = theme_stock_members.get(tkey, [])
         selected_themes.append(
             {
-                "theme_key": tkey,
-                "theme_id": theme.get("theme_id"),
-                "name": theme.get("name") or tkey,
+                **meta,
                 "representative_stocks": [
                     {"source_symbol": sk[0], "listing_start": sk[1] or None}
                     for sk in reps
                 ],
-                "is_historical_review": is_hist,
             }
         )
-
-    # 3. 主线之外独立催化深研（<= 6 只，计入总股数 <= 30，排除已入选主题代表股）
-    selected_independent_stocks: list[tuple[str, str]] = []
-    ordered_ind = sorted(independent_stock_candidates, key=_sample_rank_key)
-    for item in ordered_ind:
-        sk = stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
-        if not sk[0]:
-            continue
-        if sk in admitted_stock_set:
-            if sk in admitted_ind_set and sk not in selected_independent_stocks:
-                selected_independent_stocks.append(sk)
-            continue
-        if len(admitted_ind_set) >= budget.independent_catalyst_stocks_max:
-            break
-        if len(admitted_stock_set) >= budget.total_deep_research_stocks_max:
-            break
-        admitted_stock_set.add(sk)
-        admitted_stock_keys.append(sk)
-        admitted_ind_set.add(sk)
-        selected_independent_stocks.append(sk)
-
-    # 4. 若当日仍有剩余总股数额度且存在未归属主题的高辨识度独立涨停样本，按独立催化限额补选（绝不超 6 / 30）
-    if (
-        len(admitted_ind_set) < budget.independent_catalyst_stocks_max
-        and len(admitted_stock_set) < budget.total_deep_research_stocks_max
-    ):
-        for sample in sorted(limit_up_samples, key=_sample_rank_key):
-            if len(admitted_ind_set) >= budget.independent_catalyst_stocks_max:
-                break
-            if len(admitted_stock_set) >= budget.total_deep_research_stocks_max:
-                break
-            if not sample.get("has_independent_catalyst") and not (
-                not theme_candidates and _num_score(sample.get("streak_count")) >= 1
-            ):
-                continue
-            sk = stock_dedup_key(
-                sample.get("source_symbol"), sample.get("listing_start")
-            )
-            if not sk[0] or sk in admitted_stock_set:
-                continue
-            admitted_stock_set.add(sk)
-            admitted_stock_keys.append(sk)
-            admitted_ind_set.add(sk)
-            selected_independent_stocks.append(sk)
-
-    # 5. 历史重点复核（<= 5 个，涉及主题或个股深研时严格计入对应主题/股票总额，不另开额度）
+    selected_independent_stocks = [
+        {"source_symbol": sk[0], "listing_start": sk[1] or None}
+        for sk in admitted_stock_keys
+        if sk in admitted_ind_set
+    ]
     selected_historical_reviews: list[dict[str, Any]] = []
-    ordered_hist = sorted(historical_review_candidates, key=_sample_rank_key)
-    for item in ordered_hist:
-        kind = str(item.get("kind") or "STOCK").upper()
-        if kind == "THEME":
-            tkey = str(
-                item.get("theme_key") or item.get("theme_id") or item.get("name") or ""
-            ).strip()
-            hkey = f"THEME:{tkey}"
-            if not tkey:
-                continue
-            already_hist = hkey in admitted_hist_set
-            if (
-                not already_hist
-                and len(admitted_hist_set) >= budget.historical_review_max
-            ):
-                break
-            if tkey not in admitted_theme_set:
-                if len(admitted_theme_set) >= budget.themes_max:
-                    continue
-                admitted_theme_set.add(tkey)
-                admitted_theme_keys.append(tkey)
-            admitted_hist_set.add(hkey)
-            selected_historical_reviews.append({"kind": "THEME", "key": tkey})
-        else:
-            sk = stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
-            hkey = f"STOCK:{sk[0]}:{sk[1]}"
-            if not sk[0]:
-                continue
-            already_hist = hkey in admitted_hist_set
-            if (
-                not already_hist
-                and len(admitted_hist_set) >= budget.historical_review_max
-            ):
-                break
-            if sk not in admitted_stock_set:
-                if len(admitted_stock_set) >= budget.total_deep_research_stocks_max:
-                    continue
-                admitted_stock_set.add(sk)
-                admitted_stock_keys.append(sk)
-            admitted_hist_set.add(hkey)
+    for hkey in sorted(admitted_hist_set):
+        if hkey.startswith("THEME:"):
             selected_historical_reviews.append(
-                {
-                    "kind": "STOCK",
-                    "source_symbol": sk[0],
-                    "listing_start": sk[1] or None,
-                }
+                {"kind": "THEME", "key": hkey.removeprefix("THEME:")}
+            )
+        elif hkey.startswith("STOCK:"):
+            rest = hkey.removeprefix("STOCK:")
+            sym, _, ls = rest.partition(":")
+            selected_historical_reviews.append(
+                {"kind": "STOCK", "source_symbol": sym, "listing_start": ls or None}
             )
 
-    # 6. 为全部涨停样本标注诚实状态（SELECTED_PENDING / PARTIAL_OR_FAILED / REVIEWED_OR_REUSED / NOT_SELECTED）
+    # 9. 为全量涨停样本与去重股票标注诚实状态
     selected_limit_event_ids: list[int] = []
     item_status_by_event_id: dict[int, str] = {}
-    reviewed_count = 0
-    selected_pending_count = 0
-    partial_or_failed_count = 0
-    not_selected_count = 0
+    reviewed_event_count = 0
+    selected_pending_event_count = 0
+    partial_or_failed_event_count = 0
+    not_selected_event_count = 0
 
+    stock_states: dict[tuple[str, str], str] = {}
     for sample in limit_up_samples:
-        ev_id = int(sample.get("limit_event_id") or 0)
+        ev_id = _int_metric(sample.get("limit_event_id"))
         sk = stock_dedup_key(sample.get("source_symbol"), sample.get("listing_start"))
         raw_state = str(sample.get("review_state") or "").upper()
-        if raw_state in {"REVIEWED", "REUSED", "REVIEWED_OR_REUSED", "COMPLETE"}:
+        if raw_state in {
+            "REVIEWED",
+            "SHARED_REVIEW",
+            "NO_FINDING",
+            "REUSED",
+            "REVIEWED_OR_REUSED",
+            "COMPLETE",
+        }:
             status = "REVIEWED_OR_REUSED"
-            reviewed_count += 1
-        elif sk in admitted_stock_set:
+            reviewed_event_count += 1
+        elif sk in admitted_stock_meta:
             if raw_state in {"PARTIAL", "FAILED", "PARTIAL_OR_FAILED"}:
                 status = "PARTIAL_OR_FAILED"
-                partial_or_failed_count += 1
+                partial_or_failed_event_count += 1
             else:
                 status = "SELECTED_PENDING"
-                selected_pending_count += 1
+                selected_pending_event_count += 1
             if ev_id > 0:
                 selected_limit_event_ids.append(ev_id)
         else:
             status = "NOT_SELECTED"
-            not_selected_count += 1
+            not_selected_event_count += 1
         if ev_id > 0:
             item_status_by_event_id[ev_id] = status
+        if sk[0]:
+            prev = stock_states.get(sk)
+            # 同一股票若存在待查或失败事件，股级状态不冒充全部完成
+            rank = {
+                "PARTIAL_OR_FAILED": 3,
+                "SELECTED_PENDING": 2,
+                "REVIEWED_OR_REUSED": 1,
+                "NOT_SELECTED": 0,
+            }
+            if prev is None or rank[status] > rank[prev]:
+                stock_states[sk] = status
+
+    # 仅统计已准入个股的股级完成/待查/失败（含非涨停独立/历史股）
+    reviewed_stock_count = 0
+    selected_pending_stock_count = 0
+    partial_or_failed_stock_count = 0
+    for sk in admitted_stock_keys:
+        st = stock_states.get(sk, "SELECTED_PENDING")
+        if st == "REVIEWED_OR_REUSED":
+            reviewed_stock_count += 1
+        elif st == "PARTIAL_OR_FAILED":
+            partial_or_failed_stock_count += 1
+        else:
+            selected_pending_stock_count += 1
+
+    confirmed_distinct_stock_count = len(samples_by_stock)
+    not_selected_stock_count = sum(
+        1 for sk in samples_by_stock if sk not in admitted_stock_meta
+    )
 
     used = {
         "market_overview": market_overview_admitted,
-        "themes": len(admitted_theme_set),
+        "themes": len(admitted_theme_meta),
         "independent_catalyst_stocks": len(admitted_ind_set),
-        "total_deep_research_stocks": len(admitted_stock_set),
+        "total_deep_research_stocks": len(admitted_stock_meta),
         "historical_reviews": len(admitted_hist_set),
     }
     remaining = {
@@ -437,70 +749,218 @@ def select_daily_research_admission(
             0, budget.historical_review_max - used["historical_reviews"]
         ),
     }
+
+    if not has_started:
+        admission_status = "NOT_STARTED"
+    elif (
+        used["market_overview"] == 0
+        and used["themes"] == 0
+        and used["total_deep_research_stocks"] == 0
+    ):
+        admission_status = "ADMITTED_ZERO"
+    else:
+        admission_status = "ADMITTED"
+
     return {
         "research_date": research_date.isoformat(),
+        "admission_status": admission_status,
         "budget_limits": budget.to_dict(),
         "budget_used": used,
         "budget_remaining": remaining,
         "budget_exhausted": remaining["total_deep_research_stocks"] == 0,
         "themes_budget_exhausted": remaining["themes"] == 0,
         "confirmed_total_count": len(limit_up_samples),
-        "selected_stock_count": len(admitted_stock_set),
-        "selected_theme_count": len(admitted_theme_set),
-        "reviewed_or_reused_count": reviewed_count,
-        "selected_pending_count": selected_pending_count,
-        "partial_or_failed_count": partial_or_failed_count,
-        "not_selected_count": not_selected_count,
+        "confirmed_distinct_stock_count": confirmed_distinct_stock_count,
+        "selected_stock_count": len(admitted_stock_meta),
+        "selected_theme_count": len(admitted_theme_meta),
+        "selected_event_count": len(selected_limit_event_ids),
+        "reviewed_or_reused_count": reviewed_event_count,
+        "reviewed_or_reused_stock_count": reviewed_stock_count,
+        "selected_pending_count": selected_pending_event_count,
+        "selected_pending_stock_count": selected_pending_stock_count,
+        "partial_or_failed_count": partial_or_failed_event_count,
+        "partial_or_failed_stock_count": partial_or_failed_stock_count,
+        "ai_pending_event_count": selected_pending_event_count
+        + partial_or_failed_event_count,
+        "ai_pending_stock_count": selected_pending_stock_count
+        + partial_or_failed_stock_count,
+        "not_selected_count": not_selected_event_count,
+        "not_selected_stock_count": not_selected_stock_count,
         "selected_themes": selected_themes,
         "selected_theme_keys": admitted_theme_keys,
+        "selected_stocks": [admitted_stock_meta[sk] for sk in admitted_stock_keys],
         "selected_stock_keys": [
             {"source_symbol": sk[0], "listing_start": sk[1] or None}
             for sk in admitted_stock_keys
         ],
-        "selected_independent_stocks": [
-            {"source_symbol": sk[0], "listing_start": sk[1] or None}
-            for sk in selected_independent_stocks
-        ],
+        "selected_independent_stocks": selected_independent_stocks,
         "selected_historical_reviews": selected_historical_reviews,
         "selected_limit_event_ids": selected_limit_event_ids,
         "item_status_by_event_id": item_status_by_event_id,
         "stock_linked_themes": {
             f"{sk[0]}:{sk[1]}": themes for sk, themes in stock_linked_themes.items()
         },
+        "theme_stock_members": {
+            tkey: [
+                {"source_symbol": sk[0], "listing_start": sk[1] or None} for sk in reps
+            ]
+            for tkey, reps in theme_stock_members.items()
+        },
         "budget_policy_note": (
-            "按单研究自然日预算硬上限择重点深研（不强制凑数）；"
-            "未入选或预算耗尽不等于数据缺失，全量涨停事实与量化期限仍完整保留。"
+            "按服务端北京时间单研究自然日硬上限先准入再深研（不强制凑数）；"
+            "未入选（NOT_SELECTED）不入永久待查，全量涨停事实与量化期限完整保留。"
         ),
     }
 
 
-def check_theme_submission_budget(
+def validate_daily_submission_budget(
     *,
-    theme_id: int,
-    existing_today_theme_ids: set[int],
+    kind: str,
+    admission_state: Mapping[str, Any] | None,
     budget: AutoResearchBudget,
-) -> None:
-    """校验当日主题深研提交是否超出硬上限；当日已准入主题允许续写/更新。"""
-    if theme_id in existing_today_theme_ids:
-        return
-    if len(existing_today_theme_ids) >= budget.themes_max:
-        raise ValueError(
-            f"DAILY_RESEARCH_BUDGET_EXCEEDED: 当日主题深研已达硬上限（{budget.themes_max} 条），"
-            "拒绝新增超限主题深研；已入选主题仍可续写，独立共享事件不受限制。"
-        )
+    theme_id: int | None = None,
+    theme_key: str | None = None,
+    theme_name: str | None = None,
+    stock_key: tuple[str, str] | None = None,
+    is_historical_review: bool = False,
+    related_theme_key: str | None = None,
+    is_new_market_report: bool = False,
+) -> str | None:
+    """全维度提交校验纯核：在提交前校验当日准入归属、角色与全部预算硬上限。
 
-
-def check_stock_submission_budget(
-    *,
-    stock_key: tuple[str, str],
-    existing_today_stock_keys: set[tuple[str, str]],
-    budget: AutoResearchBudget,
-) -> None:
-    """校验当日个股深研提交是否超出总额硬上限；同股多主题/已入选对象共享复用不重复扣额。"""
-    if stock_key in existing_today_stock_keys:
-        return
-    if len(existing_today_stock_keys) >= budget.total_deep_research_stocks_max:
+    kind 取值：'MARKET_OVERVIEW' | 'THEME' | 'STOCK' | 'COVERAGE_THEME' | 'COVERAGE_STOCK'
+    返回匹配的准入 theme_key（仅 THEME 时有意义），违规时抛 ValueError。
+    """
+    if not admission_state or not admission_state.get("admitted"):
         raise ValueError(
-            f"DAILY_RESEARCH_BUDGET_EXCEEDED: 当日个股深研已达硬上限（{budget.total_deep_research_stocks_max} 只），"
-            "拒绝新增超限个股深研；已入选个股仍可续写，全量涨停与共享事件不受限制。"
+            "RESEARCH_ADMISSION_REQUIRED: 当日尚未执行研究准入（admit），"
+            "拒绝直接提交深研事实；请先完成当日唯一准入。"
         )
+    admitted_themes: dict[str, Mapping[str, Any]] = dict(
+        admission_state.get("themes_by_key") or {}
+    )
+    theme_key_by_id: dict[int, str] = dict(admission_state.get("theme_key_by_id") or {})
+    theme_key_by_name: dict[str, str] = dict(
+        admission_state.get("theme_key_by_name") or {}
+    )
+    admitted_stocks: dict[tuple[str, str], Mapping[str, Any]] = dict(
+        admission_state.get("stocks_by_key") or {}
+    )
+    theme_members: dict[str, set[tuple[str, str]]] = {
+        k: set(v) for k, v in (admission_state.get("theme_stock_members") or {}).items()
+    }
+    independent_stocks: set[tuple[str, str]] = {
+        sk
+        for sk, meta in admitted_stocks.items()
+        if str(meta.get("admission_role") or "").upper() == "INDEPENDENT"
+    }
+    historical_count = sum(
+        1 for meta in admitted_themes.values() if meta.get("is_historical_review")
+    ) + sum(1 for meta in admitted_stocks.values() if meta.get("is_historical_review"))
+
+    if kind == "MARKET_OVERVIEW":
+        if not admission_state.get("market_overview_admitted"):
+            raise ValueError(
+                "RESEARCH_TARGET_NOT_ADMITTED: 当日未准入市场整体深度复盘，拒绝提交。"
+            )
+        if budget.market_overview_max < 1:
+            raise ValueError(
+                "DAILY_RESEARCH_BUDGET_EXCEEDED: 当日市场整体复盘预算上限不足。"
+            )
+        current_status = str(
+            admission_state.get("market_overview_status") or "NOT_SELECTED"
+        ).upper()
+        if is_new_market_report and current_status == "REVIEWED":
+            raise ValueError(
+                f"DAILY_RESEARCH_BUDGET_EXCEEDED: 当日市场整体复盘已完成（上限 {budget.market_overview_max} 份），"
+                "拒绝同日新增第二份市场复盘；仅允许在无新增名额下核实原复盘。"
+            )
+        return None
+
+    if kind in {"THEME", "COVERAGE_THEME"}:
+        matched_key: str | None = None
+        if theme_key and theme_key in admitted_themes:
+            matched_key = theme_key
+        elif theme_id is not None and theme_id in theme_key_by_id:
+            matched_key = theme_key_by_id[theme_id]
+        elif theme_name and theme_name.strip() in theme_key_by_name:
+            matched_key = theme_key_by_name[theme_name.strip()]
+        if matched_key is None:
+            if len(admitted_themes) >= budget.themes_max:
+                raise ValueError(
+                    f"DAILY_RESEARCH_BUDGET_EXCEEDED: 当日主题深研已达硬上限（{budget.themes_max} 条），"
+                    "拒绝未准入主题提交。"
+                )
+            if (
+                is_historical_review
+                and historical_count >= budget.historical_review_max
+            ):
+                raise ValueError(
+                    f"DAILY_RESEARCH_BUDGET_EXCEEDED: 当日历史重点复核已达硬上限（{budget.historical_review_max} 个），"
+                    "拒绝未准入历史主题提交。"
+                )
+            raise ValueError(
+                "RESEARCH_TARGET_NOT_ADMITTED: 该主题未列入当日已准入研究清单，拒绝提交。"
+            )
+        if len(admitted_themes) > budget.themes_max:
+            raise ValueError(
+                f"DAILY_RESEARCH_BUDGET_EXCEEDED: 当日主题数超出硬上限（{budget.themes_max} 条）。"
+            )
+        return matched_key
+
+    if kind in {"STOCK", "COVERAGE_STOCK"}:
+        if stock_key is None or not stock_key[0]:
+            raise ValueError("RESEARCH_TARGET_NOT_ADMITTED: 缺少有效证券去重键。")
+        meta = admitted_stocks.get(stock_key)
+        if meta is None:
+            if len(admitted_stocks) >= budget.total_deep_research_stocks_max:
+                raise ValueError(
+                    f"DAILY_RESEARCH_BUDGET_EXCEEDED: 当日深研个股已达总额硬上限（{budget.total_deep_research_stocks_max} 只），"
+                    "拒绝未准入个股提交。"
+                )
+            if related_theme_key and related_theme_key in theme_members:
+                if len(theme_members[related_theme_key]) >= budget.stocks_per_theme_max:
+                    raise ValueError(
+                        f"DAILY_RESEARCH_BUDGET_EXCEEDED: 主线 {related_theme_key} 代表股已达上限"
+                        f"（{budget.stocks_per_theme_max} 只），拒绝新增第 {budget.stocks_per_theme_max + 1} 只代表股。"
+                    )
+            if (
+                not related_theme_key
+                and not is_historical_review
+                and len(independent_stocks) >= budget.independent_catalyst_stocks_max
+            ):
+                raise ValueError(
+                    f"DAILY_RESEARCH_BUDGET_EXCEEDED: 当日主线外独立催化股已达上限"
+                    f"（{budget.independent_catalyst_stocks_max} 只），拒绝新增。"
+                )
+            if (
+                is_historical_review
+                and historical_count >= budget.historical_review_max
+            ):
+                raise ValueError(
+                    f"DAILY_RESEARCH_BUDGET_EXCEEDED: 当日历史重点复核已达上限"
+                    f"（{budget.historical_review_max} 个），拒绝新增。"
+                )
+            raise ValueError(
+                "RESEARCH_TARGET_NOT_ADMITTED: 该证券未列入当日已准入深研清单，"
+                "不允许在总上限内提交任意未准入新股。"
+            )
+        # 校验已准入个股若声明关联主题，不得突破该主题代表股上限或越界绑定
+        if related_theme_key:
+            members = theme_members.get(related_theme_key)
+            if members is None:
+                raise ValueError(
+                    f"RESEARCH_TARGET_NOT_ADMITTED: 关联主线 {related_theme_key} 未列入当日准入清单。"
+                )
+            if stock_key not in members:
+                if len(members) >= budget.stocks_per_theme_max:
+                    raise ValueError(
+                        f"DAILY_RESEARCH_BUDGET_EXCEEDED: 主线 {related_theme_key} 代表股已达上限"
+                        f"（{budget.stocks_per_theme_max} 只），拒绝超额关联。"
+                    )
+                raise ValueError(
+                    f"RESEARCH_TARGET_NOT_ADMITTED: 该证券未作为主线 {related_theme_key} 的当日准入代表股。"
+                )
+        return None
+
+    raise ValueError(f"未知的预算校验对象类型：{kind}")

@@ -73,31 +73,64 @@ export async function readCurrentResearchStatus(signal) {
   }
 }
 
-export function currentResearchStatusBlock(auto) {
+export function currentResearchStatusBlock(auto, options = {}) {
   const budget = auto?.daily_research_budget;
   const limits = budget?.budget_limits;
   const used = budget?.budget_used;
+  const admissionStatus =
+    budget?.admission_status || auto?.admission_status || "NOT_STARTED";
+  const selectedThemes = Array.isArray(budget?.selected_themes)
+    ? budget.selected_themes
+    : [];
+  const marketOverviewStatus =
+    budget?.market_overview_status ||
+    auto?.market_overview_status ||
+    "NOT_SELECTED";
+  const marketOverviewSummary =
+    budget?.market_overview_summary || auto?.market_overview_summary || null;
+
   const budgetRows =
     budget && limits && used
       ? [
+          ["当日准入状态", statusLabel(admissionStatus)],
           [
-            "单日深研硬上限",
-            `市场 ${used.market_overview ?? 0}/${limits.market_overview_max} · 主线 ${used.themes ?? 0}/${limits.themes_max}（每线≤${limits.stocks_per_theme_max}股） · 深研股 ${used.total_deep_research_stocks ?? 0}/${limits.total_deep_research_stocks_max}（独立≤${limits.independent_catalyst_stocks_max} · 历史复核≤${limits.historical_reviews ?? 0}/${limits.historical_review_max}）`,
+            "当日市场复盘",
+            marketOverviewSummary
+              ? `${statusLabel(marketOverviewStatus)} · ${marketOverviewSummary.slice(0, 120)}`
+              : statusLabel(marketOverviewStatus),
           ],
           [
-            "全量确证 / 选中深研 / 未入选",
-            `${budget.confirmed_total_count ?? auto.confirmed_t0_total ?? 0} / ${budget.selected_t0_target ?? budget.selected_stock_count ?? 0} / ${budget.not_selected_count ?? auto.not_selected_t0_count ?? 0}${budget.budget_exhausted ? "（当日额度已用尽）" : ""}`,
+            "单日深研硬上限（实时占用）",
+            `市场 ${used.market_overview ?? 0}/${limits.market_overview_max} · 主线 ${used.themes ?? 0}/${limits.themes_max}（每线≤${limits.stocks_per_theme_max}股） · 深研股 ${used.total_deep_research_stocks ?? 0}/${limits.total_deep_research_stocks_max}（独立 ${used.independent_catalyst_stocks ?? 0}/${limits.independent_catalyst_stocks_max} · 历史复核 ${used.historical_reviews ?? 0}/${limits.historical_review_max}）`,
+          ],
+          [
+            "全量确证（事件 / 去重股）",
+            `${budget.confirmed_total_count ?? auto.confirmed_t0_total ?? 0} 事件 / ${budget.confirmed_distinct_stock_count ?? auto.confirmed_t0_stock_count ?? 0} 股`,
+          ],
+          [
+            "当日入选深研（主线 / 去重股 / 关联事件）",
+            admissionStatus === "NOT_STARTED"
+              ? "尚未选定（0）"
+              : `${budget.selected_theme_count ?? 0} 条主线 / ${budget.selected_stock_count ?? 0} 股 / ${budget.selected_event_count ?? 0} 事件${budget.budget_exhausted ? "（当日个股额度已用尽）" : ""}`,
+          ],
+          [
+            "AI 深研进度（已研究或复用 / 入选待查 / 部分或失败 / 未入选）",
+            `${budget.reviewed_or_reused_stock_count ?? 0} 股 / ${budget.selected_pending_stock_count ?? 0} 股 / ${budget.partial_or_failed_stock_count ?? 0} 股 / ${budget.not_selected_stock_count ?? 0} 股（未入选事件 ${budget.not_selected_count ?? auto.not_selected_t0_count ?? 0}）`,
+          ],
+          [
+            "全量未核证 vs AI 入选待查",
+            `全量未核证 ${budget.unverified_event_count ?? auto.unverified_t0_total ?? 0} 事件（不等于必须研究） · AI 入选待查 ${budget.ai_pending_event_count ?? auto.ai_pending_total ?? 0} 事件 / ${budget.ai_pending_stock_count ?? auto.ai_pending_stock_count ?? 0} 股`,
           ],
           [
             "预算说明",
             budget.budget_policy_note ||
-              "预算限额内择重点深研，未入选或预算耗尽不等于数据缺失，全量涨停与量化期限仍完整保留。",
+              "按服务端北京时间单研究自然日硬上限先准入再深研（不强制凑数），未入选（NOT_SELECTED）不入永久待查，全量涨停与量化期限仍完整保留。",
           ],
         ]
       : [];
   const rows = auto
     ? [
-        ["研究自然日", auto.research_date],
+        ["研究自然日（北京时间）", auto.research_date],
         ["最新已保存研究", auto.last_submission_accepted_at || "暂无"],
         ["最近市场检索完成", auto.last_market_search_completed_at || "待核"],
         ["已就绪行情锚", auto.market_session || "未就绪"],
@@ -107,7 +140,7 @@ export function currentResearchStatusBlock(auto) {
         ],
         ...budgetRows,
         [
-          "当前候选",
+          "当前候选线索",
           [
             auto.has_theme_research_candidates && "主题待核",
             auto.has_financial_review_candidates && "财务变化",
@@ -117,12 +150,8 @@ export function currentResearchStatusBlock(auto) {
             .join(" · ") || "未检出待研究候选",
         ],
         [
-          "当日确证待查 / 已处置",
-          `${auto.new_t0_pending || (auto.new_t0_birth_coverage === "COMPLETE" ? 0 : "未知")} / ${auto.new_t0_reviewed || (auto.new_t0_birth_coverage === "COMPLETE" ? 0 : "未知")} · ${statusLabel(auto.new_t0_birth_coverage)}`,
-        ],
-        [
-          "较早待查 / 已处置",
-          `${auto.backlog_t0_pending} / ${auto.backlog_t0_reviewed}`,
+          "当日确证出生覆盖",
+          `${statusLabel(auto.new_t0_birth_coverage)} · AI 待查 ${auto.ai_pending_total ?? auto.new_t0_pending ?? 0} / 历史复核入选 ${auto.backlog_t0_pending ?? 0}`,
         ],
         [
           "提交入口",
@@ -140,5 +169,42 @@ export function currentResearchStatusBlock(auto) {
         ],
       ]
     : [["研究状态", "当前无法读取"]];
-  return createEvidenceBlock({ summary: "当前联合研究", rows });
+  const block = createEvidenceBlock({ summary: "当前联合研究", rows });
+  if (selectedThemes.length) {
+    const content = block.querySelector(".evidence-content") || block;
+    const themeBlock = createEvidenceBlock({
+      summary: `当日选中主线与代表股（${selectedThemes.length} 条）`,
+      rows: selectedThemes.map((theme) => {
+        const reps = (theme.representative_stocks || [])
+          .map((item) => item.source_symbol)
+          .filter(Boolean);
+        return [
+          theme.name || theme.theme_key,
+          `${reps.length ? reps.join("、") : "暂无代表股"}${theme.is_historical_review ? "（历史复核）" : ""}`,
+        ];
+      }),
+    });
+    themeBlock.classList.add("evidence-nested");
+    if (typeof options.onSelectTheme === "function") {
+      const actions = document.createElement("div");
+      actions.className = "evidence-actions";
+      for (const theme of selectedThemes) {
+        if (theme.theme_id != null) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "link-btn";
+          btn.textContent = `查看主线：${theme.name || theme.theme_key}`;
+          btn.addEventListener("click", () => options.onSelectTheme(theme.theme_id));
+          actions.append(btn);
+        }
+      }
+      if (actions.childNodes.length) {
+        (themeBlock.querySelector(".evidence-content") || themeBlock).append(
+          actions,
+        );
+      }
+    }
+    content.append(themeBlock);
+  }
+  return block;
 }

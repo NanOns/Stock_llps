@@ -313,6 +313,13 @@ def _validate_config(config: Any) -> None:
         or budget["max_history_session_count"] > _MAX_BAOSTOCK_HISTORY_SESSIONS
     ):
         raise DiagnosticError("CONFIG_INVALID", "BaoStock请求预算超出软件能力范围")
+    if "research_auto_budget" in root and root.get("research_auto_budget") is not None:
+        from stock_a.research.auto_research_budget import load_auto_research_budget
+
+        try:
+            load_auto_research_budget(root)
+        except ValueError as error:
+            raise DiagnosticError("CONFIG_INVALID", str(error)) from error
     app = _require_mapping(root.get("application_identity"), "application_identity")
     numeric_identity = "project_id" in app
     if numeric_identity and (

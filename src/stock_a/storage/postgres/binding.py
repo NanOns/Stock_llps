@@ -140,6 +140,7 @@ _MIGRATION_FILES = (
     "0126_limit_research_board_changes.sql",
     "0127_fundamental_field_availability.sql",
     "0128_catalyst_event_native_fact_uq.sql",
+    "0129_auto_research_daily_admission.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -243,6 +244,7 @@ _TASK_SCOPE_MIGRATIONS = {
     "EXT01_20261205": frozenset(range(120, 127)),
     "EXT06_20261206": frozenset({127}),
     "T30_CATALYST_EVENT_NATIVE_FACT_UQ_20261209": frozenset({128}),
+    "AUTO_RESEARCH_FINAL_CLOSURE_20261211": frozenset({129}),
 }
 _BASE_TABLES = {
     "installation_identity",
@@ -602,6 +604,12 @@ _RELATIONS_BY_MIGRATION_COUNT[126] = _RELATIONS_BY_MIGRATION_COUNT[125] | {
 }
 _RELATIONS_BY_MIGRATION_COUNT[127] = _RELATIONS_BY_MIGRATION_COUNT[126]
 _RELATIONS_BY_MIGRATION_COUNT[128] = _RELATIONS_BY_MIGRATION_COUNT[127]
+_RELATIONS_BY_MIGRATION_COUNT[129] = _RELATIONS_BY_MIGRATION_COUNT[128] | {
+    "auto_research_admission_day",
+    "auto_research_admission_theme",
+    "auto_research_admission_stock",
+    "auto_research_admission_theme_stock",
+}
 
 
 class BindingRefused(Exception):

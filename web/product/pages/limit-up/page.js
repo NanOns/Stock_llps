@@ -229,7 +229,8 @@ export function mount(root, context = {}) {
   reviewFilter.setAttribute("aria-label", "催化处置状态");
   for (const [key, label] of [
     ["", "全部催化处置"],
-    ["PENDING", "待 AI 核查"],
+    ["PENDING", "已入选待 AI 核查"],
+    ["NOT_SELECTED", "未入选深研（量化完整）"],
     ["PARTIAL", "部分核查"],
     ["REVIEWED", "已核查"],
     ["SHARED_REVIEW", "共享主题核查"],
@@ -837,7 +838,7 @@ export function mount(root, context = {}) {
           rows: [
             [
               "处置状态",
-              statusLabel(result.assessment?.review_status || "PENDING"),
+              statusLabel(result.assessment?.review_status || "NOT_SELECTED"),
             ],
             [
               "归因等级",
@@ -1147,7 +1148,8 @@ export function mount(root, context = {}) {
           ["截至研究自然日", result.research_date],
           ["归因覆盖", statusLabel(result.status)],
           ["确认T0", formatInt(result.confirmed_t0_count)],
-          ["仍待核证T0", formatInt(result.pending_t0_count)],
+          ["全量未核证T0（不等于必须研究）", formatInt(result.unverified_t0_count)],
+          ["AI 入选待查T0", formatInt(result.pending_t0_count)],
           [
             "深研范围说明",
             "仅在单日预算硬上限内择重点深研，未入选不等于数据缺失，全量涨停与量化期限完整保留。",

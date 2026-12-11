@@ -97,6 +97,7 @@ def register_command(commands: Any) -> None:
     candidates.add_argument("--through", help="本轮固定候选时钟上界")
     candidates.add_argument("--after", help="上一页返回的JSON游标")
     candidates.add_argument("--limit", type=int, default=24, help="单页最大候选数")
+    actions.add_parser("admit", help="执行北京时间当日唯一研究准入（先于深研落库）")
     actions.add_parser("submit", help="从标准输入读取UTF-8 JSON并提交")
     actions.add_parser("status", help="读取研究提交与检索覆盖状态")
 
@@ -160,29 +161,46 @@ def run_research_auto(args: argparse.Namespace) -> int:
             if getattr(args, name) is not None
         }
         path += "?" + urlencode(parameters)
-    elif args.action == "submit":
+    elif args.action in {"admit", "submit"}:
         token = os.environ.get("STOCK_A_RESEARCH_AUTO_TOKEN")
         if not token:
             _emit(
                 {
                     "ok": False,
                     "code": "RESEARCH_AUTO_AUTH_REQUIRED",
-                    "message": "未配置本机研究提交凭据。",
+                    "message": "未配置本机研究写入凭据。",
                 },
                 error=True,
             )
             return _EXIT_ARGUMENT
-        body = sys.stdin.buffer.read(_BODY_LIMIT + 1)
-        if not body or len(body) > _BODY_LIMIT:
-            _emit(
-                {
-                    "ok": False,
-                    "code": "RESEARCH_AUTO_PAYLOAD_INVALID",
-                    "message": "研究输入为空或超过批次限制。",
-                },
-                error=True,
+        if args.action == "admit":
+            body = (
+                b"{}" if sys.stdin.isatty() else sys.stdin.buffer.read(_BODY_LIMIT + 1)
             )
-            return _EXIT_ARGUMENT
+            if not body.strip():
+                body = b"{}"
+            if len(body) > _BODY_LIMIT:
+                _emit(
+                    {
+                        "ok": False,
+                        "code": "RESEARCH_AUTO_PAYLOAD_INVALID",
+                        "message": "研究准入输入超过批次限制。",
+                    },
+                    error=True,
+                )
+                return _EXIT_ARGUMENT
+        else:
+            body = sys.stdin.buffer.read(_BODY_LIMIT + 1)
+            if not body or len(body) > _BODY_LIMIT:
+                _emit(
+                    {
+                        "ok": False,
+                        "code": "RESEARCH_AUTO_PAYLOAD_INVALID",
+                        "message": "研究输入为空或超过批次限制。",
+                    },
+                    error=True,
+                )
+                return _EXIT_ARGUMENT
         headers.update(
             {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         )

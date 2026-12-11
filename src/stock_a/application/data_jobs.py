@@ -5123,6 +5123,64 @@ class DataJobCoordinator:
             self._thread is not None and self._thread.is_alive()
         )
 
+    def admit_research_auto(
+        self,
+        payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """使用现役协调器单写窗口执行当日唯一有限准入（先于深研落库）。"""
+        from stock_a.storage.postgres.auto_research_admission import (
+            admit_daily_research,
+        )
+
+        if not has_applied_migration(self.config, 129):
+            raise DataJobError(
+                "EXTENSION_SCHEMA_NOT_APPLIED",
+                "Auto日级准入迁移（0129）尚未部署。",
+                status=409,
+            )
+        if not self.execution_authorized:
+            raise DataJobError(
+                "RESEARCH_AUTO_WRITE_NOT_AUTHORIZED",
+                "当前服务没有研究准入写入授权。",
+                status=403,
+            )
+        raw_payload = payload if isinstance(payload, Mapping) else {}
+        unknown_fields = set(raw_payload) - {"theme_candidates"}
+        if unknown_fields:
+            raise DataJobError(
+                "RESEARCH_AUTO_PAYLOAD_INVALID",
+                "研究准入仅接受可选字段 theme_candidates。",
+                status=400,
+            )
+        theme_candidates = raw_payload.get("theme_candidates")
+        if theme_candidates is not None and (
+            not isinstance(theme_candidates, list) or len(theme_candidates) > 24
+        ):
+            raise DataJobError(
+                "RESEARCH_AUTO_PAYLOAD_INVALID",
+                "theme_candidates 须为不超过 24 条的列表。",
+                status=400,
+            )
+        if not self._lock.acquire(blocking=False):
+            raise DataJobError(
+                "DATA_JOB_BUSY", "现有任务正在占用写入窗口。", status=409
+            )
+        try:
+            if self._thread is not None and self._thread.is_alive():
+                raise DataJobError("DATA_JOB_BUSY", "现有任务正在执行。", status=409)
+            try:
+                return admit_daily_research(
+                    self.config,
+                    cutoff=self.research_cutoff,
+                    submitted_theme_candidates=theme_candidates,
+                )
+            except ValueError as error:
+                raise DataJobError(
+                    "RESEARCH_AUTO_PAYLOAD_INVALID", str(error), status=400
+                ) from error
+        finally:
+            self._lock.release()
+
     def submit_research_auto(
         self,
         payload: Mapping[str, Any],

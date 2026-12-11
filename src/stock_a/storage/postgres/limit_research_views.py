@@ -64,10 +64,28 @@ def read_limit_birth_day(
         columns = [col.name for col in cursor.description]
         boards = [dict(zip(columns, item, strict=True)) for item in cursor.fetchall()]
 
+        from .auto_research_admission import admission_tables_ready
+
+        has_admission = admission_tables_ready(cursor)
+        admitted_join = (
+            """
+            LEFT JOIN stock.auto_research_admission_stock adm
+              ON adm.research_date = %s
+             AND adm.source_symbol = e.source_symbol
+             AND adm.listing_start_key = COALESCE(e.listing_start::text, '')
+            """
+            if has_admission
+            else ""
+        )
+        unreviewed_status = (
+            "CASE WHEN adm.source_symbol IS NOT NULL THEN 'PENDING' ELSE 'NOT_SELECTED' END"
+            if has_admission
+            else "'NOT_SELECTED'"
+        )
         review_expr = f"""
-            CASE WHEN a.review_status IS NULL THEN 'PENDING'
+            CASE WHEN a.review_status IS NULL THEN {unreviewed_status}
                  WHEN a.review_status IN ('REVIEWED', 'SHARED_REVIEW', 'NO_FINDING')
-                    AND ({_T0_REVIEW_PENDING}) THEN 'PENDING'
+                    AND ({_T0_REVIEW_PENDING}) THEN {unreviewed_status}
                  ELSE a.review_status END
         """
         from_and_where = f"""
@@ -76,6 +94,7 @@ def read_limit_birth_day(
             LEFT JOIN stock.source_baostock_session_directory d
               ON d.session_date = e.t0_session AND d.source_symbol = e.source_symbol
              AND d.source_capture_id = coverage.directory_capture_id
+            {admitted_join}
             LEFT JOIN LATERAL (
                 SELECT a.review_status, a.summary, a.research_date
                 FROM stock.limit_catalyst_assessment a
@@ -95,7 +114,7 @@ def read_limit_birth_day(
                                       AND (e.t0_streak_lower_bound IS NULL OR e.t0_streak_lower_bound = 1)))
               AND (%s::text IS NULL OR ({review_expr}) = %s)
         """
-        where_params = (
+        where_params = ((research_date,) if has_admission else ()) + (
             review_deadline,
             session,
             board,

@@ -1114,7 +1114,11 @@ export function mount(root, context = {}) {
       if (tab === "discoveries" && researchDate === day.max && offset === 0) {
         const auto = await readCurrentResearchStatus(signal);
         if (signal.aborted) return;
-        summary.prepend(currentResearchStatusBlock(auto));
+        summary.prepend(
+          currentResearchStatusBlock(auto, {
+            onSelectTheme: (themeId) => showTheme(themeId),
+          }),
+        );
       }
       if (result.coverage) {
         summary.prepend(
@@ -1148,7 +1152,8 @@ export function mount(root, context = {}) {
                 ? [["历史覆盖", "已被原位更新的覆盖记录无法还原"]]
                 : []),
               ["已就绪行情锚", result.market_session || "未证明"],
-              ["待核涨停样本", result.pending_t0_count],
+              ["全量未核证涨停样本（不等于必须研究）", result.unverified_t0_count],
+              ["AI 入选待查涨停样本", result.pending_t0_count],
               ...(result.coverage.length
                 ? result.coverage.map((row) => [
                     `${row.source_domain} · ${row.scope_key}`,
