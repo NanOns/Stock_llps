@@ -485,8 +485,10 @@ def _collect_historical_review_candidates(
             ORDER BY r.research_date DESC, r.accepted_at DESC LIMIT 1
         ) latest_d ON TRUE
         WHERE s.research_date >= %s AND s.research_date < %s
-          AND NOT COALESCE(latest_a.is_valid, FALSE)
-          AND NOT COALESCE(latest_d.cov_valid, FALSE)
+          AND (
+              (e.limit_event_id IS NOT NULL AND NOT COALESCE(latest_a.is_valid, FALSE))
+              OR (e.limit_event_id IS NULL AND NOT COALESCE(latest_d.cov_valid, FALSE))
+          )
         ORDER BY s.source_symbol, s.listing_start_key, s.research_date DESC
         LIMIT 30
         """,
@@ -1025,14 +1027,14 @@ def save_market_overview_result(
     }
 
 
-def _collect_admitted_stock_research_states(
+def _collect_admitted_stock_research_details(
     cursor: Any,
     *,
     research_date: date,
     clock: datetime,
     admission_state: Mapping[str, Any],
-) -> dict[tuple[str, str], str]:
-    """批量读取当日已准入股票的真实研究完成状态（复用现役 T0 有效处置与公司研究覆盖判据）。"""
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """批量读取当日已准入股票的独立研究维度状态（严格区分公司研究完成与涨停事件归因完成）。"""
     if not admission_state.get("admitted"):
         return {}
     stocks = list(admission_state.get("stocks") or ())
@@ -1121,7 +1123,7 @@ def _collect_admitted_stock_research_states(
             bool(cov_valid),
         )
 
-    states: dict[tuple[str, str], str] = {}
+    details: dict[tuple[str, str], dict[str, Any]] = {}
     for item in stocks:
         sk = stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
         ev_id = item.get("primary_limit_event_id")
@@ -1129,31 +1131,71 @@ def _collect_admitted_stock_research_states(
         t0_info = t0_state_by_event.get(int(ev_id)) if ev_id is not None else None
         sd_info = stock_day_by_key.get(sk)
 
-        # 1. 历史或关联 T0 具备合法有效处置
-        if t0_info is not None and t0_info[1]:
-            states[sk] = "REVIEWED_OR_REUSED"
-            continue
-
-        # 2. 公司研究具备可信覆盖有效处置（当日完成或历史复核已有效复用）
-        if sd_info is not None and sd_info[2]:
-            rev_date = sd_info[0]
-            if rev_date == research_date or (is_hist and ev_id is None):
-                states[sk] = "REVIEWED_OR_REUSED"
-                continue
-
-        # 3. 存在部分完成、失败或未达有效覆盖门槛的提交（绝不将 PARTIAL 强转为完成）
-        t0_attempted = bool(t0_info and t0_info[0] and not t0_info[1])
-        sd_attempted_today = bool(
-            sd_info
-            and sd_info[1]
-            and not sd_info[2]
-            and (sd_info[0] == research_date or sd_info[1] in {"PARTIAL", "FAILED"})
+        company_completed = bool(sd_info is not None and sd_info[2])
+        company_date = (
+            sd_info[0].isoformat()
+            if company_completed and isinstance(sd_info[0], date)
+            else None
         )
-        if t0_attempted or sd_attempted_today:
-            states[sk] = "PARTIAL_OR_FAILED"
+        has_confirmed_limit_event = t0_info is not None
+        limit_completed: bool | None = (
+            bool(t0_info[1]) if has_confirmed_limit_event else None
+        )
+
+        if has_confirmed_limit_event:
+            # 绑定确证涨停事件时，必须以涨停事件归因本身是否有效完成为准；
+            # 即使公司研究已完成，也绝不掩盖未完成的涨停事件归因，而是提示复用公司研究仅补事件归因。
+            if limit_completed:
+                state = "REVIEWED_OR_REUSED"
+            elif t0_info[0]:
+                state = "PARTIAL_OR_FAILED"
+            else:
+                state = "SELECTED_PENDING"
         else:
-            states[sk] = "SELECTED_PENDING"
-    return states
+            # 无确证涨停事件绑定的纯公司研究股票，按公司研究覆盖有效处置判定
+            if company_completed and (sd_info[0] == research_date or is_hist):
+                state = "REVIEWED_OR_REUSED"
+            else:
+                sd_attempted_today = bool(
+                    sd_info
+                    and sd_info[1]
+                    and not sd_info[2]
+                    and (
+                        sd_info[0] == research_date
+                        or sd_info[1] in {"PARTIAL", "FAILED"}
+                    )
+                )
+                state = (
+                    "PARTIAL_OR_FAILED" if sd_attempted_today else "SELECTED_PENDING"
+                )
+
+        details[sk] = {
+            "research_state": state,
+            "company_research_completed": company_completed,
+            "company_research_date": company_date,
+            "limit_attribution_completed": limit_completed,
+            "reuse_company_research": bool(
+                company_completed and limit_completed is False
+            ),
+        }
+    return details
+
+
+def _collect_admitted_stock_research_states(
+    cursor: Any,
+    *,
+    research_date: date,
+    clock: datetime,
+    admission_state: Mapping[str, Any],
+) -> dict[tuple[str, str], str]:
+    """批量读取当日已准入股票的真实研究完成状态（复用现役 T0 有效处置与公司研究覆盖判据）。"""
+    details = _collect_admitted_stock_research_details(
+        cursor,
+        research_date=research_date,
+        clock=clock,
+        admission_state=admission_state,
+    )
+    return {sk: str(info["research_state"]) for sk, info in details.items()}
 
 
 def build_admission_status_summary(
@@ -1171,12 +1213,15 @@ def build_admission_status_summary(
     samples = _collect_full_limit_up_samples(
         cursor, market_session=market_session, cutoff=cutoff, clock=clock
     )
-    admitted_stock_states = _collect_admitted_stock_research_states(
+    admitted_stock_details = _collect_admitted_stock_research_details(
         cursor,
         research_date=research_date,
         clock=clock,
         admission_state=admission_state,
     )
+    admitted_stock_states = {
+        sk: str(info["research_state"]) for sk, info in admitted_stock_details.items()
+    }
     has_started = bool(admission_state.get("admitted"))
     summary = select_daily_research_admission(
         research_date=research_date,
@@ -1187,6 +1232,22 @@ def build_admission_status_summary(
         has_started=has_started,
         freeze_admitted_set=True,
     )
+    for stock_item in summary.get("selected_stocks") or ():
+        sk = stock_dedup_key(
+            stock_item.get("source_symbol"), stock_item.get("listing_start")
+        )
+        detail = admitted_stock_details.get(sk)
+        if detail is not None:
+            stock_item["company_research_completed"] = bool(
+                detail["company_research_completed"]
+            )
+            stock_item["company_research_date"] = detail["company_research_date"]
+            stock_item["limit_attribution_completed"] = detail[
+                "limit_attribution_completed"
+            ]
+            stock_item["reuse_company_research"] = bool(
+                detail["reuse_company_research"]
+            )
     summary["market_overview_status"] = str(
         admission_state.get("market_overview_status") or "NOT_SELECTED"
     )

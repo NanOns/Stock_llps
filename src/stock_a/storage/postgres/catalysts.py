@@ -2019,7 +2019,12 @@ def read_auto_context(
             item
             for item in budget_summary["selected_stocks"]
             if item.get("research_state") != "REVIEWED_OR_REUSED"
+            or item.get("limit_attribution_completed") is False
         ]
+        selected_stock_by_key = {
+            stock_dedup_key(item.get("source_symbol"), item.get("listing_start")): item
+            for item in budget_summary["selected_stocks"]
+        }
         if admission_state["admitted"] and pending_stocks:
             pending_sorted = sorted(
                 pending_stocks,
@@ -2107,9 +2112,19 @@ def read_auto_context(
                     item.get("source_symbol"), item.get("listing_start")
                 )
                 stock_meta = admission_state["stocks_by_key"].get(sk, {})
+                selected_meta = selected_stock_by_key.get(sk, {})
                 item["admission_role"] = stock_meta.get("admission_role")
                 item["linked_theme_keys"] = admission_state["stock_linked_themes"].get(
                     sk, []
+                )
+                item["company_research_completed"] = bool(
+                    selected_meta.get("company_research_completed")
+                )
+                item["company_research_date"] = selected_meta.get(
+                    "company_research_date"
+                )
+                item["reuse_company_research"] = bool(
+                    selected_meta.get("company_research_completed")
                 )
                 rows.append(item)
 

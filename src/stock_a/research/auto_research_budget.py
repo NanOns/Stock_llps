@@ -835,21 +835,26 @@ def select_daily_research_admission(
     historical_reviewed_stock_count = 0
     historical_pending_stock_count = 0
     resolved_stock_states: dict[tuple[str, str], str] = {}
+    rank_order = {
+        "PARTIAL_OR_FAILED": 3,
+        "SELECTED_PENDING": 2,
+        "REVIEWED_OR_REUSED": 1,
+        "NOT_SELECTED": 0,
+    }
     for sk in admitted_stock_keys:
+        raw_extra = str(extra_states.get(sk) or "").upper()
+        valid_extra = (
+            raw_extra
+            if raw_extra
+            in {"REVIEWED_OR_REUSED", "PARTIAL_OR_FAILED", "SELECTED_PENDING"}
+            else None
+        )
         if sk in stock_states:
             st = stock_states[sk]
-            if st == "SELECTED_PENDING" and extra_states.get(sk) == "PARTIAL_OR_FAILED":
-                st = "PARTIAL_OR_FAILED"
+            if valid_extra is not None and rank_order[valid_extra] > rank_order[st]:
+                st = valid_extra
         else:
-            raw_extra = str(extra_states.get(sk) or "SELECTED_PENDING").upper()
-            if raw_extra in {
-                "REVIEWED_OR_REUSED",
-                "PARTIAL_OR_FAILED",
-                "SELECTED_PENDING",
-            }:
-                st = raw_extra
-            else:
-                st = "SELECTED_PENDING"
+            st = valid_extra or "SELECTED_PENDING"
         resolved_stock_states[sk] = st
         if st == "REVIEWED_OR_REUSED":
             reviewed_stock_count += 1
