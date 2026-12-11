@@ -91,26 +91,67 @@ def run_ex_dividend_rebase_in_source_stage(
         else sessions[-1]
     )
     check_sessions = tuple(sorted({*sessions, target_day}))
-    # S08：合并台账中已证 PENDING/REBASE_REQUIRED 的历史脏边日，不因区间跨度长扫描无关 CLEAN 日期，
-    # 也不漏掉稀疏缺口之外但已被标记脏边的真实除权断口。
+    # S08：精准确定除权扫描会话集合：
+    # 1. 本次合法待处理日期 check_sessions 及其紧邻后继已存交易日（防稀疏补缺日与后继有效日之间漏检断口）；
+    # 2. 台账中已证 REBASE_REQUIRED 且存在已存 QFQ 行的未闭合脏边日；
+    # 3. 台账中 PENDING 且存在已存 QFQ 行、且属于本次计划/关注范围的脏边日；
+    # 不再把历史全局无数据或无关 PENDING 日机械并入每次扫描。
     from stock_a.storage.postgres import completeness_ledger as _exdiv_ledger
 
+    _valid_official = [d for d in official_sessions if type(d) is date and d <= cutoff]
     _pending_ledger_rows = _exdiv_ledger.read_source_session_completeness(
         config,
         source_domain="BAOSTOCK_QFQ",
-        sessions=[d for d in official_sessions if d <= cutoff],
+        sessions=_valid_official,
     )
+    _existing_qfq_days = sorted(
+        d
+        for d, row in _pending_ledger_rows.items()
+        if type(d) is date and int(row.get("actual_entity_count") or 0) > 0
+    )
+    _adjacent_next_sessions: set[date] = set()
+    if _existing_qfq_days:
+        from bisect import bisect_right
+
+        for d in check_sessions:
+            nxt_idx = bisect_right(_existing_qfq_days, d)
+            if nxt_idx < len(_existing_qfq_days):
+                _adjacent_next_sessions.add(_existing_qfq_days[nxt_idx])
+    _planned_pending_days: set[date] = set()
+    if isinstance(plan, Mapping):
+        for raw_d in plan.get("pending_exdiv_sessions") or ():
+            if type(raw_d) is date and raw_d <= cutoff:
+                _planned_pending_days.add(raw_d)
+            elif isinstance(raw_d, str) and raw_d:
+                try:
+                    parsed_d = date.fromisoformat(raw_d)
+                    if parsed_d <= cutoff:
+                        _planned_pending_days.add(parsed_d)
+                except ValueError:
+                    pass
     _dirty_exdiv_sessions = tuple(
         sorted(
             d
             for d, row in _pending_ledger_rows.items()
             if type(d) is date
             and d <= cutoff
-            and str(row.get("exdiv_check_status") or "")
-            in {"PENDING", "REBASE_REQUIRED"}
+            and int(row.get("actual_entity_count") or 0) > 0
+            and (
+                str(row.get("exdiv_check_status") or "") == "REBASE_REQUIRED"
+                or (
+                    str(row.get("exdiv_check_status") or "") == "PENDING"
+                    and (
+                        d in check_sessions
+                        or d in _adjacent_next_sessions
+                        or d in _planned_pending_days
+                    )
+                )
+            )
         )
     )
-    exdiv_scan_sessions = tuple(sorted({*check_sessions, *_dirty_exdiv_sessions}))
+    exdiv_scan_sessions = tuple(
+        sorted({*check_sessions, *_adjacent_next_sessions, *_dirty_exdiv_sessions})
+    )
     prev_day: date | None = None
     if target_day in official_sessions:
         t_idx = official_sessions.index(target_day)

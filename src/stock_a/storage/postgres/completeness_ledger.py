@@ -606,6 +606,129 @@ def read_source_session_completeness_in_cursor(
     return out
 
 
+def read_verified_price_symbol_days_in_cursor(
+    cursor: Any,
+    *,
+    coordinate: str,
+    sessions: Sequence[date],
+    symbols: Sequence[str],
+) -> dict[str, set[date]]:
+    """S07：按与 completeness_ledger 完全同口径的合法性判据，批量读取各证券已核验合法覆盖的交易日集合。
+
+    严格核验：
+    1. stock.source_captures（provider/capture_uuid/source_time_quality/source_clock_role/
+       source_available_at/unit_contract_version/validated_at/price_coordinates/日期范围）；
+    2. stock.source_capture_requests（capture_id/source_code/adjustment_flag/attempt_count/
+       时钟顺序/range与eligible有效窗）；
+    3. 三条合法覆盖分支之一：
+       (a) COMPLETED + response_row_count>0 + completed_through>=eligible_end + TARGET_PRESENT + (OBSERVED 或确认停牌 tradestatus=0)；
+       (b) TARGET_MISSING + UNKNOWN + 完整 BAOSTOCK_UNIVERSE 确证停牌（SUSPENDED）+ 合法 NO_DATA/COMPLETED 请求；
+       (c) 仅 FORWARD_ADJUSTED：已证 IPO 当日 RAW TARGET_PRESENT 且 QFQ TARGET_MISSING(QFQ_BAR_NOT_RETURNED) 合法例外。
+    无证缺 Bar、坏质量、失败/过期请求占位均不计入合法覆盖。
+    """
+    ordered_days = sorted({d for d in sessions if type(d) is date})
+    ordered_syms = sorted(
+        {str(s).strip().upper() for s in symbols if isinstance(s, str) and s.strip()}
+    )
+    if not ordered_days or not ordered_syms:
+        return {}
+    coord_u = str(coordinate or "").strip().upper()
+    if coord_u not in {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}:
+        raise ValueError(f"非法价格坐标: {coordinate}")
+    raw = coord_u == "RAW_UNADJUSTED"
+    flag = "3" if raw else "2"
+    cap = "raw_source_capture_id" if raw else "qfq_source_capture_id"
+    bar = "bar_status" if raw else "qfq_bar_status"
+    quality = "price_quality" if raw else "qfq_price_quality"
+    prefix = "raw" if raw else "qfq"
+
+    verified_by_symbol: dict[str, set[date]] = {}
+    for start in range(0, len(ordered_days), 60):
+        day_chunk = ordered_days[start : start + 60]
+        cursor.execute(
+            f"""SELECT p.source_symbol, p.session_date
+                FROM stock.source_raw_daily p
+                JOIN stock.source_captures c ON c.capture_id = p.{cap}
+                  AND c.provider = 'BAOSTOCK' AND c.capture_uuid IS NOT NULL
+                  AND c.source_time_quality = 'NON_PIT_OBSERVED'
+                  AND c.source_clock_role = 'BAOSTOCK_QUERY_CAPTURED_NON_PIT'
+                  AND c.source_available_at IS NULL AND c.unit_contract_version IS NOT NULL
+                  AND c.validated_at IS NOT NULL AND c.price_coordinates @> ARRAY[%s]::text[]
+                  AND p.session_date BETWEEN c.range_start_session AND c.range_end_session
+                JOIN stock.source_capture_requests r
+                  ON r.capture_id = c.capture_id AND r.source_code = p.source_code
+                 AND r.adjustment_flag = %s AND r.attempt_count > 0
+                 AND r.last_attempt_started_at IS NOT NULL
+                 AND r.last_attempt_completed_at >= r.last_attempt_started_at
+                 AND r.range_start_session = c.range_start_session
+                 AND r.range_end_session = c.range_end_session
+                 AND p.session_date BETWEEN r.eligible_start_session AND r.eligible_end_session
+                LEFT JOIN stock.source_baostock_session_directory d
+                  ON d.session_date = p.session_date AND d.source_symbol = p.source_symbol
+                LEFT JOIN stock.source_session_completeness u
+                  ON u.source_domain = 'BAOSTOCK_UNIVERSE' AND u.session_date = p.session_date
+                 AND u.completeness_status = 'COMPLETE' AND u.scope_capture_id = d.source_capture_id
+                LEFT JOIN stock.source_baostock_stock_basic ipo_b
+                  ON ipo_b.source_symbol = p.source_symbol
+                 AND ipo_b.ipo_date = p.session_date
+                WHERE p.session_date = ANY(%s::date[])
+                  AND p.source_symbol = ANY(%s::text[])
+                  AND (
+                      (
+                          r.request_status = 'COMPLETED' AND r.response_row_count > 0
+                          AND r.completed_through_session >= r.eligible_end_session
+                          AND p.{bar} = 'TARGET_PRESENT'
+                          AND (p.{quality} = 'OBSERVED'
+                               OR (p.{prefix}_tradestatus_quality = 'OBSERVED'
+                                   AND p.{prefix}_tradestatus_value::text = '0'))
+                      ) OR (
+                          p.{bar} = 'TARGET_MISSING' AND p.{quality} = 'UNKNOWN'
+                          AND u.id IS NOT NULL AND d.trade_status = 'SUSPENDED'
+                          AND ((r.request_status = 'NO_DATA' AND r.response_row_count = 0)
+                               OR (r.request_status = 'COMPLETED' AND r.response_row_count > 0
+                                   AND r.completed_through_session >= r.eligible_end_session))
+                      ) OR (
+                          {"TRUE" if not raw else "FALSE"}
+                          AND ipo_b.source_symbol IS NOT NULL
+                          AND p.bar_status = 'TARGET_PRESENT'
+                          AND p.qfq_bar_status = 'TARGET_MISSING'
+                          AND p.qfq_bar_reason = 'QFQ_BAR_NOT_RETURNED'
+                          AND p.qfq_price_quality = 'UNKNOWN'
+                          AND r.request_status = 'COMPLETED' AND r.response_row_count > 0
+                          AND r.completed_through_session >= r.eligible_end_session
+                      )
+                  )""",
+            (coord_u, flag, day_chunk, ordered_syms),
+        )
+        for sym_v, day_v in cursor.fetchall():
+            if sym_v and type(day_v) is date:
+                verified_by_symbol.setdefault(str(sym_v).upper(), set()).add(day_v)
+    return verified_by_symbol
+
+
+def read_verified_price_symbol_days(
+    config: Mapping[str, Any],
+    *,
+    coordinate: str,
+    sessions: Sequence[date],
+    symbols: Sequence[str],
+) -> dict[str, set[date]]:
+    """S07：只读事务批量读取各证券在指定价格坐标下已核验合法覆盖的交易日集合。"""
+    if not sessions or not symbols:
+        return {}
+    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        return read_verified_price_symbol_days_in_cursor(
+            cursor,
+            coordinate=coordinate,
+            sessions=sessions,
+            symbols=symbols,
+        )
+
+
 def read_source_session_completeness(
     config: Mapping[str, Any],
     *,

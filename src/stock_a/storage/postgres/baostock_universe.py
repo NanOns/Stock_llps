@@ -414,6 +414,20 @@ def persist_baostock_stock_basic(
                 raw_limit_sensitive_days: set[date] = set()
                 raw_limit_sensitive_pairs: list[tuple[str, date]] = []
 
+                def _is_non_unknown_observed_profile(
+                    bar_status: Any,
+                    price_quality: Any,
+                    window_status: Any,
+                ) -> bool:
+                    bar_s = str(bar_status or "").strip().upper()
+                    qual_s = str(price_quality or "").strip().upper()
+                    win_s = str(window_status or "").strip().upper()
+                    return (
+                        qual_s == "OBSERVED"
+                        or win_s == "USABLE"
+                        or bar_s in {"TARGET_PRESENT", "TDX_TARGET_BAR_PRESENT"}
+                    )
+
                 if existing_rows:
                     cursor.execute(
                         """SELECT source_symbol, session_date
@@ -428,12 +442,48 @@ def persist_baostock_stock_basic(
                         if r[0] and type(r[1]) is date
                     }
                     cursor.execute(
-                        """SELECT DISTINCT target_session
+                        """SELECT source_symbol,
+                                  target_session,
+                                  target_bar_status,
+                                  target_price_quality,
+                                  price_window_status
                            FROM stock.source_symbol_price_profiles
-                           WHERE target_session = ANY(%s::date[])""",
-                        (known_price_days,),
+                           WHERE source_symbol = ANY(%s::text[])
+                             AND target_session = ANY(%s::date[])""",
+                        (structural_changed, known_price_days),
                     )
-                    days_with_profiles = {
+                    observed_profile_pairs = {
+                        (str(r[0]), r[1])
+                        for r in cursor.fetchall()
+                        if r[0]
+                        and type(r[1]) is date
+                        and _is_non_unknown_observed_profile(r[2], r[3], r[4])
+                    }
+                    cursor.execute(
+                        """SELECT source_symbol, session_date
+                           FROM stock.source_baostock_session_directory
+                           WHERE source_symbol = ANY(%s::text[])
+                             AND session_date = ANY(%s::date[])""",
+                        (structural_changed, known_price_days),
+                    )
+                    dir_member_pairs = {
+                        (str(r[0]), r[1])
+                        for r in cursor.fetchall()
+                        if r[0] and type(r[1]) is date
+                    }
+                    cursor.execute(
+                        """SELECT DISTINCT target_session FROM (
+                               SELECT target_session
+                               FROM stock.source_cross_section_day_facts
+                               WHERE target_session = ANY(%s::date[])
+                               UNION
+                               SELECT target_session
+                               FROM stock.r03_formal_market_breadth_facts
+                               WHERE target_session = ANY(%s::date[])
+                           ) cs_days""",
+                        (known_price_days, known_price_days),
+                    )
+                    days_with_cross_section = {
                         r[0] for r in cursor.fetchall() if type(r[0]) is date
                     }
                     for sym in structural_changed:
@@ -501,26 +551,35 @@ def persist_baostock_stock_basic(
                             ):
                                 continue
                             has_stored_raw = (sym, day) in stored_raw_pairs
-                            # 新增今日上市/新区间且尚无已存行情与当日已存画像：属于覆盖待核，不冒充RAW修订、不清历史。
+                            has_observed_profile = (sym, day) in observed_profile_pairs
+                            in_day_directory = (sym, day) in dir_member_pairs
+                            affects_existing_cross_section = (
+                                day in days_with_cross_section and in_day_directory
+                            )
+                            # S01：新增上市/新区间且尚无已存行情、该股无已证非UNKNOWN画像、
+                            # 且未改变当日已有横截面有效名录分母：属于覆盖待核，不冒充RAW修订、不清无关历史。
                             if (
                                 not in_old
                                 and in_new
                                 and not has_stored_raw
-                                and day not in days_with_profiles
+                                and not has_observed_profile
+                                and not affects_existing_cross_section
                             ):
                                 coverage_refresh_days.add(day)
                                 continue
                             # 真实身份/上市段/分母变化：
                             identity_invalidated_days.add(day)
                             identity_invalidated_syms.add(sym)
-                            if has_stored_raw or limit_rule_changed:
+                            if has_stored_raw:
                                 raw_limit_sensitive_days.add(day)
                                 raw_limit_sensitive_pairs.append((sym, day))
+                            elif limit_rule_changed and has_observed_profile:
+                                raw_limit_sensitive_days.add(day)
                 else:
                     # S01：首次建立 basic 但库里已存在旧行情/派生会话：
                     # 严格分离 expected - stored（覆盖待核，如存量缺Bar/今日新股未采）与
                     # stored - expected（合法性待核，仅权威证据确证冲突才按实际依赖失效），
-                    # 绝不使用 exp_syms ^ cur_syms 并将覆盖缺口冒充 RAW 修订。
+                    # 绝不使用 exp_syms ^ cur_syms，亦不把合法 UNKNOWN/缺证画像误判为孤儿错误。
                     cursor.execute(
                         """SELECT source_symbol, session_date
                            FROM stock.source_raw_daily
@@ -532,15 +591,23 @@ def persist_baostock_stock_basic(
                         if type(raw_day) is date and raw_sym:
                             stored_by_day.setdefault(raw_day, set()).add(str(raw_sym))
                     cursor.execute(
-                        """SELECT source_symbol, target_session
+                        """SELECT source_symbol,
+                                  target_session,
+                                  target_bar_status,
+                                  target_price_quality,
+                                  price_window_status
                            FROM stock.source_symbol_price_profiles
                            WHERE target_session = ANY(%s::date[])""",
                         (known_price_days,),
                     )
-                    profiles_by_day: dict[date, set[str]] = {}
-                    for prof_sym, prof_day in cursor.fetchall():
-                        if type(prof_day) is date and prof_sym:
-                            profiles_by_day.setdefault(prof_day, set()).add(
+                    observed_profiles_by_day: dict[date, set[str]] = {}
+                    for prof_sym, prof_day, p_bar, p_qual, p_win in cursor.fetchall():
+                        if (
+                            type(prof_day) is date
+                            and prof_sym
+                            and _is_non_unknown_observed_profile(p_bar, p_qual, p_win)
+                        ):
+                            observed_profiles_by_day.setdefault(prof_day, set()).add(
                                 str(prof_sym)
                             )
                     expected_eligible_by_day: dict[date, set[str]] = {}
@@ -563,13 +630,14 @@ def persist_baostock_stock_basic(
                     for day in known_price_days:
                         exp_syms = expected_eligible_by_day.get(day, set())
                         cur_syms = stored_by_day.get(day, set())
-                        prof_syms = profiles_by_day.get(day, set())
+                        obs_prof_syms = observed_profiles_by_day.get(day, set())
                         # 1) expected - stored：覆盖待核集合（原缺Bar/新股未采）
                         coverage_gap_syms = exp_syms - cur_syms
                         if coverage_gap_syms:
                             coverage_refresh_days.add(day)
-                            # 仅当无行情但已有异常孤儿画像时才计为真实研究冲突
-                            orphan_prof_syms = coverage_gap_syms & prof_syms
+                            # 仅当无行情但已有宣称 OBSERVED/USABLE/TARGET_PRESENT 的异常孤儿画像时才计为真实研究冲突；
+                            # 合法 UNKNOWN / 缺证画像不因缺 Bar 而被错误清理。
+                            orphan_prof_syms = coverage_gap_syms & obs_prof_syms
                             for sym in sorted(orphan_prof_syms):
                                 identity_invalidated_days.add(day)
                                 identity_invalidated_syms.add(sym)

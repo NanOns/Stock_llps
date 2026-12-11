@@ -89,6 +89,118 @@ _ANCHORED_SOURCE_MODULES = frozenset(
 _CLEANUP_OPERATIONS = frozenset({"CLEAR_ONLY", "CLEAR_AND_REGENERATE"})
 
 
+def _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
+    cursor: Any,
+    *,
+    current_job_id: UUID,
+    cutoff: date,
+) -> tuple[set[date], bool]:
+    """S02：跨自然日/交易日截止（research_cutoff）连续累计仍未闭合恢复的历史已提交物理清理日。
+
+    约束：
+    1. 来源锚点分支与纯业务 fallback 分支共用，不因 fallback 提前返回或 cutoff 变化清零；
+    2. 不以任务头 COMPLETED/NO_CHANGE 单独证明历史失效已全部恢复，亦不永久合并已真实恢复的独立旧任务；
+    3. 仅合并仍在 PG 真实完成度台账中未完全闭合（存在非 COMPLETE 或尚未重建完成）的历史失效日；
+    4. 严禁 SQL 过滤前序已完成锚点的 NULL 缺证：若未闭合关联任务存在已完成锚点为 NULL，返回 reliable=False。
+    """
+    cursor.execute(
+        """SELECT mode, created_at
+           FROM stock.data_jobs
+           WHERE job_id = %s""",
+        (current_job_id,),
+    )
+    cur_job_meta = cursor.fetchone()
+    if cur_job_meta is None or str(cur_job_meta[0] or "") != "MANUAL_DAILY":
+        return set(), True
+    cur_created_at = cur_job_meta[1]
+    cursor.execute(
+        f"""SELECT j.job_id,
+                   j.research_cutoff,
+                   p.status,
+                   p.followup_target_sessions
+            FROM stock.data_jobs j
+            JOIN stock.data_job_progress p ON p.job_id = j.job_id
+            WHERE j.mode = 'MANUAL_DAILY'
+              AND j.job_id <> %s
+              AND j.status IN ('FAILED', 'INTERRUPTED', 'INCOMPLETE', 'BLOCKED')
+              AND j.created_at <= %s
+              AND ({_SOURCE_DELETION_ANCHOR_SQL} OR {_BUSINESS_ONLY_FALLBACK_ANCHOR_SQL})""",
+        (current_job_id, cur_created_at),
+    )
+    prior_rows = cursor.fetchall()
+    if not prior_rows:
+        return set(), True
+
+    candidate_days: set[date] = set()
+    null_evidence_cutoffs: set[date] = set()
+    for _prev_jid, prev_cutoff, prev_status, prev_days in prior_rows:
+        if prev_days is None:
+            if str(prev_status or "") in {"COMPLETED", "NO_CHANGE"}:
+                if type(prev_cutoff) is date:
+                    null_evidence_cutoffs.add(prev_cutoff)
+            continue
+        for d in prev_days:
+            if type(d) is date and d != cutoff:
+                candidate_days.add(d)
+
+    still_unclosed_days: set[date] = set()
+    if candidate_days:
+        ordered_candidates = sorted(candidate_days)
+        cursor.execute(
+            """SELECT DISTINCT session_date FROM (
+                   SELECT target_session AS session_date
+                   FROM stock.module_session_completeness
+                   WHERE target_session = ANY(%s::date[])
+                     AND completeness_status <> 'COMPLETE'
+                   UNION
+                   SELECT session_date
+                   FROM stock.source_session_completeness
+                   WHERE session_date = ANY(%s::date[])
+                     AND completeness_status <> 'COMPLETE'
+               ) unclosed""",
+            (ordered_candidates, ordered_candidates),
+        )
+        ledger_unclosed = {r[0] for r in cursor.fetchall() if type(r[0]) is date}
+        cursor.execute(
+            """SELECT DISTINCT target_session
+               FROM stock.module_session_completeness
+               WHERE target_session = ANY(%s::date[])
+                 AND completeness_status = 'COMPLETE'""",
+            (ordered_candidates,),
+        )
+        ledger_has_complete = {r[0] for r in cursor.fetchall() if type(r[0]) is date}
+        # 只要该历史日在来源或模块台账中仍存在非 COMPLETE，或者根本尚未重建出任何 COMPLETE 模块事实，
+        # 即属于尚未闭合恢复的历史失效范围；全部模块与来源均已 COMPLETE 的独立旧任务不再占用本轮额度。
+        for d in ordered_candidates:
+            if d in ledger_unclosed or d not in ledger_has_complete:
+                still_unclosed_days.add(d)
+
+    prior_reliable = True
+    if null_evidence_cutoffs:
+        if cutoff in null_evidence_cutoffs or still_unclosed_days:
+            prior_reliable = False
+        else:
+            # 核查是否存在任意未闭合的 STALE/INCOMPLETE 历史台账，若存在则无法排除缺证前任务关联
+            cursor.execute(
+                """SELECT EXISTS (
+                       SELECT 1
+                       FROM stock.module_session_completeness
+                       WHERE target_session < %s
+                         AND completeness_status IN ('STALE', 'INCOMPLETE')
+                   ) OR EXISTS (
+                       SELECT 1
+                       FROM stock.source_session_completeness
+                       WHERE session_date < %s
+                         AND completeness_status IN ('STALE', 'INCOMPLETE')
+                   )""",
+                (cutoff, cutoff),
+            )
+            if bool(cursor.fetchone()[0]):
+                prior_reliable = False
+
+    return still_unclosed_days, prior_reliable
+
+
 def _read_job_prior_deleted_sessions_in_cursor(
     cursor: Any,
     *,
@@ -97,7 +209,7 @@ def _read_job_prior_deleted_sessions_in_cursor(
     prior_deleted_sessions: Sequence[date] | set[date] | None = None,
     require_source_anchor: bool = False,
 ) -> tuple[set[date], bool, bool]:
-    """读取同任务已提交物理清理的去重历史业务日集合（复用既有 data_job_progress，支持跨进程重启恢复）。
+    """读取同任务及关联未闭合恢复已提交物理清理的去重历史业务日集合（复用既有 data_job_progress，支持跨重启/跨截止恢复）。
 
     返回 (已清理历史日集合, 进度锚点行是否存在, 恢复证据是否可靠)。
     """
@@ -185,8 +297,26 @@ def _read_job_prior_deleted_sessions_in_cursor(
                     for d in persisted:
                         if type(d) is date and d != cutoff:
                             prior_set.add(d)
+                unclosed_days, unclosed_reliable = (
+                    _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
+                        cursor,
+                        current_job_id=current_job_id,
+                        cutoff=cutoff,
+                    )
+                )
+                prior_set.update(unclosed_days)
+                if not unclosed_reliable:
+                    evidence_reliable = False
                 return prior_set, True, evidence_reliable
-        return prior_set, False, (actual_progress_count == 0)
+        unclosed_days, unclosed_reliable = (
+            _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
+                cursor,
+                current_job_id=current_job_id,
+                cutoff=cutoff,
+            )
+        )
+        prior_set.update(unclosed_days)
+        return prior_set, False, (actual_progress_count == 0 and unclosed_reliable)
     evidence_reliable = True
     for persisted, row_status in rows:
         if persisted is None:
@@ -197,54 +327,16 @@ def _read_job_prior_deleted_sessions_in_cursor(
         for d in persisted:
             if type(d) is date and d != cutoff:
                 prior_set.add(d)
-    # S02/S10：跨进程重启新建 MANUAL_DAILY 续跑任务时，累计同 cutoff 自最近一次 COMPLETED/NO_CHANGE 之后的
-    # 未闭合（FAILED/INTERRUPTED/INCOMPLETE/BLOCKED）日更任务中已提交物理清理的历史日，防止借重启绕过 15 日安全边界。
-    cursor.execute(
-        """SELECT mode, created_at
-           FROM stock.data_jobs
-           WHERE job_id = %s""",
-        (current_job_id,),
-    )
-    cur_job_meta = cursor.fetchone()
-    if cur_job_meta is not None and str(cur_job_meta[0] or "") == "MANUAL_DAILY":
-        cur_created_at = cur_job_meta[1]
-        cursor.execute(
-            f"""WITH last_closed AS (
-                    SELECT MAX(created_at) AS closed_at
-                    FROM stock.data_jobs
-                    WHERE mode = 'MANUAL_DAILY'
-                      AND research_cutoff = %s
-                      AND status IN ('COMPLETED', 'NO_CHANGE')
-                      AND job_id <> %s
-                      AND created_at <= %s
-                )
-                SELECT p.followup_target_sessions
-                FROM stock.data_jobs j
-                JOIN stock.data_job_progress p ON p.job_id = j.job_id
-                CROSS JOIN last_closed lc
-                WHERE j.mode = 'MANUAL_DAILY'
-                  AND j.research_cutoff = %s
-                  AND j.job_id <> %s
-                  AND j.status IN ('FAILED', 'INTERRUPTED', 'INCOMPLETE', 'BLOCKED')
-                  AND j.created_at <= %s
-                  AND (lc.closed_at IS NULL OR j.created_at > lc.closed_at)
-                  AND p.followup_target_sessions IS NOT NULL
-                  AND ({_SOURCE_DELETION_ANCHOR_SQL} OR {_BUSINESS_ONLY_FALLBACK_ANCHOR_SQL})""",
-            (
-                cutoff,
-                current_job_id,
-                cur_created_at,
-                cutoff,
-                current_job_id,
-                cur_created_at,
-            ),
+    unclosed_days, unclosed_reliable = (
+        _collect_prior_unclosed_daily_deleted_sessions_in_cursor(
+            cursor,
+            current_job_id=current_job_id,
+            cutoff=cutoff,
         )
-        for (prev_days,) in cursor.fetchall():
-            if not prev_days:
-                continue
-            for d in prev_days:
-                if type(d) is date and d != cutoff:
-                    prior_set.add(d)
+    )
+    prior_set.update(unclosed_days)
+    if not unclosed_reliable:
+        evidence_reliable = False
     return prior_set, True, evidence_reliable
 
 
