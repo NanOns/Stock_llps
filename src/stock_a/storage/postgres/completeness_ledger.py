@@ -38,6 +38,14 @@ DUE_CUTOFF_MODULES = frozenset(
         "FEP_BASELINE",
     }
 )
+# 各到期水位模块唯一权威适用期限（允许 NOT_DUE 台账态的模块；FORMAL_COHORT 无 NOT_DUE 台账态）
+DUE_CUTOFF_APPLICABLE_HORIZONS: dict[str, tuple[int, ...]] = {
+    "FORWARD_PATH": (1, 3, 5, 10, 20),
+    "SECTOR_FOLLOWUP": (1, 3, 5, 10, 20),
+    "FORMAL_STRUCTURE_EVENTS": (1, 3, 5, 10, 20),
+    "FORMAL_BENCHMARK_M5": (1, 3, 5, 10, 20),
+    "FEP_BASELINE": (1, 3, 5),
+}
 
 # 现役全部派生模块及必要子表权威契约（与 storage/postgres/data_jobs._MODULE_PROGRESS_TABLES 对齐）
 DERIVED_MODULE_REQUIRED_TABLES: dict[str, tuple[str, ...]] = {

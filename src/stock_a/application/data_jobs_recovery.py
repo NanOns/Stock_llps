@@ -1465,12 +1465,14 @@ def sync_plan_with_persisted_progress(
                 existing_ep_by_sess.setdefault(s_iso, cap_val)
             updated_plan["endpoint_capture_ids_by_session"] = existing_ep_by_sess
 
-        # H02：复用现役官方日历加载与正常生产窗口算法，补齐 CORE_PROFILE / D0 / D1 动态日期历史窗口，
+        # H02/I01：复用现役官方日历加载与正常生产窗口算法，补齐 CORE_PROFILE / D0(含STATIC_RESEARCH与D0_D1) / D1 动态日期历史窗口，
         # 不再依赖正常计划未提供的 official_sessions 字段，且严禁改变原算法窗口语义（不收窄 D1 窗口）。
         dyn_profile_days = set(
             extra_days_by_stage_mod.get(("CORE_PROFILE", "CORE_PROFILE", "BASE"), ())
         )
-        dyn_d0_days = set(extra_days_by_stage_mod.get(("D0_D1", "D0", "RESEARCH"), ()))
+        dyn_d0_days = set(
+            extra_days_by_stage_mod.get(("D0_D1", "D0", "RESEARCH"), ())
+        ) | set(extra_days_by_stage_mod.get(("STATIC_RESEARCH", "D0", "RESEARCH"), ()))
         dyn_d1_days = set(extra_days_by_stage_mod.get(("D0_D1", "D1", "RESEARCH"), ()))
         dyn_focus_formal_days = set(
             extra_days_by_stage_mod.get(

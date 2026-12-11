@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 import re
 from typing import Any
 
-from stock_a.contracts import ContractError
+from stock_a.domain import ContractError
 from stock_a.sources.baostock.daily import BaoStockResponseContractError
 
 

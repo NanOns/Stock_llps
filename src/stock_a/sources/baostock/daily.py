@@ -28,7 +28,15 @@ RETRYABLE_INVALID_RESPONSE_CODES = frozenset(
 
 
 class BaoStockResponseContractError(ContractError):
-    """原始响应本身不符合字段、键或坐标合同。"""
+    """原始响应本身不符合字段、键或坐标合同（兼容单参消息与 (code, message) 双参构造）。"""
+
+    def __init__(self, *args: object) -> None:
+        self.code: str | None = None
+        if len(args) >= 2 and isinstance(args[0], str) and args[0].strip():
+            self.code = args[0].strip()
+            super().__init__(args[1])
+        else:
+            super().__init__(*args)
 
 
 _SEMANTIC_FIELDS = frozenset(
