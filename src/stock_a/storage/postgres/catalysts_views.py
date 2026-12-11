@@ -185,6 +185,7 @@ def read_catalyst_discoveries(
                           WHERE adm.research_date = %s
                             AND adm.source_symbol = e.source_symbol
                             AND adm.listing_start_key = COALESCE(e.listing_start::text, '')
+                            AND (e.t0_session = %s OR adm.primary_limit_event_id = e.limit_event_id)
                       )
                 )
                 """
@@ -192,7 +193,15 @@ def read_catalyst_discoveries(
                 else "0::bigint"
             )
             params = (
-                (end, end, research_date, end, min(research_date, market_cutoff), end)
+                (
+                    end,
+                    end,
+                    research_date,
+                    market_session,
+                    end,
+                    min(research_date, market_cutoff),
+                    end,
+                )
                 if has_admission
                 else (end, end, min(research_date, market_cutoff), end)
             )

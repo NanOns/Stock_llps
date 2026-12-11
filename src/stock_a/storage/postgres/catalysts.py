@@ -1487,11 +1487,7 @@ def read_auto_status(config: Mapping[str, Any], *, cutoff: date) -> dict[str, An
         not_selected_t0_count = int(budget_summary["not_selected_count"])
         ai_pending_total = int(budget_summary["ai_pending_event_count"])
         ai_pending_stock_count = int(budget_summary["ai_pending_stock_count"])
-        historical_pending = sum(
-            1
-            for item in budget_summary["selected_stocks"]
-            if item.get("is_historical_review")
-        )
+        historical_pending = int(budget_summary["historical_pending_stock_count"])
         t0_effective = {
             **t0,
             "unverified_new_t0": t0["new_t0_pending"],
@@ -1837,7 +1833,7 @@ def _auto_market_changes(
 ) -> list[dict[str, Any]]:
     cursor.execute(
         f"""
-        SELECT s.trade_date, s.source_symbol, s.change_kinds, s.latest_t0_event_id
+        SELECT s.trade_date, s.source_symbol, e.listing_start, s.change_kinds, s.latest_t0_event_id
         FROM stock.limit_stock_day s JOIN stock.limit_tracking_day d USING (trade_date)
         JOIN stock.limit_research_event e ON e.limit_event_id = s.latest_t0_event_id
         WHERE s.trade_date <= %s AND NOT d.needs_refresh
@@ -2019,13 +2015,42 @@ def read_auto_context(
 
         rows: list[dict[str, Any]] = []
         admitted_stock_set = set(admission_state["stock_key_set"])
-        if admission_state["admitted"] and admitted_stock_set:
-            admitted_syms = [sk[0] for sk in sorted(admitted_stock_set)]
-            admitted_ls = [sk[1] for sk in sorted(admitted_stock_set)]
+        pending_stocks = [
+            item
+            for item in budget_summary["selected_stocks"]
+            if item.get("research_state") != "REVIEWED_OR_REUSED"
+        ]
+        if admission_state["admitted"] and pending_stocks:
+            pending_sorted = sorted(
+                pending_stocks,
+                key=lambda x: stock_dedup_key(
+                    x.get("source_symbol"), x.get("listing_start")
+                ),
+            )
+            admitted_syms = [
+                stock_dedup_key(x.get("source_symbol"), x.get("listing_start"))[0]
+                for x in pending_sorted
+            ]
+            admitted_ls = [
+                stock_dedup_key(x.get("source_symbol"), x.get("listing_start"))[1]
+                for x in pending_sorted
+            ]
+            admitted_primary_ev = [
+                int(x["primary_limit_event_id"])
+                if x.get("primary_limit_event_id") is not None
+                else None
+                for x in pending_sorted
+            ]
+            admitted_is_hist = [
+                bool(x.get("is_historical_review")) for x in pending_sorted
+            ]
+            anchor_session = market_session or server_today
             cursor.execute(
                 f"""
                 WITH admitted_keys AS (
-                    SELECT * FROM unnest(%s::text[], %s::text[]) AS k(source_symbol, listing_start_key)
+                    SELECT * FROM unnest(
+                        %s::text[], %s::text[], %s::bigint[], %s::boolean[]
+                    ) AS k(source_symbol, listing_start_key, primary_limit_event_id, is_historical_review)
                 )
                 SELECT e.limit_event_id, e.source_symbol, e.listing_start, e.t0_session,
                        e.board_at_t0, e.raw_limit_price, e.t0_evidence_quality
@@ -2037,8 +2062,19 @@ def read_auto_context(
                 WHERE e.currently_confirmed AND e.limit_event_id <= %s
                   AND e.t0_session <= %s
                   AND c.computed_at <= %s AND e.evidence_changed_at <= %s
-                  AND CASE %s WHEN 'NEW' THEN e.t0_session = %s
-                              WHEN 'BACKLOG' THEN e.t0_session < %s ELSE TRUE END
+                  AND CASE %s
+                        WHEN 'NEW' THEN e.t0_session = %s
+                        WHEN 'BACKLOG' THEN ak.is_historical_review
+                                        AND e.t0_session < %s
+                                        AND e.limit_event_id = ak.primary_limit_event_id
+                        ELSE (
+                            e.t0_session = %s
+                            OR (
+                                e.t0_session < %s
+                                AND e.limit_event_id = ak.primary_limit_event_id
+                            )
+                        )
+                      END
                   AND (%s::date IS NULL OR (e.t0_session, e.limit_event_id) > (%s, %s))
                   AND ({_T0_REVIEW_PENDING})
                 ORDER BY e.t0_session, e.limit_event_id LIMIT %s
@@ -2046,13 +2082,17 @@ def read_auto_context(
                 (
                     admitted_syms,
                     admitted_ls,
+                    admitted_primary_ev,
+                    admitted_is_hist,
                     upper_id,
                     research_cutoff,
                     clock,
                     clock,
                     t0_scope,
-                    market_session or server_today,
-                    market_session or server_today,
+                    anchor_session,
+                    anchor_session,
+                    anchor_session,
+                    anchor_session,
                     after_session,
                     after_session,
                     after_id,
@@ -2167,11 +2207,7 @@ def read_auto_context(
         **t0,
         "unverified_t0_total": int(budget_summary["unverified_event_count"]),
         "new_t0_pending": int(budget_summary["ai_pending_event_count"]),
-        "backlog_t0_pending": sum(
-            1
-            for item in budget_summary["selected_stocks"]
-            if item.get("is_historical_review")
-        ),
+        "backlog_t0_pending": int(budget_summary["historical_pending_stock_count"]),
         "pending_limit_events": int(budget_summary["ai_pending_event_count"]),
     }
     return {
@@ -4042,6 +4078,7 @@ def submit_research_facts(
     submission_research_day = received.astimezone(_CHINA_TIME).date()
     from stock_a.research.auto_research_budget import (
         load_auto_research_budget,
+        resolve_effective_daily_budget,
         stock_dedup_key,
         validate_daily_submission_budget,
     )
@@ -4056,6 +4093,9 @@ def submit_research_facts(
     with _transaction(config, write=True) as (_, cursor, _):
         admission_state = read_daily_admission_state(
             cursor, research_date=submission_research_day
+        )
+        effective_budget = resolve_effective_daily_budget(
+            admission_state, daily_budget_cfg
         )
         market_session = _market_anchor(cursor, cutoff=cutoff, clock=received)
         accepted = []
@@ -4199,7 +4239,7 @@ def submit_research_facts(
                 validate_daily_submission_budget(
                     kind="MARKET_OVERVIEW",
                     admission_state=admission_state,
-                    budget=daily_budget_cfg,
+                    budget=effective_budget,
                     is_new_market_report=bool(
                         market_overview_item.get("is_new_report", True)
                     ),
@@ -4240,7 +4280,7 @@ def submit_research_facts(
                     validate_daily_submission_budget(
                         kind="COVERAGE_THEME",
                         admission_state=admission_state,
-                        budget=daily_budget_cfg,
+                        budget=effective_budget,
                         theme_id=tid,
                         theme_key=scope_key if tid is None else None,
                     )
@@ -4259,7 +4299,7 @@ def submit_research_facts(
                     validate_daily_submission_budget(
                         kind="COVERAGE_STOCK",
                         admission_state=admission_state,
-                        budget=daily_budget_cfg,
+                        budget=effective_budget,
                         stock_key=stock_dedup_key(norm_sym or scope_key, ls),
                     )
                 receipt = (
@@ -4304,7 +4344,7 @@ def submit_research_facts(
                 matched_key = validate_daily_submission_budget(
                     kind="THEME",
                     admission_state=admission_state,
-                    budget=daily_budget_cfg,
+                    budget=effective_budget,
                     theme_id=theme_id,
                     theme_key=item.get("theme_key"),
                     theme_name=item.get("name"),
@@ -4313,7 +4353,12 @@ def submit_research_facts(
                 saved_theme = _save_theme(
                     cursor, item, theme_id, received, events_by_ref, market_session
                 )
-                if matched_key and theme_id not in admission_state["theme_key_by_id"]:
+                if matched_key and (
+                    admission_state["themes_by_key"]
+                    .get(matched_key, {})
+                    .get("theme_id")
+                    is None
+                ):
                     bind_admitted_theme_id(
                         cursor,
                         research_date=submission_research_day,
@@ -4330,6 +4375,10 @@ def submit_research_facts(
                 if matched_key:
                     admission_state["theme_key_by_id"][int(tid_val)] = matched_key
                     admission_state["theme_ids"].add(int(tid_val))
+                    if matched_key in admission_state["themes_by_key"]:
+                        admission_state["themes_by_key"][matched_key]["theme_id"] = int(
+                            tid_val
+                        )
                 theme_ids.append(tid_val)
                 theme_rows.append(saved_theme_row)
 
@@ -4376,7 +4425,7 @@ def submit_research_facts(
                 validate_daily_submission_budget(
                     kind="STOCK",
                     admission_state=admission_state,
-                    budget=daily_budget_cfg,
+                    budget=effective_budget,
                     stock_key=sk,
                     is_historical_review=bool(item.get("is_historical_review")),
                     related_theme_key=item.get("theme_key"),
@@ -4423,7 +4472,7 @@ def submit_research_facts(
                 validate_daily_submission_budget(
                     kind="STOCK",
                     admission_state=admission_state,
-                    budget=daily_budget_cfg,
+                    budget=effective_budget,
                     stock_key=sk,
                     is_historical_review=bool(item.get("is_historical_review")),
                     related_theme_key=item.get("theme_key"),

@@ -151,7 +151,7 @@ export function currentResearchStatusBlock(auto, options = {}) {
         ],
         [
           "当日确证出生覆盖",
-          `${statusLabel(auto.new_t0_birth_coverage)} · AI 待查 ${auto.ai_pending_total ?? auto.new_t0_pending ?? 0} / 历史复核入选 ${auto.backlog_t0_pending ?? 0}`,
+          `${statusLabel(auto.new_t0_birth_coverage)} · AI 待查 ${auto.ai_pending_stock_count ?? 0} 股（当日涨停 ${auto.ai_pending_total ?? auto.new_t0_pending ?? 0} 事件 · 历史复核待查 ${auto.backlog_t0_pending ?? 0}）`,
         ],
         [
           "提交入口",

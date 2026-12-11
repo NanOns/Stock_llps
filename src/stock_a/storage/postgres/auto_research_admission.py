@@ -19,6 +19,7 @@ from typing import Any
 from stock_a.research.auto_research_budget import (
     AutoResearchBudget,
     load_auto_research_budget,
+    resolve_effective_daily_budget,
     select_daily_research_admission,
     stock_dedup_key,
 )
@@ -71,6 +72,8 @@ def read_daily_admission_state(
         "market_overview_summary": None,
         "market_overview_submitted_at": None,
         "confirmed_t0_total_at_admission": 0,
+        "effective_budget": None,
+        "budget_limits": None,
         "themes": [],
         "themes_by_key": {},
         "theme_key_by_id": {},
@@ -92,6 +95,9 @@ def read_daily_admission_state(
     cursor.execute(
         """
         SELECT research_date, market_session, analysis_cutoff, admitted_at,
+               budget_market_overview_max, budget_themes_max,
+               budget_stocks_per_theme_max, budget_independent_stocks_max,
+               budget_total_stocks_max, budget_historical_review_max,
                market_overview_admitted, market_overview_status,
                market_overview_summary, market_overview_submitted_at,
                confirmed_t0_total
@@ -109,12 +115,26 @@ def read_daily_admission_state(
         market_session,
         analysis_cutoff,
         admitted_at,
+        b_mo_max,
+        b_themes_max,
+        b_per_theme_max,
+        b_ind_max,
+        b_total_max,
+        b_hist_max,
         mo_admitted,
         mo_status,
         mo_summary,
         mo_submitted_at,
         confirmed_t0_at_admit,
     ) = day_row
+    persisted_budget = AutoResearchBudget(
+        market_overview_max=int(b_mo_max),
+        themes_max=int(b_themes_max),
+        stocks_per_theme_max=int(b_per_theme_max),
+        independent_catalyst_stocks_max=int(b_ind_max),
+        total_deep_research_stocks_max=int(b_total_max),
+        historical_review_max=int(b_hist_max),
+    )
 
     cursor.execute(
         """
@@ -226,6 +246,8 @@ def read_daily_admission_state(
         "market_overview_summary": mo_summary,
         "market_overview_submitted_at": mo_submitted_at,
         "confirmed_t0_total_at_admission": int(confirmed_t0_at_admit or 0),
+        "effective_budget": persisted_budget,
+        "budget_limits": persisted_budget.to_dict(),
         "themes": list(themes_by_key.values()),
         "themes_by_key": themes_by_key,
         "theme_key_by_id": theme_key_by_id,
@@ -341,35 +363,41 @@ def _collect_board_cluster_candidates(
     symbols = sorted(samples_by_symbol.keys())
     cursor.execute(
         """
-        WITH latest_native AS (
-            SELECT industry_snapshot_id, concept_snapshot_id
+        WITH latest_stage AS (
+            SELECT status, expected_rows, verified_rows, updated_at,
+                   industry_snapshot_id, concept_snapshot_id
             FROM stock.data_job_progress
-            WHERE target_session <= %s
+            WHERE target_session = %s
               AND business_table = 'stock.r03_sector_native_day_facts'
-              AND status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+            ORDER BY updated_at DESC, job_id DESC
+            LIMIT 1
+        ), completed_native AS (
+            SELECT industry_snapshot_id, concept_snapshot_id
+            FROM latest_stage
+            WHERE status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
               AND expected_rows = verified_rows
               AND updated_at <= %s
-            ORDER BY target_session DESC, updated_at DESC, job_id DESC
-            LIMIT 1
         ), snaps AS (
             SELECT 'INDUSTRY'::text AS board_kind, industry_snapshot_id AS snapshot_id
-            FROM latest_native WHERE industry_snapshot_id IS NOT NULL
+            FROM completed_native WHERE industry_snapshot_id IS NOT NULL
             UNION ALL
             SELECT 'CONCEPT'::text AS board_kind, concept_snapshot_id AS snapshot_id
-            FROM latest_native WHERE concept_snapshot_id IS NOT NULL
+            FROM completed_native WHERE concept_snapshot_id IS NOT NULL
         )
         SELECT c.board_kind, c.board_native_id, c.board_name, m.source_symbol
         FROM snaps s
+        JOIN stock.tdx_sector_source_snapshots snap
+          ON snap.snapshot_id = s.snapshot_id
+         AND snap.observed_at <= %s
         JOIN stock.tdx_sector_catalog c
-          ON c.snapshot_id = s.snapshot_id AND c.board_kind = s.board_kind
+          ON c.snapshot_id = snap.snapshot_id
+         AND c.board_kind = s.board_kind
         JOIN stock.tdx_sector_members m
-          ON m.snapshot_id = c.snapshot_id
-         AND m.board_kind = c.board_kind
-         AND m.board_native_id = c.board_native_id
+          ON m.catalog_id = c.id
         WHERE m.source_symbol = ANY(%s::text[])
         ORDER BY c.board_kind, c.board_native_id, m.source_symbol
         """,
-        (market_session, clock, symbols),
+        (market_session, clock, clock, symbols),
     )
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
     for board_kind, board_native_id, board_name, sym in cursor.fetchall():
@@ -417,7 +445,7 @@ def _collect_historical_review_candidates(
     """仅收集之前日期曾准入但未有效解决（PARTIAL/FAILED/未提交）的对象，不回查历史全量未选样本。"""
     if not admission_tables_ready(cursor):
         return []
-    from .catalysts import _T0_DISPOSITION_VALID
+    from .catalysts import _COMPANY_COVERAGE_VALID, _T0_DISPOSITION_VALID
 
     candidates: list[dict[str, Any]] = []
     # 1. 历史已准入但未完成（或 PARTIAL/FAILED）的个股（近 7 自然日内有当前研究价值的缺口）
@@ -441,17 +469,24 @@ def _collect_historical_review_candidates(
             ORDER BY a.research_date DESC LIMIT 1
         ) latest_a ON TRUE
         LEFT JOIN LATERAL (
-            SELECT d.review_status
-            FROM stock.catalyst_stock_day d
-            WHERE d.source_symbol = s.source_symbol
-              AND (s.listing_start IS NULL OR d.listing_start = s.listing_start)
-              AND d.research_date >= s.research_date
-              AND d.accepted_at <= %s
-            ORDER BY d.research_date DESC LIMIT 1
+            SELECT r.review_status,
+                   (
+                       r.review_status IN ('REVIEWED', 'NO_FINDING')
+                       AND EXISTS (
+                           SELECT 1 FROM stock.catalyst_source_coverage cov
+                           WHERE {_COMPANY_COVERAGE_VALID}
+                       )
+                   ) AS cov_valid
+            FROM stock.catalyst_stock_day r
+            WHERE r.source_symbol = s.source_symbol
+              AND (s.listing_start IS NULL OR r.listing_start = s.listing_start)
+              AND r.research_date >= s.research_date
+              AND r.accepted_at <= %s
+            ORDER BY r.research_date DESC, r.accepted_at DESC LIMIT 1
         ) latest_d ON TRUE
         WHERE s.research_date >= %s AND s.research_date < %s
           AND NOT COALESCE(latest_a.is_valid, FALSE)
-          AND COALESCE(latest_d.review_status, '') NOT IN ('REVIEWED', 'NO_FINDING')
+          AND NOT COALESCE(latest_d.cov_valid, FALSE)
         ORDER BY s.source_symbol, s.listing_start_key, s.research_date DESC
         LIMIT 30
         """,
@@ -533,13 +568,16 @@ def collect_market_admission_candidates(
         sample = samples_by_symbol.get(sym)
         if sample is not None:
             sample["has_new_change"] = True
-        sk = stock_dedup_key(sym, sample["listing_start"] if sample else None)
+        ls_val = row.get("listing_start") or (
+            sample["listing_start"] if sample else None
+        )
+        sk = stock_dedup_key(sym, ls_val)
         if sk[0] and sk not in seen_ind:
             seen_ind.add(sk)
             independent_candidates.append(
                 {
                     "source_symbol": sym,
-                    "listing_start": sample["listing_start"] if sample else None,
+                    "listing_start": ls_val,
                     "limit_event_id": row.get("latest_t0_event_id"),
                     "streak_count": sample["streak_count"] if sample else 0,
                     "has_independent_catalyst": False,
@@ -742,6 +780,7 @@ def admit_daily_research(
             )
         market_session = _market_anchor(cursor, cutoff=cutoff, clock=now)
         existing = read_daily_admission_state(cursor, research_date=research_day)
+        effective_budget = resolve_effective_daily_budget(existing, budget)
         collected = collect_market_admission_candidates(
             cursor,
             research_date=research_day,
@@ -752,7 +791,7 @@ def admit_daily_research(
         )
         selection = select_daily_research_admission(
             research_date=research_day,
-            budget=budget,
+            budget=effective_budget,
             limit_up_samples=collected["limit_up_samples"],
             theme_candidates=collected["theme_candidates"],
             independent_stock_candidates=collected["independent_stock_candidates"],
@@ -787,12 +826,12 @@ def admit_daily_research(
                 research_day,
                 market_session,
                 now,
-                budget.market_overview_max,
-                budget.themes_max,
-                budget.stocks_per_theme_max,
-                budget.independent_catalyst_stocks_max,
-                budget.total_deep_research_stocks_max,
-                budget.historical_review_max,
+                effective_budget.market_overview_max,
+                effective_budget.themes_max,
+                effective_budget.stocks_per_theme_max,
+                effective_budget.independent_catalyst_stocks_max,
+                effective_budget.total_deep_research_stocks_max,
+                effective_budget.historical_review_max,
                 mo_admitted,
                 mo_init_status,
                 selection["confirmed_total_count"],
@@ -808,7 +847,9 @@ def admit_daily_research(
                     is_historical_review, admitted_at
                 )
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-                ON CONFLICT (research_date, theme_key) DO NOTHING
+                ON CONFLICT (research_date, theme_key) DO UPDATE SET
+                    is_historical_review = stock.auto_research_admission_theme.is_historical_review
+                        OR EXCLUDED.is_historical_review
                 """,
                 (
                     research_day,
@@ -840,7 +881,9 @@ def admit_daily_research(
                     admitted_at
                 )
                 VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-                ON CONFLICT (research_date, source_symbol, listing_start_key) DO NOTHING
+                ON CONFLICT (research_date, source_symbol, listing_start_key) DO UPDATE SET
+                    is_historical_review = stock.auto_research_admission_stock.is_historical_review
+                        OR EXCLUDED.is_historical_review
                 """,
                 (
                     research_day,
@@ -902,7 +945,40 @@ def bind_admitted_theme_id(
     theme_key: str,
     theme_id: int,
 ) -> None:
-    """新主线候选落库为正式 catalyst_theme 后，回填 theme_id 到当日准入记录。"""
+    """新主线候选落库为正式 catalyst_theme 后，严格校验并回填 theme_id 到当日准入记录。"""
+    cursor.execute(
+        """
+        SELECT theme_id
+        FROM stock.auto_research_admission_theme
+        WHERE research_date = %s AND theme_key = %s
+        """,
+        (research_date, theme_key),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise ValueError(
+            "RESEARCH_TARGET_NOT_ADMITTED: 目标准入主题键不存在，无法绑定 theme_id。"
+        )
+    existing_tid = row[0]
+    if existing_tid is not None:
+        if int(existing_tid) != int(theme_id):
+            raise ValueError(
+                "RESEARCH_TARGET_NOT_ADMITTED: 该准入主题键已绑定其他 theme_id，拒绝改绑。"
+            )
+        return
+    cursor.execute(
+        """
+        SELECT theme_key
+        FROM stock.auto_research_admission_theme
+        WHERE research_date = %s AND theme_id = %s
+        """,
+        (research_date, theme_id),
+    )
+    conflict = cursor.fetchone()
+    if conflict is not None and str(conflict[0]) != theme_key:
+        raise ValueError(
+            "RESEARCH_TARGET_NOT_ADMITTED: 该 theme_id 已绑定至当日另一准入主题键，拒绝重复绑定。"
+        )
     cursor.execute(
         """
         UPDATE stock.auto_research_admission_theme
@@ -949,6 +1025,137 @@ def save_market_overview_result(
     }
 
 
+def _collect_admitted_stock_research_states(
+    cursor: Any,
+    *,
+    research_date: date,
+    clock: datetime,
+    admission_state: Mapping[str, Any],
+) -> dict[tuple[str, str], str]:
+    """批量读取当日已准入股票的真实研究完成状态（复用现役 T0 有效处置与公司研究覆盖判据）。"""
+    if not admission_state.get("admitted"):
+        return {}
+    stocks = list(admission_state.get("stocks") or ())
+    if not stocks:
+        return {}
+    from .catalysts import _COMPANY_COVERAGE_VALID, _T0_DISPOSITION_VALID
+
+    primary_event_ids = sorted(
+        {
+            int(item["primary_limit_event_id"])
+            for item in stocks
+            if item.get("primary_limit_event_id") is not None
+        }
+    )
+    t0_state_by_event: dict[int, tuple[str, bool]] = {}
+    if primary_event_ids:
+        cursor.execute(
+            f"""
+            SELECT e.limit_event_id,
+                   latest_a.review_status,
+                   COALESCE(latest_a.is_valid, FALSE) AS is_valid
+            FROM stock.limit_research_event e
+            LEFT JOIN LATERAL (
+                SELECT a.review_status,
+                       ({_T0_DISPOSITION_VALID}) AS is_valid
+                FROM stock.limit_catalyst_assessment a
+                CROSS JOIN (SELECT %s::timestamptz AS review_before) review_clock
+                WHERE a.limit_event_id = e.limit_event_id
+                  AND a.accepted_at <= %s
+                ORDER BY a.research_date DESC LIMIT 1
+            ) latest_a ON TRUE
+            WHERE e.limit_event_id = ANY(%s::bigint[])
+              AND e.currently_confirmed
+            """,
+            (clock, clock, primary_event_ids),
+        )
+        for ev_id, r_status, is_valid in cursor.fetchall():
+            t0_state_by_event[int(ev_id)] = (
+                str(r_status or "").upper(),
+                bool(is_valid),
+            )
+
+    stock_keys = [
+        stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
+        for item in stocks
+    ]
+    syms = [sk[0] for sk in stock_keys]
+    ls_keys = [sk[1] for sk in stock_keys]
+    stock_day_by_key: dict[tuple[str, str], tuple[date | None, str, bool]] = {}
+    cursor.execute(
+        f"""
+        WITH wanted AS (
+            SELECT * FROM unnest(%s::text[], %s::text[]) AS k(source_symbol, listing_start_key)
+        )
+        SELECT w.source_symbol, w.listing_start_key,
+               latest_r.research_date AS stock_review_date,
+               latest_r.review_status,
+               COALESCE(latest_r.cov_valid, FALSE) AS cov_valid
+        FROM wanted w
+        LEFT JOIN LATERAL (
+            SELECT r.research_date,
+                   r.review_status,
+                   (
+                       r.review_status IN ('REVIEWED', 'NO_FINDING')
+                       AND EXISTS (
+                           SELECT 1 FROM stock.catalyst_source_coverage cov
+                           WHERE {_COMPANY_COVERAGE_VALID}
+                       )
+                   ) AS cov_valid
+            FROM stock.catalyst_stock_day r
+            WHERE r.source_symbol = w.source_symbol
+              AND (w.listing_start_key = '' OR r.listing_start::text = w.listing_start_key)
+              AND r.research_date <= %s
+              AND r.accepted_at <= %s
+            ORDER BY r.research_date DESC, r.accepted_at DESC
+            LIMIT 1
+        ) latest_r ON TRUE
+        """,
+        (syms, ls_keys, research_date, clock),
+    )
+    for sym, ls_k, rev_date, r_status, cov_valid in cursor.fetchall():
+        sk = stock_dedup_key(sym, ls_k)
+        stock_day_by_key[sk] = (
+            rev_date,
+            str(r_status or "").upper(),
+            bool(cov_valid),
+        )
+
+    states: dict[tuple[str, str], str] = {}
+    for item in stocks:
+        sk = stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
+        ev_id = item.get("primary_limit_event_id")
+        is_hist = bool(item.get("is_historical_review"))
+        t0_info = t0_state_by_event.get(int(ev_id)) if ev_id is not None else None
+        sd_info = stock_day_by_key.get(sk)
+
+        # 1. 历史或关联 T0 具备合法有效处置
+        if t0_info is not None and t0_info[1]:
+            states[sk] = "REVIEWED_OR_REUSED"
+            continue
+
+        # 2. 公司研究具备可信覆盖有效处置（当日完成或历史复核已有效复用）
+        if sd_info is not None and sd_info[2]:
+            rev_date = sd_info[0]
+            if rev_date == research_date or (is_hist and ev_id is None):
+                states[sk] = "REVIEWED_OR_REUSED"
+                continue
+
+        # 3. 存在部分完成、失败或未达有效覆盖门槛的提交（绝不将 PARTIAL 强转为完成）
+        t0_attempted = bool(t0_info and t0_info[0] and not t0_info[1])
+        sd_attempted_today = bool(
+            sd_info
+            and sd_info[1]
+            and not sd_info[2]
+            and (sd_info[0] == research_date or sd_info[1] in {"PARTIAL", "FAILED"})
+        )
+        if t0_attempted or sd_attempted_today:
+            states[sk] = "PARTIAL_OR_FAILED"
+        else:
+            states[sk] = "SELECTED_PENDING"
+    return states
+
+
 def build_admission_status_summary(
     cursor: Any,
     *,
@@ -960,15 +1167,23 @@ def build_admission_status_summary(
     admission_state: Mapping[str, Any],
 ) -> dict[str, Any]:
     """基于真实当日准入表与全量确证事实派生准确预算与状态摘要（绝不以 min(total,30) 猜测）。"""
+    effective_budget = resolve_effective_daily_budget(admission_state, budget)
     samples = _collect_full_limit_up_samples(
         cursor, market_session=market_session, cutoff=cutoff, clock=clock
+    )
+    admitted_stock_states = _collect_admitted_stock_research_states(
+        cursor,
+        research_date=research_date,
+        clock=clock,
+        admission_state=admission_state,
     )
     has_started = bool(admission_state.get("admitted"))
     summary = select_daily_research_admission(
         research_date=research_date,
-        budget=budget,
+        budget=effective_budget,
         limit_up_samples=samples,
         already_admitted_today=admission_state if has_started else None,
+        admitted_stock_states=admitted_stock_states,
         has_started=has_started,
         freeze_admitted_set=True,
     )
