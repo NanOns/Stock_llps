@@ -1261,7 +1261,10 @@ def sync_plan_with_persisted_progress(
         persisted_status_by_key[p_key] = p_status
         if _is_persisted_progress_row_closed(p_unit):
             persisted_closed_map[p_key] = p_status
-        elif p_status in open_statuses:
+        elif p_status in open_statuses or (
+            p_status == "NOT_COMPUTED"
+            and str(p_unit.get("error_code") or "") == "UPSTREAM_SOURCE_CHANGED"
+        ):
             persisted_open_rows[p_key] = p_unit
     if not persisted_closed_map and not persisted_open_rows:
         cleaned = dict(plan)

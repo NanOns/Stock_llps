@@ -7121,6 +7121,34 @@ def _execute_shared_production_chain_impl(
             return int(cap_val) if type(cap_val) is int else None
         return None
 
+    profile_contract = load_price_profile_contract(_CONFIG_ROOT).document
+    if "BAOSTOCK_PRICES" not in failed_sources:
+        from stock_a.application.data_jobs_exdiv import (
+            invalidate_profile_drift_and_register_recompute as _invalidate_profile_drift,
+        )
+        from stock_a.application.pg_price_profiles import (
+            refresh_rebased_symbol_price_profiles,
+        )
+
+        # N01：在 CROSS_SECTION / MARKET_BREADTH / CORE_PROFILE 生产前执行滞后画像兜底刷新，
+        # 若检出非纯比例漂移，同步失效历史派生并将动态重算单元接入当前执行链。
+        _fallback_profile_refresh = refresh_rebased_symbol_price_profiles(
+            config,
+            research_cutoff=cutoff,
+            profile_contract=profile_contract,
+            on_non_proportional_drift="REPORT",
+        )
+        if _fallback_profile_refresh.get("drifted_entries"):
+            _invalidate_profile_drift(
+                config,
+                plan=plan,
+                job_id=job_id,
+                cutoff=cutoff,
+                drift_result=_fallback_profile_refresh,
+                base_modules=base_modules,
+                research_modules=research_modules,
+            )
+
     if "CROSS_SECTION" in base_modules:
         from stock_a.application.source_cross_section import (
             persist_source_cross_section_for_session,
@@ -7695,28 +7723,6 @@ def _execute_shared_production_chain_impl(
                     )
                 )
 
-    profile_contract = load_price_profile_contract(_CONFIG_ROOT).document
-    from stock_a.application.data_jobs_exdiv import (
-        invalidate_profile_drift_and_register_recompute as _invalidate_profile_drift,
-    )
-    from stock_a.application.pg_price_profiles import (
-        refresh_rebased_symbol_price_profiles,
-    )
-
-    _fallback_profile_refresh = refresh_rebased_symbol_price_profiles(
-        config,
-        research_cutoff=cutoff,
-        profile_contract=profile_contract,
-        on_non_proportional_drift="REPORT",
-    )
-    if _fallback_profile_refresh.get("drifted_entries"):
-        _invalidate_profile_drift(
-            config,
-            plan=plan,
-            job_id=job_id,
-            cutoff=cutoff,
-            drift_result=_fallback_profile_refresh,
-        )
     profile_revision_by_session: dict[str, str] = {}
     profile_blocked = set(plan.get("profile_insufficient_history_sessions", ()))
     profile_days = set(plan.get("profile_output_sessions", ())) - profile_blocked

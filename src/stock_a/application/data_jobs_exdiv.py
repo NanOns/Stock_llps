@@ -49,6 +49,149 @@ def _collect_historical_raw_changed_symbols(
     return tuple(sorted(changed_syms))
 
 
+def _register_invalidation_recompute_to_plan(
+    config: Mapping[str, Any],
+    *,
+    job_id: UUID,
+    plan: dict[str, Any],
+    cutoff: date,
+    recompute_sessions_by_table: Mapping[str, Sequence[str]],
+    base_modules: set[str] | None = None,
+    research_modules: set[str] | None = None,
+    pre_inv_r03_bindings: Mapping[str, Any] | None = None,
+    pre_inv_r03_binding_errors: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[date], dict[tuple[str, str, str], set[str]]]:
+    """统一复用现役动态重算接线：合并模块集合、登记PG进度、补齐价格捕获/画像窗口/历史R03快照绑定。"""
+    if not (
+        isinstance(recompute_sessions_by_table, Mapping) and recompute_sessions_by_table
+    ):
+        return [], [], {}
+
+    from stock_a.application.data_jobs import (
+        DataJobError,
+        _R03_TABLE_BY_MODULE,
+        _apply_dynamic_historical_r03_snapshot_bindings,
+        _check_baostock_prices_window_complete,
+        _load_official_sessions,
+    )
+    from stock_a.application.data_jobs_planning import recent_official_sessions
+    from stock_a.application.data_jobs_recovery import (
+        _apply_dynamic_recompute_units_to_plan,
+    )
+    from stock_a.storage.postgres import data_jobs as data_job_pg
+
+    eff_base_modules = (
+        base_modules
+        if isinstance(base_modules, set)
+        else set(plan.get("base_modules") or ())
+    )
+    eff_research_modules = (
+        research_modules
+        if isinstance(research_modules, set)
+        else set(plan.get("research_modules") or ())
+    )
+    (
+        dyn_units_to_register,
+        all_dyn_days,
+        extra_days_by_stage_mod,
+    ) = _apply_dynamic_recompute_units_to_plan(
+        plan,
+        recompute_sessions_by_table=recompute_sessions_by_table,
+        base_modules=eff_base_modules,
+        research_modules=eff_research_modules,
+    )
+    plan["base_modules"] = sorted(eff_base_modules)
+    plan["research_modules"] = sorted(eff_research_modules)
+
+    if dyn_units_to_register:
+        data_job_pg.register_dynamic_progress_units(
+            config,
+            job_id=job_id,
+            units=dyn_units_to_register,
+        )
+    if all_dyn_days:
+        dyn_px = _check_baostock_prices_window_complete(
+            config,
+            sessions=all_dyn_days,
+            cutoff=cutoff,
+        )
+        for ck, smap in dyn_px["endpoint_capture_ids_by_session_coordinate"].items():
+            plan.setdefault(
+                "endpoint_capture_ids_by_session_coordinate",
+                {},
+            ).setdefault(ck, {}).update(smap)
+        plan.setdefault("endpoint_capture_ids_by_session", {}).update(
+            dyn_px["endpoint_capture_ids_by_session"]
+        )
+        # 为动态回溯的历史 CORE_PROFILE/D0 日按官方日历实际可用会话数收窄窗口，
+        # 防止较早动态历史日沿用最新日的大窗口触发 UNKNOWN_CALENDAR；
+        # 同时为 D1/FOCUS_FORMAL 补齐窗口（不收窄 D1 原算法窗口语义）。
+        _c_id, _c_rev, _off_sess = _load_official_sessions(cutoff)
+        eligible_official = tuple(s for s in _off_sess if s <= cutoff)
+        base_prof_win = int(plan.get("profile_history_session_count") or 1)
+        prof_win_map = plan.setdefault("profile_history_session_counts_by_session", {})
+        d0_win_map = plan.setdefault("d0_profile_history_session_counts_by_session", {})
+        for d_obj in all_dyn_days:
+            d_iso = d_obj.isoformat()
+            avail_cal = sum(1 for s in eligible_official if s <= d_obj)
+            if avail_cal > 0:
+                eff_win = min(base_prof_win, avail_cal)
+                if d_iso not in prof_win_map:
+                    prof_win_map[d_iso] = eff_win
+                if d_iso not in d0_win_map:
+                    d0_win_map[d_iso] = eff_win
+        raw_d1_win = plan.get("d1_calculation_session_count")
+        base_d1_win = (
+            max(2, raw_d1_win) if type(raw_d1_win) is int and raw_d1_win > 0 else 0
+        )
+        if base_d1_win > 0:
+            dyn_d1_isos = set(
+                extra_days_by_stage_mod.get(("D0_D1", "D1", "RESEARCH"), ())
+            ) | set(
+                extra_days_by_stage_mod.get(
+                    ("FOCUS_FORMAL", "FOCUS_FORMAL", "RESEARCH"), ()
+                )
+            )
+            if dyn_d1_isos:
+                d1_win_map = plan.setdefault("d1_history_session_counts_by_session", {})
+                for d_iso in sorted(dyn_d1_isos):
+                    if d_iso in d1_win_map:
+                        continue
+                    try:
+                        d1_sess = recent_official_sessions(
+                            eligible_official,
+                            through=date.fromisoformat(d_iso),
+                            count=base_d1_win,
+                        )
+                    except DataJobError:
+                        continue
+                    d1_win_map[d_iso] = len(d1_sess)
+    dyn_r03_days = sorted(
+        {
+            date.fromisoformat(d_iso)
+            for (st_c, _m_c, _l_c), d_set in extra_days_by_stage_mod.items()
+            if st_c in _R03_TABLE_BY_MODULE
+            for d_iso in d_set
+        }
+    )
+    if dyn_r03_days:
+        _apply_dynamic_historical_r03_snapshot_bindings(
+            plan,
+            dynamic_r03_days=dyn_r03_days,
+            historical_completed_bindings=(
+                pre_inv_r03_bindings
+                if isinstance(pre_inv_r03_bindings, Mapping)
+                else {}
+            ),
+            historical_binding_errors=(
+                pre_inv_r03_binding_errors
+                if isinstance(pre_inv_r03_binding_errors, Mapping)
+                else None
+            ),
+        )
+    return dyn_units_to_register, all_dyn_days, extra_days_by_stage_mod
+
+
 def invalidate_profile_drift_and_register_recompute(
     config: Mapping[str, Any],
     *,
@@ -56,6 +199,8 @@ def invalidate_profile_drift_and_register_recompute(
     job_id: UUID,
     cutoff: date,
     drift_result: Mapping[str, Any],
+    base_modules: set[str] | None = None,
+    research_modules: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """画像精准刷新检出非纯比例实质变化时，按现役非比例失效机制触发标准失效与动态重算登记。"""
     drifted_sessions_raw = drift_result.get("drifted_sessions") or ()
@@ -73,15 +218,44 @@ def invalidate_profile_drift_and_register_recompute(
     if not drifted_sessions or not drifted_symbols:
         return None
 
-    from stock_a.application.data_jobs import DataJobError
-    from stock_a.application.data_jobs_planning import (
-        _apply_dynamic_recompute_units_to_plan,
+    from stock_a.application.data_jobs import (
+        DataJobError,
+        _read_completed_r03_historical_snapshot_bindings,
     )
     from stock_a.storage.postgres import data_jobs as data_job_pg
     from stock_a.storage.postgres import source_raw as _sr_drift
     from stock_a.storage.postgres.data_jobs_invalidation import (
         LargeInvalidationConfirmationRequiredError,
     )
+
+    # 必须在失效写事务修改 data_job_progress 前，只读捕获历史研究日已完成的原绑定 TDX 快照
+    pre_inv_r03_bindings = (
+        plan.get("_pre_exdiv_r03_bindings") if isinstance(plan, Mapping) else None
+    )
+    pre_inv_r03_binding_errors = (
+        plan.get("_pre_exdiv_r03_binding_errors") if isinstance(plan, Mapping) else None
+    )
+    if not isinstance(pre_inv_r03_bindings, Mapping):
+        pre_inv_r03_bindings, pre_inv_r03_binding_errors = (
+            _read_completed_r03_historical_snapshot_bindings(
+                config,
+                cutoff=cutoff,
+                exclude_job_id=job_id,
+            )
+        )
+
+    limit_qfq_keys_set: set[tuple[str, date]] = set()
+    for entry in drift_result.get("drifted_entries") or ():
+        if not isinstance(entry, Mapping):
+            continue
+        sym_raw = str(entry.get("source_symbol") or "").strip().upper()
+        sess_raw = entry.get("target_session")
+        if not sym_raw or not sess_raw:
+            continue
+        sess_d = (
+            sess_raw if type(sess_raw) is date else date.fromisoformat(str(sess_raw))
+        )
+        limit_qfq_keys_set.add((sym_raw, sess_d))
 
     guard_days = (
         15
@@ -121,6 +295,7 @@ def invalidate_profile_drift_and_register_recompute(
                 max_unconfirmed_invalidation_days=guard_days,
                 confirmed_invalidation_fingerprint=confirmed_fp,
                 prior_deleted_sessions=prior_hist or None,
+                limit_qfq_changed_keys=sorted(limit_qfq_keys_set) or None,
             )
         except LargeInvalidationConfirmationRequiredError as guard_err:
             raise DataJobError(
@@ -130,6 +305,10 @@ def invalidate_profile_drift_and_register_recompute(
             ) from guard_err
     data_job_pg.clear_watermark_caches()
     if isinstance(plan, dict):
+        plan["_profile_drift_invalidation_report"] = inv_report
+        ev_bound = inv_report.get("preserve_frozen_evidence_before")
+        if ev_bound and not plan.get("_ex_dividend_preserve_frozen_evidence_before"):
+            plan["_ex_dividend_preserve_frozen_evidence_before"] = ev_bound
         inv_days = inv_report.get("invalidated_sessions") or ()
         if inv_days:
             acc_hist = plan.setdefault(
@@ -148,16 +327,22 @@ def invalidate_profile_drift_and_register_recompute(
                     acc_hist.add(d_item)
         recompute_map = inv_report.get("recompute_sessions_by_table") or {}
         if recompute_map:
-            dyn_units, _, _ = _apply_dynamic_recompute_units_to_plan(
+            dyn_units, all_dyn_days, _ = _register_invalidation_recompute_to_plan(
                 config,
+                job_id=job_id,
                 plan=plan,
-                recompute_sessions_by_table=recompute_map,
                 cutoff=cutoff,
+                recompute_sessions_by_table=recompute_map,
+                base_modules=base_modules,
+                research_modules=research_modules,
+                pre_inv_r03_bindings=pre_inv_r03_bindings,
+                pre_inv_r03_binding_errors=pre_inv_r03_binding_errors,
             )
-            if dyn_units:
-                data_job_pg.register_dynamic_progress_units(
-                    config, job_id=job_id, units=dyn_units
-                )
+            inv_report = dict(inv_report)
+            inv_report["registered_dynamic_unit_count"] = len(dyn_units)
+            inv_report["dynamic_recompute_sessions"] = [
+                d.isoformat() for d in all_dyn_days
+            ]
     return inv_report
 
 
@@ -507,16 +692,9 @@ def run_ex_dividend_rebase_in_source_stage(
                 on_non_proportional_drift="REPORT",
             )
             ex_div_backfill["profile_capture_refresh"] = refresh_res
-            if refresh_res.get("drifted_entries"):
-                ex_div_backfill["profile_drift_invalidation"] = (
-                    invalidate_profile_drift_and_register_recompute(
-                        config,
-                        plan=plan,
-                        job_id=job_id,
-                        cutoff=cutoff,
-                        drift_result=refresh_res,
-                    )
-                )
+            # N01：若检出非纯比例漂移，不在来源阶段宽 try 内直接触发派生失效与动态登记，
+            # 交由来源独立提交后的 register_ex_dividend_dynamic_recompute_units（及派生前置兜底）统一处理，
+            # 确保任何派生失效异常或 15 日熔断绝不反污已独立提交的 BAOSTOCK_PRICES 来源完成状态。
         final_px_check = _check_baostock_prices_window_complete(
             config, sessions=check_sessions, cutoff=cutoff
         )
@@ -832,13 +1010,8 @@ def register_ex_dividend_dynamic_recompute_units(
     """
     from stock_a.application.data_jobs import (
         DataJobError,
-        _R03_TABLE_BY_MODULE,
-        _apply_dynamic_historical_r03_snapshot_bindings,
-        _apply_dynamic_recompute_units_to_plan,
-        _check_baostock_prices_window_complete,
         _read_completed_r03_historical_snapshot_bindings,
     )
-    from stock_a.storage.postgres import data_jobs as data_job_pg
 
     ex_div_info = plan.get("_ex_dividend_qfq_backfill")
     if not isinstance(ex_div_info, Mapping) or not ex_div_info.get("symbols"):
@@ -880,75 +1053,33 @@ def register_ex_dividend_dynamic_recompute_units(
         "preserve_frozen_evidence_before"
     )
     recompute_by_tbl = ex_inv_report.get("recompute_sessions_by_table")
-    if not (isinstance(recompute_by_tbl, Mapping) and recompute_by_tbl):
-        return
-
-    (
-        dyn_units_to_register,
-        all_dyn_days,
-        extra_days_by_stage_mod,
-    ) = _apply_dynamic_recompute_units_to_plan(
-        plan,
-        recompute_sessions_by_table=recompute_by_tbl,
-        base_modules=base_modules,
-        research_modules=research_modules,
-    )
-    if dyn_units_to_register:
-        data_job_pg.register_dynamic_progress_units(
+    if isinstance(recompute_by_tbl, Mapping) and recompute_by_tbl:
+        _register_invalidation_recompute_to_plan(
             config,
             job_id=job_id,
-            units=dyn_units_to_register,
-        )
-    if all_dyn_days:
-        dyn_px = _check_baostock_prices_window_complete(
-            config,
-            sessions=all_dyn_days,
+            plan=plan,
             cutoff=cutoff_d_ex,
+            recompute_sessions_by_table=recompute_by_tbl,
+            base_modules=base_modules,
+            research_modules=research_modules,
+            pre_inv_r03_bindings=pre_inv_r03_bindings,
+            pre_inv_r03_binding_errors=pre_inv_r03_binding_errors,
         )
-        for ck, smap in dyn_px["endpoint_capture_ids_by_session_coordinate"].items():
-            plan.setdefault(
-                "endpoint_capture_ids_by_session_coordinate",
-                {},
-            ).setdefault(ck, {}).update(smap)
-        plan.setdefault("endpoint_capture_ids_by_session", {}).update(
-            dyn_px["endpoint_capture_ids_by_session"]
-        )
-        # 为动态回溯的历史 CORE_PROFILE/D0 日按官方日历实际可用会话数收窄窗口，
-        # 防止较早动态历史日沿用最新日的大窗口触发 UNKNOWN_CALENDAR。
-        from stock_a.application.data_jobs import _load_official_sessions
 
-        _c_id, _c_rev, _off_sess = _load_official_sessions(cutoff_d_ex)
-        base_prof_win = int(plan.get("profile_history_session_count") or 1)
-        prof_win_map = plan.setdefault("profile_history_session_counts_by_session", {})
-        d0_win_map = plan.setdefault("d0_profile_history_session_counts_by_session", {})
-        for d_obj in all_dyn_days:
-            d_iso = d_obj.isoformat()
-            avail_cal = sum(1 for s in _off_sess if s <= d_obj)
-            if avail_cal > 0:
-                eff_win = min(base_prof_win, avail_cal)
-                if d_iso not in prof_win_map:
-                    prof_win_map[d_iso] = eff_win
-                if d_iso not in d0_win_map:
-                    d0_win_map[d_iso] = eff_win
-    dyn_r03_days = sorted(
-        {
-            date.fromisoformat(d_iso)
-            for (st_c, _m_c, _l_c), d_set in extra_days_by_stage_mod.items()
-            if st_c in _R03_TABLE_BY_MODULE
-            for d_iso in d_set
-        }
-    )
-    if dyn_r03_days:
-        _apply_dynamic_historical_r03_snapshot_bindings(
-            plan,
-            dynamic_r03_days=dyn_r03_days,
-            historical_completed_bindings=pre_inv_r03_bindings,
-            historical_binding_errors=(
-                pre_inv_r03_binding_errors
-                if isinstance(pre_inv_r03_binding_errors, Mapping)
-                else None
-            ),
+    # N01：来源阶段独立提交成功后，在此处理纯比例画像刷新检出的非纯比例漂移失效与动态重算登记。
+    prof_refresh = ex_div_info.get("profile_capture_refresh")
+    if isinstance(prof_refresh, Mapping) and prof_refresh.get("drifted_entries"):
+        drift_inv_report = invalidate_profile_drift_and_register_recompute(
+            config,
+            plan=plan,
+            job_id=job_id,
+            cutoff=cutoff_d_ex,
+            drift_result=prof_refresh,
+            base_modules=base_modules,
+            research_modules=research_modules,
         )
+        if isinstance(ex_div_info, dict) and drift_inv_report is not None:
+            ex_div_info["profile_drift_invalidation"] = drift_inv_report
 
 
 def resolve_r03_upstream_cascade_preserve_bounds(
