@@ -5889,7 +5889,18 @@ def _execute_shared_production_chain_impl(
     if isinstance(plan, dict) and source_capture_id is not None:
         plan["_paired_source_capture_id"] = source_capture_id
 
-    if "BAOSTOCK_PRICES" not in failed_sources:
+    # 仅当本任务实际选择了派生业务（或已有未开始涨停专题单元）时才执行兜底刷新；
+    # 纯来源/SOURCE_ONLY/业务输出M=0 与下方提前返回口径一致，不因存量画像错配动态加入未选业务。
+    _fb_has_derived_scope = plan.get("daily_mode") != "SOURCE_ONLY" and bool(
+        base_modules
+        or research_modules
+        or any(
+            unit.get("stage_code") in _LIMIT_RESEARCH_STAGE_TABLES
+            and unit.get("status") == "NOT_STARTED"
+            for unit in plan.get("stage_units", ())
+        )
+    )
+    if _fb_has_derived_scope and "BAOSTOCK_PRICES" not in failed_sources:
         from stock_a.application.data_jobs_exdiv import (
             invalidate_profile_drift_and_register_recompute as _invalidate_profile_drift,
         )
