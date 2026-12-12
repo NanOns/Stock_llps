@@ -5889,6 +5889,34 @@ def _execute_shared_production_chain_impl(
     if isinstance(plan, dict) and source_capture_id is not None:
         plan["_paired_source_capture_id"] = source_capture_id
 
+    if "BAOSTOCK_PRICES" not in failed_sources:
+        from stock_a.application.data_jobs_exdiv import (
+            invalidate_profile_drift_and_register_recompute as _invalidate_profile_drift,
+        )
+        from stock_a.application.pg_price_profiles import (
+            refresh_rebased_symbol_price_profiles,
+        )
+
+        # N01：必须先于 planned_limit_* / limit_units / module_output_sessions 的提取，
+        # 使兜底刷新检出的实质漂移所登记的动态重算单元（含涨停专题）进入本轮真实执行链。
+        _fb_cutoff = date.fromisoformat(plan["research_cutoff"])
+        _fallback_profile_refresh = refresh_rebased_symbol_price_profiles(
+            config,
+            research_cutoff=_fb_cutoff,
+            profile_contract=load_price_profile_contract(_CONFIG_ROOT).document,
+            on_non_proportional_drift="REPORT",
+        )
+        if _fallback_profile_refresh.get("drifted_entries"):
+            _invalidate_profile_drift(
+                config,
+                plan=plan,
+                job_id=job_id,
+                cutoff=_fb_cutoff,
+                drift_result=_fallback_profile_refresh,
+                base_modules=base_modules,
+                research_modules=research_modules,
+            )
+
     planned_limit_day_days = {
         unit["target_session"]
         for unit in plan.get("stage_units", ())
@@ -7121,33 +7149,8 @@ def _execute_shared_production_chain_impl(
             return int(cap_val) if type(cap_val) is int else None
         return None
 
+    # N01：滞后画像兜底刷新已前移至涨停专题计划集合提取之前（见 planned_limit_day_days 上方）。
     profile_contract = load_price_profile_contract(_CONFIG_ROOT).document
-    if "BAOSTOCK_PRICES" not in failed_sources:
-        from stock_a.application.data_jobs_exdiv import (
-            invalidate_profile_drift_and_register_recompute as _invalidate_profile_drift,
-        )
-        from stock_a.application.pg_price_profiles import (
-            refresh_rebased_symbol_price_profiles,
-        )
-
-        # N01：在 CROSS_SECTION / MARKET_BREADTH / CORE_PROFILE 生产前执行滞后画像兜底刷新，
-        # 若检出非纯比例漂移，同步失效历史派生并将动态重算单元接入当前执行链。
-        _fallback_profile_refresh = refresh_rebased_symbol_price_profiles(
-            config,
-            research_cutoff=cutoff,
-            profile_contract=profile_contract,
-            on_non_proportional_drift="REPORT",
-        )
-        if _fallback_profile_refresh.get("drifted_entries"):
-            _invalidate_profile_drift(
-                config,
-                plan=plan,
-                job_id=job_id,
-                cutoff=cutoff,
-                drift_result=_fallback_profile_refresh,
-                base_modules=base_modules,
-                research_modules=research_modules,
-            )
 
     if "CROSS_SECTION" in base_modules:
         from stock_a.application.source_cross_section import (
