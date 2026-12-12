@@ -371,8 +371,19 @@ def run_ex_dividend_rebase_in_source_stage(
                 if d_item != cutoff:
                     acc_hist.add(d_item)
     if ex_div_backfill.get("symbols"):
-        # 同事务提交成功后清除水位缓存并重核价格窗口覆盖状态
+        # 同事务提交成功后清除水位缓存，原地精准刷新被纯比例换基保留的历史 CORE_PROFILE 滞后个股行，并重核价格窗口覆盖状态
         data_job_pg.clear_watermark_caches()
+        from stock_a.application.pg_price_profiles import (
+            refresh_rebased_symbol_price_profiles,
+        )
+
+        ex_div_backfill["profile_capture_refresh"] = (
+            refresh_rebased_symbol_price_profiles(
+                config,
+                research_cutoff=cutoff,
+                source_symbols=ex_div_backfill.get("symbols"),
+            )
+        )
         final_px_check = _check_baostock_prices_window_complete(
             config, sessions=check_sessions, cutoff=cutoff
         )

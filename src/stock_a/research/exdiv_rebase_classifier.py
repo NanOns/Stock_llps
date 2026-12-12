@@ -339,25 +339,54 @@ def _validate_row_qfq_identity(
     )
 
 
+# BaoStock 前复权因子保留 6 位小数，历史多段累计相乘四舍五入会在同一新除权换基的
+# 既有历史分段之间引入 ~1e-9 ~ 1e-6 的相对截断微差；使用 1e-5 累计相对展宽上界
+# 吸收该因子截断微差，避免把大半年以前的旧除权日误判为本次新断口，同时仍严格拦截
+# 真实历史除权补录/篡改（通常 >= 1e-4）及多段链式缓慢漂移。
+_EXDIV_SEGMENT_FACTOR_ROUNDING_REL_TOL = Fraction(1, 100000)
+
+
 def _detect_segment_breakpoints_cumulative(
     segment_bounds_by_idx: Sequence[tuple[int, Fraction, Fraction]],
     raw_events: Sequence[date],
+    *,
+    rel_tol: Fraction = Fraction(0),
 ) -> set[date]:
-    """按累计交集证明连续等价段共同因子（防 A∩B≠∅, B∩C≠∅ 而 A∩B∩C=∅ 漏检）。"""
+    """按累计交集证明连续等价段共同因子（防 A∩B≠∅, B∩C≠∅ 而 A∩B∩C=∅ 漏检）。
+
+    当提供 rel_tol > 0 时，若相邻段严格交集为空，仅在合并后整组累计区间宽度
+    (union_hi - union_lo) <= rel_tol * union_hi 时视为复权因子 6 位小数截断微差，
+    绝不因链式相邻容差漂移漏检真实历史断口。
+    """
     changed_boundaries: set[date] = set()
     if len(segment_bounds_by_idx) <= 1:
         return changed_boundaries
     prev_idx, acc_lo, acc_hi = segment_bounds_by_idx[0]
+    grp_min_lo, grp_max_hi = acc_lo, acc_hi
     for cur_idx, cur_lo, cur_hi in segment_bounds_by_idx[1:]:
         cand_lo = max(acc_lo, cur_lo)
         cand_hi = min(acc_hi, cur_hi)
-        if cand_lo > cand_hi:
-            for boundary_i in range(prev_idx, cur_idx):
-                if boundary_i < len(raw_events):
-                    changed_boundaries.add(raw_events[boundary_i])
-            acc_lo, acc_hi = cur_lo, cur_hi
-        else:
+        if cand_lo <= cand_hi:
             acc_lo, acc_hi = cand_lo, cand_hi
+            grp_min_lo = min(grp_min_lo, cur_lo)
+            grp_max_hi = max(grp_max_hi, cur_hi)
+        else:
+            union_lo = min(grp_min_lo, cur_lo)
+            union_hi = max(grp_max_hi, cur_hi)
+            within_factor_rounding = (
+                rel_tol > 0
+                and union_hi > 0
+                and (union_hi - union_lo) <= rel_tol * union_hi
+            )
+            if within_factor_rounding:
+                acc_lo, acc_hi = union_lo, union_hi
+                grp_min_lo, grp_max_hi = union_lo, union_hi
+            else:
+                for boundary_i in range(prev_idx, cur_idx):
+                    if boundary_i < len(raw_events):
+                        changed_boundaries.add(raw_events[boundary_i])
+                acc_lo, acc_hi = cur_lo, cur_hi
+                grp_min_lo, grp_max_hi = cur_lo, cur_hi
         prev_idx = cur_idx
     return changed_boundaries
 
@@ -772,7 +801,9 @@ def classify_symbol_qfq_rebase(
         strict_segment_bounds if all_segments_strict else rounding_segment_bounds
     )
     changed_event_boundaries = _detect_segment_breakpoints_cumulative(
-        active_bounds, raw_events
+        active_bounds,
+        raw_events,
+        rel_tol=_EXDIV_SEGMENT_FACTOR_ROUNDING_REL_TOL,
     )
     effective_events = tuple(sorted(changed_event_boundaries | set(detected_sorted)))
     if not effective_events:

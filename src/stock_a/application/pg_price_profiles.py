@@ -25,6 +25,9 @@ from stock_a.research.entry import (
 )
 from stock_a.storage.postgres.price_profiles import (
     PriceProfilePgError,
+    _allowed_profile_enum_values,
+    _resolve_config_root,
+    insert_profile_records_in_transaction,
     list_profile_snapshots,
     persist_profile_records,
     read_source_profile_observability,
@@ -37,6 +40,7 @@ from stock_a.storage.postgres.price_profiles import (
 )
 from stock_a.storage.postgres.source_raw import (
     RawSourcePgError,
+    _transaction as _raw_pg_transaction,
 )
 from stock_a.storage.postgres.baostock_price_facts import (
     BaoStockPriceFactsError,
@@ -1283,6 +1287,211 @@ def run_source_symbol_price_profile(
         column_name = getattr(getattr(cause, "diag", None), "column_name", None)
         detail = f"（数据库列{column_name}）" if column_name else ""
         raise PgPriceProfileError(code, f"{error}{detail}") from error
+
+
+def refresh_rebased_symbol_price_profiles(
+    config: Mapping[str, Any],
+    *,
+    research_cutoff: date,
+    source_symbols: Sequence[str] | None = None,
+    target_sessions: Sequence[date] | None = None,
+    profile_contract: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """对已完整落库历史日上因纯比例除权换基导致 qfq_source_capture_id 滞后的个股画像做原地精准刷新。
+
+    仅刷新 module_session_completeness 中已登记 COMPLETE 的 CORE_PROFILE 日上
+    与 source_raw_daily.qfq_source_capture_id / id 不一致的已存个股行，复用正式
+    Core43/Profile11 算法按新前复权坐标重算并按 (target_session, source_symbol)
+    原子 UPSERT，不触碰无关股票与未完成日期。
+    """
+    if type(research_cutoff) is not date:
+        raise PgPriceProfileError(
+            "PROFILE_CUTOFF_INVALID", "画像精准刷新必须提供合法research_cutoff"
+        )
+    sym_filter = (
+        sorted(
+            {
+                str(s).strip().upper()
+                for s in source_symbols
+                if isinstance(s, str) and str(s).strip()
+            }
+        )
+        if source_symbols is not None
+        else None
+    )
+    if source_symbols is not None and not sym_filter:
+        return {
+            "status": "NO_CHANGE",
+            "refreshed_rows": 0,
+            "refreshed_sessions": [],
+            "refreshed_symbols": [],
+        }
+    day_filter = (
+        sorted({d for d in target_sessions if type(d) is date and d <= research_cutoff})
+        if target_sessions is not None
+        else None
+    )
+    if target_sessions is not None and not day_filter:
+        return {
+            "status": "NO_CHANGE",
+            "refreshed_rows": 0,
+            "refreshed_sessions": [],
+            "refreshed_symbols": [],
+        }
+
+    with _raw_pg_transaction(config, write=False, statement_timeout_ms=45000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        cursor.execute(
+            """SELECT p.target_session, p.source_symbol, p.history_requested_session_count
+               FROM stock.source_symbol_price_profiles p
+               JOIN stock.source_raw_daily r
+                 ON r.session_date = p.target_session
+                AND r.source_symbol = p.source_symbol
+               WHERE p.target_session <= %s
+                 AND p.price_coordinate = 'FORWARD_ADJUSTED'
+                 AND r.qfq_source_capture_id IS NOT NULL
+                 AND r.qfq_price_quality IS NOT NULL
+                 AND (
+                     p.source_capture_id IS DISTINCT FROM r.qfq_source_capture_id
+                     OR p.source_raw_id IS DISTINCT FROM r.id
+                 )
+                 AND EXISTS (
+                     SELECT 1 FROM stock.module_session_completeness m
+                     WHERE m.module_code = 'CORE_PROFILE'
+                       AND m.scope_key = 'DEFAULT'
+                       AND m.target_session = p.target_session
+                       AND m.completeness_status = 'COMPLETE'
+                 )
+                 AND (%s::date[] IS NULL OR p.target_session = ANY(%s::date[]))
+                 AND (%s::text[] IS NULL OR p.source_symbol = ANY(%s::text[]))
+               ORDER BY p.target_session, p.source_symbol""",
+            (research_cutoff, day_filter, day_filter, sym_filter, sym_filter),
+        )
+        mismatched = cursor.fetchall()
+
+    if not mismatched:
+        return {
+            "status": "NO_CHANGE",
+            "refreshed_rows": 0,
+            "refreshed_sessions": [],
+            "refreshed_symbols": [],
+        }
+
+    if profile_contract is None:
+        from stock_a.contracts import load_price_profile_contract
+
+        contract_doc = load_price_profile_contract(
+            _resolve_config_root(config)
+        ).document
+    else:
+        contract_doc = dict(profile_contract)
+    _validate_profile_semantics(contract_doc)
+    allowed_enums = _allowed_profile_enum_values(str(_resolve_config_root(config)))
+
+    from stock_a.storage.postgres.cross_section import read_cross_section_day_bundle
+
+    grouped: dict[tuple[date, int], list[str]] = {}
+    for target_day, sym, hist_cnt in mismatched:
+        grouped.setdefault((target_day, int(hist_cnt)), []).append(str(sym))
+
+    refreshed_rows = 0
+    refreshed_sessions: set[date] = set()
+    refreshed_symbols: set[str] = set()
+    for (target_day, hist_count), syms in sorted(grouped.items()):
+        resolved_target, session_dates, calendar_revision = resolve_pg_history_window(
+            target_day.isoformat(), hist_count
+        )
+        if resolved_target != target_day:
+            raise PgPriceProfileError(
+                "PROFILE_TARGET_NOT_TRADING_SESSION",
+                f"画像精准刷新目标日{target_day.isoformat()}不是已登记官方交易会话",
+            )
+        source_context = read_source_version_context(
+            config,
+            target_session=target_day,
+            source_capture_id=None,
+            research_cutoff=research_cutoff,
+            price_coordinate="FORWARD_ADJUSTED",
+        )
+        target_universe = resolve_date_effective_universe(
+            config,
+            session_date=target_day,
+            directory_capture_id=None,
+            research_eligible_only=False,
+        )
+        effective_universe_capture_id = (
+            target_universe.get("directory_capture_id")
+            if target_universe.get("status") == "AVAILABLE"
+            else None
+        )
+        cross_section_bundle = read_cross_section_day_bundle(
+            config,
+            target_session=target_day,
+            price_capture_id=None,
+            universe_capture_id=effective_universe_capture_id,
+            calendar_revision=calendar_revision,
+        )
+        if cross_section_bundle.get("status") != "AVAILABLE":
+            cross_section_bundle = None
+
+        sessions_tuple = tuple(session_dates)
+        day_records: list[dict[str, Any]] = []
+        for offset in range(0, len(syms), 100):
+            chunk_syms = tuple(syms[offset : offset + 100])
+            page = _read_baostock_profile_page(
+                config,
+                source_symbols=chunk_syms,
+                source_capture_id=None,
+                sessions=sessions_tuple,
+                cutoff=research_cutoff,
+            )
+            page_records, page_failures = _compute_profile_page_records(
+                page,
+                target_session=target_day,
+                session_dates=session_dates,
+                profile_contract=contract_doc,
+                cross_section_bundle=cross_section_bundle,
+                source_capture_id=None,
+                source_context=source_context,
+            )
+            if page_failures > 0 or len(page_records) != len(chunk_syms):
+                raise PgPriceProfileError(
+                    "PROFILE_REBASE_REFRESH_INCOMPLETE",
+                    f"除权换基历史画像刷新({target_day.isoformat()})存在未闭合记录："
+                    f"expected={len(chunk_syms)}, actual={len(page_records)}, failures={page_failures}",
+                )
+            day_records.extend(page_records)
+
+        with _raw_pg_transaction(config, write=True, statement_timeout_ms=60000) as (
+            _conn,
+            cursor,
+            _scope,
+        ):
+            updated_syms = insert_profile_records_in_transaction(
+                cursor,
+                day_records,
+                allowed_enums=allowed_enums,
+            )
+            if len(updated_syms) != len(day_records):
+                raise PgPriceProfileError(
+                    "PROFILE_REBASE_REFRESH_WRITE_MISMATCH",
+                    f"除权换基历史画像写入行数不一致({target_day.isoformat()})："
+                    f"expected={len(day_records)}, updated={len(updated_syms)}",
+                )
+        refreshed_rows += len(updated_syms)
+        refreshed_sessions.add(target_day)
+        refreshed_symbols.update(updated_syms)
+
+    clear_profile_snapshots_cache()
+    return {
+        "status": "REFRESHED",
+        "refreshed_rows": refreshed_rows,
+        "refreshed_sessions": sorted(d.isoformat() for d in refreshed_sessions),
+        "refreshed_symbols": sorted(refreshed_symbols),
+    }
 
 
 def clear_profile_snapshots_cache() -> None:

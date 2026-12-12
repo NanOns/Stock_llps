@@ -5228,8 +5228,9 @@ def persist_baostock_basic_names(
     names: Sequence[Mapping[str, Any]],
     captured_at: datetime,
     allow_replace_same_capture: bool = False,
+    preserve_covering_snapshot: bool = False,
 ) -> dict[str, Any]:
-    """以同次BaoStock基本资料捕获替换当前code_name显示快照。"""
+    """以同次BaoStock基本资料捕获替换当前code_name单一原子显示快照。"""
     if type(source_capture_id) is not int or source_capture_id <= 0:
         raise BaoStockPriceFactsError("CAPTURE_ID_INVALID", "名称捕获数字键无效")
     captured = _aware(captured_at, "基本资料捕获时间")
@@ -5364,6 +5365,38 @@ def persist_baostock_basic_names(
                     "BASIC_NAMES_CAPTURE_CONFLICT",
                     "同一BaoStock基本资料捕获已保存不同code_name内容",
                 )
+        if preserve_covering_snapshot:
+            cursor.execute(
+                """SELECT count(*), count(DISTINCT captured_at)
+                   FROM stock.source_symbol_display_names"""
+            )
+            cur_total, cur_distinct_cap = cursor.fetchone()
+            if (
+                int(cur_total or 0) >= len(expected_items)
+                and int(cur_distinct_cap or 0) == 1
+            ):
+                cursor.execute(
+                    """SELECT source_symbol, display_name
+                       FROM stock.source_symbol_display_names
+                       WHERE source_symbol = ANY(%s::text[])""",
+                    ([item["source_symbol"] for item in expected_items],),
+                )
+                cur_subset = {str(r[0]): str(r[1]) for r in cursor.fetchall()}
+                if len(cur_subset) == len(expected_items) and all(
+                    cur_subset.get(item["source_symbol"]) == item["display_name"]
+                    for item in expected_items
+                ):
+                    refresh_baostock_basic_names_completeness_in_cursor(cursor)
+                    return {
+                        "status": "ALREADY_COMPLETE",
+                        "source_capture_id": source_capture_id,
+                        "stored_name_count": int(cur_total),
+                        "inserted_rows": 0,
+                        "content_reused": True,
+                        "name_revision_status": "COVERING_SNAPSHOT_PRESERVED",
+                        "database_write_attempted": True,
+                        "source_io_attempted": False,
+                    }
         cursor.execute("DELETE FROM stock.source_symbol_display_names")
         insert_sql = """INSERT INTO stock.source_symbol_display_names
             (source_symbol,market,display_name,source_file,parser_contract,

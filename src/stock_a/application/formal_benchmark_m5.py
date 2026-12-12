@@ -3694,6 +3694,27 @@ def produce_formal_benchmarks_and_m5_for_t0(
                                 m5_reasons.append(
                                     "COMPLETE_UNKNOWN_M5_POTENTIAL_CONTROL_UNKNOWN"
                                 )
+                            obs_pit_flag = str(obs[31]) != "H"
+                            obs_industry_snapshot_present = bool(
+                                verified_snapshot_ids_by_pit[obs_pit_flag]["INDUSTRY"]
+                            )
+                            obs_t0_price_confirmed = obs[
+                                21
+                            ] == "OBSERVED" or trade_status_by_symbol_session.get(
+                                (symbol, t0_session)
+                            ) == {"SUSPENDED"}
+                            if (
+                                universe_complete
+                                and obs_industry_snapshot_present
+                                and obs_t0_price_confirmed
+                                and "TARGET_M5_FEATURES_OR_INDUSTRY_UNKNOWN"
+                                in m5_reasons
+                                and "COMPLETE_UNKNOWN_M5_TARGET_FEATURES_UNKNOWN"
+                                not in m5_reasons
+                            ):
+                                m5_reasons.append(
+                                    "COMPLETE_UNKNOWN_M5_TARGET_FEATURES_UNKNOWN"
+                                )
                         m5_outcome_rows.append(
                             (
                                 obs_id,

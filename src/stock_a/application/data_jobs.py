@@ -7902,6 +7902,16 @@ def _execute_shared_production_chain_impl(
             prefetched_profile_histories = None
         gc.collect()
 
+    from stock_a.application.pg_price_profiles import (
+        refresh_rebased_symbol_price_profiles,
+    )
+
+    refresh_rebased_symbol_price_profiles(
+        config,
+        research_cutoff=cutoff,
+        profile_contract=profile_contract,
+    )
+
     def _resolve_unique_complete_profile_snapshot(
         day: date,
         *,

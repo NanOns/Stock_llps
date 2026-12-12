@@ -721,6 +721,7 @@ def _execute_baostock_source_stage(
         source_capture_id=source_capture_id,
         names=basic_names,
         captured_at=captured_at,
+        preserve_covering_snapshot=True,
     )
     source_units = [
         unit
