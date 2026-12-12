@@ -11188,6 +11188,43 @@ def _execute_shared_production_chain_impl(
                     confirmed_invalidation_fingerprint=derived_confirmed_fp,
                 )
                 _absorb_limit_invalidation(res.get("limit_invalidation"))
+                cohort_inv_days = sorted(
+                    {
+                        str(d_iso)
+                        for d_iso in (res.get("invalidated_downstream_sessions") or ())
+                        if isinstance(d_iso, str)
+                        and d_iso
+                        and d_iso <= cutoff.isoformat()
+                    }
+                )
+                if cohort_inv_days:
+                    cohort_downstream_recompute: dict[str, list[str]] = {}
+                    selected_mod_set = set(plan.get("selected_modules") or ()) | set(
+                        research_modules
+                    )
+                    if "FORMAL_BENCHMARK_M5" in selected_mod_set:
+                        cohort_downstream_recompute[
+                            "stock.formal_forward_benchmarks"
+                        ] = cohort_inv_days
+                    if "FORMAL_STRUCTURE_EVENTS" in selected_mod_set:
+                        cohort_downstream_recompute[
+                            "stock.formal_structure_first_events"
+                        ] = cohort_inv_days
+                    if cohort_downstream_recompute:
+                        cohort_dyn_units, _, _ = _apply_dynamic_recompute_units_to_plan(
+                            plan,
+                            recompute_sessions_by_table=cohort_downstream_recompute,
+                            base_modules=base_modules,
+                            research_modules=research_modules,
+                        )
+                        if cohort_dyn_units:
+                            data_job_pg.register_dynamic_progress_units(
+                                config,
+                                job_id=job_id,
+                                units=cohort_dyn_units,
+                            )
+                            for dyn_u in cohort_dyn_units:
+                                resolved_unit_keys.discard(unit_key(dyn_u))
                 persisted_rules = tuple(
                     sorted(set(res.get("persisted_rule_ids") or ()))
                 )

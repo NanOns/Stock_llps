@@ -5367,19 +5367,32 @@ def persist_baostock_basic_names(
                 )
         if preserve_covering_snapshot:
             cursor.execute(
-                """SELECT count(*), count(DISTINCT captured_at)
+                """SELECT count(*),
+                          count(DISTINCT source_authority),
+                          min(source_authority),
+                          count(DISTINCT source_capture_id),
+                          min(source_capture_id)
                    FROM stock.source_symbol_display_names"""
             )
-            cur_total, cur_distinct_cap = cursor.fetchone()
-            if (
+            (
+                cur_total,
+                cur_distinct_auth,
+                cur_auth,
+                cur_distinct_cap_id,
+                cur_min_cap_id,
+            ) = cursor.fetchone()
+            existing_is_valid_covering = (
                 int(cur_total or 0) >= len(expected_items)
-                and int(cur_distinct_cap or 0) == 1
-            ):
+                and int(cur_distinct_auth or 0) == 1
+                and cur_auth == "BAOSTOCK_PUBLIC_API"
+            )
+            if existing_is_valid_covering:
+                expected_syms = [item["source_symbol"] for item in expected_items]
                 cursor.execute(
                     """SELECT source_symbol, display_name
                        FROM stock.source_symbol_display_names
                        WHERE source_symbol = ANY(%s::text[])""",
-                    ([item["source_symbol"] for item in expected_items],),
+                    (expected_syms,),
                 )
                 cur_subset = {str(r[0]): str(r[1]) for r in cursor.fetchall()}
                 if len(cur_subset) == len(expected_items) and all(
@@ -5389,11 +5402,101 @@ def persist_baostock_basic_names(
                     refresh_baostock_basic_names_completeness_in_cursor(cursor)
                     return {
                         "status": "ALREADY_COMPLETE",
-                        "source_capture_id": source_capture_id,
+                        "source_capture_id": (
+                            int(cur_min_cap_id)
+                            if int(cur_distinct_cap_id or 0) == 1
+                            and cur_min_cap_id is not None
+                            else source_capture_id
+                        ),
+                        "requested_source_capture_id": source_capture_id,
                         "stored_name_count": int(cur_total),
                         "inserted_rows": 0,
                         "content_reused": True,
                         "name_revision_status": "COVERING_SNAPSHOT_PRESERVED",
+                        "database_write_attempted": True,
+                        "source_io_attempted": False,
+                    }
+                # 子集存在新增或改名且表内包含子集外的既有合法历史股票名称时，
+                # 仅按 source_symbol 增量 UPSERT 子集，严禁 DELETE 全表丢失无关历史退市股名称。
+                if int(cur_total or 0) > len(cur_subset):
+                    upsert_sql = """INSERT INTO stock.source_symbol_display_names
+                        (source_symbol,market,display_name,source_file,parser_contract,
+                         source_authority,source_time_quality,source_clock_role,source_available_at,
+                         captured_at,identity_status,pit_status,source_capture_id)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                        ON CONFLICT (source_symbol) DO UPDATE SET
+                         market=EXCLUDED.market,
+                         display_name=EXCLUDED.display_name,
+                         source_file=EXCLUDED.source_file,
+                         parser_contract=EXCLUDED.parser_contract,
+                         source_authority=EXCLUDED.source_authority,
+                         source_time_quality=EXCLUDED.source_time_quality,
+                         source_clock_role=EXCLUDED.source_clock_role,
+                         source_available_at=EXCLUDED.source_available_at,
+                         captured_at=EXCLUDED.captured_at,
+                         identity_status=EXCLUDED.identity_status,
+                         pit_status=EXCLUDED.pit_status,
+                         source_capture_id=EXCLUDED.source_capture_id"""
+                    changed_items = [
+                        item
+                        for item in expected_items
+                        if cur_subset.get(item["source_symbol"]) != item["display_name"]
+                    ]
+                    changed_values = [
+                        tuple(
+                            item[name]
+                            for name in (
+                                "source_symbol",
+                                "market",
+                                "display_name",
+                                "source_file",
+                                "parser_contract",
+                                "source_authority",
+                                "source_time_quality",
+                                "source_clock_role",
+                                "source_available_at",
+                                "captured_at",
+                                "identity_status",
+                                "pit_status",
+                                "source_capture_id",
+                            )
+                        )
+                        for item in changed_items
+                    ]
+                    if changed_values:
+                        cursor.executemany(upsert_sql, changed_values)
+                    cursor.execute(
+                        """SELECT source_symbol, display_name
+                           FROM stock.source_symbol_display_names
+                           WHERE source_symbol = ANY(%s::text[])""",
+                        (expected_syms,),
+                    )
+                    verify_subset = {str(r[0]): str(r[1]) for r in cursor.fetchall()}
+                    cursor.execute(
+                        "SELECT count(*) FROM stock.source_symbol_display_names"
+                    )
+                    after_total = int(cursor.fetchone()[0] or 0)
+                    if (
+                        len(verify_subset) != len(expected_items)
+                        or any(
+                            verify_subset.get(item["source_symbol"])
+                            != item["display_name"]
+                            for item in expected_items
+                        )
+                        or after_total < int(cur_total or 0)
+                    ):
+                        raise BaoStockPriceFactsError(
+                            "BASIC_NAMES_READBACK_MISMATCH",
+                            "BaoStock code_name覆盖快照增量更新后读回不一致",
+                        )
+                    refresh_baostock_basic_names_completeness_in_cursor(cursor)
+                    return {
+                        "status": "COMPLETED",
+                        "source_capture_id": source_capture_id,
+                        "stored_name_count": after_total,
+                        "inserted_rows": len(changed_values),
+                        "content_reused": False,
+                        "name_revision_status": "COVERING_SNAPSHOT_INCREMENTALLY_UPDATED",
                         "database_write_attempted": True,
                         "source_io_attempted": False,
                     }

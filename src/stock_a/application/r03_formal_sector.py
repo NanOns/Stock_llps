@@ -311,6 +311,7 @@ def _load_endpoint_observations(
         """
         SELECT source_symbol, bar_status, raw_open, raw_high, raw_low, raw_close,
                raw_amount, raw_amount_quality, amount_quality,
+               raw_volume,
                raw_tradestatus_value, raw_tradestatus_quality,
                qfq_bar_status, qfq_open, qfq_high, qfq_low, qfq_close, qfq_price_quality,
                raw_source_capture_id, qfq_source_capture_id
@@ -369,6 +370,7 @@ def _load_endpoint_observations(
             raw_close = None
             raw_amount = None
             qfq_close = None
+            suspension_trade_conflict = False
         else:
             (
                 bar_status,
@@ -379,6 +381,7 @@ def _load_endpoint_observations(
                 r_amt,
                 r_amt_q,
                 amt_q,
+                r_vol,
                 r_ts,
                 r_ts_q,
                 qfq_bs,
@@ -392,6 +395,7 @@ def _load_endpoint_observations(
             ) = raw[1:]
             raw_ohlc_ok = _is_valid_ohlc(r_open, r_high, r_low, r_close)
             qfq_ohlc_ok = _is_valid_ohlc(q_open, q_high, q_low, q_close)
+            suspension_trade_conflict = False
             if (
                 bar_status == "TARGET_PRESENT"
                 and r_ts_q == "OBSERVED"
@@ -403,6 +407,10 @@ def _load_endpoint_observations(
             elif r_ts_q == "OBSERVED" and str(r_ts) == "0":
                 q_state = "CONFIRMED_SUSPENSION"
                 raw_close = None
+                # 已确认停牌但存在正/负成交额或成交量时视为来源冲突，禁止在集中度中按 0 计入
+                suspension_trade_conflict = (
+                    r_amt is not None and Fraction(str(r_amt)) != 0
+                ) or (r_vol is not None and Fraction(str(r_vol)) != 0)
             else:
                 q_state = "UNKNOWN"
                 raw_close = (
@@ -462,6 +470,7 @@ def _load_endpoint_observations(
             "last_actual_qfq_close": None,
             "quote_age": quote_age,
             "raw_amount": raw_amount,
+            "suspension_trade_conflict": suspension_trade_conflict,
             "ret1": ret1,
             "ret5": ret5,
             "ret20": ret20,

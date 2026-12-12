@@ -1196,12 +1196,15 @@ def persist_formal_cohort_day(
             )
         from stock_a.storage.postgres import completeness_ledger
 
+        invalidated_downstream_sessions: list[str] = []
         if changed_rules or affected_ids or basket_inputs_changed:
+            downstream_days = tuple(sorted({target_session, *descendant_sessions}))
+            invalidated_downstream_sessions = [d.isoformat() for d in downstream_days]
             for module in ("FORMAL_BENCHMARK_M5", "FORMAL_STRUCTURE_EVENTS"):
                 completeness_ledger.invalidate_module_session_completeness_in_cursor(
                     cursor,
                     module_code=module,
-                    target_sessions=(target_session, *descendant_sessions),
+                    target_sessions=downstream_days,
                     invalidated_reason="FORMAL_COHORT_INPUT_RESTATED",
                 )
         rule_array = list(rules)
@@ -1298,6 +1301,7 @@ def persist_formal_cohort_day(
         "inserted_observations": obs_count,
         "status": "PERSISTED",
         "limit_invalidation": limit_invalidation,
+        "invalidated_downstream_sessions": invalidated_downstream_sessions,
     }
 
 

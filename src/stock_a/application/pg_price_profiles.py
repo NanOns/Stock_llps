@@ -1295,6 +1295,7 @@ def refresh_rebased_symbol_price_profiles(
     research_cutoff: date,
     source_symbols: Sequence[str] | None = None,
     target_sessions: Sequence[date] | None = None,
+    before_session_by_symbol: Mapping[str, date] | None = None,
     profile_contract: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """对已完整落库历史日上因纯比例除权换基导致 qfq_source_capture_id 滞后的个股画像做原地精准刷新。
@@ -1372,6 +1373,12 @@ def refresh_rebased_symbol_price_profiles(
         )
         mismatched = cursor.fetchall()
 
+    before_by_sym: dict[str, date] = {}
+    if isinstance(before_session_by_symbol, Mapping):
+        for raw_s, raw_d in before_session_by_symbol.items():
+            if isinstance(raw_s, str) and raw_s.strip() and type(raw_d) is date:
+                before_by_sym[raw_s.strip().upper()] = raw_d
+
     if not mismatched:
         return {
             "status": "NO_CHANGE",
@@ -1379,6 +1386,21 @@ def refresh_rebased_symbol_price_profiles(
             "refreshed_sessions": [],
             "refreshed_symbols": [],
         }
+
+    if before_by_sym:
+        mismatched = [
+            row
+            for row in mismatched
+            if str(row[1]).strip().upper() not in before_by_sym
+            or row[0] < before_by_sym[str(row[1]).strip().upper()]
+        ]
+        if not mismatched:
+            return {
+                "status": "NO_CHANGE",
+                "refreshed_rows": 0,
+                "refreshed_sessions": [],
+                "refreshed_symbols": [],
+            }
 
     if profile_contract is None:
         from stock_a.contracts import load_price_profile_contract
@@ -1465,11 +1487,60 @@ def refresh_rebased_symbol_price_profiles(
                 )
             day_records.extend(page_records)
 
+        # 严格比例不变量护栏：原地刷新仅允许更新因严格纯比例换基缩放的绝对价格型指标与捕获引用；
+        # 若任何无量纲比率/质量/状态发生实质变化，拒绝静默覆写并保留旧下游 COMPLETE，强制走正常失效重算。
+        _invariant_cols = (
+            "suspension_status",
+            "listing_status",
+            "ret1_quality",
+            "ret5_quality",
+            "ret20_quality",
+            "clv_quality",
+            "pos60_quality",
+            "bias20_atr_quality",
+            "ma_slope20_atr_quality",
+            "liquidity_mean20_quality",
+            "ma20_quality",
+            "atr20_quality",
+            "ret1_exact",
+            "ret5_exact",
+            "ret20_exact",
+            "clv_exact",
+            "pos60_exact",
+            "bias20_atr_exact",
+            "ma_slope20_atr_exact",
+        )
         with _raw_pg_transaction(config, write=True, statement_timeout_ms=60000) as (
             _conn,
             cursor,
             _scope,
         ):
+            cursor.execute(
+                f"SELECT source_symbol, {', '.join(_invariant_cols)} "
+                "FROM stock.source_symbol_price_profiles "
+                "WHERE target_session = %s AND source_symbol = ANY(%s::text[])",
+                (target_day, syms),
+            )
+            existing_invariants = {str(r[0]): r[1:] for r in cursor.fetchall()}
+            for rec in day_records:
+                rec_sym = str(rec["source_symbol"])
+                old_vals = existing_invariants.get(rec_sym)
+                if old_vals is None:
+                    raise PgPriceProfileError(
+                        "PROFILE_REBASE_REFRESH_ROW_MISSING",
+                        f"除权换基历史画像刷新({target_day.isoformat()},{rec_sym})目标原行不存在，拒绝静默补写。",
+                    )
+                drifted_cols = [
+                    col_name
+                    for col_name, old_v in zip(_invariant_cols, old_vals)
+                    if old_v != rec.get(col_name)
+                ]
+                if drifted_cols:
+                    raise PgPriceProfileError(
+                        "PROFILE_REBASE_REFRESH_NON_PROPORTIONAL_DRIFT",
+                        f"除权换基历史画像刷新({target_day.isoformat()},{rec_sym})检测到非纯比例实质变化"
+                        f"（变更列={','.join(drifted_cols[:6])}），拒绝静默原地覆写。",
+                    )
             updated_syms = insert_profile_records_in_transaction(
                 cursor,
                 day_records,

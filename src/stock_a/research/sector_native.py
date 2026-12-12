@@ -237,6 +237,34 @@ def compute_wilson_interval(
     }
 
 
+def _resolve_concentration_member_amount(
+    obs: Mapping[str, Any] | None,
+) -> Fraction | None:
+    """解析单成员在成交额集中度聚合中的合法金额（仅用于集中度，不写回 Raw 或其他指标）。
+
+    - 正常交易且具备合法非负 raw_amount：返回该精确金额；
+    - 已确认当日整日停牌（actual_quote_state == 'CONFIRMED_SUSPENSION'）且无相反成交证据
+      （无正/负 raw_amount、无正/负 raw_volume、无 suspension_trade_conflict）：按 0 计入；
+    - 停牌与正/负成交冲突、无证缺 Bar、正常交易缺金额或金额非法：返回 None（UNKNOWN）。
+    """
+    if obs is None:
+        return None
+    q_state = obs.get("actual_quote_state")
+    amt = _to_fraction(obs.get("raw_amount"))
+    vol = _to_fraction(obs.get("raw_volume"))
+    if q_state == "CONFIRMED_SUSPENSION":
+        if obs.get("suspension_trade_conflict") is True:
+            return None
+        if amt is not None and amt != 0:
+            return None
+        if vol is not None and vol != 0:
+            return None
+        return Fraction(0)
+    if amt is None or amt < 0:
+        return None
+    return amt
+
+
 def compute_concentration(
     members: Sequence[MemberSlot],
     raw_amounts_by_entity: Mapping[str, Any],
@@ -415,7 +443,9 @@ def compute_endpoint_board_primitives(
             seed_k, seed_f, seed_u, threshold=Fraction(1, 20)
         )
         raw_amounts = {
-            slot.entity_id: observations[slot.entity_id].get("raw_amount")
+            slot.entity_id: _resolve_concentration_member_amount(
+                observations.get(slot.entity_id)
+            )
             for slot in norm_members
             if slot.entity_id is not None and slot.entity_id in observations
         }
@@ -1691,7 +1721,7 @@ def _build_endpoint_board_loo_state(board: Mapping[str, Any]) -> dict[str, Any]:
 
         valid_amt: Fraction | None = None
         if membership_complete:
-            amt = _to_fraction(obs.get("raw_amount"))
+            amt = _resolve_concentration_member_amount(obs)
             if amt is None or amt < 0:
                 missing_amount_eids.add(eid)
             else:

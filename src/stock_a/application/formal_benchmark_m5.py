@@ -1483,16 +1483,50 @@ def produce_formal_benchmarks_and_m5_for_t0(
                       count(c.id)::bigint,
                       count(*) FILTER (WHERE c.is_selected_support)::bigint,
                       max(c.board_id) FILTER (WHERE c.is_selected_support),
+                      f.reason_code,
+                      COALESCE(
+                          array_agg(DISTINCT c.board_id) FILTER (WHERE c.board_id IS NOT NULL),
+                          ARRAY[]::text[]
+                      ),
                       (f.recorded_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')) AS within_pit_clock
                FROM stock.r03_sector_loo_support_facts f
                LEFT JOIN stock.r03_sector_loo_candidate_facts c ON c.loo_fact_id=f.id
                WHERE f.trade_date=%s AND f.trade_date<=%s AND f.board_kind='CONCEPT'
                GROUP BY f.id, f.target_entity_id, f.board_kind,
                         f.algorithm_support_board_id, f.support_status, f.candidate_count,
-                        f.recorded_at""",
+                        f.reason_code, f.recorded_at""",
             (research_cutoff, t0_session, research_cutoff),
         )
         loo_concept_quality_rows_all = cursor.fetchall()
+        cursor.execute(
+            """SELECT module_code, completeness_status
+               FROM stock.module_session_completeness
+               WHERE target_session=%s
+                 AND scope_key='DEFAULT'
+                 AND module_code IN ('R03_SECTOR_LOO', 'CORE_PROFILE', 'CROSS_SECTION')""",
+            (t0_session,),
+        )
+        t0_upstream_ledger_status = {str(r[0]): str(r[1]) for r in cursor.fetchall()}
+        obs_stock_symbols = sorted(
+            {str(r[4]) for r in obs_rows if r[2] == "STOCK" and r[4]}
+        )
+        t0_profile_present_symbols: set[str] = set()
+        t0_cs_present_symbols: set[str] = set()
+        if obs_stock_symbols:
+            cursor.execute(
+                """SELECT DISTINCT source_symbol
+                   FROM stock.source_symbol_price_profiles
+                   WHERE target_session=%s AND source_symbol=ANY(%s::text[])""",
+                (t0_session, obs_stock_symbols),
+            )
+            t0_profile_present_symbols = {str(r[0]) for r in cursor.fetchall()}
+            cursor.execute(
+                """SELECT DISTINCT source_symbol
+                   FROM stock.source_cross_section_day_facts
+                   WHERE target_session=%s AND source_symbol=ANY(%s::text[])""",
+                (t0_session, obs_stock_symbols),
+            )
+            t0_cs_present_symbols = {str(r[0]) for r in cursor.fetchall()}
         cursor.execute(
             """SELECT e.id,e.episode_key,e.board_kind,e.board_id,
                       b.entity_id,b.weight,b.p_price,
@@ -2026,9 +2060,9 @@ def produce_formal_benchmarks_and_m5_for_t0(
             row[:8] for row in loo_rows_all if (not pit_flag) or bool(row[8])
         ]
         lane_loo_concept_rows = [
-            row[:8]
+            row[:10]
             for row in loo_concept_quality_rows_all
-            if (not pit_flag) or bool(row[8])
+            if (not pit_flag) or bool(row[10])
         ]
         rot_rows_by_board: dict[tuple[str, str], dict[str, list[tuple[Any, ...]]]] = {}
         rot_numeric_id_by_key: dict[str, int] = {}
@@ -2124,6 +2158,42 @@ def produce_formal_benchmarks_and_m5_for_t0(
             if symbol in ind_by_symbol
             and loo_ind_by_entity.get(entity_id) in {None, ind_by_symbol[symbol]}
         }
+        from stock_a.sources.tdx.sector_members import (
+            EXCLUDED_NON_CONCEPT_GN_BOARD_IDS,
+        )
+
+        concept_snapshot_ids = verified_snapshot_ids_by_pit[pit_flag]["CONCEPT"]
+        concept_membership_maps: list[dict[str, set[str]]] = []
+        for snapshot_id in concept_snapshot_ids:
+            symbol_concepts: dict[str, set[str]] = {}
+            for (
+                candidate_snapshot,
+                kind,
+                board_id,
+            ), symbols in members_by_snapshot_board.items():
+                if (
+                    candidate_snapshot == snapshot_id
+                    and kind == "CONCEPT"
+                    and str(board_id) not in EXCLUDED_NON_CONCEPT_GN_BOARD_IDS
+                ):
+                    for symbol in symbols:
+                        symbol_concepts.setdefault(symbol, set()).add(str(board_id))
+            concept_membership_maps.append(symbol_concepts)
+        concept_snapshot_verified = bool(concept_membership_maps) and all(
+            mapping == concept_membership_maps[0]
+            for mapping in concept_membership_maps[1:]
+        )
+        verified_concepts_by_entity: dict[str, set[str]] = (
+            {
+                entity_id: set(concept_membership_maps[0].get(symbol, ()))
+                for symbol, entity_id in entity_by_symbol.items()
+            }
+            if concept_snapshot_verified
+            else {}
+        )
+        r03_loo_ledger_complete = (
+            t0_upstream_ledger_status.get("R03_SECTOR_LOO") == "COMPLETE"
+        )
         con_quality_by_entity: dict[str, tuple[str | None, str | None]] = {}
         for (
             target_entity,
@@ -2134,10 +2204,28 @@ def produce_formal_benchmarks_and_m5_for_t0(
             actual_count,
             selected_count,
             selected_id,
+            loo_reason_code,
+            actual_board_ids,
         ) in lane_loo_concept_rows:
+            target_eid = str(target_entity)
+            actual_board_set = {
+                str(bid) for bid in (actual_board_ids or ()) if bid is not None
+            }
+            expected_board_set = (
+                verified_concepts_by_entity.get(target_eid)
+                if concept_snapshot_verified
+                and target_eid in verified_concepts_by_entity
+                else None
+            )
+            keyset_mismatch = (
+                expected_board_set is not None
+                and actual_board_set != expected_board_set
+            )
             if (
                 expected_count is None
                 or int(expected_count) != int(actual_count or 0)
+                or len(actual_board_set) != int(actual_count or 0)
+                or keyset_mismatch
                 or (
                     status == "SELECTED"
                     and (
@@ -2146,19 +2234,32 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     )
                 )
             ):
-                con_quality_by_entity[str(target_entity)] = (
+                con_quality_by_entity[target_eid] = (
                     None,
                     "T0_LOO_CANDIDATE_SET_INCOMPLETE_OR_CONFLICTED",
                 )
             elif status == "SELECTED" and support_id is not None:
-                con_quality_by_entity[str(target_entity)] = (str(support_id), None)
+                con_quality_by_entity[target_eid] = (str(support_id), None)
             elif status == "NA":
-                con_quality_by_entity[str(target_entity)] = (
+                con_quality_by_entity[target_eid] = (
                     None,
                     "T0_LOO_CONFIRMED_NO_SUPPORT_CONCEPT",
                 )
+            elif (
+                status == "UNKNOWN"
+                and str(loo_reason_code or "") == "LOO_QUALIFICATION_UNKNOWN"
+                and universe_complete
+                and r03_loo_ledger_complete
+                and concept_snapshot_verified
+                and expected_board_set is not None
+                and actual_board_set == expected_board_set
+            ):
+                con_quality_by_entity[target_eid] = (
+                    None,
+                    "COMPLETE_UNKNOWN_T0_LOO_SUPPORT_CONCEPT_UNKNOWN",
+                )
             else:
-                con_quality_by_entity[str(target_entity)] = (
+                con_quality_by_entity[target_eid] = (
                     None,
                     "T0_LOO_SUPPORT_CONCEPT_UNKNOWN",
                 )
@@ -2759,11 +2860,20 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         )
                     else:
                         ref = "UNRESOLVED"
-                        reasons = [
+                        if (
                             quality_reason
-                            or support_reason
-                            or "T0_SUPPORT_CONCEPT_NOT_SELECTED_OR_UNKNOWN"
-                        ]
+                            == "COMPLETE_UNKNOWN_T0_LOO_SUPPORT_CONCEPT_UNKNOWN"
+                        ):
+                            reasons = [
+                                "T0_LOO_SUPPORT_CONCEPT_UNKNOWN",
+                                "COMPLETE_UNKNOWN_T0_LOO_SUPPORT_CONCEPT_UNKNOWN",
+                            ]
+                        else:
+                            reasons = [
+                                quality_reason
+                                or support_reason
+                                or "T0_SUPPORT_CONCEPT_NOT_SELECTED_OR_UNKNOWN"
+                            ]
                     specs.append(("SUPPORT_CONCEPT", ref, list(reasons)))
             elif entity_type in {"INDUSTRY", "CONCEPT"}:
                 frozen_self_ref = existing_frozen_refs.get(
@@ -3697,16 +3807,32 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             obs_pit_flag = str(obs[31]) != "H"
                             obs_industry_snapshot_present = bool(
                                 verified_snapshot_ids_by_pit[obs_pit_flag]["INDUSTRY"]
-                            )
-                            obs_t0_price_confirmed = obs[
-                                21
-                            ] == "OBSERVED" or trade_status_by_symbol_session.get(
+                            ) and bool(verified_industry_by_symbol_by_pit[obs_pit_flag])
+                            obs_is_suspended_t0 = trade_status_by_symbol_session.get(
                                 (symbol, t0_session)
                             ) == {"SUSPENDED"}
+                            obs_t0_price_confirmed = (
+                                obs[21] == "OBSERVED" or obs_is_suspended_t0
+                            )
+                            obs_upstream_features_complete = (
+                                t0_upstream_ledger_status.get("CORE_PROFILE")
+                                == "COMPLETE"
+                                and t0_upstream_ledger_status.get("CROSS_SECTION")
+                                == "COMPLETE"
+                                and obs[30] == "OBSERVED"
+                                and (
+                                    obs_is_suspended_t0
+                                    or (
+                                        symbol in t0_profile_present_symbols
+                                        and symbol in t0_cs_present_symbols
+                                    )
+                                )
+                            )
                             if (
                                 universe_complete
                                 and obs_industry_snapshot_present
                                 and obs_t0_price_confirmed
+                                and obs_upstream_features_complete
                                 and "TARGET_M5_FEATURES_OR_INDUSTRY_UNKNOWN"
                                 in m5_reasons
                                 and "COMPLETE_UNKNOWN_M5_TARGET_FEATURES_UNKNOWN"

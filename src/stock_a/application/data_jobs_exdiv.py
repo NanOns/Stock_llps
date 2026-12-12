@@ -173,6 +173,7 @@ def run_ex_dividend_rebase_in_source_stage(
     hist_raw_changed_syms = _collect_historical_raw_changed_symbols(
         batch_results, target_day=target_day
     )
+    pure_events_for_refresh: dict[str, date] = {}
 
     def _on_rebased_in_tx(
         cursor: Any, rebase_tx_summary: Mapping[str, Any]
@@ -226,6 +227,13 @@ def run_ex_dividend_rebase_in_source_stage(
                 if evs:
                     merged_evs = set(convergent_pure_events.get(sym_u, ())) | evs
                     convergent_pure_events[sym_u] = tuple(sorted(merged_evs))
+        for sym_u, evs in convergent_pure_events.items():
+            if evs:
+                prev_min = pure_events_for_refresh.get(sym_u)
+                cur_min = min(evs)
+                pure_events_for_refresh[sym_u] = (
+                    cur_min if prev_min is None else min(prev_min, cur_min)
+                )
 
         all_convergent_pure = bool(convergent_pure_events) and not true_non_prop_syms
         convergent_ev_days = [d for evs in convergent_pure_events.values() for d in evs]
@@ -371,19 +379,22 @@ def run_ex_dividend_rebase_in_source_stage(
                 if d_item != cutoff:
                     acc_hist.add(d_item)
     if ex_div_backfill.get("symbols"):
-        # 同事务提交成功后清除水位缓存，原地精准刷新被纯比例换基保留的历史 CORE_PROFILE 滞后个股行，并重核价格窗口覆盖状态
+        # 同事务提交成功后清除水位缓存；仅对本轮已证严格纯比例换基股且严格早于最早事件日的
+        # 历史 COMPLETE CORE_PROFILE 滞后行做原地精准刷新（非比例/事件日及之后走正常失效重算）。
         data_job_pg.clear_watermark_caches()
-        from stock_a.application.pg_price_profiles import (
-            refresh_rebased_symbol_price_profiles,
-        )
-
-        ex_div_backfill["profile_capture_refresh"] = (
-            refresh_rebased_symbol_price_profiles(
-                config,
-                research_cutoff=cutoff,
-                source_symbols=ex_div_backfill.get("symbols"),
+        if pure_events_for_refresh:
+            from stock_a.application.pg_price_profiles import (
+                refresh_rebased_symbol_price_profiles,
             )
-        )
+
+            ex_div_backfill["profile_capture_refresh"] = (
+                refresh_rebased_symbol_price_profiles(
+                    config,
+                    research_cutoff=cutoff,
+                    source_symbols=sorted(pure_events_for_refresh),
+                    before_session_by_symbol=pure_events_for_refresh,
+                )
+            )
         final_px_check = _check_baostock_prices_window_complete(
             config, sessions=check_sessions, cutoff=cutoff
         )
