@@ -3805,9 +3805,36 @@ def produce_formal_benchmarks_and_m5_for_t0(
                                     "COMPLETE_UNKNOWN_M5_POTENTIAL_CONTROL_UNKNOWN"
                                 )
                             obs_pit_flag = str(obs[31]) != "H"
-                            obs_industry_snapshot_present = bool(
+                            obs_ind_snaps = set(
                                 verified_snapshot_ids_by_pit[obs_pit_flag]["INDUSTRY"]
-                            ) and bool(verified_industry_by_symbol_by_pit[obs_pit_flag])
+                            )
+                            obs_ind_snapshot_clean = bool(obs_ind_snaps) and not any(
+                                cnt > 0
+                                for (
+                                    sid,
+                                    bkind,
+                                    _bid,
+                                ), cnt in unmapped_boards_by_snapshot.items()
+                                if bkind == "INDUSTRY" and sid in obs_ind_snaps
+                            )
+                            obs_ind_map = verified_industry_by_symbol_by_pit[
+                                obs_pit_flag
+                            ]
+                            obs_loo_ind_map = lane_inputs_by_pit[obs_pit_flag][
+                                "loo_industry_by_entity"
+                            ]
+                            obs_tdx_ind = obs_ind_map.get(symbol)
+                            obs_loo_ind = obs_loo_ind_map.get(entity_id)
+                            obs_industry_no_conflict = (
+                                obs_tdx_ind is None
+                                or obs_loo_ind in {None, obs_tdx_ind}
+                            )
+                            obs_industry_snapshot_present = (
+                                obs_ind_snapshot_clean
+                                and bool(obs_ind_map)
+                                and obs_industry_no_conflict
+                                and symbol not in identity_conflicts
+                            )
                             obs_is_suspended_t0 = trade_status_by_symbol_session.get(
                                 (symbol, t0_session)
                             ) == {"SUSPENDED"}

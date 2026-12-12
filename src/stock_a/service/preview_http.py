@@ -12136,26 +12136,26 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "core.volume_ratio20",
                     )
                 }
+                from stock_a.application.source_symbol_display_names import (
+                    read_current_source_symbol_display_names,
+                )
                 from stock_a.sources.baostock.identity import eligible_research_board
                 from stock_a.storage.postgres.baostock_price_facts import (
-                    read_baostock_basic_names_for_capture,
                     read_baostock_price_detail,
                 )
 
                 display_name = None
                 try:
-                    names_payload = read_baostock_basic_names_for_capture(
+                    names_payload = read_current_source_symbol_display_names(
                         self.preview_server.state.config,
-                        source_capture_id=source_capture_id,
+                        source_symbols=(symbol,),
                     )
                     if isinstance(names_payload, Mapping):
                         names_dict = names_payload.get("names") or {}
                         if isinstance(names_dict, Mapping):
                             entry = names_dict.get(symbol)
-                            if isinstance(entry, Mapping):
-                                display_name = entry.get("display_name")
-                            elif isinstance(entry, str):
-                                display_name = entry
+                            if isinstance(entry, str) and entry.strip():
+                                display_name = entry.strip()
                 except Exception:
                     display_name = None
                 try:

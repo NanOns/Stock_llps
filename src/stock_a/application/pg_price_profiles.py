@@ -1289,6 +1289,31 @@ def run_source_symbol_price_profile(
         raise PgPriceProfileError(code, f"{error}{detail}") from error
 
 
+def _exact_rational_equal(
+    old_num: Any,
+    old_den: Any,
+    new_num: Any,
+    new_den: Any,
+) -> bool:
+    """精确比较两个有理数分数是否数学相等（禁止字符串、浮点近似或任意容差）。"""
+    old_empty = old_num is None and old_den is None
+    new_empty = new_num is None and new_den is None
+    if old_empty and new_empty:
+        return True
+    if old_num is None or old_den is None or new_num is None or new_den is None:
+        return False
+    try:
+        old_n = Fraction(old_num)
+        old_d = Fraction(old_den)
+        new_n = Fraction(new_num)
+        new_d = Fraction(new_den)
+    except (TypeError, ValueError):
+        return False
+    if old_d <= 0 or new_d <= 0:
+        return False
+    return (old_n / old_d) == (new_n / new_d)
+
+
 def refresh_rebased_symbol_price_profiles(
     config: Mapping[str, Any],
     *,
@@ -1297,6 +1322,7 @@ def refresh_rebased_symbol_price_profiles(
     target_sessions: Sequence[date] | None = None,
     before_session_by_symbol: Mapping[str, date] | None = None,
     profile_contract: Mapping[str, Any] | None = None,
+    on_non_proportional_drift: str = "RAISE",
 ) -> dict[str, Any]:
     """对已完整落库历史日上因纯比例除权换基导致 qfq_source_capture_id 滞后的个股画像做原地精准刷新。
 
@@ -1305,6 +1331,11 @@ def refresh_rebased_symbol_price_profiles(
     Core43/Profile11 算法按新前复权坐标重算并按 (target_session, source_symbol)
     原子 UPSERT，不触碰无关股票与未完成日期。
     """
+    if on_non_proportional_drift not in {"RAISE", "REPORT"}:
+        raise PgPriceProfileError(
+            "PROFILE_REBASE_DRIFT_POLICY_INVALID",
+            f"不支持的画像换基漂移处置策略：{on_non_proportional_drift}",
+        )
     if type(research_cutoff) is not date:
         raise PgPriceProfileError(
             "PROFILE_CUTOFF_INVALID", "画像精准刷新必须提供合法research_cutoff"
@@ -1422,6 +1453,64 @@ def refresh_rebased_symbol_price_profiles(
     refreshed_rows = 0
     refreshed_sessions: set[date] = set()
     refreshed_symbols: set[str] = set()
+    drifted_entries: list[dict[str, Any]] = []
+    # 严格比例不变量护栏：
+    # 1) 12 个无量纲价格比率 + 原始未复权量额指标：纯比例 k > 0 下质量与精确有理数值严格不变；
+    # 2) 身份/停牌/窗口状态、6 个绝对价格型指标质量、布尔 price_damage 及 11 维 profile_* 标签严格不变。
+    _exact_rational_fields = (
+        "ret1",
+        "ret5",
+        "ret20",
+        "clv",
+        "pos60",
+        "bias20_atr",
+        "ma_slope20_atr",
+        "liquidity_mean20",
+        "amount_ratio5",
+        "amount_ratio20",
+        "volume_ratio5",
+        "volume_ratio20",
+    )
+    _scalar_invariant_cols = (
+        "listing_status",
+        "suspension_status",
+        "target_bar_status",
+        "target_price_quality",
+        "price_window_usable",
+        "price_window_status",
+        "history_actual_price_bar_count",
+        "ma20_window_valid_bar_count",
+        "atr20_window_valid_bar_count",
+        "amount_unit_status",
+        "volume_unit_status",
+        "ma5_quality",
+        "ma10_quality",
+        "ma20_quality",
+        "ma60_quality",
+        "atr20_quality",
+        "prior_high20_quality",
+        "price_damage",
+        "price_damage_quality",
+        *(f"{f}_quality" for f in _exact_rational_fields),
+    )
+    _array_invariant_cols = (
+        "profile_field_ids",
+        "profile_statuses",
+        "profile_qualities",
+        "profile_values",
+    )
+    _rational_pair_cols = tuple(
+        col
+        for f in _exact_rational_fields
+        for col in (f"{f}_exact_numerator", f"{f}_exact_denominator")
+    )
+    _select_cols = (
+        *_scalar_invariant_cols,
+        *_array_invariant_cols,
+        *_rational_pair_cols,
+    )
+    _col_idx = {name: i for i, name in enumerate(_select_cols)}
+
     for (target_day, hist_count), syms in sorted(grouped.items()):
         resolved_target, session_dates, calendar_revision = resolve_pg_history_window(
             target_day.isoformat(), hist_count
@@ -1487,41 +1576,19 @@ def refresh_rebased_symbol_price_profiles(
                 )
             day_records.extend(page_records)
 
-        # 严格比例不变量护栏：原地刷新仅允许更新因严格纯比例换基缩放的绝对价格型指标与捕获引用；
-        # 若任何无量纲比率/质量/状态发生实质变化，拒绝静默覆写并保留旧下游 COMPLETE，强制走正常失效重算。
-        _invariant_cols = (
-            "suspension_status",
-            "listing_status",
-            "ret1_quality",
-            "ret5_quality",
-            "ret20_quality",
-            "clv_quality",
-            "pos60_quality",
-            "bias20_atr_quality",
-            "ma_slope20_atr_quality",
-            "liquidity_mean20_quality",
-            "ma20_quality",
-            "atr20_quality",
-            "ret1_exact",
-            "ret5_exact",
-            "ret20_exact",
-            "clv_exact",
-            "pos60_exact",
-            "bias20_atr_exact",
-            "ma_slope20_atr_exact",
-        )
         with _raw_pg_transaction(config, write=True, statement_timeout_ms=60000) as (
             _conn,
             cursor,
             _scope,
         ):
             cursor.execute(
-                f"SELECT source_symbol, {', '.join(_invariant_cols)} "
+                f"SELECT source_symbol, {', '.join(_select_cols)} "
                 "FROM stock.source_symbol_price_profiles "
                 "WHERE target_session = %s AND source_symbol = ANY(%s::text[])",
                 (target_day, syms),
             )
             existing_invariants = {str(r[0]): r[1:] for r in cursor.fetchall()}
+            clean_records: list[dict[str, Any]] = []
             for rec in day_records:
                 rec_sym = str(rec["source_symbol"])
                 old_vals = existing_invariants.get(rec_sym)
@@ -1530,38 +1597,72 @@ def refresh_rebased_symbol_price_profiles(
                         "PROFILE_REBASE_REFRESH_ROW_MISSING",
                         f"除权换基历史画像刷新({target_day.isoformat()},{rec_sym})目标原行不存在，拒绝静默补写。",
                     )
-                drifted_cols = [
-                    col_name
-                    for col_name, old_v in zip(_invariant_cols, old_vals)
-                    if old_v != rec.get(col_name)
-                ]
+                drifted_cols: list[str] = []
+                for col_name in _scalar_invariant_cols:
+                    if old_vals[_col_idx[col_name]] != rec.get(col_name):
+                        drifted_cols.append(col_name)
+                for col_name in _array_invariant_cols:
+                    old_arr = old_vals[_col_idx[col_name]]
+                    new_arr = rec.get(col_name)
+                    if tuple(old_arr or ()) != tuple(new_arr or ()):
+                        drifted_cols.append(col_name)
+                for field_name in _exact_rational_fields:
+                    old_num = old_vals[_col_idx[f"{field_name}_exact_numerator"]]
+                    old_den = old_vals[_col_idx[f"{field_name}_exact_denominator"]]
+                    new_num = rec.get(f"{field_name}_exact_numerator")
+                    new_den = rec.get(f"{field_name}_exact_denominator")
+                    if not _exact_rational_equal(old_num, old_den, new_num, new_den):
+                        drifted_cols.append(f"{field_name}_exact")
                 if drifted_cols:
-                    raise PgPriceProfileError(
-                        "PROFILE_REBASE_REFRESH_NON_PROPORTIONAL_DRIFT",
-                        f"除权换基历史画像刷新({target_day.isoformat()},{rec_sym})检测到非纯比例实质变化"
-                        f"（变更列={','.join(drifted_cols[:6])}），拒绝静默原地覆写。",
+                    if on_non_proportional_drift == "RAISE":
+                        raise PgPriceProfileError(
+                            "PROFILE_REBASE_REFRESH_NON_PROPORTIONAL_DRIFT",
+                            f"除权换基历史画像刷新({target_day.isoformat()},{rec_sym})检测到非纯比例实质变化"
+                            f"（变更列={','.join(drifted_cols[:6])}），拒绝静默原地覆写。",
+                        )
+                    drifted_entries.append(
+                        {
+                            "target_session": target_day.isoformat(),
+                            "source_symbol": rec_sym,
+                            "drifted_cols": drifted_cols,
+                        }
                     )
-            updated_syms = insert_profile_records_in_transaction(
-                cursor,
-                day_records,
-                allowed_enums=allowed_enums,
-            )
-            if len(updated_syms) != len(day_records):
-                raise PgPriceProfileError(
-                    "PROFILE_REBASE_REFRESH_WRITE_MISMATCH",
-                    f"除权换基历史画像写入行数不一致({target_day.isoformat()})："
-                    f"expected={len(day_records)}, updated={len(updated_syms)}",
+                    continue
+                clean_records.append(rec)
+            if clean_records:
+                updated_syms = insert_profile_records_in_transaction(
+                    cursor,
+                    clean_records,
+                    allowed_enums=allowed_enums,
                 )
-        refreshed_rows += len(updated_syms)
-        refreshed_sessions.add(target_day)
-        refreshed_symbols.update(updated_syms)
+                if len(updated_syms) != len(clean_records):
+                    raise PgPriceProfileError(
+                        "PROFILE_REBASE_REFRESH_WRITE_MISMATCH",
+                        f"除权换基历史画像写入行数不一致({target_day.isoformat()})："
+                        f"expected={len(clean_records)}, updated={len(updated_syms)}",
+                    )
+                refreshed_rows += len(updated_syms)
+                refreshed_sessions.add(target_day)
+                refreshed_symbols.update(updated_syms)
 
-    clear_profile_snapshots_cache()
+    if refreshed_rows > 0:
+        clear_profile_snapshots_cache()
+    drifted_sessions = sorted({e["target_session"] for e in drifted_entries})
+    drifted_symbols = sorted({e["source_symbol"] for e in drifted_entries})
+    if drifted_entries:
+        status = "PARTIAL_DRIFT_DETECTED" if refreshed_rows > 0 else "DRIFT_DETECTED"
+    elif refreshed_rows > 0:
+        status = "REFRESHED"
+    else:
+        status = "NO_CHANGE"
     return {
-        "status": "REFRESHED",
+        "status": status,
         "refreshed_rows": refreshed_rows,
         "refreshed_sessions": sorted(d.isoformat() for d in refreshed_sessions),
         "refreshed_symbols": sorted(refreshed_symbols),
+        "drifted_entries": drifted_entries,
+        "drifted_sessions": drifted_sessions,
+        "drifted_symbols": drifted_symbols,
     }
 
 

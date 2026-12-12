@@ -49,6 +49,118 @@ def _collect_historical_raw_changed_symbols(
     return tuple(sorted(changed_syms))
 
 
+def invalidate_profile_drift_and_register_recompute(
+    config: Mapping[str, Any],
+    *,
+    plan: dict[str, Any] | Mapping[str, Any],
+    job_id: UUID,
+    cutoff: date,
+    drift_result: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """画像精准刷新检出非纯比例实质变化时，按现役非比例失效机制触发标准失效与动态重算登记。"""
+    drifted_sessions_raw = drift_result.get("drifted_sessions") or ()
+    drifted_symbols_raw = drift_result.get("drifted_symbols") or ()
+    drifted_sessions = sorted(
+        {
+            d if type(d) is date else date.fromisoformat(str(d))
+            for d in drifted_sessions_raw
+            if d
+        }
+    )
+    drifted_symbols = sorted(
+        {str(s).strip().upper() for s in drifted_symbols_raw if str(s).strip()}
+    )
+    if not drifted_sessions or not drifted_symbols:
+        return None
+
+    from stock_a.application.data_jobs import DataJobError
+    from stock_a.application.data_jobs_planning import (
+        _apply_dynamic_recompute_units_to_plan,
+    )
+    from stock_a.storage.postgres import data_jobs as data_job_pg
+    from stock_a.storage.postgres import source_raw as _sr_drift
+    from stock_a.storage.postgres.data_jobs_invalidation import (
+        LargeInvalidationConfirmationRequiredError,
+    )
+
+    guard_days = (
+        15
+        if (isinstance(plan, Mapping) and plan.get("mode") == "MANUAL_DAILY")
+        else None
+    )
+    confirmed_fp = (
+        plan.get("_large_invalidation_fingerprint")
+        if isinstance(plan, Mapping)
+        and isinstance(plan.get("_large_invalidation_fingerprint"), str)
+        else None
+    )
+    prior_hist = (
+        set(plan.get("_cumulative_invalidation_deleted_hist_sessions") or ())
+        if isinstance(plan, Mapping)
+        else set()
+    )
+    with _sr_drift._transaction(config, write=True, statement_timeout_ms=60000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        try:
+            inv_report = data_job_pg.invalidate_derived_for_raw_price_changes_in_cursor(
+                cursor,
+                changed_sessions=drifted_sessions,
+                raw_changed_sessions=(),
+                changed_symbols=drifted_symbols,
+                cutoff=cutoff,
+                current_job_id=job_id,
+                preserve_frozen_t0_before=None,
+                preserve_frozen_evidence_before=min(drifted_sessions),
+                pure_proportional_ex_div_events_by_symbol=None,
+                non_proportional_symbols=drifted_symbols,
+                true_non_proportional_symbols=drifted_symbols,
+                non_proportional_changed_sessions=drifted_sessions,
+                max_unconfirmed_invalidation_days=guard_days,
+                confirmed_invalidation_fingerprint=confirmed_fp,
+                prior_deleted_sessions=prior_hist or None,
+            )
+        except LargeInvalidationConfirmationRequiredError as guard_err:
+            raise DataJobError(
+                "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
+                str(guard_err),
+                status=409,
+            ) from guard_err
+    data_job_pg.clear_watermark_caches()
+    if isinstance(plan, dict):
+        inv_days = inv_report.get("invalidated_sessions") or ()
+        if inv_days:
+            acc_hist = plan.setdefault(
+                "_cumulative_invalidation_deleted_hist_sessions", set()
+            )
+            for s_item in inv_days:
+                try:
+                    d_item = (
+                        s_item
+                        if type(s_item) is date
+                        else date.fromisoformat(str(s_item))
+                    )
+                except ValueError:
+                    continue
+                if d_item != cutoff:
+                    acc_hist.add(d_item)
+        recompute_map = inv_report.get("recompute_sessions_by_table") or {}
+        if recompute_map:
+            dyn_units, _, _ = _apply_dynamic_recompute_units_to_plan(
+                config,
+                plan=plan,
+                recompute_sessions_by_table=recompute_map,
+                cutoff=cutoff,
+            )
+            if dyn_units:
+                data_job_pg.register_dynamic_progress_units(
+                    config, job_id=job_id, units=dyn_units
+                )
+    return inv_report
+
+
 def run_ex_dividend_rebase_in_source_stage(
     *,
     config: Mapping[str, Any],
@@ -387,14 +499,24 @@ def run_ex_dividend_rebase_in_source_stage(
                 refresh_rebased_symbol_price_profiles,
             )
 
-            ex_div_backfill["profile_capture_refresh"] = (
-                refresh_rebased_symbol_price_profiles(
-                    config,
-                    research_cutoff=cutoff,
-                    source_symbols=sorted(pure_events_for_refresh),
-                    before_session_by_symbol=pure_events_for_refresh,
-                )
+            refresh_res = refresh_rebased_symbol_price_profiles(
+                config,
+                research_cutoff=cutoff,
+                source_symbols=sorted(pure_events_for_refresh),
+                before_session_by_symbol=pure_events_for_refresh,
+                on_non_proportional_drift="REPORT",
             )
+            ex_div_backfill["profile_capture_refresh"] = refresh_res
+            if refresh_res.get("drifted_entries"):
+                ex_div_backfill["profile_drift_invalidation"] = (
+                    invalidate_profile_drift_and_register_recompute(
+                        config,
+                        plan=plan,
+                        job_id=job_id,
+                        cutoff=cutoff,
+                        drift_result=refresh_res,
+                    )
+                )
         final_px_check = _check_baostock_prices_window_complete(
             config, sessions=check_sessions, cutoff=cutoff
         )

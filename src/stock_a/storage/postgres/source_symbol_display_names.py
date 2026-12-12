@@ -167,7 +167,7 @@ def read_source_symbol_display_names(
             "SELECT count(*), min(captured_at), max(captured_at), "
             "min(parser_contract), min(source_authority), min(source_time_quality), "
             "min(source_clock_role), min(identity_status), min(pit_status), "
-            "count(DISTINCT captured_at) "
+            "count(DISTINCT captured_at), count(DISTINCT source_authority) "
             f"FROM {_TABLE}"
         )
         (
@@ -181,8 +181,12 @@ def read_source_symbol_display_names(
             identity_status,
             pit_status,
             capture_count,
+            authority_count,
         ) = cursor.fetchone()
-        if row_count and capture_count != 1:
+        if row_count and (
+            authority_count != 1
+            or (source_authority != "BAOSTOCK_PUBLIC_API" and capture_count != 1)
+        ):
             raise SourceSymbolDisplayNameError(
                 "DISPLAY_NAME_SNAPSHOT_AMBIGUOUS", "当前标签表不是单一原子观察快照"
             )

@@ -3958,7 +3958,9 @@ def _prepare_reset_resume_inputs_from_persisted_capture(
         board_counts[board_identity[1]] = board_counts.get(board_identity[1], 0) + 1
 
     names_snapshot = baostock_price_facts.read_baostock_basic_names_for_capture(
-        dict(config), source_capture_id=source_capture_id
+        dict(config),
+        source_capture_id=source_capture_id,
+        expected_symbols=universe,
     )
     names = tuple(names_snapshot.get("names", ()))
     named_symbols = tuple(
@@ -3970,7 +3972,6 @@ def _prepare_reset_resume_inputs_from_persisted_capture(
     )
     if (
         names_snapshot.get("status") != "AVAILABLE"
-        or names_snapshot.get("source_capture_id") != source_capture_id
         or named_symbols != universe
         or len(names) != len(universe)
     ):
@@ -7695,6 +7696,27 @@ def _execute_shared_production_chain_impl(
                 )
 
     profile_contract = load_price_profile_contract(_CONFIG_ROOT).document
+    from stock_a.application.data_jobs_exdiv import (
+        invalidate_profile_drift_and_register_recompute as _invalidate_profile_drift,
+    )
+    from stock_a.application.pg_price_profiles import (
+        refresh_rebased_symbol_price_profiles,
+    )
+
+    _fallback_profile_refresh = refresh_rebased_symbol_price_profiles(
+        config,
+        research_cutoff=cutoff,
+        profile_contract=profile_contract,
+        on_non_proportional_drift="REPORT",
+    )
+    if _fallback_profile_refresh.get("drifted_entries"):
+        _invalidate_profile_drift(
+            config,
+            plan=plan,
+            job_id=job_id,
+            cutoff=cutoff,
+            drift_result=_fallback_profile_refresh,
+        )
     profile_revision_by_session: dict[str, str] = {}
     profile_blocked = set(plan.get("profile_insufficient_history_sessions", ()))
     profile_days = set(plan.get("profile_output_sessions", ())) - profile_blocked
@@ -7901,16 +7923,6 @@ def _execute_shared_production_chain_impl(
             prefetched_profile_histories.clear()
             prefetched_profile_histories = None
         gc.collect()
-
-    from stock_a.application.pg_price_profiles import (
-        refresh_rebased_symbol_price_profiles,
-    )
-
-    refresh_rebased_symbol_price_profiles(
-        config,
-        research_cutoff=cutoff,
-        profile_contract=profile_contract,
-    )
 
     def _resolve_unique_complete_profile_snapshot(
         day: date,
