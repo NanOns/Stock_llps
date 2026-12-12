@@ -121,7 +121,7 @@ def _apply_dynamic_recompute_units_to_plan(
     # N06：SOURCE_ONLY 或纯来源初始化模式允许在来源事务内完成必要物理删除与旧进度失效，
     # 但绝不擅自扩大为全套研究计划，留待后续正常 FILL/日更按当前键核验补齐。
     if plan.get("daily_mode") == "SOURCE_ONLY" or (
-        plan.get("mode") == "SOURCE_INIT"
+        plan.get("mode") in ("INITIALIZE", "SOURCE_INIT")
         and not base_modules
         and not research_modules
         and not plan.get("base_modules")
