@@ -213,6 +213,20 @@ def persist_limit_up_streaks_for_session(
         )
 
         if existing == expected and pl_universe_complete:
+            from stock_a.storage.postgres import completeness_ledger
+
+            completeness_ledger.complete_module_write_in_cursor(
+                cursor,
+                module_code="LIMIT_UP_LADDER",
+                target_session=target_session,
+                row_count=len(records),
+                expected_row_count=(
+                    len(expected_dir_symbols) if expected_dir_symbols else None
+                ),
+                completeness_status="COMPLETE",
+                calendar_revision=calendar_revision,
+                invalidated_reason=None,
+            )
             return {
                 "status": "NO_CHANGE",
                 "universe_complete": True,
