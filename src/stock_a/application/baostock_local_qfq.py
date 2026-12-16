@@ -276,14 +276,23 @@ def resolve_factor_series_for_symbols(
 
     cal_sessions: tuple[date, ...] = ()
     if need_daily_from is not None:
+        # S12：按日除权扫描必须基于完整权威官方日历，杜绝调用方传入非连续输出窗口导致中间交易日漏扫；
+        # 仅当权威日历未覆盖该测试日期区间时才回退调用方提供的 official_sessions。
+        auth_sessions = _load_sessions_through(effective_obs)
         if (
+            auth_sessions
+            and min(auth_sessions) <= need_daily_from
+            and max(auth_sessions) >= effective_obs
+        ):
+            cal_sessions = tuple(sorted(set(auth_sessions)))
+        elif (
             official_sessions
             and min(official_sessions) <= need_daily_from
             and max(official_sessions) >= effective_obs
         ):
             cal_sessions = tuple(sorted(set(official_sessions)))
         else:
-            cal_sessions = _load_sessions_through(effective_obs)
+            cal_sessions = tuple(sorted(set(auth_sessions)))
         scan_days = tuple(
             d for d in cal_sessions if need_daily_from < d <= effective_obs
         )
@@ -1457,6 +1466,7 @@ def detect_factor_driven_rebase_candidates_in_cursor(
             "uncovered_range_rows": 0,
             "anchor_error_rows": 0,
             "missing_qfq_rows": 0,
+            "recoverable_missing_qfq_rows": 0,
             "diff_dates": [],
         }
         for sym in syms
@@ -1496,9 +1506,6 @@ def detect_factor_driven_rebase_candidates_in_cursor(
         if not has_observed_raw_price:
             # 合法停牌/无观测价行按旧合同不要求虚构价格
             continue
-        if qfq_bar_status != "TARGET_PRESENT":
-            st["missing_qfq_rows"] += 1
-            continue
         if sdate < series.query_start_date or sdate > series.observed_through_session:
             st["uncovered_range_rows"] += 1
             continue
@@ -1506,6 +1513,12 @@ def detect_factor_driven_rebase_candidates_in_cursor(
             factor = resolve_applicable_fore_adjust_factor(series, sdate)
         except BaoAdjustFactorError:
             st["anchor_error_rows"] += 1
+            continue
+        if qfq_bar_status != "TARGET_PRESENT":
+            # S12：RAW 合法存在观测价且官方因子覆盖可求时，该日缺 QFQ（含历史单坐标缺 QFQ 或 IPO 首日旧官方未返回）
+            # 可由已存合法 RAW3 × 官方因子本地精确生成补齐，纳入 DIFF/补齐候选，避免永久卡死 UNVERIFIED。
+            st["recoverable_missing_qfq_rows"] += 1
+            st["diff_dates"].append(sdate)
             continue
 
         row_compared = False
@@ -1568,6 +1581,7 @@ def detect_factor_driven_rebase_candidates_in_cursor(
                 "uncovered_range_rows": st["uncovered_range_rows"],
                 "anchor_error_rows": st["anchor_error_rows"],
                 "missing_qfq_rows": st["missing_qfq_rows"],
+                "recoverable_missing_qfq_rows": st["recoverable_missing_qfq_rows"],
                 "diff_count": len(ch_days),
             }
     return out
@@ -1761,3 +1775,239 @@ def load_stored_raw_observations_for_local_qfq(
                 obs_c.isoformat(),
             )
     return out
+
+
+def adopt_legacy_qfq_adjust_factors(
+    config: Mapping[str, Any],
+    *,
+    cutoff: date,
+    batch_size: int = 100,
+    max_symbols: int | None = None,
+    symbols_filter: Sequence[str] | None = None,
+    include_historical_only: bool = True,
+    enforce_quota: bool = True,
+    official_sessions: Sequence[date] | None = None,
+    sdk_loader: Callable[[], tuple[Any, str | None]] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """S12：存量合法 RAW/QFQ 首次官方复权因子有界可恢复承接（覆盖活跃股与仅历史存量股，0 次 RAW 下载）。
+
+    严格复用现役统一因子生产者 resolve_factor_series_for_symbols 与同事务持久化，不新建 Runner：
+    - 缺 0131 迁移表立即抛 ADJUST_FACTOR_MIGRATION_REQUIRED；
+    - 仅拉取 PG source_raw_daily 存量证券与 source_baostock_adjust_factor_coverage 的真实差集；
+    - 每批落库后立即可核证 VERIFIED_EQUAL 股转为 RECONCILED，有差异/可恢复缺 QFQ 股保留 RECONCILE_REQUIRED
+      交由现役 backfill_ex_dividend_qfq_history 换基/补齐，不擅自改动 RAW 或虚构价格；
+    - 中断后重启自然从 PG 剩余未覆盖差集断点续跑，不重复请求已覆盖证券。
+    """
+    from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
+    from stock_a.storage.postgres import source_raw
+
+    if type(cutoff) is not date:
+        raise BaoAdjustFactorError(
+            "ADOPTION_CUTOFF_INVALID", "首次因子承接截止日 cutoff 必须为 date"
+        )
+    eff_batch_size = max(1, int(batch_size))
+    factor_pg.require_adjust_factor_tables_available(config)
+
+    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        if symbols_filter is not None:
+            cand_syms = sorted(
+                {
+                    str(s).strip().upper()
+                    for s in symbols_filter
+                    if isinstance(s, str) and s.strip()
+                }
+            )
+            if cand_syms:
+                cursor.execute(
+                    """
+                    SELECT source_symbol,
+                           min(session_date) AS min_d,
+                           max(session_date) AS max_d,
+                           max(raw_source_capture_id) AS sample_cap_id
+                    FROM stock.source_raw_daily
+                    WHERE session_date <= %s
+                      AND source_symbol = ANY(%s::text[])
+                    GROUP BY source_symbol
+                    ORDER BY source_symbol
+                    """,
+                    (cutoff, cand_syms),
+                )
+            else:
+                cursor.execute("SELECT NULL, NULL, NULL, NULL WHERE FALSE")
+        else:
+            cursor.execute(
+                """
+                SELECT source_symbol,
+                       min(session_date) AS min_d,
+                       max(session_date) AS max_d,
+                       max(raw_source_capture_id) AS sample_cap_id
+                FROM stock.source_raw_daily
+                WHERE session_date <= %s
+                GROUP BY source_symbol
+                ORDER BY source_symbol
+                """,
+                (cutoff,),
+            )
+        stored_meta = {
+            str(r[0]).upper(): (r[1], r[2], int(r[3]) if r[3] is not None else None)
+            for r in cursor.fetchall()
+            if r[0] is not None and type(r[1]) is date and type(r[2]) is date
+        }
+        all_stored_syms = sorted(stored_meta)
+        if not all_stored_syms:
+            return {
+                "status": "NO_STORED_SYMBOLS",
+                "cutoff": cutoff.isoformat(),
+                "total_stored_symbols": 0,
+                "pending_symbols_before": 0,
+                "processed_symbols": 0,
+                "adopted_symbols": (),
+                "reconciled_no_diff_symbols": (),
+                "reconcile_required_symbols": (),
+                "failed_symbols": {},
+                "remaining_uncovered_symbols": 0,
+                "api_calls": 0,
+                "dry_run": bool(dry_run),
+            }
+        max_stored_day = max(meta[1] for meta in stored_meta.values())
+        if not include_historical_only:
+            all_stored_syms = [
+                s for s in all_stored_syms if stored_meta[s][1] == max_stored_day
+            ]
+        cursor.execute(
+            """
+            SELECT source_symbol
+            FROM stock.source_baostock_adjust_factor_coverage
+            WHERE source_symbol = ANY(%s::text[])
+            """,
+            (all_stored_syms,),
+        )
+        covered_syms = {str(r[0]).upper() for r in cursor.fetchall()}
+
+    pending_syms = [s for s in all_stored_syms if s not in covered_syms]
+    target_batch_syms = (
+        pending_syms[: max(0, int(max_symbols))]
+        if max_symbols is not None
+        else list(pending_syms)
+    )
+    if dry_run or not target_batch_syms:
+        return {
+            "status": "DRY_RUN" if dry_run else "ALREADY_ADOPTED",
+            "cutoff": cutoff.isoformat(),
+            "total_stored_symbols": len(all_stored_syms),
+            "pending_symbols_before": len(pending_syms),
+            "planned_symbols": tuple(target_batch_syms),
+            "processed_symbols": 0,
+            "adopted_symbols": (),
+            "reconciled_no_diff_symbols": (),
+            "reconcile_required_symbols": (),
+            "failed_symbols": {},
+            "remaining_uncovered_symbols": len(pending_syms),
+            "api_calls": 0,
+            "dry_run": bool(dry_run),
+        }
+
+    adopted_syms: list[str] = []
+    reconciled_no_diff_syms: list[str] = []
+    reconcile_req_syms: list[str] = []
+    failed_syms: dict[str, str] = {}
+    total_api_calls = 0
+
+    for offset in range(0, len(target_batch_syms), eff_batch_size):
+        chunk = target_batch_syms[offset : offset + eff_batch_size]
+        req_start_map = {s: stored_meta[s][0] for s in chunk}
+        factor_res = resolve_factor_series_for_symbols(
+            symbols=chunk,
+            required_start_by_symbol=req_start_map,
+            observation_session=cutoff,
+            cutoff=cutoff,
+            official_sessions=official_sessions,
+            config=config,
+            enforce_quota=enforce_quota,
+            bypass_cache=False,
+            skip_daily_market_scan=True,
+            sdk_loader=sdk_loader,
+        )
+        total_api_calls += int(factor_res.get("api_calls") or 0)
+        for f_sym, f_reason in (factor_res.get("failed_symbols") or {}).items():
+            failed_syms[str(f_sym).upper()] = str(f_reason)
+        if bool(factor_res.get("risk_control_blocked")):
+            for rem_s in chunk:
+                failed_syms.setdefault(rem_s, "BAOSTOCK_IP_BLACKLIST_10001011")
+            break
+        ok_series = {
+            s: factor_res["series_by_symbol"][s]
+            for s in chunk
+            if s in (factor_res.get("series_by_symbol") or {})
+        }
+        if not ok_series:
+            continue
+        sample_cap = next(
+            (stored_meta[s][2] for s in ok_series if stored_meta[s][2] is not None),
+            None,
+        )
+        if sample_cap is None:
+            for s in ok_series:
+                failed_syms[s] = "RAW_SOURCE_CAPTURE_ID_MISSING"
+            continue
+        with source_raw._transaction(
+            config, write=True, statement_timeout_ms=60000
+        ) as (
+            _conn_w,
+            cur_w,
+            _scope_w,
+        ):
+            persist_factor_resolution_in_cursor(
+                cur_w,
+                factor_resolution=factor_res,
+                source_capture_id=sample_cap,
+                observation_session=cutoff,
+                allowed_symbols=sorted(ok_series),
+                mark_reconciled=False,
+            )
+            rec_rep: dict[str, dict[str, Any]] = {}
+            diff_ev = detect_factor_driven_rebase_candidates_in_cursor(
+                cur_w,
+                factor_series_by_symbol=ok_series,
+                through_session=cutoff,
+                reconcile_report_out=rec_rep,
+            )
+            verified_equal_map = {
+                s: ok_series[s]
+                for s in ok_series
+                if s not in diff_ev
+                and isinstance(rec_rep.get(s), Mapping)
+                and rec_rep[s].get("status") == "VERIFIED_EQUAL"
+            }
+            if verified_equal_map:
+                factor_pg.mark_adjust_factor_history_reconciled_in_cursor(
+                    cur_w, series_by_symbol=verified_equal_map
+                )
+            for s in sorted(ok_series):
+                adopted_syms.append(s)
+                if s in verified_equal_map:
+                    reconciled_no_diff_syms.append(s)
+                else:
+                    reconcile_req_syms.append(s)
+
+    remaining_cnt = max(0, len(pending_syms) - len(adopted_syms))
+    status = "COMPLETED" if not failed_syms and remaining_cnt == 0 else "PARTIAL"
+    return {
+        "status": status,
+        "cutoff": cutoff.isoformat(),
+        "total_stored_symbols": len(all_stored_syms),
+        "pending_symbols_before": len(pending_syms),
+        "processed_symbols": len(adopted_syms) + len(failed_syms),
+        "adopted_symbols": tuple(adopted_syms),
+        "reconciled_no_diff_symbols": tuple(reconciled_no_diff_syms),
+        "reconcile_required_symbols": tuple(reconcile_req_syms),
+        "failed_symbols": failed_syms,
+        "remaining_uncovered_symbols": remaining_cnt,
+        "api_calls": total_api_calls,
+        "dry_run": False,
+    }

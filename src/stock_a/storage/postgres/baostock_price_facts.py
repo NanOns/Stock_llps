@@ -2629,6 +2629,7 @@ def persist_baostock_price_batch(
         price_rows_business_changed = 0
         price_rows_business_changed_by_session: dict[date, int] = {}
         raw_business_changed_by_session: dict[date, int] = {}
+        raw_business_changed_symbols: set[str] = set()
         business_changed_symbols: set[str] = set()
         qfq_exdiv_dirty_edges: set[tuple[str, date]] = set()
         revised_keys: list[tuple[str, date]] = []
@@ -2754,6 +2755,7 @@ def persist_baostock_price_batch(
                     raw_business_changed_by_session[session] = (
                         raw_business_changed_by_session.get(session, 0) + 1
                     )
+                    raw_business_changed_symbols.add(source_symbol)
             if existing is None:
                 raw_rows_inserted += 1
                 price_rows_inserted_by_session[session] = (
@@ -3018,6 +3020,7 @@ def persist_baostock_price_batch(
                 session.isoformat(): count
                 for session, count in sorted(raw_business_changed_by_session.items())
             },
+            "raw_business_changed_symbols": sorted(raw_business_changed_symbols),
             "business_changed_symbols": sorted(business_changed_symbols),
             "qfq_exdiv_dirty_edges": [
                 (sym, d.isoformat()) for sym, d in sorted(qfq_exdiv_dirty_edges)
@@ -4966,12 +4969,32 @@ def read_baostock_price_page(
             from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
 
             if factor_pg.adjust_factor_tables_available(cursor):
+                # S12：待对账门禁必须与当前请求的 (target_session, capture, market, board) 分区精确相交，
+                # 严禁历史无关证券或其它分区待对账股误阻断当前正常分区的读取与 partition_closed 状态。
                 cursor.execute(
-                    """
-                    SELECT source_symbol, latest_divid_operate_date, observed_through_session
-                    FROM stock.source_baostock_adjust_factor_coverage
-                    WHERE history_reconcile_status = 'RECONCILE_REQUIRED'
-                    """
+                    f"""
+                    SELECT DISTINCT c.source_symbol,
+                           c.latest_divid_operate_date,
+                           c.observed_through_session
+                    FROM stock.source_baostock_adjust_factor_coverage c
+                    JOIN stock.source_raw_daily d
+                      ON d.source_symbol = c.source_symbol
+                    WHERE c.history_reconcile_status = 'RECONCILE_REQUIRED'
+                      AND d.{capture_column} IS NOT NULL
+                      AND d.session_date = %s
+                      AND (%s::bigint IS NULL OR d.{capture_column} = %s)
+                      AND {where_market}
+                      AND {where_board}
+                    """,
+                    (
+                        target_session,
+                        source_capture_id,
+                        source_capture_id,
+                        market,
+                        market,
+                        board,
+                        board,
+                    ),
                 )
                 for sym_raw, latest_op, obs_through in cursor.fetchall():
                     if not (

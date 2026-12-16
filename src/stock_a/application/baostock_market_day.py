@@ -50,6 +50,7 @@ def fetch_baostock_market_day_window(
     from stock_a.application.baostock_local_qfq import (
         build_local_qfq_records_for_symbols,
         detect_raw_preclose_gap_edges_by_symbol,
+        load_stored_raw_observations_for_local_qfq,
         resolve_factor_series_for_symbols,
     )
     from stock_a.application.trading_day_resolver import (
@@ -107,16 +108,98 @@ def fetch_baostock_market_day_window(
             return None
         return raw_s, raw_c, dt_s, dt_c
 
+    def _build_raw_outputs() -> tuple[
+        list[str],
+        dict[str, list[BaoStockPriceWindowRecord]],
+        dict[str, dict[str, Any]],
+        tuple[date, ...],
+    ]:
+        raw_offsets = (
+            request_attempt_offsets.get("RAW_UNADJUSTED", {})
+            if isinstance(request_attempt_offsets, Mapping)
+            else {}
+        )
+        ok_syms: list[str] = []
+        recs_by_sym: dict[str, list[BaoStockPriceWindowRecord]] = {}
+        atts_by_sym: dict[str, dict[str, Any]] = {}
+        succ_days = tuple(sorted(market_day_rows_by_session.keys()))
+        if not succ_days or not raw_syms:
+            return ok_syms, recs_by_sym, atts_by_sym, succ_days
+        for sym in raw_syms:
+            if sym in raw_contract_failed_symbols:
+                continue
+            sym_eligible = tuple(
+                d
+                for d in eligible_sessions_by_symbol.get(sym, ())
+                if d in market_day_rows_by_session
+            )
+            if not sym_eligible:
+                continue
+            if any(
+                market_day_rows_by_session[d].get(sym) is None for d in sym_eligible
+            ):
+                raw_missing_symbols.add(sym)
+                continue
+            sym_records: list[BaoStockPriceWindowRecord] = []
+            sym_row_cnt = 0
+            sym_started_pairs: list[tuple[datetime, str]] = []
+            sym_completed_pairs: list[tuple[datetime, str]] = []
+            sym_fields: tuple[str, ...] | None = None
+            for d in sym_eligible:
+                entry = market_day_rows_by_session[d][sym]
+                _mf, meta_start, meta_end, meta_start_dt, meta_dt = day_meta[d]
+                sym_started_pairs.append((meta_start_dt, meta_start))
+                sym_completed_pairs.append((meta_dt, meta_end))
+                obs, f_tup, cap_dt, _s_iso, _c_iso = entry
+                sym_row_cnt += 1
+                sym_fields = f_tup
+                sym_records.append(
+                    BaoStockPriceWindowRecord(
+                        source_symbol=sym,
+                        requested_source_code=sym.lower(),
+                        source_code=obs.source_code,
+                        session_date=d,
+                        raw_observation=obs,
+                        qfq_ohlc=None,
+                        qfq_observation=None,
+                        response_fields_by_coordinate={"RAW_UNADJUSTED": f_tup},
+                        raw_captured_at=cap_dt,
+                        qfq_captured_at=None,
+                        coverage_status="QFQ_BAR_MISSING_UNKNOWN",
+                    )
+                )
+            ok_syms.append(sym)
+            recs_by_sym[sym] = sym_records
+            atts_by_sym[sym] = {
+                "request_started_at": min(sym_started_pairs, key=lambda x: x[0])[1],
+                "request_completed_at": max(sym_completed_pairs, key=lambda x: x[0])[1],
+                "status": "RESPONSE_RECEIVED",
+                "response_row_count": sym_row_cnt,
+                "attempt_count": int(raw_offsets.get(sym, 0) or 0) + 1,
+                "local_error": None,
+                "returned_fields": sym_fields or (),
+                "raw_source_mode": "MARKET_DAY_ASTOCK",
+            }
+        return ok_syms, recs_by_sym, atts_by_sym, succ_days
+
     def _early_abort(status_val: str) -> dict[str, Any]:
+        # S12：多日断档中途失败时，保留前序已合法解析交易日的 RAW3 载荷交由外层独立提交，
+        # 严禁静默丢弃已取得的合法 RAW3，同时明确标出 succeeded_sessions 与 failed_sessions。
+        partial_ok_syms, partial_recs, partial_atts, succ_days = _build_raw_outputs()
+        failed_days = tuple(
+            d for d in ordered_sessions if d not in market_day_rows_by_session
+        )
         return {
             "status": status_val,
             "api_calls": total_api_calls,
             "login_batches": total_login_batches,
-            "raw_symbols": (),
-            "raw_records_by_symbol": {},
-            "raw_attempts": {},
-            "raw_failed_symbols": (),
-            "raw_missing_symbols": (),
+            "raw_symbols": tuple(partial_ok_syms),
+            "raw_records_by_symbol": partial_recs,
+            "raw_attempts": partial_atts,
+            "succeeded_sessions": succ_days,
+            "failed_sessions": failed_days,
+            "raw_failed_symbols": tuple(sorted(raw_contract_failed_symbols)),
+            "raw_missing_symbols": tuple(sorted(raw_missing_symbols)),
             "qfq_direct_symbols": (),
             "qfq_direct_records_by_symbol": {},
             "qfq_direct_attempts": {},
@@ -150,7 +233,9 @@ def fetch_baostock_market_day_window(
     raw_contract_failed_symbols: set[str] = set()
     raw_missing_symbols: set[str] = set()
 
-    for day_idx, day in enumerate(ordered_sessions, start=1):
+    # S12：仅当存在待补 RAW 证券时才调用按日全市场 RAW 接口；
+    # 若仅补 QFQ（raw_syms 为空），零 RAW 网络请求，直接从 PG 已存合法 RAW3 计算 QFQ。
+    for day_idx, day in enumerate(ordered_sessions if raw_syms else (), start=1):
         day_iso = day.isoformat()
         cached_k = (
             None
@@ -335,67 +420,11 @@ def fetch_baostock_market_day_window(
 
     # 构造未复权（RAW_UNADJUSTED）同构记录与请求尝试台账：
     # 合同失败股与全市场接口未返回的合法总体成员均留给现役逐股路径核实，绝不冒充逐股成功无数据。
-    raw_offsets = (
-        request_attempt_offsets.get("RAW_UNADJUSTED", {})
-        if isinstance(request_attempt_offsets, Mapping)
-        else {}
+    raw_ok_syms, raw_records_by_symbol, raw_attempts, succeeded_sessions = (
+        _build_raw_outputs()
     )
-    raw_ok_syms: list[str] = []
-    raw_records_by_symbol: dict[str, list[BaoStockPriceWindowRecord]] = {}
-    raw_attempts: dict[str, dict[str, Any]] = {}
-    for sym in raw_syms:
-        if sym in raw_contract_failed_symbols:
-            continue
-        sym_eligible = tuple(
-            d
-            for d in eligible_sessions_by_symbol.get(sym, ())
-            if d in market_day_rows_by_session
-        )
-        if not sym_eligible:
-            continue
-        if any(market_day_rows_by_session[d].get(sym) is None for d in sym_eligible):
-            raw_missing_symbols.add(sym)
-            continue
-        sym_records: list[BaoStockPriceWindowRecord] = []
-        sym_row_cnt = 0
-        sym_started_pairs: list[tuple[datetime, str]] = []
-        sym_completed_pairs: list[tuple[datetime, str]] = []
-        sym_fields: tuple[str, ...] | None = None
-        for d in sym_eligible:
-            entry = market_day_rows_by_session[d][sym]
-            meta_fields, meta_start, meta_end, meta_start_dt, meta_dt = day_meta[d]
-            sym_started_pairs.append((meta_start_dt, meta_start))
-            sym_completed_pairs.append((meta_dt, meta_end))
-            obs, f_tup, cap_dt, _s_iso, _c_iso = entry
-            sym_row_cnt += 1
-            sym_fields = f_tup
-            sym_records.append(
-                BaoStockPriceWindowRecord(
-                    source_symbol=sym,
-                    requested_source_code=sym.lower(),
-                    source_code=obs.source_code,
-                    session_date=d,
-                    raw_observation=obs,
-                    qfq_ohlc=None,
-                    qfq_observation=None,
-                    response_fields_by_coordinate={"RAW_UNADJUSTED": f_tup},
-                    raw_captured_at=cap_dt,
-                    qfq_captured_at=None,
-                    coverage_status="QFQ_BAR_MISSING_UNKNOWN",
-                )
-            )
-        raw_ok_syms.append(sym)
-        raw_records_by_symbol[sym] = sym_records
-        raw_attempts[sym] = {
-            "request_started_at": min(sym_started_pairs, key=lambda x: x[0])[1],
-            "request_completed_at": max(sym_completed_pairs, key=lambda x: x[0])[1],
-            "status": "RESPONSE_RECEIVED",
-            "response_row_count": sym_row_cnt,
-            "attempt_count": int(raw_offsets.get(sym, 0) or 0) + 1,
-            "local_error": None,
-            "returned_fields": sym_fields or (),
-            "raw_source_mode": "MARKET_DAY_ASTOCK",
-        }
+    raw_ok_set = set(raw_ok_syms)
+    raw_syms_set = set(raw_syms)
 
     # 使用统一本地官方因子引擎生成全部可计算证券的 QFQ2（零 adjustflag=2 网络下载）
     qfq_direct_symbols: list[str] = []
@@ -414,47 +443,114 @@ def fetch_baostock_market_day_window(
         ] = {}
         eligible_qfq_syms: list[str] = []
         req_start_by_sym: dict[str, date] = {}
-        for sym in qfq_syms:
-            if sym in raw_contract_failed_symbols or sym in raw_missing_symbols:
-                continue
-            sym_eligible = tuple(
-                d
-                for d in eligible_sessions_by_symbol.get(sym, ())
-                if d in market_day_rows_by_session
+        # S12：严格区分「同批待写新 RAW 的证券」与「RAW 已完整、仅补 QFQ 的证券」：
+        # 仅补 QFQ 证券必须从 PG 已存合法 RAW3 读取，严禁使用未落库的新网络回包 RAW 计算 QFQ！
+        qfq_only_syms = [sym for sym in qfq_syms if sym not in raw_syms_set]
+        stored_raw_for_qfq_only: dict[
+            str,
+            dict[date, tuple[BaoDailyObservation, tuple[str, ...], datetime, str, str]],
+        ] = {}
+        if qfq_only_syms and isinstance(config, Mapping) and "postgresql" in config:
+            stored_raw_for_qfq_only = load_stored_raw_observations_for_local_qfq(
+                config,
+                symbols=qfq_only_syms,
+                sessions=ordered_sessions,
+                default_unit_contract_version=units.version,
             )
-            if not sym_eligible:
-                continue
-            if any(
-                market_day_rows_by_session[d].get(sym) is None for d in sym_eligible
-            ):
-                raw_missing_symbols.add(sym)
-                continue
-            raw_obs_by_sym[sym] = {
-                d: market_day_rows_by_session[d][sym] for d in sym_eligible
-            }
-            req_start_by_sym[sym] = sym_eligible[0]
-            eligible_qfq_syms.append(sym)
+        for sym in qfq_syms:
+            if sym in raw_syms_set:
+                if sym not in raw_ok_set:
+                    continue
+                sym_eligible = tuple(
+                    d
+                    for d in eligible_sessions_by_symbol.get(sym, ())
+                    if d in market_day_rows_by_session
+                )
+                if not sym_eligible:
+                    continue
+                if any(
+                    market_day_rows_by_session[d].get(sym) is None for d in sym_eligible
+                ):
+                    raw_missing_symbols.add(sym)
+                    continue
+                raw_obs_by_sym[sym] = {
+                    d: market_day_rows_by_session[d][sym] for d in sym_eligible
+                }
+                req_start_by_sym[sym] = sym_eligible[0]
+                eligible_qfq_syms.append(sym)
+            else:
+                sym_eligible = tuple(
+                    d
+                    for d in eligible_sessions_by_symbol.get(sym, ())
+                    if d in ordered_sessions
+                )
+                pg_sym_map = stored_raw_for_qfq_only.get(sym) or {}
+                if not sym_eligible or any(d not in pg_sym_map for d in sym_eligible):
+                    continue
+                raw_obs_by_sym[sym] = {d: pg_sym_map[d] for d in sym_eligible}
+                req_start_by_sym[sym] = sym_eligible[0]
+                eligible_qfq_syms.append(sym)
 
         if eligible_qfq_syms:
-            # S07-2 / S08 / S09-3：真实接入 RAW preclose 有效 Bar 断口边护栏（支持跨停牌除权与稀疏补缺）
-            raw_gap_edges_map = detect_raw_preclose_gap_edges_by_symbol(
-                raw_obs_by_sym, config=config
-            )
-            factor_resolution = resolve_factor_series_for_symbols(
-                symbols=eligible_qfq_syms,
-                required_start_by_symbol=req_start_by_sym,
-                observation_session=cutoff,
-                cutoff=cutoff,
-                official_sessions=official_sessions,
-                config=config,
-                enforce_quota=enforce_quota,
-                bypass_cache=bypass_cache,
-                raw_preclose_gap_symbols=tuple(sorted(raw_gap_edges_map.keys())),
-                raw_preclose_gap_edges_by_symbol=raw_gap_edges_map,
-                query_timeout_seconds=timeout_s,
-                sdk_loader=sdk_loader,
-                progress_callback=progress_callback,
-            )
+            # S07-2 / S08 / S09-3 / S12：断口检测或因子解析抛出异常时保留已合法取得的 RAW3 载荷，
+            # 由外层先独立提交合法 RAW3 再透传因子异常，杜绝因后续因子异常丢弃合法 RAW。
+            try:
+                raw_gap_edges_map = detect_raw_preclose_gap_edges_by_symbol(
+                    raw_obs_by_sym, config=config
+                )
+                factor_resolution = resolve_factor_series_for_symbols(
+                    symbols=eligible_qfq_syms,
+                    required_start_by_symbol=req_start_by_sym,
+                    observation_session=cutoff,
+                    cutoff=cutoff,
+                    official_sessions=official_sessions,
+                    config=config,
+                    enforce_quota=enforce_quota,
+                    bypass_cache=bypass_cache,
+                    raw_preclose_gap_symbols=tuple(sorted(raw_gap_edges_map.keys())),
+                    raw_preclose_gap_edges_by_symbol=raw_gap_edges_map,
+                    query_timeout_seconds=timeout_s,
+                    sdk_loader=sdk_loader,
+                    progress_callback=progress_callback,
+                )
+            except Exception as factor_exc:  # noqa: BLE001
+                err_code = str(
+                    getattr(factor_exc, "code", None) or type(factor_exc).__name__
+                )
+                err_msg = str(factor_exc)
+                errors.append(
+                    {
+                        "api": "resolve_factor_series_for_symbols",
+                        "status": "FACTOR_ERROR",
+                        "error_code": err_code,
+                        "error_message": err_msg,
+                    }
+                )
+                return {
+                    "status": "FACTOR_ERROR",
+                    "api_calls": total_api_calls,
+                    "login_batches": total_login_batches,
+                    "raw_symbols": tuple(raw_ok_syms),
+                    "raw_records_by_symbol": raw_records_by_symbol,
+                    "raw_attempts": raw_attempts,
+                    "succeeded_sessions": succeeded_sessions,
+                    "failed_sessions": (),
+                    "raw_failed_symbols": tuple(sorted(raw_contract_failed_symbols)),
+                    "raw_missing_symbols": tuple(sorted(raw_missing_symbols)),
+                    "qfq_direct_symbols": (),
+                    "qfq_direct_records_by_symbol": {},
+                    "qfq_direct_attempts": {},
+                    "qfq_ex_dividend_symbols": (),
+                    "qfq_source_mode": None,
+                    "qfq_factor_window": None,
+                    "qfq_factor_completed_at": None,
+                    "factor_resolution": None,
+                    "factor_error_code": err_code,
+                    "factor_error_message": err_msg,
+                    "ex_dividend_symbols": (),
+                    "errors": tuple(errors),
+                    "elapsed_seconds": perf_counter() - started,
+                }
             total_api_calls += int(factor_resolution.get("api_calls") or 0)
             total_login_batches += int(factor_resolution.get("login_batches") or 0)
             errors.extend(factor_resolution.get("errors") or ())
@@ -467,6 +563,8 @@ def fetch_baostock_market_day_window(
                     "raw_symbols": tuple(raw_ok_syms),
                     "raw_records_by_symbol": raw_records_by_symbol,
                     "raw_attempts": raw_attempts,
+                    "succeeded_sessions": succeeded_sessions,
+                    "failed_sessions": (),
                     "raw_failed_symbols": tuple(sorted(raw_contract_failed_symbols)),
                     "raw_missing_symbols": tuple(sorted(raw_missing_symbols)),
                     "qfq_direct_symbols": (),
@@ -521,6 +619,8 @@ def fetch_baostock_market_day_window(
         "raw_symbols": tuple(raw_ok_syms),
         "raw_records_by_symbol": raw_records_by_symbol,
         "raw_attempts": raw_attempts,
+        "succeeded_sessions": succeeded_sessions,
+        "failed_sessions": (),
         "raw_failed_symbols": tuple(sorted(raw_contract_failed_symbols)),
         "raw_missing_symbols": tuple(sorted(raw_missing_symbols)),
         "qfq_direct_symbols": tuple(qfq_direct_symbols),

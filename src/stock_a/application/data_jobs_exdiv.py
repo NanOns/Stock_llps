@@ -778,7 +778,7 @@ def run_ex_dividend_rebase_in_source_stage(
         from stock_a.storage.postgres import completeness_ledger
 
         verify_res = completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
-            config, target_sessions=sessions, job_id=job_id
+            config, target_sessions=sessions, job_id=job_id, cutoff=cutoff
         )
         ex_div_backfill["post_verify_exdiv_status"] = verify_res
         if verify_res.get("rebase_required_sessions"):
@@ -809,7 +809,7 @@ def run_ex_dividend_rebase_in_source_stage(
         from stock_a.storage.postgres import completeness_ledger
 
         verify_res = completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
-            config, target_sessions=sessions, job_id=job_id
+            config, target_sessions=sessions, job_id=job_id, cutoff=cutoff
         )
         ex_div_backfill["post_verify_exdiv_status"] = verify_res
         failed_map = ex_div_backfill.get("failed_symbols") or {}
@@ -851,7 +851,7 @@ def run_ex_dividend_rebase_in_source_stage(
     from stock_a.storage.postgres import completeness_ledger
 
     verify_res = completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
-        config, target_sessions=sessions, job_id=job_id
+        config, target_sessions=sessions, job_id=job_id, cutoff=cutoff
     )
     ex_div_backfill["post_verify_exdiv_status"] = verify_res
     if verify_res.get("rebase_required_sessions"):

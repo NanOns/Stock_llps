@@ -3033,6 +3033,7 @@ def verify_and_mark_qfq_exdiv_sessions(
     *,
     target_sessions: Sequence[date],
     job_id: Any | None = None,
+    cutoff: date | None = None,
 ) -> dict[str, Any]:
     """基于已证的双坐标预期范围与紧邻有效交易Bar核验除权边。"""
     from stock_a.application.baostock_exdiv_rebase import (
@@ -3085,10 +3086,15 @@ def verify_and_mark_qfq_exdiv_sessions(
         unverified_factor_syms: dict[str, list[str]] = {}
         if unreconciled_series:
             factor_reconcile_report: dict[str, dict[str, Any]] = {}
+            reconcile_through = (
+                max(ordered[-1], cutoff)
+                if (type(cutoff) is date and cutoff >= ordered[-1])
+                else ordered[-1]
+            )
             factor_diff_events = detect_factor_driven_rebase_candidates_in_cursor(
                 cursor,
                 factor_series_by_symbol=unreconciled_series,
-                through_session=ordered[-1],
+                through_session=reconcile_through,
                 reconcile_report_out=factor_reconcile_report,
             )
             ordered_set = set(ordered)

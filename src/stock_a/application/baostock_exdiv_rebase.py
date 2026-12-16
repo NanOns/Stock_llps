@@ -561,7 +561,7 @@ def backfill_ex_dividend_qfq_history(
         )
     history_start = min(all_dates)
     valid_official_window = tuple(
-        d for d in official_calendar_sessions if history_start <= d <= target_session
+        d for d in official_calendar_sessions if history_start <= d <= reconcile_upper
     )
     history_session_count = max(1, len(valid_official_window) or len(set(all_dates)))
 
@@ -826,6 +826,7 @@ def backfill_ex_dividend_qfq_history(
             failed_symbols[sym] = "EX_DIVIDEND_QFQ_SUSPENSION_STATUS_CONFLICT"
             continue
 
+        allow_anchor_rebase = sym in factor_driven_syms or symbols_override is not None
         anchor_day: date | None = None
         for d in sorted(stored_map.keys(), reverse=True):
             old_row = stored_map[d]
@@ -837,6 +838,8 @@ def backfill_ex_dividend_qfq_history(
             ):
                 anchor_day = d
                 break
+        if anchor_day is None and allow_anchor_rebase and covered_close_dates:
+            anchor_day = max(covered_close_dates)
         if anchor_day is None or anchor_day not in payload_by_date:
             failed_symbols[sym] = "EX_DIVIDEND_QFQ_TARGET_ANCHOR_MISSING"
             continue
@@ -849,7 +852,6 @@ def backfill_ex_dividend_qfq_history(
         # S07-3：当换基由官方因子差异/旧事件更正/存量首次承接触发时，anchor_day 旧 QFQ 本身可能属于过时基准，
         # 此时新序列按 RAW3*官方因子精确生成，应校验新序列自身连续性（parsed_anchor_preclose vs prev_parsed_close）
         # 与 qfq_series_economically_comparable，而非用已过时的旧 QFQ 价格否决合法新官方因子。
-        allow_anchor_rebase = sym in factor_driven_syms or symbols_override is not None
         if not allow_anchor_rebase and (
             anchor_close_f is None
             or parsed_anchor_close is None
@@ -1024,7 +1026,7 @@ def backfill_ex_dividend_qfq_history(
               AND source_symbol = ANY(%s)
             FOR UPDATE
             """,
-            (target_session, validated_symbols),
+            (reconcile_upper, validated_symbols),
         )
         tx_cols = [desc[0] for desc in cursor.description]
         tx_rows_by_key: dict[tuple[str, date], dict[str, Any]] = {}

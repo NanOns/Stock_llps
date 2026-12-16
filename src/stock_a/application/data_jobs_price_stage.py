@@ -809,6 +809,7 @@ def _execute_baostock_source_stage(
         "RAW_UNADJUSTED": set(),
         "FORWARD_ADJUSTED": set(),
     }
+    raw_revised_qfq_refresh_symbols: set[str] = set()
     if explicit_recompute:
         # 显式 RECOMPUTE 必须按授权范围重新请求来源，不得沿旧请求断点或 pre_coord_complete 跳过。
         request_complete_symbols: dict[str, set[str]] = {
@@ -901,12 +902,30 @@ def _execute_baostock_source_stage(
         count_login_batches: bool = True,
         defer_invalidation_bucket: dict[str, set[Any]] | None = None,
         factor_resolution: Mapping[str, Any] | None = None,
+        allow_revision_override: bool | None = None,
+        capture_id_override: int | None = None,
+        eligible_override: Mapping[str, Sequence[date]] | None = None,
     ) -> None:
         nonlocal login_used
+        eff_capture_id = (
+            capture_id_override
+            if capture_id_override is not None
+            else source_capture_id
+        )
+        eff_allow_revision = (
+            bool(allow_revision_override)
+            if allow_revision_override is not None
+            else explicit_recompute
+        )
+        src_eligible = (
+            eligible_override
+            if isinstance(eligible_override, Mapping)
+            else eligible_sessions_by_symbol
+        )
         eligible = {
-            symbol: tuple(eligible_sessions_by_symbol[symbol])
+            symbol: tuple(src_eligible[symbol])
             for symbol in symbols
-            if tuple(eligible_sessions_by_symbol[symbol])
+            if symbol in src_eligible and tuple(src_eligible[symbol])
         }
         records = tuple(
             record
@@ -1125,7 +1144,7 @@ def _execute_baostock_source_stage(
                     persist_factor_resolution_in_cursor(
                         cursor,
                         factor_resolution=factor_resolution,
-                        source_capture_id=source_capture_id,
+                        source_capture_id=eff_capture_id,
                         observation_session=cutoff,
                         allowed_symbols=qfq_ok_in_batch,
                     )
@@ -1134,7 +1153,7 @@ def _execute_baostock_source_stage(
         pending_tx_inv: dict[str, Any] = {}
         persisted = baostock_price_facts.persist_baostock_price_batch(
             dict(config),
-            source_capture_id=source_capture_id,
+            source_capture_id=eff_capture_id,
             records=records,
             request_attempts=request_attempts,
             eligible_sessions_by_symbol=eligible,
@@ -1142,8 +1161,31 @@ def _execute_baostock_source_stage(
             batch_started_at=batch_started,
             batch_completed_at=batch_completed,
             on_persisted_in_tx=_invalidate_in_tx,
-            allow_revision=explicit_recompute,
+            allow_revision=eff_allow_revision,
         )
+        # S12：只要本批 RAW 发生实际业务变化（含单补 RAW 缺失或 RAW 字段如 high 修订且 close 不变）
+        # 且本批未同步写入该股 FORWARD_ADJUSTED，立即将其移出 QFQ 完成集合，
+        # 强制由后续本地官方因子链基于 PG 最终合法 RAW 重新生成 QFQ，保证 RAW × factor == QFQ 精确同源。
+        qfq_in_this_outcome = (
+            attempts_by_coordinate.get("FORWARD_ADJUSTED", {})
+            if isinstance(attempts_by_coordinate, Mapping)
+            else {}
+        )
+        for raw_ch_sym in persisted.get("raw_business_changed_symbols") or ():
+            ch_u = str(raw_ch_sym).strip().upper()
+            if not ch_u:
+                continue
+            qfq_att_now = (
+                qfq_in_this_outcome.get(ch_u)
+                if isinstance(qfq_in_this_outcome, Mapping)
+                else None
+            )
+            if not (
+                isinstance(qfq_att_now, Mapping)
+                and qfq_att_now.get("status") == "RESPONSE_RECEIVED"
+            ):
+                request_complete_symbols["FORWARD_ADJUSTED"].discard(ch_u)
+                raw_revised_qfq_refresh_symbols.add(ch_u)
         # 仅在 PG 事务真正提交成功后才累加实际失效日期，防止回滚批次污染计划
         committed_inv = pending_tx_inv.get("res")
         if isinstance(committed_inv, Mapping) and isinstance(plan, dict):
@@ -1286,13 +1328,21 @@ def _execute_baostock_source_stage(
                 if isinstance(s_map, Mapping) and ev_u in s_map:
                     resolved_factor_series_cache[ev_u] = s_map[ev_u]
 
-    # 按日全市场快路径：真实 BaoStock 在线采集且待拉股数明显高于按日全市场请求数时，
-    # 优先使用 query_daily_history_k_AStock 获取 RAW3，并通过统一官方因子本地精确生成 QFQ2。
+    # 按日全市场快路径：真实 BaoStock 在线采集且存在待补 RAW 证券、且待拉股数高于按日全市场请求数时，
+    # 优先使用 query_daily_history_k_AStock 获取 RAW3，并通过统一官方因子本地精确生成 QFQ2；
+    # S12：若 pending_raw_initial 为空（仅补 QFQ），零 RAW 网络请求，直接走下方 PG RAW3 本地 QFQ 链；
+    # 快路径仅对同批待写新 RAW 的证券内联算 QFQ，只缺 QFQ 的证券统一从 PG 已存合法 RAW3 读取计算。
+    pending_raw_initial_set = set(pending_raw_initial)
+    pending_qfq_with_raw_initial = [
+        sym for sym in pending_qfq_initial if sym in pending_raw_initial_set
+    ]
     if (
         plan.get("_baostock_transport") is None
         and sessions
+        and bool(pending_raw_initial)
         and (max_login_batches - login_used) >= 1
-        and (len(pending_raw_initial) + len(pending_qfq_initial)) > len(sessions) * 2
+        and (len(pending_raw_initial) + len(pending_qfq_with_raw_initial))
+        > len(sessions) * 2
     ):
         from stock_a.application.baostock_daily_jobs import (
             fetch_baostock_market_day_window,
@@ -1307,7 +1357,7 @@ def _execute_baostock_source_stage(
                 for sym in (
                     pending_raw_initial
                     if req_coord == "RAW_UNADJUSTED"
-                    else pending_qfq_initial
+                    else pending_qfq_with_raw_initial
                 )
             }
             for req_coord in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED")
@@ -1339,7 +1389,7 @@ def _execute_baostock_source_stage(
         md_result = fetch_baostock_market_day_window(
             sessions=sessions,
             pending_raw_symbols=pending_raw_initial,
-            pending_qfq_symbols=pending_qfq_initial,
+            pending_qfq_symbols=pending_qfq_with_raw_initial,
             eligible_sessions_by_symbol=eligible_sessions_by_symbol,
             cutoff=cutoff,
             units=documented_units,
@@ -1352,12 +1402,47 @@ def _execute_baostock_source_stage(
             progress_callback=_on_market_day_progress,
         )
         persist_chunk_size = 500
-        # S07-2：只要快路径已取得合法 RAW3，无论后续因子阶段是否遭遇风控，必须先独立提交合法 RAW3，
-        # 严禁因后续 QFQ 因子失败丢失已采集的正确 RAW3（遵守 A13 第一层独立提交）。
+        # S07-2 / S12：只要快路径已取得合法 RAW3，无论后续多日中途失败、风控还是因子异常，
+        # 必须先独立提交已成功日期的合法 RAW3；若仅部分交易日成功，为已成功交易日单独建立
+        # 范围自洽的 capture 并提交，确保重试基于 PG 真实缺口零重复请求已成功日，且失败日不冒充完成。
         budget_accounted = False
         md_raw_syms = tuple(md_result.get("raw_symbols") or ())
         md_raw_recs = md_result.get("raw_records_by_symbol") or {}
         md_raw_att = md_result.get("raw_attempts") or {}
+        md_succ_sessions = tuple(
+            sorted(
+                d
+                for d in (md_result.get("succeeded_sessions") or ())
+                if type(d) is date
+            )
+        )
+        is_partial_days_raw = bool(
+            md_raw_syms and md_succ_sessions and set(md_succ_sessions) != set(sessions)
+        )
+        raw_persist_cap_id: int | None = None
+        raw_persist_eligible: dict[str, tuple[date, ...]] | None = None
+        if is_partial_days_raw:
+            partial_uuid = baostock_price_facts.paired_baostock_capture_uuid(
+                md_succ_sessions[0], md_succ_sessions[-1], universe
+            )
+            raw_persist_cap_id = baostock_price_facts.begin_baostock_price_capture(
+                dict(config),
+                capture_uuid=partial_uuid,
+                range_start_session=md_succ_sessions[0],
+                range_end_session=md_succ_sessions[-1],
+                price_coordinates=(RAW_COORDINATE, QFQ_COORDINATE),
+                requested_symbol_count=len(universe),
+                started_at=datetime.now(timezone.utc),
+                parser_contract="STOCK_A_BAOSTOCK_DUAL_COORDINATE_DAILY_R2",
+                unit_contract=documented_units,
+            )
+            succ_set = set(md_succ_sessions)
+            raw_persist_eligible = {
+                s: tuple(
+                    d for d in eligible_sessions_by_symbol.get(s, ()) if d in succ_set
+                )
+                for s in md_raw_syms
+            }
         if md_raw_syms:
             for chunk_off in range(0, len(md_raw_syms), persist_chunk_size):
                 chunk_syms = md_raw_syms[chunk_off : chunk_off + persist_chunk_size]
@@ -1397,8 +1482,14 @@ def _execute_baostock_source_stage(
                     chunk_syms,
                     chunk_outcome,
                     count_login_batches=count_now,
+                    capture_id_override=raw_persist_cap_id,
+                    eligible_override=raw_persist_eligible,
                 )
                 budget_accounted = True
+            if is_partial_days_raw:
+                # 仅部分交易日成功时，不能把全窗口标为 RAW 已完成，必须让外层如实报告缺口
+                for s in md_raw_syms:
+                    request_complete_symbols["RAW_UNADJUSTED"].discard(s)
 
         if md_result.get("status") == "COMPLETED":
             _merge_factor_resolution_into_plan(md_result.get("factor_resolution"))
@@ -1499,6 +1590,16 @@ def _execute_baostock_source_stage(
                     block_msg,
                     status=503,
                 )
+            if md_result.get("status") == "FACTOR_ERROR":
+                f_code = str(
+                    md_result.get("factor_error_code")
+                    or "BAOSTOCK_FACTOR_RESOLVE_FAILED"
+                )
+                f_msg = str(
+                    md_result.get("factor_error_message")
+                    or "官方复权因子解析异常，已取得的合法 RAW3 已独立提交。"
+                )
+                raise DataJobError(f_code, f_msg, status=503)
 
     # S06：逐股网络下载循环仅允许 RAW_UNADJUSTED 补缺；彻底退出 FORWARD_ADJUSTED 网络行情下载。
     for coordinate in ("RAW_UNADJUSTED",):
@@ -1758,12 +1859,17 @@ def _execute_baostock_source_stage(
                         "universe_symbols": len(universe),
                     }
                 )
-            # S07-1：每个 chunk 均传入 qfq_factor_res，由 _invalidate_in_tx 按本 chunk 实际合法落库股切片持久化
+            # S07-1 / S12：每个 chunk 均传入 qfq_factor_res，由 _invalidate_in_tx 按本 chunk 实际合法落库股切片持久化；
+            # 若本 chunk 包含 RAW 实际变化触发的 QFQ 同步重算股，允许在同 capture 上修订更新旧 QFQ，确保双坐标精确同源。
+            chunk_needs_qfq_revision = explicit_recompute or any(
+                s in raw_revised_qfq_refresh_symbols for s in chunk_syms
+            )
             persist_outcome(
                 chunk_syms,
                 chunk_outcome,
                 count_login_batches=count_now,
                 factor_resolution=qfq_factor_res,
+                allow_revision_override=chunk_needs_qfq_revision,
             )
             rem_budget_counted = True
 
