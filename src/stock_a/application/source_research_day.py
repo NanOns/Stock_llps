@@ -986,6 +986,7 @@ def _persist_static_research_day(
     prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     prefetched_history_sessions: frozenset[date] = frozenset(),
     shared_compute_pool: Any = None,
+    on_changed_in_tx: Any = None,
 ) -> dict[str, Any]:
     """由同一现役Core/Profile、RPS与D0生产者闭合全池静态事实。"""
     _validate_static_history_count(history_session_count)
@@ -1190,6 +1191,7 @@ def _persist_static_research_day(
         seed=seed,
         history_window=history_window,
         profile_revision=profile_revision,
+        on_changed_in_tx=on_changed_in_tx,
     )
     for field in (
         "ranking_universe_count",
@@ -2992,6 +2994,7 @@ def run_source_research_day(
     prefetched_rel_market_1: Mapping[date, Mapping[str, Any]] | None = None,
     shared_compute_pool: Any = None,
     on_d0_changed_in_tx: Any = None,
+    on_static_changed_in_tx: Any = None,
 ) -> dict[str, Any]:
     """执行单日研究；保存域按D0/D1输出日期独立选择。"""
     if (
@@ -3076,6 +3079,7 @@ def run_source_research_day(
                 prefetched_histories=prefetched_histories,
                 prefetched_history_sessions=prefetched_history_sessions,
                 shared_compute_pool=shared_compute_pool,
+                on_changed_in_tx=on_static_changed_in_tx,
             )
             static_result["wall_seconds"] = round(
                 time.perf_counter() - static_started, 6

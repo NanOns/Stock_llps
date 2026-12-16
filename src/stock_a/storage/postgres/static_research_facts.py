@@ -783,6 +783,7 @@ def persist_static_research_day(
     seed: Mapping[str, Any],
     history_window: Sequence[date],
     profile_revision: str | None = None,
+    on_changed_in_tx: Any = None,
 ) -> dict[str, Any]:
     """以一个可重试串行化事务保存或替换两类全池事实。"""
     d0_rows = _d0_rows(scenarios)
@@ -798,7 +799,13 @@ def persist_static_research_day(
     )
     for attempt in range(5):
         try:
-            return _persist_once(config, scenarios, groups, profile_revision)
+            return _persist_once(
+                config,
+                scenarios,
+                groups,
+                profile_revision,
+                on_changed_in_tx=on_changed_in_tx,
+            )
         except source_raw.RawSourcePgError as error:
             if getattr(error.__cause__, "sqlstate", None) != "40001" or attempt == 4:
                 raise
@@ -876,7 +883,14 @@ def _upsert_and_prune_static_rows(
     return _insert_rows(cursor, table, columns, key, changed_rows)
 
 
-def _persist_once(config, scenarios, groups, profile_revision=None) -> dict[str, Any]:
+def _persist_once(
+    config,
+    scenarios,
+    groups,
+    profile_revision=None,
+    *,
+    on_changed_in_tx: Any = None,
+) -> dict[str, Any]:
     inserted: dict[str, int] = {}
     scopes = []
     with source_raw._transaction(config, write=True, statement_timeout_ms=120000) as (
@@ -955,6 +969,8 @@ def _persist_once(config, scenarios, groups, profile_revision=None) -> dict[str,
                     "STATIC_RESEARCH_READBACK_MISMATCH",
                     "事务内静态事实读回与生产结果不一致",
                 )
+        if not all(item[6] for item in scopes) and callable(on_changed_in_tx):
+            on_changed_in_tx(cursor)
     return {
         "status": "IDEMPOTENT_ALREADY_PRESENT"
         if all(item[6] for item in scopes)

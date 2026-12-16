@@ -5061,29 +5061,6 @@ def _execute_shared_production_chain_impl(
                 (job_id,),
             )
 
-    def _invalidate_r03_for_upstream_recompute(
-        from_session: date,
-        *,
-        upstream_module: str = "CORE_PROFILE",
-        profile_revision_filter: str | None = None,
-        universe_version_filter: str | None = None,
-    ) -> None:
-        """兜底独立短写事务入口（仅用于无同事务回调的静态场景补救）。"""
-        from stock_a.storage.postgres import source_raw as _sr_inv
-
-        with _sr_inv._transaction(config, write=True, statement_timeout_ms=60000) as (
-            _c,
-            _cur,
-            _,
-        ):
-            _invalidate_r03_for_upstream_recompute_in_cursor(
-                _cur,
-                from_session,
-                upstream_module=upstream_module,
-                profile_revision_filter=profile_revision_filter,
-                universe_version_filter=universe_version_filter,
-            )
-
     prepared_sector_snapshots = plan.get("_prepared_sector_snapshots")
     if (
         prepared_sector_snapshots is None
@@ -5932,6 +5909,10 @@ def _execute_shared_production_chain_impl(
             profile_contract=load_price_profile_contract(_CONFIG_ROOT).document,
             on_non_proportional_drift="REPORT",
         )
+        if _fallback_profile_refresh.get(
+            "refreshed_rows"
+        ) or _fallback_profile_refresh.get("closed_stale_sessions"):
+            data_job_pg.clear_watermark_caches()
         if _fallback_profile_refresh.get("drifted_entries"):
             _invalidate_profile_drift(
                 config,
@@ -8706,6 +8687,13 @@ def _execute_shared_production_chain_impl(
                     )
                     _d0_r03_invalidated_in_tx[0] = True
 
+                def _on_static_d0_changed_in_tx(_cur: Any, _d: date = day) -> None:
+                    if not _d0_r03_invalidated_in_tx[0]:
+                        _invalidate_r03_for_upstream_recompute_in_cursor(
+                            _cur, _d, upstream_module="D0"
+                        )
+                        _d0_r03_invalidated_in_tx[0] = True
+
                 report = run_source_research_day(
                     config,
                     target_session=day,
@@ -8732,6 +8720,9 @@ def _execute_shared_production_chain_impl(
                     prefetched_rel_market_1=d0_d1_prefetched_rel_market_1,
                     shared_compute_pool=_d0_d1_shared_pool,
                     on_d0_changed_in_tx=_on_d0_changed_in_tx if include_d0 else None,
+                    on_static_changed_in_tx=(
+                        _on_static_d0_changed_in_tx if include_d0 else None
+                    ),
                 )
                 if "page" in day_after_launch_holder:
                     prev_day_launch_page = day_after_launch_holder["page"]
@@ -8888,17 +8879,6 @@ def _execute_shared_production_chain_impl(
                         calendar_revision=unit_calendar_revision,
                     )
                     resolved_unit_keys.add(unit_key(unit))
-                if not _d0_r03_invalidated_in_tx[0] and str(
-                    source_result.get("status")
-                ) not in {
-                    "IDEMPOTENT_READBACK",
-                    "NO_CHANGE",
-                }:
-                    _invalidate_r03_for_upstream_recompute(
-                        day,
-                        upstream_module="D0",
-                        profile_revision_filter=profile_revision,
-                    )
             except Exception as error:  # noqa: BLE001 - 故障按真实单日域披露。
                 remaining_units = [
                     u for u in day_units if unit_key(u) not in early_resolved_d0_d1_keys

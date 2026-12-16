@@ -1528,6 +1528,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     pure_proportional_ex_div_events_by_symbol: (
         Mapping[str, Sequence[date]] | None
     ) = None,
+    pure_proportional_actual_changed_dates_by_symbol: (
+        Mapping[str, Sequence[date]] | None
+    ) = None,
     non_proportional_symbols: Sequence[str] | None = None,
     true_non_proportional_symbols: Sequence[str] | None = None,
     non_proportional_changed_sessions: Sequence[date] | None = None,
@@ -3159,6 +3162,112 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         status="STALE",
         invalidated_reason="UPSTREAM_SOURCE_CHANGED",
     )
+    # S03-2：严格纯比例换基在早于最早除权事件日（< earliest_ev）的已存 CORE_PROFILE 历史日上，
+    # 绝对价格指标（MA/ATR/prior_high20 等）随新 QFQ 坐标改变，而纯比例同侧无量纲下游保持不变。
+    # 必须在 QFQ 写入同一事务内将这些早期受影响 CORE_PROFILE/DEFAULT 标为 STALE
+    # （invalidated_reason='EXDIV_PURE_PROFILE_REFRESH_PENDING'），彻底消灭“新 QFQ 已提交、
+    # 旧绝对画像仍 COMPLETE”的中断窗口，同时不扩大 D0/D1/CROSS_SECTION/R03 失效范围，
+    # 且绝不把已处于更强非纯比例失效（UPSTREAM_SOURCE_CHANGED 等）的日期降级。
+    early_pure_profile_stale_days: set[date] = set()
+    early_pure_profile_window_only_days: set[date] = set()
+    if (ex_dividend_targeted or is_mixed_rebase_batch) and pure_events_by_sym:
+        already_invalidated_profile_days = set(
+            _all_inval_table_days.get("stock.source_symbol_price_profiles", ())
+        )
+        pure_early_syms: list[str] = []
+        pure_early_cutoffs: list[date] = []
+        pure_early_min_changed: list[date] = []
+        pure_early_max_changed: list[date] = []
+        pure_early_exact_pairs: set[tuple[str, date]] = set()
+        for sym_u, ev_days in sorted(pure_events_by_sym.items()):
+            if not ev_days:
+                continue
+            earliest_ev = min(ev_days)
+            sym_ch_raw = (
+                pure_proportional_actual_changed_dates_by_symbol.get(sym_u)
+                if isinstance(pure_proportional_actual_changed_dates_by_symbol, Mapping)
+                else None
+            )
+            if sym_ch_raw is not None:
+                sym_early_ch = sorted(
+                    {d for d in sym_ch_raw if type(d) is date and d < earliest_ev}
+                )
+            else:
+                sym_early_ch = sorted(
+                    {d for d in changed_set if type(d) is date and d < earliest_ev}
+                )
+            if not sym_early_ch:
+                continue
+            pure_early_syms.append(sym_u)
+            pure_early_cutoffs.append(earliest_ev)
+            pure_early_min_changed.append(sym_early_ch[0])
+            pure_early_max_changed.append(sym_early_ch[-1])
+            for ch_d in sym_early_ch:
+                pure_early_exact_pairs.add((sym_u, ch_d))
+        if pure_early_syms:
+            cursor.execute(
+                """WITH early_targets(sym, earliest_ev, min_ch, max_ch) AS (
+                       SELECT * FROM unnest(%s::text[], %s::date[], %s::date[], %s::date[])
+                   )
+                   SELECT DISTINCT p.target_session, p.source_symbol
+                   FROM stock.source_symbol_price_profiles p
+                   JOIN early_targets et
+                     ON p.source_symbol = et.sym
+                   WHERE p.target_session < et.earliest_ev
+                     AND p.history_window_start <= et.max_ch
+                     AND p.history_window_end >= et.min_ch
+                     AND NOT EXISTS (
+                         SELECT 1
+                         FROM stock.module_session_completeness m
+                         WHERE m.module_code = 'CORE_PROFILE'
+                           AND m.scope_key = 'DEFAULT'
+                           AND m.target_session = p.target_session
+                           AND m.completeness_status <> 'COMPLETE'
+                           AND COALESCE(m.invalidated_reason, '') <> 'EXDIV_PURE_PROFILE_REFRESH_PENDING'
+                     )""",
+                (
+                    pure_early_syms,
+                    pure_early_cutoffs,
+                    pure_early_min_changed,
+                    pure_early_max_changed,
+                ),
+            )
+            for row in cursor.fetchall():
+                t_day, t_sym = row[0], str(row[1] or "").strip().upper()
+                if type(t_day) is not date or t_day in already_invalidated_profile_days:
+                    continue
+                if (t_sym, t_day) in pure_early_exact_pairs:
+                    early_pure_profile_stale_days.add(t_day)
+                else:
+                    # 目标日自身未重写 qfq_source_capture_id（如停牌日）但历史窗口内含换基日，
+                    # 不能仅靠单股目标日捕获差触发精准刷新，须标为常规 CORE_PROFILE STALE 走完整日重算。
+                    early_pure_profile_window_only_days.add(t_day)
+            early_pure_profile_stale_days -= early_pure_profile_window_only_days
+            if early_pure_profile_stale_days:
+                completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                    cursor,
+                    module_code="CORE_PROFILE",
+                    scope_key="DEFAULT",
+                    target_sessions=sorted(early_pure_profile_stale_days),
+                    status="STALE",
+                    invalidated_reason="EXDIV_PURE_PROFILE_REFRESH_PENDING",
+                    upsert_missing=True,
+                )
+            if early_pure_profile_window_only_days:
+                completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                    cursor,
+                    module_code="CORE_PROFILE",
+                    scope_key="DEFAULT",
+                    target_sessions=sorted(early_pure_profile_window_only_days),
+                    status="STALE",
+                    invalidated_reason="UPSTREAM_SOURCE_CHANGED",
+                    upsert_missing=True,
+                )
+                for w_day in early_pure_profile_window_only_days:
+                    if w_day <= cutoff:
+                        recompute_sessions_by_table.setdefault(
+                            "stock.source_symbol_price_profiles", set()
+                        ).add(w_day)
     if downstream_stats_pairs:
         for fwd_t0, fwd_h in sorted(downstream_stats_pairs):
             for sk in (f"H:{int(fwd_h)}", "DEFAULT"):
@@ -3244,6 +3353,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             if days
         },
         "ex_dividend_targeted": ex_dividend_targeted,
+        "early_pure_profile_stale_sessions": sorted(
+            d.isoformat() for d in early_pure_profile_stale_days
+        ),
         "preserve_frozen_t0_before": (
             effective_business_preserve.isoformat()
             if effective_business_preserve is not None

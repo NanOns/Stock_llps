@@ -608,6 +608,22 @@ def run_ex_dividend_rebase_in_source_stage(
             if isinstance(plan, Mapping)
             else set()
         )
+        pure_early_changed_by_sym: dict[str, tuple[date, ...]] = {}
+        for sym_u, evs in convergent_pure_events.items():
+            if not evs:
+                continue
+            earliest_ev = min(evs)
+            sym_early = sorted(
+                {
+                    d
+                    for d in (
+                        actual_changed_by_sym.get(sym_u) or aff_by_sym.get(sym_u) or ()
+                    )
+                    if type(d) is date and d < earliest_ev
+                }
+            )
+            if sym_early:
+                pure_early_changed_by_sym[sym_u] = tuple(sym_early)
         try:
             return data_job_pg.invalidate_derived_for_raw_price_changes_in_cursor(
                 cursor,
@@ -619,6 +635,8 @@ def run_ex_dividend_rebase_in_source_stage(
                 preserve_frozen_t0_before=preserve_t0_before,
                 preserve_frozen_evidence_before=preserve_frozen_evidence_before,
                 pure_proportional_ex_div_events_by_symbol=convergent_pure_events,
+                pure_proportional_actual_changed_dates_by_symbol=pure_early_changed_by_sym
+                or None,
                 non_proportional_symbols=true_non_prop_syms,
                 true_non_proportional_symbols=true_non_prop_syms or None,
                 non_proportional_changed_sessions=non_pure_changed or None,
@@ -676,10 +694,20 @@ def run_ex_dividend_rebase_in_source_stage(
                 if d_item != cutoff:
                     acc_hist.add(d_item)
     if ex_div_backfill.get("symbols"):
-        # 同事务提交成功后清除水位缓存；仅对本轮已证严格纯比例换基股且严格早于最早事件日的
-        # 历史 COMPLETE CORE_PROFILE 滞后行做原地精准刷新（非比例/事件日及之后走正常失效重算）。
+        # 同事务提交成功后清除水位缓存；仅对非纯来源任务且本轮已证严格纯比例换基股、
+        # 严格早于最早事件日的历史 CORE_PROFILE 滞后行做原地精准刷新并核证关闭 STALE；
+        # SOURCE_ONLY / 纯来源初始化不擅自执行派生计算，保留同事务已落库的
+        # CORE_PROFILE=STALE(EXDIV_PURE_PROFILE_REFRESH_PENDING) 供后续带业务任务自动补齐。
         data_job_pg.clear_watermark_caches()
-        if pure_events_for_refresh:
+        _is_source_only_plan = isinstance(plan, Mapping) and (
+            plan.get("daily_mode") == "SOURCE_ONLY"
+            or (
+                plan.get("mode") in ("INITIALIZE", "SOURCE_INIT")
+                and not plan.get("base_modules")
+                and not plan.get("research_modules")
+            )
+        )
+        if pure_events_for_refresh and not _is_source_only_plan:
             from stock_a.application.pg_price_profiles import (
                 refresh_rebased_symbol_price_profiles,
             )
@@ -692,6 +720,10 @@ def run_ex_dividend_rebase_in_source_stage(
                 on_non_proportional_drift="REPORT",
             )
             ex_div_backfill["profile_capture_refresh"] = refresh_res
+            if refresh_res.get("refreshed_rows") or refresh_res.get(
+                "closed_stale_sessions"
+            ):
+                data_job_pg.clear_watermark_caches()
             # N01：若检出非纯比例漂移，不在来源阶段宽 try 内直接触发派生失效与动态登记，
             # 交由来源独立提交后的 register_ex_dividend_dynamic_recompute_units（及派生前置兜底）统一处理，
             # 确保任何派生失效异常或 15 日熔断绝不反污已独立提交的 BAOSTOCK_PRICES 来源完成状态。

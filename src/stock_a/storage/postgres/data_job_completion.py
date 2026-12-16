@@ -1018,13 +1018,20 @@ def read_raw_coverage(
             """SELECT target_session,source_capture_id,
                       history_requested_session_count,count(*)::bigint
                FROM stock.source_symbol_price_profiles
-               WHERE target_session<=%s AND (
-                   NOT %s OR NOT EXISTS (
-                       SELECT 1 FROM stock.module_session_completeness m
-                       WHERE m.module_code='CORE_PROFILE' AND m.scope_key='DEFAULT'
-                         AND m.target_session=source_symbol_price_profiles.target_session
-                   )
-               )
+               WHERE target_session<=%s
+                 AND NOT EXISTS (
+                     SELECT 1 FROM stock.module_session_completeness m_blk
+                     WHERE m_blk.module_code='CORE_PROFILE' AND m_blk.scope_key='DEFAULT'
+                       AND m_blk.target_session=source_symbol_price_profiles.target_session
+                       AND m_blk.completeness_status<>'COMPLETE'
+                 )
+                 AND (
+                     NOT %s OR NOT EXISTS (
+                         SELECT 1 FROM stock.module_session_completeness m
+                         WHERE m.module_code='CORE_PROFILE' AND m.scope_key='DEFAULT'
+                           AND m.target_session=source_symbol_price_profiles.target_session
+                     )
+                 )
                GROUP BY target_session,source_capture_id,
                         history_requested_session_count
                ORDER BY target_session DESC,source_capture_id""",
