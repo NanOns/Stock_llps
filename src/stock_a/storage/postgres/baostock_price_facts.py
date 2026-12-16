@@ -3483,14 +3483,17 @@ def _find_reconcile_blocked_qfq_symbols_in_cursor(
     source_symbols: Sequence[str],
     sessions: Sequence[date],
     rows: Sequence[Mapping[str, Any]] | None = None,
+    cutoff: date | None = None,
+    source_capture_id: int | None = None,
 ) -> set[str]:
-    """S09-4(a)：在当前只读事务内识别处于 RECONCILE_REQUIRED 且窗口可能混坐标的 QFQ 证券。
+    """S09-4(a)/S10：在当前只读事务内按完整请求窗口识别处于 RECONCILE_REQUIRED 且窗口可能混坐标的 QFQ 证券。
 
     保护规则：
     - 0131 因子表未迁移时返回空集；
     - 无关股票（RECONCILED 或未入表）返回空集；
-    - 此前内部同基且严格早于最新除权生效日与观察日（max(sessions) < latest_divid_operate_date
-      且 max(sessions) < observed_through_session，且窗口内仅单一 qfq_source_capture_id）的合法旧事实放行。
+    - 仅当 max(sessions) 严格早于最新除权生效日与观察日（max(sessions) < latest_divid_operate_date
+      且 max(sessions) < observed_through_session），且整个请求窗口内仅单一 qfq_source_capture_id 时，
+      放行合法旧同基窗口；严禁用单页 capture 集合证明全窗，亦不把单一 capture 当成当前官方基准的证明。
     """
     if not source_symbols or not sessions:
         return set()
@@ -3516,27 +3519,61 @@ def _find_reconcile_blocked_qfq_symbols_in_cursor(
         return set()
 
     max_sess = max(sessions)
-    cap_ids_by_sym: dict[str, set[int]] = {}
-    if rows is not None:
-        for r in rows:
-            sym_u = str(r.get("source_symbol") or "").strip().upper()
-            cap_id = r.get("qfq_source_capture_id") or r.get("source_capture_id")
-            if sym_u and isinstance(cap_id, int):
-                cap_ids_by_sym.setdefault(sym_u, set()).add(cap_id)
-
+    candidate_legacy_syms: list[str] = []
     blocked: set[str] = set()
     for sym_raw, latest_op, obs_through in pending_rows:
         sym_u = str(sym_raw).upper()
-        cap_ids = cap_ids_by_sym.get(sym_u, set())
         if (
             latest_op is not None
             and obs_through is not None
             and max_sess < latest_op
             and max_sess < obs_through
-            and len(cap_ids) <= 1
         ):
-            continue
-        blocked.add(sym_u)
+            candidate_legacy_syms.append(sym_u)
+        else:
+            blocked.add(sym_u)
+
+    if not candidate_legacy_syms:
+        return blocked
+
+    if rows is not None:
+        cap_ids_by_sym: dict[str, set[int]] = {}
+        for r in rows:
+            sym_u = str(r.get("source_symbol") or "").strip().upper()
+            cap_id = r.get("qfq_source_capture_id") or r.get("source_capture_id")
+            if sym_u and isinstance(cap_id, int):
+                cap_ids_by_sym.setdefault(sym_u, set()).add(cap_id)
+        for sym_u in candidate_legacy_syms:
+            if len(cap_ids_by_sym.get(sym_u, set())) > 1:
+                blocked.add(sym_u)
+    else:
+        where_parts = [
+            "source_symbol = ANY(%s::text[])",
+            "session_date = ANY(%s::date[])",
+            "qfq_source_capture_id IS NOT NULL",
+        ]
+        params: list[Any] = [candidate_legacy_syms, list(sessions)]
+        if cutoff is not None:
+            where_parts.append("session_date <= %s")
+            params.append(cutoff)
+        if source_capture_id is not None:
+            where_parts.append("qfq_source_capture_id = %s")
+            params.append(source_capture_id)
+        cursor.execute(
+            f"""
+            SELECT source_symbol, count(DISTINCT qfq_source_capture_id)::bigint
+            FROM stock.source_raw_daily
+            WHERE {" AND ".join(where_parts)}
+            GROUP BY source_symbol
+            """,
+            tuple(params),
+        )
+        cap_count_by_sym = {
+            str(sym).upper(): int(cnt) for sym, cnt in cursor.fetchall()
+        }
+        for sym_u in candidate_legacy_syms:
+            if cap_count_by_sym.get(sym_u, 0) > 1:
+                blocked.add(sym_u)
     return blocked
 
 
@@ -3855,81 +3892,86 @@ def read_baostock_price_history_batch(
                     "database_write_attempted": False,
                     "source_io_attempted": False,
                 }
-        capture_filter = (
-            f"d.{coordinate_capture_column}=%s AND "
-            if source_capture_id is not None
-            else ""
-        )
-        capture_args = (source_capture_id,) if source_capture_id is not None else ()
-        cursor.execute(
-            f"""SELECT count(*)::bigint
-               FROM stock.source_raw_daily d
-               JOIN stock.source_captures c ON c.capture_id=d.{coordinate_capture_column}
-               JOIN stock.source_baostock_unit_contracts u
-                 ON u.unit_contract_version=d.unit_contract_version
-               JOIN stock.source_capture_requests request
-                 ON request.capture_id=d.{coordinate_capture_column}
-                AND request.source_code=d.source_code
-                AND request.adjustment_flag=%s
-               WHERE {capture_filter}d.source_symbol=ANY(%s::text[])
-                 AND d.session_date=ANY(%s::date[]) AND d.session_date<=%s
-                 AND c.provider='BAOSTOCK' AND c.range_end_session<=%s
-                 AND c.price_coordinates @> ARRAY[%s]::text[]""",
-            (
-                coordinate_flag,
-                *capture_args,
-                list(symbols),
-                list(target_sessions),
-                cutoff,
-                cutoff,
-                price_coordinate,
-            ),
-        )
-        total = int(cursor.fetchone()[0])
-        cursor.execute(
-            _PRICE_READ_SELECT
-            + (
-                f" AND d.{coordinate_capture_column}=%s"
-                if source_capture_id is not None
-                else ""
-            )
-            + f" AND {coordinate_capture_alias}.range_end_session<=%s"
-            + f" AND {coordinate_capture_alias}.provider='BAOSTOCK'"
-            + f" AND {coordinate_capture_alias}.price_coordinates @> ARRAY[%s]::text[]"
-            + " AND d.source_symbol=ANY(%s::text[])"
-            + " AND d.session_date=ANY(%s::date[])"
-            + " ORDER BY d.session_date,d.source_symbol OFFSET %s LIMIT %s",
-            (
-                cutoff,
-                *capture_args,
-                cutoff,
-                price_coordinate,
-                list(symbols),
-                list(target_sessions),
-                offset,
-                limit,
-            ),
-        )
-        names = [column.name for column in cursor.description]
-        rows = [
-            _price_row_payload(dict(zip(names, values, strict=True)), price_coordinate)
-            for values in cursor.fetchall()
-        ]
         unreconciled_qfq_syms: set[str] = set()
         if price_coordinate == QFQ_COORDINATE:
             unreconciled_qfq_syms = _find_reconcile_blocked_qfq_symbols_in_cursor(
                 cursor,
                 source_symbols=symbols,
                 sessions=target_sessions,
-                rows=rows,
+                cutoff=cutoff,
+                source_capture_id=source_capture_id,
             )
-            if unreconciled_qfq_syms:
-                rows = [
-                    r
-                    for r in rows
-                    if str(r.get("source_symbol") or "").upper()
-                    not in unreconciled_qfq_syms
-                ]
+        readable_symbols = (
+            tuple(s for s in symbols if s not in unreconciled_qfq_syms)
+            if unreconciled_qfq_syms
+            else symbols
+        )
+        capture_filter = (
+            f"d.{coordinate_capture_column}=%s AND "
+            if source_capture_id is not None
+            else ""
+        )
+        capture_args = (source_capture_id,) if source_capture_id is not None else ()
+        if not readable_symbols:
+            total = 0
+            rows = []
+        else:
+            cursor.execute(
+                f"""SELECT count(*)::bigint
+                   FROM stock.source_raw_daily d
+                   JOIN stock.source_captures c ON c.capture_id=d.{coordinate_capture_column}
+                   JOIN stock.source_baostock_unit_contracts u
+                     ON u.unit_contract_version=d.unit_contract_version
+                   JOIN stock.source_capture_requests request
+                     ON request.capture_id=d.{coordinate_capture_column}
+                    AND request.source_code=d.source_code
+                    AND request.adjustment_flag=%s
+                   WHERE {capture_filter}d.source_symbol=ANY(%s::text[])
+                     AND d.session_date=ANY(%s::date[]) AND d.session_date<=%s
+                     AND c.provider='BAOSTOCK' AND c.range_end_session<=%s
+                     AND c.price_coordinates @> ARRAY[%s]::text[]""",
+                (
+                    coordinate_flag,
+                    *capture_args,
+                    list(readable_symbols),
+                    list(target_sessions),
+                    cutoff,
+                    cutoff,
+                    price_coordinate,
+                ),
+            )
+            total = int(cursor.fetchone()[0])
+            cursor.execute(
+                _PRICE_READ_SELECT
+                + (
+                    f" AND d.{coordinate_capture_column}=%s"
+                    if source_capture_id is not None
+                    else ""
+                )
+                + f" AND {coordinate_capture_alias}.range_end_session<=%s"
+                + f" AND {coordinate_capture_alias}.provider='BAOSTOCK'"
+                + f" AND {coordinate_capture_alias}.price_coordinates @> ARRAY[%s]::text[]"
+                + " AND d.source_symbol=ANY(%s::text[])"
+                + " AND d.session_date=ANY(%s::date[])"
+                + " ORDER BY d.session_date,d.source_symbol OFFSET %s LIMIT %s",
+                (
+                    cutoff,
+                    *capture_args,
+                    cutoff,
+                    price_coordinate,
+                    list(readable_symbols),
+                    list(target_sessions),
+                    offset,
+                    limit,
+                ),
+            )
+            names = [column.name for column in cursor.description]
+            rows = [
+                _price_row_payload(
+                    dict(zip(names, values, strict=True)), price_coordinate
+                )
+                for values in cursor.fetchall()
+            ]
         coverage = []
         if include_coverage and source_capture_id is not None:
             cursor.execute(
@@ -4002,7 +4044,7 @@ def read_baostock_price_history_batch(
                     cutoff,
                     list(target_sessions),
                     source_capture_id,
-                    list(symbols),
+                    list(readable_symbols),
                     list(target_sessions),
                     cutoff,
                 ),
@@ -4147,6 +4189,7 @@ def read_baostock_price_history_batch(
                               count(*) FILTER (WHERE qfq_price_quality='OBSERVED')::bigint AS qfq_observed_rows
                        FROM filtered_raw
                        WHERE raw_capture_id IS NOT NULL
+                         AND source_symbol=ANY(%s::text[])
                        GROUP BY session_date
                    )
                     SELECT e.session_date,e.expected_symbols,e.completed_requests,
@@ -4171,6 +4214,7 @@ def read_baostock_price_history_batch(
                     cutoff,
                     coordinate_flag,
                     cutoff,
+                    list(readable_symbols),
                 ),
             )
         if include_coverage:
@@ -4237,6 +4281,7 @@ def read_baostock_price_history_batch(
         "rows": rows,
         "coverage": coverage,
         "unreconciled_qfq_symbols": sorted(unreconciled_qfq_syms),
+        "qfq_reconcile_blocked": bool(unreconciled_qfq_syms),
         "page": {
             "offset": offset,
             "limit": limit,
@@ -4516,7 +4561,10 @@ def read_baostock_price_history_bulk(
                           count(*) FILTER (WHERE price_quality='OBSERVED')::bigint AS raw_observed_rows,
                           count(*) FILTER (WHERE qfq_price_quality IS NOT NULL)::bigint AS qfq_quality_rows,
                           count(*) FILTER (WHERE qfq_price_quality='OBSERVED')::bigint AS qfq_observed_rows
-                   FROM filtered_raw WHERE raw_capture_id IS NOT NULL GROUP BY session_date
+                   FROM filtered_raw
+                   WHERE raw_capture_id IS NOT NULL
+                     AND source_symbol=ANY(%s::text[])
+                   GROUP BY session_date
                )
                 SELECT e.session_date,e.expected_symbols,e.completed_requests,
                        e.unregistered_symbols,
@@ -4544,10 +4592,20 @@ def read_baostock_price_history_bulk(
         _require_price_field_quality_migration(cursor)
         _require_coordinate_capture_migration(cursor)
         cursor.execute("SET LOCAL work_mem = '32MB'")
+        unreconciled_qfq_syms: set[str] = set()
+        if price_coordinate == QFQ_COORDINATE:
+            unreconciled_qfq_syms = _find_reconcile_blocked_qfq_symbols_in_cursor(
+                cursor,
+                source_symbols=symbols,
+                sessions=target_sessions,
+                cutoff=cutoff,
+            )
+            if unreconciled_qfq_syms:
+                all_chunks_complete = False
         qfq_capture_meta: dict[int, tuple[Any, ...]] = {}
         valid_qfq_cap_ids: list[int] = []
         unit_contract_meta: dict[str, tuple[Any, ...]] = {}
-        if use_slim_qfq:
+        if use_slim_qfq and all_chunks_complete:
             cursor.execute(
                 """SELECT capture_id,capture_uuid,provider,range_start_session,
                           range_end_session,read_started_at,validated_at,
@@ -4573,6 +4631,11 @@ def read_baostock_price_history_bulk(
         for start in range(0, len(symbols), chunk_size):
             sym_chunk = list(symbols[start : start + chunk_size])
             code_chunk = list(source_codes[start : start + chunk_size])
+            readable_chunk = (
+                [s for s in sym_chunk if s not in unreconciled_qfq_syms]
+                if unreconciled_qfq_syms
+                else sym_chunk
+            )
             cursor.execute(
                 coverage_sql,
                 (
@@ -4590,6 +4653,7 @@ def read_baostock_price_history_bulk(
                     cutoff,
                     coordinate_flag,
                     cutoff,
+                    readable_chunk,
                 ),
             )
             for row in cursor.fetchall():
@@ -4759,6 +4823,10 @@ def read_baostock_price_history_bulk(
             rows_consistent = False
         expected_syms_sorted = sorted(eligible_symbols_by_session[session])
         completed_syms_sorted = sorted(completed_symbols_by_session[session])
+        session_has_reconcile_blocked = bool(
+            unreconciled_qfq_syms
+            and (eligible_symbols_by_session[session] & unreconciled_qfq_syms)
+        )
         complete_rows = (
             unregistered == 0
             and expected == completed
@@ -4768,6 +4836,7 @@ def read_baostock_price_history_bulk(
             and len(expected_syms_sorted) == expected
             and len(completed_syms_sorted) == completed
             and session_rows_consistent
+            and not session_has_reconcile_blocked
         )
         coverage.append(
             {
@@ -4789,6 +4858,7 @@ def read_baostock_price_history_bulk(
     bulk_complete = (
         all_chunks_complete
         and rows_consistent
+        and not unreconciled_qfq_syms
         and all(item["coverage_status"] == "COMPLETE" for item in coverage)
     )
     return {
@@ -4800,6 +4870,8 @@ def read_baostock_price_history_bulk(
         "rows_by_symbol": rows_by_symbol if bulk_complete else {},
         "total_rows": total_rows if bulk_complete else 0,
         "coverage": coverage,
+        "unreconciled_qfq_symbols": sorted(unreconciled_qfq_syms),
+        "qfq_reconcile_blocked": bool(unreconciled_qfq_syms),
         "database_write_attempted": False,
         "source_io_attempted": False,
     }

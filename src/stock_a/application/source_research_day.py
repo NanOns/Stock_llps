@@ -2193,6 +2193,11 @@ def prepare_dynamic_ma_backfill_facts(
             chunk_size=min(500, len(target_symbols)),
             slim_qfq=True,
         )
+        if bulk_resp.get("qfq_reconcile_blocked"):
+            raise SourceResearchDayError(
+                "D1_DYNAMIC_MA_QFQ_RECONCILE_REQUIRED",
+                "动态MA补齐涉及待对账QFQ标的，禁止基于未对账坐标生成结构事实",
+            )
         if bulk_resp.get("status") == "AVAILABLE":
             history_rows_by_symbol = bulk_resp["rows_by_symbol"]
         else:
@@ -2211,6 +2216,11 @@ def prepare_dynamic_ma_backfill_facts(
                         offset=offset,
                         limit=5000,
                     )
+                    if page.get("qfq_reconcile_blocked"):
+                        raise SourceResearchDayError(
+                            "D1_DYNAMIC_MA_QFQ_RECONCILE_REQUIRED",
+                            "动态MA补齐涉及待对账QFQ标的，禁止基于未对账坐标生成结构事实",
+                        )
                     for row in page.get("rows", ()):
                         history_rows_by_symbol[row["source_symbol"]].append(row)
                     next_offset = page.get("page", {}).get("next_offset")
