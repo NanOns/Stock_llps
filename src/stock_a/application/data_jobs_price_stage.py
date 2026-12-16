@@ -797,16 +797,6 @@ def _execute_baostock_source_stage(
         if unit.get("stage_code") == "SOURCE_BAOSTOCK_PRICES"
     ]
     begin_callback(job_id=job_id, units=source_units)
-    before_counts = {
-        session: data_job_pg.read_business_table_count(
-            config,
-            business_table="stock.source_raw_daily",
-            target_session=session,
-            source_capture_id=source_capture_id,
-            research_cutoff=cutoff,
-        )
-        for session in sessions
-    }
     batch_results: list[dict[str, Any]] = []
     explicit_recompute = bool(
         plan.get("operation") == "RECOMPUTE"

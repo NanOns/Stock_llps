@@ -529,7 +529,6 @@ def write_forward_path_rows(
         if endpoint_source_capture_ids_by_symbol is not None
         else {endpoint_source_capture_id}
     )
-    endpoint_capture_scope_complete = None not in endpoint_capture_ids
     endpoint_capture_ids.discard(None)
     uniform_target_capture_id = (
         next(iter(target_capture_ids)) if len(target_capture_ids) == 1 else None

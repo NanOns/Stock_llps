@@ -4961,26 +4961,70 @@ def read_baostock_price_page(
         )
         capture_column = _coordinate_capture_column(price_coordinate)
         capture_alias = _coordinate_capture_alias(price_coordinate)
+        unreconciled_qfq_syms: list[str] = []
+        if price_coordinate == QFQ_COORDINATE:
+            from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
+
+            if factor_pg.adjust_factor_tables_available(cursor):
+                cursor.execute(
+                    """
+                    SELECT source_symbol, latest_divid_operate_date, observed_through_session
+                    FROM stock.source_baostock_adjust_factor_coverage
+                    WHERE history_reconcile_status = 'RECONCILE_REQUIRED'
+                    """
+                )
+                for sym_raw, latest_op, obs_through in cursor.fetchall():
+                    if not (
+                        latest_op is not None
+                        and obs_through is not None
+                        and target_session < latest_op
+                        and target_session < obs_through
+                    ):
+                        unreconciled_qfq_syms.append(str(sym_raw).upper())
+                unreconciled_qfq_syms.sort()
+        exclude_reconcile_sql = (
+            " AND NOT (d.source_symbol = ANY(%s::text[]))"
+            if unreconciled_qfq_syms
+            else ""
+        )
+        count_params: list[Any] = [
+            target_session,
+            source_capture_id,
+            source_capture_id,
+            market,
+            market,
+            board,
+            board,
+        ]
+        if unreconciled_qfq_syms:
+            count_params.append(unreconciled_qfq_syms)
         cursor.execute(
             f"""SELECT d.{status_column},count(*)::bigint
                FROM stock.source_raw_daily d
                WHERE d.{capture_column} IS NOT NULL AND d.session_date=%s
                  AND (%s::bigint IS NULL OR d.{capture_column}=%s)
                  AND (%s='ALL' OR d.market=%s)
-                 AND (%s='ALL' OR d.board=%s)
+                 AND (%s='ALL' OR d.board=%s){exclude_reconcile_sql}
                 GROUP BY d.{status_column} ORDER BY d.{status_column}""",
-            (
-                target_session,
-                source_capture_id,
-                source_capture_id,
-                market,
-                market,
-                board,
-                board,
-            ),
+            tuple(count_params),
         )
         status_counts = {status: int(count) for status, count in cursor.fetchall()}
         total = sum(status_counts.values())
+        page_params: list[Any] = [
+            cutoff,
+            target_session,
+            source_capture_id,
+            source_capture_id,
+            market,
+            market,
+            board,
+            board,
+            cutoff,
+            price_coordinate,
+        ]
+        if unreconciled_qfq_syms:
+            page_params.append(unreconciled_qfq_syms)
+        page_params.extend([limit, offset])
         cursor.execute(
             _PRICE_READ_SELECT
             + f" AND d.session_date=%s AND d.{capture_column} IS NOT NULL"
@@ -4989,25 +5033,14 @@ def read_baostock_price_page(
             + f" AND {capture_alias}.range_end_session<=%s"
             + f" AND {capture_alias}.provider='BAOSTOCK'"
             + f" AND {capture_alias}.price_coordinates @> ARRAY[%s]::text[]"
+            + exclude_reconcile_sql
             + " ORDER BY d.source_symbol LIMIT %s OFFSET %s",
-            (
-                cutoff,
-                target_session,
-                source_capture_id,
-                source_capture_id,
-                market,
-                market,
-                board,
-                board,
-                cutoff,
-                price_coordinate,
-                limit,
-                offset,
-            ),
+            tuple(page_params),
         )
         names = [column.name for column in cursor.description]
         rows = [dict(zip(names, values, strict=True)) for values in cursor.fetchall()]
     selected_rows = [_price_row_payload(row, price_coordinate) for row in rows]
+    qfq_reconcile_blocked = bool(unreconciled_qfq_syms)
     return {
         "status": "AVAILABLE" if selected_rows else "EMPTY_PAGE",
         "target_session": target_session.isoformat(),
@@ -5025,10 +5058,16 @@ def read_baostock_price_page(
             bool(versions)
             and len(capture_ids) == 1
             and all(item["coverage_status"] == "COMPLETE" for item in versions)
+            and not qfq_reconcile_blocked
         ),
         "version_status": "CLOSED"
-        if all(item["coverage_status"] == "COMPLETE" for item in versions)
+        if (
+            all(item["coverage_status"] == "COMPLETE" for item in versions)
+            and not qfq_reconcile_blocked
+        )
         else "INCOMPLETE",
+        "qfq_reconcile_blocked": qfq_reconcile_blocked,
+        "qfq_reconcile_blocked_count": len(unreconciled_qfq_syms),
         "version_row_count": sum(int(item["row_count"]) for item in versions),
         "version_expected_row_count": sum(
             int(item["expected_row_count"]) for item in versions
@@ -5321,6 +5360,17 @@ def read_baostock_price_detail(
         )
         names = [column.name for column in cursor.description]
         rows = [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+        qfq_reconcile_blocked = False
+        if len(rows) == 1 and rows[0].get("qfq_source_capture_id") is not None:
+            blocked_syms = _find_reconcile_blocked_qfq_symbols_in_cursor(
+                cursor,
+                source_symbols=(normalized_symbol,),
+                sessions=(target_session,),
+                rows=rows,
+                cutoff=research_cutoff,
+                source_capture_id=source_capture_id,
+            )
+            qfq_reconcile_blocked = normalized_symbol in blocked_syms
     if not rows:
         return {
             "status": "NOT_COMPUTED",
@@ -5344,9 +5394,35 @@ def read_baostock_price_detail(
             "source_io_attempted": False,
         }
     row = _price_row_payload(rows[0], RAW_COORDINATE)
+    if qfq_reconcile_blocked:
+        for q_col in (
+            "qfq_open",
+            "qfq_high",
+            "qfq_low",
+            "qfq_close",
+            "qfq_preclose",
+            "qfq_source_capture_id",
+        ):
+            if q_col in row:
+                row[q_col] = None
+        for q_qual in (
+            "qfq_open_quality",
+            "qfq_high_quality",
+            "qfq_low_quality",
+            "qfq_close_quality",
+            "qfq_preclose_quality",
+            "qfq_price_quality",
+        ):
+            if q_qual in row:
+                row[q_qual] = "UNKNOWN"
+        row["qfq_bar_status"] = "QFQ_RECONCILE_REQUIRED"
+        row["qfq_bar_reason"] = "QFQ_FACTOR_RECONCILE_REQUIRED"
+        row["qfq_price_reason"] = "QFQ_FACTOR_RECONCILE_REQUIRED"
     capture_ids_by_coordinate = {
         RAW_COORDINATE: row.get("raw_source_capture_id"),
-        QFQ_COORDINATE: row.get("qfq_source_capture_id"),
+        QFQ_COORDINATE: None
+        if qfq_reconcile_blocked
+        else row.get("qfq_source_capture_id"),
     }
     return {
         "status": "AVAILABLE",
@@ -5355,6 +5431,10 @@ def read_baostock_price_detail(
         "research_cutoff": research_cutoff.isoformat(),
         "source_capture_id": row.get("source_capture_id"),
         "source_capture_ids_by_coordinate": capture_ids_by_coordinate,
+        "qfq_reconcile_blocked": qfq_reconcile_blocked,
+        "qfq_reconcile_reason": (
+            "QFQ_FACTOR_RECONCILE_REQUIRED" if qfq_reconcile_blocked else None
+        ),
         "row": row,
         "database_write_attempted": False,
         "source_io_attempted": False,

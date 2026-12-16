@@ -156,6 +156,12 @@ _COMPLETENESS_LEDGER_TABLES = frozenset(
         "module_session_completeness",
     }
 )
+_ADJUST_FACTOR_TABLES = frozenset(
+    {
+        "source_baostock_adjust_factors",
+        "source_baostock_adjust_factor_coverage",
+    }
+)
 _SOURCE_SWITCH_RETIRED_TABLES = frozenset(
     {
         "source_packages",
@@ -187,6 +193,8 @@ def _business_fact_tables(config: Mapping[str, Any]) -> frozenset[str]:
     )
     if migration_version >= 118:
         base = base | _COMPLETENESS_LEDGER_TABLES
+    if migration_version >= 131:
+        base = base | _ADJUST_FACTOR_TABLES
     return base.union(
         *(
             tables

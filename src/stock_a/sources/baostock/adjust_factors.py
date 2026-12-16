@@ -106,15 +106,27 @@ class BaoAdjustFactorSeries:
                 "FACTOR_COVERAGE_ROWS_EMPTY",
                 "COMPLETE_EVENTS 状态必须包含至少一条合法官方复权因子记录",
             )
-        if (
-            self.rows
-            and self.rows[-1].divid_operate_date > self.observed_through_session
-        ):
-            raise BaoAdjustFactorError(
-                "FACTOR_EVENT_AFTER_OBSERVED_SESSION",
-                f"{self.source_symbol} 存在晚于观察基准日 {self.observed_through_session} 的因子事件 "
-                f"{self.rows[-1].divid_operate_date}",
-            )
+        if self.rows:
+            prev_op: date | None = None
+            for row in self.rows:
+                if row.divid_operate_date < self.query_start_date:
+                    raise BaoAdjustFactorError(
+                        "FACTOR_EVENT_BEFORE_QUERY_START",
+                        f"{self.source_symbol} 存在早于查询起点 {self.query_start_date} 的因子事件 "
+                        f"{row.divid_operate_date}",
+                    )
+                if prev_op is not None and row.divid_operate_date <= prev_op:
+                    raise BaoAdjustFactorError(
+                        "FACTOR_EVENTS_NOT_STRICTLY_SORTED",
+                        f"{self.source_symbol} 因子事件日期未按严格递增排序：{prev_op} -> {row.divid_operate_date}",
+                    )
+                prev_op = row.divid_operate_date
+            if self.rows[-1].divid_operate_date > self.observed_through_session:
+                raise BaoAdjustFactorError(
+                    "FACTOR_EVENT_AFTER_OBSERVED_SESSION",
+                    f"{self.source_symbol} 存在晚于观察基准日 {self.observed_through_session} 的因子事件 "
+                    f"{self.rows[-1].divid_operate_date}",
+                )
 
 
 def parse_positive_decimal(

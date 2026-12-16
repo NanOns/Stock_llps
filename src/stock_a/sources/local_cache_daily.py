@@ -1820,6 +1820,7 @@ def prune_baostock_daily_cache(
             "keep_recent_qfq_obs_count": max(1, int(keep_recent_qfq_obs_count)),
             "removed_qfq_files": 0,
             "removed_raw3_files": 0,
+            "removed_adjust_factor_files": 0,
             "freed_bytes": 0,
             "skipped_unsafe": 0,
             "failed_ops": 0,
@@ -1827,6 +1828,7 @@ def prune_baostock_daily_cache(
     keep_n = max(1, int(keep_recent_qfq_obs_count))
     removed_qfq = 0
     removed_raw3 = 0
+    removed_adjust_factor = 0
     freed_bytes = 0
     skipped_unsafe = 0
     failed_ops = 0
@@ -1960,7 +1962,41 @@ def prune_baostock_daily_cache(
                             skipped_unsafe += 1
                         kept.append((cs, ce, cur_val, fp))
 
-    if not dry_run and (removed_qfq or removed_raw3):
+        # 3. 清理过期单股官方复权因子缓存（仅保留最近 keep_n 个观察日）
+        adj_base = root / "baostock" / "adjust_factor"
+        if adj_base.is_dir():
+            adj_obs_contexts: set[str] = set()
+            adj_files: list[tuple[str, Path]] = []
+            for root_dir, _dirs, files in os.walk(adj_base):
+                for fname in files:
+                    if not fname.endswith(".json.gz") or "_obs" not in fname:
+                        continue
+                    stem = fname[: -len(".json.gz")]
+                    obs_val = stem.rsplit("_obs", 1)[-1]
+                    if _OBS_CTX_RE.fullmatch(obs_val):
+                        adj_obs_contexts.add(obs_val)
+                        adj_files.append((obs_val, Path(root_dir) / fname))
+            keep_adj_obs = set(sorted(adj_obs_contexts, reverse=True)[:keep_n])
+            for obs_val, fp in adj_files:
+                if obs_val in keep_adj_obs:
+                    continue
+                try:
+                    fsize = fp.stat().st_size
+                except OSError:
+                    fsize = 0
+                if dry_run:
+                    freed_bytes += fsize
+                    removed_adjust_factor += 1
+                    continue
+                try:
+                    fp.unlink()
+                except OSError:
+                    failed_ops += 1
+                else:
+                    freed_bytes += fsize
+                    removed_adjust_factor += 1
+
+    if not dry_run and (removed_qfq or removed_raw3 or removed_adjust_factor):
         clear_local_cache_dir_index()
     return {
         "status": "OK" if failed_ops == 0 else "PARTIAL",
@@ -1968,6 +2004,7 @@ def prune_baostock_daily_cache(
         "keep_recent_qfq_obs_count": keep_n,
         "removed_qfq_files": removed_qfq,
         "removed_raw3_files": removed_raw3,
+        "removed_adjust_factor_files": removed_adjust_factor,
         "freed_bytes": freed_bytes,
         "skipped_unsafe": skipped_unsafe,
         "failed_ops": failed_ops,

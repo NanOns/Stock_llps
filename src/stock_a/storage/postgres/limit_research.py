@@ -3586,11 +3586,6 @@ def persist_limit_birth_from_source(
     """用已选名录与同日现役限价事实生产出生样本。"""
     if session > cutoff:
         raise ValueError("涨停专题目标日超过研究截止")
-    effective_guard_days = (
-        max_unconfirmed_invalidation_days
-        if max_unconfirmed_invalidation_days is not None or current_job_id is not None
-        else 15
-    )
     with _transaction(config, write=True, statement_timeout_ms=60000) as (_, cursor, _):
         cursor.execute(
             """

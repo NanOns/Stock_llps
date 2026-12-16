@@ -1794,19 +1794,6 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     elif non_pure_changed_set:
         changed_set = non_pure_changed_set
 
-    # 混合批次下，对严格早于 earliest_pure_ev 的单股过滤表仅作用于非纯比例股，保护纯比例股无关历史
-    early_non_pure_symbols = (
-        sorted(non_pure_sym_set) if is_mixed_rebase_batch else symbol_list
-    )
-    true_non_prop_list = sorted(
-        {
-            str(s).strip().upper()
-            for s in (true_non_proportional_symbols or ())
-            if isinstance(s, str) and s.strip()
-        }
-    )
-    earliest_pure_ev_opt = min(all_pure_event_days) if all_pure_event_days else None
-
     from stock_a.application.data_jobs import _load_official_sessions
     from stock_a.storage.postgres.data_jobs import (
         _cascade_invalidate_market_environment_for_formal_breadth,

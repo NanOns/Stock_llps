@@ -275,8 +275,27 @@ def mark_adjust_factor_history_reconciled_in_cursor(
     """
     if not series_by_symbol or not adjust_factor_tables_available(cursor):
         return 0
+    ordered_items = sorted(series_by_symbol.items())
+    if len(ordered_items) > 1 and hasattr(cursor, "executemany"):
+        syms_arr = [str(sym).strip().upper() for sym, _ in ordered_items]
+        obs_arr = [series.observed_through_session for _, series in ordered_items]
+        cnt_arr = [len(series.rows) for _, series in ordered_items]
+        cursor.execute(
+            """
+            UPDATE stock.source_baostock_adjust_factor_coverage AS c
+            SET history_reconcile_status = 'RECONCILED',
+                updated_at = now()
+            FROM unnest(%s::text[], %s::date[], %s::integer[]) AS v(sym, obs, cnt)
+            WHERE c.source_symbol = v.sym
+              AND c.history_reconcile_status = 'RECONCILE_REQUIRED'
+              AND c.observed_through_session = v.obs
+              AND c.event_count = v.cnt
+            """,
+            (syms_arr, obs_arr, cnt_arr),
+        )
+        return int(cursor.rowcount or 0)
     marked = 0
-    for sym, series in sorted(series_by_symbol.items()):
+    for sym, series in ordered_items:
         sym_u = str(sym).strip().upper()
         cursor.execute(
             """
@@ -327,6 +346,43 @@ def persist_symbol_adjust_factor_series_in_cursor(
     downgrade_skipped = 0
     changed_event_symbols: list[str] = []
     reconcile_required_symbols: list[str] = []
+
+    use_batch = len(series_list) > 1 and hasattr(cursor, "executemany")
+    existing_cov_by_sym: dict[str, tuple[Any, ...]] = {}
+    existing_sig_by_sym: dict[str, list[tuple[date, Decimal]]] = {}
+    if use_batch:
+        batch_syms = sorted({s.source_symbol for s in series_list})
+        cursor.execute(
+            """
+            SELECT source_symbol, observed_through_session, query_start_date, history_reconcile_status
+            FROM stock.source_baostock_adjust_factor_coverage
+            WHERE source_symbol = ANY(%s::text[])
+            ORDER BY source_symbol
+            FOR UPDATE
+            """,
+            (batch_syms,),
+        )
+        for row in cursor.fetchall():
+            existing_cov_by_sym[str(row[0]).upper()] = (row[1], row[2], row[3])
+        if existing_cov_by_sym:
+            cursor.execute(
+                """
+                SELECT source_symbol, divid_operate_date, fore_adjust_factor
+                FROM stock.source_baostock_adjust_factors
+                WHERE source_symbol = ANY(%s::text[])
+                ORDER BY source_symbol, divid_operate_date ASC
+                """,
+                (sorted(existing_cov_by_sym),),
+            )
+            for row in cursor.fetchall():
+                existing_sig_by_sym.setdefault(str(row[0]).upper(), []).append(
+                    (row[1], Decimal(str(row[2])))
+                )
+
+    batch_factor_rows: list[tuple[Any, ...]] = []
+    batch_cov_rows: list[tuple[Any, ...]] = []
+    batch_clear_all_syms: list[str] = []
+
     for series in series_list:
         started_at = series.observed_started_at or series.observed_completed_at
         completed_at = series.observed_completed_at
@@ -335,37 +391,47 @@ def persist_symbol_adjust_factor_series_in_cursor(
                 "FACTOR_OBSERVED_CLOCK_INVALID",
                 f"{series.source_symbol} 官方复权因子缺少合法捕获起止时钟",
             )
-        # S07-3 防降级守卫：锁行核对已有覆盖基准，绝不允许较旧/截短请求覆盖更新的合法基准或删掉后续有效事件
-        cursor.execute(
-            """
-            SELECT observed_through_session, query_start_date, history_reconcile_status
-            FROM stock.source_baostock_adjust_factor_coverage
-            WHERE source_symbol = %s
-            FOR UPDATE
-            """,
-            (series.source_symbol,),
-        )
-        existing_cov = cursor.fetchone()
-        if (
-            existing_cov is not None
-            and existing_cov[0] > series.observed_through_session
+        # S07-3 防降级与防截短守卫：锁行核对已有覆盖基准，绝不允许较旧观察日或更晚起始日截短已有合法覆盖
+        if use_batch:
+            existing_cov = existing_cov_by_sym.get(series.source_symbol)
+        else:
+            cursor.execute(
+                """
+                SELECT observed_through_session, query_start_date, history_reconcile_status
+                FROM stock.source_baostock_adjust_factor_coverage
+                WHERE source_symbol = %s
+                FOR UPDATE
+                """,
+                (series.source_symbol,),
+            )
+            existing_cov = cursor.fetchone()
+        if existing_cov is not None and (
+            existing_cov[0] > series.observed_through_session
+            or series.query_start_date > existing_cov[1]
         ):
             downgrade_skipped += 1
             continue
 
         # 精确比对已有因子事件序列 (divid_operate_date, fore_adjust_factor)，判定是否存在真实事件变更/修订
         events_changed = existing_cov is None
+        existing_dates: set[date] = set()
         if existing_cov is not None:
-            cursor.execute(
-                """
-                SELECT divid_operate_date, fore_adjust_factor
-                FROM stock.source_baostock_adjust_factors
-                WHERE source_symbol = %s
-                ORDER BY divid_operate_date ASC
-                """,
-                (series.source_symbol,),
-            )
-            existing_sig = tuple((r[0], Decimal(str(r[1]))) for r in cursor.fetchall())
+            if use_batch:
+                existing_sig = tuple(existing_sig_by_sym.get(series.source_symbol, ()))
+            else:
+                cursor.execute(
+                    """
+                    SELECT divid_operate_date, fore_adjust_factor
+                    FROM stock.source_baostock_adjust_factors
+                    WHERE source_symbol = %s
+                    ORDER BY divid_operate_date ASC
+                    """,
+                    (series.source_symbol,),
+                )
+                existing_sig = tuple(
+                    (r[0], Decimal(str(r[1]))) for r in cursor.fetchall()
+                )
+            existing_dates = {d for d, _ in existing_sig}
             incoming_sig = tuple(
                 (r.divid_operate_date, r.fore_adjust_factor) for r in series.rows
             )
@@ -393,6 +459,56 @@ def persist_symbol_adjust_factor_series_in_cursor(
 
         query_end_d = series.query_end_date or series.observed_through_session
         new_dates = [r.divid_operate_date for r in series.rows]
+        if use_batch:
+            if new_dates:
+                if existing_dates - set(new_dates):
+                    cursor.execute(
+                        """
+                        DELETE FROM stock.source_baostock_adjust_factors
+                        WHERE source_symbol = %s
+                          AND NOT (divid_operate_date = ANY(%s::date[]))
+                        """,
+                        (series.source_symbol, new_dates),
+                    )
+                for row in series.rows:
+                    batch_factor_rows.append(
+                        (
+                            series.source_symbol,
+                            series.source_code,
+                            row.divid_operate_date,
+                            row.fore_adjust_factor,
+                            row.back_adjust_factor,
+                            row.adjust_factor,
+                            source_capture_id,
+                            series.observed_through_session,
+                            completed_at,
+                        )
+                    )
+                    factor_rows_written += 1
+            elif existing_dates:
+                batch_clear_all_syms.append(series.source_symbol)
+
+            latest_op = series.rows[-1].divid_operate_date if series.rows else None
+            batch_cov_rows.append(
+                (
+                    series.source_symbol,
+                    series.source_code,
+                    series.query_start_date,
+                    query_end_d,
+                    series.observed_through_session,
+                    series.coverage_status,
+                    target_reconcile_status,
+                    series.qfq_source_mode,
+                    len(series.rows),
+                    latest_op,
+                    source_capture_id,
+                    started_at,
+                    completed_at,
+                )
+            )
+            symbols_written += 1
+            continue
+
         if new_dates:
             cursor.execute(
                 """
@@ -496,6 +612,75 @@ def persist_symbol_adjust_factor_series_in_cursor(
             ),
         )
         symbols_written += 1
+
+    if use_batch:
+        if batch_clear_all_syms:
+            cursor.execute(
+                """
+                DELETE FROM stock.source_baostock_adjust_factors
+                WHERE source_symbol = ANY(%s::text[])
+                """,
+                (batch_clear_all_syms,),
+            )
+        if batch_factor_rows:
+            cursor.executemany(
+                """
+                INSERT INTO stock.source_baostock_adjust_factors
+                  (source_symbol, source_code, divid_operate_date,
+                   fore_adjust_factor, back_adjust_factor, adjust_factor,
+                   source_capture_id, observed_through_session,
+                   observed_completed_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                ON CONFLICT (source_symbol, divid_operate_date)
+                DO UPDATE SET
+                    source_code = EXCLUDED.source_code,
+                    fore_adjust_factor = EXCLUDED.fore_adjust_factor,
+                    back_adjust_factor = EXCLUDED.back_adjust_factor,
+                    adjust_factor = EXCLUDED.adjust_factor,
+                    source_capture_id = EXCLUDED.source_capture_id,
+                    observed_through_session = EXCLUDED.observed_through_session,
+                    observed_completed_at = EXCLUDED.observed_completed_at,
+                    updated_at = now()
+                """,
+                batch_factor_rows,
+            )
+        if batch_cov_rows:
+            cursor.executemany(
+                """
+                INSERT INTO stock.source_baostock_adjust_factor_coverage
+                  (source_symbol, source_code, query_start_date,
+                   factor_query_end_date, observed_through_session, coverage_status,
+                   history_reconcile_status, qfq_source_mode, event_count,
+                   latest_divid_operate_date, source_capture_id,
+                   observed_started_at, observed_completed_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                ON CONFLICT (source_symbol)
+                DO UPDATE SET
+                    source_code = EXCLUDED.source_code,
+                    query_start_date = LEAST(
+                        stock.source_baostock_adjust_factor_coverage.query_start_date,
+                        EXCLUDED.query_start_date
+                    ),
+                    factor_query_end_date = GREATEST(
+                        stock.source_baostock_adjust_factor_coverage.factor_query_end_date,
+                        EXCLUDED.factor_query_end_date
+                    ),
+                    observed_through_session = GREATEST(
+                        stock.source_baostock_adjust_factor_coverage.observed_through_session,
+                        EXCLUDED.observed_through_session
+                    ),
+                    coverage_status = EXCLUDED.coverage_status,
+                    history_reconcile_status = EXCLUDED.history_reconcile_status,
+                    qfq_source_mode = EXCLUDED.qfq_source_mode,
+                    event_count = EXCLUDED.event_count,
+                    latest_divid_operate_date = EXCLUDED.latest_divid_operate_date,
+                    source_capture_id = EXCLUDED.source_capture_id,
+                    observed_started_at = EXCLUDED.observed_started_at,
+                    observed_completed_at = EXCLUDED.observed_completed_at,
+                    updated_at = now()
+                """,
+                batch_cov_rows,
+            )
 
     return {
         "symbols_written": symbols_written,

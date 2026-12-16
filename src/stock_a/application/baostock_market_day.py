@@ -132,7 +132,6 @@ def fetch_baostock_market_day_window(
     required_k_fields = frozenset(
         ("date", "code", "open", "high", "low", "close", "preclose", "adjustflag")
     )
-    required_adj_fields = frozenset(("code", "dividOperateDate"))
 
     timeout_s = max(60.0, float(query_timeout_seconds))
     total_api_calls = 0

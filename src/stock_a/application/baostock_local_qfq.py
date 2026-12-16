@@ -227,15 +227,20 @@ def resolve_factor_series_for_symbols(
         | set(gap_edges_map.keys())
     )
 
-    # 1. 优先只读加载 PG 已有单股因子覆盖（0131 未迁移时自动返回 {}，不报错）
+    # 1. 优先只读加载 PG 已有单股因子覆盖（0131 未迁移时自动返回 {}，绝不宽泛吞掉真实 PG 异常）
     stored_series: dict[str, BaoAdjustFactorSeries] = {}
     if isinstance(config, Mapping) and "postgresql" in config:
         try:
             stored_series = factor_pg.read_symbol_adjust_factor_series(
                 config, symbols=norm_syms
             )
-        except Exception:  # noqa: BLE001
-            stored_series = {}
+        except BaoAdjustFactorError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise BaoAdjustFactorError(
+                "FACTOR_PG_READ_FAILED",
+                f"只读加载 PG 已存官方复权因子覆盖失败，拒绝盲目降级为全池无覆盖：{exc}",
+            ) from exc
 
     total_api_calls = 0
     daily_api_calls = 0
@@ -680,6 +685,9 @@ def resolve_factor_series_for_symbols(
                         net_resp_by_sym[s] = entry
 
     # 5. 逐股规范化、就绪门槛、已知事件/RAW断口交叉核验、写入合法原始缓存
+    daily_ex_div_by_sym: dict[str, list[tuple[date, BaoAdjustFactorRow]]] = {}
+    for (ev_sym, ev_day), ev_row in daily_ex_dividend_rows.items():
+        daily_ex_div_by_sym.setdefault(ev_sym, []).append((ev_day, ev_row))
     obs_ready_dt = datetime(
         effective_obs.year,
         effective_obs.month,
@@ -835,9 +843,7 @@ def resolve_factor_series_for_symbols(
 
         # 交叉核验：若当日/期间按日清单报告了该股除权事件，单股完整序列必须包含且 foreAdjustFactor 一致
         cross_mismatch = False
-        for (ev_sym, ev_day), ev_row in daily_ex_dividend_rows.items():
-            if ev_sym != sym:
-                continue
+        for ev_day, ev_row in daily_ex_div_by_sym.get(sym, ()):
             matched = rows_by_op.get(ev_day)
             if matched is None:
                 cross_mismatch = True
@@ -882,14 +888,10 @@ def resolve_factor_series_for_symbols(
         series_by_symbol[sym] = series_obj
         refreshed_series_list.append(series_obj)
 
-    ex_div_events_by_sym: dict[str, tuple[date, ...]] = {}
-    for ev_sym, ev_day in daily_ex_dividend_rows:
-        ex_div_events_by_sym.setdefault(ev_sym, ())
-    if daily_ex_dividend_rows:
-        tmp_ev: dict[str, set[date]] = {}
-        for ev_sym, ev_day in daily_ex_dividend_rows:
-            tmp_ev.setdefault(ev_sym, set()).add(ev_day)
-        ex_div_events_by_sym = {s: tuple(sorted(ds)) for s, ds in tmp_ev.items()}
+    ex_div_events_by_sym: dict[str, tuple[date, ...]] = {
+        s: tuple(sorted({d for d, _ in ev_list}))
+        for s, ev_list in daily_ex_div_by_sym.items()
+    }
 
     status_out = "COMPLETED" if not failed_symbols else "PARTIAL_FAILED"
     return {
@@ -1116,54 +1118,62 @@ def detect_raw_preclose_gap_edges_by_symbol(
         if bars:
             valid_bars_by_sym[sym] = bars
 
-    # 对所有带有效 preclose 的待核交易日，一次批量只读 LATERAL 查 PG 紧邻前序有效交易 Bar（跳过停牌日）
+    # 对所有带有效 preclose 且可能存在 PG 更近前序有效 Bar 的交易日，分批只读 LATERAL 查 PG（跳过停牌日）
+    # 优化：若当前日与内存前序有效 Bar 仅差 1 个自然日，数学上 PG 绝不可能存在严格介于两者之间的交易日，无需查 PG。
     pg_prev_by_sym_day: dict[tuple[str, date], tuple[date, Decimal]] = {}
     query_syms: list[str] = []
     query_days: list[date] = []
     for sym, bars in valid_bars_by_sym.items():
+        prev_mem_d: date | None = None
         for d, _cur_c, cur_pc in bars:
-            if cur_pc is not None:
+            if cur_pc is not None and (prev_mem_d is None or (d - prev_mem_d).days > 1):
                 query_syms.append(sym)
                 query_days.append(d)
+            prev_mem_d = d
 
     if query_syms and isinstance(config, Mapping) and "postgresql" in config:
         from stock_a.storage.postgres import source_raw
 
+        _chunk_size = 10000
         try:
             with source_raw._transaction(
-                config, write=False, statement_timeout_ms=15000
+                config, write=False, statement_timeout_ms=30000
             ) as (_conn, cursor, _scope):
-                cursor.execute(
-                    """
-                    WITH targets AS (
-                        SELECT unnest(%s::text[]) AS source_symbol,
-                               unnest(%s::date[]) AS cur_session
+                for _off in range(0, len(query_syms), _chunk_size):
+                    cursor.execute(
+                        """
+                        WITH targets AS (
+                            SELECT unnest(%s::text[]) AS source_symbol,
+                                   unnest(%s::date[]) AS cur_session
+                        )
+                        SELECT t.source_symbol, t.cur_session, prev.session_date, prev.raw_close
+                        FROM targets t
+                        CROSS JOIN LATERAL (
+                            SELECT p.session_date, p.raw_close
+                            FROM stock.source_raw_daily p
+                            WHERE p.source_symbol = t.source_symbol
+                              AND p.session_date < t.cur_session
+                              AND p.bar_status = 'TARGET_PRESENT'
+                              AND p.raw_close_quality = 'OBSERVED'
+                              AND p.raw_close > 0
+                              AND (
+                                  p.raw_tradestatus_value IS NULL
+                                  OR p.raw_tradestatus_value::text <> '0'
+                              )
+                            ORDER BY p.session_date DESC
+                            LIMIT 1
+                        ) prev
+                        """,
+                        (
+                            query_syms[_off : _off + _chunk_size],
+                            query_days[_off : _off + _chunk_size],
+                        ),
                     )
-                    SELECT t.source_symbol, t.cur_session, prev.session_date, prev.raw_close
-                    FROM targets t
-                    CROSS JOIN LATERAL (
-                        SELECT p.session_date, p.raw_close
-                        FROM stock.source_raw_daily p
-                        WHERE p.source_symbol = t.source_symbol
-                          AND p.session_date < t.cur_session
-                          AND p.bar_status = 'TARGET_PRESENT'
-                          AND p.raw_close_quality = 'OBSERVED'
-                          AND p.raw_close > 0
-                          AND (
-                              p.raw_tradestatus_value IS NULL
-                              OR p.raw_tradestatus_value::text <> '0'
-                          )
-                        ORDER BY p.session_date DESC
-                        LIMIT 1
-                    ) prev
-                    """,
-                    (query_syms, query_days),
-                )
-                for row in cursor.fetchall():
-                    pg_prev_by_sym_day[(str(row[0]).upper(), row[1])] = (
-                        row[2],
-                        Decimal(str(row[3])),
-                    )
+                    for row in cursor.fetchall():
+                        pg_prev_by_sym_day[(str(row[0]).upper(), row[1])] = (
+                            row[2],
+                            Decimal(str(row[3])),
+                        )
         except Exception as exc:  # noqa: BLE001
             raise BaoAdjustFactorError(
                 "RAW_PRECLOSE_GAP_PG_CHECK_FAILED",
@@ -1342,17 +1352,18 @@ def persist_factor_resolution_in_cursor(
     )
     changed_event_syms = tuple(sym_res.get("changed_event_symbols") or ())
     if changed_event_syms and not mark_reconciled:
-        cursor.execute(
-            """
-            UPDATE stock.source_session_completeness
-            SET exdiv_check_status = 'PENDING',
-                updated_at = now()
-            WHERE source_domain = 'BAOSTOCK_QFQ'
-              AND session_date = %s
-              AND exdiv_check_status = 'CLEAN'
-            """,
-            (through_session,),
-        )
+        for pending_day in sorted({through_session, observation_session}):
+            cursor.execute(
+                """
+                UPDATE stock.source_session_completeness
+                SET exdiv_check_status = 'PENDING',
+                    updated_at = now()
+                WHERE source_domain = 'BAOSTOCK_QFQ'
+                  AND session_date = %s
+                  AND exdiv_check_status = 'CLEAN'
+                """,
+                (pending_day,),
+            )
     adv_count = 0
     if adv_syms:
         series_map = scoped.get("series_by_symbol") or {}
