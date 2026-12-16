@@ -1064,6 +1064,28 @@ def build_local_qfq_records_for_symbols(
             continue
 
         present_rows = sum(1 for r in sym_records if r.qfq_observation is not None)
+        if sym_fields:
+            sym_records = [
+                (
+                    BaoStockPriceWindowRecord(
+                        source_symbol=r.source_symbol,
+                        requested_source_code=r.requested_source_code,
+                        source_code=r.source_code,
+                        session_date=r.session_date,
+                        raw_observation=r.raw_observation,
+                        qfq_ohlc=r.qfq_ohlc,
+                        qfq_observation=r.qfq_observation,
+                        response_fields_by_coordinate={"FORWARD_ADJUSTED": sym_fields},
+                        raw_captured_at=r.raw_captured_at,
+                        qfq_captured_at=r.qfq_captured_at,
+                        coverage_status=r.coverage_status,
+                        valuation=r.valuation,
+                    )
+                    if r.qfq_observation is None and not r.response_fields_by_coordinate
+                    else r
+                )
+                for r in sym_records
+            ]
         qfq_ok_symbols.append(sym)
         qfq_records_by_symbol[sym] = sym_records
         qfq_attempts[sym] = {
@@ -1086,6 +1108,162 @@ def build_local_qfq_records_for_symbols(
     }
 
 
+def _resolve_authoritative_calendar_for_gap_check(
+    cutoff: date,
+    *,
+    min_obs_date: date | None,
+    official_sessions: Sequence[date] | None = None,
+) -> tuple[date, ...]:
+    """解析覆盖 [min_obs_date, cutoff] 的权威官方交易日历，供跨日内部缺 Bar 核验统一复用。"""
+    from stock_a.application.trading_day_resolver import _load_sessions_through
+
+    if official_sessions:
+        cand_cal = tuple(
+            sorted({d for d in official_sessions if type(d) is date and d <= cutoff})
+        )
+        if cand_cal and (min_obs_date is None or cand_cal[0] <= min_obs_date):
+            return cand_cal
+    auth_cal = tuple(
+        sorted({d for d in _load_sessions_through(cutoff) if type(d) is date})
+    )
+    if auth_cal and (min_obs_date is None or auth_cal[0] <= min_obs_date):
+        return auth_cal
+    if official_sessions:
+        return tuple(
+            sorted({d for d in official_sessions if type(d) is date and d <= cutoff})
+        )
+    return auth_cal
+
+
+def _find_unexplained_mid_days_in_cursor(
+    cursor: Any | None,
+    *,
+    edge_pairs: Sequence[tuple[str, date, date]],
+    known_suspended_by_symbol: Mapping[str, set[date]],
+    cutoff: date,
+    official_sessions: Sequence[date] | None = None,
+    check_pg_suspended_rows: bool = False,
+) -> dict[tuple[str, date, date], tuple[date, ...]]:
+    """S14-3 / S15-3：统一核验每条 (sym, prev_d, cur_d) 跨日边之间的官方交易日是否全有权威非交易证据。
+
+    严格区分「确证停牌/非上市」与「真实内部缺失交易 Bar」：
+    - 权威非交易证据包括：调用方已知停牌日、PG 已存停牌行（tradestatus='0'）、
+      完整 BAOSTOCK_UNIVERSE 目录确证停牌（SUSPENDED）、主资料非上市区间（< ipo_date 或 > out_date）；
+    - 无中间官方交易日（如相邻交易日）时零 SQL 开销直接返回空 dict；
+    - 返回每条存在未解释中间官方交易日的边及其缺失日集合。
+    """
+    from bisect import bisect_left, bisect_right
+
+    if not edge_pairs:
+        return {}
+    min_obs_date = min(prev_d for _sym, prev_d, _cur_d in edge_pairs)
+    cal_sessions = _resolve_authoritative_calendar_for_gap_check(
+        cutoff,
+        min_obs_date=min_obs_date,
+        official_sessions=official_sessions,
+    )
+    if not cal_sessions:
+        return {}
+
+    unexplained_mid_days_by_sym: dict[str, set[date]] = {}
+    candidate_mids_by_edge: dict[tuple[str, date, date], list[date]] = {}
+    all_mid_days: set[date] = set()
+    for sym, prev_d, cur_d in edge_pairs:
+        sym_u = sym.upper()
+        lo = bisect_right(cal_sessions, prev_d)
+        hi = bisect_left(cal_sessions, cur_d)
+        if hi <= lo:
+            continue
+        susp_set = known_suspended_by_symbol.get(sym_u, set())
+        mids = [m_d for m_d in cal_sessions[lo:hi] if m_d not in susp_set]
+        if mids:
+            candidate_mids_by_edge[(sym_u, prev_d, cur_d)] = mids
+            unexplained_mid_days_by_sym.setdefault(sym_u, set()).update(mids)
+            all_mid_days.update(mids)
+
+    if not candidate_mids_by_edge:
+        return {}
+
+    pg_suspended_pairs: set[tuple[str, date]] = set()
+    dir_suspended_pairs: set[tuple[str, date]] = set()
+    listing_bounds_by_sym: dict[str, tuple[date | None, date | None]] = {}
+    if cursor is not None and unexplained_mid_days_by_sym and all_mid_days:
+        check_syms = sorted(unexplained_mid_days_by_sym.keys())
+        check_days = sorted(all_mid_days)
+        if check_pg_suspended_rows:
+            cursor.execute(
+                """
+                SELECT source_symbol, session_date
+                FROM stock.source_raw_daily
+                WHERE source_symbol = ANY(%s::text[])
+                  AND session_date = ANY(%s::date[])
+                  AND bar_status = 'TARGET_PRESENT'
+                  AND raw_tradestatus_quality = 'OBSERVED'
+                  AND raw_tradestatus_value::text = '0'
+                """,
+                (check_syms, check_days),
+            )
+            for r in cursor.fetchall():
+                if r[0] and type(r[1]) is date:
+                    pg_suspended_pairs.add((str(r[0]).upper(), r[1]))
+        cursor.execute(
+            """
+            SELECT d.source_symbol, d.session_date
+            FROM stock.source_baostock_session_directory d
+            JOIN stock.source_session_completeness u
+              ON u.source_domain = 'BAOSTOCK_UNIVERSE'
+             AND u.session_date = d.session_date
+             AND u.completeness_status = 'COMPLETE'
+             AND u.scope_capture_id = d.source_capture_id
+            WHERE d.source_symbol = ANY(%s::text[])
+              AND d.session_date = ANY(%s::date[])
+              AND d.trade_status = 'SUSPENDED'
+            """,
+            (check_syms, check_days),
+        )
+        for r in cursor.fetchall():
+            if r[0] and type(r[1]) is date:
+                dir_suspended_pairs.add((str(r[0]).upper(), r[1]))
+        cursor.execute(
+            """
+            SELECT source_symbol, min(ipo_date), max(out_date)
+            FROM stock.source_baostock_stock_basic
+            WHERE source_symbol = ANY(%s::text[])
+            GROUP BY source_symbol
+            """,
+            (check_syms,),
+        )
+        for r in cursor.fetchall():
+            if r[0]:
+                ipo_d = r[1] if type(r[1]) is date else None
+                out_d = r[2] if type(r[2]) is date else None
+                listing_bounds_by_sym[str(r[0]).upper()] = (ipo_d, out_d)
+
+    def _mid_day_legally_untraded(sym_u: str, m_d: date) -> bool:
+        if (sym_u, m_d) in pg_suspended_pairs:
+            return True
+        if (sym_u, m_d) in dir_suspended_pairs:
+            return True
+        bounds = listing_bounds_by_sym.get(sym_u)
+        if bounds is not None:
+            ipo_d, out_d = bounds
+            if ipo_d is not None and m_d < ipo_d:
+                return True
+            if out_d is not None and m_d > out_d:
+                return True
+        return False
+
+    out: dict[tuple[str, date, date], tuple[date, ...]] = {}
+    for edge_key, mids in candidate_mids_by_edge.items():
+        sym_u = edge_key[0]
+        missing = tuple(
+            m_d for m_d in mids if not _mid_day_legally_untraded(sym_u, m_d)
+        )
+        if missing:
+            out[edge_key] = missing
+    return out
+
+
 def detect_raw_preclose_gap_edges_by_symbol(
     raw_observations_by_symbol: Mapping[
         str,
@@ -1093,25 +1271,33 @@ def detect_raw_preclose_gap_edges_by_symbol(
     ],
     *,
     config: Mapping[str, Any] | None = None,
+    official_sessions: Sequence[date] | None = None,
+    internal_gap_days_out: dict[str, tuple[date, ...]] | None = None,
 ) -> dict[str, tuple[RawPrecloseGapEdge, ...]]:
-    """S09-3：基于真实紧邻前序有效交易 Bar（综合本次输入与 PG 已存历史，自动跳过停牌日），精确检测 RAW preclose 断口边。
+    """S09-3 / S15-3：基于真实紧邻前序有效交易 Bar（综合本次输入与 PG 已存历史），精确检测 RAW preclose 断口边。
 
-    - 解决跨停牌除权（事件生效日在停牌期，复牌日不等于除权日）与稀疏补缺（PG 已有中间有效 Bar）误判；
+    - 严格区分确证停牌/非上市与未知缺 Bar：中间全为确证停牌/非上市时正常检出跨停牌除权边；
+      中间存在无权威非交易证据的官方交易日（未知缺 Bar）时绝不伪造除权边，并通过 internal_gap_days_out 诚实暴露缺失日；
     - 严禁吞掉 PG 预检异常后宣称无断口。
     """
     from stock_a.sources.baostock.adjust_factors import _fraction_to_exact_decimal
 
     valid_bars_by_sym: dict[str, list[tuple[date, Decimal, Decimal | None]]] = {}
+    mem_suspended_by_sym: dict[str, set[date]] = {}
+    max_obs_date: date | None = None
     for sym, obs_map in raw_observations_by_symbol.items():
         if not obs_map:
             continue
         bars: list[tuple[date, Decimal, Decimal | None]] = []
         for d in sorted(obs_map):
+            if max_obs_date is None or d > max_obs_date:
+                max_obs_date = d
             obs = obs_map[d][0]
             if (
                 obs.tradestatus.quality == "OBSERVED"
                 and str(obs.tradestatus.value or "") == "0"
             ):
+                mem_suspended_by_sym.setdefault(sym.upper(), set()).add(d)
                 continue
             if obs.close.quality != "OBSERVED" or obs.close.value is None:
                 continue
@@ -1140,7 +1326,36 @@ def detect_raw_preclose_gap_edges_by_symbol(
                 query_days.append(d)
             prev_mem_d = d
 
-    if query_syms and isinstance(config, Mapping) and "postgresql" in config:
+    has_pg = isinstance(config, Mapping) and "postgresql" in config
+    candidate_edges: list[tuple[str, date, date, Decimal, Decimal]] = []
+    cross_day_pairs: list[tuple[str, date, date]] = []
+
+    def _collect_candidates() -> None:
+        for sym, bars in sorted(valid_bars_by_sym.items()):
+            mem_prev_day: date | None = None
+            mem_prev_close: Decimal | None = None
+            for d, cur_close, cur_preclose in bars:
+                if cur_preclose is not None:
+                    pg_prev = pg_prev_by_sym_day.get((sym.upper(), d))
+                    real_prev_day: date | None = mem_prev_day
+                    real_prev_close: Decimal | None = mem_prev_close
+                    if pg_prev is not None:
+                        pg_d, pg_c = pg_prev
+                        if real_prev_day is None or pg_d > real_prev_day:
+                            real_prev_day = pg_d
+                            real_prev_close = pg_c
+                    if real_prev_day is not None and real_prev_close is not None:
+                        if (d - real_prev_day).days > 1:
+                            cross_day_pairs.append((sym.upper(), real_prev_day, d))
+                        if cur_preclose != real_prev_close:
+                            candidate_edges.append(
+                                (sym, real_prev_day, d, real_prev_close, cur_preclose)
+                            )
+                mem_prev_day = d
+                mem_prev_close = cur_close
+
+    unexplained_by_edge: dict[tuple[str, date, date], tuple[date, ...]] = {}
+    if has_pg and (query_syms or valid_bars_by_sym):
         from stock_a.storage.postgres import source_raw
 
         _chunk_size = 10000
@@ -1183,37 +1398,53 @@ def detect_raw_preclose_gap_edges_by_symbol(
                             row[2],
                             Decimal(str(row[3])),
                         )
+                _collect_candidates()
+                if cross_day_pairs and max_obs_date is not None:
+                    unexplained_by_edge = _find_unexplained_mid_days_in_cursor(
+                        cursor,
+                        edge_pairs=cross_day_pairs,
+                        known_suspended_by_symbol=mem_suspended_by_sym,
+                        cutoff=max_obs_date,
+                        official_sessions=official_sessions,
+                        check_pg_suspended_rows=True,
+                    )
         except Exception as exc:  # noqa: BLE001
             raise BaoAdjustFactorError(
                 "RAW_PRECLOSE_GAP_PG_CHECK_FAILED",
                 f"RAW preclose 紧邻前序有效 Bar PG 只读预检失败，拒绝假定无断口：{exc}",
             ) from exc
+    else:
+        _collect_candidates()
+        if cross_day_pairs and max_obs_date is not None and official_sessions:
+            unexplained_by_edge = _find_unexplained_mid_days_in_cursor(
+                None,
+                edge_pairs=cross_day_pairs,
+                known_suspended_by_symbol=mem_suspended_by_sym,
+                cutoff=max_obs_date,
+                official_sessions=official_sessions,
+                check_pg_suspended_rows=False,
+            )
+
+    if unexplained_by_edge and isinstance(internal_gap_days_out, dict):
+        gap_agg: dict[str, set[date]] = {}
+        for (sym_u, _pd, _cd), m_days in unexplained_by_edge.items():
+            gap_agg.setdefault(sym_u, set()).update(m_days)
+        for sym_u, m_set in sorted(gap_agg.items()):
+            internal_gap_days_out[sym_u] = tuple(sorted(m_set))
 
     gap_edges_by_sym: dict[str, list[RawPrecloseGapEdge]] = {}
-    for sym, bars in sorted(valid_bars_by_sym.items()):
-        mem_prev_day: date | None = None
-        mem_prev_close: Decimal | None = None
-        for d, cur_close, cur_preclose in bars:
-            if cur_preclose is not None:
-                pg_prev = pg_prev_by_sym_day.get((sym.upper(), d))
-                real_prev_day: date | None = mem_prev_day
-                real_prev_close: Decimal | None = mem_prev_close
-                if pg_prev is not None:
-                    pg_d, pg_c = pg_prev
-                    if real_prev_day is None or pg_d > real_prev_day:
-                        real_prev_day = pg_d
-                        real_prev_close = pg_c
-                if real_prev_close is not None and cur_preclose != real_prev_close:
-                    gap_edges_by_sym.setdefault(sym, []).append(
-                        RawPrecloseGapEdge(
-                            prev_session=real_prev_day,
-                            current_session=d,
-                            prev_raw_close=real_prev_close,
-                            current_raw_preclose=cur_preclose,
-                        )
-                    )
-            mem_prev_day = d
-            mem_prev_close = cur_close
+    for sym, real_prev_day, d, real_prev_close, cur_preclose in candidate_edges:
+        if (sym.upper(), real_prev_day, d) in unexplained_by_edge:
+            # S15-3：中间存在未知缺 Bar，严禁将缺行情价差伪造为除权事件
+            continue
+        gap_edges_by_sym.setdefault(sym, []).append(
+            RawPrecloseGapEdge(
+                prev_session=real_prev_day,
+                current_session=d,
+                prev_raw_close=real_prev_close,
+                current_raw_preclose=cur_preclose,
+            )
+        )
 
     return {s: tuple(edges) for s, edges in sorted(gap_edges_by_sym.items()) if edges}
 
@@ -1416,12 +1647,13 @@ def detect_factor_driven_rebase_candidates_in_cursor(
     *,
     factor_series_by_symbol: Mapping[str, BaoAdjustFactorSeries],
     through_session: date,
+    official_sessions: Sequence[date] | None = None,
     stats_out: dict[str, int] | None = None,
     reconcile_report_out: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, tuple[date, ...]]:
-    """S07-3 / S08 / S09-2：对受影响证券精确比较 PG 已存 RAW3*foreAdjustFactor 与已存 QFQ2，并输出三态核证证据。
+    """S07-3 / S08 / S09-2 / S15-3：对受影响证券精确比较 PG 已存 RAW3*foreAdjustFactor 与已存 QFQ2，并输出三态核证证据。
 
-    - 严禁把零行、缺因子锚点、超因子覆盖区间、缺 QFQ 或存在 > through_session 的已存行当成“相等”；
+    - 严禁把零行、缺因子锚点、超因子覆盖区间、缺 QFQ、存在 > through_session 的已存行或存在真实内部缺 Bar 当成“相等”；
     - reconcile_report_out（若提供）为每只股票记录 status ∈ {'DIFF', 'VERIFIED_EQUAL', 'UNVERIFIED'} 及精确原因；
     - 仅当 status == 'VERIFIED_EQUAL' 时才允许上游将 RECONCILE_REQUIRED 关闭为 RECONCILED。
     """
@@ -1512,6 +1744,8 @@ def detect_factor_driven_rebase_candidates_in_cursor(
             "missing_qfq_rows": 0,
             "recoverable_missing_qfq_rows": 0,
             "diff_dates": [],
+            "valid_bar_days": [],
+            "suspended_days": set(),
         }
         for sym in syms
     }
@@ -1538,6 +1772,17 @@ def detect_factor_driven_rebase_candidates_in_cursor(
             if qfq_bar_status == "TARGET_PRESENT":
                 st["missing_qfq_rows"] += 1
             continue
+        if (
+            rd["raw_tradestatus_quality"] == "OBSERVED"
+            and str(rd["raw_tradestatus_value"] or "") == "0"
+        ):
+            st["suspended_days"].add(sdate)
+        elif (
+            rd["raw_close_quality"] == "OBSERVED"
+            and rd["raw_close"] is not None
+            and Decimal(str(rd["raw_close"])) > Decimal("0")
+        ):
+            st["valid_bar_days"].append(sdate)
         if sdate < series.query_start_date or sdate > series.observed_through_session:
             st["uncovered_range_rows"] += 1
             continue
@@ -1576,11 +1821,36 @@ def detect_factor_driven_rebase_candidates_in_cursor(
         if changed:
             st["diff_dates"].append(sdate)
 
+    # S15-3：仅对本批待对账证券核验已存有效观测区间内是否存在真实内部缺 Bar（复用权威官方日历与停牌/非上市证据），
+    # 防止首次因子承接因内部缺 Bar 保留的 RECONCILE_REQUIRED 在下游对账时被 VERIFIED_EQUAL 错误关闭。
+    reconcile_edge_pairs: list[tuple[str, date, date]] = []
+    known_susp_map: dict[str, set[date]] = {}
+    for sym in syms:
+        st = per_sym_stats[sym]
+        known_susp_map[sym] = st["suspended_days"]
+        vdays = st["valid_bar_days"]
+        for idx in range(1, len(vdays)):
+            if (vdays[idx] - vdays[idx - 1]).days > 1:
+                reconcile_edge_pairs.append((sym, vdays[idx - 1], vdays[idx]))
+    internal_gaps_by_sym: dict[str, set[date]] = {}
+    if reconcile_edge_pairs:
+        unexp_edges = _find_unexplained_mid_days_in_cursor(
+            cursor,
+            edge_pairs=reconcile_edge_pairs,
+            known_suspended_by_symbol=known_susp_map,
+            cutoff=through_session,
+            official_sessions=official_sessions,
+            check_pg_suspended_rows=False,
+        )
+        for (g_sym, _pd, _cd), m_days in unexp_edges.items():
+            internal_gaps_by_sym.setdefault(g_sym, set()).update(m_days)
+
     out: dict[str, tuple[date, ...]] = {}
     for sym in syms:
         st = per_sym_stats[sym]
         series = factor_series_by_symbol[sym]
         ch_days: list[date] = st["diff_dates"]
+        sym_internal_gaps = tuple(sorted(internal_gaps_by_sym.get(sym, ())))
         if ch_days:
             min_ch = min(ch_days)
             ev_days = tuple(
@@ -1590,7 +1860,9 @@ def detect_factor_driven_rebase_candidates_in_cursor(
             )
             out[sym] = ev_days if ev_days else (min_ch,)
             sym_status = "DIFF"
-            sym_reasons: tuple[str, ...] = ()
+            sym_reasons: tuple[str, ...] = (
+                ("INTERNAL_RAW_GAP_UNVERIFIED",) if sym_internal_gaps else ()
+            )
         else:
             reasons_list: list[str] = []
             if st["total_rows"] == 0:
@@ -1605,6 +1877,8 @@ def detect_factor_driven_rebase_candidates_in_cursor(
                 reasons_list.append("MISSING_QFQ_FOR_PRESENT_RAW")
             if st["compared_rows"] == 0:
                 reasons_list.append("ZERO_COMPARED_PRICE_ROWS")
+            if sym_internal_gaps:
+                reasons_list.append("INTERNAL_RAW_GAP_UNVERIFIED")
             if reasons_list:
                 sym_status = "UNVERIFIED"
                 sym_reasons = tuple(reasons_list)
@@ -1623,6 +1897,7 @@ def detect_factor_driven_rebase_candidates_in_cursor(
                 "missing_qfq_rows": st["missing_qfq_rows"],
                 "recoverable_missing_qfq_rows": st["recoverable_missing_qfq_rows"],
                 "diff_count": len(ch_days),
+                "internal_gap_days": tuple(d.isoformat() for d in sym_internal_gaps),
             }
     return out
 
@@ -1833,10 +2108,6 @@ def detect_stored_raw_preclose_gap_edges_in_cursor(
     - 若中间存在无确证停牌/非上市证据的官方交易日（真实缺失交易 Bar），绝不把缺行情价差误判为除权事件，
       同时将缺失中间日记录到 internal_gap_days_out，供上游诚实标记未核并引导补缺，绝不把缺口当无事发生。
     """
-    from bisect import bisect_left, bisect_right
-
-    from stock_a.application.trading_day_resolver import _load_sessions_through
-
     norm_syms = sorted(
         {str(s).strip().upper() for s in symbols if isinstance(s, str) and s.strip()}
     )
@@ -1889,99 +2160,22 @@ def detect_stored_raw_preclose_gap_edges_in_cursor(
     if not valid_bars_by_sym:
         return {}
 
-    # 确定权威官方交易日历（覆盖 [min_obs_date, cutoff]）
-    cal_sessions: tuple[date, ...] = ()
-    if official_sessions:
-        cand_cal = tuple(
-            sorted({d for d in official_sessions if type(d) is date and d <= cutoff})
-        )
-        if cand_cal and min_obs_date is not None and cand_cal[0] <= min_obs_date:
-            cal_sessions = cand_cal
-    if not cal_sessions:
-        auth_cal = tuple(
-            sorted({d for d in _load_sessions_through(cutoff) if type(d) is date})
-        )
-        if auth_cal and min_obs_date is not None and auth_cal[0] <= min_obs_date:
-            cal_sessions = auth_cal
-        elif official_sessions:
-            cal_sessions = tuple(
-                sorted(
-                    {d for d in official_sessions if type(d) is date and d <= cutoff}
-                )
-            )
-        else:
-            cal_sessions = auth_cal
-
-    # 第一遍：收集需要核验中间交易日停牌/非上市证据的候选边
-    unexplained_mid_days_by_sym: dict[str, set[date]] = {}
-    all_mid_days: set[date] = set()
+    stored_edge_pairs: list[tuple[str, date, date]] = []
     for sym, bars in valid_bars_by_sym.items():
-        susp_set = suspended_days_by_sym.get(sym, set())
         for idx in range(1, len(bars)):
             prev_d = bars[idx - 1][0]
             cur_d = bars[idx][0]
-            if not cal_sessions:
-                continue
-            lo = bisect_right(cal_sessions, prev_d)
-            hi = bisect_left(cal_sessions, cur_d)
-            if hi > lo:
-                for m_d in cal_sessions[lo:hi]:
-                    if m_d not in susp_set:
-                        unexplained_mid_days_by_sym.setdefault(sym, set()).add(m_d)
-                        all_mid_days.add(m_d)
+            if (cur_d - prev_d).days > 1:
+                stored_edge_pairs.append((sym, prev_d, cur_d))
 
-    # 仅对存在未解释中间交易日的证券，批量只读核查目录确证停牌与主资料非上市区间
-    dir_suspended_pairs: set[tuple[str, date]] = set()
-    listing_bounds_by_sym: dict[str, tuple[date | None, date | None]] = {}
-    if unexplained_mid_days_by_sym and all_mid_days:
-        check_syms = sorted(unexplained_mid_days_by_sym.keys())
-        check_days = sorted(all_mid_days)
-        cursor.execute(
-            """
-            SELECT d.source_symbol, d.session_date
-            FROM stock.source_baostock_session_directory d
-            JOIN stock.source_session_completeness u
-              ON u.source_domain = 'BAOSTOCK_UNIVERSE'
-             AND u.session_date = d.session_date
-             AND u.completeness_status = 'COMPLETE'
-             AND u.scope_capture_id = d.source_capture_id
-            WHERE d.source_symbol = ANY(%s::text[])
-              AND d.session_date = ANY(%s::date[])
-              AND d.trade_status = 'SUSPENDED'
-            """,
-            (check_syms, check_days),
-        )
-        for r in cursor.fetchall():
-            if r[0] and type(r[1]) is date:
-                dir_suspended_pairs.add((str(r[0]).upper(), r[1]))
-        cursor.execute(
-            """
-            SELECT source_symbol, min(ipo_date), max(out_date)
-            FROM stock.source_baostock_stock_basic
-            WHERE source_symbol = ANY(%s::text[])
-            GROUP BY source_symbol
-            """,
-            (check_syms,),
-        )
-        for r in cursor.fetchall():
-            if r[0]:
-                ipo_d = r[1] if type(r[1]) is date else None
-                out_d = r[2] if type(r[2]) is date else None
-                listing_bounds_by_sym[str(r[0]).upper()] = (ipo_d, out_d)
-
-    def _mid_day_legally_untraded(sym: str, m_d: date) -> bool:
-        if m_d in suspended_days_by_sym.get(sym, ()):
-            return True
-        if (sym, m_d) in dir_suspended_pairs:
-            return True
-        bounds = listing_bounds_by_sym.get(sym)
-        if bounds is not None:
-            ipo_d, out_d = bounds
-            if ipo_d is not None and m_d < ipo_d:
-                return True
-            if out_d is not None and m_d > out_d:
-                return True
-        return False
+    unexplained_by_edge = _find_unexplained_mid_days_in_cursor(
+        cursor,
+        edge_pairs=stored_edge_pairs,
+        known_suspended_by_symbol=suspended_days_by_sym,
+        cutoff=cutoff,
+        official_sessions=official_sessions,
+        check_pg_suspended_rows=False,
+    )
 
     edges_by_sym: dict[str, list[RawPrecloseGapEdge]] = {}
     for sym, bars in sorted(valid_bars_by_sym.items()):
@@ -1989,15 +2183,9 @@ def detect_stored_raw_preclose_gap_edges_in_cursor(
         for idx in range(1, len(bars)):
             prev_d, prev_c, _ = bars[idx - 1]
             cur_d, _cur_c, cur_pc = bars[idx]
-            has_real_missing_mid = False
-            if cal_sessions:
-                lo = bisect_right(cal_sessions, prev_d)
-                hi = bisect_left(cal_sessions, cur_d)
-                for m_d in cal_sessions[lo:hi]:
-                    if not _mid_day_legally_untraded(sym, m_d):
-                        has_real_missing_mid = True
-                        sym_missing_mid.add(m_d)
-            if has_real_missing_mid:
+            missing_mid = unexplained_by_edge.get((sym, prev_d, cur_d))
+            if missing_mid:
+                sym_missing_mid.update(missing_mid)
                 # 中间存在真实缺失交易 Bar：严禁把缺行情产生的价差误判为除权事件
                 continue
             if cur_pc is not None and cur_pc != prev_c:
@@ -2294,6 +2482,7 @@ def adopt_legacy_qfq_adjust_factors(
                 cur_w,
                 factor_series_by_symbol=ok_series,
                 through_session=cutoff,
+                official_sessions=official_sessions,
                 reconcile_report_out=rec_rep,
             )
             verified_equal_map = {

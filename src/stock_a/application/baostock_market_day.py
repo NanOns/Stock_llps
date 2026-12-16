@@ -577,7 +577,9 @@ def fetch_baostock_market_day_window(
             # 由外层先独立提交合法 RAW3 再透传因子异常，杜绝因后续因子异常丢弃合法 RAW。
             try:
                 raw_gap_edges_map = detect_raw_preclose_gap_edges_by_symbol(
-                    raw_obs_by_sym, config=config
+                    raw_obs_by_sym,
+                    config=config,
+                    official_sessions=official_sessions,
                 )
                 factor_resolution = resolve_factor_series_for_symbols(
                     symbols=eligible_qfq_syms,

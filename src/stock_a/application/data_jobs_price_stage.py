@@ -1373,25 +1373,26 @@ def _execute_baostock_source_stage(
         live_callback: Any = None,
         count_login_batches_once: bool = True,
     ) -> bool:
-        """S14-1：按逐股真实缺失的连续交易日段组织子 capture 持久化 RAW。
+        """S14-1 / S15-1 / S15-2：按逐股真实待写连续交易日段组织子 capture 持久化 RAW。
 
-        - 若为 explicit_recompute 或所有待写股的待写日都完整覆盖 sessions，直接走父 source_capture_id；
-        - 否则按连续交易日段分组创建/复用范围自洽的子 capture，严禁把同批他股缺口或非连续区间
-          内已存合法日写入，同时保证每个子 capture 的 range/eligible/response_row_count 语义自洽。
+        - 仅当所有待写股的本次实际记录日都完整覆盖各自 eligible_sessions_by_symbol 时，才直接走父 source_capture_id；
+          显式 RECOMPUTE 多日部分成功（如按日快路径第 N 日失败/风控仅返回前序合法日）绝不走父窗口，
+          而是按实际成功子范围独立提交合法 RAW，保留后段原有合法事实且不掩盖原始错误；
+        - 分段请求计数严格按该段内实际存在 raw_observation 的真实接口返回行数统计（绝不等于 len(seg)），
+          保证 0 行空响应归一化为 NO_DATA、>0 行归一化为 COMPLETED，不虚构行情记录。
         返回是否已消耗一次 budget 记账。
         """
         nonlocal login_used
         if not target_symbols:
             return False
-        full_sessions_set = set(sessions)
-        all_full_window = explicit_recompute or all(
-            {
+        all_full_window = all(
+            bool(eligible_sessions_by_symbol.get(s))
+            and {
                 r.session_date
                 for r in (records_by_symbol.get(s) or ())
                 if isinstance(r, BaoStockPriceWindowRecord)
             }
             == set(eligible_sessions_by_symbol.get(s, ()))
-            and set(eligible_sessions_by_symbol.get(s, ())) == full_sessions_set
             for s in target_symbols
         )
         budget_done = False
@@ -1487,8 +1488,18 @@ def _execute_baostock_source_stage(
                 chunk_raw_attempts: dict[str, Any] = {}
                 for s in chunk_syms:
                     base_att = dict(attempts_by_symbol[s])
-                    if base_att.get("status") == "RESPONSE_RECEIVED":
-                        base_att["response_row_count"] = len(seg)
+                    seg_obs_count = sum(
+                        1
+                        for d in seg
+                        if recs_by_sym_day[(s, d)].raw_observation is not None
+                    )
+                    att_status = str(base_att.get("status") or "")
+                    if att_status in {"RESPONSE_RECEIVED", "COMPLETED", "NO_DATA"}:
+                        base_att["response_row_count"] = seg_obs_count
+                        if att_status in {"COMPLETED", "NO_DATA"}:
+                            base_att["status"] = (
+                                "NO_DATA" if seg_obs_count == 0 else "COMPLETED"
+                            )
                     chunk_raw_attempts[s] = base_att
                 count_now = not budget_done
                 chunk_outcome = {
@@ -2057,7 +2068,9 @@ def _execute_baostock_source_stage(
             default_unit_contract_version=documented_units.version,
         )
         raw_gap_edges_rem = detect_raw_preclose_gap_edges_by_symbol(
-            raw_obs_from_pg, config=config
+            raw_obs_from_pg,
+            config=config,
+            official_sessions=official_sessions,
         )
         req_start_map = {
             sym: min(eligible_sessions_by_symbol[sym])
@@ -2214,11 +2227,13 @@ def _execute_baostock_source_stage(
     ).get("RAW_UNADJUSTED", {})
     day_complete_map = final_px_check.get("session_complete_by_day", {})
     day_row_count_map = final_px_check.get("session_row_count_by_day", {})
-    has_recompute_failures = explicit_recompute and any(
-        recompute_failed_symbols.values()
+    has_recompute_failures = explicit_recompute and (
+        any(recompute_failed_symbols.values()) or md_partial_failure_info is not None
     )
     window_complete = (
-        bool(final_px_check.get("complete")) and not has_recompute_failures
+        bool(final_px_check.get("complete"))
+        and not has_recompute_failures
+        and md_partial_failure_info is None
     )
     for unit in source_units:
         session = unit["target_session"]
@@ -2270,6 +2285,14 @@ def _execute_baostock_source_stage(
                     for coord, syms in recompute_failed_symbols.items()
                     if syms
                 )
+                if not failed_desc and md_partial_failure_info is not None:
+                    md_failed_days = ",".join(
+                        str(d)
+                        for d in (md_partial_failure_info.get("failed_sessions") or ())
+                    )
+                    failed_desc = (
+                        f"RAW_UNADJUSTED:{md_failed_days or 'PARTIAL_FAILURE'}"
+                    )
                 reason_code = "BAOSTOCK_RECOMPUTE_FETCH_FAILED"
                 reason_detail = (
                     f"显式来源重取存在未成功响应（{failed_desc}）；既有合法价格已保留"

@@ -329,6 +329,7 @@ def backfill_ex_dividend_qfq_history(
                     cursor,
                     factor_series_by_symbol=factor_check_series,
                     through_session=reconcile_upper,
+                    official_sessions=official_sessions,
                     stats_out=reconcile_scan_stats,
                     reconcile_report_out=reconcile_report,
                 )
@@ -1269,6 +1270,29 @@ def backfill_ex_dividend_qfq_history(
         pg_bounds_by_sym = {
             str(r[0]).upper(): (int(r[1] or 0), r[2], r[3]) for r in cursor.fetchall()
         }
+        # S15-3：核实换基股是否存在真实内部缺 Bar；存在真实内部缺 Bar 的股绝不允许关闭为 RECONCILED
+        internal_gap_syms_for_rebase: set[str] = {
+            s
+            for s, rep in reconcile_report.items()
+            if isinstance(rep, Mapping) and bool(rep.get("internal_gap_days"))
+        }
+        unchecked_rebase_syms = [
+            s for s in validated_symbols if s not in reconcile_report
+        ]
+        if unchecked_rebase_syms:
+            from stock_a.application.baostock_local_qfq import (
+                detect_stored_raw_preclose_gap_edges_in_cursor,
+            )
+
+            extra_internal_gaps: dict[str, tuple[date, ...]] = {}
+            detect_stored_raw_preclose_gap_edges_in_cursor(
+                cursor,
+                symbols=unchecked_rebase_syms,
+                cutoff=reconcile_upper,
+                official_sessions=official_sessions,
+                internal_gap_days_out=extra_internal_gaps,
+            )
+            internal_gap_syms_for_rebase.update(extra_internal_gaps.keys())
         fully_reconciled_syms: list[str] = []
         partial_reconciled_syms: list[str] = []
         for sym_v in validated_symbols:
@@ -1285,6 +1309,7 @@ def backfill_ex_dividend_qfq_history(
                 and max_obs_d is not None
                 and s_obj.query_start_date <= min_obs_d
                 and s_obj.observed_through_session >= max_obs_d
+                and sym_v not in internal_gap_syms_for_rebase
             ):
                 fully_reconciled_syms.append(sym_v)
             else:

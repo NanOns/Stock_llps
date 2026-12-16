@@ -2371,13 +2371,22 @@ def _same_row_value(left: Any, right: Any) -> bool:
     return left == right
 
 
-def _existing_raw_verified_valid(existing: Mapping[str, Any] | None) -> bool:
-    """判断已有行是否包含已落库合法 RAW（观测价或确证停牌），用于普通 FILL 防跨 capture 覆盖。"""
+def _existing_raw_verified_valid(
+    existing: Mapping[str, Any] | None,
+    *,
+    verified_suspended_nobar: bool = False,
+) -> bool:
+    """判断已有行是否包含已落库合法 RAW（观测价、确证停牌 Present 行或已核验合法停牌 NoBar 行），用于普通 FILL 防跨 capture 覆盖。"""
     if not isinstance(existing, Mapping):
         return False
     if existing.get("raw_source_capture_id") is None:
         return False
-    if existing.get("bar_status") != "TARGET_PRESENT":
+    bar_status = existing.get("bar_status")
+    if bar_status == "TARGET_MISSING":
+        return bool(
+            verified_suspended_nobar and existing.get("price_quality") == "UNKNOWN"
+        )
+    if bar_status != "TARGET_PRESENT":
         return False
     if existing.get("price_quality") == "OBSERVED":
         return True
@@ -2396,6 +2405,7 @@ def _merge_price_row(
     prior_statuses: Mapping[tuple[str, str], str | None],
     source_code: str,
     allow_revision: bool = False,
+    existing_raw_verified_nobar: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     """只补齐失败坐标；未授权修订时同一已成功捕获坐标内容变化即拒绝，普通 FILL 跨 capture 亦保护已存合法 RAW，授权修订时允许合法新响应替换且失败响应不覆盖旧好值。"""
     if existing is None:
@@ -2438,13 +2448,17 @@ def _merge_price_row(
     incoming_capture_id = incoming.get("source_capture_id")
     raw_same_capture = existing.get("raw_source_capture_id") == incoming_capture_id
     qfq_same_capture = existing.get("qfq_source_capture_id") == incoming_capture_id
-    # S14-1：普通 FILL（allow_revision=False）下，若目标行已存在来自其他捕获的合法 RAW，
-    # 严禁因同批他股缺口或连续区间回包顺带覆盖已存合法 RAW 及其原始捕获证据。
+    # S14-1 / S15-1：普通 FILL（allow_revision=False）下，若目标行已存在来自其他捕获的合法 RAW
+    # （含观测价、确证停牌 Present 行或已核验合法停牌 NoBar 行），严禁因同批他股缺口或连续区间回包顺带覆盖原始捕获证据；
+    # 未知缺 Bar（非确证停牌 TARGET_MISSING）不满足保护条件，正常放行补缺。
     preserve_existing_raw = (
         not allow_revision
         and raw_incoming_complete
         and not raw_same_capture
-        and _existing_raw_verified_valid(existing)
+        and _existing_raw_verified_valid(
+            existing,
+            verified_suspended_nobar=existing_raw_verified_nobar,
+        )
     )
     eff_raw_incoming_complete = raw_incoming_complete and not preserve_existing_raw
     raw_was_complete = (
@@ -2648,6 +2662,70 @@ def persist_baostock_price_batch(
                     (str(existing["source_symbol"]), existing["session_date"])
                 ] = existing
 
+        # S15-1：仅在普通 FILL 且本批已有行中存在 TARGET_MISSING 占位时，
+        # 按 completeness_ledger 同口径核验哪些属于已核验合法确证停牌 NoBar 行（防跨 capture 无意义覆写），
+        # 未知缺 Bar 不在其中，正常允许补缺覆盖。
+        verified_nobar_raw_keys: set[tuple[str, date]] = set()
+        if not allow_revision and existing_rows:
+            nobar_cand_syms: list[str] = []
+            nobar_cand_days: list[date] = []
+            for (cand_sym, cand_day), ex_row in existing_rows.items():
+                if (
+                    ex_row.get("raw_source_capture_id") is not None
+                    and ex_row.get("bar_status") == "TARGET_MISSING"
+                    and ex_row.get("price_quality") == "UNKNOWN"
+                ):
+                    nobar_cand_syms.append(cand_sym)
+                    nobar_cand_days.append(cand_day)
+            if nobar_cand_syms:
+                cursor.execute(
+                    """
+                    WITH cands AS (
+                        SELECT unnest(%s::text[]) AS source_symbol,
+                               unnest(%s::date[]) AS session_date
+                    )
+                    SELECT p.source_symbol, p.session_date
+                    FROM cands x
+                    JOIN stock.source_raw_daily p
+                      ON p.source_symbol = x.source_symbol
+                     AND p.session_date = x.session_date
+                    JOIN stock.source_captures c
+                      ON c.capture_id = p.raw_source_capture_id
+                     AND c.provider = 'BAOSTOCK'
+                     AND c.validated_at IS NOT NULL
+                     AND p.session_date BETWEEN c.range_start_session AND c.range_end_session
+                    JOIN stock.source_capture_requests r
+                      ON r.capture_id = c.capture_id
+                     AND r.source_code = p.source_code
+                     AND lower(p.source_code) = lower(p.source_symbol)
+                     AND r.adjustment_flag = '3'
+                     AND r.attempt_count > 0
+                     AND (
+                         (r.request_status = 'NO_DATA' AND r.response_row_count = 0)
+                         OR (
+                             r.request_status = 'COMPLETED'
+                             AND r.response_row_count > 0
+                             AND r.completed_through_session >= r.eligible_end_session
+                         )
+                     )
+                    JOIN stock.source_baostock_session_directory d
+                      ON d.session_date = p.session_date
+                     AND d.source_symbol = p.source_symbol
+                     AND d.trade_status = 'SUSPENDED'
+                    JOIN stock.source_session_completeness u
+                      ON u.source_domain = 'BAOSTOCK_UNIVERSE'
+                     AND u.session_date = p.session_date
+                     AND u.completeness_status = 'COMPLETE'
+                     AND u.scope_capture_id = d.source_capture_id
+                    WHERE p.bar_status = 'TARGET_MISSING'
+                      AND p.price_quality = 'UNKNOWN'
+                    """,
+                    (nobar_cand_syms, nobar_cand_days),
+                )
+                for nb_sym, nb_day in cursor.fetchall():
+                    if nb_sym and type(nb_day) is date:
+                        verified_nobar_raw_keys.add((str(nb_sym).upper(), nb_day))
+
         desired_rows: dict[tuple[str, date], dict[str, Any]] = {}
         raw_rows_inserted = 0
         raw_rows_updated = 0
@@ -2753,6 +2831,9 @@ def persist_baostock_price_batch(
                 prior_statuses=previous_request_statuses,
                 source_code=source_code,
                 allow_revision=allow_revision,
+                existing_raw_verified_nobar=(
+                    (source_symbol.upper(), session) in verified_nobar_raw_keys
+                ),
             )
             desired_rows[key] = merged
             if _exdiv_comparison_basis_changed(existing, merged):
