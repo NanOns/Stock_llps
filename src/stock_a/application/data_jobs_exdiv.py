@@ -423,6 +423,56 @@ def run_ex_dividend_rebase_in_source_stage(
     if not sessions:
         return None, final_px_check, resolved_target_capture, None, None
 
+    # S13-3：在现役 Coordinator 真实来源阶段接通首次官方复权因子承接（覆盖全部存量证券，含仅历史存量股）。
+    # 0131 未迁移或全池已覆盖时零开销跳过；首次承接有剩余/失败时如实返回 INCOMPLETE，绝不掩盖。
+    from stock_a.storage.postgres import baostock_adjust_factors as _stage_factor_pg
+
+    if _stage_factor_pg.has_unadopted_legacy_adjust_factors(config, cutoff=cutoff):
+        from stock_a.application.baostock_local_qfq import (
+            adopt_legacy_qfq_adjust_factors,
+        )
+
+        adoption_res = adopt_legacy_qfq_adjust_factors(
+            config,
+            cutoff=cutoff,
+            official_sessions=official_sessions,
+            sdk_loader=(
+                plan.get("_baostock_sdk_loader") if isinstance(plan, Mapping) else None
+            ),
+            enforce_quota=True,
+        )
+        if isinstance(plan, dict):
+            plan["_legacy_factor_adoption"] = adoption_res
+        if bool(adoption_res.get("risk_control_blocked")):
+            from stock_a.application.trading_day_resolver import (
+                record_baostock_risk_control_block,
+            )
+
+            record_baostock_risk_control_block(
+                error_message="首次官方复权因子承接命中 BaoStock 风控黑名单（10001011），已立即长停保护。"
+            )
+            return (
+                {"status": "LEGACY_FACTOR_ADOPTION_BLOCKED", "adoption": adoption_res},
+                final_px_check,
+                resolved_target_capture,
+                "BAOSTOCK_IP_BLACKLIST_10001011",
+                "首次官方复权因子承接命中 BaoStock 风控黑名单（10001011），已保存已完成批次并停止。",
+            )
+        if not bool(adoption_res.get("coverage_complete")):
+            return (
+                {
+                    "status": "LEGACY_FACTOR_ADOPTION_INCOMPLETE",
+                    "adoption": adoption_res,
+                },
+                final_px_check,
+                resolved_target_capture,
+                "LEGACY_FACTOR_ADOPTION_INCOMPLETE",
+                (
+                    f"首次官方复权因子承接未完成（剩余未覆盖={adoption_res.get('remaining_uncovered_symbols', 0)}，"
+                    f"失败={len(adoption_res.get('failed_symbols') or {})}），已落库批次已保留，可正常重试断点续跑。"
+                ),
+            )
+
     target_day = (
         anchor_target_session
         if (
@@ -1717,12 +1767,15 @@ def detect_pending_exdiv_sessions_for_scope(
         for d in ordered
         if (d not in ledger_rows) or ledger_rows[d].get("exdiv_check_status") != "CLEAN"
     ]
-    # S08：若 PG 官方因子覆盖表存在未完成历史对账/换基（RECONCILE_REQUIRED）的证券（微秒级部分索引 EXISTS），
-    # 即使台账看似已 CLEAN，也必须将窗口最新日纳入待检，确保正常恢复入口自动接管未完成历史换基。
+    # S08/S13-3：若 PG 官方因子覆盖表存在未完成历史对账/换基（RECONCILE_REQUIRED）
+    # 或 0131 已迁移但尚有存量证券未完成首次官方因子承接，即使台账看似已 CLEAN 且无新增交易日，
+    # 也必须将窗口最新日纳入待检，确保正常 FILL/恢复入口自动接管并闭合。
     if not pending_days and ordered:
         from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
 
-        if factor_pg.has_unreconciled_adjust_factors(config):
+        if factor_pg.has_unreconciled_adjust_factors(
+            config
+        ) or factor_pg.has_unadopted_legacy_adjust_factors(config, cutoff=ordered[-1]):
             pending_days = [ordered[-1].isoformat()]
     return pending_days, []
 

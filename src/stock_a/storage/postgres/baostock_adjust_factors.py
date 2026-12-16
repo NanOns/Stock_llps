@@ -264,6 +264,88 @@ def has_unreconciled_adjust_factors(config: Mapping[str, Any]) -> bool:
         return has_unreconciled_adjust_factors_in_cursor(cursor)
 
 
+def has_unadopted_legacy_adjust_factors_in_cursor(
+    cursor: Any,
+    *,
+    cutoff: date,
+) -> bool:
+    """S13-3：检查 0131 已迁移后是否存在存量 RAW 证券（含活跃股与仅历史存量股）尚未完成官方因子覆盖。
+
+    0131 表未迁移时返回 False（绝不因新表缺失阻断或标脏既有历史业务）。
+    """
+    if type(cutoff) is not date or not adjust_factor_tables_available(cursor):
+        return False
+    cursor.execute(
+        """
+        SELECT 1
+        FROM (
+            SELECT source_symbol,
+                   min(session_date) AS min_d,
+                   max(session_date) AS max_d
+            FROM stock.source_raw_daily
+            WHERE session_date <= %s
+            GROUP BY source_symbol
+        ) s
+        LEFT JOIN stock.source_baostock_adjust_factor_coverage c
+          ON c.source_symbol = s.source_symbol
+        WHERE c.source_symbol IS NULL
+           OR c.query_start_date > s.min_d
+           OR c.observed_through_session < s.max_d
+        LIMIT 1
+        """,
+        (cutoff,),
+    )
+    return cursor.fetchone() is not None
+
+
+def has_unadopted_legacy_adjust_factors(
+    config: Mapping[str, Any],
+    *,
+    cutoff: date,
+) -> bool:
+    """独立只读事务检查是否存在尚未完成首次官方因子承接的存量证券。"""
+    if (
+        type(cutoff) is not date
+        or not isinstance(config, Mapping)
+        or "postgresql" not in config
+    ):
+        return False
+    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        return has_unadopted_legacy_adjust_factors_in_cursor(cursor, cutoff=cutoff)
+
+
+def mark_adjust_factor_reconcile_required_in_cursor(
+    cursor: Any,
+    *,
+    symbols: Sequence[str],
+) -> int:
+    """S13-1：RAW 实际业务字段发生修订且未同批重写 QFQ 时，同事务将已覆盖证券标为 RECONCILE_REQUIRED。
+
+    仅更新覆盖表中已存在且当前为 RECONCILED 的行，严禁为未覆盖证券伪造覆盖行；
+    0131 表未迁移时优雅返回 0（由同事务 BAOSTOCK_QFQ 台账 PENDING 兜底）。
+    """
+    norm_syms = sorted(
+        {str(s).strip().upper() for s in symbols if isinstance(s, str) and s.strip()}
+    )
+    if not norm_syms or not adjust_factor_tables_available(cursor):
+        return 0
+    cursor.execute(
+        """
+        UPDATE stock.source_baostock_adjust_factor_coverage
+        SET history_reconcile_status = 'RECONCILE_REQUIRED',
+            updated_at = now()
+        WHERE source_symbol = ANY(%s::text[])
+          AND history_reconcile_status = 'RECONCILED'
+        """,
+        (norm_syms,),
+    )
+    return int(cursor.rowcount or 0)
+
+
 def mark_adjust_factor_history_reconciled_in_cursor(
     cursor: Any,
     *,

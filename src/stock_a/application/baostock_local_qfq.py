@@ -1446,7 +1446,14 @@ def detect_factor_driven_rebase_candidates_in_cursor(
                raw_low, raw_low_quality,
                raw_close, raw_close_quality,
                raw_preclose, raw_preclose_quality,
-               qfq_open, qfq_high, qfq_low, qfq_close, qfq_preclose
+               qfq_open, qfq_high, qfq_low, qfq_close, qfq_preclose,
+               raw_volume, volume_quality, qfq_volume, qfq_volume_quality,
+               raw_amount, amount_quality, qfq_amount, qfq_amount_quality,
+               raw_turn_value, raw_turn_quality, qfq_turn_value, qfq_turn_quality,
+               raw_tradestatus_value, raw_tradestatus_quality,
+               qfq_tradestatus_value, qfq_tradestatus_quality,
+               raw_is_st_value, raw_is_st_quality,
+               qfq_is_st_value, qfq_is_st_quality
         FROM stock.source_raw_daily
         WHERE source_symbol = ANY(%s::text[])
         ORDER BY source_symbol, session_date
@@ -1531,6 +1538,43 @@ def detect_factor_driven_rebase_candidates_in_cursor(
             if stored_qfq is None or Decimal(str(stored_qfq)) != expected_qfq:
                 changed = True
                 break
+        if not changed and len(row) >= 39:
+            # S13-1：同步核对 QFQ 沿用的原始活动与制度字段（量、额、换手、停复牌、ST 及质量），
+            # 防止 RAW 活动/质量字段修订后旧 QFQ 行未同步更新。
+            numeric_activity_pairs = (
+                (row[19], row[20], row[21], row[22]),
+                (row[23], row[24], row[25], row[26]),
+                (row[27], row[28], row[29], row[30]),
+            )
+            for raw_a, raw_aq, qfq_a, qfq_aq in numeric_activity_pairs:
+                if (
+                    raw_aq is not None
+                    and qfq_aq is not None
+                    and str(raw_aq) != str(qfq_aq)
+                ):
+                    changed = True
+                    break
+                if raw_aq == "OBSERVED" and raw_a is not None:
+                    if qfq_a is None or Decimal(str(qfq_a)) != Decimal(str(raw_a)):
+                        changed = True
+                        break
+            if not changed:
+                text_activity_pairs = (
+                    (row[31], row[32], row[33], row[34]),
+                    (row[35], row[36], row[37], row[38]),
+                )
+                for raw_t, raw_tq, qfq_t, qfq_tq in text_activity_pairs:
+                    if (
+                        raw_tq is not None
+                        and qfq_tq is not None
+                        and str(raw_tq) != str(qfq_tq)
+                    ):
+                        changed = True
+                        break
+                    if raw_tq == "OBSERVED" and raw_t is not None:
+                        if qfq_t is None or str(qfq_t) != str(raw_t):
+                            changed = True
+                            break
         if row_compared:
             st["compared_rows"] += 1
         if changed:
@@ -1777,6 +1821,72 @@ def load_stored_raw_observations_for_local_qfq(
     return out
 
 
+def detect_stored_raw_preclose_gap_edges_in_cursor(
+    cursor: Any,
+    *,
+    symbols: Sequence[str],
+    cutoff: date,
+) -> dict[str, tuple[RawPrecloseGapEdge, ...]]:
+    """S13-3：只读扫描指定证券在 PG stock.source_raw_daily（<=cutoff）中已存合法 RAW 的相邻前收断口边。"""
+    norm_syms = sorted(
+        {str(s).strip().upper() for s in symbols if isinstance(s, str) and s.strip()}
+    )
+    if not norm_syms or type(cutoff) is not date:
+        return {}
+    cursor.execute(
+        """
+        SELECT source_symbol,
+               session_date,
+               bar_status,
+               raw_close,
+               raw_close_quality,
+               raw_preclose,
+               raw_preclose_quality,
+               raw_tradestatus_value,
+               raw_tradestatus_quality
+        FROM stock.source_raw_daily
+        WHERE source_symbol = ANY(%s::text[])
+          AND session_date <= %s
+          AND bar_status = 'TARGET_PRESENT'
+        ORDER BY source_symbol, session_date ASC
+        """,
+        (norm_syms, cutoff),
+    )
+    edges_by_sym: dict[str, list[RawPrecloseGapEdge]] = {}
+    prev_by_sym: dict[str, tuple[date, Decimal]] = {}
+    for row in cursor.fetchall():
+        sym = str(row[0]).upper()
+        sdate = row[1]
+        if type(sdate) is not date:
+            continue
+        if row[8] == "OBSERVED" and str(row[7] or "") == "0":
+            continue
+        if row[4] != "OBSERVED" or row[3] is None:
+            continue
+        cur_close = Decimal(str(row[3]))
+        if cur_close <= Decimal("0"):
+            continue
+        cur_preclose: Decimal | None = None
+        if row[6] == "OBSERVED" and row[5] is not None:
+            pc_val = Decimal(str(row[5]))
+            if pc_val > Decimal("0"):
+                cur_preclose = pc_val
+        prev_pair = prev_by_sym.get(sym)
+        if prev_pair is not None and cur_preclose is not None:
+            prev_d, prev_c = prev_pair
+            if cur_preclose != prev_c:
+                edges_by_sym.setdefault(sym, []).append(
+                    RawPrecloseGapEdge(
+                        prev_session=prev_d,
+                        current_session=sdate,
+                        prev_raw_close=prev_c,
+                        current_raw_preclose=cur_preclose,
+                    )
+                )
+        prev_by_sym[sym] = (sdate, cur_close)
+    return {sym: tuple(edges) for sym, edges in edges_by_sym.items() if edges}
+
+
 def adopt_legacy_qfq_adjust_factors(
     config: Mapping[str, Any],
     *,
@@ -1790,17 +1900,25 @@ def adopt_legacy_qfq_adjust_factors(
     sdk_loader: Callable[[], tuple[Any, str | None]] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """S12：存量合法 RAW/QFQ 首次官方复权因子有界可恢复承接（覆盖活跃股与仅历史存量股，0 次 RAW 下载）。
+    """S12/S13-3：存量合法 RAW/QFQ 首次官方复权因子有界可恢复承接（覆盖活跃股与仅历史存量股，0 次 RAW 下载）。
 
     严格复用现役统一因子生产者 resolve_factor_series_for_symbols 与同事务持久化，不新建 Runner：
     - 缺 0131 迁移表立即抛 ADJUST_FACTOR_MIGRATION_REQUIRED；
-    - 仅拉取 PG source_raw_daily 存量证券与 source_baostock_adjust_factor_coverage 的真实差集；
-    - 每批落库后立即可核证 VERIFIED_EQUAL 股转为 RECONCILED，有差异/可恢复缺 QFQ 股保留 RECONCILE_REQUIRED
-      交由现役 backfill_ex_dividend_qfq_history 换基/补齐，不擅自改动 RAW 或虚构价格；
-    - 中断后重启自然从 PG 剩余未覆盖差集断点续跑，不重复请求已覆盖证券。
+    - 按真实历史覆盖区间 [min_d, max_d] 核对 source_raw_daily 与 source_baostock_adjust_factor_coverage 差集；
+    - 强制执行每日清单与已存 RAW 前收断口边核证（不跳过 daily scan），拒收过时/漏事件序列；
+    - 为本次官方因子承接建立真实独立的 source_captures 记录与真实时钟，绝不借用任意旧 RAW capture；
+    - 分别报告覆盖完成与对账完成计数，绝不用 ALREADY_ADOPTED 掩盖待核或失败。
     """
+    from uuid import uuid4
+
+    from stock_a.sources.baostock.evidence import _UNITS as documented_units
     from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
+    from stock_a.storage.postgres import baostock_price_facts
     from stock_a.storage.postgres import source_raw
+    from stock_a.storage.postgres.baostock_price_facts import (
+        QFQ_COORDINATE,
+        RAW_COORDINATE,
+    )
 
     if type(cutoff) is not date:
         raise BaoAdjustFactorError(
@@ -1827,8 +1945,7 @@ def adopt_legacy_qfq_adjust_factors(
                     """
                     SELECT source_symbol,
                            min(session_date) AS min_d,
-                           max(session_date) AS max_d,
-                           max(raw_source_capture_id) AS sample_cap_id
+                           max(session_date) AS max_d
                     FROM stock.source_raw_daily
                     WHERE session_date <= %s
                       AND source_symbol = ANY(%s::text[])
@@ -1838,14 +1955,13 @@ def adopt_legacy_qfq_adjust_factors(
                     (cutoff, cand_syms),
                 )
             else:
-                cursor.execute("SELECT NULL, NULL, NULL, NULL WHERE FALSE")
+                cursor.execute("SELECT NULL, NULL, NULL WHERE FALSE")
         else:
             cursor.execute(
                 """
                 SELECT source_symbol,
                        min(session_date) AS min_d,
-                       max(session_date) AS max_d,
-                       max(raw_source_capture_id) AS sample_cap_id
+                       max(session_date) AS max_d
                 FROM stock.source_raw_daily
                 WHERE session_date <= %s
                 GROUP BY source_symbol
@@ -1854,7 +1970,7 @@ def adopt_legacy_qfq_adjust_factors(
                 (cutoff,),
             )
         stored_meta = {
-            str(r[0]).upper(): (r[1], r[2], int(r[3]) if r[3] is not None else None)
+            str(r[0]).upper(): (r[1], r[2])
             for r in cursor.fetchall()
             if r[0] is not None and type(r[1]) is date and type(r[2]) is date
         }
@@ -1870,7 +1986,14 @@ def adopt_legacy_qfq_adjust_factors(
                 "reconciled_no_diff_symbols": (),
                 "reconcile_required_symbols": (),
                 "failed_symbols": {},
+                "coverage_completed_count": 0,
                 "remaining_uncovered_symbols": 0,
+                "reconciled_count": 0,
+                "reconcile_required_count": 0,
+                "coverage_complete": True,
+                "reconcile_complete": True,
+                "capture_ids": (),
+                "risk_control_blocked": False,
                 "api_calls": 0,
                 "dry_run": bool(dry_run),
             }
@@ -1881,23 +2004,54 @@ def adopt_legacy_qfq_adjust_factors(
             ]
         cursor.execute(
             """
-            SELECT source_symbol
+            SELECT source_symbol,
+                   query_start_date,
+                   observed_through_session,
+                   history_reconcile_status
             FROM stock.source_baostock_adjust_factor_coverage
             WHERE source_symbol = ANY(%s::text[])
             """,
             (all_stored_syms,),
         )
-        covered_syms = {str(r[0]).upper() for r in cursor.fetchall()}
+        cov_meta = {
+            str(r[0]).upper(): (r[1], r[2], str(r[3] or "RECONCILE_REQUIRED"))
+            for r in cursor.fetchall()
+            if r[0] is not None
+        }
 
-    pending_syms = [s for s in all_stored_syms if s not in covered_syms]
+    # 覆盖完整度必须核对 [min_d, max_d]，不能只看证券是否存在于覆盖表
+    covered_complete_syms = {
+        s
+        for s in all_stored_syms
+        if s in cov_meta
+        and type(cov_meta[s][0]) is date
+        and type(cov_meta[s][1]) is date
+        and cov_meta[s][0] <= stored_meta[s][0]
+        and cov_meta[s][1] >= stored_meta[s][1]
+    }
+    pending_syms = [s for s in all_stored_syms if s not in covered_complete_syms]
+    existing_reconciled_cnt = sum(
+        1 for s in covered_complete_syms if cov_meta[s][2] == "RECONCILED"
+    )
+    existing_reconcile_req_cnt = sum(
+        1 for s in covered_complete_syms if cov_meta[s][2] != "RECONCILED"
+    )
     target_batch_syms = (
         pending_syms[: max(0, int(max_symbols))]
         if max_symbols is not None
         else list(pending_syms)
     )
     if dry_run or not target_batch_syms:
+        cov_complete = len(pending_syms) == 0
+        rec_complete = cov_complete and existing_reconcile_req_cnt == 0
+        if dry_run:
+            st_val = "DRY_RUN"
+        elif rec_complete:
+            st_val = "ALREADY_ADOPTED"
+        else:
+            st_val = "COVERAGE_COMPLETE_RECONCILE_REQUIRED"
         return {
-            "status": "DRY_RUN" if dry_run else "ALREADY_ADOPTED",
+            "status": st_val,
             "cutoff": cutoff.isoformat(),
             "total_stored_symbols": len(all_stored_syms),
             "pending_symbols_before": len(pending_syms),
@@ -1907,7 +2061,14 @@ def adopt_legacy_qfq_adjust_factors(
             "reconciled_no_diff_symbols": (),
             "reconcile_required_symbols": (),
             "failed_symbols": {},
+            "coverage_completed_count": len(covered_complete_syms),
             "remaining_uncovered_symbols": len(pending_syms),
+            "reconciled_count": existing_reconciled_cnt,
+            "reconcile_required_count": existing_reconcile_req_cnt,
+            "coverage_complete": cov_complete,
+            "reconcile_complete": rec_complete,
+            "capture_ids": (),
+            "risk_control_blocked": False,
             "api_calls": 0,
             "dry_run": bool(dry_run),
         }
@@ -1916,11 +2077,21 @@ def adopt_legacy_qfq_adjust_factors(
     reconciled_no_diff_syms: list[str] = []
     reconcile_req_syms: list[str] = []
     failed_syms: dict[str, str] = {}
+    capture_ids: list[int] = []
+    risk_control_blocked = False
     total_api_calls = 0
 
     for offset in range(0, len(target_batch_syms), eff_batch_size):
         chunk = target_batch_syms[offset : offset + eff_batch_size]
         req_start_map = {s: stored_meta[s][0] for s in chunk}
+        batch_started_at = datetime.now(timezone.utc)
+        # S13-3：只读提取本批证券在 PG 已存合法 RAW 的真实相邻前收断口边，供官方因子核证拒收过时/漏事件序列
+        with source_raw._transaction(
+            config, write=False, statement_timeout_ms=30000
+        ) as (_conn_g, cur_g, _scope_g):
+            chunk_gap_edges = detect_stored_raw_preclose_gap_edges_in_cursor(
+                cur_g, symbols=chunk, cutoff=cutoff
+            )
         factor_res = resolve_factor_series_for_symbols(
             symbols=chunk,
             required_start_by_symbol=req_start_map,
@@ -1930,13 +2101,16 @@ def adopt_legacy_qfq_adjust_factors(
             config=config,
             enforce_quota=enforce_quota,
             bypass_cache=False,
-            skip_daily_market_scan=True,
+            raw_preclose_gap_symbols=tuple(sorted(chunk_gap_edges.keys())),
+            raw_preclose_gap_edges_by_symbol=chunk_gap_edges,
+            skip_daily_market_scan=False,
             sdk_loader=sdk_loader,
         )
         total_api_calls += int(factor_res.get("api_calls") or 0)
         for f_sym, f_reason in (factor_res.get("failed_symbols") or {}).items():
             failed_syms[str(f_sym).upper()] = str(f_reason)
         if bool(factor_res.get("risk_control_blocked")):
+            risk_control_blocked = True
             for rem_s in chunk:
                 failed_syms.setdefault(rem_s, "BAOSTOCK_IP_BLACKLIST_10001011")
             break
@@ -1947,14 +2121,24 @@ def adopt_legacy_qfq_adjust_factors(
         }
         if not ok_series:
             continue
-        sample_cap = next(
-            (stored_meta[s][2] for s in ok_series if stored_meta[s][2] is not None),
-            None,
+        # S13-3：为本次官方因子观察创建真实独立的 source_captures 记录与真实时钟，
+        # 绝不借用任意旧 RAW capture 冒充本次官方因子来源，也不改动任何已有 RAW 行。
+        chunk_range_start = min(stored_meta[s][0] for s in ok_series)
+        chunk_range_end = max(max(stored_meta[s][1] for s in ok_series), cutoff)
+        if chunk_range_start > chunk_range_end:
+            chunk_range_start = chunk_range_end
+        adoption_cap_id = baostock_price_facts.begin_baostock_price_capture(
+            dict(config),
+            capture_uuid=uuid4(),
+            range_start_session=chunk_range_start,
+            range_end_session=chunk_range_end,
+            price_coordinates=(RAW_COORDINATE, QFQ_COORDINATE),
+            requested_symbol_count=len(ok_series),
+            started_at=batch_started_at,
+            parser_contract="STOCK_A_BAOSTOCK_ADJUST_FACTOR_ADOPTION_R1",
+            unit_contract=documented_units,
         )
-        if sample_cap is None:
-            for s in ok_series:
-                failed_syms[s] = "RAW_SOURCE_CAPTURE_ID_MISSING"
-            continue
+        capture_ids.append(int(adoption_cap_id))
         with source_raw._transaction(
             config, write=True, statement_timeout_ms=60000
         ) as (
@@ -1965,7 +2149,7 @@ def adopt_legacy_qfq_adjust_factors(
             persist_factor_resolution_in_cursor(
                 cur_w,
                 factor_resolution=factor_res,
-                source_capture_id=sample_cap,
+                source_capture_id=adoption_cap_id,
                 observation_session=cutoff,
                 allowed_symbols=sorted(ok_series),
                 mark_reconciled=False,
@@ -1996,7 +2180,17 @@ def adopt_legacy_qfq_adjust_factors(
                     reconcile_req_syms.append(s)
 
     remaining_cnt = max(0, len(pending_syms) - len(adopted_syms))
-    status = "COMPLETED" if not failed_syms and remaining_cnt == 0 else "PARTIAL"
+    cov_completed_total = len(covered_complete_syms) + len(adopted_syms)
+    reconciled_total = existing_reconciled_cnt + len(reconciled_no_diff_syms)
+    reconcile_req_total = existing_reconcile_req_cnt + len(reconcile_req_syms)
+    cov_complete = not failed_syms and remaining_cnt == 0 and not risk_control_blocked
+    rec_complete = cov_complete and reconcile_req_total == 0
+    if not cov_complete:
+        status = "PARTIAL"
+    elif rec_complete:
+        status = "COMPLETED"
+    else:
+        status = "COVERAGE_COMPLETE_RECONCILE_REQUIRED"
     return {
         "status": status,
         "cutoff": cutoff.isoformat(),
@@ -2007,7 +2201,14 @@ def adopt_legacy_qfq_adjust_factors(
         "reconciled_no_diff_symbols": tuple(reconciled_no_diff_syms),
         "reconcile_required_symbols": tuple(reconcile_req_syms),
         "failed_symbols": failed_syms,
+        "coverage_completed_count": cov_completed_total,
         "remaining_uncovered_symbols": remaining_cnt,
+        "reconciled_count": reconciled_total,
+        "reconcile_required_count": reconcile_req_total,
+        "coverage_complete": cov_complete,
+        "reconcile_complete": rec_complete,
+        "capture_ids": tuple(capture_ids),
+        "risk_control_blocked": risk_control_blocked,
         "api_calls": total_api_calls,
         "dry_run": False,
     }

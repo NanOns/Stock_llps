@@ -810,6 +810,7 @@ def _execute_baostock_source_stage(
         "FORWARD_ADJUSTED": set(),
     }
     raw_revised_qfq_refresh_symbols: set[str] = set()
+    missing_raw_days_by_symbol: dict[str, set[date]] = {}
     if explicit_recompute:
         # 显式 RECOMPUTE 必须按授权范围重新请求来源，不得沿旧请求断点或 pre_coord_complete 跳过。
         request_complete_symbols: dict[str, set[str]] = {
@@ -870,6 +871,8 @@ def _execute_baostock_source_stage(
                         request_complete_symbols[coordinate].add(symbol)
                         continue
                     request_complete_symbols[coordinate].discard(symbol)
+                    if coordinate == "RAW_UNADJUSTED":
+                        missing_raw_days_by_symbol[symbol] = set(missing)
     persisted_attempts: dict[str, dict[str, Mapping[str, Any]]] = {
         "RAW_UNADJUSTED": {},
         "FORWARD_ADJUSTED": {},
@@ -912,6 +915,9 @@ def _execute_baostock_source_stage(
             if capture_id_override is not None
             else source_capture_id
         )
+        is_sub_capture = (
+            capture_id_override is not None and capture_id_override != source_capture_id
+        )
         eff_allow_revision = (
             bool(allow_revision_override)
             if allow_revision_override is not None
@@ -950,19 +956,27 @@ def _execute_baostock_source_stage(
                     else None
                 )
                 if isinstance(attempt, Mapping):
-                    persisted_attempts[coordinate][symbol] = attempt
+                    # S13-2：独立子 capture（如部分成功交易日独立提交）严禁污染父窗口 persisted_attempts
+                    # 或把子窗口成功冒充为父窗口 request_complete_symbols。
+                    if not is_sub_capture:
+                        persisted_attempts[coordinate][symbol] = attempt
                     coordinate_attempts[symbol] = attempt
                     if (
-                        attempt.get("status") == "RESPONSE_RECEIVED"
+                        not is_sub_capture
+                        and attempt.get("status") == "RESPONSE_RECEIVED"
                         and type(attempt.get("attempt_count")) is int
                         and attempt.get("attempt_count", 0) > 0
                     ):
                         request_complete_symbols[coordinate].add(symbol)
                         recompute_failed_symbols[coordinate].discard(symbol)
-                    elif explicit_recompute:
+                    elif not is_sub_capture and explicit_recompute:
                         recompute_failed_symbols[coordinate].add(symbol)
                     continue
-                prior_attempt = persisted_attempts[coordinate].get(symbol)
+                prior_attempt = (
+                    None
+                    if is_sub_capture
+                    else persisted_attempts[coordinate].get(symbol)
+                )
                 if prior_attempt is not None:
                     coordinate_attempts[symbol] = prior_attempt
                 else:
@@ -1336,13 +1350,30 @@ def _execute_baostock_source_stage(
     pending_qfq_with_raw_initial = [
         sym for sym in pending_qfq_initial if sym in pending_raw_initial_set
     ]
+    raw_missing_sessions = tuple(
+        sorted(
+            {
+                d
+                for sym in pending_raw_initial
+                for d in missing_raw_days_by_symbol.get(sym, ())
+                if type(d) is date
+            }
+        )
+    )
+    md_raw_fetch_sessions = (
+        raw_missing_sessions
+        if (not explicit_recompute and raw_missing_sessions)
+        else sessions
+    )
+    skip_per_symbol_raw_fallback = False
+    md_partial_failure_info: dict[str, Any] | None = None
     if (
         plan.get("_baostock_transport") is None
         and sessions
         and bool(pending_raw_initial)
         and (max_login_batches - login_used) >= 1
         and (len(pending_raw_initial) + len(pending_qfq_with_raw_initial))
-        > len(sessions) * 2
+        > len(md_raw_fetch_sessions) * 2
     ):
         from stock_a.application.baostock_daily_jobs import (
             fetch_baostock_market_day_window,
@@ -1395,6 +1426,7 @@ def _execute_baostock_source_stage(
             units=documented_units,
             config=config,
             official_sessions=official_sessions,
+            raw_fetch_sessions=md_raw_fetch_sessions,
             query_timeout_seconds=max(60.0, float(query_timeout)),
             enforce_quota=True,
             bypass_cache=explicit_recompute,
@@ -1487,9 +1519,17 @@ def _execute_baostock_source_stage(
                 )
                 budget_accounted = True
             if is_partial_days_raw:
-                # 仅部分交易日成功时，不能把全窗口标为 RAW 已完成，必须让外层如实报告缺口
-                for s in md_raw_syms:
-                    request_complete_symbols["RAW_UNADJUSTED"].discard(s)
+                # 仅当仍有未成功的 RAW 缺口日时，才保持 RAW 未完成；
+                # 若全部缺口日（md_raw_fetch_sessions）均已合法落库且 md_result 完成，
+                # 说明本段 RAW 缺口已闭环，加入内存完成集以避免下方逐股循环重复拉取。
+                if md_result.get("status") == "COMPLETED" and set(
+                    md_succ_sessions
+                ) == set(md_raw_fetch_sessions):
+                    for s in md_raw_syms:
+                        request_complete_symbols["RAW_UNADJUSTED"].add(s)
+                else:
+                    for s in md_raw_syms:
+                        request_complete_symbols["RAW_UNADJUSTED"].discard(s)
 
         if md_result.get("status") == "COMPLETED":
             _merge_factor_resolution_into_plan(md_result.get("factor_resolution"))
@@ -1600,9 +1640,35 @@ def _execute_baostock_source_stage(
                     or "官方复权因子解析异常，已取得的合法 RAW3 已独立提交。"
                 )
                 raise DataJobError(f_code, f_msg, status=503)
+            if md_result.get("status") == "INCOMPLETE" and md_result.get(
+                "failed_sessions"
+            ):
+                # S13-2：按日全市场 RAW 快路径遇到非风控普通失败时，已成功日期的合法 RAW3 已独立提交；
+                # 严禁继续落入全市场逐股循环重拉整个 sessions，直接由本轮如实返回 INCOMPLETE，
+                # 下次正常补缺按 PG 真实缺口仅外采剩余失败/未尝试日。
+                skip_per_symbol_raw_fallback = True
+                md_partial_failure_info = {
+                    "succeeded_sessions": [d.isoformat() for d in md_succ_sessions],
+                    "failed_trigger_session": (
+                        md_result["failed_trigger_session"].isoformat()
+                        if type(md_result.get("failed_trigger_session")) is date
+                        else None
+                    ),
+                    "unattempted_sessions": [
+                        d.isoformat()
+                        for d in (md_result.get("unattempted_sessions") or ())
+                        if type(d) is date
+                    ],
+                    "failed_sessions": [
+                        d.isoformat()
+                        for d in (md_result.get("failed_sessions") or ())
+                        if type(d) is date
+                    ],
+                }
 
-    # S06：逐股网络下载循环仅允许 RAW_UNADJUSTED 补缺；彻底退出 FORWARD_ADJUSTED 网络行情下载。
-    for coordinate in ("RAW_UNADJUSTED",):
+    # S06/S13-2：逐股网络下载循环仅允许 RAW_UNADJUSTED 补缺；彻底退出 FORWARD_ADJUSTED 网络行情下载。
+    # 若按日全市场快路径已因普通失败中止并独立提交了前序合法日，跳过全池逐股重拉，保留精确缺口供下次补缺。
+    for coordinate in () if skip_per_symbol_raw_fallback else ("RAW_UNADJUSTED",):
         pending_symbols = _pending_symbols_for_coord(coordinate)
         for offset in range(0, len(pending_symbols), max_api):
             symbols = tuple(pending_symbols[offset : offset + max_api])
@@ -1707,9 +1773,55 @@ def _execute_baostock_source_stage(
                             }
                         )
 
+                batch_fetch_sessions = sessions
+                batch_sub_cap_id: int | None = None
+                batch_sub_eligible: dict[str, tuple[date, ...]] | None = None
+                if not explicit_recompute:
+                    batch_missing_days = sorted(
+                        {
+                            d
+                            for sym in symbols
+                            for d in missing_raw_days_by_symbol.get(sym, ())
+                            if type(d) is date
+                        }
+                    )
+                    if batch_missing_days:
+                        narrowed = tuple(
+                            d
+                            for d in sessions
+                            if batch_missing_days[0] <= d <= batch_missing_days[-1]
+                        )
+                        if narrowed and narrowed != sessions:
+                            batch_fetch_sessions = narrowed
+                            sub_uuid = (
+                                baostock_price_facts.paired_baostock_capture_uuid(
+                                    narrowed[0], narrowed[-1], universe
+                                )
+                            )
+                            batch_sub_cap_id = baostock_price_facts.begin_baostock_price_capture(
+                                dict(config),
+                                capture_uuid=sub_uuid,
+                                range_start_session=narrowed[0],
+                                range_end_session=narrowed[-1],
+                                price_coordinates=(RAW_COORDINATE, QFQ_COORDINATE),
+                                requested_symbol_count=len(universe),
+                                started_at=datetime.now(timezone.utc),
+                                parser_contract="STOCK_A_BAOSTOCK_DUAL_COORDINATE_DAILY_R2",
+                                unit_contract=documented_units,
+                            )
+                            nar_set = set(narrowed)
+                            batch_sub_eligible = {
+                                s: tuple(
+                                    d
+                                    for d in eligible_sessions_by_symbol.get(s, ())
+                                    if d in nar_set
+                                )
+                                for s in symbols
+                            }
+
                 outcome = fetch_baostock_price_window(
                     symbols,
-                    sessions,
+                    batch_fetch_sessions,
                     cutoff=cutoff,
                     units=documented_units,
                     max_api_calls_per_batch=max_api,
@@ -1740,10 +1852,20 @@ def _execute_baostock_source_stage(
                         "universe_symbols": len(universe),
                     }
                 )
-            persist_outcome(symbols, outcome)
+            persist_outcome(
+                symbols,
+                outcome,
+                capture_id_override=batch_sub_cap_id if remaining_logins >= 1 else None,
+                eligible_override=batch_sub_eligible if remaining_logins >= 1 else None,
+            )
 
-    # S06/S07：统一本地官方因子前复权生成（覆盖逐股补齐 RAW、仅补 QFQ、断档补缺与历史重算，零 adjustflag=2 下载）
-    pending_qfq_remaining = _pending_symbols_for_coord("FORWARD_ADJUSTED")
+    # S06/S07/S13-2：统一本地官方因子前复权生成（覆盖逐股补齐 RAW、仅补 QFQ、断档补缺与历史重算，零 adjustflag=2 下载）；
+    # 若按日全市场 RAW 快路径因普通失败中止，跳过本轮全窗 QFQ 生成，先如实返回 INCOMPLETE 待下次补齐剩余 RAW 后统一计算。
+    pending_qfq_remaining = (
+        []
+        if skip_per_symbol_raw_fallback
+        else _pending_symbols_for_coord("FORWARD_ADJUSTED")
+    )
     if pending_qfq_remaining and sessions:
         from stock_a.application.baostock_local_qfq import (
             build_local_qfq_records_for_symbols,
@@ -2019,7 +2141,16 @@ def _execute_baostock_source_stage(
             "reason_code": (
                 "BAOSTOCK_RECOMPUTE_FETCH_FAILED"
                 if has_recompute_failures
-                else "BAOSTOCK_CAPTURE_COVERAGE_INCOMPLETE"
+                else (
+                    "BAOSTOCK_MARKET_DAY_FETCH_INCOMPLETE"
+                    if md_partial_failure_info is not None
+                    else "BAOSTOCK_CAPTURE_COVERAGE_INCOMPLETE"
+                )
+            ),
+            **(
+                {"market_day_partial_failure": md_partial_failure_info}
+                if md_partial_failure_info is not None
+                else {}
             ),
         }
     resolved_target_capture = (

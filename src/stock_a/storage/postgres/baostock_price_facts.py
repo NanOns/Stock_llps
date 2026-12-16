@@ -2630,6 +2630,8 @@ def persist_baostock_price_batch(
         price_rows_business_changed_by_session: dict[date, int] = {}
         raw_business_changed_by_session: dict[date, int] = {}
         raw_business_changed_symbols: set[str] = set()
+        raw_revised_qfq_pending_edges: set[tuple[str, date]] = set()
+        raw_revised_qfq_pending_symbols: set[str] = set()
         business_changed_symbols: set[str] = set()
         qfq_exdiv_dirty_edges: set[tuple[str, date]] = set()
         revised_keys: list[tuple[str, date]] = []
@@ -2756,6 +2758,19 @@ def persist_baostock_price_batch(
                         raw_business_changed_by_session.get(session, 0) + 1
                     )
                     raw_business_changed_symbols.add(source_symbol)
+                    if (
+                        existing is not None
+                        and not qfq_complete
+                        and (
+                            existing.get("qfq_source_capture_id") is not None
+                            or existing.get("qfq_bar_status") == "TARGET_PRESENT"
+                        )
+                    ):
+                        # S13-1：RAW 实际业务字段修订且未同批重写已有 QFQ 时，同事务记录精确待恢复边，
+                        # 保留旧 QFQ 物理值不提前删除，但在 PG 同事务建立可恢复依赖（台账 PENDING + 因子 RECONCILE_REQUIRED）。
+                        raw_revised_qfq_pending_edges.add((source_symbol, session))
+                        raw_revised_qfq_pending_symbols.add(source_symbol)
+                        qfq_exdiv_dirty_edges.add((source_symbol, session))
             if existing is None:
                 raw_rows_inserted += 1
                 price_rows_inserted_by_session[session] = (
@@ -2960,6 +2975,18 @@ def persist_baostock_price_batch(
                     reason="BAOSTOCK_PRICE_BATCH_EDGE_CHANGED",
                 )
             )
+        raw_revised_factor_reconcile_marked = 0
+        if raw_revised_qfq_pending_symbols:
+            from stock_a.storage.postgres import (
+                baostock_adjust_factors as _raw_rev_factor_pg,
+            )
+
+            raw_revised_factor_reconcile_marked = (
+                _raw_rev_factor_pg.mark_adjust_factor_reconcile_required_in_cursor(
+                    cursor,
+                    symbols=sorted(raw_revised_qfq_pending_symbols),
+                )
+            )
         # 同事务按独立逐日名录与闭合请求刷新本批触及日期的 RAW / QFQ 完整度状态；
         # 严禁仅凭某次 500 股分批成功就标整日 COMPLETE。
         touched_price_sessions = sorted(
@@ -3021,6 +3048,11 @@ def persist_baostock_price_batch(
                 for session, count in sorted(raw_business_changed_by_session.items())
             },
             "raw_business_changed_symbols": sorted(raw_business_changed_symbols),
+            "raw_revised_qfq_pending_symbols": sorted(raw_revised_qfq_pending_symbols),
+            "raw_revised_qfq_pending_edges": [
+                (sym, d.isoformat()) for sym, d in sorted(raw_revised_qfq_pending_edges)
+            ],
+            "raw_revised_factor_reconcile_marked": raw_revised_factor_reconcile_marked,
             "business_changed_symbols": sorted(business_changed_symbols),
             "qfq_exdiv_dirty_edges": [
                 (sym, d.isoformat()) for sym, d in sorted(qfq_exdiv_dirty_edges)
@@ -3480,6 +3512,181 @@ def _read_price_rows(
         )
 
 
+def _find_reconcile_unsafe_symbols_in_cursor(
+    cursor: Any,
+    *,
+    pending_symbols: Sequence[str],
+    window_bounds_by_symbol: Mapping[str, tuple[date, date]],
+    source_capture_id: int | None = None,
+) -> set[str]:
+    """S13-4：基于现役官方因子与 PG source_raw_daily 实证判定 RECONCILE_REQUIRED 证券在目标窗是否严格同基安全。
+
+    核心数学不变量（零新表/零多版本）：
+    对每行每个观测五价 k，定义精确有理数比率 r_k(t) = QFQ_k(t) / (RAW_k(t) * foreAdjustFactor(t))。
+    - 仅当目标窗内所有观测行与五价共享唯一常数比率 c：
+      1) 若 c == 1：与当前官方基准严格一致，安全放行；
+      2) 若 c != 1：仅当窗内单 qfq_source_capture_id、win_end < latest_divid_operate_date 且
+         win_end < observed_through_session、且 <= win_end 的历史观测行全部共享同一比率 c
+         （排除两次除权中间日跨基、排除 RAW 五价修订如 raw_high 10->10.2）时，才作为独立旧同基历史放行；
+    - 其余情形（缺失 QFQ、五价比率分裂、窗口内或更早历史跨基、缺因子覆盖/锚点）一律阻断。
+    """
+    from fractions import Fraction
+
+    from stock_a.sources.baostock.adjust_factors import (
+        BaoAdjustFactorError,
+        resolve_applicable_fore_adjust_factor,
+    )
+    from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
+
+    norm_syms = sorted(
+        {
+            str(s).strip().upper()
+            for s in pending_symbols
+            if isinstance(s, str) and s.strip()
+        }
+    )
+    if not norm_syms:
+        return set()
+    series_by_sym = factor_pg.read_symbol_adjust_factor_series_in_cursor(
+        cursor, symbols=norm_syms
+    )
+    max_end = max(
+        bounds[1]
+        for sym in norm_syms
+        for bounds in (window_bounds_by_symbol.get(sym),)
+        if bounds is not None
+    )
+    where_parts = [
+        "source_symbol = ANY(%s::text[])",
+        "session_date <= %s",
+    ]
+    params: list[Any] = [norm_syms, max_end]
+    if source_capture_id is not None:
+        where_parts.append("qfq_source_capture_id = %s")
+        params.append(source_capture_id)
+    cursor.execute(
+        f"""
+        SELECT source_symbol,
+               session_date,
+               bar_status,
+               qfq_bar_status,
+               qfq_source_capture_id,
+               raw_open, raw_open_quality,
+               raw_high, raw_high_quality,
+               raw_low, raw_low_quality,
+               raw_close, raw_close_quality,
+               raw_preclose, raw_preclose_quality,
+               qfq_open, qfq_high, qfq_low, qfq_close, qfq_preclose
+        FROM stock.source_raw_daily
+        WHERE {" AND ".join(where_parts)}
+        ORDER BY source_symbol, session_date ASC
+        """,
+        tuple(params),
+    )
+    rows_by_sym: dict[str, list[tuple[Any, ...]]] = {}
+    for row in cursor.fetchall():
+        rows_by_sym.setdefault(str(row[0]).upper(), []).append(row)
+
+    blocked: set[str] = set()
+    for sym in norm_syms:
+        bounds = window_bounds_by_symbol.get(sym)
+        series = series_by_sym.get(sym)
+        if bounds is None or series is None:
+            blocked.add(sym)
+            continue
+        win_start, win_end = bounds
+        sym_rows = [
+            r
+            for r in rows_by_sym.get(sym, ())
+            if type(r[1]) is date and r[1] <= win_end
+        ]
+        if not sym_rows:
+            blocked.add(sym)
+            continue
+
+        window_ratios: set[Fraction] = set()
+        window_caps: set[int] = set()
+        earlier_ratios: set[Fraction] = set()
+        sym_invalid = False
+        has_window_price = False
+        for r in sym_rows:
+            sdate = r[1]
+            bar_st = str(r[2] or "")
+            qfq_st = str(r[3] or "")
+            qfq_cap = r[4]
+            in_win = win_start <= sdate <= win_end
+            pairs = (
+                (r[5], r[6], r[15]),
+                (r[7], r[8], r[16]),
+                (r[9], r[10], r[17]),
+                (r[11], r[12], r[18]),
+                (r[13], r[14], r[19]),
+            )
+            has_obs_price = any(
+                rq == "OBSERVED" and rv is not None for rv, rq, _ in pairs
+            )
+            if bar_st != "TARGET_PRESENT" or not has_obs_price:
+                continue
+            if qfq_st != "TARGET_PRESENT":
+                sym_invalid = True
+                break
+            if (
+                sdate < series.query_start_date
+                or sdate > series.observed_through_session
+            ):
+                sym_invalid = True
+                break
+            try:
+                factor = resolve_applicable_fore_adjust_factor(series, sdate)
+            except BaoAdjustFactorError:
+                sym_invalid = True
+                break
+            f_frac = Fraction(factor)
+            if f_frac <= 0:
+                sym_invalid = True
+                break
+            if in_win and isinstance(qfq_cap, int):
+                window_caps.add(qfq_cap)
+            for rv, rq, qv in pairs:
+                if rq != "OBSERVED" or rv is None:
+                    continue
+                r_dec = Decimal(str(rv))
+                if qv is None or r_dec <= 0:
+                    sym_invalid = True
+                    break
+                q_dec = Decimal(str(qv))
+                if q_dec <= 0:
+                    sym_invalid = True
+                    break
+                ratio = Fraction(q_dec) / (Fraction(r_dec) * f_frac)
+                if in_win:
+                    has_window_price = True
+                    window_ratios.add(ratio)
+                else:
+                    earlier_ratios.add(ratio)
+            if sym_invalid:
+                break
+
+        if sym_invalid or not has_window_price or len(window_ratios) != 1:
+            blocked.add(sym)
+            continue
+        only_ratio = next(iter(window_ratios))
+        if only_ratio == Fraction(1, 1):
+            # 窗口内五价与当前官方基准严格一致，安全放行
+            continue
+        # 旧基准放行必须同时满足：单 capture、早于最新除权日与观察日、且更早历史与窗口严格同基
+        latest_op = series.rows[-1].divid_operate_date if series.rows else None
+        if not (
+            len(window_caps) == 1
+            and latest_op is not None
+            and win_end < latest_op
+            and win_end < series.observed_through_session
+            and (not earlier_ratios or earlier_ratios == {only_ratio})
+        ):
+            blocked.add(sym)
+    return blocked
+
+
 def _find_reconcile_blocked_qfq_symbols_in_cursor(
     cursor: Any,
     *,
@@ -3489,15 +3696,16 @@ def _find_reconcile_blocked_qfq_symbols_in_cursor(
     cutoff: date | None = None,
     source_capture_id: int | None = None,
 ) -> set[str]:
-    """S09-4(a)/S10：在当前只读事务内按完整请求窗口识别处于 RECONCILE_REQUIRED 且窗口可能混坐标的 QFQ 证券。
+    """S09-4(a)/S10/S13-4：在当前只读事务内按完整请求窗口识别处于 RECONCILE_REQUIRED 且窗口未证同基的 QFQ 证券。
 
     保护规则：
     - 0131 因子表未迁移时返回空集；
     - 无关股票（RECONCILED 或未入表）返回空集；
-    - 仅当 max(sessions) 严格早于最新除权生效日与观察日（max(sessions) < latest_divid_operate_date
-      且 max(sessions) < observed_through_session），且整个请求窗口内仅单一 qfq_source_capture_id 时，
-      放行合法旧同基窗口；严禁用单页 capture 集合证明全窗，亦不把单一 capture 当成当前官方基准的证明。
+    - 处于 RECONCILE_REQUIRED 时，统一委托 _find_reconcile_unsafe_symbols_in_cursor 按精确五价比率、
+      更早历史同基一致性与单 capture 实证判定，严禁仅凭 max(sessions) < latest_divid_operate_date 误放行
+      断档多事件中间日或 RAW 五价修订脏行。
     """
+    del rows, cutoff
     if not source_symbols or not sessions:
         return set()
     from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
@@ -3510,74 +3718,24 @@ def _find_reconcile_blocked_qfq_symbols_in_cursor(
         return set()
     cursor.execute(
         """
-        SELECT source_symbol, latest_divid_operate_date, observed_through_session
+        SELECT source_symbol
         FROM stock.source_baostock_adjust_factor_coverage
         WHERE source_symbol = ANY(%s::text[])
           AND history_reconcile_status = 'RECONCILE_REQUIRED'
         """,
         (norm_syms,),
     )
-    pending_rows = cursor.fetchall()
-    if not pending_rows:
+    pending_syms = [str(r[0]).upper() for r in cursor.fetchall() if r[0]]
+    if not pending_syms:
         return set()
-
+    min_sess = min(sessions)
     max_sess = max(sessions)
-    candidate_legacy_syms: list[str] = []
-    blocked: set[str] = set()
-    for sym_raw, latest_op, obs_through in pending_rows:
-        sym_u = str(sym_raw).upper()
-        if (
-            latest_op is not None
-            and obs_through is not None
-            and max_sess < latest_op
-            and max_sess < obs_through
-        ):
-            candidate_legacy_syms.append(sym_u)
-        else:
-            blocked.add(sym_u)
-
-    if not candidate_legacy_syms:
-        return blocked
-
-    if rows is not None:
-        cap_ids_by_sym: dict[str, set[int]] = {}
-        for r in rows:
-            sym_u = str(r.get("source_symbol") or "").strip().upper()
-            cap_id = r.get("qfq_source_capture_id") or r.get("source_capture_id")
-            if sym_u and isinstance(cap_id, int):
-                cap_ids_by_sym.setdefault(sym_u, set()).add(cap_id)
-        for sym_u in candidate_legacy_syms:
-            if len(cap_ids_by_sym.get(sym_u, set())) > 1:
-                blocked.add(sym_u)
-    else:
-        where_parts = [
-            "source_symbol = ANY(%s::text[])",
-            "session_date = ANY(%s::date[])",
-            "qfq_source_capture_id IS NOT NULL",
-        ]
-        params: list[Any] = [candidate_legacy_syms, list(sessions)]
-        if cutoff is not None:
-            where_parts.append("session_date <= %s")
-            params.append(cutoff)
-        if source_capture_id is not None:
-            where_parts.append("qfq_source_capture_id = %s")
-            params.append(source_capture_id)
-        cursor.execute(
-            f"""
-            SELECT source_symbol, count(DISTINCT qfq_source_capture_id)::bigint
-            FROM stock.source_raw_daily
-            WHERE {" AND ".join(where_parts)}
-            GROUP BY source_symbol
-            """,
-            tuple(params),
-        )
-        cap_count_by_sym = {
-            str(sym).upper(): int(cnt) for sym, cnt in cursor.fetchall()
-        }
-        for sym_u in candidate_legacy_syms:
-            if cap_count_by_sym.get(sym_u, 0) > 1:
-                blocked.add(sym_u)
-    return blocked
+    return _find_reconcile_unsafe_symbols_in_cursor(
+        cursor,
+        pending_symbols=pending_syms,
+        window_bounds_by_symbol={sym: (min_sess, max_sess) for sym in pending_syms},
+        source_capture_id=source_capture_id,
+    )
 
 
 def read_baostock_price_history_rows_cursor(
@@ -4969,13 +5127,12 @@ def read_baostock_price_page(
             from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
 
             if factor_pg.adjust_factor_tables_available(cursor):
-                # S12：待对账门禁必须与当前请求的 (target_session, capture, market, board) 分区精确相交，
-                # 严禁历史无关证券或其它分区待对账股误阻断当前正常分区的读取与 partition_closed 状态。
+                # S12/S13-4：待对账门禁与当前请求的 (target_session, capture, market, board) 分区精确相交，
+                # 并复用 _find_reconcile_unsafe_symbols_in_cursor 实证五价与历史同基一致性，
+                # 严禁历史无关分区误阻断，亦严禁仅凭 target_session < latest_divid_operate_date 误放行跨基中间日或 RAW 修订行。
                 cursor.execute(
                     f"""
-                    SELECT DISTINCT c.source_symbol,
-                           c.latest_divid_operate_date,
-                           c.observed_through_session
+                    SELECT DISTINCT c.source_symbol
                     FROM stock.source_baostock_adjust_factor_coverage c
                     JOIN stock.source_raw_daily d
                       ON d.source_symbol = c.source_symbol
@@ -4996,15 +5153,20 @@ def read_baostock_price_page(
                         board,
                     ),
                 )
-                for sym_raw, latest_op, obs_through in cursor.fetchall():
-                    if not (
-                        latest_op is not None
-                        and obs_through is not None
-                        and target_session < latest_op
-                        and target_session < obs_through
-                    ):
-                        unreconciled_qfq_syms.append(str(sym_raw).upper())
-                unreconciled_qfq_syms.sort()
+                cand_page_syms = [
+                    str(row[0]).upper() for row in cursor.fetchall() if row[0]
+                ]
+                if cand_page_syms:
+                    unsafe_page_syms = _find_reconcile_unsafe_symbols_in_cursor(
+                        cursor,
+                        pending_symbols=cand_page_syms,
+                        window_bounds_by_symbol={
+                            sym: (target_session, target_session)
+                            for sym in cand_page_syms
+                        },
+                        source_capture_id=source_capture_id,
+                    )
+                    unreconciled_qfq_syms = sorted(unsafe_page_syms)
         exclude_reconcile_sql = (
             " AND NOT (d.source_symbol = ANY(%s::text[]))"
             if unreconciled_qfq_syms

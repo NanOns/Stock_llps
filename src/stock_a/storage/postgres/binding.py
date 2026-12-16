@@ -142,6 +142,7 @@ _MIGRATION_FILES = (
     "0128_catalyst_event_native_fact_uq.sql",
     "0129_auto_research_daily_admission.sql",
     "0130_source_capture_requests_indexes_and_autovacuum.sql",
+    "0131_baostock_adjust_factors.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -247,6 +248,7 @@ _TASK_SCOPE_MIGRATIONS = {
     "T30_CATALYST_EVENT_NATIVE_FACT_UQ_20261209": frozenset({128}),
     "AUTO_RESEARCH_FINAL_CLOSURE_20261211": frozenset({129}),
     "T31_CAPTURE_REQUESTS_IDX_AND_AUTOVACUUM_20261214": frozenset({130}),
+    "S13_BAOSTOCK_ADJUST_FACTORS_0131_20261216": frozenset({131}),
 }
 _BASE_TABLES = {
     "installation_identity",
@@ -613,6 +615,10 @@ _RELATIONS_BY_MIGRATION_COUNT[129] = _RELATIONS_BY_MIGRATION_COUNT[128] | {
     "auto_research_admission_theme_stock",
 }
 _RELATIONS_BY_MIGRATION_COUNT[130] = _RELATIONS_BY_MIGRATION_COUNT[129]
+_RELATIONS_BY_MIGRATION_COUNT[131] = _RELATIONS_BY_MIGRATION_COUNT[130] | {
+    "source_baostock_adjust_factors",
+    "source_baostock_adjust_factor_coverage",
+}
 
 
 class BindingRefused(Exception):

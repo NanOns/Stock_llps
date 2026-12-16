@@ -1451,36 +1451,50 @@ def _snapshot_for_session(
         raise PriceProfilePgError(
             "PROFILE_SCOPE_UNAVAILABLE", "目标日画像当前有效范围未完成核验。"
         )
-    # S12：新官方因子已落库但历史换基尚未完成（RECONCILE_REQUIRED）时，
-    # 若目标日已存在落入可能跨基准区间的待对账证券画像，阻断跨新旧坐标绝对 MA/ATR 读取；
-    # 严格早于 latest_divid_operate_date 与 observed_through_session 的独立旧同基历史不受影响。
+    # S12/S13-4：新官方因子已落库或 RAW 修订待恢复（RECONCILE_REQUIRED）时，
+    # 复用统一 _find_reconcile_unsafe_symbols_in_cursor 按每只证券画像的完整历史窗口
+    # [history_window_start, target_session] 实证五价与历史同基一致性，
+    # 严禁仅凭 target_session < latest_divid_operate_date 误放行两次除权中间日或 RAW 修订脏画像。
     from stock_a.storage.postgres import baostock_adjust_factors as _prof_factor_pg
+    from stock_a.storage.postgres import baostock_price_facts as _prof_price_pg
 
     if _prof_factor_pg.adjust_factor_tables_available(cursor):
         cursor.execute(
             """
-            SELECT 1
+            SELECT p.source_symbol,
+                   min(p.history_window_start) AS win_start
             FROM stock.source_baostock_adjust_factor_coverage c
             JOIN stock.source_symbol_price_profiles p
               ON p.source_symbol = c.source_symbol
              AND p.target_session = %s
              AND p.price_coordinate = %s
             WHERE c.history_reconcile_status = 'RECONCILE_REQUIRED'
-              AND NOT (
-                  c.latest_divid_operate_date IS NOT NULL
-                  AND c.observed_through_session IS NOT NULL
-                  AND %s < c.latest_divid_operate_date
-                  AND %s < c.observed_through_session
-              )
-            LIMIT 1
+            GROUP BY p.source_symbol
             """,
-            (target_session, price_coordinate, target_session, target_session),
+            (target_session, price_coordinate),
         )
-        if cursor.fetchone() is not None:
-            raise PriceProfilePgError(
-                "PROFILE_QFQ_RECONCILE_REQUIRED",
-                "目标日存在官方复权因子待对账/未完成历史换基证券，拒绝返回可能跨基准的绝对价格画像。",
+        pending_profile_bounds = {
+            str(r[0]).upper(): (
+                r[1] if type(r[1]) is date else target_session,
+                target_session,
             )
+            for r in cursor.fetchall()
+            if r[0]
+        }
+        if pending_profile_bounds:
+            unsafe_profile_syms = (
+                _prof_price_pg._find_reconcile_unsafe_symbols_in_cursor(
+                    cursor,
+                    pending_symbols=sorted(pending_profile_bounds),
+                    window_bounds_by_symbol=pending_profile_bounds,
+                    source_capture_id=source_capture_id,
+                )
+            )
+            if unsafe_profile_syms:
+                raise PriceProfilePgError(
+                    "PROFILE_QFQ_RECONCILE_REQUIRED",
+                    "目标日存在官方复权因子待对账/未完成历史换基或跨基准证券，拒绝返回可能跨基准的绝对价格画像。",
+                )
     predicates = [
         "p.target_session=%s",
         "p.target_session<=%s",
