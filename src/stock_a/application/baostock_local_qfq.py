@@ -1426,6 +1426,7 @@ def detect_factor_driven_rebase_candidates_in_cursor(
     - 仅当 status == 'VERIFIED_EQUAL' 时才允许上游将 RECONCILE_REQUIRED 关闭为 RECONCILED。
     """
     from stock_a.sources.baostock.adjust_factors import (
+        compare_stored_raw_qfq_non_price_and_quality,
         resolve_applicable_fore_adjust_factor,
     )
 
@@ -1435,25 +1436,61 @@ def detect_factor_driven_rebase_candidates_in_cursor(
             stats_out["scanned_rows"] = 0
         return {}
     syms = sorted(factor_series_by_symbol)
+    select_cols = (
+        "source_symbol",
+        "session_date",
+        "bar_status",
+        "qfq_bar_status",
+        "price_quality",
+        "qfq_price_quality",
+        "raw_open",
+        "raw_open_quality",
+        "qfq_open",
+        "qfq_open_quality",
+        "raw_high",
+        "raw_high_quality",
+        "qfq_high",
+        "qfq_high_quality",
+        "raw_low",
+        "raw_low_quality",
+        "qfq_low",
+        "qfq_low_quality",
+        "raw_close",
+        "raw_close_quality",
+        "qfq_close",
+        "qfq_close_quality",
+        "raw_preclose",
+        "raw_preclose_quality",
+        "qfq_preclose",
+        "qfq_preclose_quality",
+        "raw_volume",
+        "volume_quality",
+        "volume_unit_status",
+        "qfq_volume",
+        "qfq_volume_quality",
+        "qfq_volume_unit_status",
+        "raw_amount",
+        "amount_quality",
+        "amount_unit_status",
+        "qfq_amount",
+        "qfq_amount_quality",
+        "qfq_amount_unit_status",
+        "raw_turn_value",
+        "raw_turn_quality",
+        "qfq_turn_value",
+        "qfq_turn_quality",
+        "raw_tradestatus_value",
+        "raw_tradestatus_quality",
+        "qfq_tradestatus_value",
+        "qfq_tradestatus_quality",
+        "raw_is_st_value",
+        "raw_is_st_quality",
+        "qfq_is_st_value",
+        "qfq_is_st_quality",
+    )
     cursor.execute(
-        """
-        SELECT source_symbol,
-               session_date,
-               bar_status,
-               qfq_bar_status,
-               raw_open, raw_open_quality,
-               raw_high, raw_high_quality,
-               raw_low, raw_low_quality,
-               raw_close, raw_close_quality,
-               raw_preclose, raw_preclose_quality,
-               qfq_open, qfq_high, qfq_low, qfq_close, qfq_preclose,
-               raw_volume, volume_quality, qfq_volume, qfq_volume_quality,
-               raw_amount, amount_quality, qfq_amount, qfq_amount_quality,
-               raw_turn_value, raw_turn_quality, qfq_turn_value, qfq_turn_quality,
-               raw_tradestatus_value, raw_tradestatus_quality,
-               qfq_tradestatus_value, qfq_tradestatus_quality,
-               raw_is_st_value, raw_is_st_quality,
-               qfq_is_st_value, qfq_is_st_quality
+        f"""
+        SELECT {", ".join(select_cols)}
         FROM stock.source_raw_daily
         WHERE source_symbol = ANY(%s::text[])
         ORDER BY source_symbol, session_date
@@ -1480,10 +1517,11 @@ def detect_factor_driven_rebase_candidates_in_cursor(
     }
 
     for row in fetched_rows:
-        sym = str(row[0]).upper()
-        sdate = row[1]
-        bar_status = str(row[2] or "")
-        qfq_bar_status = str(row[3] or "")
+        rd = dict(zip(select_cols, row, strict=True))
+        sym = str(rd["source_symbol"]).upper()
+        sdate = rd["session_date"]
+        bar_status = str(rd["bar_status"] or "")
+        qfq_bar_status = str(rd["qfq_bar_status"] or "")
         st = per_sym_stats.get(sym)
         series = factor_series_by_symbol.get(sym)
         if st is None or series is None:
@@ -1495,23 +1533,10 @@ def detect_factor_driven_rebase_candidates_in_cursor(
                 st["rows_after_through"] += 1
             continue
 
-        pairs = (
-            (row[4], row[5], row[14]),
-            (row[6], row[7], row[15]),
-            (row[8], row[9], row[16]),
-            (row[10], row[11], row[17]),
-            (row[12], row[13], row[18]),
-        )
-        has_observed_raw_price = any(
-            raw_q == "OBSERVED" and raw_val is not None for raw_val, raw_q, _ in pairs
-        )
         if bar_status != "TARGET_PRESENT":
             # 合法无 Bar（如 TARGET_MISSING）不要求虚构价格，但若 QFQ 侧却有行则视为未核证异常
             if qfq_bar_status == "TARGET_PRESENT":
                 st["missing_qfq_rows"] += 1
-            continue
-        if not has_observed_raw_price:
-            # 合法停牌/无观测价行按旧合同不要求虚构价格
             continue
         if sdate < series.query_start_date or sdate > series.observed_through_session:
             st["uncovered_range_rows"] += 1
@@ -1522,61 +1547,32 @@ def detect_factor_driven_rebase_candidates_in_cursor(
             st["anchor_error_rows"] += 1
             continue
         if qfq_bar_status != "TARGET_PRESENT":
-            # S12：RAW 合法存在观测价且官方因子覆盖可求时，该日缺 QFQ（含历史单坐标缺 QFQ 或 IPO 首日旧官方未返回）
-            # 可由已存合法 RAW3 × 官方因子本地精确生成补齐，纳入 DIFF/补齐候选，避免永久卡死 UNVERIFIED。
+            # S12/S14-2：RAW 合法存在（含观测价或确证停牌行）且官方因子覆盖可求时，
+            # 缺 QFQ 可由已存合法 RAW3 × 官方因子本地精确生成补齐，纳入 DIFF 候选，避免永久卡死 UNVERIFIED。
             st["recoverable_missing_qfq_rows"] += 1
             st["diff_dates"].append(sdate)
             continue
 
-        row_compared = False
-        changed = False
-        for raw_val, raw_q, stored_qfq in pairs:
-            if raw_q != "OBSERVED" or raw_val is None:
-                continue
-            row_compared = True
-            expected_qfq = Decimal(str(raw_val)) * factor
-            if stored_qfq is None or Decimal(str(stored_qfq)) != expected_qfq:
-                changed = True
-                break
-        if not changed and len(row) >= 39:
-            # S13-1：同步核对 QFQ 沿用的原始活动与制度字段（量、额、换手、停复牌、ST 及质量），
-            # 防止 RAW 活动/质量字段修订后旧 QFQ 行未同步更新。
-            numeric_activity_pairs = (
-                (row[19], row[20], row[21], row[22]),
-                (row[23], row[24], row[25], row[26]),
-                (row[27], row[28], row[29], row[30]),
-            )
-            for raw_a, raw_aq, qfq_a, qfq_aq in numeric_activity_pairs:
-                if (
-                    raw_aq is not None
-                    and qfq_aq is not None
-                    and str(raw_aq) != str(qfq_aq)
-                ):
+        # S14-2：统一复用与本地 QFQ 生成同源的比较原语，先核对五价质量、聚合价格质量与活动/制度/单位字段，
+        # 无论该日为交易日还是停牌日，防止 RAW 活动/制度/质量修订或变 UNKNOWN 后漏检。
+        non_price_ok, _mismatches = compare_stored_raw_qfq_non_price_and_quality(rd)
+        changed = not non_price_ok
+        pairs = (
+            (rd["raw_open"], rd["raw_open_quality"], rd["qfq_open"]),
+            (rd["raw_high"], rd["raw_high_quality"], rd["qfq_high"]),
+            (rd["raw_low"], rd["raw_low_quality"], rd["qfq_low"]),
+            (rd["raw_close"], rd["raw_close_quality"], rd["qfq_close"]),
+            (rd["raw_preclose"], rd["raw_preclose_quality"], rd["qfq_preclose"]),
+        )
+        if not changed:
+            for raw_val, raw_q, stored_qfq in pairs:
+                if raw_q != "OBSERVED" or raw_val is None:
+                    continue
+                expected_qfq = Decimal(str(raw_val)) * factor
+                if stored_qfq is None or Decimal(str(stored_qfq)) != expected_qfq:
                     changed = True
                     break
-                if raw_aq == "OBSERVED" and raw_a is not None:
-                    if qfq_a is None or Decimal(str(qfq_a)) != Decimal(str(raw_a)):
-                        changed = True
-                        break
-            if not changed:
-                text_activity_pairs = (
-                    (row[31], row[32], row[33], row[34]),
-                    (row[35], row[36], row[37], row[38]),
-                )
-                for raw_t, raw_tq, qfq_t, qfq_tq in text_activity_pairs:
-                    if (
-                        raw_tq is not None
-                        and qfq_tq is not None
-                        and str(raw_tq) != str(qfq_tq)
-                    ):
-                        changed = True
-                        break
-                    if raw_tq == "OBSERVED" and raw_t is not None:
-                        if qfq_t is None or str(qfq_t) != str(raw_t):
-                            changed = True
-                            break
-        if row_compared:
-            st["compared_rows"] += 1
+        st["compared_rows"] += 1
         if changed:
             st["diff_dates"].append(sdate)
 
@@ -1826,8 +1822,21 @@ def detect_stored_raw_preclose_gap_edges_in_cursor(
     *,
     symbols: Sequence[str],
     cutoff: date,
+    official_sessions: Sequence[date] | None = None,
+    internal_gap_days_out: dict[str, tuple[date, ...]] | None = None,
 ) -> dict[str, tuple[RawPrecloseGapEdge, ...]]:
-    """S13-3：只读扫描指定证券在 PG stock.source_raw_daily（<=cutoff）中已存合法 RAW 的相邻前收断口边。"""
+    """S13-3 / S14-3：只读扫描指定证券在 PG stock.source_raw_daily（<=cutoff）中已存合法 RAW 的相邻前收断口边。
+
+    严格区分「确证停牌/非上市」与「内部真实缺失交易 Bar」：
+    - 若两条有效交易 Bar 之间不存在中间官方交易日，或全部中间官方交易日均有权威证据证明停牌/非上市，
+      则视为真实相邻有效交易 Bar，preclose != prev_close 时产出 RawPrecloseGapEdge；
+    - 若中间存在无确证停牌/非上市证据的官方交易日（真实缺失交易 Bar），绝不把缺行情价差误判为除权事件，
+      同时将缺失中间日记录到 internal_gap_days_out，供上游诚实标记未核并引导补缺，绝不把缺口当无事发生。
+    """
+    from bisect import bisect_left, bisect_right
+
+    from stock_a.application.trading_day_resolver import _load_sessions_through
+
     norm_syms = sorted(
         {str(s).strip().upper() for s in symbols if isinstance(s, str) and s.strip()}
     )
@@ -1852,14 +1861,18 @@ def detect_stored_raw_preclose_gap_edges_in_cursor(
         """,
         (norm_syms, cutoff),
     )
-    edges_by_sym: dict[str, list[RawPrecloseGapEdge]] = {}
-    prev_by_sym: dict[str, tuple[date, Decimal]] = {}
+    valid_bars_by_sym: dict[str, list[tuple[date, Decimal, Decimal | None]]] = {}
+    suspended_days_by_sym: dict[str, set[date]] = {}
+    min_obs_date: date | None = None
     for row in cursor.fetchall():
         sym = str(row[0]).upper()
         sdate = row[1]
         if type(sdate) is not date:
             continue
+        if min_obs_date is None or sdate < min_obs_date:
+            min_obs_date = sdate
         if row[8] == "OBSERVED" and str(row[7] or "") == "0":
+            suspended_days_by_sym.setdefault(sym, set()).add(sdate)
             continue
         if row[4] != "OBSERVED" or row[3] is None:
             continue
@@ -1871,19 +1884,133 @@ def detect_stored_raw_preclose_gap_edges_in_cursor(
             pc_val = Decimal(str(row[5]))
             if pc_val > Decimal("0"):
                 cur_preclose = pc_val
-        prev_pair = prev_by_sym.get(sym)
-        if prev_pair is not None and cur_preclose is not None:
-            prev_d, prev_c = prev_pair
-            if cur_preclose != prev_c:
+        valid_bars_by_sym.setdefault(sym, []).append((sdate, cur_close, cur_preclose))
+
+    if not valid_bars_by_sym:
+        return {}
+
+    # 确定权威官方交易日历（覆盖 [min_obs_date, cutoff]）
+    cal_sessions: tuple[date, ...] = ()
+    if official_sessions:
+        cand_cal = tuple(
+            sorted({d for d in official_sessions if type(d) is date and d <= cutoff})
+        )
+        if cand_cal and min_obs_date is not None and cand_cal[0] <= min_obs_date:
+            cal_sessions = cand_cal
+    if not cal_sessions:
+        auth_cal = tuple(
+            sorted({d for d in _load_sessions_through(cutoff) if type(d) is date})
+        )
+        if auth_cal and min_obs_date is not None and auth_cal[0] <= min_obs_date:
+            cal_sessions = auth_cal
+        elif official_sessions:
+            cal_sessions = tuple(
+                sorted(
+                    {d for d in official_sessions if type(d) is date and d <= cutoff}
+                )
+            )
+        else:
+            cal_sessions = auth_cal
+
+    # 第一遍：收集需要核验中间交易日停牌/非上市证据的候选边
+    unexplained_mid_days_by_sym: dict[str, set[date]] = {}
+    all_mid_days: set[date] = set()
+    for sym, bars in valid_bars_by_sym.items():
+        susp_set = suspended_days_by_sym.get(sym, set())
+        for idx in range(1, len(bars)):
+            prev_d = bars[idx - 1][0]
+            cur_d = bars[idx][0]
+            if not cal_sessions:
+                continue
+            lo = bisect_right(cal_sessions, prev_d)
+            hi = bisect_left(cal_sessions, cur_d)
+            if hi > lo:
+                for m_d in cal_sessions[lo:hi]:
+                    if m_d not in susp_set:
+                        unexplained_mid_days_by_sym.setdefault(sym, set()).add(m_d)
+                        all_mid_days.add(m_d)
+
+    # 仅对存在未解释中间交易日的证券，批量只读核查目录确证停牌与主资料非上市区间
+    dir_suspended_pairs: set[tuple[str, date]] = set()
+    listing_bounds_by_sym: dict[str, tuple[date | None, date | None]] = {}
+    if unexplained_mid_days_by_sym and all_mid_days:
+        check_syms = sorted(unexplained_mid_days_by_sym.keys())
+        check_days = sorted(all_mid_days)
+        cursor.execute(
+            """
+            SELECT d.source_symbol, d.session_date
+            FROM stock.source_baostock_session_directory d
+            JOIN stock.source_session_completeness u
+              ON u.source_domain = 'BAOSTOCK_UNIVERSE'
+             AND u.session_date = d.session_date
+             AND u.completeness_status = 'COMPLETE'
+             AND u.scope_capture_id = d.source_capture_id
+            WHERE d.source_symbol = ANY(%s::text[])
+              AND d.session_date = ANY(%s::date[])
+              AND d.trade_status = 'SUSPENDED'
+            """,
+            (check_syms, check_days),
+        )
+        for r in cursor.fetchall():
+            if r[0] and type(r[1]) is date:
+                dir_suspended_pairs.add((str(r[0]).upper(), r[1]))
+        cursor.execute(
+            """
+            SELECT source_symbol, min(ipo_date), max(out_date)
+            FROM stock.source_baostock_stock_basic
+            WHERE source_symbol = ANY(%s::text[])
+            GROUP BY source_symbol
+            """,
+            (check_syms,),
+        )
+        for r in cursor.fetchall():
+            if r[0]:
+                ipo_d = r[1] if type(r[1]) is date else None
+                out_d = r[2] if type(r[2]) is date else None
+                listing_bounds_by_sym[str(r[0]).upper()] = (ipo_d, out_d)
+
+    def _mid_day_legally_untraded(sym: str, m_d: date) -> bool:
+        if m_d in suspended_days_by_sym.get(sym, ()):
+            return True
+        if (sym, m_d) in dir_suspended_pairs:
+            return True
+        bounds = listing_bounds_by_sym.get(sym)
+        if bounds is not None:
+            ipo_d, out_d = bounds
+            if ipo_d is not None and m_d < ipo_d:
+                return True
+            if out_d is not None and m_d > out_d:
+                return True
+        return False
+
+    edges_by_sym: dict[str, list[RawPrecloseGapEdge]] = {}
+    for sym, bars in sorted(valid_bars_by_sym.items()):
+        sym_missing_mid: set[date] = set()
+        for idx in range(1, len(bars)):
+            prev_d, prev_c, _ = bars[idx - 1]
+            cur_d, _cur_c, cur_pc = bars[idx]
+            has_real_missing_mid = False
+            if cal_sessions:
+                lo = bisect_right(cal_sessions, prev_d)
+                hi = bisect_left(cal_sessions, cur_d)
+                for m_d in cal_sessions[lo:hi]:
+                    if not _mid_day_legally_untraded(sym, m_d):
+                        has_real_missing_mid = True
+                        sym_missing_mid.add(m_d)
+            if has_real_missing_mid:
+                # 中间存在真实缺失交易 Bar：严禁把缺行情产生的价差误判为除权事件
+                continue
+            if cur_pc is not None and cur_pc != prev_c:
                 edges_by_sym.setdefault(sym, []).append(
                     RawPrecloseGapEdge(
                         prev_session=prev_d,
-                        current_session=sdate,
+                        current_session=cur_d,
                         prev_raw_close=prev_c,
-                        current_raw_preclose=cur_preclose,
+                        current_raw_preclose=cur_pc,
                     )
                 )
-        prev_by_sym[sym] = (sdate, cur_close)
+        if sym_missing_mid and isinstance(internal_gap_days_out, dict):
+            internal_gap_days_out[sym] = tuple(sorted(sym_missing_mid))
     return {sym: tuple(edges) for sym, edges in edges_by_sym.items() if edges}
 
 
@@ -2076,6 +2203,7 @@ def adopt_legacy_qfq_adjust_factors(
     adopted_syms: list[str] = []
     reconciled_no_diff_syms: list[str] = []
     reconcile_req_syms: list[str] = []
+    internal_raw_gap_days_by_sym: dict[str, tuple[str, ...]] = {}
     failed_syms: dict[str, str] = {}
     capture_ids: list[int] = []
     risk_control_blocked = False
@@ -2085,13 +2213,20 @@ def adopt_legacy_qfq_adjust_factors(
         chunk = target_batch_syms[offset : offset + eff_batch_size]
         req_start_map = {s: stored_meta[s][0] for s in chunk}
         batch_started_at = datetime.now(timezone.utc)
-        # S13-3：只读提取本批证券在 PG 已存合法 RAW 的真实相邻前收断口边，供官方因子核证拒收过时/漏事件序列
+        # S13-3 / S14-3：只读提取本批证券在 PG 已存合法 RAW 的真实相邻前收断口边（严格区分确证停牌与内部缺失 Bar）
+        chunk_internal_gaps: dict[str, tuple[date, ...]] = {}
         with source_raw._transaction(
             config, write=False, statement_timeout_ms=30000
         ) as (_conn_g, cur_g, _scope_g):
             chunk_gap_edges = detect_stored_raw_preclose_gap_edges_in_cursor(
-                cur_g, symbols=chunk, cutoff=cutoff
+                cur_g,
+                symbols=chunk,
+                cutoff=cutoff,
+                official_sessions=official_sessions,
+                internal_gap_days_out=chunk_internal_gaps,
             )
+        for g_sym, g_days in chunk_internal_gaps.items():
+            internal_raw_gap_days_by_sym[g_sym] = tuple(d.isoformat() for d in g_days)
         factor_res = resolve_factor_series_for_symbols(
             symbols=chunk,
             required_start_by_symbol=req_start_map,
@@ -2165,6 +2300,7 @@ def adopt_legacy_qfq_adjust_factors(
                 s: ok_series[s]
                 for s in ok_series
                 if s not in diff_ev
+                and s not in chunk_internal_gaps
                 and isinstance(rec_rep.get(s), Mapping)
                 and rec_rep[s].get("status") == "VERIFIED_EQUAL"
             }
@@ -2200,6 +2336,8 @@ def adopt_legacy_qfq_adjust_factors(
         "adopted_symbols": tuple(adopted_syms),
         "reconciled_no_diff_symbols": tuple(reconciled_no_diff_syms),
         "reconcile_required_symbols": tuple(reconcile_req_syms),
+        "internal_raw_gap_symbols": tuple(sorted(internal_raw_gap_days_by_sym.keys())),
+        "internal_raw_gap_days_by_symbol": internal_raw_gap_days_by_sym,
         "failed_symbols": failed_syms,
         "coverage_completed_count": cov_completed_total,
         "remaining_uncovered_symbols": remaining_cnt,

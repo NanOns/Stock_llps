@@ -650,3 +650,121 @@ def compute_local_qfq_payload_from_stored_raw_row(
         "qfq_source_mode": LOCAL_QFQ_SOURCE_MODE,
     }
     return payload, factor
+
+
+def compare_stored_raw_qfq_non_price_and_quality(
+    row: Mapping[str, Any],
+) -> tuple[bool, tuple[str, ...]]:
+    """S14-2：与 compute_local_qfq_payload_from_stored_raw_row 同源的单一精确比较原语。
+
+    核对 PG `stock.source_raw_daily` 单行（bar_status='TARGET_PRESENT' 且 qfq_bar_status='TARGET_PRESENT'）中
+    五价质量、聚合价格质量、量/额/换手（值、质量、单位）与停复牌/ST（值、质量）是否与现役 RAW 实质一致。
+    - 严禁因质量一侧 NULL、RAW 变 UNKNOWN/停牌而旧 QFQ 残留旧值或单位不一致漏检；
+    - 不机械比对 reason 文本（历史官方 QFQ 与本地生成 QFQ 的 reason 字符串允许合法不同）。
+    返回 (is_consistent, mismatch_reasons)。
+    """
+    mismatches: list[str] = []
+
+    def _quality_equal(rq: Any, qq: Any) -> bool:
+        if rq is None or qq is None:
+            return False
+        return str(rq) == str(qq)
+
+    # 1. 聚合价格质量
+    if not _quality_equal(row.get("price_quality"), row.get("qfq_price_quality")):
+        mismatches.append("PRICE_QUALITY_MISMATCH")
+
+    # 2. 五价字段质量及非 OBSERVED 时的 QFQ 空值约束
+    for field_name in ("open", "high", "low", "close", "preclose"):
+        rq = row.get(f"raw_{field_name}_quality")
+        qq = row.get(f"qfq_{field_name}_quality")
+        rv = row.get(f"raw_{field_name}")
+        qv = row.get(f"qfq_{field_name}")
+        if not _quality_equal(rq, qq):
+            mismatches.append(f"QFQ_{field_name.upper()}_QUALITY_MISMATCH")
+            continue
+        if str(rq) == "OBSERVED" and rv is not None:
+            if qv is None:
+                mismatches.append(f"QFQ_{field_name.upper()}_MISSING")
+        elif qv is not None:
+            mismatches.append(f"QFQ_{field_name.upper()}_STALE_VALUE")
+
+    # 3. 数值活动字段（量、额、换手）：质量 + 单位状态 + 精确数值
+    numeric_specs = (
+        (
+            "VOLUME",
+            "raw_volume",
+            "volume_quality",
+            "volume_unit_status",
+            "qfq_volume",
+            "qfq_volume_quality",
+            "qfq_volume_unit_status",
+        ),
+        (
+            "AMOUNT",
+            "raw_amount",
+            "amount_quality",
+            "amount_unit_status",
+            "qfq_amount",
+            "qfq_amount_quality",
+            "qfq_amount_unit_status",
+        ),
+        (
+            "TURN",
+            "raw_turn_value",
+            "raw_turn_quality",
+            None,
+            "qfq_turn_value",
+            "qfq_turn_quality",
+            None,
+        ),
+    )
+    for label, r_col, rq_col, ru_col, q_col, qq_col, qu_col in numeric_specs:
+        rq = row.get(rq_col)
+        qq = row.get(qq_col)
+        rv = row.get(r_col)
+        qv = row.get(q_col)
+        if not _quality_equal(rq, qq):
+            mismatches.append(f"QFQ_{label}_QUALITY_MISMATCH")
+        elif str(rq) == "OBSERVED" and rv is not None:
+            if qv is None or Decimal(str(qv)) != Decimal(str(rv)):
+                mismatches.append(f"QFQ_{label}_VALUE_MISMATCH")
+        elif qv is not None:
+            mismatches.append(f"QFQ_{label}_STALE_VALUE")
+        if ru_col is not None and qu_col is not None:
+            ru = row.get(ru_col)
+            qu = row.get(qu_col)
+            if (ru is not None or qu is not None) and str(ru or "") != str(qu or ""):
+                mismatches.append(f"QFQ_{label}_UNIT_MISMATCH")
+
+    # 4. 文本制度字段（停复牌、ST）：质量 + 值
+    text_specs = (
+        (
+            "TRADESTATUS",
+            "raw_tradestatus_value",
+            "raw_tradestatus_quality",
+            "qfq_tradestatus_value",
+            "qfq_tradestatus_quality",
+        ),
+        (
+            "IS_ST",
+            "raw_is_st_value",
+            "raw_is_st_quality",
+            "qfq_is_st_value",
+            "qfq_is_st_quality",
+        ),
+    )
+    for label, r_col, rq_col, q_col, qq_col in text_specs:
+        rq = row.get(rq_col)
+        qq = row.get(qq_col)
+        rv = row.get(r_col)
+        qv = row.get(q_col)
+        if not _quality_equal(rq, qq):
+            mismatches.append(f"QFQ_{label}_QUALITY_MISMATCH")
+        elif str(rq) == "OBSERVED" and rv is not None:
+            if qv is None or str(qv) != str(rv):
+                mismatches.append(f"QFQ_{label}_VALUE_MISMATCH")
+        elif qv is not None:
+            mismatches.append(f"QFQ_{label}_STALE_VALUE")
+
+    return (not mismatches), tuple(mismatches)

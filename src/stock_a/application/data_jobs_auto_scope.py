@@ -2453,6 +2453,10 @@ def complete_plan(
                     )
                 by_day = px_check.get("session_complete_by_day", {})
                 scope_summary = plan.get("daily_scope_summary")
+                scope_already_checked_exdiv = (
+                    isinstance(scope_summary, Mapping)
+                    and "pending_exdiv_sessions" in scope_summary
+                )
                 pending_exdiv_set = {
                     str(d)
                     for d in (
@@ -2462,7 +2466,11 @@ def complete_plan(
                     )
                     or ()
                 }
-                if not pending_exdiv_set and px_check["complete"]:
+                if (
+                    not pending_exdiv_set
+                    and not scope_already_checked_exdiv
+                    and px_check["complete"]
+                ):
                     from stock_a.application.data_jobs_exdiv import (
                         detect_pending_exdiv_sessions_for_scope,
                     )

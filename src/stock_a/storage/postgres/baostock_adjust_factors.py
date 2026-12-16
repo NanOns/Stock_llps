@@ -269,28 +269,108 @@ def has_unadopted_legacy_adjust_factors_in_cursor(
     *,
     cutoff: date,
 ) -> bool:
-    """S13-3：检查 0131 已迁移后是否存在存量 RAW 证券（含活跃股与仅历史存量股）尚未完成官方因子覆盖。
+    """S13-3 / S14-3：检查 0131 已迁移后是否存在存量 RAW 证券（含活跃股与仅历史存量股）尚未完成官方因子覆盖。
 
     0131 表未迁移时返回 False（绝不因新表缺失阻断或标脏既有历史业务）。
+    多层利用既有索引短路，避免在首次承接前、新增交易日/新股/区间落后时做全历史 GROUP BY 扫大表：
+    1) 覆盖表为空 -> O(1) LIMIT 1 核实是否存在 <= cutoff 的 RAW；
+    2) 已覆盖区间落后于 [raw_min_d, raw_max_d] -> 仅对越界候选按 (source_symbol, session_date) 主键索引点查；
+    3) 最新交易日 raw_max_d 存在未入覆盖表新股 -> 单日反连接毫秒级发现；
+    4) 仅当上述全通过时，再用 NOT EXISTS 核实无仅历史存量漏股（零新表/零新索引/不伪造覆盖）。
     """
     if type(cutoff) is not date or not adjust_factor_tables_available(cursor):
         return False
     cursor.execute(
         """
-        SELECT 1
-        FROM (
-            SELECT source_symbol,
-                   min(session_date) AS min_d,
-                   max(session_date) AS max_d
+        SELECT count(*)::bigint,
+               max(query_start_date),
+               min(observed_through_session)
+        FROM stock.source_baostock_adjust_factor_coverage
+        """
+    )
+    cov_row = cursor.fetchone()
+    cov_count = int(cov_row[0] or 0) if cov_row else 0
+    if cov_count == 0:
+        cursor.execute(
+            """
+            SELECT 1
             FROM stock.source_raw_daily
             WHERE session_date <= %s
-            GROUP BY source_symbol
-        ) s
-        LEFT JOIN stock.source_baostock_adjust_factor_coverage c
-          ON c.source_symbol = s.source_symbol
-        WHERE c.source_symbol IS NULL
-           OR c.query_start_date > s.min_d
-           OR c.observed_through_session < s.max_d
+            LIMIT 1
+            """,
+            (cutoff,),
+        )
+        return cursor.fetchone() is not None
+
+    max_cov_start = cov_row[1] if cov_row else None
+    min_cov_obs = cov_row[2] if cov_row else None
+    cursor.execute(
+        """
+        SELECT min(session_date), max(session_date)
+        FROM stock.source_raw_daily
+        WHERE session_date <= %s
+        """,
+        (cutoff,),
+    )
+    raw_bounds = cursor.fetchone()
+    if not raw_bounds or raw_bounds[0] is None or raw_bounds[1] is None:
+        return False
+    raw_min_d, raw_max_d = raw_bounds[0], raw_bounds[1]
+
+    if (type(max_cov_start) is date and max_cov_start > raw_min_d) or (
+        type(min_cov_obs) is date and min_cov_obs < raw_max_d
+    ):
+        cursor.execute(
+            """
+            SELECT 1
+            FROM stock.source_baostock_adjust_factor_coverage c
+            WHERE (c.query_start_date > %s AND EXISTS (
+                       SELECT 1 FROM stock.source_raw_daily r
+                       WHERE r.source_symbol = c.source_symbol
+                         AND r.session_date < c.query_start_date
+                   ))
+               OR (c.observed_through_session < %s AND EXISTS (
+                       SELECT 1 FROM stock.source_raw_daily r
+                       WHERE r.source_symbol = c.source_symbol
+                         AND r.session_date > c.observed_through_session
+                         AND r.session_date <= %s
+                   ))
+            LIMIT 1
+            """,
+            (raw_min_d, raw_max_d, cutoff),
+        )
+        if cursor.fetchone() is not None:
+            return True
+
+    # 检查最新日是否存在未入覆盖表的新股（利用 source_raw_daily_session_symbol_idx，毫秒级）
+    cursor.execute(
+        """
+        SELECT 1
+        FROM stock.source_raw_daily r
+        WHERE r.session_date = %s
+          AND NOT EXISTS (
+              SELECT 1
+              FROM stock.source_baostock_adjust_factor_coverage c
+              WHERE c.source_symbol = r.source_symbol
+          )
+        LIMIT 1
+        """,
+        (raw_max_d,),
+    )
+    if cursor.fetchone() is not None:
+        return True
+
+    # 兜底核证历史仅存量证券无遗漏（仅在全池看似已覆盖时执行，无需 GROUP BY 聚合）
+    cursor.execute(
+        """
+        SELECT 1
+        FROM stock.source_raw_daily r
+        WHERE r.session_date <= %s
+          AND NOT EXISTS (
+              SELECT 1
+              FROM stock.source_baostock_adjust_factor_coverage c
+              WHERE c.source_symbol = r.source_symbol
+          )
         LIMIT 1
         """,
         (cutoff,),

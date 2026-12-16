@@ -37,6 +37,7 @@ def fetch_baostock_market_day_window(
     config: Mapping[str, Any] | None = None,
     official_sessions: Sequence[date] | None = None,
     raw_fetch_sessions: Sequence[date] | None = None,
+    raw_missing_days_by_symbol: Mapping[str, Sequence[date]] | None = None,
     query_timeout_seconds: float = 60.0,
     enforce_quota: bool = True,
     bypass_cache: bool = False,
@@ -119,6 +120,7 @@ def fetch_baostock_market_day_window(
         dict[str, list[BaoStockPriceWindowRecord]],
         dict[str, dict[str, Any]],
         tuple[date, ...],
+        dict[str, set[date]],
     ]:
         raw_offsets = (
             request_attempt_offsets.get("RAW_UNADJUSTED", {})
@@ -128,16 +130,25 @@ def fetch_baostock_market_day_window(
         ok_syms: list[str] = []
         recs_by_sym: dict[str, list[BaoStockPriceWindowRecord]] = {}
         atts_by_sym: dict[str, dict[str, Any]] = {}
+        written_days_by_sym: dict[str, set[date]] = {}
         succ_days = tuple(sorted(market_day_rows_by_session.keys()))
         if not succ_days or not raw_syms:
-            return ok_syms, recs_by_sym, atts_by_sym, succ_days
+            return ok_syms, recs_by_sym, atts_by_sym, succ_days, written_days_by_sym
         for sym in raw_syms:
             if sym in raw_contract_failed_symbols:
                 continue
+            sym_missing_set: set[date] | None = None
+            if isinstance(raw_missing_days_by_symbol, Mapping):
+                sym_missing_set = {
+                    d
+                    for d in (raw_missing_days_by_symbol.get(sym) or ())
+                    if type(d) is date
+                }
             sym_eligible = tuple(
                 d
                 for d in eligible_sessions_by_symbol.get(sym, ())
                 if d in market_day_rows_by_session
+                and (sym_missing_set is None or d in sym_missing_set)
             )
             if not sym_eligible:
                 continue
@@ -176,6 +187,7 @@ def fetch_baostock_market_day_window(
                 )
             ok_syms.append(sym)
             recs_by_sym[sym] = sym_records
+            written_days_by_sym[sym] = set(sym_eligible)
             atts_by_sym[sym] = {
                 "request_started_at": min(sym_started_pairs, key=lambda x: x[0])[1],
                 "request_completed_at": max(sym_completed_pairs, key=lambda x: x[0])[1],
@@ -186,14 +198,16 @@ def fetch_baostock_market_day_window(
                 "returned_fields": sym_fields or (),
                 "raw_source_mode": "MARKET_DAY_ASTOCK",
             }
-        return ok_syms, recs_by_sym, atts_by_sym, succ_days
+        return ok_syms, recs_by_sym, atts_by_sym, succ_days, written_days_by_sym
 
     def _early_abort(
         status_val: str, *, failed_day: date | None = None
     ) -> dict[str, Any]:
         # S12/S13-2：多日断档中途失败时，保留前序已合法解析交易日的 RAW3 载荷交由外层独立提交，
         # 严禁静默丢弃已取得的合法 RAW3，同时明确区分 succeeded_sessions、failed_trigger_session 与 unattempted_sessions。
-        partial_ok_syms, partial_recs, partial_atts, succ_days = _build_raw_outputs()
+        partial_ok_syms, partial_recs, partial_atts, succ_days, _partial_written = (
+            _build_raw_outputs()
+        )
         failed_days = tuple(
             d for d in ordered_raw_fetch_sessions if d not in market_day_rows_by_session
         )
@@ -439,9 +453,13 @@ def fetch_baostock_market_day_window(
 
     # 构造未复权（RAW_UNADJUSTED）同构记录与请求尝试台账：
     # 合同失败股与全市场接口未返回的合法总体成员均留给现役逐股路径核实，绝不冒充逐股成功无数据。
-    raw_ok_syms, raw_records_by_symbol, raw_attempts, succeeded_sessions = (
-        _build_raw_outputs()
-    )
+    (
+        raw_ok_syms,
+        raw_records_by_symbol,
+        raw_attempts,
+        succeeded_sessions,
+        written_raw_days_by_sym,
+    ) = _build_raw_outputs()
     raw_ok_set = set(raw_ok_syms)
     raw_syms_set = set(raw_syms)
 
@@ -462,13 +480,23 @@ def fetch_baostock_market_day_window(
         ] = {}
         eligible_qfq_syms: list[str] = []
         req_start_by_sym: dict[str, date] = {}
-        # S12/S13-2：严格区分「同批待写新 RAW 的证券」与「RAW 已完整、仅补 QFQ 的证券」：
-        # 1) 仅补 QFQ 证券（sym not in raw_syms_set）全部日期必须从 PG 已存合法 RAW3 读取，严禁使用未落库的新网络回包 RAW；
-        # 2) 多日断档部分恢复场景（sym in raw_syms_set 且部分日期 RAW 已在 PG 存在、本轮仅外采缺口日）时，
-        #    已存日期从 PG 读取合法 RAW3，新缺口日使用本轮合法 RAW3，合并生成全窗 QFQ，零重复外采已存 RAW。
+        # S12/S13-2/S14-1：本地 QFQ 严格使用最终将被保存或已保存在 PG 的合法 RAW3：
+        # 1) 仅补 QFQ 证券（sym not in raw_syms_set）全部日期从 PG 读取；
+        # 2) 待补 RAW 证券（sym in raw_syms_set）仅对本轮实际将写入的新缺口日（written_raw_days_by_sym[sym]）
+        #    使用本轮网络回包，其余全部已存日（含因同批他股缺口顺带拉到回包的日期）必须从 PG 读取已存合法 RAW3，
+        #    严禁使用未实际采用的新网络回包计算 QFQ。
         qfq_only_syms = [sym for sym in qfq_syms if sym not in raw_syms_set]
-        preexisting_raw_days = tuple(
-            d for d in ordered_sessions if d not in market_day_rows_by_session
+        partial_qfq_syms = [s for s in qfq_syms if s in raw_ok_set]
+        pg_needed_days_for_partial = tuple(
+            sorted(
+                {
+                    d
+                    for s in partial_qfq_syms
+                    for d in eligible_sessions_by_symbol.get(s, ())
+                    if d in ordered_sessions
+                    and d not in written_raw_days_by_sym.get(s, ())
+                }
+            )
         )
         stored_raw_for_qfq_only: dict[
             str,
@@ -486,17 +514,15 @@ def fetch_baostock_market_day_window(
                     sessions=ordered_sessions,
                     default_unit_contract_version=units.version,
                 )
-            if preexisting_raw_days and raw_ok_syms:
-                partial_qfq_syms = [s for s in qfq_syms if s in raw_ok_set]
-                if partial_qfq_syms:
-                    stored_raw_for_partial_days = (
-                        load_stored_raw_observations_for_local_qfq(
-                            config,
-                            symbols=partial_qfq_syms,
-                            sessions=preexisting_raw_days,
-                            default_unit_contract_version=units.version,
-                        )
+            if pg_needed_days_for_partial and partial_qfq_syms:
+                stored_raw_for_partial_days = (
+                    load_stored_raw_observations_for_local_qfq(
+                        config,
+                        symbols=partial_qfq_syms,
+                        sessions=pg_needed_days_for_partial,
+                        default_unit_contract_version=units.version,
                     )
+                )
         for sym in qfq_syms:
             if sym in raw_syms_set:
                 if sym not in raw_ok_set:
@@ -508,6 +534,7 @@ def fetch_baostock_market_day_window(
                 )
                 if not sym_eligible:
                     continue
+                sym_written_days = written_raw_days_by_sym.get(sym, ())
                 pg_partial_map = stored_raw_for_partial_days.get(sym) or {}
                 merged_sym_raw: dict[
                     date,
@@ -515,7 +542,7 @@ def fetch_baostock_market_day_window(
                 ] = {}
                 missing_any_day = False
                 for d in sym_eligible:
-                    if d in market_day_rows_by_session:
+                    if d in sym_written_days:
                         entry = market_day_rows_by_session[d].get(sym)
                         if entry is None:
                             raw_missing_symbols.add(sym)

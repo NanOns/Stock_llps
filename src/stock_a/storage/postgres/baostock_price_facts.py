@@ -2371,6 +2371,22 @@ def _same_row_value(left: Any, right: Any) -> bool:
     return left == right
 
 
+def _existing_raw_verified_valid(existing: Mapping[str, Any] | None) -> bool:
+    """判断已有行是否包含已落库合法 RAW（观测价或确证停牌），用于普通 FILL 防跨 capture 覆盖。"""
+    if not isinstance(existing, Mapping):
+        return False
+    if existing.get("raw_source_capture_id") is None:
+        return False
+    if existing.get("bar_status") != "TARGET_PRESENT":
+        return False
+    if existing.get("price_quality") == "OBSERVED":
+        return True
+    return (
+        existing.get("raw_tradestatus_quality") == "OBSERVED"
+        and str(existing.get("raw_tradestatus_value") or "") == "0"
+    )
+
+
 def _merge_price_row(
     existing: Mapping[str, Any] | None,
     incoming: Mapping[str, Any],
@@ -2381,7 +2397,7 @@ def _merge_price_row(
     source_code: str,
     allow_revision: bool = False,
 ) -> tuple[dict[str, Any], bool]:
-    """只补齐失败坐标；未授权修订时同一已成功捕获坐标内容变化即拒绝，授权修订时允许合法新响应替换且失败响应不覆盖旧好值。"""
+    """只补齐失败坐标；未授权修订时同一已成功捕获坐标内容变化即拒绝，普通 FILL 跨 capture 亦保护已存合法 RAW，授权修订时允许合法新响应替换且失败响应不覆盖旧好值。"""
     if existing is None:
         return dict(incoming), True
     merged = dict(existing)
@@ -2422,6 +2438,15 @@ def _merge_price_row(
     incoming_capture_id = incoming.get("source_capture_id")
     raw_same_capture = existing.get("raw_source_capture_id") == incoming_capture_id
     qfq_same_capture = existing.get("qfq_source_capture_id") == incoming_capture_id
+    # S14-1：普通 FILL（allow_revision=False）下，若目标行已存在来自其他捕获的合法 RAW，
+    # 严禁因同批他股缺口或连续区间回包顺带覆盖已存合法 RAW 及其原始捕获证据。
+    preserve_existing_raw = (
+        not allow_revision
+        and raw_incoming_complete
+        and not raw_same_capture
+        and _existing_raw_verified_valid(existing)
+    )
+    eff_raw_incoming_complete = raw_incoming_complete and not preserve_existing_raw
     raw_was_complete = (
         not allow_revision
         and raw_same_capture
@@ -2433,9 +2458,9 @@ def _merge_price_row(
         and prior_statuses.get(qfq_key) in {"COMPLETED", "NO_DATA"}
     )
     groups = (
-        (_RAW_PRICE_COLUMNS, raw_incoming_complete, raw_was_complete, True),
-        (_RAW_ACTIVITY_COLUMNS, raw_incoming_complete, raw_was_complete, True),
-        (_RAW_RESPONSE_COLUMNS, raw_incoming_complete, raw_was_complete, False),
+        (_RAW_PRICE_COLUMNS, eff_raw_incoming_complete, raw_was_complete, True),
+        (_RAW_ACTIVITY_COLUMNS, eff_raw_incoming_complete, raw_was_complete, True),
+        (_RAW_RESPONSE_COLUMNS, eff_raw_incoming_complete, raw_was_complete, False),
         (_QFQ_PRICE_COLUMNS, qfq_incoming_complete, qfq_was_complete, True),
         (_QFQ_RESPONSE_COLUMNS, qfq_incoming_complete, qfq_was_complete, False),
     )
@@ -2467,7 +2492,7 @@ def _merge_price_row(
             if not prior_complete or previous_value is None:
                 merged[name] = incoming_value
 
-    if raw_incoming_complete:
+    if eff_raw_incoming_complete:
         if raw_was_complete and (
             existing.get("bar_status") != incoming.get("bar_status")
             or existing.get("bar_reason") != incoming.get("bar_reason")
@@ -2478,7 +2503,7 @@ def _merge_price_row(
         if not raw_was_complete:
             merged["bar_status"] = incoming.get("bar_status")
             merged["bar_reason"] = incoming.get("bar_reason")
-    if raw_incoming_complete:
+    if eff_raw_incoming_complete:
         merged["raw_source_capture_id"] = incoming_capture_id
         merged["raw_observed_started_at"] = incoming.get("raw_observed_started_at")
         merged["raw_observed_completed_at"] = incoming.get("raw_observed_completed_at")
@@ -2486,12 +2511,13 @@ def _merge_price_row(
         merged["qfq_source_capture_id"] = incoming_capture_id
         merged["qfq_observed_started_at"] = incoming.get("qfq_observed_started_at")
         merged["qfq_observed_completed_at"] = incoming.get("qfq_observed_completed_at")
-    merged["observed_started_at"] = incoming.get("observed_started_at")
-    merged["observed_completed_at"] = incoming.get("observed_completed_at")
-    merged["source_capture_id"] = incoming["source_capture_id"]
-    merged["source_symbol"] = incoming["source_symbol"]
-    merged["source_clock_role"] = incoming["source_clock_role"]
-    merged["source_available_at"] = None
+    if eff_raw_incoming_complete or qfq_incoming_complete:
+        merged["observed_started_at"] = incoming.get("observed_started_at")
+        merged["observed_completed_at"] = incoming.get("observed_completed_at")
+        merged["source_capture_id"] = incoming["source_capture_id"]
+        merged["source_symbol"] = incoming["source_symbol"]
+        merged["source_clock_role"] = incoming["source_clock_role"]
+        merged["source_available_at"] = None
     return merged, False
 
 
@@ -3534,6 +3560,7 @@ def _find_reconcile_unsafe_symbols_in_cursor(
 
     from stock_a.sources.baostock.adjust_factors import (
         BaoAdjustFactorError,
+        compare_stored_raw_qfq_non_price_and_quality,
         resolve_applicable_fore_adjust_factor,
     )
     from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
@@ -3557,35 +3584,106 @@ def _find_reconcile_unsafe_symbols_in_cursor(
         if bounds is not None
     )
     where_parts = [
-        "source_symbol = ANY(%s::text[])",
-        "session_date <= %s",
+        "d.source_symbol = ANY(%s::text[])",
+        "d.session_date <= %s",
     ]
     params: list[Any] = [norm_syms, max_end]
     if source_capture_id is not None:
-        where_parts.append("qfq_source_capture_id = %s")
+        where_parts.append("d.qfq_source_capture_id = %s")
         params.append(source_capture_id)
     cursor.execute(
         f"""
-        SELECT source_symbol,
-               session_date,
-               bar_status,
-               qfq_bar_status,
-               qfq_source_capture_id,
-               raw_open, raw_open_quality,
-               raw_high, raw_high_quality,
-               raw_low, raw_low_quality,
-               raw_close, raw_close_quality,
-               raw_preclose, raw_preclose_quality,
-               qfq_open, qfq_high, qfq_low, qfq_close, qfq_preclose
-        FROM stock.source_raw_daily
+        SELECT d.source_symbol,
+               d.session_date,
+               d.bar_status,
+               d.qfq_bar_status,
+               d.qfq_bar_reason,
+               d.qfq_source_capture_id,
+               d.price_quality,
+               d.qfq_price_quality,
+               d.raw_open, d.raw_open_quality, d.qfq_open, d.qfq_open_quality,
+               d.raw_high, d.raw_high_quality, d.qfq_high, d.qfq_high_quality,
+               d.raw_low, d.raw_low_quality, d.qfq_low, d.qfq_low_quality,
+               d.raw_close, d.raw_close_quality, d.qfq_close, d.qfq_close_quality,
+               d.raw_preclose, d.raw_preclose_quality, d.qfq_preclose, d.qfq_preclose_quality,
+               d.raw_volume, d.volume_quality, d.volume_unit_status,
+               d.qfq_volume, d.qfq_volume_quality, d.qfq_volume_unit_status,
+               d.raw_amount, d.amount_quality, d.amount_unit_status,
+               d.qfq_amount, d.qfq_amount_quality, d.qfq_amount_unit_status,
+               d.raw_turn_value, d.raw_turn_quality, d.qfq_turn_value, d.qfq_turn_quality,
+               d.raw_tradestatus_value, d.raw_tradestatus_quality,
+               d.qfq_tradestatus_value, d.qfq_tradestatus_quality,
+               d.raw_is_st_value, d.raw_is_st_quality,
+               d.qfq_is_st_value, d.qfq_is_st_quality,
+               (ipo_b.source_symbol IS NOT NULL) AS is_ipo_day
+        FROM stock.source_raw_daily d
+        LEFT JOIN stock.source_baostock_stock_basic ipo_b
+          ON ipo_b.source_symbol = d.source_symbol
+         AND ipo_b.ipo_date = d.session_date
         WHERE {" AND ".join(where_parts)}
-        ORDER BY source_symbol, session_date ASC
+        ORDER BY d.source_symbol, d.session_date ASC
         """,
         tuple(params),
     )
-    rows_by_sym: dict[str, list[tuple[Any, ...]]] = {}
-    for row in cursor.fetchall():
-        rows_by_sym.setdefault(str(row[0]).upper(), []).append(row)
+    select_cols = (
+        "source_symbol",
+        "session_date",
+        "bar_status",
+        "qfq_bar_status",
+        "qfq_bar_reason",
+        "qfq_source_capture_id",
+        "price_quality",
+        "qfq_price_quality",
+        "raw_open",
+        "raw_open_quality",
+        "qfq_open",
+        "qfq_open_quality",
+        "raw_high",
+        "raw_high_quality",
+        "qfq_high",
+        "qfq_high_quality",
+        "raw_low",
+        "raw_low_quality",
+        "qfq_low",
+        "qfq_low_quality",
+        "raw_close",
+        "raw_close_quality",
+        "qfq_close",
+        "qfq_close_quality",
+        "raw_preclose",
+        "raw_preclose_quality",
+        "qfq_preclose",
+        "qfq_preclose_quality",
+        "raw_volume",
+        "volume_quality",
+        "volume_unit_status",
+        "qfq_volume",
+        "qfq_volume_quality",
+        "qfq_volume_unit_status",
+        "raw_amount",
+        "amount_quality",
+        "amount_unit_status",
+        "qfq_amount",
+        "qfq_amount_quality",
+        "qfq_amount_unit_status",
+        "raw_turn_value",
+        "raw_turn_quality",
+        "qfq_turn_value",
+        "qfq_turn_quality",
+        "raw_tradestatus_value",
+        "raw_tradestatus_quality",
+        "qfq_tradestatus_value",
+        "qfq_tradestatus_quality",
+        "raw_is_st_value",
+        "raw_is_st_quality",
+        "qfq_is_st_value",
+        "qfq_is_st_quality",
+        "is_ipo_day",
+    )
+    rows_by_sym: dict[str, list[dict[str, Any]]] = {}
+    for raw_r in cursor.fetchall():
+        rd = dict(zip(select_cols, raw_r, strict=True))
+        rows_by_sym.setdefault(str(rd["source_symbol"]).upper(), []).append(rd)
 
     blocked: set[str] = set()
     for sym in norm_syms:
@@ -3596,9 +3694,9 @@ def _find_reconcile_unsafe_symbols_in_cursor(
             continue
         win_start, win_end = bounds
         sym_rows = [
-            r
-            for r in rows_by_sym.get(sym, ())
-            if type(r[1]) is date and r[1] <= win_end
+            rd
+            for rd in rows_by_sym.get(sym, ())
+            if type(rd["session_date"]) is date and rd["session_date"] <= win_end
         ]
         if not sym_rows:
             blocked.add(sym)
@@ -3609,27 +3707,56 @@ def _find_reconcile_unsafe_symbols_in_cursor(
         earlier_ratios: set[Fraction] = set()
         sym_invalid = False
         has_window_price = False
-        for r in sym_rows:
-            sdate = r[1]
-            bar_st = str(r[2] or "")
-            qfq_st = str(r[3] or "")
-            qfq_cap = r[4]
+        has_window_verified_row = False
+        for rd in sym_rows:
+            sdate = rd["session_date"]
+            bar_st = str(rd["bar_status"] or "")
+            qfq_st = str(rd["qfq_bar_status"] or "")
+            qfq_reason = str(rd["qfq_bar_reason"] or "")
+            qfq_cap = rd["qfq_source_capture_id"]
+            is_ipo_day = bool(rd["is_ipo_day"])
             in_win = win_start <= sdate <= win_end
+
+            if bar_st != "TARGET_PRESENT":
+                # 合法无 Bar（如 TARGET_MISSING）时，若 QFQ 侧却残留 TARGET_PRESENT，判定异常阻断
+                if qfq_st == "TARGET_PRESENT":
+                    sym_invalid = True
+                    break
+                if in_win:
+                    has_window_verified_row = True
+                continue
+
+            if qfq_st != "TARGET_PRESENT":
+                # 合法旧 IPO 首日缺 QFQ 例外（与 completeness_ledger 同口径）
+                if (
+                    is_ipo_day
+                    and qfq_st == "TARGET_MISSING"
+                    and qfq_reason == "QFQ_BAR_NOT_RETURNED"
+                    and rd["qfq_price_quality"] == "UNKNOWN"
+                ):
+                    if in_win:
+                        has_window_verified_row = True
+                    continue
+                sym_invalid = True
+                break
+
+            # S14-2：无论是否有观测价（含确证停牌日），必须先核对五价质量、聚合价格质量与活动/制度字段一致！
+            # 严禁仅凭五价比例 c==1 或旧同基 c!=1 放行尚未更新的量/额/换手/停复牌/ST/质量字段。
+            non_price_ok, _mismatches = compare_stored_raw_qfq_non_price_and_quality(rd)
+            if not non_price_ok:
+                sym_invalid = True
+                break
+
             pairs = (
-                (r[5], r[6], r[15]),
-                (r[7], r[8], r[16]),
-                (r[9], r[10], r[17]),
-                (r[11], r[12], r[18]),
-                (r[13], r[14], r[19]),
+                (rd["raw_open"], rd["raw_open_quality"], rd["qfq_open"]),
+                (rd["raw_high"], rd["raw_high_quality"], rd["qfq_high"]),
+                (rd["raw_low"], rd["raw_low_quality"], rd["qfq_low"]),
+                (rd["raw_close"], rd["raw_close_quality"], rd["qfq_close"]),
+                (rd["raw_preclose"], rd["raw_preclose_quality"], rd["qfq_preclose"]),
             )
             has_obs_price = any(
                 rq == "OBSERVED" and rv is not None for rv, rq, _ in pairs
             )
-            if bar_st != "TARGET_PRESENT" or not has_obs_price:
-                continue
-            if qfq_st != "TARGET_PRESENT":
-                sym_invalid = True
-                break
             if (
                 sdate < series.query_start_date
                 or sdate > series.observed_through_session
@@ -3647,6 +3774,11 @@ def _find_reconcile_unsafe_symbols_in_cursor(
                 break
             if in_win and isinstance(qfq_cap, int):
                 window_caps.add(qfq_cap)
+            if not has_obs_price:
+                # 合法确证停牌/无观测价行且质量与活动/制度字段完全一致
+                if in_win:
+                    has_window_verified_row = True
+                continue
             for rv, rq, qv in pairs:
                 if rq != "OBSERVED" or rv is None:
                     continue
@@ -3661,18 +3793,25 @@ def _find_reconcile_unsafe_symbols_in_cursor(
                 ratio = Fraction(q_dec) / (Fraction(r_dec) * f_frac)
                 if in_win:
                     has_window_price = True
+                    has_window_verified_row = True
                     window_ratios.add(ratio)
                 else:
                     earlier_ratios.add(ratio)
             if sym_invalid:
                 break
 
-        if sym_invalid or not has_window_price or len(window_ratios) != 1:
+        if sym_invalid or (not has_window_price and not has_window_verified_row):
+            blocked.add(sym)
+            continue
+        if not has_window_price:
+            # 窗口内全部为合法一致的停牌/无Bar/IPO例外行
+            continue
+        if len(window_ratios) != 1:
             blocked.add(sym)
             continue
         only_ratio = next(iter(window_ratios))
         if only_ratio == Fraction(1, 1):
-            # 窗口内五价与当前官方基准严格一致，安全放行
+            # 窗口内五价与当前官方基准严格一致且活动/质量字段完全一致，安全放行
             continue
         # 旧基准放行必须同时满足：单 capture、早于最新除权日与观察日、且更早历史与窗口严格同基
         latest_op = series.rows[-1].divid_operate_date if series.rows else None

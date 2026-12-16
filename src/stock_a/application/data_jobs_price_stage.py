@@ -1342,6 +1342,199 @@ def _execute_baostock_source_stage(
                 if isinstance(s_map, Mapping) and ev_u in s_map:
                     resolved_factor_series_cache[ev_u] = s_map[ev_u]
 
+    def _split_contiguous_session_segments(
+        target_days: Sequence[date],
+        ordered_window: Sequence[date],
+    ) -> tuple[tuple[date, ...], ...]:
+        """将某只证券的实际待写日期按窗口官方交易日顺序拆分为若干连续会话段，保证每个子 capture 范围与请求计数语义自洽。"""
+        target_set = {d for d in target_days if type(d) is date}
+        if not target_set:
+            return ()
+        segments: list[tuple[date, ...]] = []
+        current: list[date] = []
+        for d in ordered_window:
+            if d in target_set:
+                current.append(d)
+            elif current:
+                segments.append(tuple(current))
+                current = []
+        if current:
+            segments.append(tuple(current))
+        return tuple(segments)
+
+    def _persist_raw_by_missing_segments(
+        *,
+        target_symbols: Sequence[str],
+        records_by_symbol: Mapping[str, Sequence[BaoStockPriceWindowRecord]],
+        attempts_by_symbol: Mapping[str, Mapping[str, Any]],
+        api_calls_total: int,
+        login_batches_total: int,
+        chunk_size: int,
+        live_callback: Any = None,
+        count_login_batches_once: bool = True,
+    ) -> bool:
+        """S14-1：按逐股真实缺失的连续交易日段组织子 capture 持久化 RAW。
+
+        - 若为 explicit_recompute 或所有待写股的待写日都完整覆盖 sessions，直接走父 source_capture_id；
+        - 否则按连续交易日段分组创建/复用范围自洽的子 capture，严禁把同批他股缺口或非连续区间
+          内已存合法日写入，同时保证每个子 capture 的 range/eligible/response_row_count 语义自洽。
+        返回是否已消耗一次 budget 记账。
+        """
+        nonlocal login_used
+        if not target_symbols:
+            return False
+        full_sessions_set = set(sessions)
+        all_full_window = explicit_recompute or all(
+            {
+                r.session_date
+                for r in (records_by_symbol.get(s) or ())
+                if isinstance(r, BaoStockPriceWindowRecord)
+            }
+            == set(eligible_sessions_by_symbol.get(s, ()))
+            and set(eligible_sessions_by_symbol.get(s, ())) == full_sessions_set
+            for s in target_symbols
+        )
+        budget_done = False
+        if all_full_window:
+            for chunk_off in range(0, len(target_symbols), chunk_size):
+                chunk_syms = target_symbols[chunk_off : chunk_off + chunk_size]
+                chunk_records = tuple(
+                    rec for s in chunk_syms for rec in (records_by_symbol.get(s) or ())
+                )
+                count_now = not budget_done
+                chunk_outcome = {
+                    "status": "COMPLETED",
+                    "completion_status": "COMPLETED",
+                    "api_calls": api_calls_total if count_now else 0,
+                    "login_batches": login_batches_total if count_now else 0,
+                    "records": chunk_records,
+                    "request_attempts": {
+                        "RAW_UNADJUSTED": {s: attempts_by_symbol[s] for s in chunk_syms}
+                    },
+                }
+                if callable(live_callback):
+                    live_callback(
+                        {
+                            "stage_code": "SOURCE_BAOSTOCK_PRICES",
+                            "stage_label": _STAGE_LABELS["SOURCE_BAOSTOCK_PRICES"],
+                            "phase": "PERSISTING",
+                            "coordinate": "RAW_UNADJUSTED",
+                            "processed_symbols": min(
+                                len(target_symbols), chunk_off + len(chunk_syms)
+                            ),
+                            "total_symbols": len(target_symbols),
+                            "universe_symbols": len(universe),
+                        }
+                    )
+                persist_outcome(
+                    chunk_syms,
+                    chunk_outcome,
+                    count_login_batches=count_now and count_login_batches_once,
+                )
+                budget_done = True
+            return budget_done
+
+        # 按每只股真实缺失日 ∩ 本轮合法取得记录日 拆分为连续交易日段
+        syms_by_segment: dict[tuple[date, ...], list[str]] = {}
+        recs_by_sym_day: dict[tuple[str, date], BaoStockPriceWindowRecord] = {}
+        for s in target_symbols:
+            sym_allowed = (
+                set(missing_raw_days_by_symbol.get(s, ()))
+                if not explicit_recompute
+                else set(eligible_sessions_by_symbol.get(s, ()))
+            )
+            sym_present_days: set[date] = set()
+            for rec in records_by_symbol.get(s) or ():
+                if (
+                    isinstance(rec, BaoStockPriceWindowRecord)
+                    and rec.session_date in sym_allowed
+                    and rec.session_date in eligible_sessions_by_symbol.get(s, ())
+                ):
+                    recs_by_sym_day[(s, rec.session_date)] = rec
+                    sym_present_days.add(rec.session_date)
+            for seg in _split_contiguous_session_segments(
+                sorted(sym_present_days), sessions
+            ):
+                syms_by_segment.setdefault(seg, []).append(s)
+
+        persisted_days_by_sym: dict[str, set[date]] = {}
+        for seg in sorted(syms_by_segment.keys()):
+            seg_syms = tuple(syms_by_segment[seg])
+            seg_is_full = seg == sessions
+            seg_cap_id: int | None = None
+            seg_eligible: dict[str, tuple[date, ...]] | None = None
+            if not seg_is_full:
+                seg_uuid = baostock_price_facts.paired_baostock_capture_uuid(
+                    seg[0], seg[-1], universe
+                )
+                seg_cap_id = baostock_price_facts.begin_baostock_price_capture(
+                    dict(config),
+                    capture_uuid=seg_uuid,
+                    range_start_session=seg[0],
+                    range_end_session=seg[-1],
+                    price_coordinates=(RAW_COORDINATE, QFQ_COORDINATE),
+                    requested_symbol_count=len(universe),
+                    started_at=datetime.now(timezone.utc),
+                    parser_contract="STOCK_A_BAOSTOCK_DUAL_COORDINATE_DAILY_R2",
+                    unit_contract=documented_units,
+                )
+                seg_eligible = {s: seg for s in seg_syms}
+            for chunk_off in range(0, len(seg_syms), chunk_size):
+                chunk_syms = seg_syms[chunk_off : chunk_off + chunk_size]
+                chunk_records = tuple(
+                    recs_by_sym_day[(s, d)] for s in chunk_syms for d in seg
+                )
+                chunk_raw_attempts: dict[str, Any] = {}
+                for s in chunk_syms:
+                    base_att = dict(attempts_by_symbol[s])
+                    if base_att.get("status") == "RESPONSE_RECEIVED":
+                        base_att["response_row_count"] = len(seg)
+                    chunk_raw_attempts[s] = base_att
+                count_now = not budget_done
+                chunk_outcome = {
+                    "status": "COMPLETED",
+                    "completion_status": "COMPLETED",
+                    "api_calls": api_calls_total if count_now else 0,
+                    "login_batches": login_batches_total if count_now else 0,
+                    "records": chunk_records,
+                    "request_attempts": {"RAW_UNADJUSTED": chunk_raw_attempts},
+                }
+                if callable(live_callback):
+                    live_callback(
+                        {
+                            "stage_code": "SOURCE_BAOSTOCK_PRICES",
+                            "stage_label": _STAGE_LABELS["SOURCE_BAOSTOCK_PRICES"],
+                            "phase": "PERSISTING",
+                            "coordinate": "RAW_UNADJUSTED",
+                            "processed_symbols": min(
+                                len(seg_syms), chunk_off + len(chunk_syms)
+                            ),
+                            "total_symbols": len(seg_syms),
+                            "universe_symbols": len(universe),
+                        }
+                    )
+                persist_outcome(
+                    chunk_syms,
+                    chunk_outcome,
+                    count_login_batches=count_now and count_login_batches_once,
+                    capture_id_override=seg_cap_id,
+                    eligible_override=seg_eligible,
+                )
+                budget_done = True
+                for s in chunk_syms:
+                    persisted_days_by_sym.setdefault(s, set()).update(seg)
+
+        for s, done_days in persisted_days_by_sym.items():
+            rem = missing_raw_days_by_symbol.get(s)
+            if rem is not None:
+                rem.difference_update(done_days)
+                if not rem:
+                    missing_raw_days_by_symbol.pop(s, None)
+                    request_complete_symbols["RAW_UNADJUSTED"].add(s)
+                else:
+                    request_complete_symbols["RAW_UNADJUSTED"].discard(s)
+        return budget_done
+
     # 按日全市场快路径：真实 BaoStock 在线采集且存在待补 RAW 证券、且待拉股数高于按日全市场请求数时，
     # 优先使用 query_daily_history_k_AStock 获取 RAW3，并通过统一官方因子本地精确生成 QFQ2；
     # S12：若 pending_raw_initial 为空（仅补 QFQ），零 RAW 网络请求，直接走下方 PG RAW3 本地 QFQ 链；
@@ -1427,6 +1620,9 @@ def _execute_baostock_source_stage(
             config=config,
             official_sessions=official_sessions,
             raw_fetch_sessions=md_raw_fetch_sessions,
+            raw_missing_days_by_symbol=(
+                missing_raw_days_by_symbol if not explicit_recompute else None
+            ),
             query_timeout_seconds=max(60.0, float(query_timeout)),
             enforce_quota=True,
             bypass_cache=explicit_recompute,
@@ -1434,9 +1630,9 @@ def _execute_baostock_source_stage(
             progress_callback=_on_market_day_progress,
         )
         persist_chunk_size = 500
-        # S07-2 / S12：只要快路径已取得合法 RAW3，无论后续多日中途失败、风控还是因子异常，
-        # 必须先独立提交已成功日期的合法 RAW3；若仅部分交易日成功，为已成功交易日单独建立
-        # 范围自洽的 capture 并提交，确保重试基于 PG 真实缺口零重复请求已成功日，且失败日不冒充完成。
+        # S07-2 / S12 / S14-1：只要快路径已取得合法 RAW3，无论后续多日中途失败、风控还是因子异常，
+        # 必须先按逐股真实缺失的连续交易日段独立提交合法 RAW3，保护已存合法 RAW 及其原始捕获证据，
+        # 确保重试基于 PG 真实缺口零重复请求已成功日，且失败日不冒充完成。
         budget_accounted = False
         md_raw_syms = tuple(md_result.get("raw_symbols") or ())
         md_raw_recs = md_result.get("raw_records_by_symbol") or {}
@@ -1448,88 +1644,16 @@ def _execute_baostock_source_stage(
                 if type(d) is date
             )
         )
-        is_partial_days_raw = bool(
-            md_raw_syms and md_succ_sessions and set(md_succ_sessions) != set(sessions)
-        )
-        raw_persist_cap_id: int | None = None
-        raw_persist_eligible: dict[str, tuple[date, ...]] | None = None
-        if is_partial_days_raw:
-            partial_uuid = baostock_price_facts.paired_baostock_capture_uuid(
-                md_succ_sessions[0], md_succ_sessions[-1], universe
-            )
-            raw_persist_cap_id = baostock_price_facts.begin_baostock_price_capture(
-                dict(config),
-                capture_uuid=partial_uuid,
-                range_start_session=md_succ_sessions[0],
-                range_end_session=md_succ_sessions[-1],
-                price_coordinates=(RAW_COORDINATE, QFQ_COORDINATE),
-                requested_symbol_count=len(universe),
-                started_at=datetime.now(timezone.utc),
-                parser_contract="STOCK_A_BAOSTOCK_DUAL_COORDINATE_DAILY_R2",
-                unit_contract=documented_units,
-            )
-            succ_set = set(md_succ_sessions)
-            raw_persist_eligible = {
-                s: tuple(
-                    d for d in eligible_sessions_by_symbol.get(s, ()) if d in succ_set
-                )
-                for s in md_raw_syms
-            }
         if md_raw_syms:
-            for chunk_off in range(0, len(md_raw_syms), persist_chunk_size):
-                chunk_syms = md_raw_syms[chunk_off : chunk_off + persist_chunk_size]
-                chunk_records = tuple(
-                    rec for s in chunk_syms for rec in md_raw_recs.get(s, ())
-                )
-                count_now = not budget_accounted
-                chunk_outcome = {
-                    "status": "COMPLETED",
-                    "completion_status": "COMPLETED",
-                    "api_calls": int(md_result.get("api_calls") or 0)
-                    if count_now
-                    else 0,
-                    "login_batches": int(md_result.get("login_batches") or 0)
-                    if count_now
-                    else 0,
-                    "records": chunk_records,
-                    "request_attempts": {
-                        "RAW_UNADJUSTED": {s: md_raw_att[s] for s in chunk_syms}
-                    },
-                }
-                if callable(live_cb_md):
-                    live_cb_md(
-                        {
-                            "stage_code": "SOURCE_BAOSTOCK_PRICES",
-                            "stage_label": _STAGE_LABELS["SOURCE_BAOSTOCK_PRICES"],
-                            "phase": "PERSISTING",
-                            "coordinate": "RAW_UNADJUSTED",
-                            "processed_symbols": min(
-                                len(md_raw_syms), chunk_off + len(chunk_syms)
-                            ),
-                            "total_symbols": len(md_raw_syms),
-                            "universe_symbols": len(universe),
-                        }
-                    )
-                persist_outcome(
-                    chunk_syms,
-                    chunk_outcome,
-                    count_login_batches=count_now,
-                    capture_id_override=raw_persist_cap_id,
-                    eligible_override=raw_persist_eligible,
-                )
-                budget_accounted = True
-            if is_partial_days_raw:
-                # 仅当仍有未成功的 RAW 缺口日时，才保持 RAW 未完成；
-                # 若全部缺口日（md_raw_fetch_sessions）均已合法落库且 md_result 完成，
-                # 说明本段 RAW 缺口已闭环，加入内存完成集以避免下方逐股循环重复拉取。
-                if md_result.get("status") == "COMPLETED" and set(
-                    md_succ_sessions
-                ) == set(md_raw_fetch_sessions):
-                    for s in md_raw_syms:
-                        request_complete_symbols["RAW_UNADJUSTED"].add(s)
-                else:
-                    for s in md_raw_syms:
-                        request_complete_symbols["RAW_UNADJUSTED"].discard(s)
+            budget_accounted = _persist_raw_by_missing_segments(
+                target_symbols=md_raw_syms,
+                records_by_symbol=md_raw_recs,
+                attempts_by_symbol=md_raw_att,
+                api_calls_total=int(md_result.get("api_calls") or 0),
+                login_batches_total=int(md_result.get("login_batches") or 0),
+                chunk_size=persist_chunk_size,
+                live_callback=live_cb_md,
+            )
 
         if md_result.get("status") == "COMPLETED":
             _merge_factor_resolution_into_plan(md_result.get("factor_resolution"))
@@ -1774,8 +1898,6 @@ def _execute_baostock_source_stage(
                         )
 
                 batch_fetch_sessions = sessions
-                batch_sub_cap_id: int | None = None
-                batch_sub_eligible: dict[str, tuple[date, ...]] | None = None
                 if not explicit_recompute:
                     batch_missing_days = sorted(
                         {
@@ -1791,33 +1913,8 @@ def _execute_baostock_source_stage(
                             for d in sessions
                             if batch_missing_days[0] <= d <= batch_missing_days[-1]
                         )
-                        if narrowed and narrowed != sessions:
+                        if narrowed:
                             batch_fetch_sessions = narrowed
-                            sub_uuid = (
-                                baostock_price_facts.paired_baostock_capture_uuid(
-                                    narrowed[0], narrowed[-1], universe
-                                )
-                            )
-                            batch_sub_cap_id = baostock_price_facts.begin_baostock_price_capture(
-                                dict(config),
-                                capture_uuid=sub_uuid,
-                                range_start_session=narrowed[0],
-                                range_end_session=narrowed[-1],
-                                price_coordinates=(RAW_COORDINATE, QFQ_COORDINATE),
-                                requested_symbol_count=len(universe),
-                                started_at=datetime.now(timezone.utc),
-                                parser_contract="STOCK_A_BAOSTOCK_DUAL_COORDINATE_DAILY_R2",
-                                unit_contract=documented_units,
-                            )
-                            nar_set = set(narrowed)
-                            batch_sub_eligible = {
-                                s: tuple(
-                                    d
-                                    for d in eligible_sessions_by_symbol.get(s, ())
-                                    if d in nar_set
-                                )
-                                for s in symbols
-                            }
 
                 outcome = fetch_baostock_price_window(
                     symbols,
@@ -1852,12 +1949,88 @@ def _execute_baostock_source_stage(
                         "universe_symbols": len(universe),
                     }
                 )
-            persist_outcome(
-                symbols,
-                outcome,
-                capture_id_override=batch_sub_cap_id if remaining_logins >= 1 else None,
-                eligible_override=batch_sub_eligible if remaining_logins >= 1 else None,
+            raw_att_map = (
+                outcome.get("request_attempts", {}).get(coordinate, {})
+                if isinstance(outcome.get("request_attempts"), Mapping)
+                else {}
             )
+            use_segmented_persist = (
+                not explicit_recompute
+                and remaining_logins >= 1
+                and coordinate == "RAW_UNADJUSTED"
+                and any(
+                    bool(missing_raw_days_by_symbol.get(s))
+                    and set(missing_raw_days_by_symbol.get(s, ()))
+                    != set(eligible_sessions_by_symbol.get(s, ()))
+                    for s in symbols
+                )
+            )
+            if use_segmented_persist:
+                ok_batch_syms = tuple(
+                    s
+                    for s in symbols
+                    if isinstance(raw_att_map.get(s), Mapping)
+                    and raw_att_map[s].get("status") == "RESPONSE_RECEIVED"
+                )
+                failed_batch_syms = tuple(
+                    s for s in symbols if s not in set(ok_batch_syms)
+                )
+                recs_grouped: dict[str, list[BaoStockPriceWindowRecord]] = {}
+                for rec in outcome.get("records", ()):
+                    if isinstance(rec, BaoStockPriceWindowRecord):
+                        recs_grouped.setdefault(rec.source_symbol, []).append(rec)
+                seg_budget_done = False
+                if ok_batch_syms:
+                    seg_budget_done = _persist_raw_by_missing_segments(
+                        target_symbols=ok_batch_syms,
+                        records_by_symbol=recs_grouped,
+                        attempts_by_symbol=raw_att_map,
+                        api_calls_total=int(outcome.get("api_calls", 0) or 0),
+                        login_batches_total=int(
+                            outcome.get(
+                                "login_budget_batches", outcome.get("login_batches", 0)
+                            )
+                            or 0
+                        ),
+                        chunk_size=max_api,
+                        live_callback=plan.get("_live_progress_callback"),
+                    )
+                if failed_batch_syms:
+                    fail_outcome = {
+                        **outcome,
+                        "api_calls": 0
+                        if seg_budget_done
+                        else outcome.get("api_calls", 0),
+                        "login_batches": (
+                            0 if seg_budget_done else outcome.get("login_batches", 0)
+                        ),
+                        "records": tuple(
+                            rec
+                            for s in failed_batch_syms
+                            for rec in recs_grouped.get(s, ())
+                        ),
+                        "request_attempts": {
+                            coordinate: {
+                                s: raw_att_map[s]
+                                for s in failed_batch_syms
+                                if s in raw_att_map
+                            }
+                        },
+                    }
+                    persist_outcome(
+                        failed_batch_syms,
+                        fail_outcome,
+                        count_login_batches=not seg_budget_done,
+                    )
+                elif not seg_budget_done:
+                    login_used += int(
+                        outcome.get(
+                            "login_budget_batches", outcome.get("login_batches", 0)
+                        )
+                        or 0
+                    )
+            else:
+                persist_outcome(symbols, outcome)
 
     # S06/S07/S13-2：统一本地官方因子前复权生成（覆盖逐股补齐 RAW、仅补 QFQ、断档补缺与历史重算，零 adjustflag=2 下载）；
     # 若按日全市场 RAW 快路径因普通失败中止，跳过本轮全窗 QFQ 生成，先如实返回 INCOMPLETE 待下次补齐剩余 RAW 后统一计算。
