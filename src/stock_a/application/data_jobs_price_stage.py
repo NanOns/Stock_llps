@@ -299,6 +299,27 @@ def _execute_baostock_source_stage(
                 ):
                     if type(hd) is date:
                         merged_hist_days.add(hd)
+            merged_factor_series: dict[str, Any] = {}
+            merged_official_exdiv_syms: set[str] = set()
+            merged_official_exdiv_events: dict[str, set[date]] = {}
+            if isinstance(plan, dict):
+                if isinstance(plan.get("_resolved_factor_series_by_symbol"), Mapping):
+                    merged_factor_series.update(
+                        plan["_resolved_factor_series_by_symbol"]
+                    )
+                for es in plan.get("_resolved_official_exdiv_symbols") or ():
+                    if isinstance(es, str) and es.strip():
+                        merged_official_exdiv_syms.add(es.strip().upper())
+                if isinstance(
+                    plan.get("_resolved_official_exdiv_events_by_symbol"), Mapping
+                ):
+                    for es, eds in plan[
+                        "_resolved_official_exdiv_events_by_symbol"
+                    ].items():
+                        if isinstance(es, str) and es.strip():
+                            merged_official_exdiv_events.setdefault(
+                                es.strip().upper(), set()
+                            ).update(d for d in (eds or ()) if type(d) is date)
 
             def _sync_sub_invalidation_to_parent(sub_p: Mapping[str, Any]) -> None:
                 sub_rec = sub_p.get("_price_revision_invalidation_recompute")
@@ -313,6 +334,20 @@ def _execute_baostock_source_stage(
                 ):
                     if type(hd) is date:
                         merged_hist_days.add(hd)
+                # S08：同步分段子 plan 解析出的官方因子与除权事件至父 plan（并由 PG RECONCILE_REQUIRED 做持久化兜底）
+                sub_fs = sub_p.get("_resolved_factor_series_by_symbol")
+                if isinstance(sub_fs, Mapping):
+                    merged_factor_series.update(sub_fs)
+                for es in sub_p.get("_resolved_official_exdiv_symbols") or ():
+                    if isinstance(es, str) and es.strip():
+                        merged_official_exdiv_syms.add(es.strip().upper())
+                sub_ev = sub_p.get("_resolved_official_exdiv_events_by_symbol")
+                if isinstance(sub_ev, Mapping):
+                    for es, eds in sub_ev.items():
+                        if isinstance(es, str) and es.strip():
+                            merged_official_exdiv_events.setdefault(
+                                es.strip().upper(), set()
+                            ).update(d for d in (eds or ()) if type(d) is date)
                 if isinstance(plan, dict):
                     if merged_recompute:
                         plan["_price_revision_invalidation_recompute"] = {
@@ -322,6 +357,20 @@ def _execute_baostock_source_stage(
                         plan["_cumulative_invalidation_deleted_hist_sessions"] = set(
                             merged_hist_days
                         )
+                    if merged_factor_series:
+                        plan["_resolved_factor_series_by_symbol"] = dict(
+                            merged_factor_series
+                        )
+                    if merged_official_exdiv_syms:
+                        plan["_resolved_official_exdiv_symbols"] = tuple(
+                            sorted(merged_official_exdiv_syms)
+                        )
+                    if merged_official_exdiv_events:
+                        plan["_resolved_official_exdiv_events_by_symbol"] = {
+                            k: tuple(sorted(v))
+                            for k, v in merged_official_exdiv_events.items()
+                            if v
+                        }
 
             for seg in session_segments:
                 seg_set = set(seg)
@@ -1202,23 +1251,31 @@ def _execute_baostock_source_stage(
     def _merge_factor_resolution_into_plan(f_res: Mapping[str, Any] | None) -> None:
         if not isinstance(f_res, Mapping):
             return
+        # S08：仅将本轮实际新获取/更新（refreshed_series_list）与除权事件股合入内存缓存，
+        # 不把无事件推进且已 RECONCILED 的全市场股票塞入换基扫描，避免普通日更无谓全池对账。
+        for s_obj in f_res.get("refreshed_series_list") or ():
+            sym_s = getattr(s_obj, "source_symbol", None)
+            if isinstance(sym_s, str) and sym_s.strip():
+                resolved_factor_series_cache[sym_s.strip().upper()] = s_obj
         s_map = f_res.get("series_by_symbol")
-        if isinstance(s_map, Mapping):
-            resolved_factor_series_cache.update(s_map)
         for ev_s in f_res.get("ex_dividend_symbols") or ():
             if isinstance(ev_s, str) and ev_s.strip():
-                resolved_official_exdiv_syms.add(ev_s.strip().upper())
+                ev_u = ev_s.strip().upper()
+                resolved_official_exdiv_syms.add(ev_u)
+                if isinstance(s_map, Mapping) and ev_u in s_map:
+                    resolved_factor_series_cache[ev_u] = s_map[ev_u]
         ev_map = f_res.get("ex_dividend_events_by_symbol")
         if isinstance(ev_map, Mapping):
             for ev_s, ev_ds in ev_map.items():
                 if not isinstance(ev_s, str) or not ev_s.strip():
                     continue
-                bucket = resolved_official_exdiv_events.setdefault(
-                    ev_s.strip().upper(), set()
-                )
+                ev_u = ev_s.strip().upper()
+                bucket = resolved_official_exdiv_events.setdefault(ev_u, set())
                 for ev_d in ev_ds or ():
                     if type(ev_d) is date:
                         bucket.add(ev_d)
+                if isinstance(s_map, Mapping) and ev_u in s_map:
+                    resolved_factor_series_cache[ev_u] = s_map[ev_u]
 
     # 按日全市场快路径：真实 BaoStock 在线采集且待拉股数明显高于按日全市场请求数时，
     # 优先使用 query_daily_history_k_AStock 获取 RAW3，并通过统一官方因子本地精确生成 QFQ2。
@@ -1580,7 +1637,7 @@ def _execute_baostock_source_stage(
     if pending_qfq_remaining and sessions:
         from stock_a.application.baostock_local_qfq import (
             build_local_qfq_records_for_symbols,
-            detect_raw_preclose_gap_symbols,
+            detect_raw_preclose_gap_dates_by_symbol,
             load_stored_raw_observations_for_local_qfq,
             resolve_factor_series_for_symbols,
         )
@@ -1594,7 +1651,7 @@ def _execute_baostock_source_stage(
             sessions=sessions,
             default_unit_contract_version=documented_units.version,
         )
-        raw_gap_syms_rem = detect_raw_preclose_gap_symbols(
+        raw_gap_dates_rem = detect_raw_preclose_gap_dates_by_symbol(
             raw_obs_from_pg, config=config
         )
         req_start_map = {
@@ -1611,7 +1668,8 @@ def _execute_baostock_source_stage(
             config=config,
             enforce_quota=True,
             bypass_cache=explicit_recompute,
-            raw_preclose_gap_symbols=raw_gap_syms_rem,
+            raw_preclose_gap_symbols=tuple(sorted(raw_gap_dates_rem.keys())),
+            raw_preclose_gap_dates_by_symbol=raw_gap_dates_rem,
             query_timeout_seconds=float(query_timeout),
             max_api_calls_per_batch=max_api,
             max_login_batches=max(0, max_login_batches - login_used),

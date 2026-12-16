@@ -288,17 +288,68 @@ def backfill_ex_dividend_qfq_history(
             if isinstance(s_obj, BaoAdjustFactorSeries):
                 known_series_norm[str(raw_k).strip().upper()] = s_obj
 
-    # S07-3：接入官方除权事件与完整因子差异检测（仅对已持有合法官方因子的股票比较，绝不以因子表为空标脏全市场）
+    official_exdiv_sym_set: set[str] = set()
+    if official_ex_dividend_symbols:
+        for raw_sym in official_ex_dividend_symbols:
+            sym_u = str(raw_sym).strip().upper()
+            if sym_u:
+                official_exdiv_sym_set.add(sym_u)
+    if isinstance(official_ex_dividend_events_by_symbol, Mapping):
+        for raw_sym in official_ex_dividend_events_by_symbol:
+            sym_u = str(raw_sym).strip().upper()
+            if sym_u:
+                official_exdiv_sym_set.add(sym_u)
+
+    # S08：依据 PG 实际事实（history_reconcile_status = 'RECONCILE_REQUIRED'）找回所有待对账/未完成历史换基股，
+    # 彻底不依赖上次内存 plan 或旧 0.005/0.0001 断口阈值；普通无事件已对账日扫描 0 股、0 行，
+    # 首次因子承接则自然执行一次性全池对账，0 差异股核实后标记 RECONCILED 而不动历史行或派生。
+    unreconciled_pg_series: dict[str, BaoAdjustFactorSeries] = {}
     factor_driven_events: dict[str, tuple[date, ...]] = {}
-    if known_series_norm and isinstance(config, Mapping) and "postgresql" in config:
+    reconcile_scan_stats: dict[str, int] = {"scanned_symbols": 0, "scanned_rows": 0}
+    reconciled_no_diff_count = 0
+    if isinstance(config, Mapping) and "postgresql" in config:
         with source_raw._transaction(
             config, write=False, statement_timeout_ms=30000
         ) as (_conn, cursor, _scope):
-            factor_driven_events = detect_factor_driven_rebase_candidates_in_cursor(
-                cursor,
-                factor_series_by_symbol=known_series_norm,
-                through_session=target_session,
+            unreconciled_pg_series = (
+                factor_pg.read_unreconciled_adjust_factor_series_in_cursor(cursor)
             )
+            # 权威待核对集合：PG 未完成对账股 ∪ 本轮明确报告除权且已知因子的股
+            factor_check_series: dict[str, BaoAdjustFactorSeries] = dict(
+                unreconciled_pg_series
+            )
+            for sym_u, s_obj in known_series_norm.items():
+                if sym_u in factor_check_series or sym_u in official_exdiv_sym_set:
+                    factor_check_series[sym_u] = s_obj
+            if factor_check_series:
+                factor_driven_events = detect_factor_driven_rebase_candidates_in_cursor(
+                    cursor,
+                    factor_series_by_symbol=factor_check_series,
+                    through_session=target_session,
+                    stats_out=reconcile_scan_stats,
+                )
+        # 将 PG 中已持久化的未对账因子序列并入 known_series_norm，中断恢复时可直接复用（0 次重复网络请求）
+        for sym_u, s_obj in unreconciled_pg_series.items():
+            known_series_norm.setdefault(sym_u, s_obj)
+
+        # 对 PG 中处于 RECONCILE_REQUIRED 且经精确比较确认与已存历史 QFQ 0 差异的股票，
+        # 原子标记为 RECONCILED（不改 source_raw_daily，不触发派生失效），后续普通日更不再重复扫描。
+        no_diff_series = {
+            sym_u: s_obj
+            for sym_u, s_obj in unreconciled_pg_series.items()
+            if sym_u not in factor_driven_events
+            and sym_u not in detected_events_by_sym
+            and sym_u not in official_exdiv_sym_set
+        }
+        if no_diff_series:
+            with source_raw._transaction(
+                config, write=True, statement_timeout_ms=15000
+            ) as (_conn_r, cur_r, _scope_r):
+                reconciled_no_diff_count = (
+                    factor_pg.mark_adjust_factor_history_reconciled_in_cursor(
+                        cur_r, series_by_symbol=no_diff_series
+                    )
+                )
 
     merged_events_by_sym: dict[str, set[date]] = {
         sym: set(evs) for sym, evs in detected_events_by_sym.items()
@@ -339,11 +390,19 @@ def backfill_ex_dividend_qfq_history(
         target_symbols = tuple(sorted(detected_events_by_sym))
 
     if not target_symbols:
-        return _empty_backfill_result(
+        empty_res = _empty_backfill_result(
             status="NO_EX_DIVIDEND_SYMBOLS",
             target_session=target_session,
             scan_sessions=scan_sessions,
         )
+        empty_res["factor_reconcile_scanned_symbols"] = int(
+            reconcile_scan_stats.get("scanned_symbols") or 0
+        )
+        empty_res["factor_reconcile_scanned_rows"] = int(
+            reconcile_scan_stats.get("scanned_rows") or 0
+        )
+        empty_res["factor_reconciled_no_diff_count"] = reconciled_no_diff_count
+        return empty_res
 
     # S07-1：进入真实换基外采/落库前做早期 0131 迁移前置阻断，杜绝缺表外采后静默丢弃
     try:
@@ -1112,7 +1171,8 @@ def backfill_ex_dividend_qfq_history(
             (updated_rows, datetime.now(_tz.utc), new_qfq_capture_id),
         )
 
-        # S06/S07：同事务原子持久化本次实际换基落库股票的官方因子序列（统一对齐 cutoff 基准）
+        # S06/S07/S08：同事务原子持久化本次实际换基落库股票的官方因子序列，
+        # 并在历史换基写入同一事务内标记 history_reconcile_status = 'RECONCILED'（若事务回滚则自动保持 RECONCILE_REQUIRED）
         persist_factor_resolution_in_cursor(
             cursor,
             factor_resolution={
@@ -1126,6 +1186,7 @@ def backfill_ex_dividend_qfq_history(
             source_capture_id=new_qfq_capture_id,
             observation_session=cutoff,
             allowed_symbols=validated_symbols,
+            mark_reconciled=True,
         )
 
         # 同事务按真实换基证券与日期标记受影响本日及跨停牌后继有效 Bar 为 PENDING，防换基回写遗漏脏边
@@ -1341,4 +1402,11 @@ def backfill_ex_dividend_qfq_history(
         "readback_verified": True,
         "qfq_source_mode": LOCAL_QFQ_SOURCE_MODE,
         "factor_api_calls": int(factor_res.get("api_calls") or 0),
+        "factor_reconcile_scanned_symbols": int(
+            reconcile_scan_stats.get("scanned_symbols") or 0
+        ),
+        "factor_reconcile_scanned_rows": int(
+            reconcile_scan_stats.get("scanned_rows") or 0
+        ),
+        "factor_reconciled_no_diff_count": reconciled_no_diff_count,
     }

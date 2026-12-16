@@ -1713,6 +1713,13 @@ def detect_pending_exdiv_sessions_for_scope(
         for d in ordered
         if (d not in ledger_rows) or ledger_rows[d].get("exdiv_check_status") != "CLEAN"
     ]
+    # S08：若 PG 官方因子覆盖表存在未完成历史对账/换基（RECONCILE_REQUIRED）的证券（微秒级部分索引 EXISTS），
+    # 即使台账看似已 CLEAN，也必须将窗口最新日纳入待检，确保正常恢复入口自动接管未完成历史换基。
+    if not pending_days and ordered:
+        from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
+
+        if factor_pg.has_unreconciled_adjust_factors(config):
+            pending_days = [ordered[-1].isoformat()]
     return pending_days, []
 
 

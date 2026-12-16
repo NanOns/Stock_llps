@@ -190,18 +190,131 @@ def read_symbol_adjust_factor_series(
         return read_symbol_adjust_factor_series_in_cursor(cursor, symbols=symbols)
 
 
+def read_unreconciled_adjust_factor_series_in_cursor(
+    cursor: Any,
+    *,
+    symbols: Sequence[str] | None = None,
+) -> dict[str, BaoAdjustFactorSeries]:
+    """只读读取 PG 中尚未完成历史 QFQ 相容性核验/换基（RECONCILE_REQUIRED）的证券因子完整序列。
+
+    利用部分索引 idx_baostock_adj_cov_reconcile_req，日常无事件且已对账时扫描 0 股；
+    中断恢复或分段初始化丢失内存 plan 时，可完全依据 PG 实际事实精准找回未完成历史换基股。
+    """
+    if not adjust_factor_tables_available(cursor):
+        return {}
+    if symbols is not None:
+        norm_syms = sorted(
+            {
+                str(s).strip().upper()
+                for s in symbols
+                if isinstance(s, str) and s.strip()
+            }
+        )
+        if not norm_syms:
+            return {}
+        cursor.execute(
+            """
+            SELECT source_symbol
+            FROM stock.source_baostock_adjust_factor_coverage
+            WHERE history_reconcile_status = 'RECONCILE_REQUIRED'
+              AND source_symbol = ANY(%s::text[])
+            ORDER BY source_symbol
+            """,
+            (norm_syms,),
+        )
+    else:
+        cursor.execute(
+            """
+            SELECT source_symbol
+            FROM stock.source_baostock_adjust_factor_coverage
+            WHERE history_reconcile_status = 'RECONCILE_REQUIRED'
+            ORDER BY source_symbol
+            """
+        )
+    pending_syms = [str(r[0]).upper() for r in cursor.fetchall()]
+    if not pending_syms:
+        return {}
+    return read_symbol_adjust_factor_series_in_cursor(cursor, symbols=pending_syms)
+
+
+def has_unreconciled_adjust_factors_in_cursor(cursor: Any) -> bool:
+    """微秒级检查 PG 是否存在尚未完成历史相容性核验/换基的官方因子覆盖。"""
+    if not adjust_factor_tables_available(cursor):
+        return False
+    cursor.execute(
+        """
+        SELECT 1
+        FROM stock.source_baostock_adjust_factor_coverage
+        WHERE history_reconcile_status = 'RECONCILE_REQUIRED'
+        LIMIT 1
+        """
+    )
+    return cursor.fetchone() is not None
+
+
+def has_unreconciled_adjust_factors(config: Mapping[str, Any]) -> bool:
+    """独立只读事务检查 PG 是否存在未完成历史换基/对账的官方因子覆盖。"""
+    if not isinstance(config, Mapping) or "postgresql" not in config:
+        return False
+    with source_raw._transaction(config, write=False, statement_timeout_ms=10000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        return has_unreconciled_adjust_factors_in_cursor(cursor)
+
+
+def mark_adjust_factor_history_reconciled_in_cursor(
+    cursor: Any,
+    *,
+    series_by_symbol: Mapping[str, BaoAdjustFactorSeries],
+) -> int:
+    """将已核实与 PG 历史 QFQ 完全一致的 RECONCILE_REQUIRED 证券原子标记为 RECONCILED。
+
+    校验 observed_through_session 与 event_count 一致，避免覆盖并发新写入的因子事件。
+    """
+    if not series_by_symbol or not adjust_factor_tables_available(cursor):
+        return 0
+    marked = 0
+    for sym, series in sorted(series_by_symbol.items()):
+        sym_u = str(sym).strip().upper()
+        cursor.execute(
+            """
+            UPDATE stock.source_baostock_adjust_factor_coverage
+            SET history_reconcile_status = 'RECONCILED',
+                updated_at = now()
+            WHERE source_symbol = %s
+              AND history_reconcile_status = 'RECONCILE_REQUIRED'
+              AND observed_through_session = %s
+              AND event_count = %s
+            """,
+            (sym_u, series.observed_through_session, len(series.rows)),
+        )
+        marked += int(cursor.rowcount or 0)
+    return marked
+
+
 def persist_symbol_adjust_factor_series_in_cursor(
     cursor: Any,
     *,
     series_list: Sequence[BaoAdjustFactorSeries],
     source_capture_id: int,
-) -> dict[str, int]:
-    """在当前写事务内原子替换每只证券的官方复权因子事件与覆盖状态（单一有效基准，严禁较旧请求降级）。"""
+    mark_reconciled: bool = False,
+) -> dict[str, Any]:
+    """在当前写事务内原子替换每只证券的官方复权因子事件与覆盖状态（单一有效基准，严禁较旧请求降级）。
+
+    S08 历史相容性状态语义：
+    - 首次写入新覆盖或因子事件序列（divid_operate_date, fore_adjust_factor）发生任何变更时，
+      强制落库为 RECONCILE_REQUIRED（除非本次调用本身就是已完成历史换基的同事务写入 mark_reconciled=True）；
+    - 事件序列未变化且非换基事务时，保留原 history_reconcile_status（绝不洗白上次中断留下的 RECONCILE_REQUIRED）。
+    """
     if not series_list:
         return {
             "symbols_written": 0,
             "factor_rows_written": 0,
             "downgrade_skipped": 0,
+            "changed_event_symbols": (),
+            "reconcile_required_symbols": (),
         }
     if not adjust_factor_tables_available(cursor):
         raise BaoAdjustFactorError(
@@ -212,6 +325,8 @@ def persist_symbol_adjust_factor_series_in_cursor(
     symbols_written = 0
     factor_rows_written = 0
     downgrade_skipped = 0
+    changed_event_symbols: list[str] = []
+    reconcile_required_symbols: list[str] = []
     for series in series_list:
         started_at = series.observed_started_at or series.observed_completed_at
         completed_at = series.observed_completed_at
@@ -223,7 +338,7 @@ def persist_symbol_adjust_factor_series_in_cursor(
         # S07-3 防降级守卫：锁行核对已有覆盖基准，绝不允许较旧/截短请求覆盖更新的合法基准或删掉后续有效事件
         cursor.execute(
             """
-            SELECT observed_through_session, query_start_date
+            SELECT observed_through_session, query_start_date, history_reconcile_status
             FROM stock.source_baostock_adjust_factor_coverage
             WHERE source_symbol = %s
             FOR UPDATE
@@ -237,6 +352,44 @@ def persist_symbol_adjust_factor_series_in_cursor(
         ):
             downgrade_skipped += 1
             continue
+
+        # 精确比对已有因子事件序列 (divid_operate_date, fore_adjust_factor)，判定是否存在真实事件变更/修订
+        events_changed = existing_cov is None
+        if existing_cov is not None:
+            cursor.execute(
+                """
+                SELECT divid_operate_date, fore_adjust_factor
+                FROM stock.source_baostock_adjust_factors
+                WHERE source_symbol = %s
+                ORDER BY divid_operate_date ASC
+                """,
+                (series.source_symbol,),
+            )
+            existing_sig = tuple((r[0], Decimal(str(r[1]))) for r in cursor.fetchall())
+            incoming_sig = tuple(
+                (r.divid_operate_date, r.fore_adjust_factor) for r in series.rows
+            )
+            events_changed = existing_sig != incoming_sig
+            if events_changed:
+                changed_event_symbols.append(series.source_symbol)
+
+        if mark_reconciled:
+            target_reconcile_status = "RECONCILED"
+        elif events_changed:
+            target_reconcile_status = "RECONCILE_REQUIRED"
+        else:
+            prev_rec_st = (
+                str(existing_cov[2])
+                if existing_cov is not None
+                and len(existing_cov) >= 3
+                and existing_cov[2]
+                else "RECONCILE_REQUIRED"
+            )
+            target_reconcile_status = (
+                "RECONCILED" if prev_rec_st == "RECONCILED" else "RECONCILE_REQUIRED"
+            )
+        if target_reconcile_status == "RECONCILE_REQUIRED":
+            reconcile_required_symbols.append(series.source_symbol)
 
         query_end_d = series.query_end_date or series.observed_through_session
         new_dates = [r.divid_operate_date for r in series.rows]
@@ -297,10 +450,10 @@ def persist_symbol_adjust_factor_series_in_cursor(
             INSERT INTO stock.source_baostock_adjust_factor_coverage
               (source_symbol, source_code, query_start_date,
                factor_query_end_date, observed_through_session, coverage_status,
-               qfq_source_mode, event_count, latest_divid_operate_date,
-               source_capture_id, observed_started_at, observed_completed_at,
-               updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+               history_reconcile_status, qfq_source_mode, event_count,
+               latest_divid_operate_date, source_capture_id,
+               observed_started_at, observed_completed_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
             ON CONFLICT (source_symbol)
             DO UPDATE SET
                 source_code = EXCLUDED.source_code,
@@ -317,6 +470,7 @@ def persist_symbol_adjust_factor_series_in_cursor(
                     EXCLUDED.observed_through_session
                 ),
                 coverage_status = EXCLUDED.coverage_status,
+                history_reconcile_status = EXCLUDED.history_reconcile_status,
                 qfq_source_mode = EXCLUDED.qfq_source_mode,
                 event_count = EXCLUDED.event_count,
                 latest_divid_operate_date = EXCLUDED.latest_divid_operate_date,
@@ -332,6 +486,7 @@ def persist_symbol_adjust_factor_series_in_cursor(
                 query_end_d,
                 series.observed_through_session,
                 series.coverage_status,
+                target_reconcile_status,
                 series.qfq_source_mode,
                 len(series.rows),
                 latest_op,
@@ -346,6 +501,8 @@ def persist_symbol_adjust_factor_series_in_cursor(
         "symbols_written": symbols_written,
         "factor_rows_written": factor_rows_written,
         "downgrade_skipped": downgrade_skipped,
+        "changed_event_symbols": tuple(sorted(changed_event_symbols)),
+        "reconcile_required_symbols": tuple(sorted(reconcile_required_symbols)),
     }
 
 

@@ -1053,8 +1053,14 @@ def _validate_baostock_market_day_k_payload(
 def _is_market_day_adjust_factor_clock_ready(
     completed_iso: str,
     session_date: str,
+    *,
+    has_rows: bool = False,
 ) -> bool:
-    """确认复权因子捕获完成时刻不早于该交易日北京时间盘后就绪门槛（默认 18:30）。"""
+    """确认按日复权因子捕获完成时刻满足就绪门槛：
+
+    - 非空合法当日按日清单（has_rows=True）：允许当日收盘 15:00 后合法缓存与复用（如 18:00:32 / 18:10）；
+    - 空按日清单（has_rows=False）：仍须不早于北京时间 18:30 盘后就绪门槛，绝不将早于 18:30 的空响应缓存为真零事件。
+    """
     from stock_a.application.trading_day_resolver import (
         BAOSTOCK_READY_HOUR,
         BAOSTOCK_READY_MINUTE,
@@ -1068,14 +1074,17 @@ def _is_market_day_adjust_factor_clock_ready(
         return False
     if completed_dt.tzinfo is None:
         return False
-    ready_dt = datetime(
-        day.year,
-        day.month,
-        day.day,
-        BAOSTOCK_READY_HOUR,
-        BAOSTOCK_READY_MINUTE,
-        tzinfo=SHANGHAI_TZ,
-    )
+    if has_rows:
+        ready_dt = datetime(day.year, day.month, day.day, 15, 0, tzinfo=SHANGHAI_TZ)
+    else:
+        ready_dt = datetime(
+            day.year,
+            day.month,
+            day.day,
+            BAOSTOCK_READY_HOUR,
+            BAOSTOCK_READY_MINUTE,
+            tzinfo=SHANGHAI_TZ,
+        )
     return completed_dt.astimezone(SHANGHAI_TZ) >= ready_dt
 
 
@@ -1113,9 +1122,7 @@ def _validate_baostock_market_day_adjust_factor_payload(
         completed_dt = datetime.fromisoformat(str(completed_raw))
     except ValueError:
         return None
-    if completed_dt < started_dt or not _is_market_day_adjust_factor_clock_ready(
-        str(completed_raw), session_date
-    ):
+    if completed_dt < started_dt:
         return None
     fields = payload.get("response_fields")
     raw_rows = payload.get("raw_row_values")
@@ -1139,12 +1146,18 @@ def _validate_baostock_market_day_adjust_factor_payload(
             return None
         validated_rows.append(list(item))
     try:
-        normalize_daily_adjust_factor_rows(
+        parsed_day = normalize_daily_adjust_factor_rows(
             fields,
             validated_rows,
             session_date=day_obj,
         )
     except BaoAdjustFactorError:
+        return None
+    if not _is_market_day_adjust_factor_clock_ready(
+        str(completed_raw),
+        session_date,
+        has_rows=int(parsed_day.get("total_row_count") or 0) > 0,
+    ):
         return None
     return {
         "status": "RESPONSE_RECEIVED",

@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS stock.source_baostock_adjust_factor_coverage (
     factor_query_end_date DATE NOT NULL,
     observed_through_session DATE NOT NULL,
     coverage_status TEXT NOT NULL,
+    history_reconcile_status TEXT NOT NULL DEFAULT 'RECONCILE_REQUIRED',
     qfq_source_mode TEXT NOT NULL DEFAULT 'LOCAL_COMPUTED_FROM_RAW3_AND_BAOSTOCK_FORE_ADJUST_FACTOR',
     event_count INTEGER NOT NULL,
     latest_divid_operate_date DATE NULL,
@@ -63,6 +64,8 @@ CREATE TABLE IF NOT EXISTS stock.source_baostock_adjust_factor_coverage (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT source_baostock_adj_cov_status_chk
         CHECK (coverage_status IN ('COMPLETE_EVENTS', 'COMPLETE_NO_EVENTS')),
+    CONSTRAINT source_baostock_adj_cov_reconcile_chk
+        CHECK (history_reconcile_status IN ('RECONCILED', 'RECONCILE_REQUIRED')),
     CONSTRAINT source_baostock_adj_cov_mode_chk
         CHECK (qfq_source_mode IN ('LOCAL_COMPUTED_FROM_RAW3_AND_BAOSTOCK_FORE_ADJUST_FACTOR')),
     CONSTRAINT source_baostock_adj_cov_range_chk
@@ -82,6 +85,10 @@ CREATE TABLE IF NOT EXISTS stock.source_baostock_adjust_factor_coverage (
 CREATE INDEX IF NOT EXISTS idx_baostock_adj_cov_observed_through
     ON stock.source_baostock_adjust_factor_coverage (observed_through_session);
 
+CREATE INDEX IF NOT EXISTS idx_baostock_adj_cov_reconcile_req
+    ON stock.source_baostock_adjust_factor_coverage (source_symbol)
+    WHERE history_reconcile_status = 'RECONCILE_REQUIRED';
+
 COMMENT ON TABLE stock.source_baostock_adjust_factor_coverage IS
     'BaoStock 单股官方复权因子覆盖状态表（S06/S07）：每只证券一行，显式区分「已完整查询确证无事件（COMPLETE_NO_EVENTS）」与「已完整查询并落库因子事件（COMPLETE_EVENTS）」，记录真实本地 QFQ 生产模式与官方因子观察基准，防止空表被误认为 factor=1，并支撑增量日更复用既有覆盖。';
 COMMENT ON COLUMN stock.source_baostock_adjust_factor_coverage.source_symbol IS '主键，规范化证券代码（大写，如 SH.600887）。';
@@ -90,6 +97,7 @@ COMMENT ON COLUMN stock.source_baostock_adjust_factor_coverage.query_start_date 
 COMMENT ON COLUMN stock.source_baostock_adjust_factor_coverage.factor_query_end_date IS '最近一次合法单股官方因子查询的实际 end_date（不得早于 observed_through_session）。';
 COMMENT ON COLUMN stock.source_baostock_adjust_factor_coverage.observed_through_session IS '当前已核验有效的官方前复权观察基准交易日（NON_PIT 后验基准日）；后续交易日经按日批量因子确认无新除权时可单调推进，严禁被更旧请求降级。';
 COMMENT ON COLUMN stock.source_baostock_adjust_factor_coverage.coverage_status IS '覆盖状态枚举：COMPLETE_EVENTS（已有官方因子事件序列）| COMPLETE_NO_EVENTS（已完整查询确证无除权事件，覆盖区间内因子严格等价 1）。';
+COMMENT ON COLUMN stock.source_baostock_adjust_factor_coverage.history_reconcile_status IS '历史 QFQ 相容性对账状态枚举（S08）：RECONCILE_REQUIRED（首次承接或因子事件新增/修订已落库，尚未完成历史 QFQ 相容性核验/换基）| RECONCILED（已实证当前官方因子与 PG 已存历史 QFQ 完全一致，普通无事件日更无需全池重扫历史）。';
 COMMENT ON COLUMN stock.source_baostock_adjust_factor_coverage.qfq_source_mode IS '前复权坐标真实生产模式枚举（LOCAL_COMPUTED_FROM_RAW3_AND_BAOSTOCK_FORE_ADJUST_FACTOR），区分本地 Decimal 计算与历史直接下载证据。';
 COMMENT ON COLUMN stock.source_baostock_adjust_factor_coverage.event_count IS '当前证券在 source_baostock_adjust_factors 中的有效因子事件行数（>=0；COMPLETE_NO_EVENTS 时必为 0）。';
 COMMENT ON COLUMN stock.source_baostock_adjust_factor_coverage.latest_divid_operate_date IS '当前证券最新一条官方因子生效日（COMPLETE_NO_EVENTS 时为 NULL）。';

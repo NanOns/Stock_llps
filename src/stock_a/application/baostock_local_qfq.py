@@ -71,6 +71,8 @@ def resolve_factor_series_for_symbols(
     bypass_cache: bool = False,
     force_refresh_symbols: Sequence[str] = (),
     raw_preclose_gap_symbols: Sequence[str] = (),
+    raw_preclose_gap_dates_by_symbol: Mapping[str, Sequence[date]] | None = None,
+    allow_confirmed_event_removal: bool = False,
     query_timeout_seconds: float = 30.0,
     max_api_calls_per_batch: int | None = None,
     max_login_batches: int | None = None,
@@ -144,11 +146,20 @@ def resolve_factor_series_for_symbols(
         for s in force_refresh_symbols
         if (norm := normalize_baostock_symbol(s)) is not None
     }
+    gap_dates_map: dict[str, frozenset[date]] = {}
+    if isinstance(raw_preclose_gap_dates_by_symbol, Mapping):
+        for raw_k, raw_ds in raw_preclose_gap_dates_by_symbol.items():
+            norm = normalize_baostock_symbol(raw_k)
+            if norm is None:
+                continue
+            ds = frozenset(d for d in (raw_ds or ()) if type(d) is date)
+            if ds:
+                gap_dates_map[norm] = ds
     gap_set = {
         norm
         for s in raw_preclose_gap_symbols
         if (norm := normalize_baostock_symbol(s)) is not None
-    }
+    } | set(gap_dates_map.keys())
 
     # 1. 优先只读加载 PG 已有单股因子覆盖（0131 未迁移时自动返回 {}，不报错）
     stored_series: dict[str, BaoAdjustFactorSeries] = {}
@@ -330,32 +341,6 @@ def resolve_factor_series_for_symbols(
                 break
 
             _s_iso, c_iso, dt_s, dt_c = clock_pair
-            if enforce_ready_clock:
-                ready_dt = datetime(
-                    day.year,
-                    day.month,
-                    day.day,
-                    BAOSTOCK_READY_HOUR,
-                    BAOSTOCK_READY_MINUTE,
-                    tzinfo=SHANGHAI_TZ,
-                )
-                if dt_c.astimezone(SHANGHAI_TZ) < ready_dt:
-                    errors.append(
-                        {
-                            "api": "query_daily_adjust_factor",
-                            "session_date": day_iso,
-                            "status": "RESPONSE_NOT_READY",
-                            "error_code": "DAILY_FACTOR_NOT_READY_YET",
-                            "error_message": (
-                                f"按日复权因子捕获时间 {c_iso} 早于 {day_iso} "
-                                f"{BAOSTOCK_READY_HOUR:02d}:{BAOSTOCK_READY_MINUTE:02d} 盘后就绪门槛，"
-                                "不得将空响应或盘前切片当作完整零除权证据"
-                            ),
-                        }
-                    )
-                    daily_scan_ok = False
-                    break
-
             try:
                 parsed_day = normalize_daily_adjust_factor_rows(
                     res_adj.get("response_fields") or (),
@@ -375,6 +360,62 @@ def resolve_factor_series_for_symbols(
                 )
                 daily_scan_ok = False
                 break
+
+            # S08 就绪判定：区分「非空当日合法清单」与「空响应」
+            # - 非空合法当日按日清单（所有行 dividOperateDate == day 且正数校验通过）且捕获不早于当日收盘 15:00，
+            #   本身即直接证明服务端已发布当日复权因子（满足 18:00:32 / 18:10 合法就绪可用），不因 18:30 机械拒收；
+            # - 空响应无法区分「真零除权」与「未发布」，仍须严格晚于 18:30 盘后就绪门槛，绝不将早于 18:30 的空响应当零除权或写缓存。
+            if enforce_ready_clock:
+                dt_c_bj = dt_c.astimezone(SHANGHAI_TZ)
+                if int(parsed_day.get("total_row_count") or 0) > 0:
+                    close_dt = datetime(
+                        day.year,
+                        day.month,
+                        day.day,
+                        15,
+                        0,
+                        tzinfo=SHANGHAI_TZ,
+                    )
+                    if dt_c_bj < close_dt:
+                        errors.append(
+                            {
+                                "api": "query_daily_adjust_factor",
+                                "session_date": day_iso,
+                                "status": "RESPONSE_NOT_READY",
+                                "error_code": "DAILY_FACTOR_BEFORE_MARKET_CLOSE",
+                                "error_message": (
+                                    f"按日复权因子捕获时间 {c_iso} 早于 {day_iso} 15:00 收盘，"
+                                    "不得将盘中异常响应当作盘后完整按日因子证据"
+                                ),
+                            }
+                        )
+                        daily_scan_ok = False
+                        break
+                else:
+                    ready_dt = datetime(
+                        day.year,
+                        day.month,
+                        day.day,
+                        BAOSTOCK_READY_HOUR,
+                        BAOSTOCK_READY_MINUTE,
+                        tzinfo=SHANGHAI_TZ,
+                    )
+                    if dt_c_bj < ready_dt:
+                        errors.append(
+                            {
+                                "api": "query_daily_adjust_factor",
+                                "session_date": day_iso,
+                                "status": "RESPONSE_NOT_READY",
+                                "error_code": "DAILY_FACTOR_NOT_READY_YET",
+                                "error_message": (
+                                    f"按日复权因子空响应捕获时间 {c_iso} 早于 {day_iso} "
+                                    f"{BAOSTOCK_READY_HOUR:02d}:{BAOSTOCK_READY_MINUTE:02d} 盘后就绪门槛，"
+                                    "不得将空响应当作完整零除权证据"
+                                ),
+                            }
+                        )
+                        daily_scan_ok = False
+                        break
 
             if not from_cache:
                 local_cache.write_baostock_market_day_adjust_factor_cache(
@@ -623,14 +664,18 @@ def resolve_factor_series_for_symbols(
             continue
 
         existing = stored_series.get(sym)
+        rows_by_op = {r.divid_operate_date: r for r in factor_rows}
 
-        # S07-2 护栏 1：按日清单未就绪/失败后，禁止回退单股空响应无条件放行 COMPLETE_NO_EVENTS；
-        # 同样，盘后就绪门槛前单股返回空响应绝不可当作真零事件（无法区分未发布 vs 无事件）。
+        # S07-2 / S08 护栏 1：空响应完整性与就绪校验
         if not factor_rows:
             if sym in gap_set:
                 failed_symbols[sym] = "RAW_PRECLOSE_GAP_FACTOR_MISSING"
                 continue
-            if existing is not None and existing.coverage_status == "COMPLETE_EVENTS":
+            if (
+                existing is not None
+                and existing.coverage_status == "COMPLETE_EVENTS"
+                and not allow_confirmed_event_removal
+            ):
                 failed_symbols[sym] = "KNOWN_EVENTS_MISSING_IN_EMPTY_RESPONSE"
                 continue
             if enforce_ready_clock and (
@@ -639,20 +684,54 @@ def resolve_factor_series_for_symbols(
             ):
                 failed_symbols[sym] = "SYMBOL_FACTOR_NOT_READY_YET"
                 continue
+        else:
+            # S08 护栏 2：非空旧因子/截短响应/漏项完整性校验（非空绝不等于完整或已就绪！）
+            # (2a) 命中 RAW preclose 断口：
+            #      - 已有旧覆盖且返回序列与旧序列完全一致（基准早于 effective_obs）-> 拒收旧滞后因子；
+            #      - 无论是否首次承接（含 existing is None），若已知具体断口日期而新非空序列缺失该断口日事件 -> 拒收！
+            if (
+                sym in gap_set
+                and existing is not None
+                and factor_rows == existing.rows
+                and existing.observed_through_session < effective_obs
+            ):
+                failed_symbols[sym] = "RAW_PRECLOSE_GAP_FACTOR_STALE"
+                continue
+            sym_gap_dates = gap_dates_map.get(sym)
+            if sym_gap_dates and any(g_d not in rows_by_op for g_d in sym_gap_dates):
+                failed_symbols[sym] = "RAW_PRECLOSE_GAP_FACTOR_EVENT_MISSING"
+                continue
 
-        # S07-2 护栏 2：即使非空，若该股命中 RAW preclose 断口，且已有 PG 因子序列与本次返回完全一致
-        # （说明上游尚未发布导致本次断口的新除权因子，或按日漏项），绝不静默复用旧因子掩盖断口！
-        if (
-            sym in gap_set
-            and existing is not None
-            and factor_rows == existing.rows
-            and existing.observed_through_session < effective_obs
-        ):
-            failed_symbols[sym] = "RAW_PRECLOSE_GAP_FACTOR_STALE"
-            continue
+            # (2b) 已有完整历史多事件时，新非空响应若漏掉区间内任一已知旧事件日期（如较旧截短响应或网络截断），
+            #      默认拒收；若是官方对已有事件 foreAdjustFactor 数值修订或新增事件则正常放行；
+            #      确证官方删除旧事件时仅可通过显式 allow_confirmed_event_removal=True 放行。
+            if (
+                existing is not None
+                and existing.coverage_status == "COMPLETE_EVENTS"
+                and not allow_confirmed_event_removal
+            ):
+                expected_existing_dates = {
+                    r.divid_operate_date
+                    for r in existing.rows
+                    if sym_start <= r.divid_operate_date <= cutoff
+                }
+                if expected_existing_dates - set(rows_by_op.keys()):
+                    failed_symbols[sym] = "KNOWN_EVENTS_MISSING_IN_RESPONSE"
+                    continue
+
+            # (2c) 18:30 前且按日清单未证明就绪（例如 17:30 RAW 已到但按日空响应被拒收），
+            #      若单股仅返回旧历史非空序列（不含 effective_obs 当日事件），严禁绕过就绪冒充今日完成！
+            if (
+                enforce_ready_clock
+                and dt_c.astimezone(SHANGHAI_TZ) < obs_ready_dt
+                and bool(scan_days)
+                and not daily_scan_ok
+                and effective_obs not in rows_by_op
+            ):
+                failed_symbols[sym] = "SYMBOL_FACTOR_NOT_READY_YET"
+                continue
 
         # 交叉核验：若当日/期间按日清单报告了该股除权事件，单股完整序列必须包含且 foreAdjustFactor 一致
-        rows_by_op = {r.divid_operate_date: r for r in factor_rows}
         cross_mismatch = False
         for (ev_sym, ev_day), ev_row in daily_ex_dividend_rows.items():
             if ev_sym != sym:
@@ -894,18 +973,18 @@ def build_local_qfq_records_for_symbols(
     }
 
 
-def detect_raw_preclose_gap_symbols(
+def detect_raw_preclose_gap_dates_by_symbol(
     raw_observations_by_symbol: Mapping[
         str,
         Mapping[date, tuple[BaoDailyObservation, tuple[str, ...], datetime, str, str]],
     ],
     *,
     config: Mapping[str, Any] | None = None,
-) -> tuple[str, ...]:
-    """基于合法 RAW3 前收与紧邻前序有效交易 Bar 收盘价，检测实际 RAW preclose 断口证券（含跨停牌）。"""
+) -> dict[str, tuple[date, ...]]:
+    """基于合法 RAW3 前收与紧邻前序有效交易 Bar 收盘价，精确检测每只证券的 RAW preclose 断口日期（含跨停牌）。"""
     from stock_a.sources.baostock.adjust_factors import _fraction_to_exact_decimal
 
-    gap_syms: set[str] = set()
+    gap_dates_by_sym: dict[str, set[date]] = {}
     first_obs_by_sym: dict[str, tuple[date, Decimal]] = {}
 
     for sym, obs_map in raw_observations_by_symbol.items():
@@ -933,12 +1012,14 @@ def detect_raw_preclose_gap_symbols(
                 if cur_preclose is not None:
                     first_obs_by_sym[sym] = (d, cur_preclose)
             elif cur_preclose is not None and cur_preclose != prev_close:
-                gap_syms.add(sym)
+                gap_dates_by_sym.setdefault(sym, set()).add(d)
             prev_close = cur_close
 
     # 跨窗口首日核验：一次批量只读 LATERAL 查 PG 中窗口首日之前的紧邻有效 RAW Bar（自动跳过停牌日）
     need_pg_check = {
-        sym: val for sym, val in first_obs_by_sym.items() if sym not in gap_syms
+        sym: val
+        for sym, val in first_obs_by_sym.items()
+        if val[0] not in gap_dates_by_sym.get(sym, ())
     }
     if need_pg_check and isinstance(config, Mapping) and "postgresql" in config:
         from stock_a.storage.postgres import source_raw
@@ -978,13 +1059,31 @@ def detect_raw_preclose_gap_symbols(
                 for row in cursor.fetchall():
                     s_u = str(row[0]).upper()
                     prev_pg_close = Decimal(str(row[1]))
-                    _fd, first_pc = need_pg_check[s_u]
+                    fd, first_pc = need_pg_check[s_u]
                     if first_pc != prev_pg_close:
-                        gap_syms.add(s_u)
+                        gap_dates_by_sym.setdefault(s_u, set()).add(fd)
         except Exception:  # noqa: BLE001
             pass
 
-    return tuple(sorted(gap_syms))
+    return {s: tuple(sorted(ds)) for s, ds in sorted(gap_dates_by_sym.items()) if ds}
+
+
+def detect_raw_preclose_gap_symbols(
+    raw_observations_by_symbol: Mapping[
+        str,
+        Mapping[date, tuple[BaoDailyObservation, tuple[str, ...], datetime, str, str]],
+    ],
+    *,
+    config: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """基于合法 RAW3 前收与紧邻前序有效交易 Bar 收盘价，检测实际 RAW preclose 断口证券（含跨停牌）。"""
+    return tuple(
+        sorted(
+            detect_raw_preclose_gap_dates_by_symbol(
+                raw_observations_by_symbol, config=config
+            ).keys()
+        )
+    )
 
 
 def slice_factor_resolution_for_symbols(
@@ -1029,12 +1128,16 @@ def persist_factor_resolution_in_cursor(
     source_capture_id: int,
     observation_session: date,
     allowed_symbols: Sequence[str] | None = None,
-) -> dict[str, int]:
+    mark_reconciled: bool = False,
+) -> dict[str, Any]:
     """在当前写事务内原子持久化本批次已合法落库股票的官方因子事件与无事件覆盖推进。
 
-    S07-1：
+    S07-1 / S08：
     - 严禁 0131 缺表时静默返回 0 丢弃已采集因子，存在待落库因子时直接抛出 ADJUST_FACTOR_MIGRATION_REQUIRED；
-    - 支持按 allowed_symbols 精确绑定本事务 chunk 实际合法落库的股票。
+    - 支持按 allowed_symbols 精确绑定本事务 chunk 实际合法落库的股票；
+    - 已有证券发生因子事件变更/修订且非换基事务（mark_reconciled=False）时，
+      同事务写入 RECONCILE_REQUIRED 并将当日 BAOSTOCK_QFQ 台账（若已存在 CLEAN）重标为 PENDING，
+      防止历史换基前中断时旧结果被误读为有效。
     """
     if not isinstance(factor_resolution, Mapping):
         return {
@@ -1042,6 +1145,8 @@ def persist_factor_resolution_in_cursor(
             "factor_rows_written": 0,
             "advanced_symbols": 0,
             "downgrade_skipped": 0,
+            "changed_event_symbols": (),
+            "reconcile_required_symbols": (),
         }
     scoped = (
         slice_factor_resolution_for_symbols(factor_resolution, allowed_symbols)
@@ -1054,6 +1159,8 @@ def persist_factor_resolution_in_cursor(
             "factor_rows_written": 0,
             "advanced_symbols": 0,
             "downgrade_skipped": 0,
+            "changed_event_symbols": (),
+            "reconcile_required_symbols": (),
         }
     refreshed = tuple(scoped.get("refreshed_series_list") or ())
     adv_syms = tuple(scoped.get("advanced_no_event_symbols") or ())
@@ -1063,6 +1170,8 @@ def persist_factor_resolution_in_cursor(
             "factor_rows_written": 0,
             "advanced_symbols": 0,
             "downgrade_skipped": 0,
+            "changed_event_symbols": (),
+            "reconcile_required_symbols": (),
         }
     from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
 
@@ -1079,7 +1188,21 @@ def persist_factor_resolution_in_cursor(
         cursor,
         series_list=refreshed,
         source_capture_id=source_capture_id,
+        mark_reconciled=mark_reconciled,
     )
+    changed_event_syms = tuple(sym_res.get("changed_event_symbols") or ())
+    if changed_event_syms and not mark_reconciled:
+        cursor.execute(
+            """
+            UPDATE stock.source_session_completeness
+            SET exdiv_check_status = 'PENDING',
+                updated_at = now()
+            WHERE source_domain = 'BAOSTOCK_QFQ'
+              AND session_date = %s
+              AND exdiv_check_status = 'CLEAN'
+            """,
+            (through_session,),
+        )
     adv_count = 0
     if adv_syms:
         series_map = scoped.get("series_by_symbol") or {}
@@ -1111,6 +1234,10 @@ def persist_factor_resolution_in_cursor(
         "factor_rows_written": int(sym_res.get("factor_rows_written") or 0),
         "advanced_symbols": adv_count,
         "downgrade_skipped": int(sym_res.get("downgrade_skipped") or 0),
+        "changed_event_symbols": changed_event_syms,
+        "reconcile_required_symbols": tuple(
+            sym_res.get("reconcile_required_symbols") or ()
+        ),
     }
 
 
@@ -1119,18 +1246,23 @@ def detect_factor_driven_rebase_candidates_in_cursor(
     *,
     factor_series_by_symbol: Mapping[str, BaoAdjustFactorSeries],
     through_session: date,
+    stats_out: dict[str, int] | None = None,
 ) -> dict[str, tuple[date, ...]]:
-    """S07-3：仅对已持有合法官方因子序列的受影响证券，精确比较 PG 已存 RAW3*foreAdjustFactor 与已存 QFQ2。
+    """S07-3 / S08：仅对需要核对的受影响证券（待对账/新增变更/中断恢复），精确比较 PG 已存 RAW3*foreAdjustFactor 与已存 QFQ2。
 
     - 绝不因 0131 因子表为空而标脏全市场；
     - 精准捕获小额除权、跨停牌/断档多事件、官方旧事件因子更正及存量首次承接基准不一致；
-    - 因子与已存 QFQ 完全一致时返回空，避免无意义重算。
+    - 因子与已存 QFQ 完全一致时返回空，避免无意义重算；
+    - 若传入 stats_out，精确回报本次实际扫描的股数与历史行数。
     """
     from stock_a.sources.baostock.adjust_factors import (
         resolve_applicable_fore_adjust_factor,
     )
 
     if not factor_series_by_symbol:
+        if isinstance(stats_out, dict):
+            stats_out["scanned_symbols"] = 0
+            stats_out["scanned_rows"] = 0
         return {}
     syms = sorted(factor_series_by_symbol)
     cursor.execute(
@@ -1152,8 +1284,12 @@ def detect_factor_driven_rebase_candidates_in_cursor(
         """,
         (syms, through_session),
     )
+    fetched_rows = cursor.fetchall()
+    if isinstance(stats_out, dict):
+        stats_out["scanned_symbols"] = len(syms)
+        stats_out["scanned_rows"] = len(fetched_rows)
     diff_dates_by_sym: dict[str, list[date]] = {}
-    for row in cursor.fetchall():
+    for row in fetched_rows:
         sym = str(row[0]).upper()
         sdate = row[1]
         series = factor_series_by_symbol.get(sym)

@@ -390,6 +390,55 @@ def _default_baostock_symbol_probe(
                 coord_dates[coord_key] = sorted(set(dates_found))
 
             raw_dates = coord_dates.get("RAW_UNADJUSTED", [])
+            factor_ready_verified = False
+            factor_ready_dates: list[date] = []
+            factor_ready_evidence = "NOT_PROBED"
+            if end_date in raw_dates and hasattr(bs, "query_daily_adjust_factor"):
+
+                def _do_daily_factor_probe() -> Any:
+                    with redirect_stdout(buf), redirect_stderr(buf):
+                        return bs.query_daily_adjust_factor(date=end_str)
+
+                rs_f = request_sdk_call(_do_daily_factor_probe, quota_counted=True)
+                f_ec = str(getattr(rs_f, "error_code", "") or "")
+                f_em = str(getattr(rs_f, "error_msg", "") or "")
+                if f_ec != "0":
+                    return {
+                        "ok": False,
+                        "status": "QUERY_FAILED",
+                        "complete": False,
+                        "login_attempted": True,
+                        "failed_calls": 1,
+                        "error_code": f_ec or "FACTOR_PROBE_FAILED",
+                        "error_message": f"按日复权因子探针({end_str})失败：{f_em or '未知错误'}",
+                    }
+                f_fields = tuple(getattr(rs_f, "fields", None) or ())
+                f_rows: list[list[str]] = []
+                while rs_f.next():
+                    r_val = rs_f.get_row_data()
+                    if r_val:
+                        f_rows.append([str(c) for c in r_val])
+                if f_rows:
+                    from stock_a.sources.baostock.adjust_factors import (
+                        BaoAdjustFactorError,
+                        normalize_daily_adjust_factor_rows,
+                    )
+
+                    try:
+                        parsed_probe = normalize_daily_adjust_factor_rows(
+                            f_fields, f_rows, session_date=end_date
+                        )
+                        if int(parsed_probe.get("total_row_count") or 0) > 0:
+                            factor_ready_verified = True
+                            factor_ready_dates = [end_date]
+                            factor_ready_evidence = "DAILY_FACTOR_NON_EMPTY_VERIFIED"
+                    except BaoAdjustFactorError:
+                        factor_ready_verified = False
+                        factor_ready_evidence = "DAILY_FACTOR_CONTRACT_INVALID"
+                else:
+                    factor_ready_verified = False
+                    factor_ready_evidence = "DAILY_FACTOR_EMPTY_UNPROVEN"
+
             return {
                 "ok": True,
                 "status": "RESPONSE_RECEIVED",
@@ -398,6 +447,9 @@ def _default_baostock_symbol_probe(
                 "raw_dates": raw_dates,
                 "raw_latest_date": max(raw_dates) if raw_dates else None,
                 "qfq_probe_mode": "LOCAL_FROM_RAW_AND_FACTOR",
+                "factor_ready_verified": factor_ready_verified,
+                "factor_ready_dates": factor_ready_dates,
+                "factor_ready_evidence": factor_ready_evidence,
             }
         except BaoStockQuotaError:
             raise
@@ -428,7 +480,7 @@ def _default_baostock_symbol_probe(
     try:
         return _run_with_baostock_guard(
             config=config,
-            planned_calls=1,
+            planned_calls=2,
             api_name="query_history_k_data_plus_probe",
             injected_transport=False,
             enforce_quota=True,
@@ -578,6 +630,7 @@ def probe_baostock_latest_available_session(
     has_date_sets = ("raw_dates" in raw_res) and ("qfq_dates" in raw_res)
     factor_ready_verified = True
     waiting_for_factor_ready = False
+    factor_readiness_basis = "DUAL_COORDINATE_DATES"
     if has_date_sets:
         raw_set = _parse_valid_dates(raw_res.get("raw_dates"), valid_sessions_set)
         qfq_set = _parse_valid_dates(raw_res.get("qfq_dates"), valid_sessions_set)
@@ -586,33 +639,46 @@ def probe_baostock_latest_available_session(
         qfq_valid = max(qfq_set) if qfq_set else None
         joint_date = max(joint_set) if joint_set else None
     elif "raw_dates" in raw_res:
-        # S07-2：RAW3 就绪不等于官方复权因子与本地 QFQ 就绪！
-        # 对历史交易日（< today）因子已稳定可用；对当日（== today），除非已显式实证因子就绪
-        # 或已过盘后就绪时钟门槛，否则不得仅凭 17:30 RAW 存在就宣称今日双坐标/因子已就绪。
+        # S07-2 / S08：RAW3 就绪不等于官方复权因子与本地 QFQ 就绪！
+        # - 当日（== today）若已实测证明官方因子就绪（如 18:00:32 / 18:10 实测非空合法按日清单），直接放行并标 PROVEN；
+        # - 当日未实测且早于 18:30 门槛：回落至 < today 并等待，绝不凭 17:30 RAW 冒充就绪；
+        # - 当日未实测但已过 18:30 门槛：按时钟估计放行，但如实标 factor_ready_verified=False（不将时钟估计伪装成实测证明）。
         raw_set = _parse_valid_dates(raw_res.get("raw_dates"), valid_sessions_set)
         raw_valid = max(raw_set) if raw_set else None
         explicit_factor_dates = _parse_valid_dates(
             raw_res.get("factor_ready_dates"), valid_sessions_set
         )
-        explicit_factor_ok = bool(raw_res.get("factor_ready_verified"))
+        explicit_factor_ok = bool(raw_res.get("factor_ready_verified")) or (
+            today in explicit_factor_dates
+        )
         if raw_valid is None:
             qfq_valid = None
             joint_date = None
-        elif (
-            clock["is_trading_day"]
-            and raw_valid == today
-            and clock["before_ready_cutoff"]
-            and not explicit_factor_ok
-            and today not in explicit_factor_dates
-        ):
-            prior_ready = {d for d in raw_set if d < today}
-            qfq_valid = max(prior_ready) if prior_ready else None
-            joint_date = qfq_valid
             factor_ready_verified = False
-            waiting_for_factor_ready = True
+            factor_readiness_basis = "NO_RAW_DATA"
+        elif clock["is_trading_day"] and raw_valid == today:
+            if explicit_factor_ok:
+                qfq_valid = raw_valid
+                joint_date = raw_valid
+                factor_ready_verified = True
+                factor_readiness_basis = "PROVEN_BY_OFFICIAL_FACTOR"
+            elif clock["before_ready_cutoff"]:
+                prior_ready = {d for d in raw_set if d < today}
+                qfq_valid = max(prior_ready) if prior_ready else None
+                joint_date = qfq_valid
+                factor_ready_verified = False
+                waiting_for_factor_ready = True
+                factor_readiness_basis = "WAITING_BEFORE_CLOCK_THRESHOLD"
+            else:
+                qfq_valid = raw_valid
+                joint_date = raw_valid
+                factor_ready_verified = False
+                factor_readiness_basis = "CLOCK_THRESHOLD_ESTIMATE_ONLY"
         else:
             qfq_valid = raw_valid
             joint_date = raw_valid
+            factor_ready_verified = True
+            factor_readiness_basis = "HISTORICAL_SESSION_STABLE"
     else:
         raw_d = raw_res.get("raw_latest_date")
         qfq_d = raw_res.get("qfq_latest_date")
@@ -634,20 +700,32 @@ def probe_baostock_latest_available_session(
             and raw_res.get("qfq_probe_mode") == "LOCAL_FROM_RAW_AND_FACTOR"
         ):
             explicit_factor_ok = bool(raw_res.get("factor_ready_verified"))
-            if (
-                raw_valid is not None
-                and clock["is_trading_day"]
-                and raw_valid == today
-                and clock["before_ready_cutoff"]
-                and not explicit_factor_ok
-            ):
-                qfq_valid = None
-                joint_date = None
-                factor_ready_verified = False
-                waiting_for_factor_ready = True
+            if raw_valid is not None and clock["is_trading_day"] and raw_valid == today:
+                if explicit_factor_ok:
+                    qfq_valid = raw_valid
+                    joint_date = raw_valid
+                    factor_ready_verified = True
+                    factor_readiness_basis = "PROVEN_BY_OFFICIAL_FACTOR"
+                elif clock["before_ready_cutoff"]:
+                    qfq_valid = None
+                    joint_date = None
+                    factor_ready_verified = False
+                    waiting_for_factor_ready = True
+                    factor_readiness_basis = "WAITING_BEFORE_CLOCK_THRESHOLD"
+                else:
+                    qfq_valid = raw_valid
+                    joint_date = raw_valid
+                    factor_ready_verified = False
+                    factor_readiness_basis = "CLOCK_THRESHOLD_ESTIMATE_ONLY"
             else:
                 qfq_valid = raw_valid
                 joint_date = raw_valid
+                factor_ready_verified = raw_valid is not None
+                factor_readiness_basis = (
+                    "HISTORICAL_SESSION_STABLE"
+                    if raw_valid is not None
+                    else "NO_RAW_DATA"
+                )
         else:
             qfq_valid = (
                 qfq_d
@@ -673,13 +751,14 @@ def probe_baostock_latest_available_session(
             "qfq_latest_session": qfq_valid.isoformat() if qfq_valid else None,
             "factor_ready_verified": factor_ready_verified,
             "waiting_for_factor_ready": waiting_for_factor_ready,
+            "factor_readiness_basis": factor_readiness_basis,
             "error_code": (
                 "PROBE_FACTOR_NOT_READY_YET"
                 if waiting_for_factor_ready
                 else "PROBE_INCOMPLETE_COORDINATES"
             ),
             "error_message": (
-                f"代表股 {today.isoformat()} 未复权 RAW3 已返回，但官方复权因子尚未到盘后就绪门槛（{BAOSTOCK_READY_TIME_TEXT}）且未获实证，暂不视为完整就绪。"
+                f"代表股 {today.isoformat()} 未复权 RAW3 已返回，但官方复权因子尚未实测证明就绪且早于盘后时钟门槛（{BAOSTOCK_READY_TIME_TEXT}），暂不视为完整就绪。"
                 if waiting_for_factor_ready
                 else "代表股近20日内未同时返回有效的未复权与前复权/因子官方交易日。"
             ),
@@ -697,6 +776,7 @@ def probe_baostock_latest_available_session(
             "qfq_latest_session": qfq_valid.isoformat() if qfq_valid else None,
             "factor_ready_verified": factor_ready_verified,
             "waiting_for_factor_ready": waiting_for_factor_ready,
+            "factor_readiness_basis": factor_readiness_basis,
             "error_code": None,
             "error_message": None,
             "probed_at": probed_at_iso,
@@ -964,13 +1044,21 @@ def resolve_effective_daily_session(
             and probed_date == clock["today"]
             and clock["before_ready_cutoff"]
         ):
+            extra = f"（提前于 {BAOSTOCK_READY_TIME_TEXT} 实测 RAW3 与官方按日复权因子均已就绪）"
+        elif (
+            clock["is_trading_day"]
+            and probed_date == clock["today"]
+            and probe_info.get("factor_readiness_basis")
+            == "CLOCK_THRESHOLD_ESTIMATE_ONLY"
+        ):
             extra = (
-                f"（提前于 {BAOSTOCK_READY_TIME_TEXT} 实测 RAW3 与复权因子均已就绪）"
+                f"（RAW3 已实测返回，当日官方复权因子未实测非空，当前依据 {BAOSTOCK_READY_TIME_TEXT} 盘后时钟估计推进，"
+                "正式落库仍以按日与单股因子实际核验为准）"
             )
         else:
             extra = ""
         reason = (
-            f"通过代表股 {name}({sym_label}) 实测 BaoStock 未复权 RAW3 与官方复权因子就绪状态，"
+            f"通过代表股 {name}({sym_label}) 探测 BaoStock 未复权 RAW3 与官方复权因子就绪状态，"
             f"最新可用交易日为 {effective.isoformat()}{extra}。"
         )
         return {
@@ -980,7 +1068,10 @@ def resolve_effective_daily_session(
             "clock_session_iso": clock_session.isoformat(),
             "probe_session_iso": probed_date.isoformat(),
             "resolution_source": source,
-            "source_ready_verified": True,
+            "source_ready_verified": bool(
+                probe_info.get("factor_ready_verified", True)
+            ),
+            "factor_readiness_basis": probe_info.get("factor_readiness_basis"),
             "auto_download_blocked": False,
             "waiting_for_source_ready": False,
             "blocked_reason": None,

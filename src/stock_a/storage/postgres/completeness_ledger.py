@@ -3072,6 +3072,30 @@ def verify_and_mark_qfq_exdiv_sessions(
         events_by_sym = detect_ex_dividend_events_in_cursor(
             cursor, target_sessions=ordered
         )
+        # S08：同时核验 PG 中尚未完成历史对账/换基（RECONCILE_REQUIRED）的官方因子，
+        # 防止小额除权（<=0.005 / <=0.0001）或同日因子修订在换基前中断时被旧断口阈值误标 CLEAN。
+        from stock_a.application.baostock_local_qfq import (
+            detect_factor_driven_rebase_candidates_in_cursor,
+        )
+        from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
+
+        unreconciled_series = (
+            factor_pg.read_unreconciled_adjust_factor_series_in_cursor(cursor)
+        )
+        if unreconciled_series:
+            factor_diff_events = detect_factor_driven_rebase_candidates_in_cursor(
+                cursor,
+                factor_series_by_symbol=unreconciled_series,
+                through_session=ordered[-1],
+            )
+            ordered_set = set(ordered)
+            for f_sym, f_days in factor_diff_events.items():
+                matched_days = {d for d in f_days if d in ordered_set}
+                if not matched_days:
+                    matched_days = {ordered[-1]}
+                merged_ev = set(events_by_sym.get(f_sym, ())) | matched_days
+                events_by_sym[f_sym] = tuple(sorted(merged_ev))
+
         rebase_syms_by_day: dict[date, set[str]] = {}
         for sym, ev_days in events_by_sym.items():
             for d in ev_days:
