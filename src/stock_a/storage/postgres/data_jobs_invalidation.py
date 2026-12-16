@@ -1587,6 +1587,16 @@ _DERIVED_TABLE_DATE_COLUMN: dict[str, str] = {
     "stock.stock_risk_day_facts": "target_session",
 }
 
+_DERIVED_TABLE_JOIN_DATE_QUERY: dict[str, str] = {
+    "stock.formal_m5_control_outcomes": (
+        "SELECT DISTINCT ob.t0_session "
+        "FROM stock.formal_m5_control_outcomes o "
+        "JOIN stock.formal_research_observations ob "
+        "ON ob.id = o.observation_id "
+        "WHERE ob.t0_session = ANY(%s::date[])"
+    ),
+}
+
 
 def _prune_unproduced_invalidation_days_in_cursor(
     cursor: Any,
@@ -1624,11 +1634,17 @@ def _prune_unproduced_invalidation_days_in_cursor(
             keep_days.update(cand_days & existing_ledger_mod_days.get(mod_code, set()))
         rem_days = sorted(cand_days - keep_days)
         date_col = _DERIVED_TABLE_DATE_COLUMN.get(tbl)
+        join_sql = _DERIVED_TABLE_JOIN_DATE_QUERY.get(tbl)
         if rem_days and date_col is not None:
             cursor.execute(
                 f"SELECT DISTINCT {date_col} FROM {tbl} WHERE {date_col} = ANY(%s::date[])",
                 (rem_days,),
             )
+            for (phys_d,) in cursor.fetchall():
+                if type(phys_d) is date:
+                    keep_days.add(phys_d)
+        elif rem_days and join_sql is not None:
+            cursor.execute(join_sql, (rem_days,))
             for (phys_d,) in cursor.fetchall():
                 if type(phys_d) is date:
                     keep_days.add(phys_d)
