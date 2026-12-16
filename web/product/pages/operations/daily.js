@@ -365,10 +365,10 @@ export function mount(root) {
       const p2 = document.createElement("div");
       p2.className = "text-muted text-sm";
       p2.textContent =
-        "正常盘后日更通常仅处理 1～2 个交易日。如果本次并非你预期的历史大范围补算或清空重算，可能是未覆盖到的除权换基或上游边界问题导致，继续执行耗时极长。请确认是否继续？";
+        "正常盘后日更通常仅处理 1～2 个交易日。本次将按先计算后事务替换方式更新（不提前物理清空主线历史数据），但跨日重算耗时较长，请确认是否继续？";
       warnNode.append(p1, p2);
       openConfirmModal({
-        title: "⚠️ 大范围历史重算保护提醒",
+        title: "⚠️ 大范围历史重算耗时提醒",
         bodyNode: warnNode,
         confirmLabel: "确认继续执行",
         cancelLabel: "取消（先排查）",
@@ -385,7 +385,7 @@ export function mount(root) {
     openConfirmModal({
       title: "确认启动一键数据日更",
       bodyText:
-        "将按最新只读检查计划执行全链日更（已有合法事实不重复采集；若运行中触发大范围历史清空将自动熔断并提示确认）。",
+        "将按最新只读检查计划执行全链日更（已有合法事实不重复采集；派生结果按先计算后事务替换更新，不提前清空主线历史）。",
       confirmLabel: "启动日更",
       onConfirm: async () => {
         await startDataJob({ mode: "MANUAL_DAILY" });

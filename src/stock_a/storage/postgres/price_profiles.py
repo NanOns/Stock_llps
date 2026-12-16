@@ -833,10 +833,14 @@ WHERE target_session=%s AND source_symbol=ANY(%s::text[])""",
         else:
             inserted = []
         if inserted or obsolete_symbols:
-            cursor.execute(
-                """DELETE FROM source_market_participation_days
-WHERE target_session=%s""",
-                (target_session,),
+            from stock_a.storage.postgres import completeness_ledger as _mp_ledger
+
+            _mp_ledger.invalidate_module_session_completeness_in_cursor(
+                cursor,
+                module_code="MARKET_PARTICIPATION",
+                target_sessions=(target_session,),
+                status="STALE",
+                invalidated_reason="UPSTREAM_SOURCE_CHANGED",
             )
         cursor.execute(
             """SELECT count(*)::bigint FROM source_symbol_price_profiles

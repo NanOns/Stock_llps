@@ -309,7 +309,7 @@ def invalidate_profile_drift_and_register_recompute(
         ev_bound = inv_report.get("preserve_frozen_evidence_before")
         if ev_bound and not plan.get("_ex_dividend_preserve_frozen_evidence_before"):
             plan["_ex_dividend_preserve_frozen_evidence_before"] = ev_bound
-        inv_days = inv_report.get("invalidated_sessions") or ()
+        inv_days = inv_report.get("actual_deleted_historical_sessions") or ()
         if inv_days:
             acc_hist = plan.setdefault(
                 "_cumulative_invalidation_deleted_hist_sessions", set()
@@ -652,14 +652,14 @@ def run_ex_dividend_rebase_in_source_stage(
     )
 
     status = str(ex_div_backfill.get("status") or "")
-    # S02/S08：仅在换基事务提交成功后，将实际已提交的历史失效日累加进内存累计集合，防止后续阶段或跨段丢失 15 日安全边界。
+    # S01-5：仅累加实际物理删除的历史日（不把非破坏性台账 STALE 日计入累计物理删除熔断）。
     tx_inv_report = ex_div_backfill.get("in_tx_invalidation_report")
     if (
         status in {"BACKFILLED", "PARTIAL_BACKFILLED"}
         and isinstance(tx_inv_report, Mapping)
         and isinstance(plan, dict)
     ):
-        inv_days = tx_inv_report.get("invalidated_sessions") or ()
+        inv_days = tx_inv_report.get("actual_deleted_historical_sessions") or ()
         if inv_days:
             acc_hist = plan.setdefault(
                 "_cumulative_invalidation_deleted_hist_sessions", set()

@@ -900,8 +900,13 @@ def invalidate_module_session_completeness_in_cursor(
     status: str = "STALE",
     scope_key: str | None = None,
     invalidated_reason: str = "UPSTREAM_SOURCE_CHANGED",
+    upsert_missing: bool = True,
 ) -> list[date]:
-    """同事务将指定模块及目标日的状态标为 STALE/INCOMPLETE，并清空旧到期水位。"""
+    """同事务将指定模块及目标日的状态标为 STALE/INCOMPLETE，并清空旧到期水位。
+
+    当 upsert_missing=True（默认）时，即使目标切片原无台账记录也会 UPSERT 写入明确失效状态，
+    防止保留旧物理行时被 legacy_readback=True 误判为有效。
+    """
     if status not in {"STALE", "INCOMPLETE"}:
         raise ValueError(f"失效状态仅允许 STALE 或 INCOMPLETE，实际: {status}")
     ordered = sorted({d for d in target_sessions if type(d) is date})
@@ -909,33 +914,92 @@ def invalidate_module_session_completeness_in_cursor(
         return []
     norm_mod = str(module_code).strip().upper()
     if scope_key is not None:
+        norm_scope = str(scope_key).strip()
+        if upsert_missing:
+            cursor.execute(
+                """INSERT INTO stock.module_session_completeness (
+                       module_code,
+                       scope_key,
+                       target_session,
+                       completeness_status,
+                       row_count,
+                       expected_row_count,
+                       due_cutoff_session,
+                       verified_research_cutoff,
+                       invalidated_reason,
+                       last_verified_at,
+                       updated_at
+                   )
+                   SELECT %s, %s, d, %s, 0, NULL, NULL, NULL, %s,
+                          clock_timestamp(), clock_timestamp()
+                   FROM unnest(%s::date[]) AS d
+                   ON CONFLICT (module_code, scope_key, target_session) DO UPDATE SET
+                       completeness_status = EXCLUDED.completeness_status,
+                       due_cutoff_session = NULL,
+                       verified_research_cutoff = NULL,
+                       invalidated_reason = EXCLUDED.invalidated_reason,
+                       updated_at = clock_timestamp()
+                   RETURNING target_session""",
+                (norm_mod, norm_scope, status, invalidated_reason, ordered),
+            )
+        else:
+            cursor.execute(
+                """UPDATE stock.module_session_completeness
+                   SET completeness_status = %s,
+                       due_cutoff_session = NULL,
+                       verified_research_cutoff = NULL,
+                       invalidated_reason = %s,
+                       updated_at = clock_timestamp()
+                   WHERE module_code = %s
+                     AND scope_key = %s
+                     AND target_session = ANY(%s::date[])
+                   RETURNING target_session""",
+                (status, invalidated_reason, norm_mod, norm_scope, ordered),
+            )
+        return sorted({r[0] for r in cursor.fetchall() if type(r[0]) is date})
+
+    cursor.execute(
+        """UPDATE stock.module_session_completeness
+           SET completeness_status = %s,
+               due_cutoff_session = NULL,
+               verified_research_cutoff = NULL,
+               invalidated_reason = %s,
+               updated_at = clock_timestamp()
+           WHERE module_code = %s
+             AND target_session = ANY(%s::date[])
+           RETURNING target_session""",
+        (status, invalidated_reason, norm_mod, ordered),
+    )
+    affected = {r[0] for r in cursor.fetchall() if type(r[0]) is date}
+    if upsert_missing:
         cursor.execute(
-            """UPDATE stock.module_session_completeness
-               SET completeness_status = %s,
+            """INSERT INTO stock.module_session_completeness (
+                   module_code,
+                   scope_key,
+                   target_session,
+                   completeness_status,
+                   row_count,
+                   expected_row_count,
+                   due_cutoff_session,
+                   verified_research_cutoff,
+                   invalidated_reason,
+                   last_verified_at,
+                   updated_at
+               )
+               SELECT %s, 'DEFAULT', d, %s, 0, NULL, NULL, NULL, %s,
+                      clock_timestamp(), clock_timestamp()
+               FROM unnest(%s::date[]) AS d
+               ON CONFLICT (module_code, scope_key, target_session) DO UPDATE SET
+                   completeness_status = EXCLUDED.completeness_status,
                    due_cutoff_session = NULL,
                    verified_research_cutoff = NULL,
-                   invalidated_reason = %s,
+                   invalidated_reason = EXCLUDED.invalidated_reason,
                    updated_at = clock_timestamp()
-               WHERE module_code = %s
-                 AND scope_key = %s
-                 AND target_session = ANY(%s::date[])
                RETURNING target_session""",
-            (status, invalidated_reason, norm_mod, str(scope_key).strip(), ordered),
+            (norm_mod, status, invalidated_reason, ordered),
         )
-    else:
-        cursor.execute(
-            """UPDATE stock.module_session_completeness
-               SET completeness_status = %s,
-                   due_cutoff_session = NULL,
-                   verified_research_cutoff = NULL,
-                   invalidated_reason = %s,
-                   updated_at = clock_timestamp()
-               WHERE module_code = %s
-                 AND target_session = ANY(%s::date[])
-               RETURNING target_session""",
-            (status, invalidated_reason, norm_mod, ordered),
-        )
-    return sorted({r[0] for r in cursor.fetchall() if type(r[0]) is date})
+        affected.update(r[0] for r in cursor.fetchall() if type(r[0]) is date)
+    return sorted(affected)
 
 
 def invalidate_module_scope_prefixes_in_cursor(
@@ -1282,14 +1346,35 @@ def get_module_session_read_state_in_cursor(
     scope_key: str = "DEFAULT",
     legacy_readback: bool = False,
 ) -> dict[str, Any]:
-    """同快照核验业务切片，只有现役独立读回可以接手续核未校准历史。"""
-    records = read_module_session_completeness_in_cursor(
-        cursor,
-        module_code=module_code,
-        sessions=(target_session,),
-        scope_key=scope_key,
-    )
-    rec = records.get((scope_key, target_session))
+    """同快照核验业务切片，只有现役独立读回可以接手续核未校准历史。
+
+    若非 DEFAULT 子 scope 尚未建台账行，但当日 DEFAULT 已被标为非 COMPLETE（如 STALE），
+    同样视为受阻，防止保留旧物理行时被 legacy_readback=True 漏读。
+    """
+    norm_scope = str(scope_key or "DEFAULT").strip()
+    if norm_scope == "DEFAULT":
+        records = read_module_session_completeness_in_cursor(
+            cursor,
+            module_code=module_code,
+            sessions=(target_session,),
+            scope_key="DEFAULT",
+        )
+        rec = records.get(("DEFAULT", target_session))
+    else:
+        records = read_module_session_completeness_in_cursor(
+            cursor,
+            module_code=module_code,
+            sessions=(target_session,),
+            scope_key=None,
+        )
+        rec = records.get((norm_scope, target_session))
+        if rec is None:
+            default_rec = records.get(("DEFAULT", target_session))
+            if (
+                default_rec is not None
+                and default_rec["completeness_status"] != "COMPLETE"
+            ):
+                rec = default_rec
     status = rec["completeness_status"] if rec is not None else "NOT_COMPUTED"
     return {
         "recorded": rec is not None,
@@ -1307,15 +1392,23 @@ def blocked_module_sessions_in_cursor(
     scope_key: str = "DEFAULT",
     legacy_readback: bool = False,
 ) -> dict[date, str]:
+    norm_scope = str(scope_key or "DEFAULT").strip()
     records = read_module_session_completeness_in_cursor(
         cursor,
         module_code=module_code,
         sessions=sessions,
-        scope_key=scope_key,
+        scope_key="DEFAULT" if norm_scope == "DEFAULT" else None,
     )
     blocked = {}
     for day in sessions:
-        record = records.get((scope_key, day))
+        record = records.get((norm_scope, day))
+        if record is None and norm_scope != "DEFAULT":
+            default_rec = records.get(("DEFAULT", day))
+            if (
+                default_rec is not None
+                and default_rec["completeness_status"] != "COMPLETE"
+            ):
+                record = default_rec
         if record is None:
             if not legacy_readback:
                 blocked[day] = "NOT_COMPUTED"

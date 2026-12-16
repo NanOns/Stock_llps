@@ -1561,7 +1561,7 @@ def _execute_baostock_universe_stage(
                     universe_deleted_by_tbl[str(tbl_k)] = universe_deleted_by_tbl.get(
                         str(tbl_k), 0
                     ) + int(cnt_v)
-        inv_sessions = inv_report.get("invalidated_sessions") or ()
+        inv_sessions = inv_report.get("actual_deleted_historical_sessions") or ()
         if inv_sessions and isinstance(plan, dict):
             acc_hist = plan.setdefault(
                 "_cumulative_invalidation_deleted_hist_sessions", set()

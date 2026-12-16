@@ -1769,6 +1769,19 @@ def produce_formal_benchmarks_and_m5_for_t0(
             (t0_session, sorted(due_horizons)),
         )
         existing_m5_outcome_rows = cursor.fetchall()
+        from stock_a.storage.postgres import completeness_ledger as _m5_ledger
+
+        m5_ledger_state = _m5_ledger.get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="FORMAL_BENCHMARK_M5",
+            target_session=t0_session,
+            scope_key="DEFAULT",
+            legacy_readback=True,
+        )
+        m5_ledger_stale = bool(
+            m5_ledger_state["recorded"]
+            and m5_ledger_state["status"] in {"STALE", "INCOMPLETE"}
+        )
         t0_stock_entity_ids = sorted(
             {str(row[1]) for row in evaluation_rows if row[1] is not None}
         )
@@ -1826,19 +1839,27 @@ def produce_formal_benchmarks_and_m5_for_t0(
         and "DELISTING_TERMINAL_VALUE_MISSING" in set(row[4] or ())
         and obs_entity_by_id.get(int(row[0])) in supplied_verified_terminal_entities
     }
-    skip_target_keys = {
-        (int(row[0]), int(row[1]))
-        for row in existing_target_rows
-        if due_horizons.get(int(row[1])) == row[2]
-        and _output_is_complete(row[3], row[4])
-        and (int(row[0]), int(row[1])) not in terminal_recomputed_target_keys
-    }
-    skip_m5_keys = {
-        (int(row[0]), int(row[1]), str(row[2]))
-        for row in existing_m5_outcome_rows
-        if _output_is_complete(row[3], row[4])
-        and (int(row[0]), int(row[1])) not in terminal_recomputed_target_keys
-    }
+    skip_target_keys = (
+        set()
+        if m5_ledger_stale
+        else {
+            (int(row[0]), int(row[1]))
+            for row in existing_target_rows
+            if due_horizons.get(int(row[1])) == row[2]
+            and _output_is_complete(row[3], row[4])
+            and (int(row[0]), int(row[1])) not in terminal_recomputed_target_keys
+        }
+    )
+    skip_m5_keys = (
+        set()
+        if m5_ledger_stale
+        else {
+            (int(row[0]), int(row[1]), str(row[2]))
+            for row in existing_m5_outcome_rows
+            if _output_is_complete(row[3], row[4])
+            and (int(row[0]), int(row[1])) not in terminal_recomputed_target_keys
+        }
+    )
     skip_target_not_due_keys = {
         (int(row[0]), int(row[1]))
         for row in existing_target_rows
@@ -3598,7 +3619,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                         # A包: 较早研究截止日不得覆盖已经合法成熟的较晚期限，也不得因缺晚捕获重复改写既有NOT_DUE。
                         continue
                     if (
-                        not (kind == "MARKET" and invalidated_market)
+                        not m5_ledger_stale
+                        and not (kind == "MARKET" and invalidated_market)
                         and (kind, ref_id) not in p0_backfilled_scopes
                         and stored_benchmark is not None
                     ):

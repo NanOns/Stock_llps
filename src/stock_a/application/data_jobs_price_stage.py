@@ -1072,7 +1072,7 @@ def _execute_baostock_source_stage(
                         acc_rec.setdefault(str(tbl_k), set()).update(
                             str(d) for d in d_vals if d
                         )
-            inv_sessions = committed_inv.get("invalidated_sessions") or ()
+            inv_sessions = committed_inv.get("actual_deleted_historical_sessions") or ()
             if inv_sessions:
                 acc_hist = plan.setdefault(
                     "_cumulative_invalidation_deleted_hist_sessions", set()

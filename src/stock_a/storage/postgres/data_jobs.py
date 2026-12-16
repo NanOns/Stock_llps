@@ -2885,52 +2885,72 @@ def _cascade_invalidate_market_environment_for_formal_breadth(
     current_job_id: UUID | None = None,
     error_code: str = "DERIVED_RESULT_CLEARED",
     return_sessions: bool = False,
+    non_destructive: bool = False,
 ) -> tuple[Any, ...]:
-    """清理或失效正式市场宽度时，按 >= min_day（<= cutoff）级联删除复合市场环境并重置对应进度。"""
+    """正式市场宽度清理或修订时，按 >= min_day 级联失效复合市场环境台账。
+
+    - non_destructive=True（默认普通生产/上游重算）：不提前物理删除，仅查询已存日期并标台账 STALE，不反写历史已完成任务；
+    - non_destructive=False（显式主动清理）：物理删除 >= min_day 的市场环境并标台账 STALE，同样不反写历史已完成任务。
+    """
     if not deleted_formal_sessions:
         return (0, [], []) if return_sessions else (0, [])
     min_day = min(deleted_formal_sessions)
-    # 正式市场宽度是复合市场环境滞后前态的直接输入；较早 cutoff 修订必须一并清理晚于 cutoff 的已存市场环境，
-    # 不读取截止外真实行情，仅凭已存业务键物理删除并同步失效台账。
-    cursor.execute(
-        """DELETE FROM stock.source_market_environment_day_facts
-           WHERE target_session >= %s
-           RETURNING target_session""",
-        (min_day,),
-    )
-    deleted_env_sessions = sorted({row[0] for row in cursor.fetchall()})
+    if non_destructive:
+        cursor.execute(
+            """SELECT target_session
+               FROM stock.source_market_environment_day_facts
+               WHERE target_session >= %s""",
+            (min_day,),
+        )
+        affected_env_sessions = sorted(
+            {row[0] for row in cursor.fetchall() if type(row[0]) is date}
+            | {d for d in deleted_formal_sessions if type(d) is date}
+        )
+        deleted_count = 0
+    else:
+        cursor.execute(
+            """DELETE FROM stock.source_market_environment_day_facts
+               WHERE target_session >= %s
+               RETURNING target_session""",
+            (min_day,),
+        )
+        affected_env_sessions = sorted(
+            {row[0] for row in cursor.fetchall() if type(row[0]) is date}
+        )
+        deleted_count = len(affected_env_sessions)
+
     inv_rows: list[tuple[Any, Any]] = []
-    if deleted_env_sessions:
+    if affected_env_sessions and current_job_id is not None:
         cursor.execute(
             """UPDATE stock.data_job_progress AS p
                SET status='NOT_COMPUTED',completed_units=0,expected_rows=NULL,
                    verified_rows=NULL,inserted_rows=0,updated_rows=0,
                    quality_status=NULL,error_code=%s,
-                   error_message='正式市场宽度已清理或修订；复合市场环境及后续滞后状态需重新生成。',
+                   error_message='正式市场宽度已修订或清理；复合市场环境及后续滞后状态需重新生成。',
                    deleted_rows=0,
                    updated_at=clock_timestamp(),completed_at=NULL,verified_at=NULL
-               WHERE p.target_session = ANY(%s)
+               WHERE p.job_id=%s
+                 AND p.target_session = ANY(%s::date[])
                  AND p.business_table='stock.source_market_environment_day_facts'
                  AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                 AND (%s::uuid IS NULL OR p.job_id<>%s)
                RETURNING p.job_id, p.business_table""",
-            (error_code, deleted_env_sessions, current_job_id, current_job_id),
+            (error_code, current_job_id, affected_env_sessions),
         )
         inv_rows.extend(cursor.fetchall())
-    cursor.execute(
-        """UPDATE stock.module_session_completeness
-           SET completeness_status='STALE',
-               due_cutoff_session=NULL,
-               verified_research_cutoff=NULL,
-               invalidated_reason=%s,
-               updated_at=clock_timestamp()
-           WHERE module_code='MARKET_INDICES_ENV'
-             AND target_session >= %s""",
-        (error_code, min_day),
-    )
+
+    from stock_a.storage.postgres import completeness_ledger
+
+    if affected_env_sessions:
+        completeness_ledger.invalidate_module_session_completeness_in_cursor(
+            cursor,
+            module_code="MARKET_INDICES_ENV",
+            target_sessions=affected_env_sessions,
+            status="STALE",
+            invalidated_reason=error_code,
+        )
     if return_sessions:
-        return len(deleted_env_sessions), inv_rows, deleted_env_sessions
-    return len(deleted_env_sessions), inv_rows
+        return deleted_count, inv_rows, affected_env_sessions
+    return deleted_count, inv_rows
 
 
 def apply_r03_upstream_cascade_invalidation(
@@ -2940,12 +2960,18 @@ def apply_r03_upstream_cascade_invalidation(
     cutoff: date,
     current_job_id: UUID | None = None,
     error_code: str = "DERIVED_RESULT_CLEARED",
-    error_message: str = "对应派生结果或其依赖的上游横截面/Profile/前态已清理；需按依赖重新生成。",
+    error_message: str = "对应派生结果或其依赖的上游横截面/Profile/前态已修订；需按依赖重新生成。",
     preserve_frozen_t0_before: date | None = None,
     preserve_frozen_evidence_before: date | None = None,
     return_sessions_by_table: bool = False,
+    non_destructive: bool = True,
 ) -> tuple[Any, ...]:
-    """根据 _resolve_r03_upstream_cascade_plan 的结果事务删除受影响 R03 事实并失效对应 data_job_progress。"""
+    """根据 _resolve_r03_upstream_cascade_plan 的结果事务失效受影响 R03 事实台账（默认非破坏性）。
+
+    - non_destructive=True（普通日更/来源修订/上游重算）：保留既有物理行与冻结 T0 证据，同事务标受影响 R03 台账 STALE，
+      仅复位当前任务（current_job_id）的对应单元，严禁反写已完成历史任务头或进度；
+    - non_destructive=False（显式主动清理 clear_derived_module）：执行精确物理删除并标台账 STALE，同样不反写历史已完成任务。
+    """
     preserve_cutoff = (
         preserve_frozen_t0_before if type(preserve_frozen_t0_before) is date else None
     )
@@ -2965,38 +2991,46 @@ def apply_r03_upstream_cascade_invalidation(
         for d in raw_sector_sessions
         if type(d) is date and (preserve_cutoff is None or d >= preserve_cutoff)
     )
+    r03_sector_tables = (
+        "stock.r03_sector_loo_candidate_facts",
+        "stock.r03_sector_loo_support_facts",
+        "stock.r03_sector_overlap_pair_facts",
+        "stock.r03_sector_overlap_board_facts",
+        "stock.r03_sector_overlap_clusters",
+        "stock.r03_sector_rotation_board_day_facts",
+        "stock.r03_sector_native_day_facts",
+    )
     if sector_sessions:
-        cursor.execute(
-            """DELETE FROM stock.r03_sector_loo_candidate_facts c
-               USING stock.r03_sector_loo_support_facts f
-               WHERE c.loo_fact_id=f.id AND f.trade_date=ANY(%s)
-               RETURNING f.trade_date""",
-            (sector_sessions,),
-        )
-        for row in cursor.fetchall():
-            r03_cascade_counts["stock.r03_sector_loo_candidate_facts"] = (
-                r03_cascade_counts.get("stock.r03_sector_loo_candidate_facts", 0) + 1
-            )
-            r03_cascade_sessions.add(row[0])
-            r03_sessions_by_table.setdefault(
-                "stock.r03_sector_loo_candidate_facts", set()
-            ).add(row[0])
-        for tbl in (
-            "stock.r03_sector_loo_support_facts",
-            "stock.r03_sector_overlap_pair_facts",
-            "stock.r03_sector_overlap_board_facts",
-            "stock.r03_sector_overlap_clusters",
-            "stock.r03_sector_rotation_board_day_facts",
-            "stock.r03_sector_native_day_facts",
-        ):
+        if non_destructive:
+            r03_cascade_sessions.update(sector_sessions)
+            for tbl in r03_sector_tables:
+                r03_sessions_by_table.setdefault(tbl, set()).update(sector_sessions)
+        else:
             cursor.execute(
-                f"DELETE FROM {tbl} WHERE trade_date=ANY(%s) RETURNING trade_date",
+                """DELETE FROM stock.r03_sector_loo_candidate_facts c
+                   USING stock.r03_sector_loo_support_facts f
+                   WHERE c.loo_fact_id=f.id AND f.trade_date=ANY(%s)
+                   RETURNING f.trade_date""",
                 (sector_sessions,),
             )
             for row in cursor.fetchall():
-                r03_cascade_counts[tbl] = r03_cascade_counts.get(tbl, 0) + 1
+                r03_cascade_counts["stock.r03_sector_loo_candidate_facts"] = (
+                    r03_cascade_counts.get("stock.r03_sector_loo_candidate_facts", 0)
+                    + 1
+                )
                 r03_cascade_sessions.add(row[0])
-                r03_sessions_by_table.setdefault(tbl, set()).add(row[0])
+                r03_sessions_by_table.setdefault(
+                    "stock.r03_sector_loo_candidate_facts", set()
+                ).add(row[0])
+            for tbl in r03_sector_tables[1:]:
+                cursor.execute(
+                    f"DELETE FROM {tbl} WHERE trade_date=ANY(%s) RETURNING trade_date",
+                    (sector_sessions,),
+                )
+                for row in cursor.fetchall():
+                    r03_cascade_counts[tbl] = r03_cascade_counts.get(tbl, 0) + 1
+                    r03_cascade_sessions.add(row[0])
+                    r03_sessions_by_table.setdefault(tbl, set()).add(row[0])
 
     if r03_plan.get("rotation_episode_cutoffs"):
         ep_ids = list(r03_plan["rotation_episode_cutoffs"].keys())
@@ -3006,89 +3040,118 @@ def apply_r03_upstream_cascade_invalidation(
             else r03_plan["rotation_episode_cutoffs"][eid]
             for eid in ep_ids
         ]
-        cursor.execute(
-            """DELETE FROM stock.r03_sector_rotation_day_states s
-               USING unnest(%s::bigint[], %s::date[]) AS ep(eid, min_d)
-               WHERE s.episode_id=ep.eid
-                 AND s.trade_date>=ep.min_d
-                 AND (%s::date IS NULL OR s.trade_date>=%s)
-               RETURNING s.trade_date""",
-            (ep_ids, ep_dates, preserve_cutoff, preserve_cutoff),
-        )
-        for row in cursor.fetchall():
-            r03_cascade_counts["stock.r03_sector_rotation_day_states"] = (
-                r03_cascade_counts.get("stock.r03_sector_rotation_day_states", 0) + 1
+        if non_destructive:
+            cursor.execute(
+                """SELECT DISTINCT s.trade_date
+                   FROM stock.r03_sector_rotation_day_states s
+                   JOIN unnest(%s::bigint[], %s::date[]) AS ep(eid, min_d)
+                     ON s.episode_id = ep.eid
+                   WHERE s.trade_date >= ep.min_d
+                     AND (%s::date IS NULL OR s.trade_date >= %s)""",
+                (ep_ids, ep_dates, preserve_cutoff, preserve_cutoff),
             )
-            r03_cascade_sessions.add(row[0])
-            r03_sessions_by_table.setdefault(
-                "stock.r03_sector_rotation_day_states", set()
-            ).add(row[0])
-        cursor.execute(
-            """DELETE FROM stock.r03_sector_rotation_basket_members bm
-               USING stock.r03_sector_rotation_episodes e
-               WHERE bm.episode_id = e.id AND bm.episode_id = ANY(%s::bigint[])
-                 AND (%s::date IS NULL OR e.t0_session >= %s)
-                 AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=bm.episode_id)
-               RETURNING e.t0_session""",
-            (ep_ids, frozen_ev_cutoff, frozen_ev_cutoff),
-        )
-        bm_del_rows = cursor.fetchall()
-        if bm_del_rows:
-            r03_cascade_counts["stock.r03_sector_rotation_basket_members"] = len(
-                bm_del_rows
+            rot_days = {row[0] for row in cursor.fetchall() if type(row[0]) is date}
+            if rot_days:
+                r03_cascade_sessions.update(rot_days)
+                r03_sessions_by_table.setdefault(
+                    "stock.r03_sector_rotation_day_states", set()
+                ).update(rot_days)
+        else:
+            cursor.execute(
+                """DELETE FROM stock.r03_sector_rotation_day_states s
+                   USING unnest(%s::bigint[], %s::date[]) AS ep(eid, min_d)
+                   WHERE s.episode_id=ep.eid
+                     AND s.trade_date>=ep.min_d
+                     AND (%s::date IS NULL OR s.trade_date>=%s)
+                   RETURNING s.trade_date""",
+                (ep_ids, ep_dates, preserve_cutoff, preserve_cutoff),
             )
-            r03_sessions_by_table.setdefault(
-                "stock.r03_sector_rotation_basket_members", set()
-            ).update(row[0] for row in bm_del_rows if type(row[0]) is date)
-        cursor.execute(
-            """UPDATE stock.r03_sector_rotation_episodes e SET parent_episode_id=NULL
-               WHERE e.parent_episode_id = ANY(%s::bigint[])
-                 AND EXISTS (
-                     SELECT 1 FROM stock.r03_sector_rotation_episodes pe
-                     WHERE pe.id = e.parent_episode_id AND (%s::date IS NULL OR pe.t0_session >= %s)
-                 )
-                 AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=e.parent_episode_id)""",
-            (ep_ids, frozen_ev_cutoff, frozen_ev_cutoff),
-        )
-        cursor.execute(
-            """DELETE FROM stock.r03_sector_rotation_episodes e
-               WHERE e.id = ANY(%s::bigint[]) AND (%s::date IS NULL OR e.t0_session >= %s)
-                 AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=e.id)
-               RETURNING e.t0_session""",
-            (ep_ids, frozen_ev_cutoff, frozen_ev_cutoff),
-        )
-        ep_del_rows = cursor.fetchall()
-        if ep_del_rows:
-            r03_cascade_counts["stock.r03_sector_rotation_episodes"] = len(ep_del_rows)
-            r03_sessions_by_table.setdefault(
-                "stock.r03_sector_rotation_episodes", set()
-            ).update(row[0] for row in ep_del_rows if type(row[0]) is date)
+            for row in cursor.fetchall():
+                r03_cascade_counts["stock.r03_sector_rotation_day_states"] = (
+                    r03_cascade_counts.get("stock.r03_sector_rotation_day_states", 0)
+                    + 1
+                )
+                r03_cascade_sessions.add(row[0])
+                r03_sessions_by_table.setdefault(
+                    "stock.r03_sector_rotation_day_states", set()
+                ).add(row[0])
+            cursor.execute(
+                """DELETE FROM stock.r03_sector_rotation_basket_members bm
+                   USING stock.r03_sector_rotation_episodes e
+                   WHERE bm.episode_id = e.id AND bm.episode_id = ANY(%s::bigint[])
+                     AND (%s::date IS NULL OR e.t0_session >= %s)
+                     AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=bm.episode_id)
+                   RETURNING e.t0_session""",
+                (ep_ids, frozen_ev_cutoff, frozen_ev_cutoff),
+            )
+            bm_del_rows = cursor.fetchall()
+            if bm_del_rows:
+                r03_cascade_counts["stock.r03_sector_rotation_basket_members"] = len(
+                    bm_del_rows
+                )
+                r03_sessions_by_table.setdefault(
+                    "stock.r03_sector_rotation_basket_members", set()
+                ).update(row[0] for row in bm_del_rows if type(row[0]) is date)
+            cursor.execute(
+                """UPDATE stock.r03_sector_rotation_episodes e SET parent_episode_id=NULL
+                   WHERE e.parent_episode_id = ANY(%s::bigint[])
+                     AND EXISTS (
+                         SELECT 1 FROM stock.r03_sector_rotation_episodes pe
+                         WHERE pe.id = e.parent_episode_id AND (%s::date IS NULL OR pe.t0_session >= %s)
+                     )
+                     AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=e.parent_episode_id)""",
+                (ep_ids, frozen_ev_cutoff, frozen_ev_cutoff),
+            )
+            cursor.execute(
+                """DELETE FROM stock.r03_sector_rotation_episodes e
+                   WHERE e.id = ANY(%s::bigint[]) AND (%s::date IS NULL OR e.t0_session >= %s)
+                     AND NOT EXISTS (SELECT 1 FROM stock.r03_sector_rotation_day_states s WHERE s.episode_id=e.id)
+                   RETURNING e.t0_session""",
+                (ep_ids, frozen_ev_cutoff, frozen_ev_cutoff),
+            )
+            ep_del_rows = cursor.fetchall()
+            if ep_del_rows:
+                r03_cascade_counts["stock.r03_sector_rotation_episodes"] = len(
+                    ep_del_rows
+                )
+                r03_sessions_by_table.setdefault(
+                    "stock.r03_sector_rotation_episodes", set()
+                ).update(row[0] for row in ep_del_rows if type(row[0]) is date)
 
     market_sessions = sorted(r03_plan.get("market_sessions") or ())
     if market_sessions:
-        cursor.execute(
-            """DELETE FROM stock.r03_formal_market_breadth_facts
-               WHERE trade_date=ANY(%s)
-               RETURNING trade_date""",
-            (market_sessions,),
-        )
-        deleted_formal_sessions = sorted({row[0] for row in cursor.fetchall()})
-        if deleted_formal_sessions:
-            r03_cascade_counts["stock.r03_formal_market_breadth_facts"] = len(
-                deleted_formal_sessions
-            )
-            r03_cascade_sessions.update(deleted_formal_sessions)
+        if non_destructive:
+            affected_formal_sessions = list(market_sessions)
+            r03_cascade_sessions.update(affected_formal_sessions)
             r03_sessions_by_table.setdefault(
                 "stock.r03_formal_market_breadth_facts", set()
-            ).update(deleted_formal_sessions)
-            env_del_cnt, env_inv, deleted_env_sessions = (
+            ).update(affected_formal_sessions)
+        else:
+            cursor.execute(
+                """DELETE FROM stock.r03_formal_market_breadth_facts
+                   WHERE trade_date=ANY(%s)
+                   RETURNING trade_date""",
+                (market_sessions,),
+            )
+            affected_formal_sessions = sorted({row[0] for row in cursor.fetchall()})
+            if affected_formal_sessions:
+                r03_cascade_counts["stock.r03_formal_market_breadth_facts"] = len(
+                    affected_formal_sessions
+                )
+                r03_cascade_sessions.update(affected_formal_sessions)
+                r03_sessions_by_table.setdefault(
+                    "stock.r03_formal_market_breadth_facts", set()
+                ).update(affected_formal_sessions)
+        if affected_formal_sessions:
+            env_del_cnt, env_inv, affected_env_sessions = (
                 _cascade_invalidate_market_environment_for_formal_breadth(
                     cursor,
-                    deleted_formal_sessions=deleted_formal_sessions,
+                    deleted_formal_sessions=affected_formal_sessions,
                     cutoff=cutoff,
                     current_job_id=current_job_id,
                     error_code=error_code,
                     return_sessions=True,
+                    non_destructive=non_destructive,
                 )
             )
             if env_del_cnt > 0:
@@ -3098,13 +3161,15 @@ def apply_r03_upstream_cascade_invalidation(
                     )
                     + env_del_cnt
                 )
-                r03_cascade_sessions.update(deleted_env_sessions)
+            if affected_env_sessions:
+                r03_cascade_sessions.update(affected_env_sessions)
                 r03_sessions_by_table.setdefault(
                     "stock.source_market_environment_day_facts", set()
-                ).update(deleted_env_sessions)
+                ).update(affected_env_sessions)
             invalidated_rows.extend(env_inv)
 
-    if sector_sessions:
+    # S01-4：解耦当前业务完整度与历史任务执行，仅复位当前任务（current_job_id）的受影响单元，绝不改写历史已完成任务。
+    if sector_sessions and current_job_id is not None:
         r03_sector_prog_tables = [
             "stock.r03_sector_native_day_facts",
             "stock.r03_sector_rotation_board_day_facts",
@@ -3123,37 +3188,18 @@ def apply_r03_upstream_cascade_invalidation(
                    verified_rows=NULL,inserted_rows=0,updated_rows=0,
                    quality_status=NULL,error_code=%s,error_message=%s,
                    deleted_rows=0,
-                   industry_snapshot_id=CASE
-                       WHEN p.completed_at IS NOT NULL
-                            AND p.expected_rows IS NOT NULL
-                            AND p.verified_rows IS NOT NULL
-                            AND p.expected_rows >= 0
-                            AND p.verified_rows = p.expected_rows
-                       THEN p.industry_snapshot_id
-                       ELSE NULL
-                   END,
-                   concept_snapshot_id=CASE
-                       WHEN p.completed_at IS NOT NULL
-                            AND p.expected_rows IS NOT NULL
-                            AND p.verified_rows IS NOT NULL
-                            AND p.expected_rows >= 0
-                            AND p.verified_rows = p.expected_rows
-                       THEN p.concept_snapshot_id
-                       ELSE NULL
-                   END,
                    updated_at=clock_timestamp(),completed_at=NULL,verified_at=NULL
-               WHERE p.target_session=ANY(%s)
+               WHERE p.job_id=%s
+                 AND p.target_session=ANY(%s)
                  AND p.business_table=ANY(%s)
                  AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                 AND (%s::uuid IS NULL OR p.job_id<>%s)
                RETURNING job_id, business_table, target_session""",
             (
                 error_code,
                 error_message,
+                current_job_id,
                 sector_sessions,
                 r03_sector_prog_tables,
-                current_job_id,
-                current_job_id,
             ),
         )
         for inv_jid, inv_tbl, inv_ts in cursor.fetchall():
@@ -3161,21 +3207,21 @@ def apply_r03_upstream_cascade_invalidation(
             if type(inv_ts) is date:
                 r03_sessions_by_table.setdefault(str(inv_tbl), set()).add(inv_ts)
 
-    if market_sessions:
+    if market_sessions and current_job_id is not None:
         cursor.execute(
             """UPDATE stock.data_job_progress AS p
                SET status='NOT_COMPUTED',completed_units=0,expected_rows=NULL,
                    verified_rows=NULL,inserted_rows=0,updated_rows=0,
                    quality_status=NULL,error_code=%s,
-                   error_message='正式市场宽度依赖的Profile或CrossSection已清理；需重新生成。',
+                   error_message='正式市场宽度依赖的Profile或CrossSection已修订；需重新生成。',
                    deleted_rows=0,
                    updated_at=clock_timestamp(),completed_at=NULL,verified_at=NULL
-               WHERE p.target_session=ANY(%s)
+               WHERE p.job_id=%s
+                 AND p.target_session=ANY(%s)
                  AND p.business_table='stock.r03_formal_market_breadth_facts'
                  AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                 AND (%s::uuid IS NULL OR p.job_id<>%s)
                RETURNING job_id, business_table, target_session""",
-            (error_code, market_sessions, current_job_id, current_job_id),
+            (error_code, current_job_id, market_sessions),
         )
         for inv_jid, inv_tbl, inv_ts in cursor.fetchall():
             invalidated_rows.append((inv_jid, inv_tbl))
@@ -3184,7 +3230,9 @@ def apply_r03_upstream_cascade_invalidation(
 
     from stock_a.storage.postgres import completeness_ledger
 
-    if sector_sessions:
+    if sector_sessions or r03_sessions_by_table.get(
+        "stock.r03_sector_rotation_day_states"
+    ):
         r03_ledger_days = sorted(
             set(sector_sessions)
             | {
@@ -3247,19 +3295,18 @@ def invalidate_sector_derived_for_tdx_revision_in_cursor(
     cutoff: date,
     current_job_id: UUID | None = None,
 ) -> dict[str, Any]:
-    """在调用方已开启的写事务 cursor 内，按真实依赖精准失效受影响的板块派生及进度。
+    """在调用方已开启的写事务 cursor 内，非破坏性失效受 TDX 成员修订影响的板块派生台账。
 
-    仅处理 >= target_session 且 <= cutoff 的板块派生（R03 Native/Rotation/Overlap/LOO 及
-    SECTOR_PULSE/TRANSITION/FOLLOWUP 与引用待删 Pulse 的早段观察），严格保留 < target_session
-    的历史快照、历史日事实、已冻结 T0 篮子及独立股票/Core/Profile/CrossSection 事实；
-    不触发任何研究生产。
+    仅标 >= target_session 的板块派生（R03 Native/Rotation/Overlap/LOO 及
+    SECTOR_PULSE/TRANSITION/FOLLOWUP 与关联早段观察）台账为 STALE，不提前物理删除历史事实，
+    不反写历史已完成任务，严格保留 < target_session 的历史快照、已冻结 T0 篮子及独立股票事实。
     """
     error_code = "TDX_SECTOR_MEMBERS_REVISED"
     error_message = (
         "同日TDX行业/GN板块成员来源已修订；受影响的板块派生及后继需重新生成。"
     )
     deleted_counts: dict[str, int] = {}
-    affected_sessions: set[date] = set()
+    affected_sessions: set[date] = {target_session}
     invalidated_progress: list[tuple[Any, str]] = []
 
     r03_plan = _resolve_r03_upstream_cascade_plan(
@@ -3275,14 +3322,14 @@ def invalidate_sector_derived_for_tdx_revision_in_cursor(
         current_job_id=current_job_id,
         error_code=error_code,
         error_message=error_message,
+        non_destructive=True,
     )
     for tbl, cnt in r03_counts.items():
         deleted_counts[tbl] = deleted_counts.get(tbl, 0) + int(cnt)
     affected_sessions.update(r03_sessions)
     invalidated_progress.extend(r03_inv)
 
-    # 同步处理实际存在的 SECTOR_PULSE / SECTOR_TRANSITION / SECTOR_FOLLOWUP（>= target_session，含晚于 cutoff 的已存依赖；
-    # 严格保留 < target_session 的历史快照、历史日事实与已冻结 T0 篮子）。
+    # 只读探测实际受影响的 SECTOR_PULSE / SECTOR_TRANSITION / SECTOR_FOLLOWUP / T0 早段观察日期
     cursor.execute(
         """SELECT id, target_session
            FROM stock.source_sector_cross_period_pulse_facts
@@ -3291,12 +3338,14 @@ def invalidate_sector_derived_for_tdx_revision_in_cursor(
     )
     pulse_rows = cursor.fetchall()
     pulse_ids = [int(row[0]) for row in pulse_rows]
-    pulse_sessions = sorted({row[1] for row in pulse_rows})
-    if pulse_sessions:
-        affected_sessions.update(pulse_sessions)
+    pulse_sessions = sorted(
+        {row[1] for row in pulse_rows if type(row[1]) is date} | {target_session}
+    )
+    affected_sessions.update(pulse_sessions)
 
     t0_obs_sessions: set[date] = set()
     transition_sessions: set[date] = set()
+    followup_sessions: set[date] = set(pulse_sessions)
     if pulse_ids:
         cursor.execute(
             """SELECT t.id, p.target_session
@@ -3310,148 +3359,64 @@ def invalidate_sector_derived_for_tdx_revision_in_cursor(
         transition_rows = cursor.fetchall()
         transition_ids = [int(row[0]) for row in transition_rows]
         transition_sessions.update(
-            row[1] for row in transition_rows if row[1] is not None
+            row[1] for row in transition_rows if type(row[1]) is date
         )
         affected_sessions.update(transition_sessions)
 
-        # 若有 T0 早段观察事实引用待删 Pulse 或 Transition，先按真实 FK 删除，防止 FK 冲突。
         if transition_ids:
             cursor.execute(
-                """DELETE FROM stock.source_t0_early_observation_facts
+                """SELECT DISTINCT target_session
+                   FROM stock.source_t0_early_observation_facts
                    WHERE pulse_fact_id = ANY(%s::bigint[])
-                      OR pulse_transition_id = ANY(%s::bigint[])
-                   RETURNING target_session""",
+                      OR pulse_transition_id = ANY(%s::bigint[])""",
                 (pulse_ids, transition_ids),
             )
         else:
             cursor.execute(
-                """DELETE FROM stock.source_t0_early_observation_facts
-                   WHERE pulse_fact_id = ANY(%s::bigint[])
-                   RETURNING target_session""",
+                """SELECT DISTINCT target_session
+                   FROM stock.source_t0_early_observation_facts
+                   WHERE pulse_fact_id = ANY(%s::bigint[])""",
                 (pulse_ids,),
             )
-        deleted_obs_rows = cursor.fetchall()
-        if deleted_obs_rows:
-            deleted_counts["stock.source_t0_early_observation_facts"] = len(
-                deleted_obs_rows
-            )
-            t0_obs_sessions.update(
-                row[0] for row in deleted_obs_rows if row[0] is not None
-            )
-            affected_sessions.update(t0_obs_sessions)
-
-        if transition_ids:
-            cursor.execute(
-                """DELETE FROM stock.source_sector_pulse_adjacent_transitions
-                   WHERE id = ANY(%s::bigint[])""",
-                (transition_ids,),
-            )
-            if cursor.rowcount:
-                deleted_counts["stock.source_sector_pulse_adjacent_transitions"] = int(
-                    cursor.rowcount
-                )
-
-        # Followup 子表外键为 pulse_fact_id，按父 Pulse ID 精确删除，保留 < target_session 的已冻结 T0 篮子及后继。
-        cursor.execute(
-            """DELETE FROM stock.source_sector_pulse_followup_facts
-               WHERE pulse_fact_id = ANY(%s::bigint[])""",
-            (pulse_ids,),
+        t0_obs_sessions.update(
+            row[0] for row in cursor.fetchall() if type(row[0]) is date
         )
-        if cursor.rowcount:
-            deleted_counts["stock.source_sector_pulse_followup_facts"] = int(
-                cursor.rowcount
-            )
+        affected_sessions.update(t0_obs_sessions)
 
-    # Cohort Reason / Group 均按 t0_session >= target_session 精准删除（含晚于 cutoff 的已存依赖），使用真实外键列 cohort_group_fact_id。
     cursor.execute(
-        """DELETE FROM stock.source_sector_pulse_cohort_reason_facts r
-           USING stock.source_sector_pulse_cohort_group_facts g
-           WHERE r.cohort_group_fact_id = g.id
-             AND g.t0_session >= %s""",
+        """SELECT DISTINCT t0_session
+           FROM stock.source_sector_pulse_cohort_group_facts
+           WHERE t0_session >= %s""",
         (target_session,),
     )
-    if cursor.rowcount:
-        deleted_counts["stock.source_sector_pulse_cohort_reason_facts"] = int(
-            cursor.rowcount
-        )
-
-    cursor.execute(
-        """DELETE FROM stock.source_sector_pulse_cohort_group_facts
-           WHERE t0_session >= %s
-           RETURNING t0_session""",
-        (target_session,),
+    followup_sessions.update(
+        row[0] for row in cursor.fetchall() if type(row[0]) is date
     )
-    deleted_cohort_sessions = cursor.fetchall()
-    if deleted_cohort_sessions:
-        deleted_counts["stock.source_sector_pulse_cohort_group_facts"] = len(
-            deleted_cohort_sessions
-        )
-        affected_sessions.update(
-            row[0] for row in deleted_cohort_sessions if row[0] is not None
-        )
-
-    if pulse_ids:
-        cursor.execute(
-            """DELETE FROM stock.source_sector_cross_period_pulse_facts
-               WHERE id = ANY(%s::bigint[])""",
-            (pulse_ids,),
-        )
-        if cursor.rowcount:
-            deleted_counts["stock.source_sector_cross_period_pulse_facts"] = int(
-                cursor.rowcount
-            )
-
-    pulse_prog_tables = [
-        "stock.source_sector_cross_period_pulse_facts",
-        "stock.source_sector_pulse_adjacent_transitions",
-        "stock.source_sector_pulse_followup_facts",
-        "stock.source_sector_pulse_cohort_group_facts",
-        "stock.source_sector_pulse_cohort_reason_facts",
-    ]
-    cursor.execute(
-        """UPDATE stock.data_job_progress AS p
-           SET status='NOT_COMPUTED',completed_units=0,expected_rows=NULL,
-               verified_rows=NULL,inserted_rows=0,updated_rows=0,
-               quality_status=NULL,error_code=%s,error_message=%s,
-               deleted_rows=0,
-               updated_at=clock_timestamp(),completed_at=NULL,verified_at=NULL
-           WHERE p.target_session >= %s
-             AND p.business_table=ANY(%s)
-             AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-             AND (%s::uuid IS NULL OR p.job_id<>%s)
-           RETURNING p.job_id, p.business_table""",
-        (
-            error_code,
-            error_message,
-            target_session,
-            pulse_prog_tables,
-            current_job_id,
-            current_job_id,
-        ),
-    )
-    invalidated_progress.extend(cursor.fetchall())
+    affected_sessions.update(followup_sessions)
 
     from stock_a.storage.postgres import completeness_ledger
 
-    cursor.execute(
-        """UPDATE stock.module_session_completeness
-           SET completeness_status='STALE',
-               due_cutoff_session=NULL,
-               verified_research_cutoff=NULL,
-               invalidated_reason=%s,
-               updated_at=clock_timestamp()
-           WHERE module_code IN ('SECTOR_PULSE', 'SECTOR_TRANSITION', 'SECTOR_FOLLOWUP')
-             AND target_session >= %s""",
-        (error_code, target_session),
+    completeness_ledger.invalidate_module_session_completeness_in_cursor(
+        cursor,
+        module_code="SECTOR_PULSE",
+        target_sessions=pulse_sessions,
+        status="STALE",
+        invalidated_reason=error_code,
     )
-    if transition_sessions:
-        completeness_ledger.invalidate_module_session_completeness_in_cursor(
-            cursor,
-            module_code="SECTOR_TRANSITION",
-            target_sessions=sorted(transition_sessions),
-            status="STALE",
-            invalidated_reason=error_code,
-        )
+    completeness_ledger.invalidate_module_session_completeness_in_cursor(
+        cursor,
+        module_code="SECTOR_TRANSITION",
+        target_sessions=sorted(set(pulse_sessions) | transition_sessions),
+        status="STALE",
+        invalidated_reason=error_code,
+    )
+    completeness_ledger.invalidate_module_session_completeness_in_cursor(
+        cursor,
+        module_code="SECTOR_FOLLOWUP",
+        target_sessions=sorted(followup_sessions),
+        status="STALE",
+        invalidated_reason=error_code,
+    )
     if t0_obs_sessions:
         for sk in ("EARLY", "DEFAULT"):
             completeness_ledger.invalidate_module_session_completeness_in_cursor(
@@ -3463,34 +3428,14 @@ def invalidate_sector_derived_for_tdx_revision_in_cursor(
                 invalidated_reason=error_code,
             )
 
-    if transition_sessions:
-        extra_trans_sessions = sorted(
-            d for d in transition_sessions if d < target_session or d > cutoff
-        )
-        if extra_trans_sessions:
-            cursor.execute(
-                """UPDATE stock.data_job_progress AS p
-                   SET status='NOT_COMPUTED',completed_units=0,expected_rows=NULL,
-                       verified_rows=NULL,inserted_rows=0,updated_rows=0,
-                       quality_status=NULL,error_code=%s,error_message=%s,
-                       deleted_rows=0,
-                       updated_at=clock_timestamp(),completed_at=NULL,verified_at=NULL
-                   WHERE p.target_session=ANY(%s::date[])
-                     AND p.business_table='stock.source_sector_pulse_adjacent_transitions'
-                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                     AND (%s::uuid IS NULL OR p.job_id<>%s)
-                   RETURNING p.job_id, p.business_table""",
-                (
-                    error_code,
-                    error_message,
-                    extra_trans_sessions,
-                    current_job_id,
-                    current_job_id,
-                ),
-            )
-            invalidated_progress.extend(cursor.fetchall())
-
-    if t0_obs_sessions:
+    if current_job_id is not None:
+        pulse_prog_tables = [
+            "stock.source_sector_cross_period_pulse_facts",
+            "stock.source_sector_pulse_adjacent_transitions",
+            "stock.source_sector_pulse_followup_facts",
+            "stock.source_sector_pulse_cohort_group_facts",
+            "stock.source_sector_pulse_cohort_reason_facts",
+        ]
         cursor.execute(
             """UPDATE stock.data_job_progress AS p
                SET status='NOT_COMPUTED',completed_units=0,expected_rows=NULL,
@@ -3498,38 +3443,42 @@ def invalidate_sector_derived_for_tdx_revision_in_cursor(
                    quality_status=NULL,error_code=%s,error_message=%s,
                    deleted_rows=0,
                    updated_at=clock_timestamp(),completed_at=NULL,verified_at=NULL
-               WHERE p.target_session=ANY(%s::date[])
-                 AND p.business_table='stock.source_t0_early_observation_facts'
+               WHERE p.job_id=%s
+                 AND p.target_session >= %s
+                 AND p.business_table=ANY(%s)
                  AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                 AND (%s::uuid IS NULL OR p.job_id<>%s)
                RETURNING p.job_id, p.business_table""",
             (
                 error_code,
                 error_message,
-                sorted(t0_obs_sessions),
                 current_job_id,
-                current_job_id,
+                target_session,
+                pulse_prog_tables,
             ),
         )
         invalidated_progress.extend(cursor.fetchall())
 
-    if invalidated_progress:
-        for inv_jid in {row[0] for row in invalidated_progress}:
+        if t0_obs_sessions:
             cursor.execute(
-                """UPDATE stock.data_jobs j
-                   SET status='INCOMPLETE',
-                       completed_units=(
-                           SELECT count(*) FROM stock.data_job_progress p
-                           WHERE p.job_id=j.job_id
-                             AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE','CLEARED',
-                                              'SKIPPED_BY_USER','SKIPPED_NOT_IMPLEMENTED')
-                       ),
-                       last_error_code=%s,
-                       last_error_message=%s,
-                       updated_at=clock_timestamp(), completed_at=clock_timestamp()
-                   WHERE j.job_id=%s AND j.status IN ('COMPLETED','NO_CHANGE')""",
-                (error_code, error_message, inv_jid),
+                """UPDATE stock.data_job_progress AS p
+                   SET status='NOT_COMPUTED',completed_units=0,expected_rows=NULL,
+                       verified_rows=NULL,inserted_rows=0,updated_rows=0,
+                       quality_status=NULL,error_code=%s,error_message=%s,
+                       deleted_rows=0,
+                       updated_at=clock_timestamp(),completed_at=NULL,verified_at=NULL
+                   WHERE p.job_id=%s
+                     AND p.target_session=ANY(%s::date[])
+                     AND p.business_table='stock.source_t0_early_observation_facts'
+                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                   RETURNING p.job_id, p.business_table""",
+                (
+                    error_code,
+                    error_message,
+                    current_job_id,
+                    sorted(t0_obs_sessions),
+                ),
             )
+            invalidated_progress.extend(cursor.fetchall())
 
     return {
         "deleted_counts": deleted_counts,
@@ -6041,6 +5990,7 @@ def clear_derived_module(
                 r03_plan=r03_plan,
                 cutoff=cutoff,
                 current_job_id=current_job_id,
+                non_destructive=False,
             )
         )
         r03_cascade_tables = [k for k, v in r03_cascade_counts.items() if v > 0]

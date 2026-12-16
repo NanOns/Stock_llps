@@ -5048,25 +5048,23 @@ def _execute_shared_production_chain_impl(
                     error_message="上游输入已修订重算，R03后继需按依赖重算。",
                     preserve_frozen_t0_before=preserve_before_arg,
                     preserve_frozen_evidence_before=preserve_evidence_arg,
+                    non_destructive=True,
                 )
             )
-            for inv_jid in {r[0] for r in inv_rows}:
+            if inv_rows:
                 _cur.execute(
                     """
                     UPDATE stock.data_jobs j
-                    SET status='INCOMPLETE',
-                        completed_units=(
+                    SET completed_units=(
                             SELECT count(*) FROM stock.data_job_progress p
                             WHERE p.job_id=j.job_id
                               AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE','CLEARED',
                                                'SKIPPED_BY_USER','SKIPPED_NOT_IMPLEMENTED')
                         ),
-                        last_error_code='UPSTREAM_RECOMPUTED',
-                        last_error_message='上游输入已修订重算，R03板块后继需重算。',
-                        updated_at=clock_timestamp(), completed_at=clock_timestamp()
-                    WHERE job_id=%s AND status IN ('COMPLETED','NO_CHANGE')
+                        updated_at=clock_timestamp()
+                    WHERE job_id=%s
                     """,
-                    (inv_jid,),
+                    (job_id,),
                 )
 
     prepared_sector_snapshots = plan.get("_prepared_sector_snapshots")

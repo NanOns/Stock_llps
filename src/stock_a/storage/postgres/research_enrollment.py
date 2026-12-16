@@ -1412,6 +1412,30 @@ def read_enrollments_for_symbols(
     if not symbols:
         return {}
     with _transaction(config, write=False) as (_, cursor, _):
+        from stock_a.storage.postgres import completeness_ledger
+
+        if include_d0:
+            d0_state = completeness_ledger.get_module_session_read_state_in_cursor(
+                cursor,
+                module_code="D0",
+                target_session=target,
+                scope_key="DEFAULT",
+                legacy_readback=True,
+            )
+            if d0_state["blocked"]:
+                include_d0 = False
+        if rule_scope is not None:
+            rule_state = completeness_ledger.get_module_session_read_state_in_cursor(
+                cursor,
+                module_code="FOCUS_RESEARCH_CONTEXT",
+                target_session=target,
+                scope_key="DEFAULT",
+                legacy_readback=True,
+            )
+            if rule_state["blocked"]:
+                rule_scope = None
+        if not include_d0 and rule_scope is None:
+            return {}
         if include_d0:
             cursor.execute(
                 """SELECT d.source_symbol,e.id,e.enrollment_kind,e.reason_code,
@@ -1604,6 +1628,24 @@ def read_enrollment_followups(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres import completeness_ledger
+
+        d0_state = completeness_ledger.get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="D0",
+            target_session=target,
+            scope_key="DEFAULT",
+            legacy_readback=True,
+        )
+        ctx_state = completeness_ledger.get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="FOCUS_RESEARCH_CONTEXT",
+            target_session=target,
+            scope_key="DEFAULT",
+            legacy_readback=True,
+        )
+        if d0_state["blocked"] and ctx_state["blocked"]:
+            return {}
         cursor.execute(
             """SELECT e.id,
                       CASE WHEN e.d0_fact_id IS NOT NULL THEN d.target_session
