@@ -309,7 +309,7 @@ def _default_baostock_symbol_probe(
     timeout_seconds: float,
     config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """经统一 BaoStock 串行锁与日配额护栏轻量查询代表股双坐标（adjustflag=3/2）可用交易日集合。"""
+    """经统一 BaoStock 串行锁与日配额护栏轻量查询代表股未复权（adjustflag=3）可用交易日集合（S06 已退出 adjustflag=2 探测）。"""
     if not isinstance(config, Mapping) or "postgresql" not in config:
         return {
             "ok": False,
@@ -350,7 +350,7 @@ def _default_baostock_symbol_probe(
             logged_in = True
 
             coord_dates: dict[str, list[date]] = {}
-            for coord_key, flag in (("RAW_UNADJUSTED", "3"), ("FORWARD_ADJUSTED", "2")):
+            for coord_key, flag in (("RAW_UNADJUSTED", "3"),):
 
                 def _do_query(adj_flag: str = flag) -> Any:
                     with redirect_stdout(buf), redirect_stderr(buf):
@@ -390,16 +390,14 @@ def _default_baostock_symbol_probe(
                 coord_dates[coord_key] = sorted(set(dates_found))
 
             raw_dates = coord_dates.get("RAW_UNADJUSTED", [])
-            qfq_dates = coord_dates.get("FORWARD_ADJUSTED", [])
             return {
                 "ok": True,
                 "status": "RESPONSE_RECEIVED",
                 "complete": True,
                 "login_attempted": True,
                 "raw_dates": raw_dates,
-                "qfq_dates": qfq_dates,
                 "raw_latest_date": max(raw_dates) if raw_dates else None,
-                "qfq_latest_date": max(qfq_dates) if qfq_dates else None,
+                "qfq_probe_mode": "LOCAL_FROM_RAW_AND_FACTOR",
             }
         except BaoStockQuotaError:
             raise
@@ -430,7 +428,7 @@ def _default_baostock_symbol_probe(
     try:
         return _run_with_baostock_guard(
             config=config,
-            planned_calls=2,
+            planned_calls=1,
             api_name="query_history_k_data_plus_probe",
             injected_transport=False,
             enforce_quota=True,
@@ -585,6 +583,13 @@ def probe_baostock_latest_available_session(
         raw_valid = max(raw_set) if raw_set else None
         qfq_valid = max(qfq_set) if qfq_set else None
         joint_date = max(joint_set) if joint_set else None
+    elif "raw_dates" in raw_res:
+        # S06：正式路径已退出 adjustflag=2 行情下载，QFQ 由 RAW3 + 官方复权因子本地计算，
+        # 日期就绪探测仅以 RAW3 可用交易日为准，不因历史 QFQ2 迟到阻塞手动就绪探测。
+        raw_set = _parse_valid_dates(raw_res.get("raw_dates"), valid_sessions_set)
+        raw_valid = max(raw_set) if raw_set else None
+        qfq_valid = raw_valid
+        joint_date = raw_valid
     else:
         raw_d = raw_res.get("raw_latest_date")
         qfq_d = raw_res.get("qfq_latest_date")
@@ -601,17 +606,26 @@ def probe_baostock_latest_available_session(
         raw_valid = (
             raw_d if isinstance(raw_d, date) and raw_d in valid_sessions_set else None
         )
-        qfq_valid = (
-            qfq_d if isinstance(qfq_d, date) and qfq_d in valid_sessions_set else None
-        )
-        # 未提供双坐标日期集合时，仅当二者最新合法日期一致方可确认实际交集，严禁以 min() 假定另一坐标存在该日。
-        joint_date = (
-            raw_valid
-            if raw_valid is not None
-            and qfq_valid is not None
-            and raw_valid == qfq_valid
-            else None
-        )
+        if (
+            qfq_d is None
+            and raw_res.get("qfq_probe_mode") == "LOCAL_FROM_RAW_AND_FACTOR"
+        ):
+            qfq_valid = raw_valid
+            joint_date = raw_valid
+        else:
+            qfq_valid = (
+                qfq_d
+                if isinstance(qfq_d, date) and qfq_d in valid_sessions_set
+                else None
+            )
+            # 未提供双坐标日期集合时，仅当二者最新合法日期一致方可确认实际交集，严禁以 min() 假定另一坐标存在该日。
+            joint_date = (
+                raw_valid
+                if raw_valid is not None
+                and qfq_valid is not None
+                and raw_valid == qfq_valid
+                else None
+            )
 
     if joint_date is None:
         payload = {

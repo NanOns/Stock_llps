@@ -24,7 +24,6 @@ from stock_a.research.d0_price_facts import (
     qfq_series_economically_comparable,
 )
 from stock_a.research.exdiv_rebase_classifier import classify_batch_qfq_rebase
-from stock_a.sources.baostock.client import query_daily_range_rows
 from stock_a.storage.postgres import baostock_price_facts, source_raw
 
 
@@ -235,14 +234,21 @@ def backfill_ex_dividend_qfq_history(
     enforce_quota: bool = True,
     raw_changed_symbols: Sequence[str] | None = None,
     on_rebased_in_tx: Callable[[Any, dict[str, Any]], Any] | None = None,
+    sdk_loader: Callable[[], tuple[Any, str | None]] | None = None,
 ) -> dict[str, Any]:
-    """对除权除息或基准未对齐的股票调用 BaoStock adjustflag=2 规范换基写入 PG 并独立读回。"""
+    """对除权除息或基准未对齐的股票基于已存合法 RAW3 + 官方复权因子本地精确换基写入 PG 并独立读回（S06 零 adjustflag=2 下载）。"""
     from stock_a.application.baostock_daily_jobs import (
         BaoStockDailyJobError,
         BaoUnitContract,
-        _FIELD_MAP,
-        _MAX_RAW_SOURCE_ROWS_PER_SYMBOL,
-        _normalize_daily_response_rows,
+    )
+    from stock_a.application.baostock_local_qfq import (
+        persist_factor_resolution_in_cursor,
+        resolve_factor_series_for_symbols,
+    )
+    from stock_a.sources.baostock.adjust_factors import (
+        BaoAdjustFactorError,
+        LOCAL_QFQ_SOURCE_MODE,
+        compute_local_qfq_payload_from_stored_raw_row,
     )
 
     del prev_session
@@ -328,9 +334,18 @@ def backfill_ex_dividend_qfq_history(
                    raw_source_capture_id,
                    qfq_source_capture_id,
                    bar_status,
-                   raw_open, raw_high, raw_low, raw_close, raw_preclose,
-                   raw_close_quality, raw_preclose_quality, price_quality,
-                   raw_tradestatus_value, raw_tradestatus_quality,
+                   raw_open, raw_open_quality, raw_open_reason,
+                   raw_high, raw_high_quality, raw_high_reason,
+                   raw_low, raw_low_quality, raw_low_reason,
+                   raw_close, raw_close_quality, raw_close_reason,
+                   raw_preclose, raw_preclose_quality, raw_preclose_reason,
+                   price_quality, price_reason,
+                   raw_volume, volume_quality, volume_reason, volume_unit_status,
+                   raw_amount, amount_quality, amount_reason, amount_unit_status,
+                   raw_turn_value, raw_turn_quality, raw_turn_reason,
+                   raw_tradestatus_value, raw_tradestatus_quality, raw_tradestatus_reason,
+                   raw_is_st_value, raw_is_st_quality, raw_is_st_reason,
+                   raw_response_fields, returned_fields,
                    qfq_open, qfq_open_quality,
                    qfq_high, qfq_high_quality,
                    qfq_low, qfq_low_quality,
@@ -469,35 +484,30 @@ def backfill_ex_dividend_qfq_history(
     timeout_seconds = float(budget.get("query_timeout_seconds", 30.0))
     max_api_calls = int(budget.get("max_api_calls_per_batch", 100))
 
-    raw_codes = tuple(query_symbols)
     query_started_at = datetime.now(_tz.utc)
-    response = query_daily_range_rows(
-        raw_codes,
-        history_start.isoformat(),
-        target_session.isoformat(),
-        timeout_seconds=timeout_seconds,
-        max_rows_per_symbol=_MAX_RAW_SOURCE_ROWS_PER_SYMBOL,
-        adjustflag="2",
-        max_api_calls=max(max_api_calls, len(raw_codes)),
-        target_session_count=history_session_count,
-        transport=transport,
+    req_start_by_sym = {
+        sym: min(stored_rows_by_sym[sym].keys()) for sym in query_symbols
+    }
+    factor_res = resolve_factor_series_for_symbols(
+        symbols=query_symbols,
+        required_start_by_symbol=req_start_by_sym,
+        observation_session=target_session,
+        cutoff=cutoff,
+        official_sessions=valid_official_window or None,
         config=config,
         enforce_quota=enforce_quota,
         bypass_cache=True,
-        observation_context=target_session.isoformat(),
+        force_refresh_symbols=query_symbols,
+        query_timeout_seconds=timeout_seconds,
+        sdk_loader=sdk_loader,
+        skip_daily_market_scan=True,
     )
     query_completed_at = datetime.now(_tz.utc)
 
-    # 2. 校验顶层响应与逐股完整规范化（保留过滤前合法日期键集，绝不隐藏新 Bar）
-    if not isinstance(response, Mapping) or response.get("status") == "LOGOUT_FAILED":
-        top_err = (
-            "EX_DIVIDEND_QFQ_SESSION_LOGOUT_FAILED"
-            if isinstance(response, Mapping)
-            and response.get("status") == "LOGOUT_FAILED"
-            else "EX_DIVIDEND_QFQ_RESPONSE_INVALID"
-        )
+    # 2. 基于已存合法 RAW3 + 官方完整历史 foreAdjustFactor 本地 Decimal 精确换基（零 adjustflag=2 下载）
+    if bool(factor_res.get("risk_control_blocked")):
         for sym in query_symbols:
-            failed_symbols[sym] = top_err
+            failed_symbols[sym] = "BAOSTOCK_IP_BLACKLIST_10001011"
         return _empty_backfill_result(
             status="FAILED_NO_HISTORY_OVERWRITTEN",
             target_session=target_session,
@@ -506,10 +516,8 @@ def backfill_ex_dividend_qfq_history(
             history_start=history_start,
         )
 
-    required_fields = set(_FIELD_MAP.values()) | {"adjustflag"}
-    results_by_code = response.get("responses")
-    if not isinstance(results_by_code, Mapping):
-        results_by_code = {}
+    factor_series_by_sym = factor_res.get("series_by_symbol") or {}
+    factor_failed = factor_res.get("failed_symbols") or {}
     validated_rows_by_sym: dict[str, list[dict[str, Any]]] = {}
     validated_payload_by_sym: dict[str, dict[date, dict[str, Any]]] = {}
     response_all_dates_by_sym: dict[str, set[date]] = {}
@@ -517,83 +525,54 @@ def backfill_ex_dividend_qfq_history(
     validated_unit_versions: set[str] = set()
 
     for sym in query_symbols:
-        entry = results_by_code.get(sym)
-        if (
-            not isinstance(entry, Mapping)
-            or entry.get("status") != "RESPONSE_RECEIVED"
-            or entry.get("complete") is not True
-            or str(entry.get("query_error_code", "")) != "0"
-            or str(entry.get("adjustflag", "")) != "2"
-        ):
-            failed_symbols[sym] = "EX_DIVIDEND_QFQ_FETCH_INCOMPLETE_OR_FAILED"
+        if sym in factor_failed or sym not in factor_series_by_sym:
+            failed_symbols[sym] = (
+                f"EX_DIVIDEND_FACTOR_FETCH_FAILED:{factor_failed.get(sym, 'MISSING')}"
+            )
             continue
-        raw_fields = entry.get("response_fields")
-        if raw_fields is None:
-            raw_fields = entry.get("fields")
-        if (
-            not isinstance(raw_fields, (list, tuple))
-            or any(not isinstance(f, str) or not f.strip() for f in raw_fields)
-            or len(raw_fields) != len(set(raw_fields))
-            or not required_fields.issubset(set(raw_fields))
-        ):
-            failed_symbols[sym] = "EX_DIVIDEND_QFQ_RESPONSE_FIELDS_INCOMPLETE"
-            continue
-        returned_fields = [str(f) for f in raw_fields]
-        rows = entry.get("rows")
-        if not isinstance(rows, list):
-            failed_symbols[sym] = "EX_DIVIDEND_QFQ_ROWS_INVALID"
-            continue
-
+        series_obj = factor_series_by_sym[sym]
         sym_unit_obj = resolved_unit_by_sym[sym]
-        norm_sessions = (
-            valid_official_window
-            if valid_official_window
-            else tuple(sorted(stored_rows_by_sym[sym].keys()))
-        )
-        observations, norm_err = _normalize_daily_response_rows(
-            sym,
-            rows,
-            returned_fields,
-            sessions=norm_sessions,
-            cutoff=target_session,
-            units=sym_unit_obj,
-            adjustflag="2",
-        )
-        if norm_err is not None:
-            failed_symbols[sym] = f"EX_DIVIDEND_QFQ_CONTRACT_INVALID:{norm_err}"
-            continue
-
-        # E01：保存过滤前规范响应完整键集合，绝不静默吞掉 PG 原无日期
-        response_all_dates_by_sym[sym] = set(observations.keys())
         stored_map = stored_rows_by_sym[sym]
         payload_by_date: dict[date, dict[str, Any]] = {}
         payload_err: str | None = None
-        for sdate, obs in sorted(observations.items()):
-            if sdate not in stored_map:
+        returned_fields: list[str] = [
+            "date",
+            "code",
+            "open",
+            "high",
+            "low",
+            "close",
+            "preclose",
+            "volume",
+            "amount",
+            "adjustflag",
+            "turn",
+            "tradestatus",
+            "isST",
+        ]
+        for sdate, stored_rd in sorted(stored_map.items()):
+            if stored_rd.get("bar_status") != "TARGET_PRESENT":
+                # 缺 RAW 的日期绝不伪造 QFQ
                 continue
+            rf = stored_rd.get("raw_response_fields") or stored_rd.get(
+                "returned_fields"
+            )
+            if isinstance(rf, (list, tuple)) and rf:
+                returned_fields = [str(f) for f in rf]
             try:
-                qfq_p = baostock_price_facts._qfq_payload(
-                    {"qfq_observation": obs},
-                    request_complete=True,
-                    response_fields=tuple(returned_fields),
+                qfq_p, _used_factor = compute_local_qfq_payload_from_stored_raw_row(
+                    stored_rd, series_obj
                 )
-            except Exception as exc:  # noqa: BLE001
-                payload_err = f"EX_DIVIDEND_QFQ_PAYLOAD_INVALID:{getattr(exc, 'code', None) or type(exc).__name__}"
+            except BaoAdjustFactorError as exc:
+                payload_err = f"EX_DIVIDEND_LOCAL_QFQ_COMPUTE_INVALID:{exc.code}"
                 break
-            if (
-                qfq_p.get("qfq_bar_status") != "TARGET_PRESENT"
-                or str(qfq_p.get("qfq_response_source_code") or "").strip().lower()
-                != sym.lower()
-                or qfq_p.get("qfq_response_session_date") != sdate
-                or qfq_p.get("qfq_adjustflag") != 2
-            ):
-                payload_err = "EX_DIVIDEND_QFQ_RESPONSE_IDENTITY_INVALID"
-                break
-            qfq_p["session_date"] = sdate
             payload_by_date[sdate] = qfq_p
+
         if payload_err is not None:
             failed_symbols[sym] = payload_err
             continue
+
+        response_all_dates_by_sym[sym] = set(payload_by_date.keys())
 
         expected_ohlc_dates = expected_ohlc_dates_by_sym.get(sym, set())
         expected_close_dates = expected_close_dates_by_sym.get(sym, set())
@@ -1040,6 +1019,20 @@ def backfill_ex_dividend_qfq_history(
             (updated_rows, datetime.now(_tz.utc), new_qfq_capture_id),
         )
 
+        # S06：若 0131 官方因子表已应用，同事务原子持久化本次换基使用的官方因子序列
+        persist_factor_resolution_in_cursor(
+            cursor,
+            factor_resolution={
+                "refreshed_series_list": tuple(
+                    factor_series_by_sym[s]
+                    for s in validated_symbols
+                    if s in factor_series_by_sym
+                ),
+            },
+            source_capture_id=new_qfq_capture_id,
+            observation_session=target_session,
+        )
+
         # 同事务按真实换基证券与日期标记受影响本日及跨停牌后继有效 Bar 为 PENDING，防换基回写遗漏脏边
         if expected_keys_written:
             from stock_a.storage.postgres import completeness_ledger
@@ -1251,4 +1244,6 @@ def backfill_ex_dividend_qfq_history(
         "updated_rows": updated_rows,
         "updated_rows_by_session": updated_rows_by_session,
         "readback_verified": True,
+        "qfq_source_mode": LOCAL_QFQ_SOURCE_MODE,
+        "factor_api_calls": int(factor_res.get("api_calls") or 0),
     }

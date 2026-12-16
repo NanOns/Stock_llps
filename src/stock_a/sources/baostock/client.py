@@ -29,6 +29,8 @@ from stock_a.sources.baostock.daily_adapter import (
     _query_daily_range_rows_impl,
     _query_daily_rows_impl,
     _valuation_authorized,
+    query_adjust_factor,
+    query_adjust_factor_batch,
     query_daily_market_adjust_factor,
     query_daily_market_k_astock,
     query_daily_range_rows,

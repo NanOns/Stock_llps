@@ -4620,7 +4620,7 @@ def _prepare_reset_source_inputs(
         live_progress_callback(
             {
                 "stage_code": "BUSINESS_RESET",
-                "stage_label": "清理前核验：BaoStock 双坐标行情探针",
+                "stage_label": "清理前核验：BaoStock RAW3 行情探针",
                 "phase": "FETCHING",
             }
         )
@@ -4637,20 +4637,19 @@ def _prepare_reset_source_inputs(
             max_history_session_count=int(budget["max_history_session_count"]),
             max_retry_attempts=int(budget["max_retry_attempts"]),
             retry_backoff_seconds=float(budget["retry_backoff_seconds"]),
+            coordinates=("RAW_UNADJUSTED",),
             config=config,
         )
     except BaoStockDailyJobError as error:
         raise DataJobError(
             "RESET_BAOSTOCK_PRICE_PREFLIGHT_FAILED",
-            "清理前BaoStock双坐标行情验证异常；现有业务事实保持不变。",
+            "清理前BaoStock RAW3行情验证异常；现有业务事实保持不变。",
             status=503,
         ) from error
     valid_probe = any(
         record.raw_observation is not None
-        and record.qfq_observation is not None
         and all(
-            getattr(observation, field).quality == "OBSERVED"
-            for observation in (record.raw_observation, record.qfq_observation)
+            getattr(record.raw_observation, field).quality == "OBSERVED"
             for field in ("open", "high", "low", "close", "volume", "amount")
         )
         for record in probe.get("records", ())

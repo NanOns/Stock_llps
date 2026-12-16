@@ -642,8 +642,12 @@ def read_baostock_daily_cache(
     observation_context: str | None = None,
     response_valid: Callable[[Mapping[str, Any]], bool] | None = None,
     required_sessions: Sequence[date] | None = None,
+    allow_legacy_qfq_cache: bool = False,
 ) -> dict[str, Any] | None:
-    """读取并重验 BaoStock 单证券日线本地缓存；支持单文件覆盖切片与同坐标多段无缝拼接。"""
+    """读取并重验 BaoStock 单证券日线本地缓存；正式生产路径仅命中未复权(adjustflag=3)。"""
+    if str(adjustflag) == "2" and not allow_legacy_qfq_cache:
+        # S06：正式前复权由 RAW3 + 官方复权因子本地计算，旧 adjustflag=2 缓存退出生产命中（不删历史文件）。
+        return None
     root = resolve_active_cache_root(config, create_if_missing=False)
     if root is None:
         return None
@@ -857,8 +861,11 @@ def write_baostock_daily_cache(
     symbol_response: Mapping[str, Any],
     sdk_version: str | None,
     observation_context: str | None = None,
+    allow_legacy_qfq_cache: bool = False,
 ) -> Path | None:
-    """仅当单证券日线响应完整合法时，原子写入原始响应缓存文件。"""
+    """仅当单证券日线响应完整合法时，原子写入原始响应缓存文件（正式路径禁止写 adjustflag=2）。"""
+    if str(adjustflag) == "2" and not allow_legacy_qfq_cache:
+        return None
     if (
         symbol_response.get("complete") is not True
         or symbol_response.get("status") != "RESPONSE_RECEIVED"
@@ -949,10 +956,13 @@ def write_baostock_daily_cache(
 
 _BAOSTOCK_MARKET_DAY_K_SCHEMA = "BAOSTOCK_MARKET_DAY_K_RAW_CACHE/R1"
 _BAOSTOCK_MARKET_DAY_ADJ_SCHEMA = "BAOSTOCK_MARKET_DAY_ADJUST_FACTOR_RAW_CACHE/R1"
+_BAOSTOCK_SYMBOL_ADJ_SCHEMA = "BAOSTOCK_SYMBOL_ADJUST_FACTOR_RAW_CACHE/R1"
 _MARKET_DAY_K_REQUIRED_FIELDS = frozenset(
     ("date", "code", "open", "high", "low", "close", "preclose", "adjustflag")
 )
-_MARKET_DAY_ADJ_REQUIRED_FIELDS = frozenset(("code", "dividOperateDate"))
+_MARKET_DAY_ADJ_REQUIRED_FIELDS = frozenset(
+    ("code", "dividOperateDate", "foreAdjustFactor")
+)
 
 
 def _baostock_market_day_path(root: Path, *, kind: str, session_date: str) -> Path:
@@ -1074,8 +1084,11 @@ def _validate_baostock_market_day_adjust_factor_payload(
     *,
     session_date: str,
 ) -> dict[str, Any] | None:
-    """校验按日全市场复权因子原始缓存载荷的字段、行长、证券代码、除权日期与盘后就绪捕获时钟。"""
-    from stock_a.sources.baostock.identity import normalize_baostock_symbol
+    """校验按日全市场复权因子原始缓存载荷的字段、数值、重复冲突、除权日期与盘后就绪捕获时钟。"""
+    from stock_a.sources.baostock.adjust_factors import (
+        BaoAdjustFactorError,
+        normalize_daily_adjust_factor_rows,
+    )
 
     if (
         not isinstance(payload, Mapping)
@@ -1088,7 +1101,7 @@ def _validate_baostock_market_day_adjust_factor_payload(
     ):
         return None
     try:
-        _validate_iso_date(session_date)
+        day_obj = _validate_iso_date(session_date)
     except SourceCacheError:
         return None
     started_raw = payload.get("request_started_at")
@@ -1116,8 +1129,6 @@ def _validate_baostock_market_day_adjust_factor_payload(
     ):
         return None
     field_count = len(fields)
-    code_idx = fields.index("code")
-    div_date_idx = fields.index("dividOperateDate")
     validated_rows: list[list[str]] = []
     for item in raw_rows:
         if (
@@ -1126,17 +1137,15 @@ def _validate_baostock_market_day_adjust_factor_payload(
             or any(not isinstance(cell, str) for cell in item)
         ):
             return None
-        code_val = item[code_idx].strip()
-        if not code_val or normalize_baostock_symbol(code_val) is None:
-            return None
-        div_date_val = item[div_date_idx].strip()
-        if not div_date_val or div_date_val != session_date:
-            return None
-        try:
-            _validate_iso_date(div_date_val)
-        except SourceCacheError:
-            return None
         validated_rows.append(list(item))
+    try:
+        normalize_daily_adjust_factor_rows(
+            fields,
+            validated_rows,
+            session_date=day_obj,
+        )
+    except BaoAdjustFactorError:
+        return None
     return {
         "status": "RESPONSE_RECEIVED",
         "complete": True,
@@ -1284,6 +1293,226 @@ def write_baostock_market_day_adjust_factor_cache(
     if (
         _validate_baostock_market_day_adjust_factor_payload(
             payload, session_date=session_date
+        )
+        is None
+    ):
+        return None
+    _track_phase("CACHE_WRITE")
+    _atomic_write_json_gz(target, payload)
+    _track_inc("cache_writes", 1)
+    return target
+
+
+# ---------------------------------------------------------------------------
+# 1c. BaoStock 单股完整历史复权因子（query_adjust_factor）原始响应缓存
+# ---------------------------------------------------------------------------
+
+
+def _baostock_symbol_adjust_factor_path(
+    root: Path,
+    *,
+    symbol: str,
+    start_date: str,
+    end_date: str,
+    observation_context: str,
+) -> Path:
+    tok = _safe_symbol_token(symbol)
+    bucket = _symbol_bucket_name(tok)
+    return (
+        root
+        / "baostock"
+        / "adjust_factor"
+        / bucket
+        / f"{tok}_{start_date}_{end_date}_obs{observation_context}.json.gz"
+    )
+
+
+def _validate_baostock_symbol_adjust_factor_payload(
+    payload: Mapping[str, Any],
+    *,
+    symbol: str,
+    start_date: str,
+    end_date: str,
+    observation_context: str,
+) -> dict[str, Any] | None:
+    """校验单股完整历史复权因子原始缓存：严格验收观察基准、范围、代码、正 Decimal 与时钟。"""
+    from stock_a.sources.baostock.adjust_factors import (
+        BaoAdjustFactorError,
+        normalize_symbol_adjust_factor_rows,
+    )
+
+    if (
+        not isinstance(payload, Mapping)
+        or payload.get("cache_schema") != _BAOSTOCK_SYMBOL_ADJ_SCHEMA
+        or payload.get("source") != "BAOSTOCK"
+        or payload.get("api") != "query_adjust_factor"
+        or payload.get("symbol") != symbol
+        or payload.get("start_date") != start_date
+        or payload.get("end_date") != end_date
+        or payload.get("observation_context") != observation_context
+        or payload.get("complete") is not True
+        or payload.get("query_error_code") != "0"
+    ):
+        return None
+    try:
+        start_obj = _validate_iso_date(start_date)
+        end_obj = _validate_iso_date(end_date)
+        _validate_iso_date(observation_context)
+    except SourceCacheError:
+        return None
+    if start_obj > end_obj:
+        return None
+    started_raw = payload.get("request_started_at")
+    completed_raw = payload.get("request_completed_at")
+    if not _is_valid_tz_iso(started_raw) or not _is_valid_tz_iso(completed_raw):
+        return None
+    try:
+        started_dt = datetime.fromisoformat(str(started_raw))
+        completed_dt = datetime.fromisoformat(str(completed_raw))
+    except ValueError:
+        return None
+    if completed_dt < started_dt:
+        return None
+    fields = payload.get("response_fields")
+    raw_rows = payload.get("raw_row_values")
+    if (
+        not isinstance(fields, list)
+        or not fields
+        or any(not isinstance(f, str) or not f for f in fields)
+        or len(fields) != len(set(fields))
+        or not _MARKET_DAY_ADJ_REQUIRED_FIELDS.issubset(fields)
+        or not isinstance(raw_rows, list)
+    ):
+        return None
+    field_count = len(fields)
+    validated_rows: list[list[str]] = []
+    for item in raw_rows:
+        if (
+            not isinstance(item, list)
+            or len(item) != field_count
+            or any(not isinstance(cell, str) for cell in item)
+        ):
+            return None
+        validated_rows.append(list(item))
+    try:
+        normalize_symbol_adjust_factor_rows(
+            symbol,
+            fields,
+            validated_rows,
+            start_date=start_obj,
+            end_date=end_obj,
+        )
+    except BaoAdjustFactorError:
+        return None
+    return {
+        "status": "RESPONSE_RECEIVED",
+        "complete": True,
+        "symbol": symbol,
+        "source_code": symbol.lower(),
+        "start_date": start_date,
+        "end_date": end_date,
+        "observation_context": observation_context,
+        "query_error_code": "0",
+        "query_error_message": str(payload.get("query_error_message") or ""),
+        "response_fields": tuple(fields),
+        "raw_row_values": validated_rows,
+        "request_started_at": str(started_raw),
+        "request_completed_at": str(completed_raw),
+        "sdk_version": payload.get("sdk_version"),
+        "cache_hit": True,
+    }
+
+
+def read_baostock_adjust_factor_cache(
+    config: Mapping[str, Any] | None,
+    *,
+    symbol: str,
+    start_date: str,
+    end_date: str,
+    observation_context: str,
+) -> dict[str, Any] | None:
+    """读取并重验指定观察基准下的单股完整历史复权因子原始缓存；旧观察绝不冒充新基准。"""
+    root = resolve_active_cache_root(config, create_if_missing=False)
+    if root is None:
+        return None
+    _track_phase("CACHE_READ")
+    path = _baostock_symbol_adjust_factor_path(
+        root,
+        symbol=symbol,
+        start_date=start_date,
+        end_date=end_date,
+        observation_context=observation_context,
+    )
+    if not path.is_file():
+        _track_inc("cache_misses", 1)
+        return None
+    payload = _read_json_gz(path)
+    validated = _validate_baostock_symbol_adjust_factor_payload(
+        payload,
+        symbol=symbol,
+        start_date=start_date,
+        end_date=end_date,
+        observation_context=observation_context,
+    )
+    if validated is None:
+        _track_inc("cache_corrupt", 1)
+        return None
+    _track_inc("cache_hits", 1)
+    return validated
+
+
+def write_baostock_adjust_factor_cache(
+    config: Mapping[str, Any] | None,
+    *,
+    symbol: str,
+    start_date: str,
+    end_date: str,
+    observation_context: str,
+    response: Mapping[str, Any],
+    sdk_version: str | None = None,
+) -> Path | None:
+    """仅当单股完整历史复权因子响应完整合法时，原子写入原始响应缓存。"""
+    if (
+        response.get("complete") is not True
+        or response.get("status") != "RESPONSE_RECEIVED"
+        or response.get("query_error_code") != "0"
+    ):
+        return None
+    root = resolve_active_cache_root(config, create_if_missing=True)
+    if root is None:
+        return None
+    target = _baostock_symbol_adjust_factor_path(
+        root,
+        symbol=symbol,
+        start_date=start_date,
+        end_date=end_date,
+        observation_context=observation_context,
+    )
+    payload: dict[str, Any] = {
+        "cache_schema": _BAOSTOCK_SYMBOL_ADJ_SCHEMA,
+        "source": "BAOSTOCK",
+        "api": "query_adjust_factor",
+        "symbol": symbol,
+        "source_code": symbol.lower(),
+        "start_date": start_date,
+        "end_date": end_date,
+        "observation_context": observation_context,
+        "query_error_code": "0",
+        "query_error_message": str(response.get("query_error_message") or ""),
+        "complete": True,
+        "sdk_version": sdk_version or response.get("sdk_version"),
+        "request_started_at": response.get("request_started_at"),
+        "request_completed_at": response.get("request_completed_at"),
+        "response_fields": list(response.get("response_fields") or ()),
+        "raw_row_values": [list(r) for r in (response.get("raw_row_values") or ())],
+    }
+    if (
+        _validate_baostock_symbol_adjust_factor_payload(
+            payload,
+            symbol=symbol,
+            start_date=start_date,
+            end_date=end_date,
+            observation_context=observation_context,
         )
         is None
     ):

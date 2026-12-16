@@ -57,8 +57,15 @@ def query_daily_rows(
     transport: object | None = None,
     config: Mapping[str, Any] | None = None,
     enforce_quota: bool = False,
+    allow_non_production_qfq_verification: bool = False,
 ) -> dict[str, Any]:
     """查询一个显式来源代码和单个历史交易日；在线路径经全局串行锁与日配额护栏。"""
+    norm_flag = _validate_adjustflag(adjustflag)
+    if norm_flag == "2" and not allow_non_production_qfq_verification:
+        raise ContractError(
+            "QFQ_NETWORK_DOWNLOAD_RETIRED: 正式生产路径已退出 BaoStock adjustflag=2 前复权行情下载，"
+            "请使用 RAW3 + 官方复权因子本地计算。"
+        )
     return _run_with_baostock_guard(
         config=config,
         planned_calls=1,
@@ -68,7 +75,7 @@ def query_daily_rows(
         action=lambda request_sdk_call: _query_daily_rows_impl(
             symbol,
             target_session,
-            adjustflag=adjustflag,
+            adjustflag=norm_flag,
             timeout_seconds=timeout_seconds,
             max_rows=max_rows,
             transport=transport,
@@ -412,11 +419,17 @@ def query_daily_range_rows(
     cache_response_valid: Callable[[str, Mapping[str, Any]], bool] | None = None,
     required_sessions: Sequence[date] | None = None,
     max_login_batches: int | None = None,
+    allow_non_production_qfq_verification: bool = False,
 ) -> dict[str, Any]:
-    """按显式范围和坐标查询；缓存命中在登录与配额预扣前确定，支持分段缺口补拉与QFQ连续性核验。"""
+    """按显式范围和坐标查询；缓存命中在登录与配额预扣前确定，正式路径仅允许 RAW(adjustflag=3)。"""
     from stock_a.sources import local_cache
 
     norm_adjustflag = _validate_adjustflag(adjustflag)
+    if norm_adjustflag == "2" and not allow_non_production_qfq_verification:
+        raise ContractError(
+            "QFQ_NETWORK_DOWNLOAD_RETIRED: 正式生产路径已退出 BaoStock adjustflag=2 前复权行情下载，"
+            "请使用 RAW3 + 官方复权因子本地计算。"
+        )
     query_fields = daily_query_fields(
         _QUERY_FIELDS,
         norm_adjustflag,
@@ -1854,7 +1867,7 @@ def _query_daily_market_snapshot(
                     "adjustflag",
                 )
                 if api_name == "query_daily_history_k_AStock"
-                else ("code", "dividOperateDate")
+                else ("code", "dividOperateDate", "foreAdjustFactor")
             )
             sdk_page_size = _resolve_sdk_page_size(
                 rs, injected_transport=not use_real_sdk
@@ -1975,3 +1988,400 @@ def query_daily_market_adjust_factor(
         enforce_quota=enforce_quota,
         sdk_loader=sdk_loader,
     )
+
+
+def query_adjust_factor_batch(
+    symbols: Sequence[str],
+    *,
+    start_date: date,
+    end_date: date,
+    start_date_by_symbol: Mapping[str, date] | None = None,
+    timeout_seconds: float = 30.0,
+    config: Mapping[str, Any] | None = None,
+    enforce_quota: bool = True,
+    sdk_loader: Callable[[], tuple[Any, str | None]] | None = None,
+) -> dict[str, Any]:
+    """同会话批量调用 BaoStock query_adjust_factor(code, start_date, end_date) 获取单股完整历史因子。
+
+    - 复用全局串行锁、配额护栏、长连接会话池、SDK 分页完整迭代及 10001011 风控长停；
+    - 必须显式传入合法 start_date（严禁退回 SDK 默认近期年份起点），end_date 受授权 cutoff 约束；
+    - 绝不因空结果或失败跳过分页完整性与错误码检查。
+    """
+    from stock_a.sources.baostock.identity import normalize_baostock_symbol
+
+    if (
+        not isinstance(symbols, Sequence)
+        or isinstance(symbols, (str, bytes))
+        or not symbols
+    ):
+        raise ContractError("query_adjust_factor_batch 必须提供非空证券代码序列")
+    if (
+        type(start_date) is not date
+        or type(end_date) is not date
+        or start_date > end_date
+    ):
+        raise ContractError("query_adjust_factor_batch 必须提供合法递增起止日期")
+
+    norm_symbols: list[str] = []
+    seen: set[str] = set()
+    for raw_sym in symbols:
+        norm = normalize_baostock_symbol(raw_sym)
+        if norm is None:
+            raise ContractError(f"query_adjust_factor_batch 证券代码非法：{raw_sym!r}")
+        if norm not in seen:
+            seen.add(norm)
+            norm_symbols.append(norm)
+
+    effective_starts: dict[str, date] = {}
+    for sym in norm_symbols:
+        sym_start = (
+            start_date_by_symbol.get(sym, start_date)
+            if isinstance(start_date_by_symbol, Mapping)
+            else start_date
+        )
+        if type(sym_start) is not date or sym_start > end_date:
+            raise ContractError(
+                f"query_adjust_factor_batch 证券 {sym} 起始日 {sym_start!r} 非法或晚于结束日 {end_date}"
+            )
+        effective_starts[sym] = sym_start
+
+    end_iso = end_date.isoformat()
+
+    def _do(request_sdk_call: Any) -> dict[str, Any]:
+        from stock_a.application.trading_day_resolver import (
+            _is_baostock_risk_control_10001011,
+            record_baostock_risk_control_block,
+        )
+        from stock_a.sources.baostock import session_pool
+
+        batch_started_at = _timestamp()
+        sdk, sdk_version = sdk_loader() if sdk_loader is not None else _load_sdk(None)
+        if sdk is None:
+            return {
+                "status": "SOURCE_UNAVAILABLE",
+                "complete": False,
+                "risk_control_blocked": False,
+                "responses": {},
+                "api_calls": 0,
+                "login_batches": 0,
+                "sdk_version": sdk_version,
+                "request_started_at": batch_started_at,
+                "request_completed_at": _timestamp(),
+                "error_code": "SDK_MISSING",
+                "error_message": "BaoStock SDK 未安装或不可用",
+            }
+        use_real_sdk = session_pool.is_real_baostock_module(sdk)
+        login_batches = 0
+        calls = 0
+        responses: dict[str, dict[str, Any]] = {}
+        try:
+            if use_real_sdk:
+                login_code, login_msg, newly_logged_in, _ = (
+                    session_pool.ensure_persistent_login(
+                        sdk,
+                        sdk_version=sdk_version,
+                        timeout_seconds=float(timeout_seconds),
+                        invoke_login=lambda fn: _invoke_sdk_call(
+                            request_sdk_call, fn, quota_counted=False
+                        ),
+                    )
+                )
+                if newly_logged_in:
+                    login_batches += 1
+            else:
+                login_res = _invoke_sdk_call(
+                    request_sdk_call, sdk.login, quota_counted=False
+                )
+                login_code = _code(login_res)
+                login_msg = _error_message(login_res)
+                login_batches += 1
+
+            if login_code != "0":
+                risk_blocked = _is_baostock_risk_control_10001011(login_code, login_msg)
+                if risk_blocked:
+                    record_baostock_risk_control_block(error_message=login_msg)
+                return {
+                    "status": "LOGIN_FAILED",
+                    "complete": False,
+                    "risk_control_blocked": risk_blocked,
+                    "responses": {},
+                    "api_calls": calls,
+                    "login_batches": login_batches,
+                    "sdk_version": sdk_version,
+                    "request_started_at": batch_started_at,
+                    "request_completed_at": _timestamp(),
+                    "error_code": login_code,
+                    "error_message": login_msg,
+                }
+
+            api_fn = getattr(sdk, "query_adjust_factor", None)
+            if not callable(api_fn):
+                return {
+                    "status": "API_UNSUPPORTED",
+                    "complete": False,
+                    "risk_control_blocked": False,
+                    "responses": {},
+                    "api_calls": calls,
+                    "login_batches": login_batches,
+                    "sdk_version": sdk_version,
+                    "request_started_at": batch_started_at,
+                    "request_completed_at": _timestamp(),
+                    "error_code": "API_NOT_FOUND",
+                    "error_message": "BaoStock SDK 不支持 query_adjust_factor",
+                }
+
+            req_fields = ("code", "dividOperateDate", "foreAdjustFactor")
+            for sym in norm_symbols:
+                sym_started = _timestamp()
+                bs_code = sym.lower()
+                sym_start_iso = effective_starts[sym].isoformat()
+                calls += 1
+                rs = _invoke_sdk_call(
+                    request_sdk_call,
+                    lambda c=bs_code, s=sym_start_iso, e=end_iso: api_fn(
+                        code=c, start_date=s, end_date=e
+                    ),
+                    quota_counted=True,
+                )
+                code = _code(rs)
+                msg = _error_message(rs)
+                if (
+                    use_real_sdk
+                    and code != "0"
+                    and session_pool.is_transient_session_error(code, msg)
+                ):
+                    session_pool.invalidate_persistent_session()
+                    re_code, re_msg, re_new, _ = session_pool.ensure_persistent_login(
+                        sdk,
+                        sdk_version=sdk_version,
+                        timeout_seconds=float(timeout_seconds),
+                        invoke_login=lambda fn: _invoke_sdk_call(
+                            request_sdk_call, fn, quota_counted=False
+                        ),
+                    )
+                    if re_new:
+                        login_batches += 1
+                    if re_code == "0":
+                        calls += 1
+                        rs = _invoke_sdk_call(
+                            request_sdk_call,
+                            lambda c=bs_code, s=sym_start_iso, e=end_iso: api_fn(
+                                code=c, start_date=s, end_date=e
+                            ),
+                            quota_counted=True,
+                        )
+                        code = _code(rs)
+                        msg = _error_message(rs)
+                    else:
+                        code, msg = re_code, re_msg
+
+                if code != "0":
+                    risk_blocked = _is_baostock_risk_control_10001011(code, msg)
+                    if risk_blocked:
+                        record_baostock_risk_control_block(error_message=msg)
+                    responses[sym] = {
+                        "status": "QUERY_FAILED",
+                        "complete": False,
+                        "risk_control_blocked": risk_blocked,
+                        "symbol": sym,
+                        "source_code": bs_code,
+                        "start_date": sym_start_iso,
+                        "end_date": end_iso,
+                        "query_error_code": code,
+                        "query_error_message": msg,
+                        "response_fields": (),
+                        "raw_row_values": [],
+                        "request_started_at": sym_started,
+                        "request_completed_at": _timestamp(),
+                        "sdk_version": sdk_version,
+                        "cache_hit": False,
+                    }
+                    if risk_blocked:
+                        return {
+                            "status": "RISK_CONTROL_BLOCKED",
+                            "complete": False,
+                            "risk_control_blocked": True,
+                            "responses": responses,
+                            "api_calls": calls,
+                            "login_batches": login_batches,
+                            "sdk_version": sdk_version,
+                            "request_started_at": batch_started_at,
+                            "request_completed_at": _timestamp(),
+                            "error_code": code,
+                            "error_message": msg,
+                        }
+                    continue
+
+                sdk_page_size = _resolve_sdk_page_size(
+                    rs, injected_transport=not use_real_sdk
+                )
+                collected_fields, collected_rows, complete, err_reason = (
+                    _collect_sdk_rows(
+                        rs,
+                        max_rows=5000,
+                        required_fields=req_fields,
+                        sdk_page_size=sdk_page_size,
+                    )
+                )
+                fields = tuple(collected_fields)
+                post_code = _code(rs)
+                post_msg = _error_message(rs)
+                if not complete or post_code not in (None, "0"):
+                    eff_code = post_code if post_code not in (None, "0") else "0"
+                    eff_msg = (
+                        f"{err_reason or ''}{(' ' + post_msg) if post_msg else ''}".strip()
+                        or "SDK_ADJUST_FACTOR_INCOMPLETE"
+                    )
+                    risk_blocked = _is_baostock_risk_control_10001011(eff_code, eff_msg)
+                    if risk_blocked:
+                        record_baostock_risk_control_block(error_message=eff_msg)
+                    if use_real_sdk and (
+                        err_reason == "SDK_NEXT_PAGE_NOT_RECEIVED"
+                        or session_pool.is_transient_session_error(eff_code, eff_msg)
+                    ):
+                        session_pool.invalidate_persistent_session()
+                    responses[sym] = {
+                        "status": (
+                            "QUERY_FAILED"
+                            if post_code not in (None, "0")
+                            else "RESPONSE_INCOMPLETE"
+                        ),
+                        "complete": False,
+                        "risk_control_blocked": risk_blocked,
+                        "symbol": sym,
+                        "source_code": bs_code,
+                        "start_date": sym_start_iso,
+                        "end_date": end_iso,
+                        "query_error_code": eff_code,
+                        "query_error_message": eff_msg,
+                        "response_fields": fields,
+                        "raw_row_values": [],
+                        "request_started_at": sym_started,
+                        "request_completed_at": _timestamp(),
+                        "sdk_version": sdk_version,
+                        "cache_hit": False,
+                    }
+                    if risk_blocked:
+                        return {
+                            "status": "RISK_CONTROL_BLOCKED",
+                            "complete": False,
+                            "risk_control_blocked": True,
+                            "responses": responses,
+                            "api_calls": calls,
+                            "login_batches": login_batches,
+                            "sdk_version": sdk_version,
+                            "request_started_at": batch_started_at,
+                            "request_completed_at": _timestamp(),
+                            "error_code": eff_code,
+                            "error_message": eff_msg,
+                        }
+                    continue
+
+                raw_rows = [
+                    [str(row.get(f, "")) for f in fields] for row in collected_rows
+                ]
+                responses[sym] = {
+                    "status": "RESPONSE_RECEIVED",
+                    "complete": True,
+                    "risk_control_blocked": False,
+                    "symbol": sym,
+                    "source_code": bs_code,
+                    "start_date": sym_start_iso,
+                    "end_date": end_iso,
+                    "query_error_code": "0",
+                    "query_error_message": msg,
+                    "response_fields": fields,
+                    "raw_row_values": raw_rows,
+                    "request_started_at": sym_started,
+                    "request_completed_at": _timestamp(),
+                    "sdk_version": sdk_version,
+                    "cache_hit": False,
+                }
+
+            all_ok = len(responses) == len(norm_symbols) and all(
+                r.get("complete") is True and r.get("status") == "RESPONSE_RECEIVED"
+                for r in responses.values()
+            )
+            return {
+                "status": "RESPONSE_RECEIVED" if all_ok else "PARTIAL_FAILED",
+                "complete": all_ok,
+                "risk_control_blocked": False,
+                "responses": responses,
+                "api_calls": calls,
+                "login_batches": login_batches,
+                "sdk_version": sdk_version,
+                "request_started_at": batch_started_at,
+                "request_completed_at": _timestamp(),
+            }
+        except Exception:
+            if use_real_sdk:
+                session_pool.invalidate_persistent_session()
+            raise
+        finally:
+            if not use_real_sdk:
+                try:
+                    _invoke_sdk_call(request_sdk_call, sdk.logout, quota_counted=False)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    return _run_with_baostock_guard(
+        config=config,
+        planned_calls=max(1, len(norm_symbols)),
+        api_name="query_adjust_factor",
+        injected_transport=sdk_loader is not None,
+        enforce_quota=enforce_quota,
+        action=_do,
+    )
+
+
+def query_adjust_factor(
+    source_symbol: str,
+    *,
+    start_date: date,
+    end_date: date,
+    timeout_seconds: float = 30.0,
+    config: Mapping[str, Any] | None = None,
+    enforce_quota: bool = True,
+    sdk_loader: Callable[[], tuple[Any, str | None]] | None = None,
+) -> dict[str, Any]:
+    """调用 BaoStock query_adjust_factor(code, start_date, end_date) 获取单股完整历史复权因子。"""
+    from stock_a.sources.baostock.identity import normalize_baostock_symbol
+
+    norm_sym = normalize_baostock_symbol(source_symbol)
+    if norm_sym is None:
+        raise ContractError(f"query_adjust_factor 证券代码非法：{source_symbol!r}")
+    batch = query_adjust_factor_batch(
+        (norm_sym,),
+        start_date=start_date,
+        end_date=end_date,
+        timeout_seconds=timeout_seconds,
+        config=config,
+        enforce_quota=enforce_quota,
+        sdk_loader=sdk_loader,
+    )
+    entry = (batch.get("responses") or {}).get(norm_sym)
+    if isinstance(entry, dict):
+        return {
+            **entry,
+            "api_calls": int(batch.get("api_calls") or 0),
+            "login_batches": int(batch.get("login_batches") or 0),
+        }
+    return {
+        "status": batch.get("status", "QUERY_FAILED"),
+        "complete": False,
+        "risk_control_blocked": bool(batch.get("risk_control_blocked")),
+        "symbol": norm_sym,
+        "source_code": norm_sym.lower(),
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
+        "query_error_code": batch.get("error_code", "UNKNOWN"),
+        "query_error_message": batch.get("error_message", "单股复权因子查询失败"),
+        "response_fields": (),
+        "raw_row_values": [],
+        "request_started_at": batch.get("request_started_at"),
+        "request_completed_at": batch.get("request_completed_at"),
+        "sdk_version": batch.get("sdk_version"),
+        "api_calls": int(batch.get("api_calls") or 0),
+        "login_batches": int(batch.get("login_batches") or 0),
+        "cache_hit": False,
+    }

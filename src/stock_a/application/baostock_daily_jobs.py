@@ -134,15 +134,15 @@ def fetch_baostock_price_window(
     target_sessions = tuple(official_sessions)
     session_segments = _split_sessions_for_daily_range_query(target_sessions)
     source_symbols = tuple(normalized_symbols)
-    all_coordinate_specs = (
-        ("3", "RAW_UNADJUSTED"),
-        ("2", "FORWARD_ADJUSTED"),
-    )
+    all_coordinate_specs = (("3", "RAW_UNADJUSTED"),)
     selected_coordinates = (
-        tuple(coordinates)
-        if coordinates is not None
-        else tuple(coordinate for _, coordinate in all_coordinate_specs)
+        tuple(coordinates) if coordinates is not None else ("RAW_UNADJUSTED",)
     )
+    if "FORWARD_ADJUSTED" in selected_coordinates:
+        raise BaoStockDailyJobError(
+            "QFQ_NETWORK_DOWNLOAD_RETIRED",
+            "正式路径已退出 BaoStock adjustflag=2 前复权行情下载，请使用 RAW3 + 官方复权因子本地计算。",
+        )
     if (
         not selected_coordinates
         or len(set(selected_coordinates)) != len(selected_coordinates)
@@ -153,7 +153,7 @@ def fetch_baostock_price_window(
     ):
         raise BaoStockDailyJobError(
             "PRICE_COORDINATES_INVALID",
-            "价格坐标请求必须是未重复的RAW/QFQ坐标子集。",
+            "价格坐标下载请求仅允许 RAW_UNADJUSTED。",
         )
     coordinate_specs = tuple(
         item for item in all_coordinate_specs if item[1] in selected_coordinates

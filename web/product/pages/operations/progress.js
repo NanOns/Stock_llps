@@ -300,11 +300,13 @@ function resolveLiveSubDetail(live) {
     live.total_symbols > 0
   ) {
     const coordLabel =
-      live.coordinate === "RAW_UNADJUSTED"
-        ? "未复权"
-        : live.coordinate === "FORWARD_ADJUSTED"
-          ? "前复权"
-          : live.coordinate || "";
+      live.phase === "FETCHING_ADJUST_FACTORS"
+        ? "获取官方复权因子"
+        : live.coordinate === "RAW_UNADJUSTED"
+          ? "未复权"
+          : live.coordinate === "FORWARD_ADJUSTED"
+            ? "本地计算前复权"
+            : live.coordinate || "";
     const batchPart =
       typeof live.batch_index === "number" &&
       typeof live.total_batches === "number"

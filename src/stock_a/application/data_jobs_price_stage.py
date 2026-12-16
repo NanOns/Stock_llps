@@ -842,6 +842,7 @@ def _execute_baostock_source_stage(
         *,
         count_login_batches: bool = True,
         defer_invalidation_bucket: dict[str, set[Any]] | None = None,
+        factor_resolution: Mapping[str, Any] | None = None,
     ) -> None:
         nonlocal login_used
         eligible = {
@@ -1047,6 +1048,17 @@ def _execute_baostock_source_stage(
                         str(guard_err),
                         status=409,
                     ) from guard_err
+            if factor_resolution is not None and sessions:
+                from stock_a.application.baostock_local_qfq import (
+                    persist_factor_resolution_in_cursor,
+                )
+
+                persist_factor_resolution_in_cursor(
+                    cursor,
+                    factor_resolution=factor_resolution,
+                    source_capture_id=source_capture_id,
+                    observation_session=min(cutoff, sessions[-1]),
+                )
 
         pending_tx_inv: dict[str, Any] = {}
         persisted = baostock_price_facts.persist_baostock_price_batch(
@@ -1310,6 +1322,9 @@ def _execute_baostock_source_stage(
                     chunk_syms,
                     chunk_outcome,
                     count_login_batches=count_now,
+                    factor_resolution=(
+                        md_result.get("factor_resolution") if chunk_off == 0 else None
+                    ),
                 )
                 budget_accounted = True
             if not budget_accounted:
@@ -1363,7 +1378,8 @@ def _execute_baostock_source_stage(
                     status=503,
                 )
 
-    for coordinate in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED"):
+    # S06：逐股网络下载循环仅允许 RAW_UNADJUSTED 补缺；彻底退出 FORWARD_ADJUSTED 网络行情下载。
+    for coordinate in ("RAW_UNADJUSTED",):
         pending_symbols = _pending_symbols_for_coord(coordinate)
         for offset in range(0, len(pending_symbols), max_api):
             symbols = tuple(pending_symbols[offset : offset + max_api])
@@ -1502,6 +1518,122 @@ def _execute_baostock_source_stage(
                     }
                 )
             persist_outcome(symbols, outcome)
+
+    # S06：统一本地官方因子前复权生成（覆盖逐股补齐 RAW、仅补 QFQ、断档补缺与历史重算，零 adjustflag=2 下载）
+    pending_qfq_remaining = _pending_symbols_for_coord("FORWARD_ADJUSTED")
+    if pending_qfq_remaining and sessions:
+        from stock_a.application.baostock_local_qfq import (
+            build_local_qfq_records_for_symbols,
+            load_stored_raw_observations_for_local_qfq,
+            resolve_factor_series_for_symbols,
+        )
+        from stock_a.application.trading_day_resolver import (
+            record_baostock_risk_control_block,
+        )
+
+        raw_obs_from_pg = load_stored_raw_observations_for_local_qfq(
+            config,
+            symbols=pending_qfq_remaining,
+            sessions=sessions,
+            default_unit_contract_version=documented_units.version,
+        )
+        req_start_map = {
+            sym: min(eligible_sessions_by_symbol[sym])
+            for sym in pending_qfq_remaining
+            if eligible_sessions_by_symbol.get(sym)
+        }
+        qfq_factor_res = resolve_factor_series_for_symbols(
+            symbols=pending_qfq_remaining,
+            required_start_by_symbol=req_start_map,
+            observation_session=min(cutoff, sessions[-1]),
+            cutoff=cutoff,
+            official_sessions=official_sessions,
+            config=config,
+            enforce_quota=True,
+            bypass_cache=explicit_recompute,
+            query_timeout_seconds=float(query_timeout),
+            sdk_loader=plan.get("_baostock_sdk_loader"),
+        )
+        if bool(qfq_factor_res.get("risk_control_blocked")):
+            record_baostock_risk_control_block(
+                error_message="BaoStock 官方复权因子查询命中风控黑名单（10001011），已立即长停保护。"
+            )
+            raise DataJobError(
+                "BAOSTOCK_IP_BLACKLIST_10001011",
+                "BaoStock 官方复权因子查询命中风控黑名单（10001011），已立即长停保护。",
+                status=503,
+            )
+        qfq_offsets_rem = {
+            sym: int(
+                persisted_attempts["FORWARD_ADJUSTED"]
+                .get(sym, {})
+                .get("attempt_count", 0)
+                or 0
+            )
+            for sym in pending_qfq_remaining
+        }
+        local_qfq_rem = build_local_qfq_records_for_symbols(
+            symbols=pending_qfq_remaining,
+            eligible_sessions_by_symbol=eligible_sessions_by_symbol,
+            raw_observations_by_symbol=raw_obs_from_pg,
+            factor_series_by_symbol=qfq_factor_res.get("series_by_symbol") or {},
+            factor_failed_symbols=qfq_factor_res.get("failed_symbols") or {},
+            request_attempt_offsets=qfq_offsets_rem,
+        )
+        rem_chunk_size = 500
+        rem_budget_counted = False
+        for chunk_off in range(0, len(pending_qfq_remaining), rem_chunk_size):
+            chunk_syms = tuple(
+                pending_qfq_remaining[chunk_off : chunk_off + rem_chunk_size]
+            )
+            chunk_recs = tuple(
+                rec
+                for s in chunk_syms
+                for rec in local_qfq_rem["qfq_records_by_symbol"].get(s, ())
+            )
+            chunk_att = {
+                s: local_qfq_rem["qfq_attempts"][s]
+                for s in chunk_syms
+                if s in local_qfq_rem["qfq_attempts"]
+            }
+            count_now = not rem_budget_counted
+            chunk_outcome = {
+                "status": (
+                    "COMPLETED" if not local_qfq_rem["failed_symbols"] else "INCOMPLETE"
+                ),
+                "completion_status": (
+                    "COMPLETED" if not local_qfq_rem["failed_symbols"] else "INCOMPLETE"
+                ),
+                "api_calls": int(qfq_factor_res.get("api_calls") or 0)
+                if count_now
+                else 0,
+                "login_batches": int(qfq_factor_res.get("login_batches") or 0)
+                if count_now
+                else 0,
+                "records": chunk_recs,
+                "request_attempts": {"FORWARD_ADJUSTED": chunk_att},
+            }
+            if callable(plan.get("_live_progress_callback")):
+                plan["_live_progress_callback"](
+                    {
+                        "stage_code": "SOURCE_BAOSTOCK_PRICES",
+                        "stage_label": _STAGE_LABELS["SOURCE_BAOSTOCK_PRICES"],
+                        "phase": "PERSISTING",
+                        "coordinate": "FORWARD_ADJUSTED",
+                        "processed_symbols": min(
+                            len(pending_qfq_remaining), chunk_off + len(chunk_syms)
+                        ),
+                        "total_symbols": len(pending_qfq_remaining),
+                        "universe_symbols": len(universe),
+                    }
+                )
+            persist_outcome(
+                chunk_syms,
+                chunk_outcome,
+                count_login_batches=count_now,
+                factor_resolution=qfq_factor_res if count_now else None,
+            )
+            rem_budget_counted = True
 
     expected_by_session = {
         session: sum(

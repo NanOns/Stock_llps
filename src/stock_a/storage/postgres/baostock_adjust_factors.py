@@ -1,0 +1,518 @@
+"""BaoStock 官方复权因子 PG 持久化、覆盖读取与存量平滑承接规划（S06）。
+
+严格遵循 A10/A11/A15：
+- 单一有效当前基准（无历史多版本并存），使用短唯一键原子替换；
+- 在 0131 迁移尚未应用于正式 PG 时，只读接口优雅返回空/未迁移状态，绝不破坏既有 206 日合法 QFQ 读取。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any
+
+from stock_a.sources.baostock.adjust_factors import (
+    BaoAdjustFactorError,
+    BaoAdjustFactorRow,
+    BaoAdjustFactorSeries,
+)
+from stock_a.storage.postgres import source_raw
+
+_FACTOR_TABLES = (
+    "source_baostock_adjust_factors",
+    "source_baostock_adjust_factor_coverage",
+    "source_baostock_daily_factor_days",
+)
+
+
+def adjust_factor_tables_available(cursor: Any) -> bool:
+    """检查 0131 官方复权因子三张表是否已在当前 PG 存在。"""
+    cursor.execute(
+        """
+        SELECT count(*)
+        FROM information_schema.tables
+        WHERE table_schema = 'stock'
+          AND table_name = ANY(%s::text[])
+        """,
+        (list(_FACTOR_TABLES),),
+    )
+    row = cursor.fetchone()
+    return bool(row and int(row[0] or 0) == len(_FACTOR_TABLES))
+
+
+def read_symbol_adjust_factor_series_in_cursor(
+    cursor: Any,
+    *,
+    symbols: Sequence[str],
+) -> dict[str, BaoAdjustFactorSeries]:
+    """批量读取指定证券当前已持久化的官方复权因子完整序列与覆盖状态。"""
+    norm_syms = sorted(
+        {str(s).strip().upper() for s in symbols if isinstance(s, str) and s.strip()}
+    )
+    if not norm_syms or not adjust_factor_tables_available(cursor):
+        return {}
+
+    cursor.execute(
+        """
+        SELECT source_symbol,
+               source_code,
+               query_start_date,
+               observed_through_session,
+               coverage_status,
+               event_count,
+               latest_divid_operate_date,
+               observed_started_at,
+               observed_completed_at
+        FROM stock.source_baostock_adjust_factor_coverage
+        WHERE source_symbol = ANY(%s::text[])
+        """,
+        (norm_syms,),
+    )
+    cov_rows = cursor.fetchall()
+    if not cov_rows:
+        return {}
+
+    cov_by_sym: dict[str, dict[str, Any]] = {}
+    event_syms: list[str] = []
+    for row in cov_rows:
+        sym = str(row[0]).upper()
+        cov_by_sym[sym] = {
+            "source_symbol": sym,
+            "source_code": str(row[1]).lower(),
+            "query_start_date": row[2],
+            "observed_through_session": row[3],
+            "coverage_status": str(row[4]),
+            "event_count": int(row[5] or 0),
+            "latest_divid_operate_date": row[6],
+            "observed_started_at": row[7],
+            "observed_completed_at": row[8],
+        }
+        if str(row[4]) == "COMPLETE_EVENTS":
+            event_syms.append(sym)
+
+    factors_by_sym: dict[str, list[BaoAdjustFactorRow]] = {
+        sym: [] for sym in event_syms
+    }
+    if event_syms:
+        cursor.execute(
+            """
+            SELECT source_symbol,
+                   source_code,
+                   divid_operate_date,
+                   fore_adjust_factor,
+                   back_adjust_factor,
+                   adjust_factor
+            FROM stock.source_baostock_adjust_factors
+            WHERE source_symbol = ANY(%s::text[])
+            ORDER BY source_symbol, divid_operate_date ASC
+            """,
+            (event_syms,),
+        )
+        for row in cursor.fetchall():
+            sym = str(row[0]).upper()
+            factors_by_sym.setdefault(sym, []).append(
+                BaoAdjustFactorRow(
+                    source_symbol=sym,
+                    source_code=str(row[1]).lower(),
+                    divid_operate_date=row[2],
+                    fore_adjust_factor=Decimal(str(row[3])),
+                    back_adjust_factor=(
+                        Decimal(str(row[4])) if row[4] is not None else None
+                    ),
+                    adjust_factor=(
+                        Decimal(str(row[5])) if row[5] is not None else None
+                    ),
+                )
+            )
+
+    result: dict[str, BaoAdjustFactorSeries] = {}
+    for sym, cov in cov_by_sym.items():
+        rows_tuple = tuple(factors_by_sym.get(sym, ()))
+        # 严格一致性校验：覆盖表记录的 event_count 必须与事件表实际行数一致，否则不视为完整覆盖
+        if (
+            cov["coverage_status"] == "COMPLETE_EVENTS"
+            and len(rows_tuple) != cov["event_count"]
+        ):
+            continue
+        if cov["coverage_status"] == "COMPLETE_NO_EVENTS" and rows_tuple:
+            continue
+        result[sym] = BaoAdjustFactorSeries(
+            source_symbol=sym,
+            source_code=cov["source_code"],
+            query_start_date=cov["query_start_date"],
+            observed_through_session=cov["observed_through_session"],
+            coverage_status=cov["coverage_status"],
+            rows=rows_tuple,
+            observed_started_at=cov["observed_started_at"],
+            observed_completed_at=cov["observed_completed_at"],
+        )
+    return result
+
+
+def read_symbol_adjust_factor_series(
+    config: Mapping[str, Any],
+    *,
+    symbols: Sequence[str],
+) -> dict[str, BaoAdjustFactorSeries]:
+    """独立只读事务读取指定证券的官方复权因子完整序列与覆盖状态。"""
+    if not symbols:
+        return {}
+    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        return read_symbol_adjust_factor_series_in_cursor(cursor, symbols=symbols)
+
+
+def read_daily_factor_days_in_cursor(
+    cursor: Any,
+    *,
+    sessions: Sequence[date],
+) -> dict[date, dict[str, Any]]:
+    """读取已通过核验的按日全市场复权因子清单日期记录。"""
+    days = sorted({d for d in sessions if type(d) is date})
+    if not days or not adjust_factor_tables_available(cursor):
+        return {}
+    cursor.execute(
+        """
+        SELECT session_date,
+               status,
+               a_share_event_count,
+               total_row_count,
+               source_capture_id,
+               observed_started_at,
+               observed_completed_at
+        FROM stock.source_baostock_daily_factor_days
+        WHERE session_date = ANY(%s::date[])
+          AND status = 'COMPLETE'
+        """,
+        (days,),
+    )
+    out: dict[date, dict[str, Any]] = {}
+    for row in cursor.fetchall():
+        out[row[0]] = {
+            "session_date": row[0],
+            "status": str(row[1]),
+            "a_share_event_count": int(row[2] or 0),
+            "total_row_count": int(row[3] or 0),
+            "source_capture_id": int(row[4]),
+            "observed_started_at": row[5],
+            "observed_completed_at": row[6],
+        }
+    return out
+
+
+def read_daily_factor_days(
+    config: Mapping[str, Any],
+    *,
+    sessions: Sequence[date],
+) -> dict[date, dict[str, Any]]:
+    """独立只读事务读取已核验按日复权因子日期记录。"""
+    if not sessions:
+        return {}
+    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        return read_daily_factor_days_in_cursor(cursor, sessions=sessions)
+
+
+def persist_symbol_adjust_factor_series_in_cursor(
+    cursor: Any,
+    *,
+    series_list: Sequence[BaoAdjustFactorSeries],
+    source_capture_id: int,
+) -> dict[str, int]:
+    """在当前写事务内原子替换每只证券的官方复权因子事件与覆盖状态（单一有效基准）。"""
+    if not series_list:
+        return {"symbols_written": 0, "factor_rows_written": 0}
+    if not adjust_factor_tables_available(cursor):
+        raise BaoAdjustFactorError(
+            "ADJUST_FACTOR_MIGRATION_REQUIRED",
+            "PG 缺少 0131 官方复权因子表，请先经授权应用 migrations/0131_baostock_adjust_factors.sql。",
+        )
+
+    symbols_written = 0
+    factor_rows_written = 0
+    for series in series_list:
+        started_at = series.observed_started_at or series.observed_completed_at
+        completed_at = series.observed_completed_at
+        if started_at is None or completed_at is None or completed_at < started_at:
+            raise BaoAdjustFactorError(
+                "FACTOR_OBSERVED_CLOCK_INVALID",
+                f"{series.source_symbol} 官方复权因子缺少合法捕获起止时钟",
+            )
+        new_dates = [r.divid_operate_date for r in series.rows]
+        if new_dates:
+            cursor.execute(
+                """
+                DELETE FROM stock.source_baostock_adjust_factors
+                WHERE source_symbol = %s
+                  AND NOT (divid_operate_date = ANY(%s::date[]))
+                """,
+                (series.source_symbol, new_dates),
+            )
+            for row in series.rows:
+                cursor.execute(
+                    """
+                    INSERT INTO stock.source_baostock_adjust_factors
+                      (source_symbol, source_code, divid_operate_date,
+                       fore_adjust_factor, back_adjust_factor, adjust_factor,
+                       source_capture_id, observed_through_session,
+                       observed_completed_at, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                    ON CONFLICT (source_symbol, divid_operate_date)
+                    DO UPDATE SET
+                        source_code = EXCLUDED.source_code,
+                        fore_adjust_factor = EXCLUDED.fore_adjust_factor,
+                        back_adjust_factor = EXCLUDED.back_adjust_factor,
+                        adjust_factor = EXCLUDED.adjust_factor,
+                        source_capture_id = EXCLUDED.source_capture_id,
+                        observed_through_session = EXCLUDED.observed_through_session,
+                        observed_completed_at = EXCLUDED.observed_completed_at,
+                        updated_at = now()
+                    """,
+                    (
+                        series.source_symbol,
+                        series.source_code,
+                        row.divid_operate_date,
+                        row.fore_adjust_factor,
+                        row.back_adjust_factor,
+                        row.adjust_factor,
+                        source_capture_id,
+                        series.observed_through_session,
+                        completed_at,
+                    ),
+                )
+                factor_rows_written += 1
+        else:
+            cursor.execute(
+                """
+                DELETE FROM stock.source_baostock_adjust_factors
+                WHERE source_symbol = %s
+                """,
+                (series.source_symbol,),
+            )
+
+        latest_op = series.rows[-1].divid_operate_date if series.rows else None
+        cursor.execute(
+            """
+            INSERT INTO stock.source_baostock_adjust_factor_coverage
+              (source_symbol, source_code, query_start_date,
+               observed_through_session, coverage_status, event_count,
+               latest_divid_operate_date, source_capture_id,
+               observed_started_at, observed_completed_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+            ON CONFLICT (source_symbol)
+            DO UPDATE SET
+                source_code = EXCLUDED.source_code,
+                query_start_date = LEAST(
+                    stock.source_baostock_adjust_factor_coverage.query_start_date,
+                    EXCLUDED.query_start_date
+                ),
+                observed_through_session = EXCLUDED.observed_through_session,
+                coverage_status = EXCLUDED.coverage_status,
+                event_count = EXCLUDED.event_count,
+                latest_divid_operate_date = EXCLUDED.latest_divid_operate_date,
+                source_capture_id = EXCLUDED.source_capture_id,
+                observed_started_at = EXCLUDED.observed_started_at,
+                observed_completed_at = EXCLUDED.observed_completed_at,
+                updated_at = now()
+            """,
+            (
+                series.source_symbol,
+                series.source_code,
+                series.query_start_date,
+                series.observed_through_session,
+                series.coverage_status,
+                len(series.rows),
+                latest_op,
+                source_capture_id,
+                started_at,
+                completed_at,
+            ),
+        )
+        symbols_written += 1
+
+    return {
+        "symbols_written": symbols_written,
+        "factor_rows_written": factor_rows_written,
+    }
+
+
+def advance_no_event_factor_coverage_in_cursor(
+    cursor: Any,
+    *,
+    symbols: Sequence[str],
+    through_session: date,
+    source_capture_id: int,
+    observed_started_at: datetime,
+    observed_completed_at: datetime,
+) -> int:
+    """对按日清单确证无新除权的已覆盖股票，推进 observed_through_session，避免重拉单股因子。"""
+    norm_syms = sorted(
+        {str(s).strip().upper() for s in symbols if isinstance(s, str) and s.strip()}
+    )
+    if not norm_syms or not adjust_factor_tables_available(cursor):
+        return 0
+    cursor.execute(
+        """
+        UPDATE stock.source_baostock_adjust_factor_coverage
+        SET observed_through_session = GREATEST(observed_through_session, %s),
+            source_capture_id = %s,
+            observed_started_at = %s,
+            observed_completed_at = %s,
+            updated_at = now()
+        WHERE source_symbol = ANY(%s::text[])
+          AND observed_through_session < %s
+        """,
+        (
+            through_session,
+            source_capture_id,
+            observed_started_at,
+            observed_completed_at,
+            norm_syms,
+            through_session,
+        ),
+    )
+    updated = int(cursor.rowcount or 0)
+    if updated > 0:
+        cursor.execute(
+            """
+            UPDATE stock.source_baostock_adjust_factors
+            SET observed_through_session = GREATEST(observed_through_session, %s),
+                observed_completed_at = %s,
+                updated_at = now()
+            WHERE source_symbol = ANY(%s::text[])
+              AND observed_through_session < %s
+            """,
+            (through_session, observed_completed_at, norm_syms, through_session),
+        )
+    return updated
+
+
+def persist_daily_factor_days_in_cursor(
+    cursor: Any,
+    *,
+    day_summaries: Sequence[Mapping[str, Any]],
+    source_capture_id: int,
+) -> int:
+    """写入已核验通过的按日全市场复权因子清单日期覆盖记录。"""
+    if not day_summaries:
+        return 0
+    if not adjust_factor_tables_available(cursor):
+        raise BaoAdjustFactorError(
+            "ADJUST_FACTOR_MIGRATION_REQUIRED",
+            "PG 缺少 0131 官方复权因子表，请先经授权应用 migrations/0131_baostock_adjust_factors.sql。",
+        )
+    written = 0
+    for item in day_summaries:
+        cursor.execute(
+            """
+            INSERT INTO stock.source_baostock_daily_factor_days
+              (session_date, status, a_share_event_count, total_row_count,
+               source_capture_id, observed_started_at, observed_completed_at,
+               updated_at)
+            VALUES (%s, 'COMPLETE', %s, %s, %s, %s, %s, now())
+            ON CONFLICT (session_date)
+            DO UPDATE SET
+                status = 'COMPLETE',
+                a_share_event_count = EXCLUDED.a_share_event_count,
+                total_row_count = EXCLUDED.total_row_count,
+                source_capture_id = EXCLUDED.source_capture_id,
+                observed_started_at = EXCLUDED.observed_started_at,
+                observed_completed_at = EXCLUDED.observed_completed_at,
+                updated_at = now()
+            """,
+            (
+                item["session_date"],
+                int(item["a_share_event_count"]),
+                int(item["total_row_count"]),
+                source_capture_id,
+                item["observed_started_at"],
+                item["observed_completed_at"],
+            ),
+        )
+        written += 1
+    return written
+
+
+def plan_legacy_qfq_factor_adoption(
+    config: Mapping[str, Any],
+    *,
+    target_session: date | None = None,
+) -> dict[str, Any]:
+    """只读核查存量合法 RAW/QFQ 的官方因子承接范围与预计请求成本（不改动任何数据）。
+
+    原则：
+    - 存量已有合法 QFQ 历史不因新增因子表尚未初始化而失效；
+    - 仅统计当前活跃/存量证券中缺少 0131 因子覆盖的清单，用于授权后的首次有界单股因子补齐与同基准对账。
+    """
+    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        tables_ready = adjust_factor_tables_available(cursor)
+        cursor.execute(
+            """
+            SELECT min(session_date),
+                   max(session_date),
+                   count(DISTINCT session_date),
+                   count(DISTINCT source_symbol),
+                   count(*),
+                   count(*) FILTER (WHERE qfq_close IS NOT NULL)
+            FROM stock.source_raw_daily
+            """
+        )
+        min_d, max_d, day_cnt, all_sym_cnt, total_rows, qfq_rows = cursor.fetchone()
+        eff_target = target_session or max_d
+        active_syms: list[str] = []
+        if eff_target is not None:
+            cursor.execute(
+                """
+                SELECT DISTINCT source_symbol
+                FROM stock.source_raw_daily
+                WHERE session_date = %s
+                ORDER BY source_symbol
+                """,
+                (eff_target,),
+            )
+            active_syms = [str(r[0]).upper() for r in cursor.fetchall()]
+
+        covered_syms: set[str] = set()
+        if tables_ready and active_syms:
+            cursor.execute(
+                """
+                SELECT source_symbol
+                FROM stock.source_baostock_adjust_factor_coverage
+                WHERE source_symbol = ANY(%s::text[])
+                """,
+                (active_syms,),
+            )
+            covered_syms = {str(r[0]).upper() for r in cursor.fetchall()}
+
+        missing_active = [s for s in active_syms if s not in covered_syms]
+        est_single_calls = len(missing_active)
+        # 实测单股 query_adjust_factor 约 100 ms/次（同会话长连接），含保守冗余按 0.10–0.15 s 估算
+        est_seconds_low = round(est_single_calls * 0.10, 1)
+        est_seconds_high = round(est_single_calls * 0.15, 1)
+        return {
+            "migration_0131_applied": tables_ready,
+            "stored_history_start": min_d.isoformat() if min_d else None,
+            "stored_history_end": max_d.isoformat() if max_d else None,
+            "stored_session_count": int(day_cnt or 0),
+            "stored_distinct_symbols": int(all_sym_cnt or 0),
+            "stored_total_rows": int(total_rows or 0),
+            "stored_qfq_rows": int(qfq_rows or 0),
+            "reference_session": eff_target.isoformat() if eff_target else None,
+            "active_symbols_on_reference_session": len(active_syms),
+            "already_covered_symbols": len(covered_syms),
+            "missing_factor_coverage_symbols": len(missing_active),
+            "estimated_initial_factor_api_calls": est_single_calls,
+            "estimated_initial_seconds_range": [est_seconds_low, est_seconds_high],
+            "legacy_qfq_preserved_without_reset": True,
+        }
