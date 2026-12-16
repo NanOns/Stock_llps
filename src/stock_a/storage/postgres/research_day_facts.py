@@ -979,8 +979,9 @@ def persist_source_research_day(
     *,
     include_d0: bool = True,
     include_d1: bool = True,
+    on_d0_changed_in_tx: Any = None,
 ) -> dict[str, Any]:
-    """按明确D0/D1日期范围序列化重试单日typed事务。"""
+    """按明确D0/D1日期范围序列化重试单日typed事务；D0发生真实变化时在同事务内调用 on_d0_changed_in_tx(cursor)。"""
     if (
         type(include_d0) is not bool
         or type(include_d1) is not bool
@@ -993,7 +994,11 @@ def persist_source_research_day(
     for attempt in range(5):
         try:
             return _persist_source_research_day_once(
-                config, facts, include_d0=include_d0, include_d1=include_d1
+                config,
+                facts,
+                include_d0=include_d0,
+                include_d1=include_d1,
+                on_d0_changed_in_tx=on_d0_changed_in_tx,
             )
         except source_raw.RawSourcePgError as error:
             if getattr(error.__cause__, "sqlstate", None) != "40001" or attempt == 4:
@@ -1008,6 +1013,7 @@ def _persist_source_research_day_once(
     *,
     include_d0: bool,
     include_d1: bool,
+    on_d0_changed_in_tx: Any = None,
 ) -> dict[str, Any]:
     """串行化事务写所选D0/D1 typed表；同键异内容拒绝并回滚。"""
     _validate_facts(facts, include_d0=include_d0, include_d1=include_d1)
@@ -1127,6 +1133,10 @@ def _persist_source_research_day_once(
                 session_contract=facts.d0_session_contract,
                 calendar_revision=facts.calendar_revision,
             )
+            if callable(on_d0_changed_in_tx) and (
+                not d0_matches or int(enrollment.get("inserted", 0) or 0) > 0
+            ):
+                on_d0_changed_in_tx(cursor)
         else:
             enrollment = {"inserted": 0, "status": "SKIPPED_BY_USER"}
 

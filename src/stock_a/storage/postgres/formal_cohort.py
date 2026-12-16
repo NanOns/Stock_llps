@@ -24,6 +24,7 @@ from stock_a.domain.formal_cohort_registration import (
     resolve_primary_enrollment_transition,
 )
 from stock_a.research.entry_context.sessions import _load_calendar
+from stock_a.storage.postgres import completeness_ledger
 from stock_a.storage.postgres.source_raw import _transaction
 
 
@@ -152,25 +153,6 @@ def invalidate_prior_m5_clean_outcomes_in_cursor(
     for (t0_day,) in cursor.fetchall():
         deleted_by_t0[t0_day] = deleted_by_t0.get(t0_day, 0) + 1
     if deleted_by_t0:
-        cursor.execute(
-            """UPDATE stock.data_job_progress
-               SET status='NOT_COMPUTED',
-                   completed_units=0,
-                   expected_rows=NULL,
-                   verified_rows=NULL,
-                   inserted_rows=0,
-                   updated_rows=0,
-                   quality_status=NULL,
-                   error_code='M5_CLEAN_UPSTREAM_EVALUATION_CHANGED',
-                   error_message='后继股票规则评价变更或清理；已定向失效受影响T0的M5 CLEAN_SENSITIVITY结果。',
-                   updated_at=clock_timestamp(),
-                   completed_at=NULL,
-                   verified_at=NULL
-               WHERE target_session=ANY(%s::date[])
-                 AND business_table='stock.formal_m5_control_outcomes'
-                 AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')""",
-            (sorted(deleted_by_t0),),
-        )
         from stock_a.storage.postgres import completeness_ledger
 
         completeness_ledger.invalidate_module_session_completeness_in_cursor(
@@ -495,6 +477,7 @@ def invalidate_limit_from_cohort_changes(
     discovery_rows: Sequence[tuple[date, str, str]],
     industry_session: date | None = None,
     industry_symbols: Sequence[str] | None = None,
+    physical_delete: bool = False,
 ) -> dict[str, Any]:
     """衔接已部署专题，使用上游实际变更的股票与日期，返回合并后的真实失效报告。"""
     from .limit_research import (
@@ -516,12 +499,16 @@ def invalidate_limit_from_cohort_changes(
                 for day, symbol, rule in discovery_rows
                 if rule in FORMAL_STOCK_RULES
             },
+            physical_delete=physical_delete,
         )
     )
     if industry_session is not None:
         reports.append(
             invalidate_limit_industry(
-                cursor, session=industry_session, symbols=industry_symbols
+                cursor,
+                session=industry_session,
+                symbols=industry_symbols,
+                physical_delete=physical_delete,
             )
         )
     return _merge_limit_inval_reports(reports)
@@ -1485,19 +1472,29 @@ def read_formal_cohort_observation_manifest(
         seed_state_by_symbol: dict[str, str] = {}
         pb_cont_roster_complete = False
         if "STOCK_SEED" in rules or pb_cont_rules:
-            cursor.execute(
-                """SELECT p.expected_rows,p.verified_rows,p.status,p.completed_at
-                   FROM stock.data_job_progress p
-                   JOIN stock.data_jobs j ON j.job_id=p.job_id
-                   WHERE p.target_session=%s
-                     AND p.business_table='stock.source_pool_seed_day_facts'
-                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                     AND p.completed_at IS NOT NULL
-                   ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
-                   LIMIT 1""",
-                (target_session,),
+            d0_ledger_blocked = (
+                completeness_ledger.get_module_session_read_state_in_cursor(
+                    cursor,
+                    module_code="D0",
+                    target_session=target_session,
+                    legacy_readback=True,
+                )["blocked"]
             )
-            seed_progress = cursor.fetchone()
+            seed_progress = None
+            if not d0_ledger_blocked:
+                cursor.execute(
+                    """SELECT p.expected_rows,p.verified_rows,p.status,p.completed_at
+                       FROM stock.data_job_progress p
+                       JOIN stock.data_jobs j ON j.job_id=p.job_id
+                       WHERE p.target_session=%s
+                         AND p.business_table='stock.source_pool_seed_day_facts'
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                         AND p.completed_at IS NOT NULL
+                       ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                       LIMIT 1""",
+                    (target_session,),
+                )
+                seed_progress = cursor.fetchone()
             if (
                 seed_progress is not None
                 and seed_progress[0] is not None
@@ -1534,22 +1531,32 @@ def read_formal_cohort_observation_manifest(
         admission_rows: list[tuple[Any, ...]] = []
         admission_complete = False
         if d0_rules:
-            cursor.execute(
-                """SELECT p.source_capture_id,p.expected_rows,p.verified_rows
-                   FROM stock.data_job_progress p
-                   JOIN stock.data_jobs j ON j.job_id=p.job_id
-                   WHERE p.target_session=%s
-                     AND p.business_table='stock.source_d0_formal_admission_day_facts'
-                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                     AND p.completed_at IS NOT NULL
-                     AND p.source_capture_id IS NOT NULL
-                     AND p.expected_rows IS NOT NULL
-                     AND p.verified_rows=p.expected_rows
-                   ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
-                   LIMIT 1""",
-                (target_session,),
+            focus_formal_blocked = (
+                completeness_ledger.get_module_session_read_state_in_cursor(
+                    cursor,
+                    module_code="FOCUS_FORMAL",
+                    target_session=target_session,
+                    legacy_readback=True,
+                )["blocked"]
             )
-            admission_progress = cursor.fetchone()
+            admission_progress = None
+            if not focus_formal_blocked:
+                cursor.execute(
+                    """SELECT p.source_capture_id,p.expected_rows,p.verified_rows
+                       FROM stock.data_job_progress p
+                       JOIN stock.data_jobs j ON j.job_id=p.job_id
+                       WHERE p.target_session=%s
+                         AND p.business_table='stock.source_d0_formal_admission_day_facts'
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                         AND p.completed_at IS NOT NULL
+                         AND p.source_capture_id IS NOT NULL
+                         AND p.expected_rows IS NOT NULL
+                         AND p.verified_rows=p.expected_rows
+                       ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                       LIMIT 1""",
+                    (target_session,),
+                )
+                admission_progress = cursor.fetchone()
             if admission_progress is not None:
                 candidate_capture = int(admission_progress[0])
                 cursor.execute(
@@ -1599,24 +1606,32 @@ def read_formal_cohort_observation_manifest(
         pb_cont_admission_by_key: dict[tuple[str, str], tuple[Any, ...]] = {}
         if pb_cont_rules:
             target_calendar, _, _, _ = _load_calendar(target_session)
-            cursor.execute(
-                """SELECT p.source_capture_id,p.expected_rows,p.verified_rows,
-                          p.completed_at
-                   FROM stock.data_job_progress p
-                   JOIN stock.data_jobs j ON j.job_id=p.job_id
-                   WHERE p.target_session=%s
-                     AND p.stage_code='STATIC_RESEARCH'
-                     AND p.business_table='stock.source_d0_scenario_day_facts'
-                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-                     AND p.source_capture_id IS NOT NULL
-                     AND p.expected_rows IS NOT NULL
-                     AND p.verified_rows=p.expected_rows
-                     AND p.completed_at IS NOT NULL
-                   ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
-                   LIMIT 1""",
-                (target_session,),
-            )
-            pb_scenario_progress = cursor.fetchone()
+            pb_d0_blocked = completeness_ledger.get_module_session_read_state_in_cursor(
+                cursor,
+                module_code="D0",
+                target_session=target_session,
+                legacy_readback=True,
+            )["blocked"]
+            pb_scenario_progress = None
+            if not pb_d0_blocked:
+                cursor.execute(
+                    """SELECT p.source_capture_id,p.expected_rows,p.verified_rows,
+                              p.completed_at
+                       FROM stock.data_job_progress p
+                       JOIN stock.data_jobs j ON j.job_id=p.job_id
+                       WHERE p.target_session=%s
+                         AND p.stage_code='STATIC_RESEARCH'
+                         AND p.business_table='stock.source_d0_scenario_day_facts'
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                         AND p.source_capture_id IS NOT NULL
+                         AND p.expected_rows IS NOT NULL
+                         AND p.verified_rows=p.expected_rows
+                         AND p.completed_at IS NOT NULL
+                       ORDER BY COALESCE(p.updated_at,j.updated_at) DESC,p.job_id DESC
+                       LIMIT 1""",
+                    (target_session,),
+                )
+                pb_scenario_progress = cursor.fetchone()
             pb_scenario_capture_id = (
                 int(pb_scenario_progress[0])
                 if pb_scenario_progress is not None
@@ -1931,6 +1946,23 @@ def read_formal_cohort_observation_manifest(
                 ("stock.r03_sector_rotation_board_day_facts", "trade_date"),
             }:
                 raise ValueError("FORMAL_COHORT_TYPED_COMPLETION_TABLE_INVALID")
+            _tbl_to_mod = {
+                "stock.source_d0_launch_day_facts": "D0",
+                "stock.source_d0_scenario_day_facts": "D0",
+                "stock.r03_sector_native_day_facts": "R03_SECTOR_NATIVE",
+                "stock.r03_sector_rotation_board_day_facts": "R03_SECTOR_ROTATION",
+            }
+            _req_mod = _tbl_to_mod.get(table)
+            if (
+                _req_mod
+                and completeness_ledger.get_module_session_read_state_in_cursor(
+                    cursor,
+                    module_code=_req_mod,
+                    target_session=target_session,
+                    legacy_readback=True,
+                )["blocked"]
+            ):
+                return False
             cursor.execute(
                 """SELECT p.expected_rows,p.verified_rows,p.status,p.completed_at
                    FROM stock.data_job_progress p

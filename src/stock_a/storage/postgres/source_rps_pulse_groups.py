@@ -333,7 +333,18 @@ def _check_t0_upstream_complete_in_cursor(
     target_session: date,
     source_capture_id: int | None = None,
 ) -> tuple[bool, str | None, int | None]:
-    """核验当日上游 source_t0_early_observation_facts 是否已有完整闭合的业务完成证据。"""
+    """核验当日上游 source_t0_early_observation_facts 是否已有完整闭合的业务完成证据（遵循台账门禁）。"""
+    from . import completeness_ledger
+
+    early_state = completeness_ledger.get_module_session_read_state_in_cursor(
+        cursor,
+        module_code="FOCUS_RESEARCH_CONTEXT",
+        scope_key="EARLY",
+        target_session=target_session,
+        legacy_readback=True,
+    )
+    if early_state["blocked"]:
+        return False, "UPSTREAM_T0_OBSERVATION_STALE_OR_INCOMPLETE", None
     cursor.execute(
         """SELECT p.status, p.completed_at, p.expected_rows, p.verified_rows
            FROM stock.data_job_progress p
@@ -463,6 +474,14 @@ def inspect_rps_pulse_groups_day_completeness(
         }
         stored_caps = {int(row[1]) for row in stored_rows if row[1] is not None}
 
+        from . import completeness_ledger
+
+        rps_ledger_state = completeness_ledger.get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="RPS_PULSE_GROUPS",
+            target_session=target_session,
+            legacy_readback=True,
+        )
         cursor.execute(
             """SELECT p.status, p.completed_at, p.expected_rows, p.verified_rows
                FROM stock.data_job_progress p
@@ -480,13 +499,16 @@ def inspect_rps_pulse_groups_day_completeness(
             (target_session,),
         )
         rps_prog = cursor.fetchone()
-        prog_ok = (
-            rps_prog is not None
-            and rps_prog[0] in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
-            and rps_prog[1] is not None
-            and rps_prog[2] is not None
-            and rps_prog[3] is not None
-            and int(rps_prog[2]) == int(rps_prog[3]) == len(expected_ids)
+        prog_ok = not rps_ledger_state["blocked"] and (
+            (rps_ledger_state["recorded"] and rps_ledger_state["status"] == "COMPLETE")
+            or (
+                rps_prog is not None
+                and rps_prog[0] in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+                and rps_prog[1] is not None
+                and rps_prog[2] is not None
+                and rps_prog[3] is not None
+                and int(rps_prog[2]) == int(rps_prog[3]) == len(expected_ids)
+            )
         )
         capture_ok = (
             source_capture_id is None

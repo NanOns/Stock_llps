@@ -2910,6 +2910,17 @@ def write_r03_formal_market_breadth(
             expected_row_count=1,
         )
         if existing is not None:
+            from stock_a.storage.postgres.data_jobs import (
+                _cascade_invalidate_market_environment_for_formal_breadth,
+            )
+
+            _cascade_invalidate_market_environment_for_formal_breadth(
+                cur,
+                deleted_formal_sessions=[trade_date],
+                cutoff=None,
+                error_code="UPSTREAM_RECOMPUTED",
+                non_destructive=True,
+            )
             return {"inserted": 0, "updated": 1, "skipped": 0}
         return {"inserted": 1, "updated": 0, "skipped": 0}
 

@@ -972,33 +972,35 @@ def invalidate_module_session_completeness_in_cursor(
     )
     affected = {r[0] for r in cursor.fetchall() if type(r[0]) is date}
     if upsert_missing:
-        cursor.execute(
-            """INSERT INTO stock.module_session_completeness (
-                   module_code,
-                   scope_key,
-                   target_session,
-                   completeness_status,
-                   row_count,
-                   expected_row_count,
-                   due_cutoff_session,
-                   verified_research_cutoff,
-                   invalidated_reason,
-                   last_verified_at,
-                   updated_at
-               )
-               SELECT %s, 'DEFAULT', d, %s, 0, NULL, NULL, NULL, %s,
-                      clock_timestamp(), clock_timestamp()
-               FROM unnest(%s::date[]) AS d
-               ON CONFLICT (module_code, scope_key, target_session) DO UPDATE SET
-                   completeness_status = EXCLUDED.completeness_status,
-                   due_cutoff_session = NULL,
-                   verified_research_cutoff = NULL,
-                   invalidated_reason = EXCLUDED.invalidated_reason,
-                   updated_at = clock_timestamp()
-               RETURNING target_session""",
-            (norm_mod, status, invalidated_reason, ordered),
-        )
-        affected.update(r[0] for r in cursor.fetchall() if type(r[0]) is date)
+        missing_days = [d for d in ordered if d not in affected]
+        if missing_days:
+            cursor.execute(
+                """INSERT INTO stock.module_session_completeness (
+                       module_code,
+                       scope_key,
+                       target_session,
+                       completeness_status,
+                       row_count,
+                       expected_row_count,
+                       due_cutoff_session,
+                       verified_research_cutoff,
+                       invalidated_reason,
+                       last_verified_at,
+                       updated_at
+                   )
+                   SELECT %s, 'DEFAULT', d, %s, 0, NULL, NULL, NULL, %s,
+                          clock_timestamp(), clock_timestamp()
+                   FROM unnest(%s::date[]) AS d
+                   ON CONFLICT (module_code, scope_key, target_session) DO UPDATE SET
+                       completeness_status = EXCLUDED.completeness_status,
+                       due_cutoff_session = NULL,
+                       verified_research_cutoff = NULL,
+                       invalidated_reason = EXCLUDED.invalidated_reason,
+                       updated_at = clock_timestamp()
+                   RETURNING target_session""",
+                (norm_mod, status, invalidated_reason, missing_days),
+            )
+            affected.update(r[0] for r in cursor.fetchall() if type(r[0]) is date)
     return sorted(affected)
 
 
@@ -1152,23 +1154,14 @@ def invalidate_derived_tables_completeness_in_cursor(
                     days_by_mod_scope.setdefault(
                         ("MARKET_BREADTH", "FORMAL_R03"), set()
                     ).update(valid_days)
-                    days_by_mod_scope.setdefault(
-                        ("MARKET_BREADTH", "DEFAULT"), set()
-                    ).update(valid_days)
                 else:
                     days_by_mod_scope.setdefault(
                         ("MARKET_BREADTH", "SOURCE"), set()
-                    ).update(valid_days)
-                    days_by_mod_scope.setdefault(
-                        ("MARKET_BREADTH", "DEFAULT"), set()
                     ).update(valid_days)
             elif norm_mod == "FOCUS_RESEARCH_CONTEXT":
                 if tbl == "stock.source_t0_early_observation_facts":
                     days_by_mod_scope.setdefault(
                         ("FOCUS_RESEARCH_CONTEXT", "EARLY"), set()
-                    ).update(valid_days)
-                    days_by_mod_scope.setdefault(
-                        ("FOCUS_RESEARCH_CONTEXT", "DEFAULT"), set()
                     ).update(valid_days)
                 else:
                     days_by_mod_scope.setdefault(

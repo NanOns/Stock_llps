@@ -956,21 +956,6 @@ def persist_fep_baseline_rows(
                 invalidated_equal_cutoffs.update(
                     row[0] for row in deleted_cutoffs if row[0] is not None
                 )
-        if invalidated_equal_cutoffs:
-            cursor.execute(
-                """UPDATE stock.data_job_progress p
-                   SET status='NOT_COMPUTED', completed_units=0, expected_rows=NULL,
-                       verified_rows=NULL, inserted_rows=0, updated_rows=0,
-                       quality_status=NULL, error_code='DERIVED_RESULT_CLEARED',
-                       error_message='单日FEP统计已修订，覆盖该日的旧区间汇总已失效。',
-                       updated_at=clock_timestamp(), completed_at=NULL, verified_at=NULL
-                   FROM stock.data_jobs j
-                   WHERE p.job_id=j.job_id
-                     AND p.business_table='stock.source_fep_baseline_facts'
-                     AND j.research_cutoff=ANY(%s)
-                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')""",
-                (sorted(invalidated_equal_cutoffs),),
-            )
         from stock_a.storage.postgres import completeness_ledger
 
         invalidate_fep_scopes_in_cursor(cursor, invalidated_scopes)

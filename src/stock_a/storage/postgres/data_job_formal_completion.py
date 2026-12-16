@@ -2577,12 +2577,17 @@ def read_cohort_stats_complete(
             module_code="COHORT_STATS",
             sessions=(target_session,),
         )
-        if any(
-            (rule, target_session) in records
-            and records[(rule, target_session)]["completeness_status"] != "COMPLETE"
-            for rule in rules
-        ):
-            return False
+        default_rec = records.get(("DEFAULT", target_session))
+        default_blocked = (
+            default_rec is not None and default_rec["completeness_status"] != "COMPLETE"
+        )
+        for rule in rules:
+            rule_rec = records.get((rule, target_session))
+            if rule_rec is not None:
+                if rule_rec["completeness_status"] != "COMPLETE":
+                    return False
+            elif default_blocked:
+                return False
         cursor.execute(
             """SELECT count(*), count(DISTINCT rule_id)
                FROM stock.source_cohort_group_stats

@@ -468,6 +468,14 @@ def _invalidate_downstream_stats_in_cursor(
                 target_sessions=(target_session,),
                 invalidated_reason="UPSTREAM_SOURCE_CHANGED",
             )
+        if invalidate_s2_t1:
+            completeness_ledger.invalidate_module_session_completeness_in_cursor(
+                cursor,
+                module_code="COHORT_STATS",
+                scope_key="S2_T1",
+                target_sessions=(target_session,),
+                invalidated_reason="UPSTREAM_SOURCE_CHANGED",
+            )
 
 
 def write_forward_path_rows(

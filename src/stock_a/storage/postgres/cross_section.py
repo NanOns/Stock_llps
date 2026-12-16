@@ -132,6 +132,7 @@ def persist_cross_section_day_facts(
     calendar_id: str,
     calendar_revision: str,
     pit_status: str = "NON_PIT_RETROSPECTIVE",
+    on_changed_in_tx: Any = None,
 ) -> dict[str, Any]:
     """在单事务内幂等持久化或替换更新目标日全市场10项横截面因子与日级共享10端点依据。"""
     target_session: date = batch_result["target_date"]
@@ -400,6 +401,8 @@ def persist_cross_section_day_facts(
                 expected_row_count=len(expected_symbols),
                 calendar_revision=calendar_revision,
             )
+            if callable(on_changed_in_tx):
+                on_changed_in_tx(cursor)
     except RawSourcePgError as exc:
         if isinstance(exc.__cause__, ValueError):
             raise exc.__cause__ from None

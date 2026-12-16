@@ -1606,7 +1606,16 @@ def _compute_module_completion_watermarks_in_cursor(
                 scopes = ALL_FORMAL_COHORT_RULES
             else:
                 scopes = ("DEFAULT",)
-            for day in {day for scope, day in records if scope in scopes}:
+            candidate_days = {
+                day
+                for scope, day in records
+                if scope in scopes
+                or (
+                    scope == "DEFAULT"
+                    and records[(scope, day)]["completeness_status"] != "COMPLETE"
+                )
+            }
+            for day in candidate_days:
                 group = [records.get((scope, day)) for scope in scopes]
                 present = [item for item in group if item is not None]
                 statuses = {item["completeness_status"] for item in present}
@@ -1619,6 +1628,15 @@ def _compute_module_completion_watermarks_in_cursor(
                     )
                     continue
                 if any(item is None for item in group):
+                    default_rec = records.get(("DEFAULT", day))
+                    if (
+                        default_rec is not None
+                        and default_rec["completeness_status"] != "COMPLETE"
+                    ):
+                        plan_records.setdefault(module, {})[day] = (
+                            default_rec["completeness_status"],
+                            sum(item["row_count"] for item in present),
+                        )
                     continue
                 state = "NOT_DUE" if "NOT_DUE" in statuses else "COMPLETE"
                 plan_records.setdefault(module, {})[day] = (

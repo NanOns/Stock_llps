@@ -706,12 +706,17 @@ def insert_profile_records_in_transaction(
 
 
 def persist_profile_records(
-    config: Mapping[str, Any], records: Sequence[Mapping[str, Any]]
+    config: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]],
+    *,
+    on_changed_in_tx: Any = None,
 ) -> dict[str, Any]:
-    """序列化冲突时重试完整事务，不覆盖同键异值。"""
+    """序列化冲突时重试完整事务，不覆盖同键异值；真实变化时在同事务内调用 on_changed_in_tx(cursor)。"""
     for attempt in range(5):
         try:
-            return _persist_profile_records_once(config, records)
+            return _persist_profile_records_once(
+                config, records, on_changed_in_tx=on_changed_in_tx
+            )
         except RawSourcePgError as error:
             if getattr(error.__cause__, "sqlstate", None) != "40001" or attempt == 4:
                 raise
@@ -732,7 +737,10 @@ def _effective_raw_denominator_predicate(alias: str) -> str:
 
 
 def _persist_profile_records_once(
-    config: Mapping[str, Any], records: Sequence[Mapping[str, Any]]
+    config: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]],
+    *,
+    on_changed_in_tx: Any = None,
 ) -> dict[str, Any]:
     """同一SERIALIZABLE事务比较全部typed列后只补写缺失记录。"""
     if not isinstance(records, (tuple, list)) or not records:
@@ -842,6 +850,8 @@ WHERE target_session=%s AND source_symbol=ANY(%s::text[])""",
                 status="STALE",
                 invalidated_reason="UPSTREAM_SOURCE_CHANGED",
             )
+            if callable(on_changed_in_tx):
+                on_changed_in_tx(cursor)
         cursor.execute(
             """SELECT count(*)::bigint FROM source_symbol_price_profiles
 WHERE target_session=%s""",

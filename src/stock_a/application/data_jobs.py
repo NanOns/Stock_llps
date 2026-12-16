@@ -5003,6 +5003,64 @@ def _execute_shared_production_chain_impl(
         for unit in units:
             resolved_unit_keys.add(unit_key(unit))
 
+    def _invalidate_r03_for_upstream_recompute_in_cursor(
+        _cur: Any,
+        from_session: date,
+        *,
+        upstream_module: str = "CORE_PROFILE",
+        profile_revision_filter: str | None = None,
+        universe_version_filter: str | None = None,
+    ) -> None:
+        """在接收上游新事实的同一短写事务内，精确标脏受影响 R03 后继台账（原子提交/回滚）。"""
+        del profile_revision_filter, universe_version_filter
+        from stock_a.application import data_jobs_exdiv as _exdiv_inv
+
+        versions_arg = [{"target_session": from_session, "version_key": {}}]
+        preserve_before_arg, preserve_evidence_arg = (
+            _exdiv_inv.resolve_r03_upstream_cascade_preserve_bounds(
+                _cur, plan=plan, from_session=from_session, cutoff=cutoff
+            )
+        )
+        r03_plan = data_job_pg._resolve_r03_upstream_cascade_plan(
+            _cur,
+            module_code=upstream_module,
+            versions=versions_arg,
+            cutoff=cutoff,
+            preserve_frozen_t0_before=preserve_before_arg,
+        )
+        if not (
+            r03_plan["sector_sessions"]
+            or r03_plan["rotation_episode_cutoffs"]
+            or r03_plan["market_sessions"]
+        ):
+            return
+        _cnts, _sess, inv_rows = data_job_pg.apply_r03_upstream_cascade_invalidation(
+            _cur,
+            r03_plan=r03_plan,
+            cutoff=cutoff,
+            current_job_id=job_id,
+            error_code="UPSTREAM_RECOMPUTED",
+            error_message="上游输入已修订重算，R03后继需按依赖重算。",
+            preserve_frozen_t0_before=preserve_before_arg,
+            preserve_frozen_evidence_before=preserve_evidence_arg,
+            non_destructive=True,
+        )
+        if inv_rows:
+            _cur.execute(
+                """
+                UPDATE stock.data_jobs j
+                SET completed_units=(
+                        SELECT count(*) FROM stock.data_job_progress p
+                        WHERE p.job_id=j.job_id
+                          AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE','CLEARED',
+                                           'SKIPPED_BY_USER','SKIPPED_NOT_IMPLEMENTED')
+                    ),
+                    updated_at=clock_timestamp()
+                WHERE job_id=%s
+                """,
+                (job_id,),
+            )
+
     def _invalidate_r03_for_upstream_recompute(
         from_session: date,
         *,
@@ -5010,62 +5068,21 @@ def _execute_shared_production_chain_impl(
         profile_revision_filter: str | None = None,
         universe_version_filter: str | None = None,
     ) -> None:
-        """与清理路径共享同一 _resolve_r03_upstream_cascade_plan 与精确事务失效实现。"""
-        from stock_a.application import data_jobs_exdiv as _exdiv_inv
+        """兜底独立短写事务入口（仅用于无同事务回调的静态场景补救）。"""
         from stock_a.storage.postgres import source_raw as _sr_inv
 
-        versions_arg = [{"target_session": from_session, "version_key": {}}]
         with _sr_inv._transaction(config, write=True, statement_timeout_ms=60000) as (
             _c,
             _cur,
             _,
         ):
-            preserve_before_arg, preserve_evidence_arg = (
-                _exdiv_inv.resolve_r03_upstream_cascade_preserve_bounds(
-                    _cur, plan=plan, from_session=from_session, cutoff=cutoff
-                )
-            )
-            r03_plan = data_job_pg._resolve_r03_upstream_cascade_plan(
+            _invalidate_r03_for_upstream_recompute_in_cursor(
                 _cur,
-                module_code=upstream_module,
-                versions=versions_arg,
-                cutoff=cutoff,
-                preserve_frozen_t0_before=preserve_before_arg,
+                from_session,
+                upstream_module=upstream_module,
+                profile_revision_filter=profile_revision_filter,
+                universe_version_filter=universe_version_filter,
             )
-            if not (
-                r03_plan["sector_sessions"]
-                or r03_plan["rotation_episode_cutoffs"]
-                or r03_plan["market_sessions"]
-            ):
-                return
-            _cnts, _sess, inv_rows = (
-                data_job_pg.apply_r03_upstream_cascade_invalidation(
-                    _cur,
-                    r03_plan=r03_plan,
-                    cutoff=cutoff,
-                    current_job_id=job_id,
-                    error_code="UPSTREAM_RECOMPUTED",
-                    error_message="上游输入已修订重算，R03后继需按依赖重算。",
-                    preserve_frozen_t0_before=preserve_before_arg,
-                    preserve_frozen_evidence_before=preserve_evidence_arg,
-                    non_destructive=True,
-                )
-            )
-            if inv_rows:
-                _cur.execute(
-                    """
-                    UPDATE stock.data_jobs j
-                    SET completed_units=(
-                            SELECT count(*) FROM stock.data_job_progress p
-                            WHERE p.job_id=j.job_id
-                              AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE','CLEARED',
-                                               'SKIPPED_BY_USER','SKIPPED_NOT_IMPLEMENTED')
-                        ),
-                        updated_at=clock_timestamp()
-                    WHERE job_id=%s
-                    """,
-                    (job_id,),
-                )
 
     prepared_sector_snapshots = plan.get("_prepared_sector_snapshots")
     if (
@@ -7196,6 +7213,11 @@ def _execute_shared_production_chain_impl(
                     directory_capture_id=day_dir_capture_id,
                     stock_basic_capture_id=selected_basic_capture_id,
                     shared_input_cache=cs_shared_cache,
+                    on_changed_in_tx=lambda _cur, _d=day: (
+                        _invalidate_r03_for_upstream_recompute_in_cursor(
+                            _cur, _d, upstream_module="CROSS_SECTION"
+                        )
+                    ),
                 )
                 expected_by_table = {
                     "stock.source_cross_section_day_facts": report["row_count"],
@@ -7235,11 +7257,7 @@ def _execute_shared_production_chain_impl(
                         calendar_revision=report["calendar_revision"],
                     )
                     resolved_unit_keys.add(unit_key(unit))
-                if report.get("status") not in {"NO_CHANGE", "IDEMPOTENT_READBACK"}:
-                    _invalidate_r03_for_upstream_recompute(
-                        day,
-                        upstream_module="CROSS_SECTION",
-                    )
+                # CROSS_SECTION 真实变更时已在 persist_cross_section_day_facts 同一写事务内原子完成 R03 后继标 STALE
             except Exception as error:  # noqa: BLE001
                 cs_shared_cache.clear()
                 mark_units_incomplete(
@@ -7897,6 +7915,11 @@ def _execute_shared_production_chain_impl(
                 cross_section_universe_capture_id=_day_universe_capture_id(day),
                 compute_pool=shared_profile_pool,
                 prefetched_histories=prefetched_profile_histories,
+                on_changed_in_tx=lambda _cur, _d=day: (
+                    _invalidate_r03_for_upstream_recompute_in_cursor(
+                        _cur, _d, upstream_module="CORE_PROFILE"
+                    )
+                ),
             )
             profile_revision = profile.get("profile_revision")
             if isinstance(profile_revision, str) and profile_revision:
@@ -7918,12 +7941,7 @@ def _execute_shared_production_chain_impl(
                 producer_version="STOCK_A_CORE_PROFILE_BAOSTOCK_QFQ_R2",
             )
             resolved_unit_keys.add(unit_key(unit))
-            if profile.get("status") not in {"NO_CHANGE", "IDEMPOTENT_READBACK"}:
-                _invalidate_r03_for_upstream_recompute(
-                    day,
-                    upstream_module="CORE_PROFILE",
-                    profile_revision_filter=profile.get("profile_revision"),
-                )
+            # CORE_PROFILE 真实变更时已在 persist_profile_records 同一写事务内原子完成 R03 后继标 STALE
     except Exception:
         shared_profile_pool_faulted = True
         raise
@@ -8680,6 +8698,14 @@ def _execute_shared_production_chain_impl(
                             if _prev_iso in ep_by_day_d0:
                                 before_day_capture_id = int(ep_by_day_d0[_prev_iso])
 
+                _d0_r03_invalidated_in_tx = [False]
+
+                def _on_d0_changed_in_tx(_cur: Any, _d: date = day) -> None:
+                    _invalidate_r03_for_upstream_recompute_in_cursor(
+                        _cur, _d, upstream_module="D0"
+                    )
+                    _d0_r03_invalidated_in_tx[0] = True
+
                 report = run_source_research_day(
                     config,
                     target_session=day,
@@ -8705,6 +8731,7 @@ def _execute_shared_production_chain_impl(
                     prefetched_history_sessions=d0_d1_prefetched_sessions,
                     prefetched_rel_market_1=d0_d1_prefetched_rel_market_1,
                     shared_compute_pool=_d0_d1_shared_pool,
+                    on_d0_changed_in_tx=_on_d0_changed_in_tx if include_d0 else None,
                 )
                 if "page" in day_after_launch_holder:
                     prev_day_launch_page = day_after_launch_holder["page"]
@@ -8861,7 +8888,9 @@ def _execute_shared_production_chain_impl(
                         calendar_revision=unit_calendar_revision,
                     )
                     resolved_unit_keys.add(unit_key(unit))
-                if str(source_result.get("status")) not in {
+                if not _d0_r03_invalidated_in_tx[0] and str(
+                    source_result.get("status")
+                ) not in {
                     "IDEMPOTENT_READBACK",
                     "NO_CHANGE",
                 }:

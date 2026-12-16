@@ -2991,6 +2991,7 @@ def run_source_research_day(
     prefetched_history_sessions: frozenset[date] = frozenset(),
     prefetched_rel_market_1: Mapping[date, Mapping[str, Any]] | None = None,
     shared_compute_pool: Any = None,
+    on_d0_changed_in_tx: Any = None,
 ) -> dict[str, Any]:
     """执行单日研究；保存域按D0/D1输出日期独立选择。"""
     if (
@@ -3035,6 +3036,7 @@ def run_source_research_day(
             facts,
             include_d0=include_d0,
             include_d1=include_d1,
+            on_d0_changed_in_tx=on_d0_changed_in_tx,
         )
         if include_d1:
             from stock_a.storage.postgres.research_day_facts import (

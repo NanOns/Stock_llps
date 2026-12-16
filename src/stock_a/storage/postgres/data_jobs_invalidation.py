@@ -1340,7 +1340,7 @@ def finalize_limit_invalidation_in_cursor(
     prior_hist_days: set[date] = set()
     has_progress_anchor = False
     prior_evidence_reliable = True
-    if guard_active or actual_deleted_hist_days or current_job_id is not None:
+    if actual_deleted_hist_days:
         prior_hist_days, has_progress_anchor, prior_evidence_reliable = (
             _read_job_prior_deleted_sessions_in_cursor(
                 cursor,
@@ -1412,7 +1412,7 @@ def finalize_limit_invalidation_in_cursor(
                 )
 
     cumulative_deleted_hist_days = prior_hist_days | actual_deleted_hist_days
-    if actual_deleted_hist_days or (has_progress_anchor and prior_evidence_reliable):
+    if actual_deleted_hist_days:
         _record_job_deleted_sessions_in_cursor(
             cursor,
             current_job_id=current_job_id,
@@ -1733,8 +1733,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     market_scope_sorted = sorted(market_scope_base_days)
     cs_candidates = sorted(_window_forward(market_scope_base_days, 23))
 
-    # P0-B（Codex P0-2 + R4-五）：在写锁事务内读取本任务累计已清理历史日并前置探测拟物理删除的历史业务日；
-    # 阈值仅针对实际拟物理删除的已存在历史日（< cutoff），普通新增缺口（0 拟删）绝不误触发。
+    # S02-5：主线与涨停专题普通来源修订均已非破坏化（0 提前物理删除），
+    # 彻底移除普通路径前置无条件 _read_job_prior_deleted_sessions_in_cursor 历史任务扫描；
+    # 仅在真发生 actual_deleted_hist_days（真实物理删除）时才惰性核查累计删除与安全熔断。
     guard_active = (
         max_unconfirmed_invalidation_days is not None
         and max_unconfirmed_invalidation_days > 0
@@ -1745,15 +1746,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         and confirmed_invalidation_fingerprint.strip()
         else None
     )
-    prior_hist_days, has_progress_anchor, prior_evidence_reliable = (
-        _read_job_prior_deleted_sessions_in_cursor(
-            cursor,
-            current_job_id=current_job_id,
-            cutoff=cutoff,
-            prior_deleted_sessions=prior_deleted_sessions,
-            require_source_anchor=True,
-        )
-    )
+    prior_hist_days: set[date] = set()
+    has_progress_anchor = False
+    prior_evidence_reliable = True
 
     def _raise_if_large_invalidation_blocked(
         *,
@@ -3010,7 +3005,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         for tbl_name in tbl_set:
             _tbl_to_mods.setdefault(tbl_name, set()).add(mod_code)
 
-    # M02/M03/N01/N05/N06/N07：在同一来源写事务内接通涨停专题依赖物理删除，并纳入统一安全熔断、跨批累计与进度失效。
+    # S02-1：在同一来源写事务内非破坏性标记涨停专题受影响覆盖/观察待刷新与期限结局失效（0 物理预删除）。
     has_limit_work = bool(
         limit_qfq_changed_keys
         or limit_profile_qfq_changed_keys
@@ -3120,13 +3115,23 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                 actual_deleted_modules.update(
                     _tbl_to_mods.get(tbl, ()) or _LIMIT_TABLE_TO_STAGE_MOD.get(tbl, ())
                 )
-    if guard_active and actual_deleted_hist_days:
-        _raise_if_large_invalidation_blocked(
-            candidate_hist_days=actual_deleted_hist_days,
-            candidate_tables=actual_deleted_tables,
-            candidate_days_by_table=actual_deleted_days_by_table,
-            candidate_modules=actual_deleted_modules,
+    if actual_deleted_hist_days:
+        prior_hist_days, has_progress_anchor, prior_evidence_reliable = (
+            _read_job_prior_deleted_sessions_in_cursor(
+                cursor,
+                current_job_id=current_job_id,
+                cutoff=cutoff,
+                prior_deleted_sessions=prior_deleted_sessions,
+                require_source_anchor=True,
+            )
         )
+        if guard_active:
+            _raise_if_large_invalidation_blocked(
+                candidate_hist_days=actual_deleted_hist_days,
+                candidate_tables=actual_deleted_tables,
+                candidate_days_by_table=actual_deleted_days_by_table,
+                candidate_modules=actual_deleted_modules,
+            )
 
     cumulative_deleted_hist_days = prior_hist_days | actual_deleted_hist_days
     if actual_deleted_hist_days:

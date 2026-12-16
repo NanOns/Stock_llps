@@ -925,6 +925,7 @@ def run_source_symbol_price_profile(
     compute_pool: ProcessPoolExecutor | None = None,
     prefetched_histories: Mapping[str, Sequence[dict[str, Any]]] | None = None,
     worker_timeout_seconds: float = DEFAULT_COMPUTE_WORKER_TIMEOUT_SECONDS,
+    on_changed_in_tx: Any = None,
 ) -> dict[str, Any]:
     """按精确Raw包和捕获读取价格，复用Core43/Profile11并保存typed画像。"""
     if scope != SOURCE_SYMBOL_PROFILE_SCOPE:
@@ -1253,7 +1254,9 @@ def run_source_symbol_price_profile(
             raise PgPriceProfileError(
                 "PROFILE_CALENDAR_ID_MISSING", "现役Core窗口未返回正式日历身份"
             )
-        result = persist_profile_records(config, records)
+        result = persist_profile_records(
+            config, records, on_changed_in_tx=on_changed_in_tx
+        )
         result.update(
             {
                 "status": "COMPLETE_WITH_SYMBOL_FAILURES"

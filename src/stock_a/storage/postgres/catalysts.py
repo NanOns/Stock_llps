@@ -578,11 +578,41 @@ def _read_quantitative_expectation(
 
 
 _MARKET_STAGE_COMPLETE = """
-    SELECT stage.status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
-           AND stage.expected_rows = stage.verified_rows AND stage.updated_at < bounds.at
-    FROM stock.data_job_progress stage
-    WHERE stage.target_session = p.session_date AND stage.business_table = %s
-    ORDER BY stage.updated_at DESC, stage.job_id DESC LIMIT 1
+    EXISTS (
+        SELECT 1
+        FROM (SELECT %s::text AS bt) _bt
+        CROSS JOIN LATERAL (
+            SELECT CASE _bt.bt
+                WHEN 'stock.source_cross_section_day_facts' THEN 'CROSS_SECTION'
+                WHEN 'stock.r03_sector_loo_support_facts' THEN 'R03_SECTOR_LOO'
+                ELSE ''
+            END AS mod_code
+        ) _m
+        WHERE NOT EXISTS (
+            SELECT 1 FROM stock.module_session_completeness mc
+            WHERE mc.module_code = _m.mod_code
+              AND mc.scope_key = 'DEFAULT'
+              AND mc.target_session = p.session_date
+              AND mc.completeness_status <> 'COMPLETE'
+        )
+          AND (
+              EXISTS (
+                  SELECT 1 FROM stock.module_session_completeness mc
+                  WHERE mc.module_code = _m.mod_code
+                    AND mc.scope_key = 'DEFAULT'
+                    AND mc.target_session = p.session_date
+                    AND mc.completeness_status = 'COMPLETE'
+                    AND mc.updated_at < bounds.at
+              )
+              OR COALESCE((
+                  SELECT stage.status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+                         AND stage.expected_rows = stage.verified_rows AND stage.updated_at < bounds.at
+                  FROM stock.data_job_progress stage
+                  WHERE stage.target_session = p.session_date AND stage.business_table = _bt.bt
+                  ORDER BY stage.updated_at DESC, stage.job_id DESC LIMIT 1
+              ), FALSE)
+          )
+    )
 """
 
 
@@ -779,6 +809,10 @@ def _attach_theme_board_market(
         """
         WITH wanted AS (
             SELECT * FROM unnest(%s::text[], %s::text[]) AS k(kind, id)
+        ), targets(business_table, module_code) AS (
+            VALUES
+                ('stock.r03_sector_native_day_facts', 'R03_SECTOR_NATIVE'),
+                ('stock.r03_sector_rotation_board_day_facts', 'R03_SECTOR_ROTATION')
         ), stages AS (
             SELECT DISTINCT ON (business_table) business_table, status, expected_rows, verified_rows, updated_at,
                    industry_snapshot_id, concept_snapshot_id
@@ -787,8 +821,19 @@ def _attach_theme_board_market(
                 'stock.r03_sector_rotation_board_day_facts')
             ORDER BY business_table, updated_at DESC, job_id DESC
         ), completed AS (
-            SELECT * FROM stages WHERE status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
-              AND expected_rows = verified_rows AND updated_at < %s
+            SELECT t.business_table,
+                   COALESCE(mc.industry_snapshot_id, s.industry_snapshot_id) AS industry_snapshot_id,
+                   COALESCE(mc.concept_snapshot_id, s.concept_snapshot_id) AS concept_snapshot_id
+            FROM targets t
+            LEFT JOIN stock.module_session_completeness mc
+              ON mc.module_code = t.module_code
+             AND mc.scope_key = 'DEFAULT'
+             AND mc.target_session = %s
+            LEFT JOIN stages s ON s.business_table = t.business_table
+            WHERE (mc.completeness_status = 'COMPLETE' AND mc.updated_at < %s)
+               OR (mc.target_session IS NULL
+                   AND s.status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+                   AND s.expected_rows = s.verified_rows AND s.updated_at < %s)
         )
         SELECT k.kind, k.id, n.rs5, n.rs20, n.display_maturity, n.display_quality, rot.rotation_state,
                catalog.snapshot_id, snapshot.observed_at
@@ -811,6 +856,8 @@ def _attach_theme_board_market(
             [row["board_kind"] for row in boards],
             [row["board_native_id"] for row in boards],
             session,
+            session,
+            before,
             before,
             session,
             before,

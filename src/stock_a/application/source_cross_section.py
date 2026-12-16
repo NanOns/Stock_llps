@@ -64,6 +64,7 @@ def persist_source_cross_section_for_session(
     directory_capture_id: int | None = None,
     stock_basic_capture_id: int | None = None,
     shared_input_cache: dict[str, Any] | None = None,
+    on_changed_in_tx: Any = None,
 ) -> dict[str, Any]:
     """基于单一 paired BaoStock QFQ 捕获与日期有效总体，计算并落库目标日全市场10项横截面因子及10端点。"""
     if target_session > research_cutoff:
@@ -541,6 +542,7 @@ def persist_source_cross_section_for_session(
         calendar_id=calendar_id,
         calendar_revision=calendar_revision,
         pit_status=pit_status,
+        on_changed_in_tx=on_changed_in_tx,
     )
     return {
         "status": persist_report["status"],

@@ -4379,6 +4379,7 @@ def _invalidate_limit_before_formal_cleanup(
         discovery_rows=discovery_rows,
         industry_session=session,
         industry_symbols=None if all_industry else industry_symbols,
+        physical_delete=True,
     )
 
 
@@ -5216,6 +5217,7 @@ def clear_derived_module(
                             session=target_session,
                             cutoff=cutoff,
                             relimit_symbols=None,
+                            physical_delete=True,
                         )
                     )
             elif module_code == "LIMIT_UP_LADDER":
@@ -5237,7 +5239,10 @@ def clear_derived_module(
                 if source_raw.has_applied_migration(config, 126):
                     record_limit_cleanup_report(
                         invalidate_limit_day_dependencies(
-                            cursor, session=target_session, cutoff=cutoff
+                            cursor,
+                            session=target_session,
+                            cutoff=cutoff,
+                            physical_delete=True,
                         )
                     )
             elif module_code == "CROSS_SECTION":

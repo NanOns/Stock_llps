@@ -297,6 +297,10 @@ def _collect_full_limit_up_samples(
         LEFT JOIN stock.limit_stock_day s
           ON s.trade_date = e.t0_session AND s.source_symbol = e.source_symbol
          AND s.computed_at <= %s
+         AND EXISTS (
+             SELECT 1 FROM stock.limit_tracking_day td
+             WHERE td.trade_date = s.trade_date AND NOT td.needs_refresh
+         )
         LEFT JOIN LATERAL (
             SELECT a.review_status,
                    ({_T0_DISPOSITION_VALID}) AS is_valid
@@ -371,12 +375,25 @@ def _collect_board_cluster_candidates(
               AND business_table = 'stock.r03_sector_native_day_facts'
             ORDER BY updated_at DESC, job_id DESC
             LIMIT 1
+        ), ledger_native AS (
+            SELECT completeness_status, updated_at,
+                   industry_snapshot_id, concept_snapshot_id
+            FROM stock.module_session_completeness
+            WHERE module_code = 'R03_SECTOR_NATIVE'
+              AND scope_key = 'DEFAULT'
+              AND target_session = %s
+            LIMIT 1
         ), completed_native AS (
-            SELECT industry_snapshot_id, concept_snapshot_id
-            FROM latest_stage
-            WHERE status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
-              AND expected_rows = verified_rows
-              AND updated_at <= %s
+            SELECT COALESCE(ln.industry_snapshot_id, ls.industry_snapshot_id) AS industry_snapshot_id,
+                   COALESCE(ln.concept_snapshot_id, ls.concept_snapshot_id) AS concept_snapshot_id
+            FROM (SELECT 1) _one
+            LEFT JOIN ledger_native ln ON TRUE
+            LEFT JOIN latest_stage ls ON TRUE
+            WHERE (ln.completeness_status = 'COMPLETE' AND ln.updated_at <= %s)
+               OR (ln.completeness_status IS NULL
+                   AND ls.status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+                   AND ls.expected_rows = ls.verified_rows
+                   AND ls.updated_at <= %s)
         ), snaps AS (
             SELECT 'INDUSTRY'::text AS board_kind, industry_snapshot_id AS snapshot_id
             FROM completed_native WHERE industry_snapshot_id IS NOT NULL
@@ -397,7 +414,7 @@ def _collect_board_cluster_candidates(
         WHERE m.source_symbol = ANY(%s::text[])
         ORDER BY c.board_kind, c.board_native_id, m.source_symbol
         """,
-        (market_session, clock, clock, symbols),
+        (market_session, market_session, clock, clock, clock, symbols),
     )
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
     for board_kind, board_native_id, board_name, sym in cursor.fetchall():

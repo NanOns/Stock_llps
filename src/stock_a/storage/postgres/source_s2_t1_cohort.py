@@ -266,6 +266,17 @@ def persist_source_s2_t1_cohort_in_transaction(
     )
     if cursor.fetchone() != (12, 12):
         raise SourceS2T1CohortError("PG写入后S2/T+1三态统计矩阵未闭合")
+    from stock_a.storage.postgres import completeness_ledger
+
+    completeness_ledger.complete_module_write_in_cursor(
+        cursor,
+        module_code="COHORT_STATS",
+        scope_key="S2_T1",
+        target_session=target_session,
+        row_count=12,
+        expected_row_count=12,
+        calendar_revision=calendar_revision,
+    )
     return {
         "inserted_rows": inserted,
         "expected_rows": rows,
@@ -450,6 +461,20 @@ def _read_exact_scope(
         cursor,
         _,
     ):
+        from stock_a.storage.postgres import completeness_ledger
+
+        s2_t1_state = completeness_ledger.get_module_session_read_state_in_cursor(
+            cursor,
+            module_code="COHORT_STATS",
+            scope_key="S2_T1",
+            target_session=target_session,
+            legacy_readback=True,
+        )
+        if s2_t1_state["blocked"]:
+            return {
+                "status": "INCOMPLETE",
+                "reason_codes": ["S2_T1_COHORT_STALE_OR_INCOMPLETE"],
+            }
         target_capture_count = _seed_session_count(cursor, session=target_session)
         if target_capture_count is None:
             return {

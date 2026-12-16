@@ -450,8 +450,22 @@ def read_cohort_date_comparison(
                  AND s.rule_id=%s AND s.horizon=%s
                  AND NOT EXISTS (
                      SELECT 1 FROM stock.module_session_completeness m
-                     WHERE m.module_code='COHORT_STATS' AND m.scope_key=s.rule_id
-                       AND m.target_session=s.target_session AND m.completeness_status<>'COMPLETE'
+                     WHERE m.module_code='COHORT_STATS'
+                       AND m.target_session=s.target_session
+                       AND m.completeness_status<>'COMPLETE'
+                       AND (
+                           m.scope_key=s.rule_id
+                           OR (
+                               m.scope_key='DEFAULT'
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM stock.module_session_completeness sub
+                                   WHERE sub.module_code='COHORT_STATS'
+                                     AND sub.scope_key=s.rule_id
+                                     AND sub.target_session=s.target_session
+                                     AND sub.completeness_status='COMPLETE'
+                               )
+                           )
+                       )
                  )
                ORDER BY s.target_session DESC,s.state,s.weighting""",
             (
