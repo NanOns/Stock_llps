@@ -81,6 +81,28 @@ def main(argv: list[str] | None = None) -> int:
             )
             _emit(result)
             return _EXIT_OK
+        if args.command == "pg-maintain":
+            from stock_a.application.runtime_config import (
+                _EXIT_ARGUMENT,
+                load_runtime_config,
+            )
+            from stock_a.storage.postgres.pg_maintenance import run_pg_maintenance
+
+            if not (0 < args.timeout_seconds <= 7200):
+                raise DiagnosticError(
+                    "ARGUMENT_CONTRACT_INVALID",
+                    "PG维护超时必须大于0且不超过7200秒",
+                    _EXIT_ARGUMENT,
+                )
+            config, _ = load_runtime_config()
+            result = run_pg_maintenance(
+                config,
+                dry_run=bool(args.dry_run),
+                force_full=bool(args.force_full),
+                statement_timeout_seconds=float(args.timeout_seconds),
+            )
+            _emit(result)
+            return _EXIT_OK
         if args.command == "source-tdx-sector-members":
             return _run_source_tdx_sector_members(args)
         if args.command == "source-cache":

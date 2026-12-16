@@ -62,3 +62,24 @@ def register_commands(commands):
     completeness.add_argument(
         "--module", action="append", help="限定派生能力，省略时核对全部现役能力"
     )
+
+    maintain = commands.add_parser(
+        "pg-maintain",
+        help="空闲窗口自动清理 PG 死元组与索引/TOAST 膨胀（含活跃任务安全跳过）",
+    )
+    maintain.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅评估各表膨胀状态与拟执行动作，不实际执行 VACUUM",
+    )
+    maintain.add_argument(
+        "--force-full",
+        action="store_true",
+        help="强制对全部超过最小体积阈值的表执行 VACUUM (FULL, ANALYZE)",
+    )
+    maintain.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=1800.0,
+        help="单条维护语句秒数上限，默认1800秒，最大7200秒",
+    )
