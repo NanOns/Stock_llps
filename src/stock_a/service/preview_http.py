@@ -1162,6 +1162,7 @@ def _baostock_history_payload(
     missing = [
         session.isoformat() for session in sessions if session not in present_dates
     ]
+    reconcile_blocked = bool(history.get("qfq_reconcile_blocked"))
     return {
         **history,
         "history_rows": rows,
@@ -1171,8 +1172,12 @@ def _baostock_history_payload(
             min(present_dates).isoformat() if present_dates else None,
             max(present_dates).isoformat() if present_dates else None,
         ],
-        "history_complete": not missing,
-        "history_status": "COMPLETE" if not missing else "UNKNOWN_HISTORY",
+        "history_complete": (not missing) and (not reconcile_blocked),
+        "history_status": (
+            "QFQ_RECONCILE_REQUIRED"
+            if reconcile_blocked
+            else ("COMPLETE" if not missing else "UNKNOWN_HISTORY")
+        ),
         "source_io_attempted": False,
         "database_write_attempted": False,
         "ddl_executed": False,
@@ -10575,6 +10580,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 if price_coordinate == "FORWARD_ADJUSTED":
                     qfq_history_rows = history["history_rows"]
                     qfq_capture_id = source_capture_id
+                    qfq_reconcile_blocked = bool(history.get("qfq_reconcile_blocked"))
                 else:
                     qfq_history = _read_baostock_history(
                         self.preview_server.state.config,
@@ -10587,13 +10593,18 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     )
                     qfq_history_rows = qfq_history["history_rows"]
                     qfq_capture_id = source_context.get("qfq_source_capture_id")
+                    qfq_reconcile_blocked = bool(
+                        qfq_history.get("qfq_reconcile_blocked")
+                    )
                 qfq_row_capture_ids = {
                     int(r["qfq_source_capture_id"] or r["source_capture_id"])
                     for r in qfq_history_rows
                     if (r.get("qfq_source_capture_id") or r.get("source_capture_id"))
                     is not None
                 }
-                if len(qfq_row_capture_ids) <= 1:
+                if qfq_reconcile_blocked:
+                    qfq_cross_capture_unknown = True
+                elif len(qfq_row_capture_ids) <= 1:
                     qfq_cross_capture_unknown = False
                 else:
                     from stock_a.research.d0_price_facts import (

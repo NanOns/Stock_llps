@@ -306,7 +306,10 @@ def backfill_ex_dividend_qfq_history(
     unreconciled_pg_series: dict[str, BaoAdjustFactorSeries] = {}
     factor_driven_events: dict[str, tuple[date, ...]] = {}
     reconcile_scan_stats: dict[str, int] = {"scanned_symbols": 0, "scanned_rows": 0}
+    reconcile_report: dict[str, dict[str, Any]] = {}
+    unverified_reconcile_symbols: dict[str, list[str]] = {}
     reconciled_no_diff_count = 0
+    reconcile_upper = cutoff if cutoff >= target_session else target_session
     if isinstance(config, Mapping) and "postgresql" in config:
         with source_raw._transaction(
             config, write=False, statement_timeout_ms=30000
@@ -325,22 +328,34 @@ def backfill_ex_dividend_qfq_history(
                 factor_driven_events = detect_factor_driven_rebase_candidates_in_cursor(
                     cursor,
                     factor_series_by_symbol=factor_check_series,
-                    through_session=target_session,
+                    through_session=reconcile_upper,
                     stats_out=reconcile_scan_stats,
+                    reconcile_report_out=reconcile_report,
                 )
         # 将 PG 中已持久化的未对账因子序列并入 known_series_norm，中断恢复时可直接复用（0 次重复网络请求）
         for sym_u, s_obj in unreconciled_pg_series.items():
             known_series_norm.setdefault(sym_u, s_obj)
 
-        # 对 PG 中处于 RECONCILE_REQUIRED 且经精确比较确认与已存历史 QFQ 0 差异的股票，
-        # 原子标记为 RECONCILED（不改 source_raw_daily，不触发派生失效），后续普通日更不再重复扫描。
-        no_diff_series = {
-            sym_u: s_obj
-            for sym_u, s_obj in unreconciled_pg_series.items()
-            if sym_u not in factor_driven_events
-            and sym_u not in detected_events_by_sym
-            and sym_u not in official_exdiv_sym_set
-        }
+        # S09-2：仅当 reconcile_report 明确证明 status == 'VERIFIED_EQUAL'（完整历史非零比较且无缺锚/超区间/后段未核）时，
+        # 才允许将 RECONCILE_REQUIRED 原子标记为 RECONCILED；UNVERIFIED 股严格保留 RECONCILE_REQUIRED。
+        no_diff_series: dict[str, BaoAdjustFactorSeries] = {}
+        for sym_u, s_obj in unreconciled_pg_series.items():
+            if (
+                sym_u in factor_driven_events
+                or sym_u in detected_events_by_sym
+                or sym_u in official_exdiv_sym_set
+            ):
+                continue
+            rep = reconcile_report.get(sym_u)
+            if isinstance(rep, Mapping) and rep.get("status") == "VERIFIED_EQUAL":
+                no_diff_series[sym_u] = s_obj
+            else:
+                reasons = (
+                    list(rep.get("reasons") or ())
+                    if isinstance(rep, Mapping)
+                    else ["RECONCILE_EVIDENCE_MISSING"]
+                )
+                unverified_reconcile_symbols[sym_u] = reasons
         if no_diff_series:
             with source_raw._transaction(
                 config, write=True, statement_timeout_ms=15000
@@ -402,6 +417,7 @@ def backfill_ex_dividend_qfq_history(
             reconcile_scan_stats.get("scanned_rows") or 0
         )
         empty_res["factor_reconciled_no_diff_count"] = reconciled_no_diff_count
+        empty_res["unverified_reconcile_symbols"] = unverified_reconcile_symbols
         return empty_res
 
     # S07-1：进入真实换基外采/落库前做早期 0131 迁移前置阻断，杜绝缺表外采后静默丢弃
@@ -481,7 +497,7 @@ def backfill_ex_dividend_qfq_history(
               AND source_symbol = ANY(%s)
             ORDER BY source_symbol, session_date
             """,
-            (target_session, list(target_symbols)),
+            (reconcile_upper, list(target_symbols)),
         )
         col_names = [desc[0] for desc in cursor.description]
         for raw_tuple in cursor.fetchall():
@@ -618,6 +634,53 @@ def backfill_ex_dividend_qfq_history(
             need_resolve_syms.append(sym)
 
     if need_resolve_syms:
+        from stock_a.application.baostock_local_qfq import RawPrecloseGapEdge
+
+        rebase_gap_edges: dict[str, tuple[RawPrecloseGapEdge, ...]] = {}
+        for sym in need_resolve_syms:
+            rows_map = stored_rows_by_sym.get(sym) or {}
+            sym_edges: list[RawPrecloseGapEdge] = []
+            prev_d: date | None = None
+            prev_c: Decimal | None = None
+            for d in sorted(rows_map):
+                rd = rows_map[d]
+                if rd.get("bar_status") != "TARGET_PRESENT":
+                    continue
+                if (
+                    rd.get("raw_tradestatus_quality") == "OBSERVED"
+                    and str(rd.get("raw_tradestatus_value") or "") == "0"
+                ):
+                    continue
+                if (
+                    rd.get("raw_close_quality") != "OBSERVED"
+                    or rd.get("raw_close") is None
+                ):
+                    continue
+                cur_c = Decimal(str(rd["raw_close"]))
+                if cur_c <= Decimal("0"):
+                    continue
+                cur_pc: Decimal | None = None
+                if (
+                    rd.get("raw_preclose_quality") == "OBSERVED"
+                    and rd.get("raw_preclose") is not None
+                ):
+                    pc_v = Decimal(str(rd["raw_preclose"]))
+                    if pc_v > Decimal("0"):
+                        cur_pc = pc_v
+                if prev_c is not None and cur_pc is not None and cur_pc != prev_c:
+                    sym_edges.append(
+                        RawPrecloseGapEdge(
+                            prev_session=prev_d,
+                            current_session=d,
+                            prev_raw_close=prev_c,
+                            current_raw_preclose=cur_pc,
+                        )
+                    )
+                prev_d = d
+                prev_c = cur_c
+            if sym_edges:
+                rebase_gap_edges[sym] = tuple(sym_edges)
+
         factor_res = resolve_factor_series_for_symbols(
             symbols=need_resolve_syms,
             required_start_by_symbol={
@@ -627,6 +690,8 @@ def backfill_ex_dividend_qfq_history(
             cutoff=cutoff,
             official_sessions=valid_official_window or None,
             config=config,
+            raw_preclose_gap_symbols=tuple(sorted(rebase_gap_edges.keys())),
+            raw_preclose_gap_edges_by_symbol=rebase_gap_edges,
             enforce_quota=enforce_quota,
             bypass_cache=False,
             force_refresh_symbols=need_resolve_syms,
@@ -1171,23 +1236,105 @@ def backfill_ex_dividend_qfq_history(
             (updated_rows, datetime.now(_tz.utc), new_qfq_capture_id),
         )
 
-        # S06/S07/S08：同事务原子持久化本次实际换基落库股票的官方因子序列，
-        # 并在历史换基写入同一事务内标记 history_reconcile_status = 'RECONCILED'（若事务回滚则自动保持 RECONCILE_REQUIRED）
-        persist_factor_resolution_in_cursor(
-            cursor,
-            factor_resolution={
-                "effective_observation_session": cutoff,
-                "refreshed_series_list": tuple(
-                    factor_series_by_sym[s]
-                    for s in validated_symbols
-                    if s in factor_series_by_sym
-                ),
-            },
-            source_capture_id=new_qfq_capture_id,
-            observation_session=cutoff,
-            allowed_symbols=validated_symbols,
-            mark_reconciled=True,
+        # S06/S07/S08/S09-2：同事务原子持久化本次实际换基落库股票的官方因子序列；
+        # 仅当该股在 PG 中不存在 > reconcile_upper 的未核已存行、且全部 <= reconcile_upper 的已存有效行均已合法重写时，
+        # 才允许标记 mark_reconciled=True；仍有后段/未覆盖行的股票严格保留 RECONCILE_REQUIRED。
+        cursor.execute(
+            """
+            SELECT source_symbol,
+                   COUNT(*) FILTER (
+                       WHERE session_date > %s
+                         AND (bar_status = 'TARGET_PRESENT' OR qfq_bar_status = 'TARGET_PRESENT')
+                   ) AS rows_after_upper,
+                   MIN(session_date) FILTER (
+                       WHERE bar_status = 'TARGET_PRESENT'
+                         AND (raw_open_quality = 'OBSERVED' OR raw_high_quality = 'OBSERVED'
+                              OR raw_low_quality = 'OBSERVED' OR raw_close_quality = 'OBSERVED'
+                              OR raw_preclose_quality = 'OBSERVED')
+                   ) AS min_obs_day,
+                   MAX(session_date) FILTER (
+                       WHERE bar_status = 'TARGET_PRESENT'
+                         AND (raw_open_quality = 'OBSERVED' OR raw_high_quality = 'OBSERVED'
+                              OR raw_low_quality = 'OBSERVED' OR raw_close_quality = 'OBSERVED'
+                              OR raw_preclose_quality = 'OBSERVED')
+                   ) AS max_obs_day
+            FROM stock.source_raw_daily
+            WHERE source_symbol = ANY(%s::text[])
+            GROUP BY source_symbol
+            """,
+            (reconcile_upper, list(validated_symbols)),
         )
+        pg_bounds_by_sym = {
+            str(r[0]).upper(): (int(r[1] or 0), r[2], r[3]) for r in cursor.fetchall()
+        }
+        fully_reconciled_syms: list[str] = []
+        partial_reconciled_syms: list[str] = []
+        for sym_v in validated_symbols:
+            rows_after_u, min_obs_d, max_obs_d = pg_bounds_by_sym.get(
+                sym_v, (0, None, None)
+            )
+            s_obj = factor_series_by_sym.get(sym_v)
+            written_count = per_symbol_counts.get(sym_v, 0)
+            if (
+                s_obj is not None
+                and written_count > 0
+                and rows_after_u == 0
+                and min_obs_d is not None
+                and max_obs_d is not None
+                and s_obj.query_start_date <= min_obs_d
+                and s_obj.observed_through_session >= max_obs_d
+            ):
+                fully_reconciled_syms.append(sym_v)
+            else:
+                partial_reconciled_syms.append(sym_v)
+                reasons_p: list[str] = []
+                if rows_after_u > 0:
+                    reasons_p.append("STORED_ROWS_AFTER_REBASE_UPPER")
+                if written_count <= 0 or min_obs_d is None or max_obs_d is None:
+                    reasons_p.append("NO_OBSERVED_ROWS_REBASED")
+                if (
+                    s_obj is None
+                    or (min_obs_d is not None and s_obj.query_start_date > min_obs_d)
+                    or (
+                        max_obs_d is not None
+                        and s_obj.observed_through_session < max_obs_d
+                    )
+                ):
+                    reasons_p.append("FACTOR_RANGE_NOT_COVERING_STORED_HISTORY")
+                unverified_reconcile_symbols[sym_v] = reasons_p
+
+        if fully_reconciled_syms:
+            persist_factor_resolution_in_cursor(
+                cursor,
+                factor_resolution={
+                    "effective_observation_session": cutoff,
+                    "refreshed_series_list": tuple(
+                        factor_series_by_sym[s]
+                        for s in fully_reconciled_syms
+                        if s in factor_series_by_sym
+                    ),
+                },
+                source_capture_id=new_qfq_capture_id,
+                observation_session=cutoff,
+                allowed_symbols=fully_reconciled_syms,
+                mark_reconciled=True,
+            )
+        if partial_reconciled_syms:
+            persist_factor_resolution_in_cursor(
+                cursor,
+                factor_resolution={
+                    "effective_observation_session": cutoff,
+                    "refreshed_series_list": tuple(
+                        factor_series_by_sym[s]
+                        for s in partial_reconciled_syms
+                        if s in factor_series_by_sym
+                    ),
+                },
+                source_capture_id=new_qfq_capture_id,
+                observation_session=cutoff,
+                allowed_symbols=partial_reconciled_syms,
+                mark_reconciled=False,
+            )
 
         # 同事务按真实换基证券与日期标记受影响本日及跨停牌后继有效 Bar 为 PENDING，防换基回写遗漏脏边
         if expected_keys_written:
@@ -1409,4 +1556,5 @@ def backfill_ex_dividend_qfq_history(
             reconcile_scan_stats.get("scanned_rows") or 0
         ),
         "factor_reconciled_no_diff_count": reconciled_no_diff_count,
+        "unverified_reconcile_symbols": unverified_reconcile_symbols,
     }

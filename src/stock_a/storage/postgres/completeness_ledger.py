@@ -3082,11 +3082,14 @@ def verify_and_mark_qfq_exdiv_sessions(
         unreconciled_series = (
             factor_pg.read_unreconciled_adjust_factor_series_in_cursor(cursor)
         )
+        unverified_factor_syms: dict[str, list[str]] = {}
         if unreconciled_series:
+            factor_reconcile_report: dict[str, dict[str, Any]] = {}
             factor_diff_events = detect_factor_driven_rebase_candidates_in_cursor(
                 cursor,
                 factor_series_by_symbol=unreconciled_series,
                 through_session=ordered[-1],
+                reconcile_report_out=factor_reconcile_report,
             )
             ordered_set = set(ordered)
             for f_sym, f_days in factor_diff_events.items():
@@ -3095,6 +3098,12 @@ def verify_and_mark_qfq_exdiv_sessions(
                     matched_days = {ordered[-1]}
                 merged_ev = set(events_by_sym.get(f_sym, ())) | matched_days
                 events_by_sym[f_sym] = tuple(sorted(merged_ev))
+            for f_sym, rep in factor_reconcile_report.items():
+                if (
+                    f_sym not in factor_diff_events
+                    and rep.get("status") == "UNVERIFIED"
+                ):
+                    unverified_factor_syms[f_sym] = list(rep.get("reasons") or ())
 
         rebase_syms_by_day: dict[date, set[str]] = {}
         for sym, ev_days in events_by_sym.items():
@@ -3264,7 +3273,12 @@ def verify_and_mark_qfq_exdiv_sessions(
                 d in missing_preclose_days
                 or d in missing_prev_days
                 or d in unknown_ipo_days
+                or (d == ordered[-1] and bool(unverified_factor_syms))
             ):
+                if d == ordered[-1] and unverified_factor_syms:
+                    unverified_cnt_by_day[d] = int(
+                        unverified_cnt_by_day.get(d, 0)
+                    ) + len(unverified_factor_syms)
                 pending_days.append(d)
             else:
                 clean_days.append(d)
@@ -3314,4 +3328,5 @@ def verify_and_mark_qfq_exdiv_sessions(
             sym: [d.isoformat() for d in days]
             for sym, days in sorted(events_by_sym.items())
         },
+        "unverified_factor_symbols": unverified_factor_syms,
     }

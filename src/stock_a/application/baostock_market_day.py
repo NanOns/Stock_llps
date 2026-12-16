@@ -49,7 +49,7 @@ def fetch_baostock_market_day_window(
     """
     from stock_a.application.baostock_local_qfq import (
         build_local_qfq_records_for_symbols,
-        detect_raw_preclose_gap_dates_by_symbol,
+        detect_raw_preclose_gap_edges_by_symbol,
         resolve_factor_series_for_symbols,
     )
     from stock_a.application.trading_day_resolver import (
@@ -437,8 +437,8 @@ def fetch_baostock_market_day_window(
             eligible_qfq_syms.append(sym)
 
         if eligible_qfq_syms:
-            # S07-2 / S08：真实接入 RAW preclose 断口日期护栏（含首次承接与跨 PG 停牌前收对比）
-            raw_gap_dates_map = detect_raw_preclose_gap_dates_by_symbol(
+            # S07-2 / S08 / S09-3：真实接入 RAW preclose 有效 Bar 断口边护栏（支持跨停牌除权与稀疏补缺）
+            raw_gap_edges_map = detect_raw_preclose_gap_edges_by_symbol(
                 raw_obs_by_sym, config=config
             )
             factor_resolution = resolve_factor_series_for_symbols(
@@ -450,8 +450,8 @@ def fetch_baostock_market_day_window(
                 config=config,
                 enforce_quota=enforce_quota,
                 bypass_cache=bypass_cache,
-                raw_preclose_gap_symbols=tuple(sorted(raw_gap_dates_map.keys())),
-                raw_preclose_gap_dates_by_symbol=raw_gap_dates_map,
+                raw_preclose_gap_symbols=tuple(sorted(raw_gap_edges_map.keys())),
+                raw_preclose_gap_edges_by_symbol=raw_gap_edges_map,
                 query_timeout_seconds=timeout_s,
                 sdk_loader=sdk_loader,
                 progress_callback=progress_callback,

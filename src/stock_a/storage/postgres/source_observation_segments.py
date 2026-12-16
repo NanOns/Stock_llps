@@ -1904,6 +1904,22 @@ def read_source_observation_segment_followups(
             for horizon, endpoint in due_by_horizon.items()
             if endpoint is not None and endpoint <= cutoff
         ]
+        from stock_a.storage.postgres import completeness_ledger
+
+        blocked_forward_horizons: set[int] = set()
+        for horizon in due_horizons:
+            fwd_state = completeness_ledger.get_module_session_read_state_in_cursor(
+                cursor,
+                module_code="FORWARD_PATH",
+                target_session=target,
+                scope_key=f"H:{horizon}",
+                legacy_readback=True,
+            )
+            if fwd_state["blocked"]:
+                blocked_forward_horizons.add(horizon)
+        valid_due_horizons = [
+            h for h in due_horizons if h not in blocked_forward_horizons
+        ]
         forward_rows: dict[tuple[int, str, int], list[tuple[Any, ...]]] = {}
         source_capture_ids = {row[3] for row in anchors.values()}
         for source_capture_id in source_capture_ids:
@@ -1913,7 +1929,7 @@ def read_source_observation_segment_followups(
                 if row[3] == source_capture_id
             ]
             symbols = sorted({row[4] for _, row in capture_anchors})
-            if not due_horizons:
+            if not valid_due_horizons:
                 continue
             cursor.execute(
                 """SELECT target_session,source_capture_id,source_symbol,
@@ -1929,7 +1945,7 @@ def read_source_observation_segment_followups(
                      AND horizon=ANY(%s) AND endpoint_session<=%s
                    ORDER BY source_capture_id,source_symbol,horizon,
                             path_rule_version,calendar_revision""",
-                (target, source_capture_id, symbols, due_horizons, cutoff),
+                (target, source_capture_id, symbols, valid_due_horizons, cutoff),
             )
             stored = cursor.fetchall()
             for enrollment_id, anchor in capture_anchors:
@@ -2031,6 +2047,7 @@ def read_source_observation_segment_followups(
                     forward_rows.get((enrollment_id, anchor[4], anchor[3]), []),
                     due_by_horizon,
                     cutoff=cutoff,
+                    blocked_horizons=blocked_forward_horizons,
                 ),
                 "reader": "PG只读已持久化来源规则观察段",
             }

@@ -420,10 +420,7 @@ def run_ex_dividend_rebase_in_source_stage(
     )
     from stock_a.storage.postgres import data_jobs as data_job_pg
 
-    if (
-        plan.get("mode") != "MANUAL_DAILY"
-        and not bool(plan.get("_pending_exdiv_rebase_only"))
-    ) or not sessions:
+    if not sessions:
         return None, final_px_check, resolved_target_capture, None, None
 
     target_day = (
@@ -921,10 +918,17 @@ def execute_pending_exdiv_rebase_on_complete_prices(
     effective_sessions = tuple(
         sorted({d for d in scan_sessions if type(d) is date and d <= cutoff})
     )
-    should_check_exdiv = (
-        plan.get("mode") == "MANUAL_DAILY"
-        or bool(plan.get("_pending_exdiv_rebase_only"))
-    ) and bool(effective_sessions)
+    should_check_exdiv = False
+    if effective_sessions:
+        if plan.get("mode") == "MANUAL_DAILY" or bool(
+            plan.get("_pending_exdiv_rebase_only")
+        ):
+            should_check_exdiv = True
+        else:
+            pending_days, _ = detect_pending_exdiv_sessions_for_scope(
+                config, sessions=effective_sessions
+            )
+            should_check_exdiv = bool(pending_days)
     if not should_check_exdiv:
         return {
             "status": "ALREADY_COMPLETE",

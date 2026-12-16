@@ -3477,6 +3477,69 @@ def _read_price_rows(
         )
 
 
+def _find_reconcile_blocked_qfq_symbols_in_cursor(
+    cursor: Any,
+    *,
+    source_symbols: Sequence[str],
+    sessions: Sequence[date],
+    rows: Sequence[Mapping[str, Any]] | None = None,
+) -> set[str]:
+    """S09-4(a)：在当前只读事务内识别处于 RECONCILE_REQUIRED 且窗口可能混坐标的 QFQ 证券。
+
+    保护规则：
+    - 0131 因子表未迁移时返回空集；
+    - 无关股票（RECONCILED 或未入表）返回空集；
+    - 此前内部同基且严格早于最新除权生效日与观察日（max(sessions) < latest_divid_operate_date
+      且 max(sessions) < observed_through_session，且窗口内仅单一 qfq_source_capture_id）的合法旧事实放行。
+    """
+    if not source_symbols or not sessions:
+        return set()
+    from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
+
+    if not factor_pg.adjust_factor_tables_available(cursor):
+        return set()
+
+    norm_syms = sorted({str(s).strip().upper() for s in source_symbols if s})
+    if not norm_syms:
+        return set()
+    cursor.execute(
+        """
+        SELECT source_symbol, latest_divid_operate_date, observed_through_session
+        FROM stock.source_baostock_adjust_factor_coverage
+        WHERE source_symbol = ANY(%s::text[])
+          AND history_reconcile_status = 'RECONCILE_REQUIRED'
+        """,
+        (norm_syms,),
+    )
+    pending_rows = cursor.fetchall()
+    if not pending_rows:
+        return set()
+
+    max_sess = max(sessions)
+    cap_ids_by_sym: dict[str, set[int]] = {}
+    if rows is not None:
+        for r in rows:
+            sym_u = str(r.get("source_symbol") or "").strip().upper()
+            cap_id = r.get("qfq_source_capture_id") or r.get("source_capture_id")
+            if sym_u and isinstance(cap_id, int):
+                cap_ids_by_sym.setdefault(sym_u, set()).add(cap_id)
+
+    blocked: set[str] = set()
+    for sym_raw, latest_op, obs_through in pending_rows:
+        sym_u = str(sym_raw).upper()
+        cap_ids = cap_ids_by_sym.get(sym_u, set())
+        if (
+            latest_op is not None
+            and obs_through is not None
+            and max_sess < latest_op
+            and max_sess < obs_through
+            and len(cap_ids) <= 1
+        ):
+            continue
+        blocked.add(sym_u)
+    return blocked
+
+
 def read_baostock_price_history_rows_cursor(
     cursor: Any,
     *,
@@ -3485,6 +3548,7 @@ def read_baostock_price_history_rows_cursor(
     sessions: Sequence[date],
     cutoff: date,
     price_coordinate: str,
+    enforce_qfq_reconcile: bool = True,
 ) -> list[dict[str, Any]]:
     """在调用方同一只读快照内读取RAW或QFQ typed日线（可选兼容source_capture_id过滤）。"""
     _require_price_field_quality_migration(cursor)
@@ -3556,6 +3620,19 @@ def read_baostock_price_history_rows_cursor(
             _price_row_payload(dict(zip(names, row, strict=True)), price_coordinate)
             for row in cursor.fetchall()
         )
+    if price_coordinate == QFQ_COORDINATE and enforce_qfq_reconcile and result:
+        blocked_syms = _find_reconcile_blocked_qfq_symbols_in_cursor(
+            cursor,
+            source_symbols=normalized_symbols,
+            sessions=sessions,
+            rows=result,
+        )
+        if blocked_syms:
+            result = [
+                r
+                for r in result
+                if str(r.get("source_symbol") or "").upper() not in blocked_syms
+            ]
     return result
 
 
@@ -3608,14 +3685,31 @@ def read_baostock_price_history(
         raise BaoStockPriceFactsError(
             "PRICE_READ_WINDOW_INVALID", "历史价格读取须以目标会话结束并保持递增"
         )
-    rows = _read_price_rows(
-        config,
-        source_symbol=normalized_symbol,
-        source_capture_id=source_capture_id,
-        sessions=target_sessions,
-        cutoff=cutoff,
-        price_coordinate=price_coordinate,
-    )
+    qfq_reconcile_blocked = False
+    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+        _conn_h,
+        cursor_h,
+        _scope_h,
+    ):
+        rows = read_baostock_price_history_rows_cursor(
+            cursor_h,
+            source_symbols=(normalized_symbol,),
+            source_capture_id=source_capture_id,
+            sessions=target_sessions,
+            cutoff=cutoff,
+            price_coordinate=price_coordinate,
+            enforce_qfq_reconcile=False,
+        )
+        if price_coordinate == QFQ_COORDINATE:
+            blocked_syms = _find_reconcile_blocked_qfq_symbols_in_cursor(
+                cursor_h,
+                source_symbols=(normalized_symbol,),
+                sessions=target_sessions,
+                rows=rows,
+            )
+            if normalized_symbol in blocked_syms:
+                qfq_reconcile_blocked = True
+                rows = []
     rows_by_session = {row["session_date"].isoformat(): row for row in rows}
     missing_sessions = [
         session.isoformat()
@@ -3623,7 +3717,9 @@ def read_baostock_price_history(
         if session.isoformat() not in rows_by_session
     ]
     return {
-        "status": "NOT_COMPUTED"
+        "status": "INCOMPLETE"
+        if qfq_reconcile_blocked
+        else "NOT_COMPUTED"
         if not rows
         else "INCOMPLETE"
         if missing_sessions
@@ -3640,6 +3736,10 @@ def read_baostock_price_history(
         if starts_at_target
         else "ENDS_AT_TARGET",
         "missing_sessions": missing_sessions,
+        "qfq_reconcile_blocked": qfq_reconcile_blocked,
+        "qfq_reconcile_reason": (
+            "QFQ_FACTOR_RECONCILE_REQUIRED" if qfq_reconcile_blocked else None
+        ),
         "database_write_attempted": False,
         "source_io_attempted": False,
     }
@@ -3815,6 +3915,21 @@ def read_baostock_price_history_batch(
             _price_row_payload(dict(zip(names, values, strict=True)), price_coordinate)
             for values in cursor.fetchall()
         ]
+        unreconciled_qfq_syms: set[str] = set()
+        if price_coordinate == QFQ_COORDINATE:
+            unreconciled_qfq_syms = _find_reconcile_blocked_qfq_symbols_in_cursor(
+                cursor,
+                source_symbols=symbols,
+                sessions=target_sessions,
+                rows=rows,
+            )
+            if unreconciled_qfq_syms:
+                rows = [
+                    r
+                    for r in rows
+                    if str(r.get("source_symbol") or "").upper()
+                    not in unreconciled_qfq_syms
+                ]
         coverage = []
         if include_coverage and source_capture_id is not None:
             cursor.execute(
@@ -4104,16 +4219,24 @@ def read_baostock_price_history_batch(
                     }
                 )
     next_offset = offset + len(rows) if offset + len(rows) < total else None
+    batch_status = (
+        "INCOMPLETE"
+        if unreconciled_qfq_syms
+        else (
+            "AVAILABLE"
+            if all(item["coverage_status"] == "COMPLETE" for item in coverage)
+            else "INCOMPLETE"
+        )
+    )
     return {
-        "status": "AVAILABLE"
-        if all(item["coverage_status"] == "COMPLETE" for item in coverage)
-        else "INCOMPLETE",
+        "status": batch_status,
         "source_capture_id": source_capture_id,
         "price_coordinate": price_coordinate,
         "target_sessions": [item.isoformat() for item in target_sessions],
         "cutoff": cutoff.isoformat(),
         "rows": rows,
         "coverage": coverage,
+        "unreconciled_qfq_symbols": sorted(unreconciled_qfq_syms),
         "page": {
             "offset": offset,
             "limit": limit,

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from time import perf_counter
@@ -59,6 +60,54 @@ def _valid_clock_pair(
     return raw_s, raw_c, dt_s, dt_c
 
 
+@dataclass(frozen=True)
+class RawPrecloseGapEdge:
+    """真实相邻有效交易 Bar 之间的 RAW preclose 断口边（跨停牌/稀疏补缺安全）。"""
+
+    prev_session: date | None
+    current_session: date
+    prev_raw_close: Decimal
+    current_raw_preclose: Decimal
+
+
+def verify_gap_edge_explained_by_factor_series(
+    edge: RawPrecloseGapEdge,
+    series: BaoAdjustFactorSeries,
+) -> tuple[bool, str]:
+    """核证单条真实有效 Bar RAW 断口边是否被官方因子序列合法解释且 QFQ 连续。"""
+    from stock_a.sources.baostock.adjust_factors import (
+        resolve_applicable_fore_adjust_factor,
+    )
+
+    if edge.prev_session is not None:
+        has_event = any(
+            edge.prev_session < r.divid_operate_date <= edge.current_session
+            for r in series.rows
+        )
+    else:
+        has_event = any(
+            r.divid_operate_date == edge.current_session for r in series.rows
+        )
+    if not has_event:
+        return False, "RAW_PRECLOSE_GAP_FACTOR_EVENT_MISSING"
+
+    if edge.prev_session is not None:
+        try:
+            f_prev = resolve_applicable_fore_adjust_factor(series, edge.prev_session)
+            f_cur = resolve_applicable_fore_adjust_factor(series, edge.current_session)
+        except BaoAdjustFactorError:
+            return False, "RAW_PRECLOSE_GAP_FACTOR_ANCHOR_MISSING"
+        qfq_prev_close = edge.prev_raw_close * f_prev
+        qfq_cur_preclose = edge.current_raw_preclose * f_cur
+        if qfq_prev_close <= Decimal("0") or qfq_cur_preclose <= Decimal("0"):
+            return False, "RAW_PRECLOSE_GAP_FACTOR_CONTINUITY_MISMATCH"
+        abs_diff = abs(qfq_cur_preclose - qfq_prev_close)
+        rel_diff = abs_diff / qfq_prev_close
+        if abs_diff > Decimal("0.01") and rel_diff > Decimal("0.005"):
+            return False, "RAW_PRECLOSE_GAP_FACTOR_CONTINUITY_MISMATCH"
+    return True, "OK"
+
+
 def resolve_factor_series_for_symbols(
     *,
     symbols: Sequence[str],
@@ -72,6 +121,8 @@ def resolve_factor_series_for_symbols(
     force_refresh_symbols: Sequence[str] = (),
     raw_preclose_gap_symbols: Sequence[str] = (),
     raw_preclose_gap_dates_by_symbol: Mapping[str, Sequence[date]] | None = None,
+    raw_preclose_gap_edges_by_symbol: Mapping[str, Sequence[RawPrecloseGapEdge]]
+    | None = None,
     allow_confirmed_event_removal: bool = False,
     query_timeout_seconds: float = 30.0,
     max_api_calls_per_batch: int | None = None,
@@ -146,6 +197,17 @@ def resolve_factor_series_for_symbols(
         for s in force_refresh_symbols
         if (norm := normalize_baostock_symbol(s)) is not None
     }
+    gap_edges_map: dict[str, tuple[RawPrecloseGapEdge, ...]] = {}
+    if isinstance(raw_preclose_gap_edges_by_symbol, Mapping):
+        for raw_k, raw_edges in raw_preclose_gap_edges_by_symbol.items():
+            norm = normalize_baostock_symbol(raw_k)
+            if norm is None:
+                continue
+            valid_edges = tuple(
+                e for e in (raw_edges or ()) if isinstance(e, RawPrecloseGapEdge)
+            )
+            if valid_edges:
+                gap_edges_map[norm] = valid_edges
     gap_dates_map: dict[str, frozenset[date]] = {}
     if isinstance(raw_preclose_gap_dates_by_symbol, Mapping):
         for raw_k, raw_ds in raw_preclose_gap_dates_by_symbol.items():
@@ -155,11 +217,15 @@ def resolve_factor_series_for_symbols(
             ds = frozenset(d for d in (raw_ds or ()) if type(d) is date)
             if ds:
                 gap_dates_map[norm] = ds
-    gap_set = {
-        norm
-        for s in raw_preclose_gap_symbols
-        if (norm := normalize_baostock_symbol(s)) is not None
-    } | set(gap_dates_map.keys())
+    gap_set = (
+        {
+            norm
+            for s in raw_preclose_gap_symbols
+            if (norm := normalize_baostock_symbol(s)) is not None
+        }
+        | set(gap_dates_map.keys())
+        | set(gap_edges_map.keys())
+    )
 
     # 1. 优先只读加载 PG 已有单股因子覆盖（0131 未迁移时自动返回 {}，不报错）
     stored_series: dict[str, BaoAdjustFactorSeries] = {}
@@ -685,21 +751,57 @@ def resolve_factor_series_for_symbols(
                 failed_symbols[sym] = "SYMBOL_FACTOR_NOT_READY_YET"
                 continue
         else:
-            # S08 护栏 2：非空旧因子/截短响应/漏项完整性校验（非空绝不等于完整或已就绪！）
-            # (2a) 命中 RAW preclose 断口：
-            #      - 已有旧覆盖且返回序列与旧序列完全一致（基准早于 effective_obs）-> 拒收旧滞后因子；
-            #      - 无论是否首次承接（含 existing is None），若已知具体断口日期而新非空序列缺失该断口日事件 -> 拒收！
-            if (
+            # S08 / S09-3 护栏 2：非空旧因子/截短响应/漏项完整性校验（按真实有效 Bar 边核证，支持跨停牌除权与历史已覆盖事件）
+            sym_gap_edges = gap_edges_map.get(sym)
+            sym_gap_dates = gap_dates_map.get(sym)
+            if sym_gap_edges:
+                cand_series = BaoAdjustFactorSeries(
+                    source_symbol=sym,
+                    source_code=sym.lower(),
+                    query_start_date=sym_start,
+                    observed_through_session=effective_obs,
+                    coverage_status="COMPLETE_EVENTS",
+                    rows=factor_rows,
+                    observed_started_at=dt_s,
+                    observed_completed_at=dt_c,
+                    query_end_date=cutoff,
+                )
+                edge_fail_code: str | None = None
+                for g_edge in sym_gap_edges:
+                    ok_edge, reason_edge = verify_gap_edge_explained_by_factor_series(
+                        g_edge, cand_series
+                    )
+                    if not ok_edge:
+                        edge_fail_code = reason_edge
+                        break
+                if edge_fail_code is not None:
+                    if (
+                        existing is not None
+                        and factor_rows == existing.rows
+                        and existing.observed_through_session < effective_obs
+                    ):
+                        failed_symbols[sym] = "RAW_PRECLOSE_GAP_FACTOR_STALE"
+                    else:
+                        failed_symbols[sym] = edge_fail_code
+                    continue
+            elif sym_gap_dates:
+                if any(g_d not in rows_by_op for g_d in sym_gap_dates):
+                    if (
+                        existing is not None
+                        and factor_rows == existing.rows
+                        and existing.observed_through_session < effective_obs
+                    ):
+                        failed_symbols[sym] = "RAW_PRECLOSE_GAP_FACTOR_STALE"
+                    else:
+                        failed_symbols[sym] = "RAW_PRECLOSE_GAP_FACTOR_EVENT_MISSING"
+                    continue
+            elif (
                 sym in gap_set
                 and existing is not None
                 and factor_rows == existing.rows
                 and existing.observed_through_session < effective_obs
             ):
                 failed_symbols[sym] = "RAW_PRECLOSE_GAP_FACTOR_STALE"
-                continue
-            sym_gap_dates = gap_dates_map.get(sym)
-            if sym_gap_dates and any(g_d not in rows_by_op for g_d in sym_gap_dates):
-                failed_symbols[sym] = "RAW_PRECLOSE_GAP_FACTOR_EVENT_MISSING"
                 continue
 
             # (2b) 已有完整历史多事件时，新非空响应若漏掉区间内任一已知旧事件日期（如较旧截短响应或网络截断），
@@ -973,24 +1075,26 @@ def build_local_qfq_records_for_symbols(
     }
 
 
-def detect_raw_preclose_gap_dates_by_symbol(
+def detect_raw_preclose_gap_edges_by_symbol(
     raw_observations_by_symbol: Mapping[
         str,
         Mapping[date, tuple[BaoDailyObservation, tuple[str, ...], datetime, str, str]],
     ],
     *,
     config: Mapping[str, Any] | None = None,
-) -> dict[str, tuple[date, ...]]:
-    """基于合法 RAW3 前收与紧邻前序有效交易 Bar 收盘价，精确检测每只证券的 RAW preclose 断口日期（含跨停牌）。"""
+) -> dict[str, tuple[RawPrecloseGapEdge, ...]]:
+    """S09-3：基于真实紧邻前序有效交易 Bar（综合本次输入与 PG 已存历史，自动跳过停牌日），精确检测 RAW preclose 断口边。
+
+    - 解决跨停牌除权（事件生效日在停牌期，复牌日不等于除权日）与稀疏补缺（PG 已有中间有效 Bar）误判；
+    - 严禁吞掉 PG 预检异常后宣称无断口。
+    """
     from stock_a.sources.baostock.adjust_factors import _fraction_to_exact_decimal
 
-    gap_dates_by_sym: dict[str, set[date]] = {}
-    first_obs_by_sym: dict[str, tuple[date, Decimal]] = {}
-
+    valid_bars_by_sym: dict[str, list[tuple[date, Decimal, Decimal | None]]] = {}
     for sym, obs_map in raw_observations_by_symbol.items():
         if not obs_map:
             continue
-        prev_close: Decimal | None = None
+        bars: list[tuple[date, Decimal, Decimal | None]] = []
         for d in sorted(obs_map):
             obs = obs_map[d][0]
             if (
@@ -1008,24 +1112,23 @@ def detect_raw_preclose_gap_dates_by_symbol(
                 pc_dec = _fraction_to_exact_decimal(obs.preclose.value)
                 if pc_dec > Decimal("0"):
                     cur_preclose = pc_dec
-            if prev_close is None:
-                if cur_preclose is not None:
-                    first_obs_by_sym[sym] = (d, cur_preclose)
-            elif cur_preclose is not None and cur_preclose != prev_close:
-                gap_dates_by_sym.setdefault(sym, set()).add(d)
-            prev_close = cur_close
+            bars.append((d, cur_close, cur_preclose))
+        if bars:
+            valid_bars_by_sym[sym] = bars
 
-    # 跨窗口首日核验：一次批量只读 LATERAL 查 PG 中窗口首日之前的紧邻有效 RAW Bar（自动跳过停牌日）
-    need_pg_check = {
-        sym: val
-        for sym, val in first_obs_by_sym.items()
-        if val[0] not in gap_dates_by_sym.get(sym, ())
-    }
-    if need_pg_check and isinstance(config, Mapping) and "postgresql" in config:
+    # 对所有带有效 preclose 的待核交易日，一次批量只读 LATERAL 查 PG 紧邻前序有效交易 Bar（跳过停牌日）
+    pg_prev_by_sym_day: dict[tuple[str, date], tuple[date, Decimal]] = {}
+    query_syms: list[str] = []
+    query_days: list[date] = []
+    for sym, bars in valid_bars_by_sym.items():
+        for d, _cur_c, cur_pc in bars:
+            if cur_pc is not None:
+                query_syms.append(sym)
+                query_days.append(d)
+
+    if query_syms and isinstance(config, Mapping) and "postgresql" in config:
         from stock_a.storage.postgres import source_raw
 
-        syms_list = sorted(need_pg_check)
-        first_dates = [need_pg_check[s][0] for s in syms_list]
         try:
             with source_raw._transaction(
                 config, write=False, statement_timeout_ms=15000
@@ -1034,15 +1137,15 @@ def detect_raw_preclose_gap_dates_by_symbol(
                     """
                     WITH targets AS (
                         SELECT unnest(%s::text[]) AS source_symbol,
-                               unnest(%s::date[]) AS first_session
+                               unnest(%s::date[]) AS cur_session
                     )
-                    SELECT t.source_symbol, prev.raw_close
+                    SELECT t.source_symbol, t.cur_session, prev.session_date, prev.raw_close
                     FROM targets t
                     CROSS JOIN LATERAL (
-                        SELECT p.raw_close
+                        SELECT p.session_date, p.raw_close
                         FROM stock.source_raw_daily p
                         WHERE p.source_symbol = t.source_symbol
-                          AND p.session_date < t.first_session
+                          AND p.session_date < t.cur_session
                           AND p.bar_status = 'TARGET_PRESENT'
                           AND p.raw_close_quality = 'OBSERVED'
                           AND p.raw_close > 0
@@ -1054,18 +1157,65 @@ def detect_raw_preclose_gap_dates_by_symbol(
                         LIMIT 1
                     ) prev
                     """,
-                    (syms_list, first_dates),
+                    (query_syms, query_days),
                 )
                 for row in cursor.fetchall():
-                    s_u = str(row[0]).upper()
-                    prev_pg_close = Decimal(str(row[1]))
-                    fd, first_pc = need_pg_check[s_u]
-                    if first_pc != prev_pg_close:
-                        gap_dates_by_sym.setdefault(s_u, set()).add(fd)
-        except Exception:  # noqa: BLE001
-            pass
+                    pg_prev_by_sym_day[(str(row[0]).upper(), row[1])] = (
+                        row[2],
+                        Decimal(str(row[3])),
+                    )
+        except Exception as exc:  # noqa: BLE001
+            raise BaoAdjustFactorError(
+                "RAW_PRECLOSE_GAP_PG_CHECK_FAILED",
+                f"RAW preclose 紧邻前序有效 Bar PG 只读预检失败，拒绝假定无断口：{exc}",
+            ) from exc
 
-    return {s: tuple(sorted(ds)) for s, ds in sorted(gap_dates_by_sym.items()) if ds}
+    gap_edges_by_sym: dict[str, list[RawPrecloseGapEdge]] = {}
+    for sym, bars in sorted(valid_bars_by_sym.items()):
+        mem_prev_day: date | None = None
+        mem_prev_close: Decimal | None = None
+        for d, cur_close, cur_preclose in bars:
+            if cur_preclose is not None:
+                pg_prev = pg_prev_by_sym_day.get((sym.upper(), d))
+                real_prev_day: date | None = mem_prev_day
+                real_prev_close: Decimal | None = mem_prev_close
+                if pg_prev is not None:
+                    pg_d, pg_c = pg_prev
+                    if real_prev_day is None or pg_d > real_prev_day:
+                        real_prev_day = pg_d
+                        real_prev_close = pg_c
+                if real_prev_close is not None and cur_preclose != real_prev_close:
+                    gap_edges_by_sym.setdefault(sym, []).append(
+                        RawPrecloseGapEdge(
+                            prev_session=real_prev_day,
+                            current_session=d,
+                            prev_raw_close=real_prev_close,
+                            current_raw_preclose=cur_preclose,
+                        )
+                    )
+            mem_prev_day = d
+            mem_prev_close = cur_close
+
+    return {s: tuple(edges) for s, edges in sorted(gap_edges_by_sym.items()) if edges}
+
+
+def detect_raw_preclose_gap_dates_by_symbol(
+    raw_observations_by_symbol: Mapping[
+        str,
+        Mapping[date, tuple[BaoDailyObservation, tuple[str, ...], datetime, str, str]],
+    ],
+    *,
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, tuple[date, ...]]:
+    """基于合法 RAW3 前收与紧邻前序有效交易 Bar 收盘价，精确检测每只证券的 RAW preclose 断口日期（含跨停牌与稀疏补缺）。"""
+    edges_map = detect_raw_preclose_gap_edges_by_symbol(
+        raw_observations_by_symbol, config=config
+    )
+    return {
+        s: tuple(sorted({e.current_session for e in edges}))
+        for s, edges in edges_map.items()
+        if edges
+    }
 
 
 def detect_raw_preclose_gap_symbols(
@@ -1247,13 +1397,13 @@ def detect_factor_driven_rebase_candidates_in_cursor(
     factor_series_by_symbol: Mapping[str, BaoAdjustFactorSeries],
     through_session: date,
     stats_out: dict[str, int] | None = None,
+    reconcile_report_out: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, tuple[date, ...]]:
-    """S07-3 / S08：仅对需要核对的受影响证券（待对账/新增变更/中断恢复），精确比较 PG 已存 RAW3*foreAdjustFactor 与已存 QFQ2。
+    """S07-3 / S08 / S09-2：对受影响证券精确比较 PG 已存 RAW3*foreAdjustFactor 与已存 QFQ2，并输出三态核证证据。
 
-    - 绝不因 0131 因子表为空而标脏全市场；
-    - 精准捕获小额除权、跨停牌/断档多事件、官方旧事件因子更正及存量首次承接基准不一致；
-    - 因子与已存 QFQ 完全一致时返回空，避免无意义重算；
-    - 若传入 stats_out，精确回报本次实际扫描的股数与历史行数。
+    - 严禁把零行、缺因子锚点、超因子覆盖区间、缺 QFQ 或存在 > through_session 的已存行当成“相等”；
+    - reconcile_report_out（若提供）为每只股票记录 status ∈ {'DIFF', 'VERIFIED_EQUAL', 'UNVERIFIED'} 及精确原因；
+    - 仅当 status == 'VERIFIED_EQUAL' 时才允许上游将 RECONCILE_REQUIRED 关闭为 RECONCILED。
     """
     from stock_a.sources.baostock.adjust_factors import (
         resolve_applicable_fore_adjust_factor,
@@ -1269,6 +1419,8 @@ def detect_factor_driven_rebase_candidates_in_cursor(
         """
         SELECT source_symbol,
                session_date,
+               bar_status,
+               qfq_bar_status,
                raw_open, raw_open_quality,
                raw_high, raw_high_quality,
                raw_low, raw_low_quality,
@@ -1277,60 +1429,136 @@ def detect_factor_driven_rebase_candidates_in_cursor(
                qfq_open, qfq_high, qfq_low, qfq_close, qfq_preclose
         FROM stock.source_raw_daily
         WHERE source_symbol = ANY(%s::text[])
-          AND session_date <= %s
-          AND bar_status = 'TARGET_PRESENT'
-          AND qfq_bar_status = 'TARGET_PRESENT'
         ORDER BY source_symbol, session_date
         """,
-        (syms, through_session),
+        (syms,),
     )
     fetched_rows = cursor.fetchall()
     if isinstance(stats_out, dict):
         stats_out["scanned_symbols"] = len(syms)
         stats_out["scanned_rows"] = len(fetched_rows)
-    diff_dates_by_sym: dict[str, list[date]] = {}
+
+    per_sym_stats: dict[str, dict[str, Any]] = {
+        sym: {
+            "total_rows": 0,
+            "rows_after_through": 0,
+            "compared_rows": 0,
+            "uncovered_range_rows": 0,
+            "anchor_error_rows": 0,
+            "missing_qfq_rows": 0,
+            "diff_dates": [],
+        }
+        for sym in syms
+    }
+
     for row in fetched_rows:
         sym = str(row[0]).upper()
         sdate = row[1]
+        bar_status = str(row[2] or "")
+        qfq_bar_status = str(row[3] or "")
+        st = per_sym_stats.get(sym)
         series = factor_series_by_symbol.get(sym)
-        if (
-            series is None
-            or sdate < series.query_start_date
-            or sdate > series.observed_through_session
-        ):
+        if st is None or series is None:
+            continue
+        st["total_rows"] += 1
+
+        if sdate > through_session:
+            if bar_status == "TARGET_PRESENT" or qfq_bar_status == "TARGET_PRESENT":
+                st["rows_after_through"] += 1
+            continue
+
+        pairs = (
+            (row[4], row[5], row[14]),
+            (row[6], row[7], row[15]),
+            (row[8], row[9], row[16]),
+            (row[10], row[11], row[17]),
+            (row[12], row[13], row[18]),
+        )
+        has_observed_raw_price = any(
+            raw_q == "OBSERVED" and raw_val is not None for raw_val, raw_q, _ in pairs
+        )
+        if bar_status != "TARGET_PRESENT":
+            # 合法无 Bar（如 TARGET_MISSING）不要求虚构价格，但若 QFQ 侧却有行则视为未核证异常
+            if qfq_bar_status == "TARGET_PRESENT":
+                st["missing_qfq_rows"] += 1
+            continue
+        if not has_observed_raw_price:
+            # 合法停牌/无观测价行按旧合同不要求虚构价格
+            continue
+        if qfq_bar_status != "TARGET_PRESENT":
+            st["missing_qfq_rows"] += 1
+            continue
+        if sdate < series.query_start_date or sdate > series.observed_through_session:
+            st["uncovered_range_rows"] += 1
             continue
         try:
             factor = resolve_applicable_fore_adjust_factor(series, sdate)
         except BaoAdjustFactorError:
+            st["anchor_error_rows"] += 1
             continue
-        pairs = (
-            (row[2], row[3], row[12]),
-            (row[4], row[5], row[13]),
-            (row[6], row[7], row[14]),
-            (row[8], row[9], row[15]),
-            (row[10], row[11], row[16]),
-        )
+
+        row_compared = False
         changed = False
         for raw_val, raw_q, stored_qfq in pairs:
             if raw_q != "OBSERVED" or raw_val is None:
                 continue
+            row_compared = True
             expected_qfq = Decimal(str(raw_val)) * factor
             if stored_qfq is None or Decimal(str(stored_qfq)) != expected_qfq:
                 changed = True
                 break
+        if row_compared:
+            st["compared_rows"] += 1
         if changed:
-            diff_dates_by_sym.setdefault(sym, []).append(sdate)
+            st["diff_dates"].append(sdate)
 
     out: dict[str, tuple[date, ...]] = {}
-    for sym, ch_days in diff_dates_by_sym.items():
+    for sym in syms:
+        st = per_sym_stats[sym]
         series = factor_series_by_symbol[sym]
-        min_ch = min(ch_days)
-        ev_days = tuple(
-            r.divid_operate_date
-            for r in series.rows
-            if min_ch < r.divid_operate_date <= through_session
-        )
-        out[sym] = ev_days if ev_days else (min_ch,)
+        ch_days: list[date] = st["diff_dates"]
+        if ch_days:
+            min_ch = min(ch_days)
+            ev_days = tuple(
+                r.divid_operate_date
+                for r in series.rows
+                if min_ch < r.divid_operate_date <= through_session
+            )
+            out[sym] = ev_days if ev_days else (min_ch,)
+            sym_status = "DIFF"
+            sym_reasons: tuple[str, ...] = ()
+        else:
+            reasons_list: list[str] = []
+            if st["total_rows"] == 0:
+                reasons_list.append("ZERO_STORED_ROWS")
+            if st["rows_after_through"] > 0:
+                reasons_list.append("STORED_ROWS_AFTER_THROUGH_SESSION")
+            if st["uncovered_range_rows"] > 0:
+                reasons_list.append("FACTOR_RANGE_NOT_COVERING_STORED_HISTORY")
+            if st["anchor_error_rows"] > 0:
+                reasons_list.append("FACTOR_ANCHOR_MISSING")
+            if st["missing_qfq_rows"] > 0:
+                reasons_list.append("MISSING_QFQ_FOR_PRESENT_RAW")
+            if st["compared_rows"] == 0:
+                reasons_list.append("ZERO_COMPARED_PRICE_ROWS")
+            if reasons_list:
+                sym_status = "UNVERIFIED"
+                sym_reasons = tuple(reasons_list)
+            else:
+                sym_status = "VERIFIED_EQUAL"
+                sym_reasons = ()
+        if isinstance(reconcile_report_out, dict):
+            reconcile_report_out[sym] = {
+                "status": sym_status,
+                "reasons": sym_reasons,
+                "total_rows": st["total_rows"],
+                "compared_rows": st["compared_rows"],
+                "rows_after_through": st["rows_after_through"],
+                "uncovered_range_rows": st["uncovered_range_rows"],
+                "anchor_error_rows": st["anchor_error_rows"],
+                "missing_qfq_rows": st["missing_qfq_rows"],
+                "diff_count": len(ch_days),
+            }
     return out
 
 

@@ -1644,8 +1644,10 @@ def read_enrollment_followups(
             scope_key="DEFAULT",
             legacy_readback=True,
         )
-        if d0_state["blocked"] and ctx_state["blocked"]:
-            return {}
+        d0_blocked = bool(d0_state["blocked"])
+        ctx_blocked = bool(ctx_state["blocked"])
+        blocked_d0_successor_sessions: set[date] = set()
+        blocked_forward_horizons: set[int] = set()
         cursor.execute(
             """SELECT e.id,
                       CASE WHEN e.d0_fact_id IS NOT NULL THEN d.target_session
@@ -1690,44 +1692,72 @@ def read_enrollment_followups(
                 "parent_enrollment_id": row[17],
                 "enrollment_kind": row[18],
             }
+        active_d0_ids = [
+            eid
+            for eid, anchor in anchors_by_id.items()
+            if (not anchor["is_rule"]) and (not d0_blocked)
+        ]
+        active_rule_ids = [
+            eid
+            for eid, anchor in anchors_by_id.items()
+            if anchor["is_rule"] and (not ctx_blocked)
+        ]
         shared_rule_contexts: dict[date, dict[str, Any]] = {}
         if not invalid_anchor_scope and selected:
-            if any(anchor["is_rule"] for anchor in anchors_by_id.values()):
+            if active_rule_ids:
                 shared_rule_contexts = _read_rule_day_contexts(
                     cursor,
                     sessions=(target, *selected),
                 )
         if not invalid_anchor_scope and successor_sessions:
-            cursor.execute(
-                """SELECT e.id,n.target_session,n.id,n.after_state,n.before_session,
-                      n.before_state,n.before_capture_id,n.target_capture_id,b.target_capture_id
-               FROM source_research_enrollments e
-               JOIN source_d0_launch_day_facts b ON b.id=e.d0_fact_id
-               JOIN source_d0_launch_day_facts n ON n.source_symbol=b.source_symbol
-                 AND n.producer_version=b.producer_version
-                 AND n.algorithm_contract=b.algorithm_contract
-                 AND n.session_contract=b.session_contract
-                 AND n.calendar_revision=b.calendar_revision
-                 AND n.price_coordinate=b.price_coordinate AND n.research_mode=b.research_mode
-               WHERE e.id=ANY(%s) AND n.target_session=ANY(%s)""",
-                (enrollment_ids, list(selected)),
-            )
-            d0_rows = list(cursor.fetchall())
-            cursor.execute(
-                """SELECT e.id,n.target_session,n.id,n.state,n.source_capture_id,
-                          n.rule_id,n.rule_version,n.profile_revision,
-                          n.history_session_count,n.d1_history_session_count,
-                          n.event_window_start,n.calendar_revision,n.scope,n.reasons,
-                          next_e.id,next_e.parent_enrollment_id,next_e.enrollment_kind
-               FROM source_research_enrollments e
-               JOIN source_rule_evaluations b ON b.id=e.rule_fact_id
-               JOIN source_rule_evaluations n ON n.source_symbol=b.source_symbol
-                 AND n.rule_id=b.rule_id
-               LEFT JOIN source_research_enrollments next_e ON next_e.rule_fact_id=n.id
-               WHERE e.id=ANY(%s) AND n.target_session=ANY(%s)""",
-                (enrollment_ids, list(selected)),
-            )
-            rule_rows = list(cursor.fetchall())
+            if active_d0_ids and selected:
+                for succ_day in selected:
+                    succ_d0_state = (
+                        completeness_ledger.get_module_session_read_state_in_cursor(
+                            cursor,
+                            module_code="D0",
+                            target_session=succ_day,
+                            scope_key="DEFAULT",
+                            legacy_readback=True,
+                        )
+                    )
+                    if succ_d0_state["blocked"]:
+                        blocked_d0_successor_sessions.add(succ_day)
+                allowed_d0_succ = [
+                    d for d in selected if d not in blocked_d0_successor_sessions
+                ]
+                if allowed_d0_succ:
+                    cursor.execute(
+                        """SELECT e.id,n.target_session,n.id,n.after_state,n.before_session,
+                              n.before_state,n.before_capture_id,n.target_capture_id,b.target_capture_id
+                       FROM source_research_enrollments e
+                       JOIN source_d0_launch_day_facts b ON b.id=e.d0_fact_id
+                       JOIN source_d0_launch_day_facts n ON n.source_symbol=b.source_symbol
+                         AND n.producer_version=b.producer_version
+                         AND n.algorithm_contract=b.algorithm_contract
+                         AND n.session_contract=b.session_contract
+                         AND n.calendar_revision=b.calendar_revision
+                         AND n.price_coordinate=b.price_coordinate AND n.research_mode=b.research_mode
+                       WHERE e.id=ANY(%s) AND n.target_session=ANY(%s)""",
+                        (active_d0_ids, allowed_d0_succ),
+                    )
+                    d0_rows = list(cursor.fetchall())
+            if active_rule_ids and selected:
+                cursor.execute(
+                    """SELECT e.id,n.target_session,n.id,n.state,n.source_capture_id,
+                              n.rule_id,n.rule_version,n.profile_revision,
+                              n.history_session_count,n.d1_history_session_count,
+                              n.event_window_start,n.calendar_revision,n.scope,n.reasons,
+                              next_e.id,next_e.parent_enrollment_id,next_e.enrollment_kind
+                   FROM source_research_enrollments e
+                   JOIN source_rule_evaluations b ON b.id=e.rule_fact_id
+                   JOIN source_rule_evaluations n ON n.source_symbol=b.source_symbol
+                     AND n.rule_id=b.rule_id
+                   LEFT JOIN source_research_enrollments next_e ON next_e.rule_fact_id=n.id
+                   WHERE e.id=ANY(%s) AND n.target_session=ANY(%s)""",
+                    (active_rule_ids, list(selected)),
+                )
+                rule_rows = list(cursor.fetchall())
 
         forward_due_by_horizon = {
             horizon: (
@@ -1737,33 +1767,46 @@ def read_enrollment_followups(
             )
             for horizon in (1, 3, 5)
         }
+        all_due_horizons = [
+            horizon
+            for horizon, endpoint in forward_due_by_horizon.items()
+            if endpoint is not None and endpoint <= cutoff
+        ]
+        for horizon in all_due_horizons:
+            fwd_state = completeness_ledger.get_module_session_read_state_in_cursor(
+                cursor,
+                module_code="FORWARD_PATH",
+                target_session=target,
+                scope_key=f"H:{horizon}",
+                legacy_readback=True,
+            )
+            if fwd_state["blocked"]:
+                blocked_forward_horizons.add(horizon)
+        valid_due_horizons = [
+            h for h in all_due_horizons if h not in blocked_forward_horizons
+        ]
         forward_rows_by_key: dict[tuple[int, str, int], list[tuple[Any, ...]]] = {}
         from stock_a.storage.postgres.research_facts import PATH_VERSION
 
+        active_anchor_ids = set(active_d0_ids) | set(active_rule_ids)
         for source_capture_id in {
             anchor["source_capture_id"]
-            for anchor in anchors_by_id.values()
-            if anchor["source_capture_id"] is not None
+            for eid, anchor in anchors_by_id.items()
+            if eid in active_anchor_ids and anchor["source_capture_id"] is not None
         }:
             source_capture_id_anchors = [
                 (enrollment_id, anchor)
                 for enrollment_id, anchor in anchors_by_id.items()
-                if anchor["source_capture_id"] == source_capture_id
+                if enrollment_id in active_anchor_ids
+                and anchor["source_capture_id"] == source_capture_id
                 and anchor["capture"] is not None
                 and anchor["source_symbol"] is not None
             ]
-            if not source_capture_id_anchors:
+            if not source_capture_id_anchors or not valid_due_horizons:
                 continue
             symbols = sorted(
                 {anchor["source_symbol"] for _, anchor in source_capture_id_anchors}
             )
-            due_horizons = [
-                horizon
-                for horizon, endpoint in forward_due_by_horizon.items()
-                if endpoint is not None and endpoint <= cutoff
-            ]
-            if not due_horizons:
-                continue
             cursor.execute(
                 """SELECT target_session,source_symbol,source_capture_id,
                           horizon,path_rule_version,calendar_revision,
@@ -1780,7 +1823,7 @@ def read_enrollment_followups(
                      AND horizon=ANY(%s)
                    ORDER BY source_symbol,horizon,
                             path_rule_version,calendar_revision""",
-                (target, symbols, due_horizons),
+                (target, symbols, valid_due_horizons),
             )
             stored_paths = cursor.fetchall()
             for enrollment_id, anchor in source_capture_id_anchors:
@@ -1796,46 +1839,81 @@ def read_enrollment_followups(
     if invalid_anchor_scope:
         raise ValueError("研究登记父事实与请求目标会话不一致，拒绝跨日期附着")
     if not successor_sessions:
-        return {
-            item: {
+        no_succ_out: dict[int, dict[str, Any]] = {}
+        for item in enrollment_ids:
+            anchor = anchors_by_id[item]
+            if item not in active_anchor_ids:
+                no_succ_out[item] = {
+                    "status": "UNKNOWN",
+                    "reason": (
+                        "FOCUS_TARGET_STALE_OR_INCOMPLETE"
+                        if anchor["is_rule"]
+                        else "D0_TARGET_STALE_OR_INCOMPLETE"
+                    ),
+                    "history": [],
+                    "history_truncated": False,
+                    "base_fact_id": anchor["rule_fact_id"],
+                    "base_capture_id": anchor["capture"],
+                    "rule_id": anchor["rule_id"],
+                    "rule_version": anchor["rule_version"],
+                    "profile_revision": anchor["profile_revision"],
+                    "history_session_count": anchor["history_session_count"],
+                    "d1_history_session_count": anchor["d1_history_session_count"],
+                    "event_window_start": (
+                        anchor["event_window_start"].isoformat()
+                        if anchor["event_window_start"]
+                        else None
+                    ),
+                    "calendar_revision": anchor["calendar_revision"],
+                    "scope": anchor["scope"],
+                    "parent_enrollment_id": anchor["parent_enrollment_id"],
+                    "enrollment_kind": anchor["enrollment_kind"],
+                    "forward_paths": _enrollment_forward_paths(
+                        anchor,
+                        [],
+                        forward_due_by_horizon,
+                        cutoff=cutoff,
+                        blocked_horizons=blocked_forward_horizons,
+                    ),
+                }
+                continue
+            no_succ_out[item] = {
                 "status": "NOT_DUE",
                 "reason": "WAITING_FOR_FUTURE_SESSION",
                 "history": [],
                 "history_truncated": False,
-                "base_fact_id": anchors_by_id[item]["rule_fact_id"],
-                "base_capture_id": anchors_by_id[item]["capture"],
-                "rule_id": anchors_by_id[item]["rule_id"],
-                "rule_version": anchors_by_id[item]["rule_version"],
-                "profile_revision": anchors_by_id[item]["profile_revision"],
-                "history_session_count": anchors_by_id[item]["history_session_count"],
-                "d1_history_session_count": anchors_by_id[item][
-                    "d1_history_session_count"
-                ],
+                "base_fact_id": anchor["rule_fact_id"],
+                "base_capture_id": anchor["capture"],
+                "rule_id": anchor["rule_id"],
+                "rule_version": anchor["rule_version"],
+                "profile_revision": anchor["profile_revision"],
+                "history_session_count": anchor["history_session_count"],
+                "d1_history_session_count": anchor["d1_history_session_count"],
                 "event_window_start": (
-                    anchors_by_id[item]["event_window_start"].isoformat()
-                    if anchors_by_id[item]["event_window_start"]
+                    anchor["event_window_start"].isoformat()
+                    if anchor["event_window_start"]
                     else None
                 ),
-                "calendar_revision": anchors_by_id[item]["calendar_revision"],
-                "scope": anchors_by_id[item]["scope"],
-                "parent_enrollment_id": anchors_by_id[item]["parent_enrollment_id"],
-                "enrollment_kind": anchors_by_id[item]["enrollment_kind"],
+                "calendar_revision": anchor["calendar_revision"],
+                "scope": anchor["scope"],
+                "parent_enrollment_id": anchor["parent_enrollment_id"],
+                "enrollment_kind": anchor["enrollment_kind"],
                 "forward_paths": _enrollment_forward_paths(
-                    anchors_by_id[item],
+                    anchor,
                     forward_rows_by_key.get(
                         (
                             item,
-                            anchors_by_id[item]["source_symbol"],
-                            anchors_by_id[item]["capture"],
+                            anchor["source_symbol"],
+                            anchor["capture"],
                         ),
                         [],
                     ),
                     forward_due_by_horizon,
                     cutoff=cutoff,
+                    blocked_horizons=blocked_forward_horizons,
                 ),
             }
-            for item in enrollment_ids
-        }
+        return no_succ_out
     rule_pair_comparable: dict[tuple[date, date], bool] = {}
     if shared_rule_contexts:
         sequence = (target, *selected)
@@ -1909,6 +1987,27 @@ def read_enrollment_followups(
     output = {}
     for enrollment_id in enrollment_ids:
         anchor = anchors_by_id[enrollment_id]
+        if enrollment_id not in active_anchor_ids:
+            output[enrollment_id] = {
+                "status": "UNKNOWN",
+                "reason": (
+                    "FOCUS_TARGET_STALE_OR_INCOMPLETE"
+                    if anchor["is_rule"]
+                    else "D0_TARGET_STALE_OR_INCOMPLETE"
+                ),
+                "history": [],
+                "history_truncated": False,
+                "parent_enrollment_id": anchor["parent_enrollment_id"],
+                "enrollment_kind": anchor["enrollment_kind"],
+                "forward_paths": _enrollment_forward_paths(
+                    anchor,
+                    [],
+                    forward_due_by_horizon,
+                    cutoff=cutoff,
+                    blocked_horizons=blocked_forward_horizons,
+                ),
+            }
+            continue
         anchor_context = shared_rule_contexts.get(target)
         anchor_rule = (anchor_context or {}).get("rule") or {}
         rule_context_available = bool(
@@ -1986,31 +2085,37 @@ def read_enrollment_followups(
                     ):
                         invalid_reason = "RULE_CONTEXT_NOT_COMPARABLE"
             else:
-                candidates = by_key.get((enrollment_id, session), [])
-                valid = [
-                    row
-                    for row in candidates
-                    if row[2] is None
-                    or (
-                        row[2] == previous
-                        and (previous_capture is None or row[4] == previous_capture)
-                        and (
-                            previous_state not in {"TRUE", "FALSE"}
-                            or row[3] == previous_state
+                if session in blocked_d0_successor_sessions:
+                    candidates = []
+                    valid = []
+                    current = None
+                    invalid_reason = "D0_SUCCESSOR_STALE_OR_INCOMPLETE"
+                else:
+                    candidates = by_key.get((enrollment_id, session), [])
+                    valid = [
+                        row
+                        for row in candidates
+                        if row[2] is None
+                        or (
+                            row[2] == previous
+                            and (previous_capture is None or row[4] == previous_capture)
+                            and (
+                                previous_state not in {"TRUE", "FALSE"}
+                                or row[3] == previous_state
+                            )
                         )
+                    ]
+                    current = (
+                        Observation(session, valid[0][1], valid[0][0])
+                        if len(candidates) == len(valid) == 1
+                        and valid[0][1] in {"TRUE", "FALSE", "UNKNOWN"}
+                        else None
                     )
-                ]
-                current = (
-                    Observation(session, valid[0][1], valid[0][0])
-                    if len(candidates) == len(valid) == 1
-                    and valid[0][1] in {"TRUE", "FALSE", "UNKNOWN"}
-                    else None
-                )
-                invalid_reason = (
-                    "AMBIGUOUS_OR_NONADJACENT_FACT"
-                    if current is None and candidates
-                    else None
-                )
+                    invalid_reason = (
+                        "AMBIGUOUS_OR_NONADJACENT_FACT"
+                        if current is None and candidates
+                        else None
+                    )
             decision = advance_observation(
                 lifecycle=lifecycle,
                 previous_session=previous,
@@ -2104,6 +2209,7 @@ def read_enrollment_followups(
                 ),
                 forward_due_by_horizon,
                 cutoff=cutoff,
+                blocked_horizons=blocked_forward_horizons,
             ),
         }
         if history_truncated:
@@ -2123,6 +2229,7 @@ def _enrollment_forward_paths(
     due_by_horizon: Mapping[int, date | None],
     *,
     cutoff: date,
+    blocked_horizons: set[int] | frozenset[int] = frozenset(),
 ) -> list[dict[str, Any]]:
     """按登记T0的来源捕获、日历及路径版本投影已到期收益。"""
     from stock_a.research.entry_context.sessions import _load_calendar
@@ -2155,6 +2262,12 @@ def _enrollment_forward_paths(
                 status="NOT_DUE",
                 path_metrics_status="NOT_DUE",
                 reason_codes=["WAITING_FOR_FUTURE_OFFICIAL_SESSION"],
+            )
+        elif horizon in blocked_horizons:
+            item.update(
+                status="UNKNOWN",
+                path_metrics_status="UNKNOWN",
+                reason_codes=["FORWARD_PATH_STALE_OR_INCOMPLETE"],
             )
         else:
             candidates = [row for row in rows if row[3] == horizon]

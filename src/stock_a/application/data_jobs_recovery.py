@@ -1633,7 +1633,17 @@ def sync_plan_with_persisted_progress(
                 and (qfq_ledger.get(d) or {}).get("exdiv_check_status") == "CLEAN"
             }
             if verified_closed_price_isos:
-                updated_plan["baostock_price_output_sessions"] = [
+                from stock_a.storage.postgres import (
+                    baostock_adjust_factors as _rec_factor_pg,
+                )
+
+                remaining_price_out = [
                     d for d in raw_price_out if str(d) not in verified_closed_price_isos
                 ]
+                if not remaining_price_out and (
+                    _rec_factor_pg.has_unreconciled_adjust_factors(config)
+                    or updated_plan.get("operation") != "FILL_MISSING"
+                ):
+                    remaining_price_out = [raw_price_out[-1]]
+                updated_plan["baostock_price_output_sessions"] = remaining_price_out
     return updated_plan

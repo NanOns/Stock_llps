@@ -458,6 +458,25 @@ def _execute_baostock_source_stage(
                 if ex_div_backfill is not None:
                     plan["_ex_dividend_qfq_backfill"] = ex_div_backfill
             if ex_div_failure_code is not None:
+                for sess_fail in sessions:
+                    data_job_pg.mark_progress_unavailable(
+                        config,
+                        job_id=job_id,
+                        stage_code="SOURCE_BAOSTOCK_PRICES",
+                        target_session=sess_fail,
+                        business_table="stock.source_raw_daily",
+                        status="INCOMPLETE",
+                        error_code=ex_div_failure_code,
+                        error_message=str(
+                            ex_div_failure_detail or "分段除权对账/换基未完成"
+                        ),
+                        source_capture_id=(
+                            int(resolved_target_capture)
+                            if isinstance(resolved_target_capture, int)
+                            and resolved_target_capture > 0
+                            else None
+                        ),
+                    )
                 return {
                     "status": "INCOMPLETE",
                     "source_capture_id": resolved_target_capture,
@@ -1637,7 +1656,7 @@ def _execute_baostock_source_stage(
     if pending_qfq_remaining and sessions:
         from stock_a.application.baostock_local_qfq import (
             build_local_qfq_records_for_symbols,
-            detect_raw_preclose_gap_dates_by_symbol,
+            detect_raw_preclose_gap_edges_by_symbol,
             load_stored_raw_observations_for_local_qfq,
             resolve_factor_series_for_symbols,
         )
@@ -1651,7 +1670,7 @@ def _execute_baostock_source_stage(
             sessions=sessions,
             default_unit_contract_version=documented_units.version,
         )
-        raw_gap_dates_rem = detect_raw_preclose_gap_dates_by_symbol(
+        raw_gap_edges_rem = detect_raw_preclose_gap_edges_by_symbol(
             raw_obs_from_pg, config=config
         )
         req_start_map = {
@@ -1668,8 +1687,8 @@ def _execute_baostock_source_stage(
             config=config,
             enforce_quota=True,
             bypass_cache=explicit_recompute,
-            raw_preclose_gap_symbols=tuple(sorted(raw_gap_dates_rem.keys())),
-            raw_preclose_gap_dates_by_symbol=raw_gap_dates_rem,
+            raw_preclose_gap_symbols=tuple(sorted(raw_gap_edges_rem.keys())),
+            raw_preclose_gap_edges_by_symbol=raw_gap_edges_rem,
             query_timeout_seconds=float(query_timeout),
             max_api_calls_per_batch=max_api,
             max_login_batches=max(0, max_login_batches - login_used),
@@ -1945,6 +1964,26 @@ def _execute_baostock_source_stage(
             plan["_ex_dividend_qfq_backfill"] = ex_div_backfill
 
     if ex_div_failure_code is not None:
+        for unit in source_units:
+            sess_fail = unit["target_session"]
+            data_job_pg.mark_progress_unavailable(
+                config,
+                job_id=job_id,
+                stage_code="SOURCE_BAOSTOCK_PRICES",
+                target_session=sess_fail,
+                business_table="stock.source_raw_daily",
+                status="INCOMPLETE",
+                error_code=ex_div_failure_code,
+                error_message=str(
+                    ex_div_failure_detail or "来源阶段除权对账/换基未完成"
+                ),
+                source_capture_id=(
+                    int(resolved_target_capture)
+                    if isinstance(resolved_target_capture, int)
+                    and resolved_target_capture > 0
+                    else None
+                ),
+            )
         return {
             "status": "INCOMPLETE",
             "source_capture_id": resolved_target_capture,
