@@ -849,6 +849,7 @@ WHERE target_session=%s AND source_symbol=ANY(%s::text[])""",
                 target_sessions=(target_session,),
                 status="STALE",
                 invalidated_reason="UPSTREAM_SOURCE_CHANGED",
+                upsert_missing=False,
             )
             if callable(on_changed_in_tx):
                 on_changed_in_tx(cursor)

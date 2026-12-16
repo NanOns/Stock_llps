@@ -1431,6 +1431,28 @@ def finalize_limit_invalidation_in_cursor(
             if days_set:
                 _all_inval_table_days.setdefault(tbl, set()).update(days_set)
 
+    from stock_a.storage.postgres.data_jobs import (
+        _MODULE_PROGRESS_TABLES as _U_MOD_TBLS,
+    )
+
+    _u_tbl_to_mods: dict[str, set[str]] = {}
+    for _mc, _ts in _U_MOD_TBLS.items():
+        if _mc not in {
+            "BAOSTOCK_PRICES",
+            "BAOSTOCK_UNIVERSE",
+            "BAOSTOCK_MARKET_INDICES",
+            "TDX_SECTOR_MEMBERS",
+        }:
+            for _tn in _ts:
+                _u_tbl_to_mods.setdefault(_tn, set()).add(_mc)
+    _prune_unproduced_invalidation_days_in_cursor(
+        cursor,
+        all_inval_table_days=_all_inval_table_days,
+        physical_deleted_days_by_table=physical_deleted_days_by_table,
+        recompute_sessions_by_table=recompute_sessions_by_table,
+        tbl_to_mods=_u_tbl_to_mods,
+    )
+
     progress_days_by_table: dict[str, set[date]] = {}
     for tbl, days_set in _all_inval_table_days.items():
         if not days_set:
@@ -1513,6 +1535,114 @@ def finalize_limit_invalidation_in_cursor(
             d.isoformat() for d in cumulative_deleted_hist_days
         ),
     }
+
+
+_DERIVED_TABLE_DATE_COLUMN: dict[str, str] = {
+    "stock.d0_parent_scenario_detail_facts": "target_session",
+    "stock.d2_episode_day_states": "session_date",
+    "stock.d2_primary_episode_day_facts": "session_date",
+    "stock.formal_cohort_evaluations": "target_session",
+    "stock.formal_cohort_event_subrows": "target_session",
+    "stock.formal_focus_episode_day_facts": "target_session",
+    "stock.formal_forward_benchmark_members": "t0_session",
+    "stock.formal_forward_benchmarks": "t0_session",
+    "stock.formal_forward_target_outcomes": "t0_session",
+    "stock.formal_m5_matched_controls": "t0_session",
+    "stock.formal_research_observations": "t0_session",
+    "stock.formal_structure_first_events": "t0_session",
+    "stock.r03_formal_market_breadth_facts": "trade_date",
+    "stock.r03_sector_loo_support_facts": "trade_date",
+    "stock.r03_sector_native_day_facts": "trade_date",
+    "stock.r03_sector_overlap_clusters": "trade_date",
+    "stock.r03_sector_rotation_board_day_facts": "trade_date",
+    "stock.source_cohort_group_stats": "target_session",
+    "stock.source_cross_section_day_facts": "target_session",
+    "stock.source_cross_section_endpoints": "target_session",
+    "stock.source_d0_formal_admission_day_facts": "target_session",
+    "stock.source_d0_launch_day_facts": "target_session",
+    "stock.source_d0_scenario_day_facts": "target_session",
+    "stock.source_d1_structure_day_facts": "target_session",
+    "stock.source_fep_baseline_facts": "target_session",
+    "stock.source_forward_path_facts": "target_session",
+    "stock.source_limit_up_streak_day_facts": "target_session",
+    "stock.source_market_breadth_change_days": "target_session",
+    "stock.source_market_breadth_days": "target_session",
+    "stock.source_market_breadth_symbols": "target_session",
+    "stock.source_market_environment_day_facts": "target_session",
+    "stock.source_market_index_day_facts": "target_session",
+    "stock.source_market_participation_days": "target_session",
+    "stock.source_pool_seed_day_facts": "target_session",
+    "stock.source_price_limit_day_facts": "target_session",
+    "stock.source_research_observation_segment_days": "t0_session",
+    "stock.source_rps_pulse_t0_change_facts": "target_session",
+    "stock.source_rule_evaluations": "target_session",
+    "stock.source_sector_cross_period_pulse_facts": "target_session",
+    "stock.source_sector_pulse_cohort_group_facts": "target_session",
+    "stock.source_sector_pulse_followup_facts": "target_session",
+    "stock.source_symbol_price_profiles": "target_session",
+    "stock.source_t0_early_observation_facts": "target_session",
+    "stock.stock_near_miss_day_facts": "target_session",
+    "stock.stock_priority_day_facts": "target_session",
+    "stock.stock_radar_day_events": "target_session",
+    "stock.stock_risk_day_facts": "target_session",
+}
+
+
+def _prune_unproduced_invalidation_days_in_cursor(
+    cursor: Any,
+    *,
+    all_inval_table_days: dict[str, set[date]],
+    physical_deleted_days_by_table: Mapping[str, set[date]],
+    recompute_sessions_by_table: dict[str, set[date]],
+    tbl_to_mods: Mapping[str, set[str]],
+) -> None:
+    """非破坏性模式下仅保留真实存在物理删除、台账记录或旧物理行的表/日，避免空表/未选模块膨胀。"""
+    if not all_inval_table_days:
+        return
+    all_cand_days = sorted(
+        {d for ds in all_inval_table_days.values() for d in ds if type(d) is date}
+    )
+    existing_ledger_mod_days: dict[str, set[date]] = {}
+    if all_cand_days:
+        cursor.execute(
+            """SELECT module_code, target_session
+               FROM stock.module_session_completeness
+               WHERE target_session = ANY(%s::date[])""",
+            (all_cand_days,),
+        )
+        for m_code, t_day in cursor.fetchall():
+            if type(t_day) is date and m_code:
+                existing_ledger_mod_days.setdefault(
+                    str(m_code).strip().upper(), set()
+                ).add(t_day)
+    for tbl in list(all_inval_table_days.keys()):
+        if tbl in _LIMIT_TABLE_TO_PROGRESS_TABLE:
+            continue
+        cand_days = all_inval_table_days[tbl]
+        keep_days: set[date] = set(physical_deleted_days_by_table.get(tbl, ()))
+        for mod_code in tbl_to_mods.get(tbl, ()):
+            keep_days.update(cand_days & existing_ledger_mod_days.get(mod_code, set()))
+        rem_days = sorted(cand_days - keep_days)
+        date_col = _DERIVED_TABLE_DATE_COLUMN.get(tbl)
+        if rem_days and date_col is not None:
+            cursor.execute(
+                f"SELECT DISTINCT {date_col} FROM {tbl} WHERE {date_col} = ANY(%s::date[])",
+                (rem_days,),
+            )
+            for (phys_d,) in cursor.fetchall():
+                if type(phys_d) is date:
+                    keep_days.add(phys_d)
+        if keep_days:
+            all_inval_table_days[tbl] = keep_days
+            if tbl in recompute_sessions_by_table:
+                recompute_sessions_by_table[tbl] = (
+                    recompute_sessions_by_table[tbl] & keep_days
+                )
+                if not recompute_sessions_by_table[tbl]:
+                    del recompute_sessions_by_table[tbl]
+        else:
+            del all_inval_table_days[tbl]
+            recompute_sessions_by_table.pop(tbl, None)
 
 
 def invalidate_derived_for_raw_price_changes_in_cursor(
@@ -1982,14 +2112,10 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     if d1_candidate_days:
         d1_ref_days = market_scope_sorted if ex_dividend_targeted else changed_sorted
         cursor.execute(
-            """SELECT s.d, COALESCE(f.d1_history_session_count, 20)
-               FROM unnest(%s::date[]) AS s(d)
-               JOIN LATERAL (
-                   SELECT d1_history_session_count
-                   FROM stock.source_d1_structure_day_facts
-                   WHERE target_session = s.d
-                   LIMIT 1
-               ) f ON TRUE""",
+            """SELECT target_session, COALESCE(MAX(d1_history_session_count), 20)
+               FROM stock.source_d1_structure_day_facts
+               WHERE target_session = ANY(%s::date[])
+               GROUP BY target_session""",
             (d1_candidate_days,),
         )
         for d1_day, d1_win in cursor.fetchall():
@@ -2919,19 +3045,43 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         )
 
     r03_versions: list[tuple[str, list[dict[str, Any]]]] = []
-    # 纯比例定向模式下仅对实际受影响的 Profile/CrossSection 日期触发 R03 级联（含晚于 cutoff 的已存日期）
-    r03_prof_days = (
+    # 纯比例定向模式下仅对实际受影响的 Profile/CrossSection 日期触发 R03 级联（含晚于 cutoff 的已存日期）；
+    # 常规路径下亦仅对真实已存在 Profile/CrossSection 物理行或台账的日期触发，避免首次初始化全空表时
+    # 误将未选 R03/MARKET_BREADTH/MARKET_INDICES_ENV 注入 STALE 并膨胀当前任务计划。
+    _cand_r03_prof = (
         sorted(affected_by_table_sessions.get("stock.source_symbol_price_profiles", ()))
         if ex_dividend_targeted
         else prof_list
     )
-    r03_cs_days = (
+    _cand_r03_cs = (
         sorted(
             affected_by_table_sessions.get("stock.source_cross_section_day_facts", ())
         )
         if ex_dividend_targeted
         else cs_list
     )
+    r03_prof_days: list[date] = []
+    if _cand_r03_prof:
+        cursor.execute(
+            """SELECT DISTINCT target_session FROM stock.source_symbol_price_profiles
+               WHERE target_session = ANY(%s::date[])
+               UNION
+               SELECT DISTINCT target_session FROM stock.module_session_completeness
+               WHERE module_code = 'CORE_PROFILE' AND target_session = ANY(%s::date[])""",
+            (_cand_r03_prof, _cand_r03_prof),
+        )
+        r03_prof_days = sorted({r[0] for r in cursor.fetchall() if type(r[0]) is date})
+    r03_cs_days: list[date] = []
+    if _cand_r03_cs:
+        cursor.execute(
+            """SELECT DISTINCT target_session FROM stock.source_cross_section_day_facts
+               WHERE target_session = ANY(%s::date[])
+               UNION
+               SELECT DISTINCT target_session FROM stock.module_session_completeness
+               WHERE module_code = 'CROSS_SECTION' AND target_session = ANY(%s::date[])""",
+            (_cand_r03_cs, _cand_r03_cs),
+        )
+        r03_cs_days = sorted({r[0] for r in cursor.fetchall() if type(r[0]) is date})
     if r03_prof_days:
         r03_versions.append(
             (
@@ -2955,6 +3105,45 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             preserve_frozen_t0_before=effective_business_preserve,
             scan_ceiling=calendar_ceiling,
         )
+        # S04-P0：仅对 PG 中原本真实存在 R03/正式宽度/市场环境物理行或台账的日期触发级联失效，
+        # 绝不向从未生产过的空表写入 STALE 或将未选 R03/MARKET_INDICES_ENV 注入当前任务计划。
+        _cand_r03_days = sorted(
+            {
+                *(r03_plan.get("sector_sessions") or ()),
+                *(r03_plan.get("market_sessions") or ()),
+            }
+        )
+        if _cand_r03_days:
+            cursor.execute(
+                """SELECT DISTINCT target_session FROM stock.module_session_completeness
+                   WHERE module_code IN (
+                       'R03_SECTOR_NATIVE', 'R03_SECTOR_ROTATION',
+                       'R03_SECTOR_OVERLAP', 'R03_SECTOR_LOO',
+                       'MARKET_BREADTH', 'MARKET_INDICES_ENV'
+                   )
+                     AND target_session = ANY(%s::date[])
+                   UNION
+                   SELECT DISTINCT trade_date FROM stock.r03_sector_native_day_facts
+                   WHERE trade_date = ANY(%s::date[])
+                   UNION
+                   SELECT DISTINCT trade_date FROM stock.r03_formal_market_breadth_facts
+                   WHERE trade_date = ANY(%s::date[])
+                   UNION
+                   SELECT DISTINCT target_session FROM stock.source_market_environment_day_facts
+                   WHERE target_session = ANY(%s::date[])""",
+                (_cand_r03_days, _cand_r03_days, _cand_r03_days, _cand_r03_days),
+            )
+            _existing_r03_days = {r[0] for r in cursor.fetchall() if type(r[0]) is date}
+            r03_plan["sector_sessions"] = [
+                d
+                for d in (r03_plan.get("sector_sessions") or ())
+                if d in _existing_r03_days
+            ]
+            r03_plan["market_sessions"] = [
+                d
+                for d in (r03_plan.get("market_sessions") or ())
+                if d in _existing_r03_days
+            ]
         if (
             r03_plan["sector_sessions"]
             or r03_plan["rotation_episode_cutoffs"]
@@ -3155,6 +3344,15 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         for tbl, days_set in src_map.items():
             if days_set:
                 _all_inval_table_days.setdefault(tbl, set()).update(days_set)
+
+    _prune_unproduced_invalidation_days_in_cursor(
+        cursor,
+        all_inval_table_days=_all_inval_table_days,
+        physical_deleted_days_by_table=physical_deleted_days_by_table,
+        recompute_sessions_by_table=recompute_sessions_by_table,
+        tbl_to_mods=_tbl_to_mods,
+    )
+
     completeness_ledger.invalidate_derived_tables_completeness_in_cursor(
         cursor,
         sessions_by_table=_all_inval_table_days,
@@ -3205,9 +3403,14 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             for ch_d in sym_early_ch:
                 pure_early_exact_pairs.add((sym_u, ch_d))
         if pure_early_syms:
+            pure_early_pair_syms = [p[0] for p in sorted(pure_early_exact_pairs)]
+            pure_early_pair_days = [p[1] for p in sorted(pure_early_exact_pairs)]
             cursor.execute(
                 """WITH early_targets(sym, earliest_ev, min_ch, max_ch) AS (
                        SELECT * FROM unnest(%s::text[], %s::date[], %s::date[], %s::date[])
+                   ),
+                   early_changed(sym, ch_day) AS (
+                       SELECT * FROM unnest(%s::text[], %s::date[])
                    )
                    SELECT DISTINCT p.target_session, p.source_symbol
                    FROM stock.source_symbol_price_profiles p
@@ -3216,6 +3419,13 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                    WHERE p.target_session < et.earliest_ev
                      AND p.history_window_start <= et.max_ch
                      AND p.history_window_end >= et.min_ch
+                     AND EXISTS (
+                         SELECT 1
+                         FROM early_changed ec
+                         WHERE ec.sym = p.source_symbol
+                           AND ec.ch_day >= p.history_window_start
+                           AND ec.ch_day <= p.history_window_end
+                     )
                      AND NOT EXISTS (
                          SELECT 1
                          FROM stock.module_session_completeness m
@@ -3230,6 +3440,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     pure_early_cutoffs,
                     pure_early_min_changed,
                     pure_early_max_changed,
+                    pure_early_pair_syms,
+                    pure_early_pair_days,
                 ),
             )
             for row in cursor.fetchall():
@@ -3263,6 +3475,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     invalidated_reason="UPSTREAM_SOURCE_CHANGED",
                     upsert_missing=True,
                 )
+                _all_inval_table_days.setdefault(
+                    "stock.source_symbol_price_profiles", set()
+                ).update(early_pure_profile_window_only_days)
                 for w_day in early_pure_profile_window_only_days:
                     if w_day <= cutoff:
                         recompute_sessions_by_table.setdefault(
@@ -3355,6 +3570,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         "ex_dividend_targeted": ex_dividend_targeted,
         "early_pure_profile_stale_sessions": sorted(
             d.isoformat() for d in early_pure_profile_stale_days
+        ),
+        "early_pure_profile_window_only_sessions": sorted(
+            d.isoformat() for d in early_pure_profile_window_only_days
         ),
         "preserve_frozen_t0_before": (
             effective_business_preserve.isoformat()

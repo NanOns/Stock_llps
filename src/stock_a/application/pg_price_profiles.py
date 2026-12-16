@@ -1326,6 +1326,11 @@ def refresh_rebased_symbol_price_profiles(
     before_session_by_symbol: Mapping[str, date] | None = None,
     profile_contract: Mapping[str, Any] | None = None,
     on_non_proportional_drift: str = "RAISE",
+    current_job_id: Any = None,
+    max_unconfirmed_invalidation_days: int | None = None,
+    confirmed_invalidation_fingerprint: str | None = None,
+    prior_deleted_sessions: Sequence[date] | set[date] | None = None,
+    on_drift_invalidation_in_tx: Any = None,
 ) -> dict[str, Any]:
     """对已落库历史日上因纯比例除权换基导致 qfq_source_capture_id 或窗口滞后的个股画像做原地精准刷新。
 
@@ -1411,21 +1416,27 @@ def refresh_rebased_symbol_price_profiles(
             return False
         cursor.execute(
             f"""WITH denom AS (
-                    SELECT r.id AS raw_id, r.source_symbol, r.qfq_source_capture_id
+                    SELECT r.id AS raw_id, r.source_symbol, r.market, r.board,
+                           r.qfq_source_capture_id
                     FROM stock.source_raw_daily r
                     WHERE r.session_date = %s
-                      AND r.qfq_source_capture_id IS NOT NULL
-                      AND r.qfq_price_quality IS NOT NULL
                       AND {_raw_denom_sql}
                 ), prof AS (
-                    SELECT p.source_symbol, p.source_raw_id, p.source_capture_id,
-                           p.history_calendar_revision, p.history_requested_session_count
+                    SELECT p.source_symbol, p.source_raw_id, p.market, p.board,
+                           p.source_capture_id, p.price_coordinate,
+                           p.history_calendar_revision,
+                           p.history_requested_session_count,
+                           p.history_window_start, p.history_window_end
                     FROM stock.source_symbol_price_profiles p
                     WHERE p.target_session = %s
-                      AND p.price_coordinate = 'FORWARD_ADJUSTED'
                 )
                 SELECT
-                    (SELECT count(*)::bigint FROM denom) AS expected_cnt,
+                    (SELECT count(*)::bigint FROM denom) AS total_denom_cnt,
+                    (
+                        SELECT count(*)::bigint
+                        FROM denom
+                        WHERE qfq_source_capture_id IS NOT NULL
+                    ) AS qfq_denom_cnt,
                     (SELECT count(*)::bigint FROM prof) AS stored_cnt,
                     (
                         SELECT count(*)::bigint
@@ -1433,33 +1444,47 @@ def refresh_rebased_symbol_price_profiles(
                         JOIN denom d
                           ON d.source_symbol = p.source_symbol
                          AND d.raw_id = p.source_raw_id
+                         AND d.market = p.market
+                         AND d.board = p.board
                          AND d.qfq_source_capture_id = p.source_capture_id
+                        WHERE p.price_coordinate = 'FORWARD_ADJUSTED'
                     ) AS closed_cnt,
+                    (SELECT count(DISTINCT history_calendar_revision)::bigint FROM prof) AS distinct_cal_cnt,
+                    (SELECT count(DISTINCT history_requested_session_count)::bigint FROM prof) AS distinct_hist_cnt,
+                    (SELECT count(DISTINCT (history_window_start, history_window_end))::bigint FROM prof) AS distinct_win_cnt,
                     (SELECT min(history_calendar_revision) FROM prof) AS prof_cal_rev,
                     (SELECT min(history_requested_session_count) FROM prof) AS prof_hist_cnt""",
             (day, day),
         )
         chk = cursor.fetchone()
-        expected_cnt = int(chk[0] or 0)
-        stored_cnt = int(chk[1] or 0)
-        closed_cnt = int(chk[2] or 0)
+        total_denom_cnt = int(chk[0] or 0)
+        qfq_denom_cnt = int(chk[1] or 0)
+        stored_cnt = int(chk[2] or 0)
+        closed_cnt = int(chk[3] or 0)
+        distinct_cal_cnt = int(chk[4] or 0)
+        distinct_hist_cnt = int(chk[5] or 0)
+        distinct_win_cnt = int(chk[6] or 0)
         if (
-            expected_cnt <= 0
-            or stored_cnt != expected_cnt
-            or closed_cnt != expected_cnt
+            total_denom_cnt <= 0
+            or qfq_denom_cnt != total_denom_cnt
+            or stored_cnt != total_denom_cnt
+            or closed_cnt != total_denom_cnt
+            or distinct_cal_cnt != 1
+            or distinct_hist_cnt != 1
+            or distinct_win_cnt != 1
         ):
             return False
         eff_cal_rev = (
             cal_rev
-            or (str(chk[3]) if chk[3] else None)
+            or (str(chk[7]) if chk[7] else None)
             or (str(m_row[2]) if m_row[2] else None)
         )
         eff_hist_cnt = (
             int(hist_cnt)
             if hist_cnt is not None
             else (
-                int(chk[4])
-                if chk[4] is not None
+                int(chk[8])
+                if chk[8] is not None
                 else (int(m_row[3]) if m_row[3] is not None else None)
             )
         )
@@ -1468,11 +1493,63 @@ def refresh_rebased_symbol_price_profiles(
             module_code="CORE_PROFILE",
             target_session=day,
             row_count=stored_cnt,
-            expected_row_count=expected_cnt,
+            expected_row_count=total_denom_cnt,
             calendar_revision=eff_cal_rev,
             profile_history_session_count=eff_hist_cnt,
         )
         return True
+
+    from stock_a.storage.postgres import (
+        data_jobs_invalidation as _profile_invalidation_pg,
+    )
+
+    acc_prior_deleted: set[date] = {
+        d for d in (prior_deleted_sessions or ()) if type(d) is date
+    }
+    drift_invalidation_reports: list[dict[str, Any]] = []
+
+    def _invalidate_drift_day_in_cursor(
+        cursor: Any,
+        *,
+        day: date,
+        syms_for_day: Sequence[str],
+    ) -> dict[str, Any]:
+        clean_syms = sorted(
+            {str(s).strip().upper() for s in syms_for_day if str(s).strip()}
+        )
+        limit_keys = [(sym_u, day) for sym_u in clean_syms]
+        inv_rep = (
+            _profile_invalidation_pg.invalidate_derived_for_raw_price_changes_in_cursor(
+                cursor,
+                changed_sessions=[day],
+                raw_changed_sessions=(),
+                changed_symbols=clean_syms,
+                cutoff=research_cutoff,
+                current_job_id=current_job_id,
+                preserve_frozen_t0_before=None,
+                preserve_frozen_evidence_before=day,
+                pure_proportional_ex_div_events_by_symbol=None,
+                non_proportional_symbols=clean_syms,
+                true_non_proportional_symbols=clean_syms,
+                non_proportional_changed_sessions=[day],
+                max_unconfirmed_invalidation_days=max_unconfirmed_invalidation_days,
+                confirmed_invalidation_fingerprint=confirmed_invalidation_fingerprint,
+                prior_deleted_sessions=acc_prior_deleted or None,
+                limit_qfq_changed_keys=limit_keys or None,
+            )
+        )
+        if callable(on_drift_invalidation_in_tx):
+            on_drift_invalidation_in_tx(cursor, day, clean_syms)
+        for s_item in inv_rep.get("actual_deleted_historical_sessions") or ():
+            try:
+                d_item = (
+                    s_item if type(s_item) is date else date.fromisoformat(str(s_item))
+                )
+            except ValueError:
+                continue
+            if d_item != research_cutoff:
+                acc_prior_deleted.add(d_item)
+        return inv_rep
 
     with _raw_pg_transaction(config, write=False, statement_timeout_ms=45000) as (
         _conn,
@@ -1480,7 +1557,7 @@ def refresh_rebased_symbol_price_profiles(
         _scope,
     ):
         cursor.execute(
-            """SELECT p.target_session, p.source_symbol, p.history_requested_session_count
+            f"""SELECT p.target_session, p.source_symbol, p.history_requested_session_count
                FROM stock.source_symbol_price_profiles p
                JOIN stock.source_raw_daily r
                  ON r.session_date = p.target_session
@@ -1488,10 +1565,12 @@ def refresh_rebased_symbol_price_profiles(
                WHERE p.target_session <= %s
                  AND p.price_coordinate = 'FORWARD_ADJUSTED'
                  AND r.qfq_source_capture_id IS NOT NULL
-                 AND r.qfq_price_quality IS NOT NULL
+                 AND {_raw_denom_sql}
                  AND (
                      p.source_capture_id IS DISTINCT FROM r.qfq_source_capture_id
                      OR p.source_raw_id IS DISTINCT FROM r.id
+                     OR p.market IS DISTINCT FROM r.market
+                     OR p.board IS DISTINCT FROM r.board
                  )
                  AND EXISTS (
                      SELECT 1 FROM stock.module_session_completeness m
@@ -1502,7 +1581,10 @@ def refresh_rebased_symbol_price_profiles(
                            m.completeness_status = 'COMPLETE'
                            OR (
                                m.completeness_status = 'STALE'
-                               AND m.invalidated_reason = 'EXDIV_PURE_PROFILE_REFRESH_PENDING'
+                               AND m.invalidated_reason IN (
+                                   'EXDIV_PURE_PROFILE_REFRESH_PENDING',
+                                   'EXDIV_PROFILE_DRIFT_DETECTED'
+                               )
                            )
                        )
                  )
@@ -1513,20 +1595,30 @@ def refresh_rebased_symbol_price_profiles(
         )
         mismatched = cursor.fetchall()
         pending_stale_days: list[date] = []
+        legacy_drift_stale_days: list[date] = []
         if sym_filter is None:
             cursor.execute(
-                """SELECT target_session
+                """SELECT target_session, invalidated_reason
                    FROM stock.module_session_completeness
                    WHERE module_code = 'CORE_PROFILE'
                      AND scope_key = 'DEFAULT'
                      AND completeness_status = 'STALE'
-                     AND invalidated_reason = 'EXDIV_PURE_PROFILE_REFRESH_PENDING'
+                     AND invalidated_reason IN (
+                         'EXDIV_PURE_PROFILE_REFRESH_PENDING',
+                         'EXDIV_PROFILE_DRIFT_DETECTED'
+                     )
                      AND target_session <= %s
                      AND (%s::date[] IS NULL OR target_session = ANY(%s::date[]))
                    ORDER BY target_session""",
                 (research_cutoff, day_filter, day_filter),
             )
-            pending_stale_days = [r[0] for r in cursor.fetchall() if type(r[0]) is date]
+            for row in cursor.fetchall():
+                if type(row[0]) is not date:
+                    continue
+                if str(row[1] or "") == "EXDIV_PROFILE_DRIFT_DETECTED":
+                    legacy_drift_stale_days.append(row[0])
+                else:
+                    pending_stale_days.append(row[0])
 
     before_by_sym: dict[str, date] = {}
     if isinstance(before_session_by_symbol, Mapping):
@@ -1544,10 +1636,13 @@ def refresh_rebased_symbol_price_profiles(
         ]
 
     if not mismatched:
-        # 兜底恢复：若上次刷新写完行但关闭 STALE 前中断，整日核证无滞后时直接安全关闭。
-        if pending_stale_days:
+        # 兜底恢复：
+        # 1) 若上次刷新写完行但关闭 STALE 前中断，整日核证无滞后时直接安全关闭；
+        # 2) 若 PG 中残留历史 EXDIV_PROFILE_DRIFT_DETECTED（旧跨事务中断），同事务按合法业务范围补齐下游失效。
+        recovered_drift_entries: list[dict[str, Any]] = []
+        if pending_stale_days or legacy_drift_stale_days:
             with _raw_pg_transaction(
-                config, write=True, statement_timeout_ms=45000
+                config, write=True, statement_timeout_ms=60000
             ) as (
                 _conn,
                 cursor,
@@ -1558,16 +1653,64 @@ def refresh_rebased_symbol_price_profiles(
                         cursor, day=p_day, cal_rev=None, hist_cnt=None
                     ):
                         closed_stale_sessions.add(p_day)
-            if closed_stale_sessions:
+                for l_day in legacy_drift_stale_days:
+                    cursor.execute(
+                        f"""SELECT r.source_symbol
+                            FROM stock.source_raw_daily r
+                            WHERE r.session_date = %s
+                              AND r.qfq_source_capture_id IS NOT NULL
+                              AND {_raw_denom_sql}
+                            ORDER BY r.source_symbol""",
+                        (l_day,),
+                    )
+                    l_syms = [
+                        str(r[0]).strip().upper() for r in cursor.fetchall() if r[0]
+                    ]
+                    if l_syms:
+                        inv_rep = _invalidate_drift_day_in_cursor(
+                            cursor, day=l_day, syms_for_day=l_syms
+                        )
+                        drift_invalidation_reports.append(inv_rep)
+                        for s_u in l_syms:
+                            recovered_drift_entries.append(
+                                {
+                                    "target_session": l_day.isoformat(),
+                                    "source_symbol": s_u,
+                                    "drifted_cols": [
+                                        "LEGACY_EXDIV_PROFILE_DRIFT_DETECTED"
+                                    ],
+                                }
+                            )
+            if closed_stale_sessions or drift_invalidation_reports:
                 clear_profile_snapshots_cache()
+        unclosed_pending = sorted(
+            d.isoformat() for d in pending_stale_days if d not in closed_stale_sessions
+        )
+        drifted_sessions = sorted(
+            {e["target_session"] for e in recovered_drift_entries}
+        )
+        drifted_symbols = sorted({e["source_symbol"] for e in recovered_drift_entries})
+        if recovered_drift_entries:
+            early_status = (
+                "PARTIAL_DRIFT_DETECTED" if closed_stale_sessions else "DRIFT_DETECTED"
+            )
+        elif closed_stale_sessions:
+            early_status = "REFRESHED"
+        else:
+            early_status = "NO_CHANGE"
         return {
-            "status": "REFRESHED" if closed_stale_sessions else "NO_CHANGE",
+            "status": early_status,
             "refreshed_rows": 0,
             "refreshed_sessions": [],
             "refreshed_symbols": [],
             "closed_stale_sessions": sorted(
                 d.isoformat() for d in closed_stale_sessions
             ),
+            "unclosed_pending_stale_sessions": unclosed_pending,
+            "drifted_entries": recovered_drift_entries,
+            "drifted_sessions": drifted_sessions,
+            "drifted_symbols": drifted_symbols,
+            "drift_invalidation_reports": drift_invalidation_reports,
         }
 
     if profile_contract is None:
@@ -1727,6 +1870,7 @@ def refresh_rebased_symbol_price_profiles(
             existing_invariants = {str(r[0]): r[1:] for r in cursor.fetchall()}
             clean_records: list[dict[str, Any]] = []
             day_drifted = False
+            day_drifted_syms: list[str] = []
             for rec in day_records:
                 rec_sym = str(rec["source_symbol"])
                 old_vals = existing_invariants.get(rec_sym)
@@ -1759,6 +1903,7 @@ def refresh_rebased_symbol_price_profiles(
                             f"（变更列={','.join(drifted_cols[:6])}），拒绝静默原地覆写。",
                         )
                     day_drifted = True
+                    day_drifted_syms.append(rec_sym)
                     drifted_entries.append(
                         {
                             "target_session": target_day.isoformat(),
@@ -1784,18 +1929,15 @@ def refresh_rebased_symbol_price_profiles(
                 refreshed_sessions.add(target_day)
                 refreshed_symbols.update(updated_syms)
             if day_drifted:
-                # 检出非纯比例漂移时，若该日仍挂纯比例待刷新原因，升级为漂移原因以防误关闭。
-                cursor.execute(
-                    """UPDATE stock.module_session_completeness
-                       SET invalidated_reason = 'EXDIV_PROFILE_DRIFT_DETECTED',
-                           updated_at = clock_timestamp()
-                       WHERE module_code = 'CORE_PROFILE'
-                         AND scope_key = 'DEFAULT'
-                         AND target_session = %s
-                         AND completeness_status = 'STALE'
-                         AND invalidated_reason = 'EXDIV_PURE_PROFILE_REFRESH_PENDING'""",
-                    (target_day,),
+                # S04-P0：在同一写事务内直接调用现役非比例失效函数，将 CORE_PROFILE（无论原
+                # COMPLETE 或 STALE）及全部必要下游原子标为 STALE(UPSTREAM_SOURCE_CHANGED)，
+                # 彻底消除“漂移已落库、下游未失效”的跨事务中断窗口，重启后直接由 PG 状态恢复。
+                inv_rep = _invalidate_drift_day_in_cursor(
+                    cursor,
+                    day=target_day,
+                    syms_for_day=day_drifted_syms,
                 )
+                drift_invalidation_reports.append(inv_rep)
             elif clean_records:
                 if _try_close_pure_profile_stale_day_in_cursor(
                     cursor,
@@ -1804,6 +1946,43 @@ def refresh_rebased_symbol_price_profiles(
                     hist_cnt=hist_count,
                 ):
                     closed_stale_sessions.add(target_day)
+
+    handled_drift_days = {
+        date.fromisoformat(e["target_session"]) for e in drifted_entries
+    }
+    remaining_legacy_drift = [
+        d for d in legacy_drift_stale_days if d not in handled_drift_days
+    ]
+    if remaining_legacy_drift:
+        with _raw_pg_transaction(config, write=True, statement_timeout_ms=60000) as (
+            _conn,
+            cursor,
+            _scope,
+        ):
+            for l_day in remaining_legacy_drift:
+                cursor.execute(
+                    f"""SELECT r.source_symbol
+                        FROM stock.source_raw_daily r
+                        WHERE r.session_date = %s
+                          AND r.qfq_source_capture_id IS NOT NULL
+                          AND {_raw_denom_sql}
+                        ORDER BY r.source_symbol""",
+                    (l_day,),
+                )
+                l_syms = [str(r[0]).strip().upper() for r in cursor.fetchall() if r[0]]
+                if l_syms:
+                    inv_rep = _invalidate_drift_day_in_cursor(
+                        cursor, day=l_day, syms_for_day=l_syms
+                    )
+                    drift_invalidation_reports.append(inv_rep)
+                    for s_u in l_syms:
+                        drifted_entries.append(
+                            {
+                                "target_session": l_day.isoformat(),
+                                "source_symbol": s_u,
+                                "drifted_cols": ["LEGACY_EXDIV_PROFILE_DRIFT_DETECTED"],
+                            }
+                        )
 
     if pending_stale_days:
         remaining_pending = [
@@ -1826,7 +2005,14 @@ def refresh_rebased_symbol_price_profiles(
                     ):
                         closed_stale_sessions.add(p_day)
 
-    if refreshed_rows > 0 or closed_stale_sessions:
+    unclosed_pending_stale_sessions = sorted(
+        d.isoformat()
+        for d in pending_stale_days
+        if d not in closed_stale_sessions
+        and d.isoformat() not in {e["target_session"] for e in drifted_entries}
+    )
+
+    if refreshed_rows > 0 or closed_stale_sessions or drift_invalidation_reports:
         clear_profile_snapshots_cache()
     drifted_sessions = sorted({e["target_session"] for e in drifted_entries})
     drifted_symbols = sorted({e["source_symbol"] for e in drifted_entries})
@@ -1846,9 +2032,11 @@ def refresh_rebased_symbol_price_profiles(
         "refreshed_sessions": sorted(d.isoformat() for d in refreshed_sessions),
         "refreshed_symbols": sorted(refreshed_symbols),
         "closed_stale_sessions": sorted(d.isoformat() for d in closed_stale_sessions),
+        "unclosed_pending_stale_sessions": unclosed_pending_stale_sessions,
         "drifted_entries": drifted_entries,
         "drifted_sessions": drifted_sessions,
         "drifted_symbols": drifted_symbols,
+        "drift_invalidation_reports": drift_invalidation_reports,
     }
 
 

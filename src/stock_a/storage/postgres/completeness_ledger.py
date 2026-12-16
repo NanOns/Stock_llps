@@ -974,33 +974,90 @@ def invalidate_module_session_completeness_in_cursor(
     if upsert_missing:
         missing_days = [d for d in ordered if d not in affected]
         if missing_days:
-            cursor.execute(
-                """INSERT INTO stock.module_session_completeness (
-                       module_code,
-                       scope_key,
-                       target_session,
-                       completeness_status,
-                       row_count,
-                       expected_row_count,
-                       due_cutoff_session,
-                       verified_research_cutoff,
-                       invalidated_reason,
-                       last_verified_at,
-                       updated_at
-                   )
-                   SELECT %s, 'DEFAULT', d, %s, 0, NULL, NULL, NULL, %s,
-                          clock_timestamp(), clock_timestamp()
-                   FROM unnest(%s::date[]) AS d
-                   ON CONFLICT (module_code, scope_key, target_session) DO UPDATE SET
-                       completeness_status = EXCLUDED.completeness_status,
-                       due_cutoff_session = NULL,
-                       verified_research_cutoff = NULL,
-                       invalidated_reason = EXCLUDED.invalidated_reason,
-                       updated_at = clock_timestamp()
-                   RETURNING target_session""",
-                (norm_mod, status, invalidated_reason, missing_days),
-            )
-            affected.update(r[0] for r in cursor.fetchall() if type(r[0]) is date)
+            if norm_mod == "FORMAL_COHORT":
+                # PG 约束 module_session_completeness_scope_key_chk 禁止 FORMAL_COHORT 使用 'DEFAULT'；
+                # 仅当目标日存在无台账旧物理行时，按 13 个权威规则子键写入 STALE/INCOMPLETE 封堵旧读。
+                cursor.execute(
+                    """SELECT DISTINCT target_session
+                       FROM stock.formal_cohort_evaluations
+                       WHERE target_session = ANY(%s::date[])""",
+                    (missing_days,),
+                )
+                legacy_cohort_days = sorted(
+                    {r[0] for r in cursor.fetchall() if type(r[0]) is date}
+                )
+                if legacy_cohort_days:
+                    from stock_a.research.formal.cohort_engine import (
+                        ALL_FORMAL_COHORT_RULES,
+                    )
+
+                    cursor.execute(
+                        """INSERT INTO stock.module_session_completeness (
+                               module_code,
+                               scope_key,
+                               target_session,
+                               completeness_status,
+                               row_count,
+                               expected_row_count,
+                               due_cutoff_session,
+                               verified_research_cutoff,
+                               invalidated_reason,
+                               last_verified_at,
+                               updated_at
+                           )
+                           SELECT 'FORMAL_COHORT', sk, d, %s, 0, NULL, NULL, NULL, %s,
+                                  clock_timestamp(), clock_timestamp()
+                           FROM unnest(%s::text[]) AS sk
+                           CROSS JOIN unnest(%s::date[]) AS d
+                           ON CONFLICT (module_code, scope_key, target_session) DO UPDATE SET
+                               completeness_status = EXCLUDED.completeness_status,
+                               due_cutoff_session = NULL,
+                               verified_research_cutoff = NULL,
+                               invalidated_reason = EXCLUDED.invalidated_reason,
+                               updated_at = clock_timestamp()
+                           RETURNING target_session""",
+                        (
+                            status,
+                            invalidated_reason,
+                            list(ALL_FORMAL_COHORT_RULES),
+                            legacy_cohort_days,
+                        ),
+                    )
+                    affected.update(
+                        r[0] for r in cursor.fetchall() if type(r[0]) is date
+                    )
+            elif norm_mod == "FEP_BASELINE":
+                # PG 约束禁止 FEP_BASELINE 使用 'DEFAULT'，其精确子键由
+                # invalidate_fep_covering_sessions_in_cursor 覆盖，此处不写非法 DEFAULT。
+                pass
+            else:
+                cursor.execute(
+                    """INSERT INTO stock.module_session_completeness (
+                           module_code,
+                           scope_key,
+                           target_session,
+                           completeness_status,
+                           row_count,
+                           expected_row_count,
+                           due_cutoff_session,
+                           verified_research_cutoff,
+                           invalidated_reason,
+                           last_verified_at,
+                           updated_at
+                       )
+                       SELECT %s, 'DEFAULT', d, %s, 0, NULL, NULL, NULL, %s,
+                              clock_timestamp(), clock_timestamp()
+                       FROM unnest(%s::date[]) AS d
+                       ON CONFLICT (module_code, scope_key, target_session) DO UPDATE SET
+                           completeness_status = EXCLUDED.completeness_status,
+                           due_cutoff_session = NULL,
+                           verified_research_cutoff = NULL,
+                           invalidated_reason = EXCLUDED.invalidated_reason,
+                           updated_at = clock_timestamp()
+                       RETURNING target_session""",
+                    (norm_mod, status, invalidated_reason, missing_days),
+                )
+                affected.update(r[0] for r in cursor.fetchall() if type(r[0]) is date)
     return sorted(affected)
 
 
@@ -1567,36 +1624,38 @@ def refresh_price_domain_completeness_in_cursor(
                        JOIN stock.source_capture_requests r ON r.capture_id=s.capture_id
                          AND r.adjustment_flag=%s
                          AND s.day BETWEEN r.eligible_start_session AND r.eligible_end_session
-                   ), basic_evidence AS (
-                       SELECT (
-                           EXISTS (
-                               SELECT 1 FROM stock.source_session_completeness bsc
+                   ), basic_pick AS (
+                       SELECT COALESCE(
+                           (
+                               SELECT bsc.scope_capture_id
+                               FROM stock.source_session_completeness bsc
                                WHERE bsc.source_domain = 'BAOSTOCK_STOCK_BASIC'
                                  AND bsc.completeness_status = 'COMPLETE'
                                  AND bsc.scope_capture_id IS NOT NULL
+                                 AND bsc.session_date <= %s
+                               ORDER BY bsc.session_date DESC
+                               LIMIT 1
+                           ),
+                           (
+                               SELECT bsc.scope_capture_id
+                               FROM stock.source_session_completeness bsc
+                               WHERE bsc.source_domain = 'BAOSTOCK_STOCK_BASIC'
+                                 AND bsc.completeness_status = 'COMPLETE'
+                                 AND bsc.scope_capture_id IS NOT NULL
+                               ORDER BY bsc.session_date DESC
+                               LIMIT 1
                            )
+                       ) AS basic_capture_id
+                   ), basic_evidence AS (
+                       SELECT (
+                           bp.basic_capture_id IS NOT NULL
                            AND EXISTS (
                                SELECT 1 FROM stock.source_baostock_stock_basic b
-                               WHERE b.source_capture_id = (
-                                   SELECT bsc.scope_capture_id
-                                   FROM stock.source_session_completeness bsc
-                                   WHERE bsc.source_domain = 'BAOSTOCK_STOCK_BASIC'
-                                     AND bsc.completeness_status = 'COMPLETE'
-                                     AND bsc.scope_capture_id IS NOT NULL
-                                   ORDER BY bsc.session_date DESC
-                                   LIMIT 1
-                               )
+                               WHERE b.source_capture_id = bp.basic_capture_id
                            )
                        ) AS has_basic,
-                       (
-                           SELECT bsc.scope_capture_id
-                           FROM stock.source_session_completeness bsc
-                           WHERE bsc.source_domain = 'BAOSTOCK_STOCK_BASIC'
-                             AND bsc.completeness_status = 'COMPLETE'
-                             AND bsc.scope_capture_id IS NOT NULL
-                           ORDER BY bsc.session_date DESC
-                           LIMIT 1
-                       ) AS basic_capture_id
+                       bp.basic_capture_id
+                       FROM basic_pick bp
                    ), dir_evidence AS (
                        SELECT d.day,
                               (
@@ -1758,6 +1817,7 @@ def refresh_price_domain_completeness_in_cursor(
                     trusted,
                     flag,
                     flag,
+                    max(day_chunk),
                     day_chunk,
                     coord,
                     flag,

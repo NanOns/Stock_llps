@@ -5028,6 +5028,48 @@ def _execute_shared_production_chain_impl(
             cutoff=cutoff,
             preserve_frozen_t0_before=preserve_before_arg,
         )
+        _cand_r03_u_days = sorted(
+            {
+                *(r03_plan.get("sector_sessions") or ()),
+                *(r03_plan.get("market_sessions") or ()),
+            }
+        )
+        if _cand_r03_u_days:
+            _cur.execute(
+                """SELECT DISTINCT target_session FROM stock.module_session_completeness
+                   WHERE module_code IN (
+                       'R03_SECTOR_NATIVE', 'R03_SECTOR_ROTATION',
+                       'R03_SECTOR_OVERLAP', 'R03_SECTOR_LOO',
+                       'MARKET_BREADTH', 'MARKET_INDICES_ENV'
+                   )
+                     AND target_session = ANY(%s::date[])
+                   UNION
+                   SELECT DISTINCT trade_date FROM stock.r03_sector_native_day_facts
+                   WHERE trade_date = ANY(%s::date[])
+                   UNION
+                   SELECT DISTINCT trade_date FROM stock.r03_formal_market_breadth_facts
+                   WHERE trade_date = ANY(%s::date[])
+                   UNION
+                   SELECT DISTINCT target_session FROM stock.source_market_environment_day_facts
+                   WHERE target_session = ANY(%s::date[])""",
+                (
+                    _cand_r03_u_days,
+                    _cand_r03_u_days,
+                    _cand_r03_u_days,
+                    _cand_r03_u_days,
+                ),
+            )
+            _existing_r03_u_days = {r[0] for r in _cur.fetchall() if type(r[0]) is date}
+            r03_plan["sector_sessions"] = [
+                d
+                for d in (r03_plan.get("sector_sessions") or ())
+                if d in _existing_r03_u_days
+            ]
+            r03_plan["market_sessions"] = [
+                d
+                for d in (r03_plan.get("market_sessions") or ())
+                if d in _existing_r03_u_days
+            ]
         if not (
             r03_plan["sector_sessions"]
             or r03_plan["rotation_episode_cutoffs"]
@@ -5894,27 +5936,71 @@ def _execute_shared_production_chain_impl(
     )
     if _fb_has_derived_scope and "BAOSTOCK_PRICES" not in failed_sources:
         from stock_a.application.data_jobs_exdiv import (
+            _register_invalidation_recompute_to_plan,
             invalidate_profile_drift_and_register_recompute as _invalidate_profile_drift,
         )
         from stock_a.application.pg_price_profiles import (
             refresh_rebased_symbol_price_profiles,
         )
-
-        # N01：必须先于 planned_limit_* / limit_units / module_output_sessions 的提取，
-        # 使兜底刷新检出的实质漂移所登记的动态重算单元（含涨停专题）进入本轮真实执行链。
-        _fb_cutoff = date.fromisoformat(plan["research_cutoff"])
-        _fallback_profile_refresh = refresh_rebased_symbol_price_profiles(
-            config,
-            research_cutoff=_fb_cutoff,
-            profile_contract=load_price_profile_contract(_CONFIG_ROOT).document,
-            on_non_proportional_drift="REPORT",
+        from stock_a.storage.postgres.data_jobs_invalidation import (
+            LargeInvalidationConfirmationRequiredError as _ProfileDriftGuardError,
         )
-        if _fallback_profile_refresh.get(
-            "refreshed_rows"
-        ) or _fallback_profile_refresh.get("closed_stale_sessions"):
+
+        # S04-P0/P1：在来源阶段全部独立提交完成后、派生业务提取前统一执行早期绝对画像精准刷新；
+        # 写事务前先只读捕获冻结 R03 绑定，漂移失效在画像刷新同一写事务内原子落库，
+        # 任何画像刷新异常绝不反污已独立完成的 BAOSTOCK_PRICES 来源状态。
+        _fb_cutoff = date.fromisoformat(plan["research_cutoff"])
+        if isinstance(plan, dict) and not isinstance(
+            plan.get("_pre_exdiv_r03_bindings"), Mapping
+        ):
+            _fb_r03_bindings, _fb_r03_errors = (
+                _read_completed_r03_historical_snapshot_bindings(
+                    config,
+                    cutoff=_fb_cutoff,
+                    exclude_job_id=job_id,
+                )
+            )
+            plan["_pre_exdiv_r03_bindings"] = _fb_r03_bindings
+            plan["_pre_exdiv_r03_binding_errors"] = _fb_r03_errors
+        _fb_guard_days = 15 if plan.get("mode") == "MANUAL_DAILY" else None
+        _fb_confirmed_fp = (
+            plan.get("_large_invalidation_fingerprint")
+            if isinstance(plan.get("_large_invalidation_fingerprint"), str)
+            else None
+        )
+        _fb_prior_hist = set(
+            plan.get("_cumulative_invalidation_deleted_hist_sessions") or ()
+        )
+        try:
+            _fallback_profile_refresh = refresh_rebased_symbol_price_profiles(
+                config,
+                research_cutoff=_fb_cutoff,
+                profile_contract=load_price_profile_contract(_CONFIG_ROOT).document,
+                on_non_proportional_drift="REPORT",
+                current_job_id=job_id,
+                max_unconfirmed_invalidation_days=_fb_guard_days,
+                confirmed_invalidation_fingerprint=_fb_confirmed_fp,
+                prior_deleted_sessions=_fb_prior_hist or None,
+            )
+        except _ProfileDriftGuardError as _fb_guard_err:
+            raise DataJobError(
+                "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
+                str(_fb_guard_err),
+                status=409,
+            ) from _fb_guard_err
+        if isinstance(plan, dict):
+            plan["_fallback_profile_refresh"] = _fallback_profile_refresh
+            ex_div_meta = plan.get("_ex_dividend_qfq_backfill")
+            if isinstance(ex_div_meta, dict):
+                ex_div_meta["profile_capture_refresh"] = _fallback_profile_refresh
+        if (
+            _fallback_profile_refresh.get("refreshed_rows")
+            or _fallback_profile_refresh.get("closed_stale_sessions")
+            or _fallback_profile_refresh.get("drift_invalidation_reports")
+        ):
             data_job_pg.clear_watermark_caches()
         if _fallback_profile_refresh.get("drifted_entries"):
-            _invalidate_profile_drift(
+            drift_inv_report = _invalidate_profile_drift(
                 config,
                 plan=plan,
                 job_id=job_id,
@@ -5922,6 +6008,33 @@ def _execute_shared_production_chain_impl(
                 drift_result=_fallback_profile_refresh,
                 base_modules=base_modules,
                 research_modules=research_modules,
+            )
+            if isinstance(plan, dict) and drift_inv_report is not None:
+                ex_div_meta = plan.get("_ex_dividend_qfq_backfill")
+                if isinstance(ex_div_meta, dict):
+                    ex_div_meta["profile_drift_invalidation"] = drift_inv_report
+        _unclosed_pure_days = [
+            date.fromisoformat(s)
+            for s in (
+                _fallback_profile_refresh.get("unclosed_pending_stale_sessions") or ()
+            )
+            if isinstance(s, str) and s
+        ]
+        if _unclosed_pure_days and isinstance(plan, dict):
+            # 刷新后仍未闭合的早期画像 STALE 日，纳入当前任务普通 CORE_PROFILE 生产（若已选），
+            # 绝不静默跳过导致任务假成功。
+            _register_invalidation_recompute_to_plan(
+                config,
+                job_id=job_id,
+                plan=plan,
+                cutoff=_fb_cutoff,
+                recompute_sessions_by_table={
+                    "stock.source_symbol_price_profiles": sorted(_unclosed_pure_days)
+                },
+                base_modules=base_modules,
+                research_modules=research_modules,
+                pre_inv_r03_bindings=plan.get("_pre_exdiv_r03_bindings"),
+                pre_inv_r03_binding_errors=plan.get("_pre_exdiv_r03_binding_errors"),
             )
 
     planned_limit_day_days = {
@@ -8048,6 +8161,10 @@ def _execute_shared_production_chain_impl(
                 target_session=day,
                 business_table="stock.r03_formal_market_breadth_facts",
             )
+            if isinstance(prior_progress, Mapping) and str(
+                prior_progress.get("status") or ""
+            ) in {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}:
+                continue
             begin_callback(job_id=job_id, units=[unit])
             try:
                 formal = produce_formal_market_breadth_for_session(

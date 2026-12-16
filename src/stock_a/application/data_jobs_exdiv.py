@@ -244,65 +244,113 @@ def invalidate_profile_drift_and_register_recompute(
             )
         )
 
-    limit_qfq_keys_set: set[tuple[str, date]] = set()
-    for entry in drift_result.get("drifted_entries") or ():
-        if not isinstance(entry, Mapping):
-            continue
-        sym_raw = str(entry.get("source_symbol") or "").strip().upper()
-        sess_raw = entry.get("target_session")
-        if not sym_raw or not sess_raw:
-            continue
-        sess_d = (
-            sess_raw if type(sess_raw) is date else date.fromisoformat(str(sess_raw))
-        )
-        limit_qfq_keys_set.add((sym_raw, sess_d))
-
-    guard_days = (
-        15
-        if (isinstance(plan, Mapping) and plan.get("mode") == "MANUAL_DAILY")
-        else None
-    )
-    confirmed_fp = (
-        plan.get("_large_invalidation_fingerprint")
-        if isinstance(plan, Mapping)
-        and isinstance(plan.get("_large_invalidation_fingerprint"), str)
-        else None
-    )
-    prior_hist = (
-        set(plan.get("_cumulative_invalidation_deleted_hist_sessions") or ())
-        if isinstance(plan, Mapping)
-        else set()
-    )
-    with _sr_drift._transaction(config, write=True, statement_timeout_ms=60000) as (
-        _conn,
-        cursor,
-        _scope,
-    ):
-        try:
-            inv_report = data_job_pg.invalidate_derived_for_raw_price_changes_in_cursor(
-                cursor,
-                changed_sessions=drifted_sessions,
-                raw_changed_sessions=(),
-                changed_symbols=drifted_symbols,
-                cutoff=cutoff,
-                current_job_id=job_id,
-                preserve_frozen_t0_before=None,
-                preserve_frozen_evidence_before=min(drifted_sessions),
-                pure_proportional_ex_div_events_by_symbol=None,
-                non_proportional_symbols=drifted_symbols,
-                true_non_proportional_symbols=drifted_symbols,
-                non_proportional_changed_sessions=drifted_sessions,
-                max_unconfirmed_invalidation_days=guard_days,
-                confirmed_invalidation_fingerprint=confirmed_fp,
-                prior_deleted_sessions=prior_hist or None,
-                limit_qfq_changed_keys=sorted(limit_qfq_keys_set) or None,
+    # S04-P0：若 refresh_rebased_symbol_price_profiles 已在逐日写事务内原子完成漂移失效，
+    # 此处严禁再开第二事务重复失效，仅聚合已提交的同事务失效报告并登记动态重算单元。
+    in_tx_reports = [
+        r
+        for r in (drift_result.get("drift_invalidation_reports") or ())
+        if isinstance(r, Mapping)
+    ]
+    if in_tx_reports:
+        merged_recompute: dict[str, set[str]] = {}
+        merged_deleted_hist: set[str] = set()
+        min_ev_bound: date | None = None
+        for rep in in_tx_reports:
+            for tbl, day_list in (rep.get("recompute_sessions_by_table") or {}).items():
+                if day_list:
+                    merged_recompute.setdefault(str(tbl), set()).update(
+                        str(x) for x in day_list if x
+                    )
+            for s_item in rep.get("actual_deleted_historical_sessions") or ():
+                if s_item:
+                    merged_deleted_hist.add(str(s_item))
+            ev_raw = rep.get("preserve_frozen_evidence_before")
+            if ev_raw:
+                try:
+                    ev_d = (
+                        ev_raw
+                        if type(ev_raw) is date
+                        else date.fromisoformat(str(ev_raw))
+                    )
+                    if min_ev_bound is None or ev_d < min_ev_bound:
+                        min_ev_bound = ev_d
+                except ValueError:
+                    pass
+        inv_report = {
+            "in_tx_committed": True,
+            "report_count": len(in_tx_reports),
+            "recompute_sessions_by_table": {
+                tbl: sorted(days) for tbl, days in sorted(merged_recompute.items())
+            },
+            "actual_deleted_historical_sessions": sorted(merged_deleted_hist),
+            "preserve_frozen_evidence_before": (
+                min_ev_bound.isoformat() if min_ev_bound is not None else None
+            ),
+        }
+    else:
+        limit_qfq_keys_set: set[tuple[str, date]] = set()
+        for entry in drift_result.get("drifted_entries") or ():
+            if not isinstance(entry, Mapping):
+                continue
+            sym_raw = str(entry.get("source_symbol") or "").strip().upper()
+            sess_raw = entry.get("target_session")
+            if not sym_raw or not sess_raw:
+                continue
+            sess_d = (
+                sess_raw
+                if type(sess_raw) is date
+                else date.fromisoformat(str(sess_raw))
             )
-        except LargeInvalidationConfirmationRequiredError as guard_err:
-            raise DataJobError(
-                "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
-                str(guard_err),
-                status=409,
-            ) from guard_err
+            limit_qfq_keys_set.add((sym_raw, sess_d))
+
+        guard_days = (
+            15
+            if (isinstance(plan, Mapping) and plan.get("mode") == "MANUAL_DAILY")
+            else None
+        )
+        confirmed_fp = (
+            plan.get("_large_invalidation_fingerprint")
+            if isinstance(plan, Mapping)
+            and isinstance(plan.get("_large_invalidation_fingerprint"), str)
+            else None
+        )
+        prior_hist = (
+            set(plan.get("_cumulative_invalidation_deleted_hist_sessions") or ())
+            if isinstance(plan, Mapping)
+            else set()
+        )
+        with _sr_drift._transaction(config, write=True, statement_timeout_ms=60000) as (
+            _conn,
+            cursor,
+            _scope,
+        ):
+            try:
+                inv_report = (
+                    data_job_pg.invalidate_derived_for_raw_price_changes_in_cursor(
+                        cursor,
+                        changed_sessions=drifted_sessions,
+                        raw_changed_sessions=(),
+                        changed_symbols=drifted_symbols,
+                        cutoff=cutoff,
+                        current_job_id=job_id,
+                        preserve_frozen_t0_before=None,
+                        preserve_frozen_evidence_before=min(drifted_sessions),
+                        pure_proportional_ex_div_events_by_symbol=None,
+                        non_proportional_symbols=drifted_symbols,
+                        true_non_proportional_symbols=drifted_symbols,
+                        non_proportional_changed_sessions=drifted_sessions,
+                        max_unconfirmed_invalidation_days=guard_days,
+                        confirmed_invalidation_fingerprint=confirmed_fp,
+                        prior_deleted_sessions=prior_hist or None,
+                        limit_qfq_changed_keys=sorted(limit_qfq_keys_set) or None,
+                    )
+                )
+            except LargeInvalidationConfirmationRequiredError as guard_err:
+                raise DataJobError(
+                    "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
+                    str(guard_err),
+                    status=409,
+                ) from guard_err
     data_job_pg.clear_watermark_caches()
     if isinstance(plan, dict):
         plan["_profile_drift_invalidation_report"] = inv_report
@@ -694,39 +742,15 @@ def run_ex_dividend_rebase_in_source_stage(
                 if d_item != cutoff:
                     acc_hist.add(d_item)
     if ex_div_backfill.get("symbols"):
-        # 同事务提交成功后清除水位缓存；仅对非纯来源任务且本轮已证严格纯比例换基股、
-        # 严格早于最早事件日的历史 CORE_PROFILE 滞后行做原地精准刷新并核证关闭 STALE；
-        # SOURCE_ONLY / 纯来源初始化不擅自执行派生计算，保留同事务已落库的
-        # CORE_PROFILE=STALE(EXDIV_PURE_PROFILE_REFRESH_PENDING) 供后续带业务任务自动补齐。
+        # S04-P0/P1：来源阶段仅完成合法 RAW/QFQ 写入、同事务标脏与价格目录/除权连续性复核，
+        # 彻底与派生画像刷新解耦；派生画像刷新、漂移失效与动态登记统一在来源独立提交完成后的
+        # 业务阶段执行，确保任何画像/派生异常绝不反污已合法提交的 BAOSTOCK_PRICES 来源状态。
         data_job_pg.clear_watermark_caches()
-        _is_source_only_plan = isinstance(plan, Mapping) and (
-            plan.get("daily_mode") == "SOURCE_ONLY"
-            or (
-                plan.get("mode") in ("INITIALIZE", "SOURCE_INIT")
-                and not plan.get("base_modules")
-                and not plan.get("research_modules")
-            )
-        )
-        if pure_events_for_refresh and not _is_source_only_plan:
-            from stock_a.application.pg_price_profiles import (
-                refresh_rebased_symbol_price_profiles,
-            )
-
-            refresh_res = refresh_rebased_symbol_price_profiles(
-                config,
-                research_cutoff=cutoff,
-                source_symbols=sorted(pure_events_for_refresh),
-                before_session_by_symbol=pure_events_for_refresh,
-                on_non_proportional_drift="REPORT",
-            )
-            ex_div_backfill["profile_capture_refresh"] = refresh_res
-            if refresh_res.get("refreshed_rows") or refresh_res.get(
-                "closed_stale_sessions"
-            ):
-                data_job_pg.clear_watermark_caches()
-            # N01：若检出非纯比例漂移，不在来源阶段宽 try 内直接触发派生失效与动态登记，
-            # 交由来源独立提交后的 register_ex_dividend_dynamic_recompute_units（及派生前置兜底）统一处理，
-            # 确保任何派生失效异常或 15 日熔断绝不反污已独立提交的 BAOSTOCK_PRICES 来源完成状态。
+        if pure_events_for_refresh and isinstance(ex_div_backfill, dict):
+            ex_div_backfill["pure_events_for_profile_refresh"] = {
+                sym_u: ev_d.isoformat()
+                for sym_u, ev_d in sorted(pure_events_for_refresh.items())
+            }
         final_px_check = _check_baostock_prices_window_complete(
             config, sessions=check_sessions, cutoff=cutoff
         )
@@ -1097,21 +1121,6 @@ def register_ex_dividend_dynamic_recompute_units(
             pre_inv_r03_bindings=pre_inv_r03_bindings,
             pre_inv_r03_binding_errors=pre_inv_r03_binding_errors,
         )
-
-    # N01：来源阶段独立提交成功后，在此处理纯比例画像刷新检出的非纯比例漂移失效与动态重算登记。
-    prof_refresh = ex_div_info.get("profile_capture_refresh")
-    if isinstance(prof_refresh, Mapping) and prof_refresh.get("drifted_entries"):
-        drift_inv_report = invalidate_profile_drift_and_register_recompute(
-            config,
-            plan=plan,
-            job_id=job_id,
-            cutoff=cutoff_d_ex,
-            drift_result=prof_refresh,
-            base_modules=base_modules,
-            research_modules=research_modules,
-        )
-        if isinstance(ex_div_info, dict) and drift_inv_report is not None:
-            ex_div_info["profile_drift_invalidation"] = drift_inv_report
 
 
 def resolve_r03_upstream_cascade_preserve_bounds(

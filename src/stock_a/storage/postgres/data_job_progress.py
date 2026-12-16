@@ -1368,7 +1368,7 @@ def mark_progress_running(
                    deleted_rows=CASE WHEN coalesce(deleted_rows,0)>0 THEN deleted_rows ELSE 0 END
                WHERE job_id=%s AND stage_code=%s AND target_session=%s AND business_table=%s
                  AND (
-                     status IN ('NOT_STARTED','FAILED','INTERRUPTED','INCOMPLETE','CLEARED')
+                     status IN ('NOT_STARTED','NOT_COMPUTED','FAILED','INTERRUPTED','INCOMPLETE','CLEARED')
                      OR (status='NO_CHANGE' AND verified_at IS NULL)
                  )""",
             (
@@ -1448,7 +1448,7 @@ def mark_progress_running_batch(
                    WHERE job_id=%s AND stage_code=%s AND target_session=%s
                      AND business_table=%s
                      AND (
-                         status IN ('NOT_STARTED','FAILED','INTERRUPTED','INCOMPLETE','CLEARED')
+                         status IN ('NOT_STARTED','NOT_COMPUTED','FAILED','INTERRUPTED','INCOMPLETE','CLEARED')
                          OR (status='NO_CHANGE' AND verified_at IS NULL)
                      )""",
                 (
