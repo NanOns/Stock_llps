@@ -715,6 +715,24 @@ def run_ex_dividend_rebase_in_source_stage(
         enforce_quota=True,
         raw_changed_symbols=hist_raw_changed_syms,
         on_rebased_in_tx=_on_rebased_in_tx,
+        sdk_loader=plan.get("_baostock_sdk_loader")
+        if isinstance(plan, Mapping)
+        else None,
+        known_factor_series_by_symbol=(
+            plan.get("_resolved_factor_series_by_symbol")
+            if isinstance(plan, Mapping)
+            else None
+        ),
+        official_ex_dividend_symbols=(
+            plan.get("_resolved_official_exdiv_symbols")
+            if isinstance(plan, Mapping)
+            else None
+        ),
+        official_ex_dividend_events_by_symbol=(
+            plan.get("_resolved_official_exdiv_events_by_symbol")
+            if isinstance(plan, Mapping)
+            else None
+        ),
     )
 
     status = str(ex_div_backfill.get("status") or "")

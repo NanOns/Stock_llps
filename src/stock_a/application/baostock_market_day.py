@@ -49,6 +49,7 @@ def fetch_baostock_market_day_window(
     """
     from stock_a.application.baostock_local_qfq import (
         build_local_qfq_records_for_symbols,
+        detect_raw_preclose_gap_symbols,
         resolve_factor_series_for_symbols,
     )
     from stock_a.application.trading_day_resolver import (
@@ -436,15 +437,20 @@ def fetch_baostock_market_day_window(
             eligible_qfq_syms.append(sym)
 
         if eligible_qfq_syms:
+            # S07-2：真实接入 RAW preclose 断口护栏（含窗口内与跨 PG 停牌前收对比）
+            raw_gap_syms = detect_raw_preclose_gap_symbols(
+                raw_obs_by_sym, config=config
+            )
             factor_resolution = resolve_factor_series_for_symbols(
                 symbols=eligible_qfq_syms,
                 required_start_by_symbol=req_start_by_sym,
-                observation_session=min(cutoff, ordered_sessions[-1]),
+                observation_session=cutoff,
                 cutoff=cutoff,
                 official_sessions=official_sessions,
                 config=config,
                 enforce_quota=enforce_quota,
                 bypass_cache=bypass_cache,
+                raw_preclose_gap_symbols=raw_gap_syms,
                 query_timeout_seconds=timeout_s,
                 sdk_loader=sdk_loader,
                 progress_callback=progress_callback,
@@ -453,7 +459,28 @@ def fetch_baostock_market_day_window(
             total_login_batches += int(factor_resolution.get("login_batches") or 0)
             errors.extend(factor_resolution.get("errors") or ())
             if bool(factor_resolution.get("risk_control_blocked")):
-                return _early_abort("RISK_CONTROL_BLOCKED")
+                # S07-2：保留已合法获取的 RAW3 载荷交由外层独立提交，绝不因后续因子风控丢失正确 RAW！
+                return {
+                    "status": "RISK_CONTROL_BLOCKED",
+                    "api_calls": total_api_calls,
+                    "login_batches": total_login_batches,
+                    "raw_symbols": tuple(raw_ok_syms),
+                    "raw_records_by_symbol": raw_records_by_symbol,
+                    "raw_attempts": raw_attempts,
+                    "raw_failed_symbols": tuple(sorted(raw_contract_failed_symbols)),
+                    "raw_missing_symbols": tuple(sorted(raw_missing_symbols)),
+                    "qfq_direct_symbols": (),
+                    "qfq_direct_records_by_symbol": {},
+                    "qfq_direct_attempts": {},
+                    "qfq_ex_dividend_symbols": (),
+                    "qfq_source_mode": None,
+                    "qfq_factor_window": None,
+                    "qfq_factor_completed_at": None,
+                    "factor_resolution": factor_resolution,
+                    "ex_dividend_symbols": (),
+                    "errors": tuple(errors),
+                    "elapsed_seconds": perf_counter() - started,
+                }
             ex_dividend_set.update(factor_resolution.get("ex_dividend_symbols") or ())
             qfq_offsets = (
                 request_attempt_offsets.get("FORWARD_ADJUSTED", {})

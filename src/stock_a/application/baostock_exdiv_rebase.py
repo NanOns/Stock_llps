@@ -235,21 +235,27 @@ def backfill_ex_dividend_qfq_history(
     raw_changed_symbols: Sequence[str] | None = None,
     on_rebased_in_tx: Callable[[Any, dict[str, Any]], Any] | None = None,
     sdk_loader: Callable[[], tuple[Any, str | None]] | None = None,
+    known_factor_series_by_symbol: Mapping[str, Any] | None = None,
+    official_ex_dividend_symbols: Sequence[str] | None = None,
+    official_ex_dividend_events_by_symbol: Mapping[str, Sequence[date]] | None = None,
 ) -> dict[str, Any]:
-    """对除权除息或基准未对齐的股票基于已存合法 RAW3 + 官方复权因子本地精确换基写入 PG 并独立读回（S06 零 adjustflag=2 下载）。"""
+    """对除权除息或官方因子基准未对齐的股票基于已存合法 RAW3 + 官方复权因子本地精确换基写入 PG 并独立读回（零 adjustflag=2 下载）。"""
     from stock_a.application.baostock_daily_jobs import (
         BaoStockDailyJobError,
         BaoUnitContract,
     )
     from stock_a.application.baostock_local_qfq import (
+        detect_factor_driven_rebase_candidates_in_cursor,
         persist_factor_resolution_in_cursor,
         resolve_factor_series_for_symbols,
     )
     from stock_a.sources.baostock.adjust_factors import (
         BaoAdjustFactorError,
+        BaoAdjustFactorSeries,
         LOCAL_QFQ_SOURCE_MODE,
         compute_local_qfq_payload_from_stored_raw_row,
     )
+    from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
 
     del prev_session
     if target_session > cutoff:
@@ -276,6 +282,49 @@ def backfill_ex_dividend_qfq_history(
     detected_events_by_sym = detect_ex_dividend_events_for_sessions(
         config, target_sessions=scan_sessions
     )
+    known_series_norm: dict[str, BaoAdjustFactorSeries] = {}
+    if isinstance(known_factor_series_by_symbol, Mapping):
+        for raw_k, s_obj in known_factor_series_by_symbol.items():
+            if isinstance(s_obj, BaoAdjustFactorSeries):
+                known_series_norm[str(raw_k).strip().upper()] = s_obj
+
+    # S07-3：接入官方除权事件与完整因子差异检测（仅对已持有合法官方因子的股票比较，绝不以因子表为空标脏全市场）
+    factor_driven_events: dict[str, tuple[date, ...]] = {}
+    if known_series_norm and isinstance(config, Mapping) and "postgresql" in config:
+        with source_raw._transaction(
+            config, write=False, statement_timeout_ms=30000
+        ) as (_conn, cursor, _scope):
+            factor_driven_events = detect_factor_driven_rebase_candidates_in_cursor(
+                cursor,
+                factor_series_by_symbol=known_series_norm,
+                through_session=target_session,
+            )
+
+    merged_events_by_sym: dict[str, set[date]] = {
+        sym: set(evs) for sym, evs in detected_events_by_sym.items()
+    }
+    for sym, evs in factor_driven_events.items():
+        merged_events_by_sym.setdefault(sym, set()).update(evs)
+    if isinstance(official_ex_dividend_events_by_symbol, Mapping):
+        for raw_sym, evs in official_ex_dividend_events_by_symbol.items():
+            sym_u = str(raw_sym).strip().upper()
+            if not sym_u:
+                continue
+            valid_evs = {d for d in (evs or ()) if type(d) is date and d <= cutoff}
+            if valid_evs:
+                merged_events_by_sym.setdefault(sym_u, set()).update(valid_evs)
+    if official_ex_dividend_symbols:
+        for raw_sym in official_ex_dividend_symbols:
+            sym_u = str(raw_sym).strip().upper()
+            if sym_u and sym_u not in merged_events_by_sym:
+                # 仅当该股在已知因子中存在差异，或无已知因子（需拉取核实）时纳入换基，避免与已存 QFQ 一致却无谓换基
+                if sym_u not in known_series_norm or sym_u in factor_driven_events:
+                    merged_events_by_sym.setdefault(sym_u, set()).add(target_session)
+    detected_events_by_sym = {
+        sym: tuple(sorted(ds)) for sym, ds in merged_events_by_sym.items() if ds
+    }
+    factor_driven_syms = frozenset(factor_driven_events.keys())
+
     if symbols_override is not None:
         target_symbols = tuple(
             sorted(
@@ -295,6 +344,12 @@ def backfill_ex_dividend_qfq_history(
             target_session=target_session,
             scan_sessions=scan_sessions,
         )
+
+    # S07-1：进入真实换基外采/落库前做早期 0131 迁移前置阻断，杜绝缺表外采后静默丢弃
+    try:
+        factor_pg.require_adjust_factor_tables_available(config)
+    except BaoAdjustFactorError as mig_err:
+        raise BaoStockDailyJobError(mig_err.code, mig_err.message) from mig_err
 
     if official_sessions is not None:
         official_calendar_sessions = tuple(
@@ -488,20 +543,47 @@ def backfill_ex_dividend_qfq_history(
     req_start_by_sym = {
         sym: min(stored_rows_by_sym[sym].keys()) for sym in query_symbols
     }
-    factor_res = resolve_factor_series_for_symbols(
-        symbols=query_symbols,
-        required_start_by_symbol=req_start_by_sym,
-        observation_session=target_session,
-        cutoff=cutoff,
-        official_sessions=valid_official_window or None,
-        config=config,
-        enforce_quota=enforce_quota,
-        bypass_cache=True,
-        force_refresh_symbols=query_symbols,
-        query_timeout_seconds=timeout_seconds,
-        sdk_loader=sdk_loader,
-        skip_daily_market_scan=True,
-    )
+    # S07-3：优先复用本轮已合法获取且基准覆盖 >= cutoff、起点 <= req_start 的官方因子（0 次重复请求）；
+    # 仅对未持有合法本轮因子的股票调用 resolve_factor_series_for_symbols，且允许命中同基准合法本地缓存。
+    reused_factor_series: dict[str, BaoAdjustFactorSeries] = {}
+    need_resolve_syms: list[str] = []
+    for sym in query_symbols:
+        known_s = known_series_norm.get(sym)
+        if (
+            known_s is not None
+            and known_s.observed_through_session >= cutoff
+            and known_s.query_start_date <= req_start_by_sym[sym]
+        ):
+            reused_factor_series[sym] = known_s
+        else:
+            need_resolve_syms.append(sym)
+
+    if need_resolve_syms:
+        factor_res = resolve_factor_series_for_symbols(
+            symbols=need_resolve_syms,
+            required_start_by_symbol={
+                s: req_start_by_sym[s] for s in need_resolve_syms
+            },
+            observation_session=cutoff,
+            cutoff=cutoff,
+            official_sessions=valid_official_window or None,
+            config=config,
+            enforce_quota=enforce_quota,
+            bypass_cache=False,
+            force_refresh_symbols=need_resolve_syms,
+            query_timeout_seconds=timeout_seconds,
+            max_api_calls_per_batch=max_api_calls,
+            sdk_loader=sdk_loader,
+            skip_daily_market_scan=True,
+        )
+    else:
+        factor_res = {
+            "status": "COMPLETED",
+            "series_by_symbol": {},
+            "failed_symbols": {},
+            "api_calls": 0,
+            "risk_control_blocked": False,
+        }
     query_completed_at = datetime.now(_tz.utc)
 
     # 2. 基于已存合法 RAW3 + 官方完整历史 foreAdjustFactor 本地 Decimal 精确换基（零 adjustflag=2 下载）
@@ -516,7 +598,10 @@ def backfill_ex_dividend_qfq_history(
             history_start=history_start,
         )
 
-    factor_series_by_sym = factor_res.get("series_by_symbol") or {}
+    factor_series_by_sym = {
+        **reused_factor_series,
+        **(factor_res.get("series_by_symbol") or {}),
+    }
     factor_failed = factor_res.get("failed_symbols") or {}
     validated_rows_by_sym: dict[str, list[dict[str, Any]]] = {}
     validated_payload_by_sym: dict[str, dict[date, dict[str, Any]]] = {}
@@ -636,7 +721,12 @@ def backfill_ex_dividend_qfq_history(
         anchor_preclose_f = _to_fraction_safe(old_anchor.get("qfq_preclose"))
         parsed_anchor = payload_by_date[anchor_day]
         parsed_anchor_close = _to_fraction_safe(parsed_anchor.get("qfq_close"))
-        if (
+        parsed_anchor_preclose = _to_fraction_safe(parsed_anchor.get("qfq_preclose"))
+        # S07-3：当换基由官方因子差异/旧事件更正/存量首次承接触发时，anchor_day 旧 QFQ 本身可能属于过时基准，
+        # 此时新序列按 RAW3*官方因子精确生成，应校验新序列自身连续性（parsed_anchor_preclose vs prev_parsed_close）
+        # 与 qfq_series_economically_comparable，而非用已过时的旧 QFQ 价格否决合法新官方因子。
+        allow_anchor_rebase = sym in factor_driven_syms or symbols_override is not None
+        if not allow_anchor_rebase and (
             anchor_close_f is None
             or parsed_anchor_close is None
             or abs(parsed_anchor_close - anchor_close_f)
@@ -647,7 +737,10 @@ def backfill_ex_dividend_qfq_history(
 
         prior_actual_dates = sorted(d for d in covered_close_dates if d < anchor_day)
         if prior_actual_dates:
-            if anchor_preclose_f is None:
+            ref_preclose = (
+                parsed_anchor_preclose if allow_anchor_rebase else anchor_preclose_f
+            )
+            if ref_preclose is None:
                 failed_symbols[sym] = "EX_DIVIDEND_QFQ_TARGET_PRECLOSE_ANCHOR_MISSING"
                 continue
             prev_parsed_close = _to_fraction_safe(
@@ -655,7 +748,7 @@ def backfill_ex_dividend_qfq_history(
             )
             if (
                 prev_parsed_close is None
-                or abs(prev_parsed_close - anchor_preclose_f)
+                or abs(prev_parsed_close - ref_preclose)
                 > BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
             ):
                 failed_symbols[sym] = "EX_DIVIDEND_QFQ_PRECLOSE_CONTINUITY_MISMATCH"
@@ -1019,10 +1112,11 @@ def backfill_ex_dividend_qfq_history(
             (updated_rows, datetime.now(_tz.utc), new_qfq_capture_id),
         )
 
-        # S06：若 0131 官方因子表已应用，同事务原子持久化本次换基使用的官方因子序列
+        # S06/S07：同事务原子持久化本次实际换基落库股票的官方因子序列（统一对齐 cutoff 基准）
         persist_factor_resolution_in_cursor(
             cursor,
             factor_resolution={
+                "effective_observation_session": cutoff,
                 "refreshed_series_list": tuple(
                     factor_series_by_sym[s]
                     for s in validated_symbols
@@ -1030,7 +1124,8 @@ def backfill_ex_dividend_qfq_history(
                 ),
             },
             source_capture_id=new_qfq_capture_id,
-            observation_session=target_session,
+            observation_session=cutoff,
+            allowed_symbols=validated_symbols,
         )
 
         # 同事务按真实换基证券与日期标记受影响本日及跨停牌后继有效 Bar 为 PENDING，防换基回写遗漏脏边

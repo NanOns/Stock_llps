@@ -918,7 +918,7 @@ def _execute_baostock_source_stage(
                 status=409,
             )
 
-        def _invalidate_in_tx(cursor: Any, persisted_result: Mapping[str, Any]) -> None:
+        def _invalidate_in_tx(cursor: Any, persisted_result: Mapping[str, Any]) -> Any:
             changed_by_day = persisted_result.get(
                 "price_rows_business_changed_by_session", {}
             )
@@ -934,6 +934,7 @@ def _execute_baostock_source_stage(
             has_core_changed = isinstance(changed_by_day, Mapping) and any(
                 int(v) > 0 for v in changed_by_day.values()
             )
+            inv_res: Any = None
             if has_core_changed:
                 changed_dates = [
                     date.fromisoformat(str(d))
@@ -981,7 +982,6 @@ def _execute_baostock_source_stage(
                     )
                     if isinstance(inv_res, Mapping):
                         pending_tx_inv["res"] = inv_res
-                    return inv_res
                 except LargeInvalidationConfirmationRequiredError as guard_err:
                     raise DataJobError(
                         "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
@@ -1041,24 +1041,37 @@ def _execute_baostock_source_stage(
                     )
                     if isinstance(inv_res, Mapping):
                         pending_tx_inv["res"] = inv_res
-                    return inv_res
                 except LargeInvalidationConfirmationRequiredError as guard_err:
                     raise DataJobError(
                         "LARGE_INVALIDATION_CONFIRMATION_REQUIRED",
                         str(guard_err),
                         status=409,
                     ) from guard_err
+
+            # S07-1：无论正常新增/修订、仅涨停变化还是无变化三分支，均在同一事务内按本批合法落库股持久化官方因子；
+            # 任一步抛异常（含 0131 缺表/约束/派生失效异常）均整体回滚，杜绝行情落库但因子缺失。
             if factor_resolution is not None and sessions:
                 from stock_a.application.baostock_local_qfq import (
                     persist_factor_resolution_in_cursor,
                 )
 
-                persist_factor_resolution_in_cursor(
-                    cursor,
-                    factor_resolution=factor_resolution,
-                    source_capture_id=source_capture_id,
-                    observation_session=min(cutoff, sessions[-1]),
+                qfq_ok_in_batch = tuple(
+                    sym
+                    for sym, att in (
+                        request_attempts.get("FORWARD_ADJUSTED") or {}
+                    ).items()
+                    if isinstance(att, Mapping)
+                    and att.get("status") == "RESPONSE_RECEIVED"
                 )
+                if qfq_ok_in_batch:
+                    persist_factor_resolution_in_cursor(
+                        cursor,
+                        factor_resolution=factor_resolution,
+                        source_capture_id=source_capture_id,
+                        observation_session=cutoff,
+                        allowed_symbols=qfq_ok_in_batch,
+                    )
+            return inv_res
 
         pending_tx_inv: dict[str, Any] = {}
         persisted = baostock_price_facts.persist_baostock_price_batch(
@@ -1164,11 +1177,51 @@ def _execute_baostock_source_stage(
             )
         ]
 
-    # 按日全市场快路径：真实 BaoStock 在线采集且待拉股数明显高于按日全市场请求数时，
-    # 优先使用 query_daily_history_k_AStock + query_daily_adjust_factor（每天 2 次请求覆盖全市场，
-    # 发生除权除息的极少数股票自动交由下方既有循环走官方 query_history_k_data_plus(adjustflag=2) 换基）。
+    # S07-1：进入新因子/本地 QFQ 生产写入前做早期 0131 迁移前置阻断，
+    # 严禁缺表时先大量外采单股因子后再静默丢弃或失败。
     pending_raw_initial = _pending_symbols_for_coord("RAW_UNADJUSTED")
     pending_qfq_initial = _pending_symbols_for_coord("FORWARD_ADJUSTED")
+    if pending_qfq_initial and sessions:
+        from stock_a.sources.baostock.adjust_factors import BaoAdjustFactorError
+        from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
+
+        try:
+            factor_pg.require_adjust_factor_tables_available(config)
+        except BaoAdjustFactorError as mig_err:
+            raise DataJobError(
+                mig_err.code,
+                mig_err.message,
+                status=409,
+            ) from mig_err
+
+    # 记录本轮已合法解析的官方因子与除权事件，供后续换基阶段复用（消除同日重复拉取）
+    resolved_factor_series_cache: dict[str, Any] = {}
+    resolved_official_exdiv_syms: set[str] = set()
+    resolved_official_exdiv_events: dict[str, set[date]] = {}
+
+    def _merge_factor_resolution_into_plan(f_res: Mapping[str, Any] | None) -> None:
+        if not isinstance(f_res, Mapping):
+            return
+        s_map = f_res.get("series_by_symbol")
+        if isinstance(s_map, Mapping):
+            resolved_factor_series_cache.update(s_map)
+        for ev_s in f_res.get("ex_dividend_symbols") or ():
+            if isinstance(ev_s, str) and ev_s.strip():
+                resolved_official_exdiv_syms.add(ev_s.strip().upper())
+        ev_map = f_res.get("ex_dividend_events_by_symbol")
+        if isinstance(ev_map, Mapping):
+            for ev_s, ev_ds in ev_map.items():
+                if not isinstance(ev_s, str) or not ev_s.strip():
+                    continue
+                bucket = resolved_official_exdiv_events.setdefault(
+                    ev_s.strip().upper(), set()
+                )
+                for ev_d in ev_ds or ():
+                    if type(ev_d) is date:
+                        bucket.add(ev_d)
+
+    # 按日全市场快路径：真实 BaoStock 在线采集且待拉股数明显高于按日全市场请求数时，
+    # 优先使用 query_daily_history_k_AStock 获取 RAW3，并通过统一官方因子本地精确生成 QFQ2。
     if (
         plan.get("_baostock_transport") is None
         and sessions
@@ -1233,13 +1286,13 @@ def _execute_baostock_source_stage(
             progress_callback=_on_market_day_progress,
         )
         persist_chunk_size = 500
-        if md_result.get("status") == "COMPLETED":
-            budget_accounted = False
-            # P0-A：严禁将分批价格写入与下游失效拆分为跨事务延后执行；
-            # 每个 500 股 chunk 均在 persist_baostock_price_batch 的同事务 on_persisted_in_tx 内完成失效与熔断重验。
-            md_raw_syms = tuple(md_result.get("raw_symbols") or ())
-            md_raw_recs = md_result.get("raw_records_by_symbol") or {}
-            md_raw_att = md_result.get("raw_attempts") or {}
+        # S07-2：只要快路径已取得合法 RAW3，无论后续因子阶段是否遭遇风控，必须先独立提交合法 RAW3，
+        # 严禁因后续 QFQ 因子失败丢失已采集的正确 RAW3（遵守 A13 第一层独立提交）。
+        budget_accounted = False
+        md_raw_syms = tuple(md_result.get("raw_symbols") or ())
+        md_raw_recs = md_result.get("raw_records_by_symbol") or {}
+        md_raw_att = md_result.get("raw_attempts") or {}
+        if md_raw_syms:
             for chunk_off in range(0, len(md_raw_syms), persist_chunk_size):
                 chunk_syms = md_raw_syms[chunk_off : chunk_off + persist_chunk_size]
                 chunk_records = tuple(
@@ -1281,9 +1334,12 @@ def _execute_baostock_source_stage(
                 )
                 budget_accounted = True
 
+        if md_result.get("status") == "COMPLETED":
+            _merge_factor_resolution_into_plan(md_result.get("factor_resolution"))
             md_qfq_syms = tuple(md_result.get("qfq_direct_symbols") or ())
             md_qfq_recs = md_result.get("qfq_direct_records_by_symbol") or {}
             md_qfq_att = md_result.get("qfq_direct_attempts") or {}
+            md_factor_res = md_result.get("factor_resolution")
             for chunk_off in range(0, len(md_qfq_syms), persist_chunk_size):
                 chunk_syms = md_qfq_syms[chunk_off : chunk_off + persist_chunk_size]
                 chunk_records = tuple(
@@ -1318,13 +1374,12 @@ def _execute_baostock_source_stage(
                             "universe_symbols": len(universe),
                         }
                     )
+                # S07-1：每个 chunk 均按本 chunk 实际合法落库股绑定持久化对应因子，绝不首 chunk 写全池
                 persist_outcome(
                     chunk_syms,
                     chunk_outcome,
                     count_login_batches=count_now,
-                    factor_resolution=(
-                        md_result.get("factor_resolution") if chunk_off == 0 else None
-                    ),
+                    factor_resolution=md_factor_res,
                 )
                 budget_accounted = True
             if not budget_accounted:
@@ -1335,7 +1390,8 @@ def _execute_baostock_source_stage(
                 record_baostock_risk_control_block,
             )
 
-            login_used += int(md_result.get("login_batches") or 0)
+            if not budget_accounted:
+                login_used += int(md_result.get("login_batches") or 0)
             md_errors = tuple(
                 err
                 for err in (md_result.get("errors") or ())
@@ -1519,11 +1575,12 @@ def _execute_baostock_source_stage(
                 )
             persist_outcome(symbols, outcome)
 
-    # S06：统一本地官方因子前复权生成（覆盖逐股补齐 RAW、仅补 QFQ、断档补缺与历史重算，零 adjustflag=2 下载）
+    # S06/S07：统一本地官方因子前复权生成（覆盖逐股补齐 RAW、仅补 QFQ、断档补缺与历史重算，零 adjustflag=2 下载）
     pending_qfq_remaining = _pending_symbols_for_coord("FORWARD_ADJUSTED")
     if pending_qfq_remaining and sessions:
         from stock_a.application.baostock_local_qfq import (
             build_local_qfq_records_for_symbols,
+            detect_raw_preclose_gap_symbols,
             load_stored_raw_observations_for_local_qfq,
             resolve_factor_series_for_symbols,
         )
@@ -1537,6 +1594,9 @@ def _execute_baostock_source_stage(
             sessions=sessions,
             default_unit_contract_version=documented_units.version,
         )
+        raw_gap_syms_rem = detect_raw_preclose_gap_symbols(
+            raw_obs_from_pg, config=config
+        )
         req_start_map = {
             sym: min(eligible_sessions_by_symbol[sym])
             for sym in pending_qfq_remaining
@@ -1545,15 +1605,19 @@ def _execute_baostock_source_stage(
         qfq_factor_res = resolve_factor_series_for_symbols(
             symbols=pending_qfq_remaining,
             required_start_by_symbol=req_start_map,
-            observation_session=min(cutoff, sessions[-1]),
+            observation_session=cutoff,
             cutoff=cutoff,
             official_sessions=official_sessions,
             config=config,
             enforce_quota=True,
             bypass_cache=explicit_recompute,
+            raw_preclose_gap_symbols=raw_gap_syms_rem,
             query_timeout_seconds=float(query_timeout),
+            max_api_calls_per_batch=max_api,
+            max_login_batches=max(0, max_login_batches - login_used),
             sdk_loader=plan.get("_baostock_sdk_loader"),
         )
+        _merge_factor_resolution_into_plan(qfq_factor_res)
         if bool(qfq_factor_res.get("risk_control_blocked")):
             record_baostock_risk_control_block(
                 error_message="BaoStock 官方复权因子查询命中风控黑名单（10001011），已立即长停保护。"
@@ -1627,13 +1691,25 @@ def _execute_baostock_source_stage(
                         "universe_symbols": len(universe),
                     }
                 )
+            # S07-1：每个 chunk 均传入 qfq_factor_res，由 _invalidate_in_tx 按本 chunk 实际合法落库股切片持久化
             persist_outcome(
                 chunk_syms,
                 chunk_outcome,
                 count_login_batches=count_now,
-                factor_resolution=qfq_factor_res if count_now else None,
+                factor_resolution=qfq_factor_res,
             )
             rem_budget_counted = True
+
+    if isinstance(plan, dict) and (
+        resolved_factor_series_cache or resolved_official_exdiv_syms
+    ):
+        plan["_resolved_factor_series_by_symbol"] = resolved_factor_series_cache
+        plan["_resolved_official_exdiv_symbols"] = tuple(
+            sorted(resolved_official_exdiv_syms)
+        )
+        plan["_resolved_official_exdiv_events_by_symbol"] = {
+            s: tuple(sorted(ds)) for s, ds in resolved_official_exdiv_events.items()
+        }
 
     expected_by_session = {
         session: sum(

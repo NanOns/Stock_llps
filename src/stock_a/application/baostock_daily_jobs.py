@@ -1592,6 +1592,10 @@ def backfill_ex_dividend_qfq_history(
     enforce_quota: bool = True,
     raw_changed_symbols: Sequence[str] | None = None,
     on_rebased_in_tx: Callable[[Any, dict[str, Any]], Any] | None = None,
+    sdk_loader: Callable[[], tuple[Any, str | None]] | None = None,
+    known_factor_series_by_symbol: Mapping[str, Any] | None = None,
+    official_ex_dividend_symbols: Sequence[str] | None = None,
+    official_ex_dividend_events_by_symbol: Mapping[str, Sequence[date]] | None = None,
 ) -> dict[str, Any]:
     """委托 baostock_exdiv_rebase 执行除权换基检测、分类、同事务失效与独立读回。"""
     from stock_a.application.baostock_exdiv_rebase import (
@@ -1611,4 +1615,8 @@ def backfill_ex_dividend_qfq_history(
         enforce_quota=enforce_quota,
         raw_changed_symbols=raw_changed_symbols,
         on_rebased_in_tx=on_rebased_in_tx,
+        sdk_loader=sdk_loader,
+        known_factor_series_by_symbol=known_factor_series_by_symbol,
+        official_ex_dividend_symbols=official_ex_dividend_symbols,
+        official_ex_dividend_events_by_symbol=official_ex_dividend_events_by_symbol,
     )

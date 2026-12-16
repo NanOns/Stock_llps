@@ -69,6 +69,8 @@ class BaoAdjustFactorSeries:
     rows: tuple[BaoAdjustFactorRow, ...]
     observed_started_at: datetime | None = None
     observed_completed_at: datetime | None = None
+    query_end_date: date | None = None
+    qfq_source_mode: str = LOCAL_QFQ_SOURCE_MODE
 
     def __post_init__(self) -> None:
         if self.coverage_status not in {"COMPLETE_EVENTS", "COMPLETE_NO_EVENTS"}:
@@ -81,6 +83,19 @@ class BaoAdjustFactorSeries:
                 "FACTOR_COVERAGE_RANGE_INVALID",
                 f"复权因子查询起点 {self.query_start_date} 晚于观察基准日 {self.observed_through_session}",
             )
+        if (
+            self.query_end_date is not None
+            and self.query_end_date < self.observed_through_session
+        ):
+            raise BaoAdjustFactorError(
+                "FACTOR_QUERY_END_BEFORE_OBSERVED",
+                f"复权因子查询结束日 {self.query_end_date} 不得早于观察基准日 {self.observed_through_session}",
+            )
+        if self.qfq_source_mode != LOCAL_QFQ_SOURCE_MODE:
+            raise BaoAdjustFactorError(
+                "FACTOR_QFQ_SOURCE_MODE_INVALID",
+                f"非法本地 QFQ 来源模式：{self.qfq_source_mode!r}",
+            )
         if self.coverage_status == "COMPLETE_NO_EVENTS" and self.rows:
             raise BaoAdjustFactorError(
                 "FACTOR_COVERAGE_ROWS_CONFLICT",
@@ -90,6 +105,15 @@ class BaoAdjustFactorSeries:
             raise BaoAdjustFactorError(
                 "FACTOR_COVERAGE_ROWS_EMPTY",
                 "COMPLETE_EVENTS 状态必须包含至少一条合法官方复权因子记录",
+            )
+        if (
+            self.rows
+            and self.rows[-1].divid_operate_date > self.observed_through_session
+        ):
+            raise BaoAdjustFactorError(
+                "FACTOR_EVENT_AFTER_OBSERVED_SESSION",
+                f"{self.source_symbol} 存在晚于观察基准日 {self.observed_through_session} 的因子事件 "
+                f"{self.rows[-1].divid_operate_date}",
             )
 
 

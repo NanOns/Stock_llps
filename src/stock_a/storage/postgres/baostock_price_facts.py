@@ -1188,6 +1188,9 @@ def _normalize_request_attempts(
             )[:1000]
             or None,
             "returned_fields": _coordinate_schema(identity, attempt, coordinate),
+            "qfq_source_mode": _get(attempt, "qfq_source_mode")
+            if key[1] == "2"
+            else None,
         }
 
     for source_code, (source_symbol, _sessions) in eligible_codes.items():
@@ -1628,7 +1631,8 @@ def _qfq_payload(
             or _get(observation, "price_coordinate") != QFQ_COORDINATE
         ):
             raise BaoStockPriceFactsError(
-                "QFQ_ADJUSTMENT_FLAG_INVALID", "QFQ响应必须来自adjustflag=2"
+                "QFQ_ADJUSTMENT_FLAG_INVALID",
+                "QFQ 坐标行必须标记为 adjustflag=2 / FORWARD_ADJUSTED",
             )
         price = _price_group(qfq, prefix="qfq", unavailable_reason="QFQ_OHLC_UNKNOWN")
         preclose_field = _get(qfq, "preclose")
