@@ -1364,6 +1364,7 @@ def backfill_ex_dividend_qfq_history(
             )
 
         # 同事务按真实换基证券与日期标记受影响本日及跨停牌后继有效 Bar 为 PENDING，防换基回写遗漏脏边
+        dirty_days: tuple[date, ...] = ()
         if expected_keys_written:
             from stock_a.storage.postgres import completeness_ledger
 
@@ -1537,6 +1538,7 @@ def backfill_ex_dividend_qfq_history(
         "affected_history_start": min_written_date.isoformat(),
         "affected_history_end": max_written_date.isoformat(),
         "affected_sessions": [d.isoformat() for d in affected_dates_sorted],
+        "exdiv_marked_pending_sessions": [d.isoformat() for d in dirty_days],
         "ex_dividend_sessions_by_symbol": ex_div_sessions_out,
         "ex_dividend_events_by_symbol": ex_div_events_out,
         "pure_proportional_symbols": list(

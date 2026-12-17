@@ -521,6 +521,20 @@ def run_ex_dividend_rebase_in_source_stage(
                         _planned_pending_days.add(parsed_d)
                 except ValueError:
                     pass
+    _batch_dirty_pending_sessions: set[date] = set()
+    for batch_item in batch_results or ():
+        if not isinstance(batch_item, Mapping):
+            continue
+        for raw_d in batch_item.get("qfq_exdiv_marked_pending_sessions") or ():
+            if type(raw_d) is date and raw_d <= cutoff:
+                _batch_dirty_pending_sessions.add(raw_d)
+            elif isinstance(raw_d, str) and raw_d:
+                try:
+                    parsed_d = date.fromisoformat(raw_d)
+                    if parsed_d <= cutoff:
+                        _batch_dirty_pending_sessions.add(parsed_d)
+                except ValueError:
+                    pass
     _dirty_exdiv_sessions = tuple(
         sorted(
             d
@@ -536,13 +550,21 @@ def run_ex_dividend_rebase_in_source_stage(
                         d in check_sessions
                         or d in _adjacent_next_sessions
                         or d in _planned_pending_days
+                        or d in _batch_dirty_pending_sessions
                     )
                 )
             )
         )
     )
     exdiv_scan_sessions = tuple(
-        sorted({*check_sessions, *_adjacent_next_sessions, *_dirty_exdiv_sessions})
+        sorted(
+            {
+                *check_sessions,
+                *_adjacent_next_sessions,
+                *_dirty_exdiv_sessions,
+                *_batch_dirty_pending_sessions,
+            }
+        )
     )
     prev_day: date | None = None
     if target_day in official_sessions:
@@ -823,12 +845,63 @@ def run_ex_dividend_rebase_in_source_stage(
             final_px_check.get("target_capture_id") or resolved_target_capture
         )
 
+    def _build_post_verify_sessions(
+        extra_dirty_days: Sequence[date] = (),
+    ) -> tuple[date, ...]:
+        """S18 P1-2：收敛本轮精确复核日期集（本轮目标日 ∪ 本轮标脏/待检且双坐标已 COMPLETE 的后继/受影响日）。
+
+        严格遵守授权 cutoff，绝不扫描无关已 CLEAN 历史日，也不把尚未采完整的外部历史日误卷入阻断或强标 CLEAN。
+        """
+        from stock_a.storage.postgres import completeness_ledger as _post_ledger
+
+        base_set = {d for d in sessions if type(d) is date and d <= cutoff}
+        extra_candidates = {
+            d
+            for d in (
+                *_batch_dirty_pending_sessions,
+                *(d for d in extra_dirty_days if type(d) is date and d <= cutoff),
+                *(
+                    d
+                    for d in exdiv_scan_sessions
+                    if type(d) is date
+                    and d <= cutoff
+                    and str(
+                        _pending_ledger_rows.get(d, {}).get("exdiv_check_status") or ""
+                    )
+                    != "CLEAN"
+                ),
+            )
+            if d not in base_set
+        }
+        if not extra_candidates:
+            return tuple(sorted(base_set))
+        cand_sorted = sorted(extra_candidates)
+        raw_ledger = _post_ledger.read_source_session_completeness(
+            config, source_domain="BAOSTOCK_RAW", sessions=cand_sorted
+        )
+        qfq_ledger = _post_ledger.read_source_session_completeness(
+            config, source_domain="BAOSTOCK_QFQ", sessions=cand_sorted
+        )
+        verifiable_extra = {
+            d
+            for d in cand_sorted
+            if raw_ledger.get(d, {}).get("completeness_status") == "COMPLETE"
+            and raw_ledger.get(d, {}).get("input_through_session") is not None
+            and qfq_ledger.get(d, {}).get("completeness_status") == "COMPLETE"
+            and qfq_ledger.get(d, {}).get("input_through_session") is not None
+            and str(qfq_ledger.get(d, {}).get("exdiv_check_status") or "") != "CLEAN"
+        }
+        return tuple(sorted(base_set | verifiable_extra))
+
     # E05 + TASK-02：显式分流无换基需求、完整成功、部分失败、整批失败与换基后窗口/除权状态复核未通过
     if status == "NO_EX_DIVIDEND_SYMBOLS":
         from stock_a.storage.postgres import completeness_ledger
 
         verify_res = completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
-            config, target_sessions=sessions, job_id=job_id, cutoff=cutoff
+            config,
+            target_sessions=_build_post_verify_sessions(),
+            job_id=job_id,
+            cutoff=cutoff,
         )
         ex_div_backfill["post_verify_exdiv_status"] = verify_res
         if verify_res.get("rebase_required_sessions"):
@@ -859,7 +932,10 @@ def run_ex_dividend_rebase_in_source_stage(
         from stock_a.storage.postgres import completeness_ledger
 
         verify_res = completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
-            config, target_sessions=sessions, job_id=job_id, cutoff=cutoff
+            config,
+            target_sessions=_build_post_verify_sessions(),
+            job_id=job_id,
+            cutoff=cutoff,
         )
         ex_div_backfill["post_verify_exdiv_status"] = verify_res
         failed_map = ex_div_backfill.get("failed_symbols") or {}
@@ -900,10 +976,13 @@ def run_ex_dividend_rebase_in_source_stage(
 
     from stock_a.storage.postgres import completeness_ledger
 
-    # S17：换基写入时已将受影响历史日标为 EXDIV_REBASE_WRITTEN(PENDING)，
-    # 换基完成后必须同步复核这些受影响历史日并闭环标回 CLEAN，避免后续重复日更误扫历史 PENDING 日。
+    # S17/S18：换基写入时已将受影响历史日及跨停牌后继有效 Bar 日标为 EXDIV_REBASE_WRITTEN(PENDING)，
+    # 换基完成后必须同步复核这些受影响日及本轮标脏后继日并闭环标回 CLEAN，避免后续重复日更误扫历史 PENDING 日。
     rebased_affected_days: list[date] = []
-    for raw_d in ex_div_backfill.get("affected_sessions") or ():
+    for raw_d in (
+        *(ex_div_backfill.get("affected_sessions") or ()),
+        *(ex_div_backfill.get("exdiv_marked_pending_sessions") or ()),
+    ):
         if type(raw_d) is date and raw_d <= cutoff:
             rebased_affected_days.append(raw_d)
         elif isinstance(raw_d, str) and raw_d:
@@ -913,7 +992,7 @@ def run_ex_dividend_rebase_in_source_stage(
                     rebased_affected_days.append(parsed_d)
             except ValueError:
                 pass
-    post_verify_sessions = tuple(sorted({*sessions, *rebased_affected_days}))
+    post_verify_sessions = _build_post_verify_sessions(rebased_affected_days)
     verify_res = completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
         config, target_sessions=post_verify_sessions, job_id=job_id, cutoff=cutoff
     )

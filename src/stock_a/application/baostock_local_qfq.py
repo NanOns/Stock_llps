@@ -1218,6 +1218,138 @@ def _resolve_authoritative_calendar_for_gap_check(
     return auth_cal
 
 
+def resolve_valid_init_left_boundary_pairs_in_cursor(
+    cursor: Any,
+    *,
+    min_stored_day: date | None,
+    candidates: Sequence[tuple[date, str]],
+) -> set[tuple[date, str]]:
+    """S18 P1-1：核验窗口内首次复牌无前根候选是否属于合法历史左边界。
+
+    当且仅当权威官方交易日历完整覆盖 [min_stored_day, day] 且在闭开区间
+    [min_stored_day, day) 内的每一个官方交易日，该股均具备权威非交易证据
+    （双坐标确证停牌行、COMPLETE BAOSTOCK_UNIVERSE 确证停牌且无活跃冲突、
+    或严格早于合法 ipo_date），才认定 (day, sym) 为合法历史左边界并豁免 missing_prev。
+    任一中间官方交易日缺乏权威非交易证据时，绝不豁免（保持真实内部缺口阻断）。
+    """
+    from bisect import bisect_left
+
+    if min_stored_day is None or not candidates:
+        return set()
+    normalized = sorted(
+        {
+            (d, str(sym).strip().upper())
+            for d, sym in candidates
+            if type(d) is date and d > min_stored_day and str(sym).strip()
+        }
+    )
+    if not normalized:
+        return set()
+
+    max_cand_day = max(d for d, _ in normalized)
+    cal_sessions = _resolve_authoritative_calendar_for_gap_check(
+        max_cand_day,
+        min_obs_date=min_stored_day,
+    )
+    if (
+        not cal_sessions
+        or cal_sessions[0] > min_stored_day
+        or cal_sessions[-1] < max_cand_day
+    ):
+        return set()
+
+    lo = bisect_left(cal_sessions, min_stored_day)
+    req_days_by_cand: dict[tuple[date, str], tuple[date, ...]] = {}
+    check_syms_set: set[str] = set()
+    check_days_set: set[date] = set()
+    for day, sym in normalized:
+        hi = bisect_left(cal_sessions, day)
+        req_days = tuple(cal_sessions[lo:hi])
+        if not req_days:
+            continue
+        req_days_by_cand[(day, sym)] = req_days
+        check_syms_set.add(sym)
+        check_days_set.update(req_days)
+    if not req_days_by_cand:
+        return set()
+
+    check_syms = sorted(check_syms_set)
+    check_days = sorted(check_days_set)
+
+    dual_suspended_pairs: set[tuple[str, date]] = set()
+    active_conflict_pairs: set[tuple[str, date]] = set()
+    cursor.execute(
+        """SELECT source_symbol,
+                  session_date,
+                  (bar_status = 'TARGET_PRESENT'
+                   AND qfq_bar_status = 'TARGET_PRESENT'
+                   AND raw_tradestatus_quality = 'OBSERVED'
+                   AND raw_tradestatus_value::text = '0'
+                   AND qfq_tradestatus_quality = 'OBSERVED'
+                   AND qfq_tradestatus_value::text = '0') AS is_dual_suspended,
+                  (raw_tradestatus_value::text = '1'
+                   OR qfq_tradestatus_value::text = '1') AS has_active_tradestatus
+           FROM stock.source_raw_daily
+           WHERE source_symbol = ANY(%s::text[])
+             AND session_date = ANY(%s::date[])""",
+        (check_syms, check_days),
+    )
+    for row in cursor.fetchall():
+        if not row[0] or type(row[1]) is not date:
+            continue
+        pair = (str(row[0]).upper(), row[1])
+        if bool(row[2]):
+            dual_suspended_pairs.add(pair)
+        if bool(row[3]):
+            active_conflict_pairs.add(pair)
+
+    dir_suspended_pairs: set[tuple[str, date]] = set()
+    cursor.execute(
+        """SELECT d.source_symbol, d.session_date
+           FROM stock.source_baostock_session_directory d
+           JOIN stock.source_session_completeness u
+             ON u.source_domain = 'BAOSTOCK_UNIVERSE'
+            AND u.session_date = d.session_date
+            AND u.completeness_status = 'COMPLETE'
+            AND u.scope_capture_id = d.source_capture_id
+           WHERE d.source_symbol = ANY(%s::text[])
+             AND d.session_date = ANY(%s::date[])
+             AND d.trade_status = 'SUSPENDED'""",
+        (check_syms, check_days),
+    )
+    for row in cursor.fetchall():
+        if row[0] and type(row[1]) is date:
+            dir_suspended_pairs.add((str(row[0]).upper(), row[1]))
+
+    ipo_by_sym: dict[str, date] = {}
+    cursor.execute(
+        """SELECT source_symbol, min(ipo_date)
+           FROM stock.source_baostock_stock_basic
+           WHERE source_symbol = ANY(%s::text[])
+             AND field_quality <> 'CONFLICT_QUARANTINED'
+           GROUP BY source_symbol""",
+        (check_syms,),
+    )
+    for row in cursor.fetchall():
+        if row[0] and type(row[1]) is date:
+            ipo_by_sym[str(row[0]).upper()] = row[1]
+
+    valid_pairs: set[tuple[date, str]] = set()
+    for (day, sym), req_days in req_days_by_cand.items():
+        ipo_d = ipo_by_sym.get(sym)
+        if all(
+            (sym, m_d) in dual_suspended_pairs
+            or (
+                (sym, m_d) in dir_suspended_pairs
+                and (sym, m_d) not in active_conflict_pairs
+            )
+            or (ipo_d is not None and m_d < ipo_d)
+            for m_d in req_days
+        ):
+            valid_pairs.add((day, sym))
+    return valid_pairs
+
+
 def _find_unexplained_mid_days_in_cursor(
     cursor: Any | None,
     *,

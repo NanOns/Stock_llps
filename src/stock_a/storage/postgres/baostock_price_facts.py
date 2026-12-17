@@ -3446,8 +3446,11 @@ def persist_baostock_price_batch(
                     symbols=sorted(raw_revised_qfq_pending_symbols),
                 )
             )
-        # 同事务按独立逐日名录与闭合请求刷新本批触及日期的 RAW / QFQ 完整度状态；
-        # 严禁仅凭某次 500 股分批成功就标整日 COMPLETE。
+        # 同事务按独立逐日名录与闭合请求刷新本批实际写入/覆盖日期的 RAW / QFQ 完整度状态；
+        # 严禁仅凭某次 500 股分批成功就标整日 COMPLETE；
+        # S18 P1-2：绝不能把 mark_qfq_exdiv_dirty_edges_in_cursor 标脏的外部后继有效 Bar 日混入
+        # 带当前 source_capture_id 的 refresh_price_domain_completeness_in_cursor，否则会用只覆盖本批
+        # 日期的 source_capture_id 覆盖外部后继历史日的 scope_capture_id，把合法 COMPLETE 后继日误刷为 INCOMPLETE。
         touched_price_sessions = sorted(
             {
                 row_d
@@ -3457,11 +3460,13 @@ def persist_baostock_price_batch(
                         for r in desired_rows.values()
                         if type(r.get("session_date")) is date
                     ),
-                    *qfq_exdiv_marked_pending_sessions,
                     *(day for _, days in eligible_codes.values() for day in days),
                 )
                 if type(row_d) is date
             }
+        )
+        dirty_qfq_in_touched = tuple(
+            d for d in qfq_exdiv_marked_pending_sessions if d in touched_price_sessions
         )
         touched_price_domains: list[str] = []
         if any(
@@ -3479,7 +3484,7 @@ def persist_baostock_price_batch(
                 cursor,
                 sessions=touched_price_sessions,
                 domains=touched_price_domains,
-                dirty_qfq_sessions=qfq_exdiv_marked_pending_sessions,
+                dirty_qfq_sessions=dirty_qfq_in_touched,
                 scope_capture_id=source_capture_id
                 if _parser_contract == "STOCK_A_BAOSTOCK_DUAL_COORDINATE_DAILY_R2"
                 else None,

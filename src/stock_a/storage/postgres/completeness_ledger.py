@@ -3125,6 +3125,7 @@ def verify_and_mark_qfq_exdiv_sessions(
         # 防止小额除权（<=0.005 / <=0.0001）或同日因子修订在换基前中断时被旧断口阈值误标 CLEAN。
         from stock_a.application.baostock_local_qfq import (
             detect_factor_driven_rebase_candidates_in_cursor,
+            resolve_valid_init_left_boundary_pairs_in_cursor,
         )
         from stock_a.storage.postgres import baostock_adjust_factors as factor_pg
 
@@ -3236,6 +3237,7 @@ def verify_and_mark_qfq_exdiv_sessions(
                    )
                ), checks AS (
                    SELECT e.session_date,
+                       e.source_symbol,
                        (b.ipo_date=e.session_date AND prev.session_date IS NULL) IS TRUE AS first_bar,
                        (%s::date IS NOT NULL AND e.session_date = %s::date) IS TRUE AS init_left_boundary,
                        b.ipo_date IS NULL OR b.ipo_date > e.session_date AS unknown_ipo,
@@ -3279,11 +3281,43 @@ def verify_and_mark_qfq_exdiv_sessions(
                           WHERE NOT suspended AND (
                               unknown_ipo
                               OR (missing_values AND NOT first_bar)
-                              OR (missing_prev AND NOT first_bar AND NOT init_left_boundary)
                           )
+                      ),
+                      array_agg(source_symbol) FILTER (
+                          WHERE NOT suspended
+                            AND missing_prev
+                            AND NOT first_bar
+                            AND NOT init_left_boundary
+                      ),
+                      array_agg(source_symbol) FILTER (
+                          WHERE NOT suspended
+                            AND missing_prev
+                            AND NOT first_bar
+                            AND NOT init_left_boundary
+                            AND NOT unknown_ipo
+                            AND NOT (missing_values AND NOT first_bar)
                       )
                FROM checks GROUP BY session_date""",
             (ordered, ordered, min_stored_day, min_stored_day),
+        )
+        check_rows = cursor.fetchall()
+        left_boundary_candidates: list[tuple[date, str]] = []
+        if min_stored_day is not None:
+            for row in check_rows:
+                day = row[0]
+                mp_syms = row[6] or ()
+                if type(day) is date and day > min_stored_day and mp_syms:
+                    for sym in mp_syms:
+                        if sym:
+                            left_boundary_candidates.append((day, str(sym).upper()))
+        valid_left_boundary_pairs = (
+            resolve_valid_init_left_boundary_pairs_in_cursor(
+                cursor,
+                min_stored_day=min_stored_day,
+                candidates=left_boundary_candidates,
+            )
+            if left_boundary_candidates
+            else set()
         )
         counts_by_day = {}
         unverified_cnt_by_day = {}
@@ -3291,15 +3325,27 @@ def verify_and_mark_qfq_exdiv_sessions(
             day,
             expected,
             missing_values,
-            missing_prev,
+            _missing_prev_raw,
             unknown_ipo,
-            unverified,
-        ) in cursor.fetchall():
+            other_unverified,
+            mp_syms_raw,
+            mp_only_syms_raw,
+        ) in check_rows:
             counts_by_day[day] = expected
-            unverified_cnt_by_day[day] = unverified
+            mp_syms = [str(s).upper() for s in (mp_syms_raw or ()) if s]
+            mp_only_syms = [str(s).upper() for s in (mp_only_syms_raw or ()) if s]
+            unresolved_mp = [
+                s for s in mp_syms if (day, s) not in valid_left_boundary_pairs
+            ]
+            unresolved_mp_only = [
+                s for s in mp_only_syms if (day, s) not in valid_left_boundary_pairs
+            ]
+            unverified_cnt_by_day[day] = int(other_unverified or 0) + len(
+                unresolved_mp_only
+            )
             if missing_values:
                 missing_preclose_days.add(day)
-            if missing_prev:
+            if unresolved_mp:
                 missing_prev_days.add(day)
             if unknown_ipo:
                 unknown_ipo_days.add(day)
