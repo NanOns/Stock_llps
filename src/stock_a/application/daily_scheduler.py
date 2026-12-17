@@ -1,7 +1,7 @@
 """盘后数据日更定时自动触发配置持久化与时间窗口判定。
 
 - 配置文件保存于运行数据根 `daily_schedule_settings.json`（不入 Git、不改 PG schema）；
-- 默认关闭（enabled=False），默认触发时间为北京时间 18:35（位于 BaoStock 18:30 缓冲门槛之后）；
+- 默认关闭（enabled=False），默认触发时间为北京时间 18:35（最早可设 18:00）；
 - 仅在用户显式开启开关且服务具备写授权时，由常驻进程在交易日触发一次自动日更检查。
 """
 
@@ -21,7 +21,7 @@ _SETTINGS_FILENAME = "daily_schedule_settings.json"
 _SETTINGS_SCHEMA = "STOCK-A-DAILY-SCHEDULE-SETTINGS/R1"
 _TIME_RE = re.compile(r"^([0-9]{2}):([0-9]{2})$")
 DEFAULT_TRIGGER_TIME = "18:35"
-_MIN_TRIGGER_HM = (18, 30)
+_MIN_TRIGGER_HM = (18, 0)
 
 
 class DailyScheduleError(Exception):
@@ -45,7 +45,7 @@ def _settings_file_path(config: Mapping[str, Any] | None) -> Path | None:
 
 
 def parse_trigger_time(value: Any) -> tuple[str, time]:
-    """校验并返回合法的北京时间触发时间（HH:MM，须不早于 18:30）。"""
+    """校验并返回合法的北京时间触发时间（HH:MM，须不早于 18:00）。"""
     if not isinstance(value, str):
         raise DailyScheduleError(
             "DAILY_SCHEDULE_TIME_INVALID",
@@ -68,7 +68,7 @@ def parse_trigger_time(value: Any) -> tuple[str, time]:
     if (hour, minute) < _MIN_TRIGGER_HM:
         raise DailyScheduleError(
             "DAILY_SCHEDULE_TIME_TOO_EARLY",
-            "盘后定时日更触发时间不得早于北京时间 18:30（需等待 BaoStock 盘后数据与复权因子入库）。",
+            "盘后定时日更触发时间不得早于北京时间 18:00（需等待 BaoStock 盘后数据与复权因子入库）。",
         )
     normalized = f"{hour:02d}:{minute:02d}"
     return normalized, time(hour, minute)

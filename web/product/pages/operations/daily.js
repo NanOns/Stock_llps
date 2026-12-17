@@ -113,10 +113,10 @@ export function mount(root) {
 
   const timeLabel = document.createElement("label");
   timeLabel.className = "filter-field";
-  timeLabel.textContent = "每日触发时间（北京时间，不早于 18:30）";
+  timeLabel.textContent = "每日触发时间（北京时间，不早于 18:00）";
   const timeInput = document.createElement("input");
   timeInput.type = "time";
-  timeInput.min = "18:30";
+  timeInput.min = "18:00";
   timeInput.max = "23:59";
   timeInput.value = "18:35";
   timeInput.className = "input-sm";
