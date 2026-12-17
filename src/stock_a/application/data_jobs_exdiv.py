@@ -612,12 +612,21 @@ def run_ex_dividend_rebase_in_source_stage(
         actual_changed_by_sym = (
             rebase_tx_summary.get("actual_changed_dates_by_symbol") or {}
         )
+        non_strict_changed_by_sym = (
+            rebase_tx_summary.get("non_strict_changed_dates_by_symbol") or {}
+        )
+        strict_breakpoints_by_sym = (
+            rebase_tx_summary.get("strict_scale_breakpoints_by_symbol") or {}
+        )
+        strict_scaled_by_sym = (
+            rebase_tx_summary.get("strict_scaled_changed_dates_by_symbol") or {}
+        )
         aff_by_sym = rebase_tx_summary.get("affected_sessions_by_symbol") or {}
 
-        # TASK-06 要求 7/8（R5 保守有效性策略）：
-        # 半 ULP 稳定政策尚未获用户明确批准前，严禁将 ROUNDING_COMPATIBLE_PROPORTIONAL 直接并入
-        # 比例收敛；仅 STRICT_PROPORTIONAL（pure_events）走除权定向收敛，ROUNDING_COMPATIBLE_PROPORTIONAL
-        # 与 NON_PROPORTIONAL_OR_UNPROVEN 均保留在保守失效集合中，绝不以舍入相容名义放行旧绝对价格或未证结果。
+        # TASK-06 要求 7/8（R5 保守有效性策略）+ 分段精确零误差收敛：
+        # 绝不将 ROUNDING_COMPATIBLE_PROPORTIONAL 全股并入 pure_events；
+        # 仅当股票存在已证严格零误差分段（e=0）及明确比例跳变边界时，将非严格日与跳变边界日
+        # 保留在保守失效集合中，严格零误差段内同侧缩放日走单股绝对画像刷新与横截面定点收敛。
         true_non_prop_syms = tuple(
             sorted(
                 {
@@ -661,15 +670,44 @@ def run_ex_dividend_rebase_in_source_stage(
             if convergent_ev_days
             else (target_day if true_non_prop_syms else None)
         )
-        # 仅真实非比例股按其实际变化日期集合失效（不用全批写入日期并集）
-        non_pure_changed = sorted(
-            {
-                d
-                for s in true_non_prop_syms
-                for d in (actual_changed_by_sym.get(s) or aff_by_sym.get(s) or ())
-                if type(d) is date and d <= cutoff
-            }
-        )
+        # 按分段零误差证据拆解非比例变化日：
+        # - 具备严格零误差分段的 rounding 股：仅非严格日 ∪ 比例跳变边界日进入 non_pure_changed，
+        #   严格零误差段内单侧缩放日进入 seg_strict_scaled_by_sym 走单股画像刷新；
+        # - 无严格分段的非纯比例股：保持全量实际变化日进入 non_pure_changed。
+        seg_strict_scaled_by_sym: dict[str, tuple[date, ...]] = {}
+        seg_strict_breakpoints_by_sym: dict[str, tuple[date, ...]] = {}
+        for sym_u, bp_raw in strict_breakpoints_by_sym.items():
+            bps = tuple(
+                sorted({d for d in (bp_raw or ()) if type(d) is date and d <= cutoff})
+            )
+            if bps:
+                seg_strict_breakpoints_by_sym[str(sym_u).strip().upper()] = bps
+
+        non_pure_changed_set: set[date] = set()
+        for s in true_non_prop_syms:
+            s_scaled = tuple(
+                sorted(
+                    {
+                        d
+                        for d in (strict_scaled_by_sym.get(s) or ())
+                        if type(d) is date and d <= cutoff
+                    }
+                )
+            )
+            s_bps = seg_strict_breakpoints_by_sym.get(s, ())
+            if s in rounding_syms and s_scaled and s_bps:
+                seg_strict_scaled_by_sym[s] = s_scaled
+                for d in (
+                    *(non_strict_changed_by_sym.get(s) or ()),
+                    *s_bps,
+                ):
+                    if type(d) is date and d <= cutoff:
+                        non_pure_changed_set.add(d)
+            else:
+                for d in actual_changed_by_sym.get(s) or aff_by_sym.get(s) or ():
+                    if type(d) is date and d <= cutoff:
+                        non_pure_changed_set.add(d)
+        non_pure_changed = sorted(non_pure_changed_set)
         live_cb = (
             plan.get("_live_progress_callback") if isinstance(plan, Mapping) else None
         )
@@ -753,6 +791,9 @@ def run_ex_dividend_rebase_in_source_stage(
                 preserve_frozen_evidence_before=preserve_frozen_evidence_before,
                 pure_proportional_ex_div_events_by_symbol=convergent_pure_events,
                 pure_proportional_actual_changed_dates_by_symbol=pure_early_changed_by_sym
+                or None,
+                segment_strict_scaled_dates_by_symbol=seg_strict_scaled_by_sym or None,
+                segment_strict_breakpoints_by_symbol=seg_strict_breakpoints_by_sym
                 or None,
                 non_proportional_symbols=true_non_prop_syms,
                 true_non_proportional_symbols=true_non_prop_syms or None,

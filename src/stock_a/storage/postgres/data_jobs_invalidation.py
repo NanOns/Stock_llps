@@ -1677,6 +1677,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     pure_proportional_actual_changed_dates_by_symbol: (
         Mapping[str, Sequence[date]] | None
     ) = None,
+    segment_strict_scaled_dates_by_symbol: (Mapping[str, Sequence[date]] | None) = None,
+    segment_strict_breakpoints_by_symbol: (Mapping[str, Sequence[date]] | None) = None,
     non_proportional_symbols: Sequence[str] | None = None,
     true_non_proportional_symbols: Sequence[str] | None = None,
     non_proportional_changed_sessions: Sequence[date] | None = None,
@@ -1746,6 +1748,24 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     non_pure_changed_set = {
         d for d in (non_proportional_changed_sessions or ()) if type(d) is date
     }
+    seg_strict_scaled_by_sym: dict[str, tuple[date, ...]] = {}
+    if isinstance(segment_strict_scaled_dates_by_symbol, Mapping):
+        for raw_sym, raw_days in segment_strict_scaled_dates_by_symbol.items():
+            sym_u = str(raw_sym).strip().upper()
+            if not sym_u:
+                continue
+            ds = tuple(sorted({d for d in (raw_days or ()) if type(d) is date}))
+            if ds:
+                seg_strict_scaled_by_sym[sym_u] = ds
+    seg_strict_bp_by_sym: dict[str, tuple[date, ...]] = {}
+    if isinstance(segment_strict_breakpoints_by_symbol, Mapping):
+        for raw_sym, raw_bps in segment_strict_breakpoints_by_symbol.items():
+            sym_u = str(raw_sym).strip().upper()
+            if not sym_u:
+                continue
+            bps = tuple(sorted({d for d in (raw_bps or ()) if type(d) is date}))
+            if bps:
+                seg_strict_bp_by_sym[sym_u] = bps
 
     # C01：严格要求全批均为严格纯比例实证且无非纯比例/无 RAW 变化时才启用收敛模式；
     ex_dividend_targeted = (
@@ -2102,6 +2122,37 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         )
         cs_sessions = {row[0] for row in cursor.fetchall()} | changed_set
         profile_sessions = profile_sessions | cs_sessions
+
+    # 分段精确零误差收敛：若任意股票存在比例跳变边界 bp（相邻段 k1 != k2 或非严格→严格交界），
+    # 任何已存横截面其端点跨过 bp（MIN(endpoint_date) < bp <= MAX(endpoint_date)）均必须重算全市场横截面，
+    # 防止跨段收益率变化因 bp 未直接落在 endpoint_date 集合中而被遗漏。
+    if seg_strict_bp_by_sym:
+        all_bp_days = sorted({d for bps in seg_strict_bp_by_sym.values() for d in bps})
+        if all_bp_days:
+            cursor.execute(
+                """WITH bp_days(bp_day) AS (
+                       SELECT unnest(%s::date[])
+                   ),
+                   ep_span AS (
+                       SELECT target_session,
+                              MIN(endpoint_date) AS min_ep,
+                              MAX(endpoint_date) AS max_ep
+                       FROM stock.source_cross_section_endpoints
+                       GROUP BY target_session
+                   )
+                   SELECT DISTINCT s.target_session
+                   FROM ep_span s
+                   JOIN bp_days b
+                     ON s.min_ep < b.bp_day
+                    AND s.max_ep >= b.bp_day""",
+                (all_bp_days,),
+            )
+            bp_crossed_cs_days = {
+                row[0] for row in cursor.fetchall() if type(row[0]) is date
+            }
+            if bp_crossed_cs_days:
+                cs_sessions = cs_sessions | bp_crossed_cs_days
+                profile_sessions = profile_sessions | bp_crossed_cs_days
 
     d1_scan_min = (
         max(min_changed, effective_business_preserve)
@@ -3371,7 +3422,9 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     # 且绝不把已处于更强非纯比例失效（UPSTREAM_SOURCE_CHANGED 等）的日期降级。
     early_pure_profile_stale_days: set[date] = set()
     early_pure_profile_window_only_days: set[date] = set()
-    if (ex_dividend_targeted or is_mixed_rebase_batch) and pure_events_by_sym:
+    if (
+        (ex_dividend_targeted or is_mixed_rebase_batch) and pure_events_by_sym
+    ) or seg_strict_scaled_by_sym:
         already_invalidated_profile_days = set(
             _all_inval_table_days.get("stock.source_symbol_price_profiles", ())
         )
@@ -3380,30 +3433,54 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         pure_early_min_changed: list[date] = []
         pure_early_max_changed: list[date] = []
         pure_early_exact_pairs: set[tuple[str, date]] = set()
-        for sym_u, ev_days in sorted(pure_events_by_sym.items()):
-            if not ev_days:
+        if (ex_dividend_targeted or is_mixed_rebase_batch) and pure_events_by_sym:
+            for sym_u, ev_days in sorted(pure_events_by_sym.items()):
+                if not ev_days:
+                    continue
+                earliest_ev = min(ev_days)
+                sym_ch_raw = (
+                    pure_proportional_actual_changed_dates_by_symbol.get(sym_u)
+                    if isinstance(
+                        pure_proportional_actual_changed_dates_by_symbol, Mapping
+                    )
+                    else None
+                )
+                if sym_ch_raw is not None:
+                    sym_early_ch = sorted(
+                        {d for d in sym_ch_raw if type(d) is date and d < earliest_ev}
+                    )
+                else:
+                    sym_early_ch = sorted(
+                        {d for d in changed_set if type(d) is date and d < earliest_ev}
+                    )
+                if not sym_early_ch:
+                    continue
+                pure_early_syms.append(sym_u)
+                pure_early_cutoffs.append(earliest_ev)
+                pure_early_min_changed.append(sym_early_ch[0])
+                pure_early_max_changed.append(sym_early_ch[-1])
+                for ch_d in sym_early_ch:
+                    pure_early_exact_pairs.add((sym_u, ch_d))
+        # 分段精确零误差收敛：对具备严格零误差缩放段的非全股纯比例股，
+        # 仅在未落入 already_invalidated_profile_days（即窗口未触及非严格日也未跨比例跳变边界）的
+        # 历史日上，将受影响绝对价格画像标为 EXDIV_PURE_PROFILE_REFRESH_PENDING 走单股精准刷新。
+        for sym_u, sym_strict_days in sorted(seg_strict_scaled_by_sym.items()):
+            if sym_u in pure_events_by_sym or not sym_strict_days:
                 continue
-            earliest_ev = min(ev_days)
-            sym_ch_raw = (
-                pure_proportional_actual_changed_dates_by_symbol.get(sym_u)
-                if isinstance(pure_proportional_actual_changed_dates_by_symbol, Mapping)
-                else None
+            sym_bps = seg_strict_bp_by_sym.get(sym_u, ())
+            next_after_max_strict = date.fromordinal(
+                max(sym_strict_days).toordinal() + 1
             )
-            if sym_ch_raw is not None:
-                sym_early_ch = sorted(
-                    {d for d in sym_ch_raw if type(d) is date and d < earliest_ev}
-                )
-            else:
-                sym_early_ch = sorted(
-                    {d for d in changed_set if type(d) is date and d < earliest_ev}
-                )
-            if not sym_early_ch:
-                continue
+            upper_bound = (
+                max(max(sym_bps), next_after_max_strict)
+                if sym_bps
+                else next_after_max_strict
+            )
             pure_early_syms.append(sym_u)
-            pure_early_cutoffs.append(earliest_ev)
-            pure_early_min_changed.append(sym_early_ch[0])
-            pure_early_max_changed.append(sym_early_ch[-1])
-            for ch_d in sym_early_ch:
+            pure_early_cutoffs.append(upper_bound)
+            pure_early_min_changed.append(sym_strict_days[0])
+            pure_early_max_changed.append(sym_strict_days[-1])
+            for ch_d in sym_strict_days:
                 pure_early_exact_pairs.add((sym_u, ch_d))
         if pure_early_syms:
             pure_early_pair_syms = [p[0] for p in sorted(pure_early_exact_pairs)]

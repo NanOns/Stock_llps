@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import ExitStack
 from copy import deepcopy
 from datetime import date
 from fractions import Fraction
@@ -30,10 +29,8 @@ from stock_a.application.source_pool_factors import read_source_pool_rps
 from stock_a.application.tdx_sector_members import (
     read_tdx_sector_members,
 )
-from stock_a.research.core import MarketSessionCalendar, calculate_core_ma20
 from stock_a.research.entry_history.support import _core_observation_from_pg_price_row
 from stock_a.research.entry_history.history_preview import (
-    _resolve_qfq_coordinates,
     research_stock_pg_history_preview,
 )
 from stock_a.research.entry_context.errors import ResearchEntryError
@@ -717,20 +714,15 @@ def _stored_seed_core(candidate: Mapping[str, Any], saved: Mapping[str, Any]):
     rows = candidate["history_rows"]
     if not saved or not rows:
         return None
-    saved_cap = str(saved.get("source_capture_id"))
+    saved_cap = saved.get("source_capture_id")
     last_row = rows[-1]
-    row_caps = {
-        str(c)
-        for c in (
-            last_row.get("source_capture_id"),
-            last_row.get("qfq_source_capture_id"),
-        )
-        if c is not None
-    }
+    expected_qfq_cap, _ = _resolve_seed_target_capture_ids(last_row)
     if (
         saved.get("source_symbol") != candidate["source_symbol"]
         or saved.get("price_coordinate") != "FORWARD_ADJUSTED"
-        or saved_cap not in row_caps
+        or expected_qfq_cap is None
+        or saved_cap is None
+        or str(saved_cap) != str(expected_qfq_cap)
         or saved.get("history_window_start") != rows[0].get("session_date")
         or saved.get("history_window_end") != last_row.get("session_date")
         or saved.get("history_stored_session_count") != len(rows)

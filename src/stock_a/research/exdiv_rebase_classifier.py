@@ -71,6 +71,8 @@ class RebaseSegmentProof:
     compared_days: int
     compared_price_points: int
     contains_identity: bool
+    is_strict: bool = False
+    strict_k: Fraction | None = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,9 @@ class SymbolRebaseClassification:
     segment_proofs: tuple[RebaseSegmentProof, ...]
     detail: str
     actual_changed_dates: tuple[date, ...] = ()
+    non_strict_changed_dates: tuple[date, ...] = ()
+    strict_scale_breakpoints: tuple[date, ...] = ()
+    strict_scaled_changed_dates: tuple[date, ...] = ()
 
     @property
     def is_strict_proportional(self) -> bool:
@@ -105,6 +110,15 @@ class SymbolRebaseClassification:
         """在未获用户明确批准舍入级稳定政策前，仅严格比例等价可自动豁免非冻结历史精确事实。"""
         return self.category == "STRICT_PROPORTIONAL"
 
+    @property
+    def has_strict_segment_convergence(self) -> bool:
+        """部分分段严格零误差（e=0）且存在明确比例跳变边界时，可按分段与真实依赖窗口收敛。"""
+        return (
+            self.category == "ROUNDING_COMPATIBLE_PROPORTIONAL"
+            and bool(self.strict_scaled_changed_dates)
+            and bool(self.strict_scale_breakpoints)
+        )
+
 
 @dataclass(frozen=True)
 class BatchRebaseClassification:
@@ -119,12 +133,24 @@ class BatchRebaseClassification:
     rounding_compatible_symbols: tuple[str, ...] = ()
     rounding_compatible_events_by_symbol: dict[str, tuple[date, ...]] = None  # type: ignore[assignment]
     actual_changed_dates_by_symbol: dict[str, tuple[date, ...]] = None  # type: ignore[assignment]
+    segment_proofs_by_symbol: dict[str, tuple[RebaseSegmentProof, ...]] = None  # type: ignore[assignment]
+    non_strict_changed_dates_by_symbol: dict[str, tuple[date, ...]] = None  # type: ignore[assignment]
+    strict_scale_breakpoints_by_symbol: dict[str, tuple[date, ...]] = None  # type: ignore[assignment]
+    strict_scaled_changed_dates_by_symbol: dict[str, tuple[date, ...]] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.rounding_compatible_events_by_symbol is None:
             object.__setattr__(self, "rounding_compatible_events_by_symbol", {})
         if self.actual_changed_dates_by_symbol is None:
             object.__setattr__(self, "actual_changed_dates_by_symbol", {})
+        if self.segment_proofs_by_symbol is None:
+            object.__setattr__(self, "segment_proofs_by_symbol", {})
+        if self.non_strict_changed_dates_by_symbol is None:
+            object.__setattr__(self, "non_strict_changed_dates_by_symbol", {})
+        if self.strict_scale_breakpoints_by_symbol is None:
+            object.__setattr__(self, "strict_scale_breakpoints_by_symbol", {})
+        if self.strict_scaled_changed_dates_by_symbol is None:
+            object.__setattr__(self, "strict_scaled_changed_dates_by_symbol", {})
 
 
 def _exact_fraction(value: Any) -> Fraction | None:
@@ -388,6 +414,7 @@ def classify_symbol_qfq_rebase(
     response_all_dates: Collection[date],
     detected_event_sessions: Sequence[date],
     official_sessions: Sequence[date] | None = None,
+    official_event_sessions: Sequence[date] | None = None,
     raw_changed_for_symbol: bool = False,
     price_error_bound: Fraction | None = None,
     price_decimal_places: int | None = None,
@@ -428,6 +455,7 @@ def classify_symbol_qfq_rebase(
             segment_proofs=(),
             detail=detail,
             actual_changed_dates=actual_changed,
+            non_strict_changed_dates=actual_changed,
         )
 
     if raw_changed_for_symbol:
@@ -475,32 +503,44 @@ def classify_symbol_qfq_rebase(
             "显式价格误差界不可为负，无法构建可行比例区间。",
         )
 
-    # 提取 RAW3 相邻确认交易日价格跳变候选边界，核验检测断口确有对应边界支撑
+    # 提取 RAW3 相邻确认交易日价格跳变候选边界，并合并已核证官方因子事件边界，
+    # 核验检测断口确有对应边界支撑；绝不把无证据断口归为合法公司行为。
     raw_events = extract_raw_ex_dividend_event_sessions(stored_rows_by_date)
-    raw_event_set = set(raw_events)
-    if not raw_events:
+    official_ev_in_range = tuple(
+        sorted(
+            {
+                d
+                for d in (official_event_sessions or ())
+                if type(d) is date and d in stored_dates
+            }
+        )
+    )
+    candidate_events = tuple(sorted(set(raw_events) | set(official_ev_in_range)))
+    candidate_event_set = set(candidate_events)
+    if not candidate_events:
         return _reject(
             "UNPROVEN_EX_DIVIDEND_BOUNDARY",
-            "已存 RAW3 历史中未观测到相邻确认交易日 prev_raw_close != cur_raw_preclose 候选边界。",
+            "已存 RAW3 历史及已核证官方因子事件中均未观测到合法除权候选边界。",
         )
     if detected_sorted:
-        unproven_detected = [d for d in detected_sorted if d not in raw_event_set]
+        unproven_detected = [d for d in detected_sorted if d not in candidate_event_set]
         if unproven_detected:
             return _reject(
                 "UNPROVEN_EX_DIVIDEND_BOUNDARY",
-                f"检测到无 RAW3 候选边界支撑的断口日 {unproven_detected[0].isoformat()}，坐标断裂不等价于经证明公司行为。",
+                f"检测到无 RAW3 或官方因子事件支撑的断口日 {unproven_detected[0].isoformat()}，坐标断裂不等价于经证明公司行为。",
             )
 
     sorted_dates = sorted(stored_dates)
-    segment_buckets: list[list[date]] = [[] for _ in range(len(raw_events) + 1)]
+    segment_buckets: list[list[date]] = [[] for _ in range(len(candidate_events) + 1)]
     seg_idx = 0
     for sdate in sorted_dates:
-        while seg_idx < len(raw_events) and sdate >= raw_events[seg_idx]:
+        while seg_idx < len(candidate_events) and sdate >= candidate_events[seg_idx]:
             seg_idx += 1
         segment_buckets[seg_idx].append(sdate)
 
-    latest_event = raw_events[-1]
+    latest_event = candidate_events[-1]
     segment_proofs: list[RebaseSegmentProof] = []
+    segment_proof_indices: list[int] = []
     strict_segment_bounds: list[tuple[int, Fraction, Fraction]] = []
     rounding_segment_bounds: list[tuple[int, Fraction, Fraction]] = []
     all_segments_strict = True
@@ -510,7 +550,7 @@ def classify_symbol_qfq_rebase(
     for idx_seg, seg_dates in enumerate(segment_buckets):
         if not seg_dates:
             continue
-        is_latest_segment = idx_seg == len(raw_events)
+        is_latest_segment = idx_seg == len(candidate_events)
         strict_k: Fraction | None = None
         seg_strict_ok = True
         k_min: Fraction | None = None
@@ -787,8 +827,11 @@ def classify_symbol_qfq_rebase(
                 compared_days=compared_days,
                 compared_price_points=compared_points,
                 contains_identity=contains_one,
+                is_strict=bool(seg_strict_ok and strict_k is not None),
+                strict_k=strict_k if (seg_strict_ok and strict_k is not None) else None,
             )
         )
+        segment_proof_indices.append(idx_seg)
 
     if total_prior_compared_days == 0:
         return _reject(
@@ -801,13 +844,55 @@ def classify_symbol_qfq_rebase(
     )
     changed_event_boundaries = _detect_segment_breakpoints_cumulative(
         active_bounds,
-        raw_events,
+        candidate_events,
     )
     effective_events = tuple(sorted(changed_event_boundaries | set(detected_sorted)))
     if not effective_events:
         effective_events = (latest_event,)
 
+    # 按逐段严格零误差证据（e=0）拆解：
+    # - 严格段内 k != 1 的实际变化日进入 strict_scaled_changed_dates；
+    # - 非严格段（含仅半 ULP 相容段）及未被任何已证分段覆盖的实际变化日全部进入 non_strict_changed_dates；
+    # - 相邻两段若不共享同一严格 k（包含 非严格→严格、严格 k1→严格 k2、严格→最新 k=1），
+    #   其间候选事件边界全部进入 strict_scale_breakpoints（跨该边界的依赖窗口绝不免算）。
+    actual_changed_set = set(actual_changed)
+    covered_changed: set[date] = set()
+    non_strict_changed_set: set[date] = set()
+    strict_scaled_changed_set: set[date] = set()
+    scale_breakpoints_set: set[date] = set(detected_sorted)
+
+    for sp in segment_proofs:
+        seg_ch = {
+            d for d in actual_changed_set if sp.segment_start <= d <= sp.segment_end
+        }
+        covered_changed.update(seg_ch)
+        if sp.is_strict and sp.strict_k is not None:
+            if sp.strict_k != Fraction(1):
+                strict_scaled_changed_set.update(seg_ch)
+        else:
+            non_strict_changed_set.update(seg_ch)
+
+    # 未被任何已证分段覆盖的实际变化日（例如纯停牌段）保守归入非严格集合
+    non_strict_changed_set.update(actual_changed_set - covered_changed)
+
+    for pair_i in range(len(segment_proofs) - 1):
+        prev_sp = segment_proofs[pair_i]
+        cur_sp = segment_proofs[pair_i + 1]
+        prev_bucket_idx = segment_proof_indices[pair_i]
+        cur_bucket_idx = segment_proof_indices[pair_i + 1]
+        same_strict_k = (
+            prev_sp.is_strict
+            and cur_sp.is_strict
+            and prev_sp.strict_k is not None
+            and prev_sp.strict_k == cur_sp.strict_k
+        )
+        if not same_strict_k:
+            for boundary_i in range(prev_bucket_idx, cur_bucket_idx):
+                if boundary_i < len(candidate_events):
+                    scale_breakpoints_set.add(candidate_events[boundary_i])
+
     if all_segments_strict:
+        scale_breakpoints_set.update(effective_events)
         return SymbolRebaseClassification(
             source_symbol=sym,
             category="STRICT_PROPORTIONAL",
@@ -822,6 +907,9 @@ def classify_symbol_qfq_rebase(
                 f"历史比对日数={total_prior_compared_days}，分段数={len(segment_proofs)}）。"
             ),
             actual_changed_dates=actual_changed,
+            non_strict_changed_dates=(),
+            strict_scale_breakpoints=tuple(sorted(scale_breakpoints_set)),
+            strict_scaled_changed_dates=tuple(sorted(strict_scaled_changed_set)),
         )
 
     return SymbolRebaseClassification(
@@ -835,10 +923,14 @@ def classify_symbol_qfq_rebase(
         segment_proofs=tuple(segment_proofs),
         detail=(
             f"在字段精度半 ULP 误差界内与纯比例换基相容（事件边界={','.join(d.isoformat() for d in effective_events)}，"
-            f"历史比对日数={total_prior_compared_days}，分段数={len(segment_proofs)}）；"
-            "因存在舍入残差且用户尚未批准舍入级稳定政策，不自动豁免非冻结精确历史事实。"
+            f"历史比对日数={total_prior_compared_days}，分段数={len(segment_proofs)}，"
+            f"严格分段数={sum(1 for sp in segment_proofs if sp.is_strict)}）；"
+            "仅严格零误差段内同侧无跨段依赖可按分段收敛，非严格段与跨段边界保持保守重算。"
         ),
         actual_changed_dates=actual_changed,
+        non_strict_changed_dates=tuple(sorted(non_strict_changed_set)),
+        strict_scale_breakpoints=tuple(sorted(scale_breakpoints_set)),
+        strict_scaled_changed_dates=tuple(sorted(strict_scaled_changed_set)),
     )
 
 
@@ -850,6 +942,7 @@ def classify_batch_qfq_rebase(
     response_all_dates_by_sym: Mapping[str, Collection[date]],
     detected_events_by_sym: Mapping[str, Sequence[date]],
     official_sessions: Sequence[date] | None = None,
+    official_events_by_sym: Mapping[str, Sequence[date]] | None = None,
     raw_changed_symbols: Collection[str] | None = None,
     price_error_bound: Fraction | None = None,
     price_decimal_places: int | None = None,
@@ -865,6 +958,10 @@ def classify_batch_qfq_rebase(
     classifications: dict[str, SymbolRebaseClassification] = {}
     extra_dates_by_sym: dict[str, tuple[date, ...]] = {}
     actual_changed_by_sym: dict[str, tuple[date, ...]] = {}
+    segment_proofs_by_sym: dict[str, tuple[RebaseSegmentProof, ...]] = {}
+    non_strict_changed_by_sym: dict[str, tuple[date, ...]] = {}
+    strict_breakpoints_by_sym: dict[str, tuple[date, ...]] = {}
+    strict_scaled_changed_by_sym: dict[str, tuple[date, ...]] = {}
 
     for raw_sym in sorted({str(s).strip().upper() for s in validated_symbols if s}):
         cls_res = classify_symbol_qfq_rebase(
@@ -874,6 +971,11 @@ def classify_batch_qfq_rebase(
             response_all_dates=response_all_dates_by_sym.get(raw_sym, ()),
             detected_event_sessions=detected_events_by_sym.get(raw_sym, ()),
             official_sessions=official_sessions,
+            official_event_sessions=(
+                official_events_by_sym.get(raw_sym)
+                if isinstance(official_events_by_sym, Mapping)
+                else None
+            ),
             raw_changed_for_symbol=(raw_sym in raw_changed_set),
             price_error_bound=price_error_bound,
             price_decimal_places=price_decimal_places,
@@ -883,6 +985,14 @@ def classify_batch_qfq_rebase(
             extra_dates_by_sym[raw_sym] = cls_res.extra_response_dates
         if cls_res.actual_changed_dates:
             actual_changed_by_sym[raw_sym] = cls_res.actual_changed_dates
+        if cls_res.segment_proofs:
+            segment_proofs_by_sym[raw_sym] = cls_res.segment_proofs
+        if cls_res.non_strict_changed_dates:
+            non_strict_changed_by_sym[raw_sym] = cls_res.non_strict_changed_dates
+        if cls_res.strict_scale_breakpoints:
+            strict_breakpoints_by_sym[raw_sym] = cls_res.strict_scale_breakpoints
+        if cls_res.strict_scaled_changed_dates:
+            strict_scaled_changed_by_sym[raw_sym] = cls_res.strict_scaled_changed_dates
         if cls_res.is_strict_proportional:
             pure_syms.append(raw_sym)
             pure_events[raw_sym] = cls_res.event_sessions
@@ -905,4 +1015,8 @@ def classify_batch_qfq_rebase(
         rounding_compatible_symbols=tuple(rounding_syms),
         rounding_compatible_events_by_symbol=rounding_events,
         actual_changed_dates_by_symbol=actual_changed_by_sym,
+        segment_proofs_by_symbol=segment_proofs_by_sym,
+        non_strict_changed_dates_by_symbol=non_strict_changed_by_sym,
+        strict_scale_breakpoints_by_symbol=strict_breakpoints_by_sym,
+        strict_scaled_changed_dates_by_symbol=strict_scaled_changed_by_sym,
     )

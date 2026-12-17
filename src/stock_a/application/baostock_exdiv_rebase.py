@@ -950,7 +950,23 @@ def backfill_ex_dividend_qfq_history(
     effective_unit_contract = next(iter(validated_unit_versions))
     effective_unit_obj = resolved_unit_by_sym[validated_symbols[0]]
 
-    # E02 & C01：写入前执行三态实证分类（从真实字段小数位推导误差界，绝不默认 1e-4）
+    # E02 & C01 & 分段精确收敛：合并已核证官方因子事件边界，写入前执行三态与逐段严格实证分类
+    official_events_for_classify: dict[str, tuple[date, ...]] = {}
+    for sym in validated_symbols:
+        ev_set: set[date] = set()
+        s_obj = factor_series_by_sym.get(sym)
+        if s_obj is not None and getattr(s_obj, "rows", None):
+            for f_row in s_obj.rows:
+                d_op = getattr(f_row, "divid_operate_date", None)
+                if type(d_op) is date:
+                    ev_set.add(d_op)
+        if isinstance(official_ex_dividend_events_by_symbol, Mapping):
+            for raw_d in official_ex_dividend_events_by_symbol.get(sym) or ():
+                if type(raw_d) is date:
+                    ev_set.add(raw_d)
+        if ev_set:
+            official_events_for_classify[sym] = tuple(sorted(ev_set))
+
     batch_classification = classify_batch_qfq_rebase(
         validated_symbols=validated_symbols,
         stored_rows_by_sym=stored_rows_by_sym,
@@ -958,6 +974,7 @@ def backfill_ex_dividend_qfq_history(
         response_all_dates_by_sym=response_all_dates_by_sym,
         detected_events_by_sym=detected_events_by_sym,
         official_sessions=valid_official_window or None,
+        official_events_by_sym=official_events_for_classify or None,
         raw_changed_symbols=raw_changed_symbols,
     )
 
@@ -1451,6 +1468,15 @@ def backfill_ex_dividend_qfq_history(
                 ),
                 "actual_changed_dates_by_symbol": dict(
                     batch_classification.actual_changed_dates_by_symbol
+                ),
+                "non_strict_changed_dates_by_symbol": dict(
+                    batch_classification.non_strict_changed_dates_by_symbol
+                ),
+                "strict_scale_breakpoints_by_symbol": dict(
+                    batch_classification.strict_scale_breakpoints_by_symbol
+                ),
+                "strict_scaled_changed_dates_by_symbol": dict(
+                    batch_classification.strict_scaled_changed_dates_by_symbol
                 ),
                 "ex_dividend_events_by_symbol": {
                     sym: tuple(date.fromisoformat(d_s) for d_s in d_list)

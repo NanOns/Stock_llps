@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date
 from statistics import mean
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 from stock_a.domain import ContractError, FieldValue, exact_number, unknown
 from stock_a.research.core import (
     CoreObservation,

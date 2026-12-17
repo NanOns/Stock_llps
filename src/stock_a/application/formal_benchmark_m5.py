@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date
 from fractions import Fraction
 from typing import Any, Mapping, Sequence
 from uuid import UUID
@@ -1166,6 +1166,7 @@ def _basket_endpoint(
                 m_entity_id,
                 t0_session,
                 endpoint_session,
+                path_sessions_tuple,
                 m_p0,
                 m_p0_q,
                 m_coord_id,
