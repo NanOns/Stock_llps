@@ -2729,7 +2729,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         AND o.source_symbol = p.sym
                        JOIN stock.formal_forward_target_outcomes f
                          ON f.observation_id = o.id
-                        AND f.horizon = p.horizon""",
+                        AND f.horizon = p.horizon
+                      WHERE f.outcome_quality <> 'NOT_DUE'""",
                     (p_syms, p_t0s, p_hs),
                 )
                 fto_hit = cursor.fetchall()
@@ -2757,7 +2758,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                         AND o.source_symbol = p.sym
                        JOIN stock.formal_structure_first_events s
                          ON s.observation_id = o.id
-                        AND s.horizon = p.horizon""",
+                        AND s.horizon = p.horizon
+                      WHERE s.first_exit_quality <> 'NOT_DUE'""",
                     (p_syms, p_t0s, p_hs),
                 )
                 fsf_hit = cursor.fetchall()
@@ -2795,7 +2797,8 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                        FROM m5_obs mo
                        JOIN stock.formal_m5_control_outcomes co
                          ON co.observation_id = mo.observation_id
-                        AND co.horizon = mo.horizon""",
+                        AND co.horizon = mo.horizon
+                      WHERE co.outcome_quality <> 'NOT_DUE'""",
                     (p_syms, p_t0s, p_hs),
                 )
                 m5_hit = cursor.fetchall()

@@ -1317,6 +1317,236 @@ def _exact_rational_equal(
     return (old_n / old_d) == (new_n / new_d)
 
 
+_RECOVERY_TRIGGER_REASON_RE = re.compile(
+    r"__R20_(TRUE|FALSE|UNKNOWN)__R5_(TRUE|FALSE|UNKNOWN)$"
+)
+
+
+def _refresh_static_research_abs_prices_in_cursor(
+    cursor: Any,
+    *,
+    target_day: date,
+    session_dates: Sequence[date],
+    clean_records: Sequence[Mapping[str, Any]],
+) -> tuple[int, int]:
+    """精准原地刷新受影响证券×日期的 NON_PIT 静态研究绝对价格字段。
+
+    仅针对已通过严格比例不变量复核的 clean_records（不恢复全市场历史重算，不修改
+    source_capture_id、三态、质量、原因或任何冻结 T0 证据）：
+    1) source_pool_seed_day_facts：对齐 core_ma20 与 target_close 至最新前复权坐标；
+    2) source_d0_scenario_day_facts：对齐 LAUNCH_CONFIRM.close_above_phc20（C[t]-PHC20）
+       与 RECOVERY_TURN.trigger（R20->MA20 / R5->MA5）至最新前复权坐标。
+    """
+    if not clean_records:
+        return 0, 0
+    rec_by_sym = {
+        str(rec["source_symbol"]).strip().upper(): rec
+        for rec in clean_records
+        if rec.get("source_symbol")
+    }
+    clean_syms = sorted(rec_by_sym)
+    if not clean_syms:
+        return 0, 0
+
+    cursor.execute(
+        """SELECT id, source_symbol,
+                  core_ma20_numerator, core_ma20_denominator, core_ma20_quality,
+                  target_close_numerator, target_close_denominator, target_close_quality
+           FROM stock.source_pool_seed_day_facts
+           WHERE target_session = %s
+             AND source_symbol = ANY(%s::text[])
+             AND price_coordinate = 'FORWARD_ADJUSTED'""",
+        (target_day, clean_syms),
+    )
+    seed_rows = cursor.fetchall()
+    cursor.execute(
+        """SELECT id, source_symbol, scenario, history_window_start,
+                  predicate_ids, predicate_states, predicate_qualities,
+                  predicate_reason_codes,
+                  predicate_value_numerators, predicate_value_denominators
+           FROM stock.source_d0_scenario_day_facts
+           WHERE target_session = %s
+             AND source_symbol = ANY(%s::text[])
+             AND scenario IN ('LAUNCH_CONFIRM', 'RECOVERY_TURN')
+             AND price_coordinate = 'FORWARD_ADJUSTED'""",
+        (target_day, clean_syms),
+    )
+    d0_rows = cursor.fetchall()
+    if not seed_rows and not d0_rows:
+        return 0, 0
+
+    recent_sessions = list(session_dates[-25:]) if session_dates else [target_day]
+    if target_day not in recent_sessions:
+        recent_sessions.append(target_day)
+    cursor.execute(
+        """SELECT source_symbol, session_date, qfq_close
+           FROM stock.source_raw_daily
+           WHERE source_symbol = ANY(%s::text[])
+             AND session_date = ANY(%s::date[])
+             AND qfq_bar_status = 'TARGET_PRESENT'
+             AND qfq_tradestatus_value = '1'
+             AND qfq_close_quality = 'OBSERVED'
+             AND qfq_close IS NOT NULL""",
+        (clean_syms, recent_sessions),
+    )
+    qfq_close_map: dict[tuple[str, date], Fraction] = {}
+    for sym_r, sdate_r, close_r in cursor.fetchall():
+        if sym_r and type(sdate_r) is date and close_r is not None:
+            qfq_close_map[(str(sym_r).strip().upper(), sdate_r)] = Fraction(
+                Decimal(str(close_r))
+            )
+
+    seed_updated = 0
+    for (
+        row_id,
+        sym_r,
+        old_ma20_num,
+        old_ma20_den,
+        ma20_qual,
+        old_close_num,
+        old_close_den,
+        close_qual,
+    ) in seed_rows:
+        sym_u = str(sym_r).strip().upper()
+        rec = rec_by_sym.get(sym_u)
+        if rec is None:
+            continue
+        new_ma20_num, new_ma20_den = old_ma20_num, old_ma20_den
+        if (
+            ma20_qual == "OBSERVED"
+            and rec.get("ma20_quality") == "OBSERVED"
+            and rec.get("ma20_exact_numerator") is not None
+            and rec.get("ma20_exact_denominator") is not None
+            and int(rec["ma20_exact_denominator"]) > 0
+        ):
+            new_ma20_num = int(rec["ma20_exact_numerator"])
+            new_ma20_den = int(rec["ma20_exact_denominator"])
+        new_close_num, new_close_den = old_close_num, old_close_den
+        new_close = qfq_close_map.get((sym_u, target_day))
+        if close_qual == "OBSERVED" and new_close is not None and new_close > 0:
+            new_close_num = new_close.numerator
+            new_close_den = new_close.denominator
+        ma20_changed = not _exact_rational_equal(
+            old_ma20_num, old_ma20_den, new_ma20_num, new_ma20_den
+        )
+        close_changed = not _exact_rational_equal(
+            old_close_num, old_close_den, new_close_num, new_close_den
+        )
+        if ma20_changed or close_changed:
+            cursor.execute(
+                """UPDATE stock.source_pool_seed_day_facts
+                   SET core_ma20_numerator = %s,
+                       core_ma20_denominator = %s,
+                       target_close_numerator = %s,
+                       target_close_denominator = %s
+                   WHERE id = %s""",
+                (new_ma20_num, new_ma20_den, new_close_num, new_close_den, row_id),
+            )
+            seed_updated += int(cursor.rowcount or 0)
+
+    d0_updated = 0
+    for (
+        row_id,
+        sym_r,
+        scenario,
+        hw_start,
+        pred_ids,
+        pred_states,
+        pred_quals,
+        pred_reasons,
+        pred_nums,
+        pred_dens,
+    ) in d0_rows:
+        sym_u = str(sym_r).strip().upper()
+        ids_list = list(pred_ids or ())
+        states_list = list(pred_states or ())
+        quals_list = list(pred_quals or ())
+        reasons_list = list(pred_reasons or ())
+        nums_list = list(pred_nums or ())
+        dens_list = list(pred_dens or ())
+        if not (
+            len(ids_list)
+            == len(states_list)
+            == len(quals_list)
+            == len(reasons_list)
+            == len(nums_list)
+            == len(dens_list)
+        ):
+            continue
+        changed = False
+        if scenario == "LAUNCH_CONFIRM" and "close_above_phc20" in ids_list:
+            idx = ids_list.index("close_above_phc20")
+            if (
+                quals_list[idx] == "OBSERVED"
+                and nums_list[idx] is not None
+                and dens_list[idx] is not None
+                and len(session_dates) >= 21
+                and session_dates[-1] == target_day
+                and session_dates[-21] == hw_start
+            ):
+                win21 = session_dates[-21:]
+                closes21 = [qfq_close_map.get((sym_u, s_d)) for s_d in win21]
+                if all(v is not None for v in closes21):
+                    phc20 = max(closes21[:20])  # type: ignore[type-var]
+                    cur_c = closes21[20]
+                    assert cur_c is not None and phc20 is not None
+                    new_diff = cur_c - phc20
+                    expected_st = "TRUE" if new_diff > 0 else "FALSE"
+                    if expected_st == states_list[idx] and not _exact_rational_equal(
+                        nums_list[idx],
+                        dens_list[idx],
+                        new_diff.numerator,
+                        new_diff.denominator,
+                    ):
+                        nums_list[idx] = Decimal(new_diff.numerator)
+                        dens_list[idx] = Decimal(new_diff.denominator)
+                        changed = True
+        elif scenario == "RECOVERY_TURN" and "trigger" in ids_list:
+            idx = ids_list.index("trigger")
+            if nums_list[idx] is not None and dens_list[idx] is not None:
+                m_trig = _RECOVERY_TRIGGER_REASON_RE.search(
+                    str(reasons_list[idx] or "")
+                )
+                if (
+                    m_trig is not None
+                    and session_dates
+                    and session_dates[-1] == target_day
+                ):
+                    r20_st, r5_st = m_trig.group(1), m_trig.group(2)
+                    ma_len = (
+                        20
+                        if r20_st == "TRUE"
+                        else (5 if r20_st == "FALSE" and r5_st == "TRUE" else 0)
+                    )
+                    if ma_len > 0 and len(session_dates) >= ma_len:
+                        win_ma = session_dates[-ma_len:]
+                        closes_ma = [qfq_close_map.get((sym_u, s_d)) for s_d in win_ma]
+                        if all(v is not None for v in closes_ma):
+                            new_ma = sum(closes_ma, Fraction(0)) / ma_len  # type: ignore[arg-type]
+                            if new_ma > 0 and not _exact_rational_equal(
+                                nums_list[idx],
+                                dens_list[idx],
+                                new_ma.numerator,
+                                new_ma.denominator,
+                            ):
+                                nums_list[idx] = Decimal(new_ma.numerator)
+                                dens_list[idx] = Decimal(new_ma.denominator)
+                                changed = True
+        if changed:
+            norm_nums = [None if v is None else Decimal(int(v)) for v in nums_list]
+            norm_dens = [None if v is None else Decimal(int(v)) for v in dens_list]
+            cursor.execute(
+                """UPDATE stock.source_d0_scenario_day_facts
+                   SET predicate_value_numerators = %s::numeric[],
+                       predicate_value_denominators = %s::numeric[]
+                   WHERE id = %s""",
+                (norm_nums, norm_dens, row_id),
+            )
+            d0_updated += int(cursor.rowcount or 0)
+
+    return seed_updated, d0_updated
+
+
 def refresh_rebased_symbol_price_profiles(
     config: Mapping[str, Any],
     *,
@@ -1731,6 +1961,8 @@ def refresh_rebased_symbol_price_profiles(
         grouped.setdefault((target_day, int(hist_cnt)), []).append(str(sym))
 
     refreshed_rows = 0
+    static_seed_refreshed_rows = 0
+    static_d0_refreshed_rows = 0
     refreshed_sessions: set[date] = set()
     refreshed_symbols: set[str] = set()
     drifted_entries: list[dict[str, Any]] = []
@@ -1928,6 +2160,14 @@ def refresh_rebased_symbol_price_profiles(
                 refreshed_rows += len(updated_syms)
                 refreshed_sessions.add(target_day)
                 refreshed_symbols.update(updated_syms)
+                s_upd, d_upd = _refresh_static_research_abs_prices_in_cursor(
+                    cursor,
+                    target_day=target_day,
+                    session_dates=session_dates,
+                    clean_records=clean_records,
+                )
+                static_seed_refreshed_rows += s_upd
+                static_d0_refreshed_rows += d_upd
             if day_drifted:
                 # S04-P0：在同一写事务内直接调用现役非比例失效函数，将 CORE_PROFILE（无论原
                 # COMPLETE 或 STALE）及全部必要下游原子标为 STALE(UPSTREAM_SOURCE_CHANGED)，
@@ -2029,6 +2269,8 @@ def refresh_rebased_symbol_price_profiles(
     return {
         "status": status,
         "refreshed_rows": refreshed_rows,
+        "static_seed_refreshed_rows": static_seed_refreshed_rows,
+        "static_d0_refreshed_rows": static_d0_refreshed_rows,
         "refreshed_sessions": sorted(d.isoformat() for d in refreshed_sessions),
         "refreshed_symbols": sorted(refreshed_symbols),
         "closed_stale_sessions": sorted(d.isoformat() for d in closed_stale_sessions),
