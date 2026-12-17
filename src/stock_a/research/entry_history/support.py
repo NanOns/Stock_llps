@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 from fractions import Fraction
-from typing import Any, Iterable, Mapping, Sequence
-from stock_a.domain import ContractError, FieldValue, exact_number, unknown
+from typing import Any, Mapping, Sequence
+from stock_a.domain import FieldValue, exact_number, unknown
 from stock_a.research.core import CoreObservation
 
 from stock_a.research.entry_core.fields import _render_field, _render_value
@@ -143,23 +143,33 @@ def trade_status_state_from_pg_row(
         reason_column = "raw_tradestatus_reason"
         status_column = "bar_status"
         status_reason_column = "bar_reason"
+        price_quality_column = "price_quality"
+        nobar_flag_column = "raw_confirmed_suspended_nobar"
     elif price_coordinate == "FORWARD_ADJUSTED":
         value_column = "qfq_tradestatus_value"
         quality_column = "qfq_tradestatus_quality"
         reason_column = "qfq_tradestatus_reason"
         status_column = "qfq_bar_status"
         status_reason_column = "qfq_bar_reason"
+        price_quality_column = "qfq_price_quality"
+        nobar_flag_column = "qfq_confirmed_suspended_nobar"
     else:
         raise ResearchEntryError(
             "PRICE_COORDINATE_INVALID", "交易状态只支持RAW_UNADJUSTED或FORWARD_ADJUSTED"
         )
     if row is None:
         return "UNKNOWN", "UNKNOWN_HISTORY_SESSION_NOT_STORED"
-    if row.get(status_column) != "TARGET_PRESENT":
+    status_val = row.get(status_column)
+    if status_val != "TARGET_PRESENT":
+        if (
+            status_val == "TARGET_MISSING"
+            and row.get(nobar_flag_column) is True
+            and row.get(price_quality_column) in (None, "UNKNOWN")
+            and str(row.get(value_column) or "") != "1"
+        ):
+            return "CONFIRMED_SUSPENSION", "DIRECTORY_CONFIRMED_SUSPENSION_NO_BAR"
         return "UNKNOWN", str(
-            row.get(status_reason_column)
-            or row.get(status_column)
-            or "TARGET_BAR_NOT_PRESENT"
+            row.get(status_reason_column) or status_val or "TARGET_BAR_NOT_PRESENT"
         )
     value = row.get(value_column)
     quality = row.get(quality_column)
@@ -242,7 +252,11 @@ def _core_observation_from_pg_price_row(
         )
         return CoreObservation(
             session=session,
-            state="UNKNOWN",
+            state=(
+                "CONFIRMED_SUSPENSION"
+                if trade_state == "CONFIRMED_SUSPENSION"
+                else "UNKNOWN"
+            ),
             coordinate_id=coordinate_id,
             open=unknown(reason),
             high=unknown(reason),

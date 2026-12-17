@@ -740,6 +740,123 @@ def read_verified_price_symbol_days_in_cursor(
     return verified_by_symbol
 
 
+def read_verified_suspended_nobar_pairs_in_cursor(
+    cursor: Any,
+    *,
+    coordinate: str,
+    sessions: Sequence[date],
+    symbols: Sequence[str],
+) -> set[tuple[str, date]]:
+    """S19：严格复用 _build_verified_price_join_and_where_sql，返回经完整 BAOSTOCK_UNIVERSE 目录确证停牌的合法 NoBar 键集合。
+
+    仅返回同时满足：
+    1) source_captures / source_capture_requests 全部合法覆盖约束；
+    2) 完整 BAOSTOCK_UNIVERSE 会话目录确证 d.trade_status = 'SUSPENDED'；
+    3) 对应坐标 bar_status = 'TARGET_MISSING'、price_quality = 'UNKNOWN' 且无活跃 tradestatus='1' 冲突。
+    未知缺 Bar、READ_FAILED、缺目录或非 COMPLETE 目录均绝不返回。
+    """
+    ordered_days = sorted({d for d in sessions if type(d) is date})
+    ordered_syms = sorted(
+        {str(s).strip().upper() for s in symbols if isinstance(s, str) and s.strip()}
+    )
+    if not ordered_days or not ordered_syms:
+        return set()
+    coord_u = str(coordinate or "").strip().upper()
+    if coord_u not in {"RAW_UNADJUSTED", "FORWARD_ADJUSTED"}:
+        raise ValueError(f"非法价格坐标: {coordinate}")
+    raw = coord_u == "RAW_UNADJUSTED"
+    flag = "3" if raw else "2"
+    bar_col = "bar_status" if raw else "qfq_bar_status"
+    qual_col = "price_quality" if raw else "qfq_price_quality"
+    ts_col = "raw_tradestatus_value" if raw else "qfq_tradestatus_value"
+    verified_join_sql, verified_where_sql = _build_verified_price_join_and_where_sql(
+        raw=raw, day_expr="p.session_date"
+    )
+    verified_pairs: set[tuple[str, date]] = set()
+    for start in range(0, len(ordered_days), 60):
+        day_chunk = ordered_days[start : start + 60]
+        cursor.execute(
+            f"""SELECT p.source_symbol, p.session_date
+                FROM stock.source_raw_daily p
+                {verified_join_sql}
+                WHERE p.source_symbol = ANY(%s::text[])
+                  AND p.session_date = ANY(%s::date[])
+                  AND p.{bar_col} = 'TARGET_MISSING'
+                  AND p.{qual_col} = 'UNKNOWN'
+                  AND p.{ts_col}::text IS DISTINCT FROM '1'
+                  AND u.id IS NOT NULL
+                  AND d.trade_status = 'SUSPENDED'
+                  AND {verified_where_sql}""",
+            (coord_u, flag, ordered_syms, day_chunk),
+        )
+        for row in cursor.fetchall():
+            if row[0] and type(row[1]) is date:
+                verified_pairs.add((str(row[0]).upper(), row[1]))
+    return verified_pairs
+
+
+def annotate_confirmed_suspended_nobar_rows_in_cursor(
+    cursor: Any,
+    rows: Sequence[dict[str, Any]],
+) -> None:
+    """S19：对包含 TARGET_MISSING 的价格行批量标注经权威目录与合法覆盖核验的停牌 NoBar 证据。
+
+    无 TARGET_MISSING 行时零 SQL 开销直接返回；绝不修改原始价格、状态、质量或捕获字段。
+    """
+    raw_missing_syms: set[str] = set()
+    raw_missing_days: set[date] = set()
+    qfq_missing_syms: set[str] = set()
+    qfq_missing_days: set[date] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        sym_v = row.get("source_symbol")
+        sdate_v = row.get("session_date")
+        if not sym_v or type(sdate_v) is not date:
+            continue
+        sym_u = str(sym_v).strip().upper()
+        if row.get("bar_status") == "TARGET_MISSING":
+            raw_missing_syms.add(sym_u)
+            raw_missing_days.add(sdate_v)
+        if row.get("qfq_bar_status") == "TARGET_MISSING":
+            qfq_missing_syms.add(sym_u)
+            qfq_missing_days.add(sdate_v)
+    if not raw_missing_syms and not qfq_missing_syms:
+        return
+    raw_pairs = (
+        read_verified_suspended_nobar_pairs_in_cursor(
+            cursor,
+            coordinate="RAW_UNADJUSTED",
+            sessions=sorted(raw_missing_days),
+            symbols=sorted(raw_missing_syms),
+        )
+        if raw_missing_syms
+        else set()
+    )
+    qfq_pairs = (
+        read_verified_suspended_nobar_pairs_in_cursor(
+            cursor,
+            coordinate="FORWARD_ADJUSTED",
+            sessions=sorted(qfq_missing_days),
+            symbols=sorted(qfq_missing_syms),
+        )
+        if qfq_missing_syms
+        else set()
+    )
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        sym_v = row.get("source_symbol")
+        sdate_v = row.get("session_date")
+        if not sym_v or type(sdate_v) is not date:
+            continue
+        pair = (str(sym_v).strip().upper(), sdate_v)
+        if pair in raw_pairs:
+            row["raw_confirmed_suspended_nobar"] = True
+        if pair in qfq_pairs:
+            row["qfq_confirmed_suspended_nobar"] = True
+
+
 def read_verified_suspended_and_ipo_days_in_cursor(
     cursor: Any,
     *,

@@ -24,7 +24,11 @@ from stock_a.research.d0_price_facts import (
     qfq_series_economically_comparable,
 )
 from stock_a.research.exdiv_rebase_classifier import classify_batch_qfq_rebase
-from stock_a.storage.postgres import baostock_price_facts, source_raw
+from stock_a.storage.postgres import (
+    baostock_price_facts,
+    completeness_ledger,
+    source_raw,
+)
 
 
 def detect_ex_dividend_events_in_cursor(
@@ -501,8 +505,10 @@ def backfill_ex_dividend_qfq_history(
             (reconcile_upper, list(target_symbols)),
         )
         col_names = [desc[0] for desc in cursor.description]
+        all_stored_rows: list[dict[str, Any]] = []
         for raw_tuple in cursor.fetchall():
             rd = dict(zip(col_names, raw_tuple))
+            all_stored_rows.append(rd)
             sym_u = str(rd["source_symbol"]).upper()
             sdate = rd["session_date"]
             stored_rows_by_sym.setdefault(sym_u, {})[sdate] = rd
@@ -524,6 +530,10 @@ def backfill_ex_dividend_qfq_history(
                 expected_close_dates_by_sym.setdefault(sym_u, set()).add(sdate)
                 if rd.get("qfq_price_quality") == "OBSERVED":
                     expected_ohlc_dates_by_sym.setdefault(sym_u, set()).add(sdate)
+        if all_stored_rows:
+            completeness_ledger.annotate_confirmed_suspended_nobar_rows_in_cursor(
+                cursor, all_stored_rows
+            )
 
         all_ucvs = sorted(
             {v for vs in unit_versions_by_sym.values() for v in vs}
@@ -1366,8 +1376,6 @@ def backfill_ex_dividend_qfq_history(
         # 同事务按真实换基证券与日期标记受影响本日及跨停牌后继有效 Bar 为 PENDING，防换基回写遗漏脏边
         dirty_days: tuple[date, ...] = ()
         if expected_keys_written:
-            from stock_a.storage.postgres import completeness_ledger
-
             dirty_days = completeness_ledger.mark_qfq_exdiv_dirty_edges_in_cursor(
                 cursor,
                 dirty_symbol_dates=sorted(expected_keys_written.keys()),
@@ -1452,11 +1460,17 @@ def backfill_ex_dividend_qfq_history(
                 (validated_symbols, min_written_date, max_written_date),
             )
             rb_cols = [desc[0] for desc in cursor.description]
+            all_readback_rows: list[dict[str, Any]] = []
             for rb_tuple in cursor.fetchall():
                 rb_row = dict(zip(rb_cols, rb_tuple))
+                all_readback_rows.append(rb_row)
                 readback_by_sym.setdefault(str(rb_row["source_symbol"]).upper(), {})[
                     rb_row["session_date"]
                 ] = rb_row
+            if all_readback_rows:
+                completeness_ledger.annotate_confirmed_suspended_nobar_rows_in_cursor(
+                    cursor, all_readback_rows
+                )
 
         actual_rebased_keys: set[tuple[str, date]] = set()
         for (sym, sdate), exp_item in expected_keys_written.items():

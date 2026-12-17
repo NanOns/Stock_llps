@@ -4429,6 +4429,10 @@ def read_baostock_price_history_rows_cursor(
                 for r in result
                 if str(r.get("source_symbol") or "").upper() not in blocked_syms
             ]
+    if result:
+        completeness_ledger.annotate_confirmed_suspended_nobar_rows_in_cursor(
+            cursor, result
+        )
     return result
 
 
@@ -4731,6 +4735,10 @@ def read_baostock_price_history_batch(
                 )
                 for values in cursor.fetchall()
             ]
+            if rows:
+                completeness_ledger.annotate_confirmed_suspended_nobar_rows_in_cursor(
+                    cursor, rows
+                )
         coverage = []
         if include_coverage and source_capture_id is not None:
             cursor.execute(
@@ -5557,6 +5565,13 @@ def read_baostock_price_history_bulk(
                         else:
                             all_chunks_complete = False
                         total_rows += 1
+        if all_chunks_complete and total_rows > 0:
+            all_bulk_rows = [
+                item for sym_rows in rows_by_symbol.values() for item in sym_rows
+            ]
+            completeness_ledger.annotate_confirmed_suspended_nobar_rows_in_cursor(
+                cursor, all_bulk_rows
+            )
     if all_chunks_complete:
         for symbol_rows in rows_by_symbol.values():
             if len(symbol_rows) > 1:
@@ -5822,6 +5837,10 @@ def read_baostock_price_page(
         )
         names = [column.name for column in cursor.description]
         rows = [dict(zip(names, values, strict=True)) for values in cursor.fetchall()]
+        if rows:
+            completeness_ledger.annotate_confirmed_suspended_nobar_rows_in_cursor(
+                cursor, rows
+            )
     selected_rows = [_price_row_payload(row, price_coordinate) for row in rows]
     qfq_reconcile_blocked = bool(unreconciled_qfq_syms)
     return {
@@ -6143,6 +6162,10 @@ def read_baostock_price_detail(
         )
         names = [column.name for column in cursor.description]
         rows = [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+        if rows:
+            completeness_ledger.annotate_confirmed_suspended_nobar_rows_in_cursor(
+                cursor, rows
+            )
         qfq_reconcile_blocked = False
         if len(rows) == 1 and rows[0].get("qfq_source_capture_id") is not None:
             blocked_syms = _find_reconcile_blocked_qfq_symbols_in_cursor(

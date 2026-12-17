@@ -207,6 +207,16 @@ def _is_confirmed_suspension(row: Mapping[str, Any]) -> bool:
     return _qfq_trade_state(row) == "CONFIRMED_SUSPENSION"
 
 
+def _is_confirmed_suspended_nobar(row: Mapping[str, Any]) -> bool:
+    """严格判定已存双坐标行是否为经权威目录与合法覆盖核验的停牌 NoBar。"""
+    return (
+        row.get("bar_status") == "TARGET_MISSING"
+        and row.get("qfq_bar_status") == "TARGET_MISSING"
+        and _raw_trade_state(row) == "CONFIRMED_SUSPENSION"
+        and _qfq_trade_state(row) == "CONFIRMED_SUSPENSION"
+    )
+
+
 def _is_confirmed_raw_trading_bar(row: Mapping[str, Any]) -> bool:
     """严格要求 RAW3 为 TARGET_PRESENT + 已观测正收盘 + 确认交易态，绝不把 UNKNOWN 当成交。"""
     if row.get("bar_status") != "TARGET_PRESENT":
@@ -289,11 +299,15 @@ def _collect_actual_changed_dates(
     *,
     extra_dates: Sequence[date],
     missing_dates: Sequence[date],
+    preserved_nobar_dates: Collection[date] = (),
 ) -> tuple[date, ...]:
     """收集该股全部实际发生数值/状态/键集变化的日期，不把未变化日盲目纳入。"""
+    preserved_set = set(preserved_nobar_dates)
     changed: set[date] = set(extra_dates) | set(missing_dates)
     all_dates = set(stored_rows_by_date.keys()) | set(new_payload_by_date.keys())
     for sdate in all_dates:
+        if sdate in preserved_set:
+            continue
         old_r = stored_rows_by_date.get(sdate)
         new_r = new_payload_by_date.get(sdate)
         if old_r is None or new_r is None:
@@ -382,8 +396,15 @@ def classify_symbol_qfq_rebase(
     sym = str(source_symbol).strip().upper()
     stored_dates = set(stored_rows_by_date.keys())
     resp_dates = {d for d in response_all_dates if type(d) is date}
+    preserved_nobar_dates = {
+        d
+        for d in stored_dates
+        if d not in resp_dates
+        and d not in new_payload_by_date
+        and _is_confirmed_suspended_nobar(stored_rows_by_date[d])
+    }
     extra_dates = tuple(sorted(resp_dates - stored_dates))
-    missing_dates = tuple(sorted(stored_dates - resp_dates))
+    missing_dates = tuple(sorted(stored_dates - resp_dates - preserved_nobar_dates))
     detected_sorted = tuple(
         sorted({d for d in detected_event_sessions if type(d) is date})
     )
@@ -392,6 +413,7 @@ def classify_symbol_qfq_rebase(
         new_payload_by_date,
         extra_dates=extra_dates,
         missing_dates=missing_dates,
+        preserved_nobar_dates=preserved_nobar_dates,
     )
 
     def _reject(reason_code: str, detail: str) -> SymbolRebaseClassification:
@@ -432,7 +454,7 @@ def classify_symbol_qfq_rebase(
             f"规范响应缺少 {len(missing_dates)} 个 PG 已存历史交易日（如 {missing_dates[0].isoformat()}）。",
         )
 
-    if set(new_payload_by_date.keys()) != stored_dates:
+    if set(new_payload_by_date.keys()) != (stored_dates - preserved_nobar_dates):
         return _reject(
             "DATE_SET_CHANGED",
             "待写入新 QFQ 日期键集与 PG 已存历史日期键集不一致。",
@@ -498,6 +520,8 @@ def classify_symbol_qfq_rebase(
         has_non_suspended_day = False
 
         for sdate in seg_dates:
+            if sdate in preserved_nobar_dates:
+                continue
             old_row = stored_rows_by_date[sdate]
             new_row = new_payload_by_date[sdate]
 

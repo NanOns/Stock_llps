@@ -1958,9 +1958,12 @@ def detect_factor_driven_rebase_candidates_in_cursor(
             "anchor_error_rows": 0,
             "missing_qfq_rows": 0,
             "recoverable_missing_qfq_rows": 0,
+            "other_non_present_rows": 0,
             "diff_dates": [],
             "valid_bar_days": [],
             "suspended_days": set(),
+            "stored_dates_le_through": [],
+            "nobar_candidate_dates": [],
         }
         for sym in syms
     }
@@ -1982,10 +1985,25 @@ def detect_factor_driven_rebase_candidates_in_cursor(
                 st["rows_after_through"] += 1
             continue
 
+        st["stored_dates_le_through"].append(sdate)
         if bar_status != "TARGET_PRESENT":
+            if (
+                sdate < series.query_start_date
+                or sdate > series.observed_through_session
+            ):
+                st["uncovered_range_rows"] += 1
             # 合法无 Bar（如 TARGET_MISSING）不要求虚构价格，但若 QFQ 侧却有行则视为未核证异常
             if qfq_bar_status == "TARGET_PRESENT":
                 st["missing_qfq_rows"] += 1
+            elif (
+                bar_status == "TARGET_MISSING"
+                and qfq_bar_status == "TARGET_MISSING"
+                and str(rd.get("raw_tradestatus_value") or "") != "1"
+                and str(rd.get("qfq_tradestatus_value") or "") != "1"
+            ):
+                st["nobar_candidate_dates"].append(sdate)
+            else:
+                st["other_non_present_rows"] += 1
             continue
         if (
             rd["raw_tradestatus_quality"] == "OBSERVED"
@@ -2060,6 +2078,140 @@ def detect_factor_driven_rebase_candidates_in_cursor(
         for (g_sym, _pd, _cd), m_days in unexp_edges.items():
             internal_gaps_by_sym.setdefault(g_sym, set()).update(m_days)
 
+    # S19 P1-2：仅当某股确有存量有效范围、无待补实际交易 Bar、因子覆盖完整、
+    # 权威日历完整覆盖 [min_d, max_d]、范围内每条已存行均为双坐标经核证合法停牌 NoBar
+    # 且区间内无未解释缺日、后续无待补 TRADING 日时，才认定无需历史价格换基（VERIFIED_EQUAL）。
+    # 绝不放行零存量/空表、未知缺 Bar、因子覆盖不足或非停牌缺失，也不伪造价格/因子/计数。
+    full_window_nobar_candidates: list[str] = []
+    for sym in syms:
+        st = per_sym_stats[sym]
+        if (
+            not st["diff_dates"]
+            and st["compared_rows"] == 0
+            and st["total_rows"] > 0
+            and st["rows_after_through"] == 0
+            and st["uncovered_range_rows"] == 0
+            and st["anchor_error_rows"] == 0
+            and st["missing_qfq_rows"] == 0
+            and st["recoverable_missing_qfq_rows"] == 0
+            and st["other_non_present_rows"] == 0
+            and st["nobar_candidate_dates"]
+            and len(st["nobar_candidate_dates"]) == len(st["stored_dates_le_through"])
+            and not internal_gaps_by_sym.get(sym)
+        ):
+            full_window_nobar_candidates.append(sym)
+
+    verified_full_window_nobar_syms: set[str] = set()
+    if full_window_nobar_candidates:
+        from stock_a.storage.postgres import completeness_ledger
+
+        cand_days_all = sorted(
+            {
+                d
+                for sym in full_window_nobar_candidates
+                for d in per_sym_stats[sym]["nobar_candidate_dates"]
+            }
+        )
+        raw_nobar_pairs = (
+            completeness_ledger.read_verified_suspended_nobar_pairs_in_cursor(
+                cursor,
+                coordinate="RAW_UNADJUSTED",
+                sessions=cand_days_all,
+                symbols=full_window_nobar_candidates,
+            )
+        )
+        qfq_nobar_pairs = (
+            completeness_ledger.read_verified_suspended_nobar_pairs_in_cursor(
+                cursor,
+                coordinate="FORWARD_ADJUSTED",
+                sessions=cand_days_all,
+                symbols=full_window_nobar_candidates,
+            )
+        )
+        dual_nobar_pairs = raw_nobar_pairs & qfq_nobar_pairs
+
+        listing_bounds_nobar: dict[str, tuple[date | None, date | None]] = {}
+        cursor.execute(
+            """SELECT source_symbol, min(ipo_date), max(out_date)
+               FROM stock.source_baostock_stock_basic
+               WHERE source_symbol = ANY(%s::text[])
+                 AND field_quality <> 'CONFLICT_QUARANTINED'
+               GROUP BY source_symbol""",
+            (full_window_nobar_candidates,),
+        )
+        for r in cursor.fetchall():
+            if r[0]:
+                ipo_d = r[1] if type(r[1]) is date else None
+                out_d = r[2] if type(r[2]) is date else None
+                listing_bounds_nobar[str(r[0]).upper()] = (ipo_d, out_d)
+
+        min_cand_d = cand_days_all[0]
+        dir_trading_days_by_sym: dict[str, set[date]] = {}
+        cursor.execute(
+            """SELECT d.source_symbol, d.session_date
+               FROM stock.source_baostock_session_directory d
+               JOIN stock.source_session_completeness u
+                 ON u.source_domain = 'BAOSTOCK_UNIVERSE'
+                AND u.session_date = d.session_date
+                AND u.completeness_status = 'COMPLETE'
+                AND u.scope_capture_id = d.source_capture_id
+               WHERE d.source_symbol = ANY(%s::text[])
+                 AND d.session_date >= %s
+                 AND d.session_date <= %s
+                 AND d.trade_status = 'TRADING'""",
+            (full_window_nobar_candidates, min_cand_d, through_session),
+        )
+        for r in cursor.fetchall():
+            if r[0] and type(r[1]) is date:
+                dir_trading_days_by_sym.setdefault(str(r[0]).upper(), set()).add(r[1])
+
+        cal_sessions_nobar = _resolve_authoritative_calendar_for_gap_check(
+            through_session,
+            min_obs_date=min_cand_d,
+            official_sessions=official_sessions,
+        )
+        cal_set_nobar = set(cal_sessions_nobar)
+        for sym in full_window_nobar_candidates:
+            stored_set = set(per_sym_stats[sym]["stored_dates_le_through"])
+            sym_min_d = min(stored_set)
+            sym_max_d = max(stored_set)
+            series = factor_series_by_symbol[sym]
+            if (
+                not cal_sessions_nobar
+                or cal_sessions_nobar[0] > sym_min_d
+                or cal_sessions_nobar[-1] < sym_max_d
+                or not stored_set.issubset(cal_set_nobar)
+            ):
+                continue
+            if (
+                series.query_start_date > sym_min_d
+                or series.observed_through_session < sym_max_d
+            ):
+                continue
+            if not all((sym, d) in dual_nobar_pairs for d in stored_set):
+                continue
+            if any(
+                d >= sym_min_d and d <= through_session and d not in stored_set
+                for d in dir_trading_days_by_sym.get(sym, ())
+            ):
+                continue
+            ipo_d, out_d = listing_bounds_nobar.get(sym, (None, None))
+            expected_span = [
+                d for d in cal_sessions_nobar if sym_min_d <= d <= sym_max_d
+            ]
+            span_ok = True
+            for d in expected_span:
+                if d in stored_set:
+                    continue
+                if not (
+                    (ipo_d is not None and d < ipo_d)
+                    or (out_d is not None and d > out_d)
+                ):
+                    span_ok = False
+                    break
+            if span_ok:
+                verified_full_window_nobar_syms.add(sym)
+
     out: dict[str, tuple[date, ...]] = {}
     for sym in syms:
         st = per_sym_stats[sym]
@@ -2090,7 +2242,7 @@ def detect_factor_driven_rebase_candidates_in_cursor(
                 reasons_list.append("FACTOR_ANCHOR_MISSING")
             if st["missing_qfq_rows"] > 0:
                 reasons_list.append("MISSING_QFQ_FOR_PRESENT_RAW")
-            if st["compared_rows"] == 0:
+            if st["compared_rows"] == 0 and sym not in verified_full_window_nobar_syms:
                 reasons_list.append("ZERO_COMPARED_PRICE_ROWS")
             if sym_internal_gaps:
                 reasons_list.append("INTERNAL_RAW_GAP_UNVERIFIED")
@@ -2106,6 +2258,11 @@ def detect_factor_driven_rebase_candidates_in_cursor(
                 "reasons": sym_reasons,
                 "total_rows": st["total_rows"],
                 "compared_rows": st["compared_rows"],
+                "verified_suspended_nobar_rows": (
+                    len(st["nobar_candidate_dates"])
+                    if sym in verified_full_window_nobar_syms
+                    else 0
+                ),
                 "rows_after_through": st["rows_after_through"],
                 "uncovered_range_rows": st["uncovered_range_rows"],
                 "anchor_error_rows": st["anchor_error_rows"],
