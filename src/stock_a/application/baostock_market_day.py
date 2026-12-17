@@ -53,6 +53,7 @@ def fetch_baostock_market_day_window(
         build_local_qfq_records_for_symbols,
         detect_raw_preclose_gap_edges_by_symbol,
         load_stored_raw_observations_for_local_qfq,
+        load_verified_suspended_nobar_raw_evidence_for_local_qfq,
         resolve_factor_series_for_symbols,
     )
     from stock_a.application.trading_day_resolver import (
@@ -506,7 +507,17 @@ def fetch_baostock_market_day_window(
             str,
             dict[date, tuple[BaoDailyObservation, tuple[str, ...], datetime, str, str]],
         ] = {}
+        stored_nobar_for_qfq_only: dict[
+            str, dict[date, tuple[tuple[str, ...], datetime, datetime]]
+        ] = {}
+        stored_nobar_for_partial_days: dict[
+            str, dict[date, tuple[tuple[str, ...], datetime, datetime]]
+        ] = {}
+        verified_nobar_by_sym: dict[
+            str, dict[date, tuple[tuple[str, ...], datetime, datetime]]
+        ] = {}
         if isinstance(config, Mapping) and "postgresql" in config:
+            has_pg_identity = isinstance(config.get("application_identity"), Mapping)
             if qfq_only_syms:
                 stored_raw_for_qfq_only = load_stored_raw_observations_for_local_qfq(
                     config,
@@ -514,6 +525,23 @@ def fetch_baostock_market_day_window(
                     sessions=ordered_sessions,
                     default_unit_contract_version=units.version,
                 )
+                qfq_only_missing_syms = [
+                    s
+                    for s in qfq_only_syms
+                    if any(
+                        d not in (stored_raw_for_qfq_only.get(s) or {})
+                        for d in eligible_sessions_by_symbol.get(s, ())
+                        if d in ordered_sessions
+                    )
+                ]
+                if has_pg_identity and qfq_only_missing_syms:
+                    stored_nobar_for_qfq_only = (
+                        load_verified_suspended_nobar_raw_evidence_for_local_qfq(
+                            config,
+                            symbols=qfq_only_missing_syms,
+                            sessions=ordered_sessions,
+                        )
+                    )
             if pg_needed_days_for_partial and partial_qfq_syms:
                 stored_raw_for_partial_days = (
                     load_stored_raw_observations_for_local_qfq(
@@ -523,6 +551,24 @@ def fetch_baostock_market_day_window(
                         default_unit_contract_version=units.version,
                     )
                 )
+                partial_missing_syms = [
+                    s
+                    for s in partial_qfq_syms
+                    if any(
+                        d not in (stored_raw_for_partial_days.get(s) or {})
+                        for d in eligible_sessions_by_symbol.get(s, ())
+                        if d in pg_needed_days_for_partial
+                        and d not in written_raw_days_by_sym.get(s, ())
+                    )
+                ]
+                if has_pg_identity and partial_missing_syms:
+                    stored_nobar_for_partial_days = (
+                        load_verified_suspended_nobar_raw_evidence_for_local_qfq(
+                            config,
+                            symbols=partial_missing_syms,
+                            sessions=pg_needed_days_for_partial,
+                        )
+                    )
         for sym in qfq_syms:
             if sym in raw_syms_set:
                 if sym not in raw_ok_set:
@@ -536,9 +582,13 @@ def fetch_baostock_market_day_window(
                     continue
                 sym_written_days = written_raw_days_by_sym.get(sym, ())
                 pg_partial_map = stored_raw_for_partial_days.get(sym) or {}
+                pg_partial_nobar = stored_nobar_for_partial_days.get(sym) or {}
                 merged_sym_raw: dict[
                     date,
                     tuple[BaoDailyObservation, tuple[str, ...], datetime, str, str],
+                ] = {}
+                merged_sym_nobar: dict[
+                    date, tuple[tuple[str, ...], datetime, datetime]
                 ] = {}
                 missing_any_day = False
                 for d in sym_eligible:
@@ -551,12 +601,16 @@ def fetch_baostock_market_day_window(
                         merged_sym_raw[d] = entry
                     elif d in pg_partial_map:
                         merged_sym_raw[d] = pg_partial_map[d]
+                    elif d in pg_partial_nobar:
+                        merged_sym_nobar[d] = pg_partial_nobar[d]
                     else:
                         missing_any_day = True
                         break
                 if missing_any_day:
                     continue
                 raw_obs_by_sym[sym] = merged_sym_raw
+                if merged_sym_nobar:
+                    verified_nobar_by_sym[sym] = merged_sym_nobar
                 req_start_by_sym[sym] = sym_eligible[0]
                 eligible_qfq_syms.append(sym)
             else:
@@ -566,9 +620,22 @@ def fetch_baostock_market_day_window(
                     if d in ordered_sessions
                 )
                 pg_sym_map = stored_raw_for_qfq_only.get(sym) or {}
-                if not sym_eligible or any(d not in pg_sym_map for d in sym_eligible):
+                pg_sym_nobar = stored_nobar_for_qfq_only.get(sym) or {}
+                if not sym_eligible or any(
+                    (d not in pg_sym_map and d not in pg_sym_nobar)
+                    for d in sym_eligible
+                ):
                     continue
-                raw_obs_by_sym[sym] = {d: pg_sym_map[d] for d in sym_eligible}
+                raw_obs_by_sym[sym] = {
+                    d: pg_sym_map[d] for d in sym_eligible if d in pg_sym_map
+                }
+                sym_nobar = {
+                    d: pg_sym_nobar[d]
+                    for d in sym_eligible
+                    if d not in pg_sym_map and d in pg_sym_nobar
+                }
+                if sym_nobar:
+                    verified_nobar_by_sym[sym] = sym_nobar
                 req_start_by_sym[sym] = sym_eligible[0]
                 eligible_qfq_syms.append(sym)
 
@@ -675,6 +742,7 @@ def fetch_baostock_market_day_window(
                 factor_series_by_symbol=factor_resolution.get("series_by_symbol") or {},
                 factor_failed_symbols=factor_resolution.get("failed_symbols") or {},
                 request_attempt_offsets=qfq_offsets,
+                verified_suspended_nobar_by_symbol=verified_nobar_by_sym,
             )
             qfq_direct_symbols = list(local_qfq["qfq_ok_symbols"])
             qfq_direct_records_by_symbol = local_qfq["qfq_records_by_symbol"]

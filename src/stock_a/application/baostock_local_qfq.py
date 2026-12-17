@@ -933,9 +933,14 @@ def build_local_qfq_records_for_symbols(
     factor_series_by_symbol: Mapping[str, BaoAdjustFactorSeries],
     factor_failed_symbols: Mapping[str, str],
     request_attempt_offsets: Mapping[str, int] | None = None,
+    verified_suspended_nobar_by_symbol: Mapping[
+        str, Mapping[date, tuple[tuple[str, ...], datetime, datetime]]
+    ]
+    | None = None,
 ) -> dict[str, Any]:
-    """基于合法 RAW3 观察值与官方因子序列生成标准 BaoStockPriceWindowRecord 与尝试台账。"""
+    """基于合法 RAW3 观察值（含已核验确证停牌 NoBar 证据）与官方因子序列生成标准 BaoStockPriceWindowRecord 与尝试台账。"""
     offsets = request_attempt_offsets or {}
+    nobar_evidence_by_sym = verified_suspended_nobar_by_symbol or {}
     qfq_ok_symbols: list[str] = []
     qfq_records_by_symbol: dict[str, list[BaoStockPriceWindowRecord]] = {}
     qfq_attempts: dict[str, dict[str, Any]] = {}
@@ -961,31 +966,87 @@ def build_local_qfq_records_for_symbols(
             continue
 
         raw_map = raw_observations_by_symbol.get(sym) or {}
+        nobar_map = nobar_evidence_by_sym.get(sym) or {}
+        series = factor_series_by_symbol[sym]
+        factor_started = series.observed_started_at or series.observed_completed_at
+        factor_completed = series.observed_completed_at
+
         if not raw_map:
-            failed_symbols[sym] = "RAW_BARS_UNAVAILABLE_FOR_LOCAL_QFQ"
+            # S16-1：整窗无实际 Bar 时，仅当窗口内全部有效交易日均有已核验确证停牌 NoBar 证据
+            # （合法 RAW 请求 + 完整 BAOSTOCK_UNIVERSE SUSPENDED + 真实非空表头与时钟），
+            # 才允许生成合法无 Bar 的本地 QFQ 占位与真实零行计数（NO_DATA）；
+            # 未知缺 Bar 或缺证日必须保持失败未完成，绝不假停牌或虚构价格/时钟。
+            all_verified_suspended = bool(nobar_map) and all(
+                d in nobar_map for d in sym_sessions
+            )
+            nobar_fields: tuple[str, ...] | None = None
+            nobar_started: datetime | None = factor_started
+            nobar_completed: datetime | None = factor_completed
+            if all_verified_suspended:
+                for d in sym_sessions:
+                    nf_tup, ns_dt, nc_dt = nobar_map[d]
+                    if not nf_tup or ns_dt is None or nc_dt is None or nc_dt < ns_dt:
+                        all_verified_suspended = False
+                        break
+                    if nobar_fields is None:
+                        nobar_fields = tuple(str(f) for f in nf_tup)
+                    if nobar_started is None or ns_dt < nobar_started:
+                        nobar_started = ns_dt
+                    if nobar_completed is None or nc_dt > nobar_completed:
+                        nobar_completed = nc_dt
+            if (
+                not all_verified_suspended
+                or not nobar_fields
+                or nobar_started is None
+                or nobar_completed is None
+            ):
+                failed_symbols[sym] = "RAW_BARS_UNAVAILABLE_FOR_LOCAL_QFQ"
+                qfq_attempts[sym] = {
+                    "request_started_at": None,
+                    "request_completed_at": None,
+                    "status": "RETRYABLE_FAILURE",
+                    "response_row_count": 0,
+                    "attempt_count": int(offsets.get(sym, 0) or 0) + 1,
+                    "local_error": "RAW_BARS_UNAVAILABLE_FOR_LOCAL_QFQ",
+                    "returned_fields": None,
+                    "qfq_source_mode": LOCAL_QFQ_SOURCE_MODE,
+                }
+                continue
+            if nobar_completed < nobar_started:
+                nobar_started = nobar_completed
+            sym_records = [
+                BaoStockPriceWindowRecord(
+                    source_symbol=sym,
+                    requested_source_code=sym.lower(),
+                    source_code=sym.lower(),
+                    session_date=d,
+                    raw_observation=None,
+                    qfq_ohlc=None,
+                    qfq_observation=None,
+                    response_fields_by_coordinate={"FORWARD_ADJUSTED": nobar_fields},
+                    raw_captured_at=None,
+                    qfq_captured_at=None,
+                    coverage_status="NO_BAR_IN_EITHER_COORDINATE_UNKNOWN",
+                )
+                for d in sym_sessions
+            ]
+            qfq_ok_symbols.append(sym)
+            qfq_records_by_symbol[sym] = sym_records
             qfq_attempts[sym] = {
-                "request_started_at": None,
-                "request_completed_at": None,
-                "status": "RETRYABLE_FAILURE",
+                "request_started_at": nobar_started.isoformat(),
+                "request_completed_at": nobar_completed.isoformat(),
+                "status": "RESPONSE_RECEIVED",
                 "response_row_count": 0,
                 "attempt_count": int(offsets.get(sym, 0) or 0) + 1,
-                "local_error": "RAW_BARS_UNAVAILABLE_FOR_LOCAL_QFQ",
-                "returned_fields": None,
+                "local_error": None,
+                "returned_fields": nobar_fields,
                 "qfq_source_mode": LOCAL_QFQ_SOURCE_MODE,
             }
             continue
 
-        series = factor_series_by_symbol[sym]
-        factor_started = series.observed_started_at or series.observed_completed_at
-        factor_completed = series.observed_completed_at
-        if factor_started is None or factor_completed is None:
-            now_utc = datetime.now(timezone.utc)
-            factor_started = now_utc
-            factor_completed = now_utc
-
         sym_records: list[BaoStockPriceWindowRecord] = []
-        sym_started_dt = factor_started
-        sym_completed_dt = factor_completed
+        sym_started_dt: datetime | None = factor_started
+        sym_completed_dt: datetime | None = factor_completed
         sym_fields: tuple[str, ...] | None = None
         compute_err: str | None = None
 
@@ -993,6 +1054,19 @@ def build_local_qfq_records_for_symbols(
             entry = raw_map.get(d)
             if entry is None:
                 # 合法无 Bar 日（如确证停牌 TARGET_MISSING）保持无 qfq_observation，绝不伪造价格
+                nb_ev = nobar_map.get(d)
+                if nb_ev is not None:
+                    nf_tup, ns_dt, nc_dt = nb_ev
+                    if sym_fields is None and nf_tup:
+                        sym_fields = tuple(str(f) for f in nf_tup)
+                    if ns_dt is not None and (
+                        sym_started_dt is None or ns_dt < sym_started_dt
+                    ):
+                        sym_started_dt = ns_dt
+                    if nc_dt is not None and (
+                        sym_completed_dt is None or nc_dt > sym_completed_dt
+                    ):
+                        sym_completed_dt = nc_dt
                 sym_records.append(
                     BaoStockPriceWindowRecord(
                         source_symbol=sym,
@@ -1018,11 +1092,13 @@ def build_local_qfq_records_for_symbols(
                 compute_err = exc.code
                 break
             row_cap_dt = (
-                factor_completed if factor_completed > raw_cap_dt else raw_cap_dt
+                factor_completed
+                if factor_completed is not None and factor_completed > raw_cap_dt
+                else raw_cap_dt
             )
-            if raw_cap_dt < sym_started_dt:
+            if sym_started_dt is None or raw_cap_dt < sym_started_dt:
                 sym_started_dt = raw_cap_dt
-            if row_cap_dt > sym_completed_dt:
+            if sym_completed_dt is None or row_cap_dt > sym_completed_dt:
                 sym_completed_dt = row_cap_dt
             sym_fields = f_tup
             sym_records.append(
@@ -1062,6 +1138,13 @@ def build_local_qfq_records_for_symbols(
                 "qfq_source_mode": LOCAL_QFQ_SOURCE_MODE,
             }
             continue
+
+        if sym_started_dt is None or sym_completed_dt is None:
+            now_utc = datetime.now(timezone.utc)
+            sym_started_dt = sym_started_dt or now_utc
+            sym_completed_dt = sym_completed_dt or sym_started_dt
+        if sym_completed_dt < sym_started_dt:
+            sym_started_dt = sym_completed_dt
 
         present_rows = sum(1 for r in sym_records if r.qfq_observation is not None)
         if sym_fields:
@@ -2088,6 +2171,105 @@ def load_stored_raw_observations_for_local_qfq(
                 obs_c,
                 obs_s.isoformat(),
                 obs_c.isoformat(),
+            )
+    return out
+
+
+def load_verified_suspended_nobar_raw_evidence_for_local_qfq(
+    config: Mapping[str, Any],
+    *,
+    symbols: Sequence[str],
+    sessions: Sequence[date],
+) -> dict[str, dict[date, tuple[tuple[str, ...], datetime, datetime]]]:
+    """S16-1：严格复用 completeness_ledger 核心合法覆盖谓词，只读加载已核验确证停牌无 Bar RAW 证据。
+
+    仅返回同时满足：
+    1) source_captures 与 source_capture_requests 全部完整性/时钟/坐标/窗口约束；
+    2) 完整 BAOSTOCK_UNIVERSE 会话目录确证 d.trade_status = 'SUSPENDED'；
+    3) p.bar_status = 'TARGET_MISSING' AND p.price_quality = 'UNKNOWN'；
+    4) 具备真实已存非空响应表头与合法先后顺序的来源捕获时钟（绝不虚构）。
+    未知缺 Bar 绝不会出现在返回结果中。
+    """
+    from stock_a.storage.postgres import completeness_ledger, source_raw
+
+    norm_syms = sorted(
+        {str(s).strip().upper() for s in symbols if isinstance(s, str) and s.strip()}
+    )
+    days = sorted({d for d in sessions if type(d) is date})
+    if not norm_syms or not days:
+        return {}
+
+    verified_join_sql, verified_where_sql = (
+        completeness_ledger._build_verified_price_join_and_where_sql(
+            raw=True, day_expr="p.session_date"
+        )
+    )
+    out: dict[str, dict[date, tuple[tuple[str, ...], datetime, datetime]]] = {}
+    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+        _conn,
+        cursor,
+        _scope,
+    ):
+        cursor.execute(
+            f"""
+            SELECT p.source_symbol,
+                   p.session_date,
+                   p.raw_response_fields,
+                   p.returned_fields,
+                   r.returned_fields AS req_returned_fields,
+                   p.raw_observed_started_at,
+                   p.raw_observed_completed_at,
+                   r.last_attempt_started_at,
+                   r.last_attempt_completed_at,
+                   p.observed_started_at,
+                   p.observed_completed_at
+            FROM stock.source_raw_daily p
+            {verified_join_sql}
+            WHERE p.source_symbol = ANY(%s::text[])
+              AND p.session_date = ANY(%s::date[])
+              AND p.bar_status = 'TARGET_MISSING'
+              AND p.price_quality = 'UNKNOWN'
+              AND {verified_where_sql}
+            ORDER BY p.source_symbol, p.session_date
+            """,
+            ("RAW_UNADJUSTED", "3", norm_syms, days),
+        )
+        for row in cursor.fetchall():
+            (
+                sym_v,
+                sdate_v,
+                raw_fields,
+                row_fields,
+                req_fields,
+                raw_s,
+                raw_c,
+                req_s,
+                req_c,
+                obs_s,
+                obs_c,
+            ) = row
+            if not sym_v or type(sdate_v) is not date:
+                continue
+            fields_src = raw_fields or row_fields or req_fields
+            if not fields_src:
+                continue
+            f_tup = tuple(
+                str(f) for f in fields_src if isinstance(f, str) and f.strip()
+            )
+            if not f_tup:
+                continue
+            started_dt = raw_s or req_s or obs_s
+            completed_dt = raw_c or req_c or obs_c
+            if (
+                not isinstance(started_dt, datetime)
+                or not isinstance(completed_dt, datetime)
+                or completed_dt < started_dt
+            ):
+                continue
+            out.setdefault(str(sym_v).upper(), {})[sdate_v] = (
+                f_tup,
+                started_dt,
+                completed_dt,
             )
     return out
 

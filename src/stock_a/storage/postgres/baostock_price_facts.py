@@ -1992,6 +1992,7 @@ def _persist_capture_requests(
     batch_started_at: datetime,
     batch_completed_at: datetime,
     allow_revision: bool = False,
+    verified_days_by_key: Mapping[tuple[str, str], set[date]] | None = None,
 ) -> tuple[
     dict[tuple[str, str], dict[str, Any]],
     dict[tuple[str, str], str | None],
@@ -2084,24 +2085,54 @@ def _persist_capture_requests(
             old_returned_fields = tuple(old[15] or ()) or None
             old_resolved = old_status in {"COMPLETED", "NO_DATA"}
             new_resolved = status in {"COMPLETED", "NO_DATA"}
-            if (
-                not allow_revision
-                and old_resolved
-                and new_resolved
-                and (
-                    old_status != status
-                    or old_response_count != response_row_count
+            request_changed = (
+                old_status != status
+                or old_response_count != response_row_count
+                or (
+                    old_returned_fields is not None
+                    and returned_fields is not None
+                    and old_returned_fields != tuple(returned_fields)
+                )
+            )
+            if not allow_revision and old_resolved and new_resolved and request_changed:
+                # S16-2：请求成功（COMPLETED/NO_DATA）不等于业务事实已完整核验；
+                # 仅当有效窗口内全部日期均已通过 completeness_ledger 唯一合法覆盖判据时，
+                # 才严格锁定旧请求内容。若窗口存在未核验缺口（如未知缺 Bar 或坏来源证据），
+                # 允许正常 FILL 恢复更新，同时严禁将已有合法日的 COMPLETED 退化为 NO_DATA 或减少行数。
+                if verified_days_by_key is None:
+                    window_verified_complete = True
+                    has_any_verified_day = True
+                else:
+                    v_days = verified_days_by_key.get(key, set())
+                    window_verified_complete = all(
+                        d in v_days for d in eligible_sessions
+                    )
+                    has_any_verified_day = any(d in v_days for d in eligible_sessions)
+                if window_verified_complete:
+                    raise BaoStockPriceFactsError(
+                        "CAPTURE_REQUEST_CONTENT_CONFLICT",
+                        f"同一捕获证券{source_code}/{adjustment_flag}响应行数或完成状态发生变化",
+                    )
+                if has_any_verified_day and (
+                    (old_status == "COMPLETED" and status == "NO_DATA")
+                    or (
+                        old_status == "COMPLETED"
+                        and status == "COMPLETED"
+                        and response_row_count < old_response_count
+                    )
                     or (
                         old_returned_fields is not None
                         and returned_fields is not None
-                        and old_returned_fields != tuple(returned_fields)
+                        and _compatible_coordinate_schemas(
+                            old_returned_fields, returned_fields
+                        )
+                        is None
                     )
-                )
-            ):
-                raise BaoStockPriceFactsError(
-                    "CAPTURE_REQUEST_CONTENT_CONFLICT",
-                    f"同一捕获证券{source_code}/{adjustment_flag}响应行数或完成状态发生变化",
-                )
+                ):
+                    raise BaoStockPriceFactsError(
+                        "CAPTURE_REQUEST_CONTENT_CONFLICT",
+                        f"同一捕获证券{source_code}/{adjustment_flag}响应行数或完成状态发生非法退化",
+                    )
             attempt_count = max(old_attempts, attempt_count)
             if old_resolved and not new_resolved:
                 status = old_status
@@ -2406,8 +2437,10 @@ def _merge_price_row(
     source_code: str,
     allow_revision: bool = False,
     existing_raw_verified_nobar: bool = False,
+    existing_raw_verified_valid: bool | None = None,
+    existing_qfq_verified_valid: bool | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """只补齐失败坐标；未授权修订时同一已成功捕获坐标内容变化即拒绝，普通 FILL 跨 capture 亦保护已存合法 RAW，授权修订时允许合法新响应替换且失败响应不覆盖旧好值。"""
+    """只补齐未核验或失败坐标；复用唯一合法覆盖判据，保护已核验合法 RAW/QFQ 及原捕获证据，允许未核验缺口正常恢复。"""
     if existing is None:
         return dict(incoming), True
     merged = dict(existing)
@@ -2424,7 +2457,12 @@ def _merge_price_row(
                 "PRICE_CAPTURE_SCHEMA_CONFLICT",
                 "同一捕获的RAW/QFQ实际响应字段schema发生变化",
             )
-        merged["returned_fields"] = list(compatible_fields)
+        if len(old_fields) == len(compatible_fields) and set(old_fields) == set(
+            compatible_fields
+        ):
+            merged["returned_fields"] = list(old_fields)
+        else:
+            merged["returned_fields"] = list(compatible_fields)
     elif old_fields is None and new_fields is not None:
         merged["returned_fields"] = list(new_fields)
     if merged.get("source_code") is None:
@@ -2448,35 +2486,56 @@ def _merge_price_row(
     incoming_capture_id = incoming.get("source_capture_id")
     raw_same_capture = existing.get("raw_source_capture_id") == incoming_capture_id
     qfq_same_capture = existing.get("qfq_source_capture_id") == incoming_capture_id
-    # S14-1 / S15-1：普通 FILL（allow_revision=False）下，若目标行已存在来自其他捕获的合法 RAW
-    # （含观测价、确证停牌 Present 行或已核验合法停牌 NoBar 行），严禁因同批他股缺口或连续区间回包顺带覆盖原始捕获证据；
-    # 未知缺 Bar（非确证停牌 TARGET_MISSING）不满足保护条件，正常放行补缺。
-    preserve_existing_raw = (
-        not allow_revision
-        and raw_incoming_complete
-        and not raw_same_capture
-        and _existing_raw_verified_valid(
+    eff_existing_raw_verified = (
+        bool(existing_raw_verified_valid)
+        if existing_raw_verified_valid is not None
+        else _existing_raw_verified_valid(
             existing,
             verified_suspended_nobar=existing_raw_verified_nobar,
         )
     )
+    eff_existing_qfq_verified = (
+        bool(existing_qfq_verified_valid)
+        if existing_qfq_verified_valid is not None
+        else (existing.get("qfq_source_capture_id") is not None)
+    )
+    # S14-1 / S15-1 / S16-2：统一基于 completeness_ledger 合法覆盖判据保护已核验合法行（含跨 capture 与同 capture），
+    # 严禁普通 FILL 覆盖合法原值与捕获证据；对未通过合法覆盖核验的缺口（未知缺 Bar、坏来源/坏捕获证据）放行正常恢复。
+    preserve_existing_raw = (
+        not allow_revision
+        and raw_incoming_complete
+        and not raw_same_capture
+        and existing.get("raw_source_capture_id") is not None
+        and eff_existing_raw_verified
+    )
     eff_raw_incoming_complete = raw_incoming_complete and not preserve_existing_raw
+    preserve_existing_qfq = (
+        not allow_revision
+        and qfq_incoming_complete
+        and not qfq_same_capture
+        and existing_qfq_verified_valid is True
+        and existing.get("qfq_source_capture_id") is not None
+        and not (eff_raw_incoming_complete and not eff_existing_raw_verified)
+    )
+    eff_qfq_incoming_complete = qfq_incoming_complete and not preserve_existing_qfq
     raw_was_complete = (
         not allow_revision
         and raw_same_capture
         and prior_statuses.get(raw_key) in {"COMPLETED", "NO_DATA"}
+        and eff_existing_raw_verified
     )
     qfq_was_complete = (
         not allow_revision
         and qfq_same_capture
         and prior_statuses.get(qfq_key) in {"COMPLETED", "NO_DATA"}
+        and eff_existing_qfq_verified
     )
     groups = (
         (_RAW_PRICE_COLUMNS, eff_raw_incoming_complete, raw_was_complete, True),
         (_RAW_ACTIVITY_COLUMNS, eff_raw_incoming_complete, raw_was_complete, True),
         (_RAW_RESPONSE_COLUMNS, eff_raw_incoming_complete, raw_was_complete, False),
-        (_QFQ_PRICE_COLUMNS, qfq_incoming_complete, qfq_was_complete, True),
-        (_QFQ_RESPONSE_COLUMNS, qfq_incoming_complete, qfq_was_complete, False),
+        (_QFQ_PRICE_COLUMNS, eff_qfq_incoming_complete, qfq_was_complete, True),
+        (_QFQ_RESPONSE_COLUMNS, eff_qfq_incoming_complete, qfq_was_complete, False),
     )
     for columns, incoming_complete, prior_complete, strict_existing in groups:
         if not incoming_complete:
@@ -2517,15 +2576,17 @@ def _merge_price_row(
         if not raw_was_complete:
             merged["bar_status"] = incoming.get("bar_status")
             merged["bar_reason"] = incoming.get("bar_reason")
-    if eff_raw_incoming_complete:
+    raw_written = eff_raw_incoming_complete and not raw_was_complete
+    qfq_written = eff_qfq_incoming_complete and not qfq_was_complete
+    if raw_written:
         merged["raw_source_capture_id"] = incoming_capture_id
         merged["raw_observed_started_at"] = incoming.get("raw_observed_started_at")
         merged["raw_observed_completed_at"] = incoming.get("raw_observed_completed_at")
-    if qfq_incoming_complete:
+    if qfq_written:
         merged["qfq_source_capture_id"] = incoming_capture_id
         merged["qfq_observed_started_at"] = incoming.get("qfq_observed_started_at")
         merged["qfq_observed_completed_at"] = incoming.get("qfq_observed_completed_at")
-    if eff_raw_incoming_complete or qfq_incoming_complete:
+    if raw_written or qfq_written:
         merged["observed_started_at"] = incoming.get("observed_started_at")
         merged["observed_completed_at"] = incoming.get("observed_completed_at")
         merged["source_capture_id"] = incoming["source_capture_id"]
@@ -2631,6 +2692,46 @@ def persist_baostock_price_batch(
             raw_requests=raw_attempts,
             qfq_requests=qfq_attempts,
         )
+        # S16-2：在更新 source_capture_requests 之前，严格复用 completeness_ledger 唯一合法覆盖判据
+        # 核验写入前各证券×日期的 RAW/QFQ 合法覆盖状态，统一支撑请求 UPSERT 与价格 merge 保护，
+        # 不再手写第二套残缺 JOIN 谓词，也不以请求成功冒充业务事实合法。
+        verified_raw_days_by_sym: dict[str, set[date]] = {}
+        verified_qfq_days_by_sym: dict[str, set[date]] = {}
+        verified_days_by_req_key: dict[tuple[str, str], set[date]] | None = None
+        if not allow_revision and eligible_codes:
+            all_eligible_syms = sorted(
+                {sym_v for sym_v, _days in eligible_codes.values()}
+            )
+            all_eligible_sessions = sorted(
+                {d_v for _sym_v, days in eligible_codes.values() for d_v in days}
+            )
+            if all_eligible_syms and all_eligible_sessions:
+                verified_raw_days_by_sym = (
+                    completeness_ledger.read_verified_price_symbol_days_in_cursor(
+                        cursor,
+                        coordinate=RAW_COORDINATE,
+                        sessions=all_eligible_sessions,
+                        symbols=all_eligible_syms,
+                    )
+                )
+                verified_qfq_days_by_sym = (
+                    completeness_ledger.read_verified_price_symbol_days_in_cursor(
+                        cursor,
+                        coordinate=QFQ_COORDINATE,
+                        sessions=all_eligible_sessions,
+                        symbols=all_eligible_syms,
+                    )
+                )
+            verified_days_by_req_key = {}
+            for scode_v, (sym_v, _days) in eligible_codes.items():
+                sym_u = sym_v.upper()
+                verified_days_by_req_key[(scode_v, "3")] = verified_raw_days_by_sym.get(
+                    sym_u, set()
+                )
+                verified_days_by_req_key[(scode_v, "2")] = verified_qfq_days_by_sym.get(
+                    sym_u, set()
+                )
+
         written_requests, previous_request_statuses, request_count = (
             _persist_capture_requests(
                 cursor,
@@ -2642,6 +2743,7 @@ def persist_baostock_price_batch(
                 batch_started_at=started,
                 batch_completed_at=completed,
                 allow_revision=allow_revision,
+                verified_days_by_key=verified_days_by_req_key,
             )
         )
 
@@ -2661,70 +2763,6 @@ def persist_baostock_price_batch(
                 existing_rows[
                     (str(existing["source_symbol"]), existing["session_date"])
                 ] = existing
-
-        # S15-1：仅在普通 FILL 且本批已有行中存在 TARGET_MISSING 占位时，
-        # 按 completeness_ledger 同口径核验哪些属于已核验合法确证停牌 NoBar 行（防跨 capture 无意义覆写），
-        # 未知缺 Bar 不在其中，正常允许补缺覆盖。
-        verified_nobar_raw_keys: set[tuple[str, date]] = set()
-        if not allow_revision and existing_rows:
-            nobar_cand_syms: list[str] = []
-            nobar_cand_days: list[date] = []
-            for (cand_sym, cand_day), ex_row in existing_rows.items():
-                if (
-                    ex_row.get("raw_source_capture_id") is not None
-                    and ex_row.get("bar_status") == "TARGET_MISSING"
-                    and ex_row.get("price_quality") == "UNKNOWN"
-                ):
-                    nobar_cand_syms.append(cand_sym)
-                    nobar_cand_days.append(cand_day)
-            if nobar_cand_syms:
-                cursor.execute(
-                    """
-                    WITH cands AS (
-                        SELECT unnest(%s::text[]) AS source_symbol,
-                               unnest(%s::date[]) AS session_date
-                    )
-                    SELECT p.source_symbol, p.session_date
-                    FROM cands x
-                    JOIN stock.source_raw_daily p
-                      ON p.source_symbol = x.source_symbol
-                     AND p.session_date = x.session_date
-                    JOIN stock.source_captures c
-                      ON c.capture_id = p.raw_source_capture_id
-                     AND c.provider = 'BAOSTOCK'
-                     AND c.validated_at IS NOT NULL
-                     AND p.session_date BETWEEN c.range_start_session AND c.range_end_session
-                    JOIN stock.source_capture_requests r
-                      ON r.capture_id = c.capture_id
-                     AND r.source_code = p.source_code
-                     AND lower(p.source_code) = lower(p.source_symbol)
-                     AND r.adjustment_flag = '3'
-                     AND r.attempt_count > 0
-                     AND (
-                         (r.request_status = 'NO_DATA' AND r.response_row_count = 0)
-                         OR (
-                             r.request_status = 'COMPLETED'
-                             AND r.response_row_count > 0
-                             AND r.completed_through_session >= r.eligible_end_session
-                         )
-                     )
-                    JOIN stock.source_baostock_session_directory d
-                      ON d.session_date = p.session_date
-                     AND d.source_symbol = p.source_symbol
-                     AND d.trade_status = 'SUSPENDED'
-                    JOIN stock.source_session_completeness u
-                      ON u.source_domain = 'BAOSTOCK_UNIVERSE'
-                     AND u.session_date = p.session_date
-                     AND u.completeness_status = 'COMPLETE'
-                     AND u.scope_capture_id = d.source_capture_id
-                    WHERE p.bar_status = 'TARGET_MISSING'
-                      AND p.price_quality = 'UNKNOWN'
-                    """,
-                    (nobar_cand_syms, nobar_cand_days),
-                )
-                for nb_sym, nb_day in cursor.fetchall():
-                    if nb_sym and type(nb_day) is date:
-                        verified_nobar_raw_keys.add((str(nb_sym).upper(), nb_day))
 
         desired_rows: dict[tuple[str, date], dict[str, Any]] = {}
         raw_rows_inserted = 0
@@ -2831,8 +2869,17 @@ def persist_baostock_price_batch(
                 prior_statuses=previous_request_statuses,
                 source_code=source_code,
                 allow_revision=allow_revision,
-                existing_raw_verified_nobar=(
-                    (source_symbol.upper(), session) in verified_nobar_raw_keys
+                existing_raw_verified_valid=(
+                    session
+                    in verified_raw_days_by_sym.get(source_symbol.upper(), set())
+                    if not allow_revision
+                    else None
+                ),
+                existing_qfq_verified_valid=(
+                    session
+                    in verified_qfq_days_by_sym.get(source_symbol.upper(), set())
+                    if not allow_revision
+                    else None
                 ),
             )
             desired_rows[key] = merged

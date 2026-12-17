@@ -2055,6 +2055,7 @@ def _execute_baostock_source_stage(
             build_local_qfq_records_for_symbols,
             detect_raw_preclose_gap_edges_by_symbol,
             load_stored_raw_observations_for_local_qfq,
+            load_verified_suspended_nobar_raw_evidence_for_local_qfq,
             resolve_factor_series_for_symbols,
         )
         from stock_a.application.trading_day_resolver import (
@@ -2067,6 +2068,30 @@ def _execute_baostock_source_stage(
             sessions=sessions,
             default_unit_contract_version=documented_units.version,
         )
+        nobar_cand_syms_rem = [
+            s
+            for s in pending_qfq_remaining
+            if any(
+                d not in (raw_obs_from_pg.get(s) or {})
+                for d in eligible_sessions_by_symbol.get(s, ())
+            )
+        ]
+        verified_nobar_from_pg: dict[
+            str, dict[date, tuple[tuple[str, ...], datetime, datetime]]
+        ] = {}
+        if (
+            nobar_cand_syms_rem
+            and isinstance(config, Mapping)
+            and isinstance(config.get("postgresql"), Mapping)
+            and isinstance(config.get("application_identity"), Mapping)
+        ):
+            verified_nobar_from_pg = (
+                load_verified_suspended_nobar_raw_evidence_for_local_qfq(
+                    config,
+                    symbols=nobar_cand_syms_rem,
+                    sessions=sessions,
+                )
+            )
         raw_gap_edges_rem = detect_raw_preclose_gap_edges_by_symbol(
             raw_obs_from_pg,
             config=config,
@@ -2119,6 +2144,7 @@ def _execute_baostock_source_stage(
             factor_series_by_symbol=qfq_factor_res.get("series_by_symbol") or {},
             factor_failed_symbols=qfq_factor_res.get("failed_symbols") or {},
             request_attempt_offsets=qfq_offsets_rem,
+            verified_suspended_nobar_by_symbol=verified_nobar_from_pg,
         )
         rem_chunk_size = 500
         rem_budget_counted = False
