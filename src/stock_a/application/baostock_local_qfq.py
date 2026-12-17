@@ -1227,10 +1227,14 @@ def resolve_valid_init_left_boundary_pairs_in_cursor(
     """S18 P1-1：核验窗口内首次复牌无前根候选是否属于合法历史左边界。
 
     当且仅当权威官方交易日历完整覆盖 [min_stored_day, day] 且在闭开区间
-    [min_stored_day, day) 内的每一个官方交易日，该股均具备权威非交易证据
-    （双坐标确证停牌行、COMPLETE BAOSTOCK_UNIVERSE 确证停牌且无活跃冲突、
-    或严格早于合法 ipo_date），才认定 (day, sym) 为合法历史左边界并豁免 missing_prev。
-    任一中间官方交易日缺乏权威非交易证据时，绝不豁免（保持真实内部缺口阻断）。
+    [min_stored_day, day) 内的每一个官方交易日，该股均具备权威解释：
+    1. 双坐标确证停牌行；
+    2. COMPLETE BAOSTOCK_UNIVERSE 确证停牌且无活跃冲突；
+    3. 严格早于合法 ipo_date；
+    4. 与 completeness_ledger / baostock_price_facts 同口径的已证 IPO 当日
+       RAW TARGET_PRESENT 且 QFQ TARGET_MISSING(QFQ_BAR_NOT_RETURNED, qfq_price_quality=UNKNOWN) 合法例外；
+    才认定 (day, sym) 为合法历史左边界并豁免 missing_prev。
+    任一中间官方交易日缺乏权威解释时，绝不豁免（保持真实内部缺口阻断）。
     """
     from bisect import bisect_left
 
@@ -1278,6 +1282,7 @@ def resolve_valid_init_left_boundary_pairs_in_cursor(
 
     dual_suspended_pairs: set[tuple[str, date]] = set()
     active_conflict_pairs: set[tuple[str, date]] = set()
+    ipo_qfq_not_returned_pairs: set[tuple[str, date]] = set()
     cursor.execute(
         """SELECT source_symbol,
                   session_date,
@@ -1288,7 +1293,11 @@ def resolve_valid_init_left_boundary_pairs_in_cursor(
                    AND qfq_tradestatus_quality = 'OBSERVED'
                    AND qfq_tradestatus_value::text = '0') AS is_dual_suspended,
                   (raw_tradestatus_value::text = '1'
-                   OR qfq_tradestatus_value::text = '1') AS has_active_tradestatus
+                   OR qfq_tradestatus_value::text = '1') AS has_active_tradestatus,
+                  (bar_status = 'TARGET_PRESENT'
+                   AND qfq_bar_status = 'TARGET_MISSING'
+                   AND qfq_bar_reason = 'QFQ_BAR_NOT_RETURNED'
+                   AND qfq_price_quality = 'UNKNOWN') AS is_ipo_qfq_not_returned_candidate
            FROM stock.source_raw_daily
            WHERE source_symbol = ANY(%s::text[])
              AND session_date = ANY(%s::date[])""",
@@ -1302,6 +1311,8 @@ def resolve_valid_init_left_boundary_pairs_in_cursor(
             dual_suspended_pairs.add(pair)
         if bool(row[3]):
             active_conflict_pairs.add(pair)
+        if len(row) > 4 and bool(row[4]):
+            ipo_qfq_not_returned_pairs.add(pair)
 
     dir_suspended_pairs: set[tuple[str, date]] = set()
     cursor.execute(
@@ -1344,6 +1355,11 @@ def resolve_valid_init_left_boundary_pairs_in_cursor(
                 and (sym, m_d) not in active_conflict_pairs
             )
             or (ipo_d is not None and m_d < ipo_d)
+            or (
+                ipo_d is not None
+                and m_d == ipo_d
+                and (sym, m_d) in ipo_qfq_not_returned_pairs
+            )
             for m_d in req_days
         ):
             valid_pairs.add((day, sym))
