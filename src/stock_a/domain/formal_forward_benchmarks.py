@@ -8,6 +8,27 @@ from fractions import Fraction
 from typing import Any, Mapping, Sequence
 
 
+def _pairwise_fraction_sum(values: Sequence[Fraction]) -> Fraction:
+    """分治二叉树归约求和，严格保持有理数精确等价并避免串行累加导致的大整数分母膨胀。"""
+    n = len(values)
+    if n == 0:
+        return Fraction(0)
+    if n == 1:
+        return values[0]
+    cur = list(values)
+    while len(cur) > 1:
+        nxt: list[Fraction] = []
+        i = 0
+        m = len(cur)
+        while i + 1 < m:
+            nxt.append(cur[i] + cur[i + 1])
+            i += 2
+        if i < m:
+            nxt.append(cur[i])
+        cur = nxt
+    return cur[0]
+
+
 def compute_fixed_basket_path(
     *,
     member_weights: Mapping[str, Fraction],
@@ -70,7 +91,7 @@ def compute_fixed_basket_path(
     end_session = path_sessions[-1]
 
     for day in path_sessions:
-        day_sum = Fraction(0)
+        day_terms: list[Fraction] = []
         day_evaluable = 0
         for sym, w in member_weights.items():
             c0, coord0 = t0_data[sym]
@@ -86,10 +107,14 @@ def compute_fixed_basket_path(
                     reasons.append(f"ENDPOINT_MEMBER_MISSING_OR_MISMATCH:{sym}")
                 continue
             day_evaluable += 1
-            day_sum += w * (item[0] / c0 - 1)
+            day_terms.append(w * (item[0] / c0 - 1))
         if day == end_session:
             endpoint_evaluable = day_evaluable
-        daily_returns.append(day_sum if day_evaluable == len(member_weights) else None)
+        daily_returns.append(
+            _pairwise_fraction_sum(day_terms)
+            if day_evaluable == len(member_weights)
+            else None
+        )
 
     endpoint_r = daily_returns[-1]
     if endpoint_r is None:

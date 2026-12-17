@@ -796,6 +796,7 @@ def research_stock_pg_history_preview(
     cross_section_meta: Mapping[str, Any] | None = None,
     include_raw_breakout: bool = False,
     allow_missing_target_row: bool = False,
+    _include_seed_cross_inputs: bool = False,
     **legacy_source_identity: Any,
 ) -> dict[str, Any]:
     """把同一paired BaoStock捕获的QFQ窗口接到Core、Profile与D1预览。"""
@@ -1311,4 +1312,18 @@ def research_stock_pg_history_preview(
             },
             "predicates": evaluation,
         }
+    if _include_seed_cross_inputs:
+        from stock_a.research.core import calculate_core_ma20
+
+        prev_ma20 = None
+        prior_close = None
+        if len(expected_sessions) > 1:
+            prior_cal = MarketSessionCalendar(
+                calendar_payload["calendar_id"],
+                calendar_revision,
+                expected_sessions[:-1],
+            )
+            prev_ma20 = calculate_core_ma20(history[:-1], official_calendar=prior_cal)
+            prior_close = history[-2].close
+        result["_seed_cross_inputs"] = (prev_ma20, prior_close, history[-1].close)
     return result

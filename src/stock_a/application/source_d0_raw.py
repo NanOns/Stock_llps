@@ -1642,6 +1642,68 @@ def _adjacent_d0_calendar_windows(
     return after_calendar, before_window, after_window
 
 
+def _d0_raw_batch_worker(
+    args: tuple[
+        str,
+        date,
+        tuple[date, ...],
+        int,
+        str,
+        str | None,
+        str | None,
+        str | None,
+        list[
+            tuple[str, Mapping[date, Any], Mapping[str, Any], Mapping[str, Any] | None]
+        ],
+    ],
+) -> list[dict[str, Any]]:
+    """纯计算多进程批 worker：对单批股票执行现役 D0 原始场景精确计算，不触碰 PG。"""
+    (
+        scenario,
+        target_session,
+        sessions,
+        source_capture_id,
+        price_coordinate,
+        symbol,
+        history_symbol,
+        rps_input_error,
+        batch_items,
+    ) = args
+    out: list[dict[str, Any]] = []
+    for source_symbol, history_rows_by_session, target_row, sym_rps in batch_items:
+        arguments = dict(
+            target_session=target_session,
+            official_sessions=sessions,
+            history_rows_by_session=history_rows_by_session,
+            source_symbol=source_symbol,
+            source_capture_id=source_capture_id,
+            price_coordinate=price_coordinate,
+        )
+        if scenario == "LAUNCH_CONFIRM":
+            item = calculate_d0_launch_confirm_raw(
+                **arguments,
+                include_history_window=source_symbol in (symbol, history_symbol),
+            )
+        else:
+            rps_map = sym_rps or {}
+            item = calculate_d0_recovery_turn_raw(
+                **arguments,
+                rps5_delta3=rps_map.get("rps5_delta3_pp"),
+                rps20=rps_map.get("rps20"),
+                include_prior_ols=source_symbol == symbol,
+            )
+            item["rps_input_error"] = rps_input_error
+        item.update(
+            {
+                "market": target_row.get("market"),
+                "board": target_row.get("board"),
+                "target": _target_row_payload(target_row),
+            }
+        )
+        out.append(item)
+    return out
+
+
 def query_source_d0_raw_launch(
     config: Mapping[str, Any],
     *,
@@ -1665,6 +1727,8 @@ def query_source_d0_raw_launch(
     _rps_result_error: str | None = None,
     _prefetched_before_result: Mapping[str, Any] | None = None,
     _include_after_launch_result: bool = False,
+    shared_compute_pool: Any = None,
+    worker_count: int = 1,
 ) -> dict[str, Any]:
     """读取启动或恢复原始状态，或联结启动相邻官方会话的三态变化。"""
     if _history_symbol is not None and (
@@ -1699,6 +1763,8 @@ def query_source_d0_raw_launch(
             single_symbol_only=_single_symbol_only,
             _prefetched_before_result=_prefetched_before_result,
             _include_after_launch_result=_include_after_launch_result,
+            shared_compute_pool=shared_compute_pool,
+            worker_count=worker_count,
         )
     if action != "current":
         raise SourceD0RawError(
@@ -1859,42 +1925,126 @@ def query_source_d0_raw_launch(
         if _single_symbol_only
         else pg_result["source_symbols"]
     )
-    for source_symbol in evaluated_source_symbols:
-        arguments = dict(
-            target_session=target_session,
-            official_sessions=sessions,
-            history_rows_by_session=pg_result["history_rows_by_symbol"][source_symbol],
-            source_symbol=source_symbol,
-            source_capture_id=source_capture_id,
-            price_coordinate=price_coordinate,
+    use_d0_pool = (
+        len(evaluated_source_symbols) > 200
+        and not _single_symbol_only
+        and (shared_compute_pool is not None or worker_count > 1)
+    )
+    if use_d0_pool:
+        from concurrent.futures import ProcessPoolExecutor as _D0ProcPool
+        import multiprocessing as _mp
+        from stock_a.application.pg_price_profiles import (
+            DEFAULT_COMPUTE_WORKER_TIMEOUT_SECONDS as _D0_WORKER_TIMEOUT,
+            await_compute_future as _await_d0_future,
+            shutdown_process_pool_safely as _shutdown_d0_pool,
         )
-        if scenario == "LAUNCH_CONFIRM":
-            item = calculate_d0_launch_confirm_raw(
-                **arguments,
-                include_history_window=source_symbol in (symbol, _history_symbol),
-            )
-        else:
-            item = calculate_d0_recovery_turn_raw(
-                **arguments,
-                rps5_delta3=rps_facts.get(source_symbol, {}).get("rps5_delta3_pp"),
-                rps20=rps_facts.get(source_symbol, {}).get("rps20"),
-                include_prior_ols=source_symbol == symbol,
-            )
-            item["rps_input_error"] = rps_input_error
-        target_row = pg_result["target_rows"][source_symbol]
-        item.update(
-            {
-                "market": target_row.get("market"),
-                "board": target_row.get("board"),
-                "target": _target_row_payload(target_row),
-            }
+
+        eff_workers = max(2, int(worker_count)) if worker_count > 1 else 4
+        chunk_size = max(
+            200, (len(evaluated_source_symbols) + eff_workers - 1) // eff_workers
         )
-        state_counts[item["scenario_raw"]] += 1
-        if item["scenario_raw"] == "UNKNOWN":
-            unknown_reasons[item["main_reason"]] += 1
-        elif item["scenario_raw"] == "FALSE":
-            false_reasons[item["main_reason"]] += 1
-        results.append(item)
+        batch_payloads = []
+        for idx in range(0, len(evaluated_source_symbols), chunk_size):
+            syms_chunk = evaluated_source_symbols[idx : idx + chunk_size]
+            batch_items = [
+                (
+                    s,
+                    pg_result["history_rows_by_symbol"][s],
+                    pg_result["target_rows"][s],
+                    rps_facts.get(s) if scenario == "RECOVERY_TURN" else None,
+                )
+                for s in syms_chunk
+            ]
+            batch_payloads.append(
+                (
+                    scenario,
+                    target_session,
+                    tuple(sessions),
+                    source_capture_id,
+                    price_coordinate,
+                    symbol,
+                    _history_symbol,
+                    rps_input_error,
+                    batch_items,
+                )
+            )
+        owns_pool = shared_compute_pool is None
+        pool = (
+            shared_compute_pool
+            if not owns_pool
+            else _D0ProcPool(
+                max_workers=eff_workers,
+                mp_context=_mp.get_context("spawn"),
+            )
+        )
+        pool_faulted = False
+        try:
+            futs = [pool.submit(_d0_raw_batch_worker, bp) for bp in batch_payloads]
+            for fut in futs:
+                part = _await_d0_future(
+                    fut,
+                    timeout_seconds=_D0_WORKER_TIMEOUT,
+                    timeout_error_factory=lambda err: SourceD0RawError(
+                        "D0_COMPUTE_WORKER_TIMEOUT",
+                        f"D0工作进程在{_D0_WORKER_TIMEOUT:.1f}s内无响应。",
+                    ),
+                    broken_error_factory=lambda err: SourceD0RawError(
+                        "D0_COMPUTE_WORKER_BROKEN",
+                        f"D0工作进程异常退出：{err}",
+                    ),
+                )
+                for item in part:
+                    state_counts[item["scenario_raw"]] += 1
+                    if item["scenario_raw"] == "UNKNOWN":
+                        unknown_reasons[item["main_reason"]] += 1
+                    elif item["scenario_raw"] == "FALSE":
+                        false_reasons[item["main_reason"]] += 1
+                    results.append(item)
+        except Exception:
+            pool_faulted = True
+            raise
+        finally:
+            if owns_pool:
+                _shutdown_d0_pool(pool, force_terminate=pool_faulted)
+    else:
+        for source_symbol in evaluated_source_symbols:
+            arguments = dict(
+                target_session=target_session,
+                official_sessions=sessions,
+                history_rows_by_session=pg_result["history_rows_by_symbol"][
+                    source_symbol
+                ],
+                source_symbol=source_symbol,
+                source_capture_id=source_capture_id,
+                price_coordinate=price_coordinate,
+            )
+            if scenario == "LAUNCH_CONFIRM":
+                item = calculate_d0_launch_confirm_raw(
+                    **arguments,
+                    include_history_window=source_symbol in (symbol, _history_symbol),
+                )
+            else:
+                item = calculate_d0_recovery_turn_raw(
+                    **arguments,
+                    rps5_delta3=rps_facts.get(source_symbol, {}).get("rps5_delta3_pp"),
+                    rps20=rps_facts.get(source_symbol, {}).get("rps20"),
+                    include_prior_ols=source_symbol == symbol,
+                )
+                item["rps_input_error"] = rps_input_error
+            target_row = pg_result["target_rows"][source_symbol]
+            item.update(
+                {
+                    "market": target_row.get("market"),
+                    "board": target_row.get("board"),
+                    "target": _target_row_payload(target_row),
+                }
+            )
+            state_counts[item["scenario_raw"]] += 1
+            if item["scenario_raw"] == "UNKNOWN":
+                unknown_reasons[item["main_reason"]] += 1
+            elif item["scenario_raw"] == "FALSE":
+                false_reasons[item["main_reason"]] += 1
+            results.append(item)
     calculate_seconds = time.perf_counter() - calculate_started
     calculate_cpu_seconds = time.process_time() - calculate_cpu_started
 
@@ -2188,6 +2338,8 @@ def _query_source_d0_raw_launch_changes(
     single_symbol_only: bool,
     _prefetched_before_result: Mapping[str, Any] | None = None,
     _include_after_launch_result: bool = False,
+    shared_compute_pool: Any = None,
+    worker_count: int = 1,
 ) -> dict[str, Any]:
     if scenario != "LAUNCH_CONFIRM":
         raise SourceD0RawError(
@@ -2296,6 +2448,8 @@ def _query_source_d0_raw_launch_changes(
                 symbol=symbol if single_symbol_only else None,
                 _history_symbol=symbol,
                 _single_symbol_only=single_symbol_only,
+                shared_compute_pool=shared_compute_pool,
+                worker_count=worker_count,
             )
         )
         after_result = query_source_d0_raw_launch(
@@ -2311,6 +2465,8 @@ def _query_source_d0_raw_launch_changes(
             symbol=symbol if single_symbol_only else None,
             _history_symbol=symbol,
             _single_symbol_only=single_symbol_only,
+            shared_compute_pool=shared_compute_pool,
+            worker_count=worker_count,
         )
     except SourceD0RawError:
         raise

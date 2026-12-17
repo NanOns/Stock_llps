@@ -9,6 +9,7 @@ from uuid import UUID
 
 from stock_a.domain.formal_forward_benchmarks import (
     M5Candidate,
+    _pairwise_fraction_sum,
     compute_fixed_basket_path,
     evaluate_delisting_terminal_return,
     evaluate_market_benchmark_eligibility,
@@ -327,13 +328,62 @@ def _t0_price_info(
     }
 
 
+def _batch_insert_values(
+    cursor: Any,
+    *,
+    insert_head: str,
+    conflict_tail: str,
+    col_count: int,
+    rows: Sequence[Sequence[Any]],
+) -> None:
+    """按 PG 参数上限分批拼多值 INSERT VALUES，保持原事务与冲突策略完全一致。"""
+    if not rows:
+        return
+    placeholders = "(" + ",".join(["%s"] * col_count) + ")"
+    batch_size = min(500, max(1, 60000 // col_count))
+    for offset in range(0, len(rows), batch_size):
+        batch = rows[offset : offset + batch_size]
+        values_sql = ",".join(placeholders for _ in batch)
+        cursor.execute(
+            f"{insert_head} VALUES {values_sql} {conflict_tail}",
+            tuple(v for row in batch for v in row),
+        )
+
+
+def _build_symbol_session_row_index(
+    *,
+    qfq_rows_by_symbol_session: Mapping[tuple[str, date], Sequence[Mapping[str, Any]]],
+    capture_by_id: Mapping[int, Mapping[str, Any]],
+) -> dict[str, dict[date, Mapping[str, Any]]]:
+    """一次性 O(N) 按 symbol 预建研究截止内有效捕获的 QFQ 行映射，消除重复全表扫描。"""
+    index: dict[str, dict[date, Mapping[str, Any]]] = {}
+    for (sym, sess), rows in qfq_rows_by_symbol_session.items():
+        valid_rows = [
+            row
+            for row in rows
+            if type(row.get("qfq_source_capture_id")) is int
+            and _capture_covers(
+                capture_by_id.get(int(row["qfq_source_capture_id"])),
+                start_session=sess,
+                end_session=sess,
+            )
+        ]
+        if len(valid_rows) == 1:
+            index.setdefault(sym, {})[sess] = valid_rows[0]
+    return index
+
+
 def _symbol_session_row_map(
     *,
     source_symbol: str,
     qfq_rows_by_symbol_session: Mapping[tuple[str, date], Sequence[Mapping[str, Any]]],
     capture_by_id: Mapping[int, Mapping[str, Any]],
-) -> dict[date, Mapping[str, Any]]:
+    preindexed_symbol_rows: Mapping[str, Mapping[date, Mapping[str, Any]]]
+    | None = None,
+) -> Mapping[date, Mapping[str, Any]]:
     """按唯一(symbol, session)提取研究截止内有效捕获的QFQ行映射，供跨捕获经济坐标连续核验。"""
+    if preindexed_symbol_rows is not None:
+        return preindexed_symbol_rows.get(source_symbol, {})
     by_session: dict[date, Mapping[str, Any]] = {}
     for (sym, sess), rows in qfq_rows_by_symbol_session.items():
         if sym != source_symbol:
@@ -384,6 +434,8 @@ def _verified_qfq_close_with_basis(
     qfq_rows_by_symbol_session: Mapping[tuple[str, date], Sequence[Mapping[str, Any]]],
     capture_by_id: Mapping[int, Mapping[str, Any]],
     trade_status_by_symbol_session: Mapping[tuple[str, date], set[str]],
+    preindexed_symbol_rows: Mapping[str, Mapping[date, Mapping[str, Any]]]
+    | None = None,
 ) -> tuple[Fraction | None, Fraction | None, str | None]:
     """核验 T0 至 endpoint 同经济坐标 QFQ 收盘价，返回 (effective_p0, endpoint_close, reason)。
 
@@ -471,6 +523,7 @@ def _verified_qfq_close_with_basis(
         source_symbol=source_symbol,
         qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
         capture_by_id=capture_by_id,
+        preindexed_symbol_rows=preindexed_symbol_rows,
     )
     t0_row = by_session.get(t0_session)
     ep_row = by_session.get(session)
@@ -612,6 +665,8 @@ def _verified_full_qfq_path(
     all_sessions: Sequence[date] | None = None,
     return_effective_p0: bool = False,
     out_failure_reason: list[str] | None = None,
+    preindexed_symbol_rows: Mapping[str, Mapping[date, Mapping[str, Any]]]
+    | None = None,
 ) -> dict[date, Fraction] | tuple[Fraction, dict[date, Fraction]] | None:
     """用单次覆盖响应或跨捕获连续经济坐标证明形成严格 T0..endpoint 路径。"""
     if frozen_p0 is None:
@@ -688,6 +743,7 @@ def _verified_full_qfq_path(
         source_symbol=source_symbol,
         qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
         capture_by_id=capture_by_id,
+        preindexed_symbol_rows=preindexed_symbol_rows,
     )
     t0_row = by_session.get(t0_session)
     if t0_row is None:
@@ -779,6 +835,8 @@ def _resolve_member_endpoint(
     delisting_facts_by_entity: Mapping[str, Mapping[str, Any]] | None = None,
     endpoint_entity_by_symbol_session: Mapping[tuple[str, date], set[str]]
     | None = None,
+    preindexed_symbol_rows: Mapping[str, Mapping[date, Mapping[str, Any]]]
+    | None = None,
 ) -> dict[str, Any]:
     symbol = str(member["source_symbol"])
     p0 = member.get("p0")
@@ -820,6 +878,7 @@ def _resolve_member_endpoint(
         qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
         capture_by_id=capture_by_id,
         trade_status_by_symbol_session=trade_status_by_symbol_session,
+        preindexed_symbol_rows=preindexed_symbol_rows,
     )
     if actual_endpoint is not None and effective_p0 is not None:
         return {
@@ -900,6 +959,7 @@ def _resolve_member_endpoint(
             qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
             capture_by_id=capture_by_id,
             trade_status_by_symbol_session=trade_status_by_symbol_session,
+            preindexed_symbol_rows=preindexed_symbol_rows,
         )
         if value is not None and est_p0 is not None:
             last_actual = (session, est_p0, value, proof)
@@ -1015,6 +1075,11 @@ def _basket_endpoint(
     coverage_ratio: Fraction | None = None,
     endpoint_entity_by_symbol_session: Mapping[tuple[str, date], set[str]]
     | None = None,
+    compute_path_metrics: bool = True,
+    preindexed_symbol_rows: Mapping[str, Mapping[date, Mapping[str, Any]]]
+    | None = None,
+    member_endpoint_cache: dict[tuple[Any, ...], dict[str, Any]] | None = None,
+    full_path_cache: dict[tuple[Any, ...], tuple[Any, tuple[str, ...]]] | None = None,
 ) -> dict[str, Any]:
     if not members or freeze_reason_codes:
         return {
@@ -1067,39 +1132,85 @@ def _basket_endpoint(
             "reason_codes": ["FIXED_T0_WEIGHTS_DO_NOT_SUM_TO_ONE"],
         }
 
-    member_results: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
-    endpoint_sum = Fraction(0)
-    estimated_count = 0
-    quote_ages: list[int] = []
-    for member in members:
-        result = _resolve_member_endpoint(
-            member=member,
-            t0_session=t0_session,
-            endpoint_session=endpoint_session,
-            path_sessions=path_sessions,
-            all_sessions=all_sessions,
+    eff_preindexed = preindexed_symbol_rows
+    if eff_preindexed is None and len(members) >= 2:
+        eff_preindexed = _build_symbol_session_row_index(
             qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
             capture_by_id=capture_by_id,
-            trade_status_by_symbol_session=trade_status_by_symbol_session,
-            terminal_value_fact=_terminal_fact_for_endpoint(
-                entity_id=str(member["entity_id"]),
-                endpoint_session=endpoint_session,
-                supplied_facts=terminal_value_facts,
-                delisting_facts_by_entity=delisting_facts_by_entity or {},
-            ),
-            endpoint_entity_by_symbol_session=endpoint_entity_by_symbol_session,
         )
+
+    member_results: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    endpoint_terms: list[Fraction] = []
+    estimated_count = 0
+    quote_ages: list[int] = []
+    path_sessions_tuple = tuple(path_sessions)
+    for member in members:
+        m_entity_id = str(member["entity_id"])
+        m_symbol = str(member["source_symbol"])
+        m_p0 = member.get("p0")
+        m_p0_q = member.get("p0_quality")
+        m_coord_id = member.get("coordinate_id")
+        m_cap = member.get("price_source_capture_id")
+        m_term_fact = _terminal_fact_for_endpoint(
+            entity_id=m_entity_id,
+            endpoint_session=endpoint_session,
+            supplied_facts=terminal_value_facts,
+            delisting_facts_by_entity=delisting_facts_by_entity or {},
+        )
+        m_reasons_key = (
+            tuple(member.get("reason_codes") or ()) if m_p0_q != "OBSERVED" else ()
+        )
+        m_cache_key = (
+            (
+                m_symbol,
+                m_entity_id,
+                t0_session,
+                endpoint_session,
+                m_p0,
+                m_p0_q,
+                m_coord_id,
+                m_cap,
+                m_reasons_key,
+                (
+                    (
+                        m_term_fact.get("quality"),
+                        m_term_fact.get("terminal_value"),
+                        m_term_fact.get("reason"),
+                    )
+                    if isinstance(m_term_fact, Mapping)
+                    else None
+                ),
+            )
+            if member_endpoint_cache is not None
+            else None
+        )
+        if m_cache_key is not None and m_cache_key in member_endpoint_cache:
+            result = member_endpoint_cache[m_cache_key]
+        else:
+            result = _resolve_member_endpoint(
+                member=member,
+                t0_session=t0_session,
+                endpoint_session=endpoint_session,
+                path_sessions=path_sessions,
+                all_sessions=all_sessions,
+                qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
+                capture_by_id=capture_by_id,
+                trade_status_by_symbol_session=trade_status_by_symbol_session,
+                terminal_value_fact=m_term_fact,
+                endpoint_entity_by_symbol_session=endpoint_entity_by_symbol_session,
+                preindexed_symbol_rows=eff_preindexed,
+            )
+            if m_cache_key is not None:
+                member_endpoint_cache[m_cache_key] = result
         member_results.append((member, result))
         if result["return_value"] is not None:
-            endpoint_sum += member["weight"] * result["return_value"]
+            endpoint_terms.append(member["weight"] * result["return_value"])
             if result["quality"] == "MARKED_ESTIMATE":
                 estimated_count += 1
                 if result["quote_age_sessions"] is not None:
                     quote_ages.append(int(result["quote_age_sessions"]))
 
-    evaluable_count = sum(
-        1 for _, result in member_results if result["return_value"] is not None
-    )
+    evaluable_count = len(endpoint_terms)
     initial_p0_incomplete = any(
         m.get("p0_quality") != "OBSERVED" or m.get("p0") is None for m in members
     )
@@ -1108,7 +1219,7 @@ def _basket_endpoint(
         endpoint_return: Fraction | None = None
         quality = "UNKNOWN"
     elif evaluable_count == len(members):
-        endpoint_return = endpoint_sum
+        endpoint_return = _pairwise_fraction_sum(endpoint_terms)
         quality = "MARKED_ESTIMATE" if estimated_count else "OBSERVED"
     elif evaluable_count:
         endpoint_return = None
@@ -1154,53 +1265,70 @@ def _basket_endpoint(
     strict_path_other_incomplete = False
     for member in members:
         sym = str(member["source_symbol"])
-        close_map: dict[date, tuple[Fraction | None, str | None, str]] = {}
         member_frozen_cap = member.get("price_source_capture_id")
         if type(member_frozen_cap) is not int or member_frozen_cap <= 0:
             member_frozen_cap = _parse_qfq_capture_from_coord(
                 member.get("coordinate_id")
             )
-        path_fail_reason: list[str] = []
-        full_path_res = _verified_full_qfq_path(
-            source_symbol=sym,
-            t0_session=t0_session,
-            endpoint_session=endpoint_session,
-            path_sessions=path_sessions,
-            frozen_p0=member.get("p0"),
-            frozen_capture_id=member_frozen_cap,
-            qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
-            capture_by_id=capture_by_id,
-            trade_status_by_symbol_session=trade_status_by_symbol_session,
-            all_sessions=all_sessions,
-            return_effective_p0=True,
-            out_failure_reason=path_fail_reason,
+        p_cache_key = (
+            (
+                sym,
+                t0_session,
+                endpoint_session,
+                path_sessions_tuple,
+                member.get("p0"),
+                member_frozen_cap,
+            )
+            if full_path_cache is not None
+            else None
         )
-        anchor_token = f"T0_ANCHORED:{t0_session.isoformat()}:{sym}"
+        if p_cache_key is not None and p_cache_key in full_path_cache:
+            full_path_res, cached_fail_reasons = full_path_cache[p_cache_key]
+            path_fail_reason = list(cached_fail_reasons)
+        else:
+            path_fail_reason = []
+            full_path_res = _verified_full_qfq_path(
+                source_symbol=sym,
+                t0_session=t0_session,
+                endpoint_session=endpoint_session,
+                path_sessions=path_sessions,
+                frozen_p0=member.get("p0"),
+                frozen_capture_id=member_frozen_cap,
+                qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
+                capture_by_id=capture_by_id,
+                trade_status_by_symbol_session=trade_status_by_symbol_session,
+                all_sessions=all_sessions,
+                return_effective_p0=True,
+                out_failure_reason=path_fail_reason,
+                preindexed_symbol_rows=eff_preindexed,
+            )
+            if p_cache_key is not None:
+                full_path_cache[p_cache_key] = (full_path_res, tuple(path_fail_reason))
         if full_path_res is None:
             strict_path_complete = False
             if "CONFIRMED_MID_PATH_SUSPENSION" in path_fail_reason:
                 strict_path_confirmed_mid_suspension = True
             else:
                 strict_path_other_incomplete = True
-            close_map[t0_session] = (member.get("p0"), anchor_token, "UNKNOWN")
-            for session in path_sessions:
-                close_map[session] = (None, anchor_token, "UNKNOWN")
-        else:
+        elif compute_path_metrics and strict_path_complete:
+            anchor_token = f"T0_ANCHORED:{t0_session.isoformat()}:{sym}"
             effective_p0_path, full_path = full_path_res
-            close_map[t0_session] = (effective_p0_path, anchor_token, "OBSERVED")
+            close_map: dict[date, tuple[Fraction | None, str | None, str]] = {
+                t0_session: (effective_p0_path, anchor_token, "OBSERVED")
+            }
             for session, close_value in full_path.items():
                 close_map[session] = (close_value, anchor_token, "OBSERVED")
-        closes[sym] = close_map
+            closes[sym] = close_map
 
-    path_metrics = compute_fixed_basket_path(
-        member_weights={str(m["source_symbol"]): m["weight"] for m in members},
-        closes_by_symbol_session=closes,
-        t0_session=t0_session,
-        path_sessions=path_sessions,
-    )
-    if not strict_path_complete:
+    if not strict_path_complete or not compute_path_metrics:
         strict_mfe = strict_mae = strict_mdd = None
     else:
+        path_metrics = compute_fixed_basket_path(
+            member_weights={str(m["source_symbol"]): m["weight"] for m in members},
+            closes_by_symbol_session=closes,
+            t0_session=t0_session,
+            path_sessions=path_sessions,
+        )
         strict_mfe = path_metrics.get("mfe_close")
         strict_mae = path_metrics.get("mae_close")
         strict_mdd = path_metrics.get("mdd_close")
@@ -2828,17 +2956,21 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     )
                 )
             if rows_to_insert:
-                cursor.executemany(
-                    """INSERT INTO stock.formal_forward_benchmark_members (
+                _batch_insert_values(
+                    cursor,
+                    insert_head="""INSERT INTO stock.formal_forward_benchmark_members (
                         t0_session, benchmark_kind, benchmark_ref_id, member_entity_id,
                         source_symbol, t0_p0_numerator, t0_p0_denominator,
                         t0_p0_quality, coordinate_id, coordinate_quality,
                         price_source_capture_id, weight_numerator, weight_denominator,
                         reason_codes
-                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                    ON CONFLICT (t0_session,benchmark_kind,benchmark_ref_id,member_entity_id)
-                    DO NOTHING""",
-                    rows_to_insert,
+                    )""",
+                    conflict_tail=(
+                        "ON CONFLICT (t0_session,benchmark_kind,benchmark_ref_id,member_entity_id) "
+                        "DO NOTHING"
+                    ),
+                    col_count=14,
+                    rows=rows_to_insert,
                 )
                 members_frozen += len(rows_to_insert)
         frozen_members = _read_frozen_members(cursor, t0_session=t0_session)
@@ -3327,16 +3459,18 @@ def produce_formal_benchmarks_and_m5_for_t0(
                              AND match_status='UNKNOWN'""",
                         (obs_id,),
                     )
-            cursor.executemany(
-                """INSERT INTO stock.formal_m5_matched_controls (
+            _batch_insert_values(
+                cursor,
+                insert_head="""INSERT INTO stock.formal_m5_matched_controls (
                     observation_id,t0_session,rule_id,target_entity_id,control_rank,
                     control_entity_id,control_symbol,match_status,match_k,
                     distance_num,distance_den,weight_num,weight_den,
                     t0_p0_numerator,t0_p0_denominator,t0_p0_quality,
                     coordinate_id,coordinate_quality,price_source_capture_id
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT (observation_id,control_rank) DO NOTHING""",
-                control_rows_to_insert,
+                )""",
+                conflict_tail="ON CONFLICT (observation_id,control_rank) DO NOTHING",
+                col_count=19,
+                rows=control_rows_to_insert,
             )
             controls_inserted += len(control_rows_to_insert)
 
@@ -3418,6 +3552,12 @@ def produce_formal_benchmarks_and_m5_for_t0(
         m5_outcome_rows: list[tuple[Any, ...]] = []
         basket_cache: dict[tuple[str, str, int], dict[str, Any]] = {}
         valid_members_cache: dict[tuple[str, str, int | None, int | None], bool] = {}
+        preindexed_symbol_rows = _build_symbol_session_row_index(
+            qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
+            capture_by_id=capture_by_id,
+        )
+        member_endpoint_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        full_path_cache: dict[tuple[Any, ...], tuple[Any, tuple[str, ...]]] = {}
 
         for obs in obs_rows:
             obs_id = int(obs[0])
@@ -3537,6 +3677,7 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             delisting_facts_by_entity=delisting_facts_by_entity,
                         ),
                         endpoint_entity_by_symbol_session=endpoint_entity_by_symbol_session,
+                        preindexed_symbol_rows=preindexed_symbol_rows,
                     )
                     target_result = {
                         "endpoint_session": endpoint_session,
@@ -3773,6 +3914,9 @@ def produce_formal_benchmarks_and_m5_for_t0(
                                 benchmark_kind=kind,
                                 coverage_ratio=effective_cov_ratio,
                                 endpoint_entity_by_symbol_session=endpoint_entity_by_symbol_session,
+                                preindexed_symbol_rows=preindexed_symbol_rows,
+                                member_endpoint_cache=member_endpoint_cache,
+                                full_path_cache=full_path_cache,
                             )
                         basket = basket_cache[cache_key]
                     target_return = target_result.get("return_value")
@@ -3981,6 +4125,9 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             )
                         )
                     continue
+                itt_sig_and_outcome: (
+                    tuple[tuple[tuple[Any, ...], ...], dict[str, Any]] | None
+                ) = None
                 for variant in ("ITT", "CLEAN_SENSITIVITY"):
                     selected_controls = [
                         dict(control) for control in frozen_control_members
@@ -4113,19 +4260,51 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             "reason_codes": ["FROZEN_M5_MEMBER_T0_PRICE_MISSING"],
                         }
                     else:
-                        outcome = _basket_endpoint(
-                            members=basket_control_members,
-                            endpoint_session=endpoint_session,
-                            path_sessions=path_sessions,
-                            t0_session=t0_session,
-                            all_sessions=sessions,
-                            qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
-                            capture_by_id=capture_by_id,
-                            trade_status_by_symbol_session=trade_status_by_symbol_session,
-                            terminal_value_facts=terminal_value_facts,
-                            delisting_facts_by_entity=delisting_facts_by_entity,
-                            endpoint_entity_by_symbol_session=endpoint_entity_by_symbol_session,
+                        ctrl_sig = tuple(
+                            (
+                                cm["entity_id"],
+                                cm["source_symbol"],
+                                cm["p0"],
+                                cm["p0_quality"],
+                                cm["coordinate_id"],
+                                cm["coordinate_quality"],
+                                cm["price_source_capture_id"],
+                                cm["weight"],
+                            )
+                            for cm in basket_control_members
                         )
+                        if (
+                            variant == "CLEAN_SENSITIVITY"
+                            and itt_sig_and_outcome is not None
+                            and itt_sig_and_outcome[0] == ctrl_sig
+                        ):
+                            base_out = itt_sig_and_outcome[1]
+                            outcome = {
+                                **base_out,
+                                "reason_codes": list(
+                                    base_out.get("reason_codes") or ()
+                                ),
+                            }
+                        else:
+                            outcome = _basket_endpoint(
+                                members=basket_control_members,
+                                endpoint_session=endpoint_session,
+                                path_sessions=path_sessions,
+                                t0_session=t0_session,
+                                all_sessions=sessions,
+                                qfq_rows_by_symbol_session=qfq_rows_by_symbol_session,
+                                capture_by_id=capture_by_id,
+                                trade_status_by_symbol_session=trade_status_by_symbol_session,
+                                terminal_value_facts=terminal_value_facts,
+                                delisting_facts_by_entity=delisting_facts_by_entity,
+                                endpoint_entity_by_symbol_session=endpoint_entity_by_symbol_session,
+                                compute_path_metrics=False,
+                                preindexed_symbol_rows=preindexed_symbol_rows,
+                                member_endpoint_cache=member_endpoint_cache,
+                                full_path_cache=full_path_cache,
+                            )
+                            if variant == "ITT":
+                                itt_sig_and_outcome = (ctrl_sig, outcome)
                     control_return = outcome.get("endpoint_return")
                     target_return = target_result.get("return_value")
                     excess = None
@@ -4204,14 +4383,15 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     )
 
         if target_rows:
-            cursor.executemany(
-                """INSERT INTO stock.formal_forward_target_outcomes (
+            _batch_insert_values(
+                cursor,
+                insert_head="""INSERT INTO stock.formal_forward_target_outcomes (
                     observation_id,t0_session,horizon,endpoint_session,
                     target_return_numerator,target_return_denominator,outcome_quality,
                     quote_age_sessions,terminal_value_numerator,terminal_value_denominator,
                     terminal_value_quality,reason_codes
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT (observation_id,horizon) DO UPDATE SET
+                )""",
+                conflict_tail="""ON CONFLICT (observation_id,horizon) DO UPDATE SET
                     endpoint_session=EXCLUDED.endpoint_session,
                     target_return_numerator=EXCLUDED.target_return_numerator,
                     target_return_denominator=EXCLUDED.target_return_denominator,
@@ -4221,7 +4401,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     terminal_value_denominator=EXCLUDED.terminal_value_denominator,
                     terminal_value_quality=EXCLUDED.terminal_value_quality,
                     reason_codes=EXCLUDED.reason_codes,updated_at=now()""",
-                target_rows,
+                col_count=12,
+                rows=target_rows,
             )
         valid_target_keys = sorted({f"OBS:{row[0]}" for row in obs_rows})
         cursor.execute(
@@ -4231,8 +4412,9 @@ def produce_formal_benchmarks_and_m5_for_t0(
             (t0_session, valid_target_keys),
         )
         if benchmark_rows:
-            cursor.executemany(
-                """INSERT INTO stock.formal_forward_benchmarks (
+            _batch_insert_values(
+                cursor,
+                insert_head="""INSERT INTO stock.formal_forward_benchmarks (
                     t0_session,target_key,horizon,benchmark_kind,benchmark_ref_id,
                     endpoint_session,basket_member_count,evaluable_member_count,
                     coverage_ratio_num,coverage_ratio_den,benchmark_return_num,
@@ -4240,8 +4422,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     mfe_close_num,mfe_close_den,mae_close_num,mae_close_den,
                     mdd_close_num,mdd_close_den,outcome_quality,reason_codes,
                     estimated_member_count,max_quote_age_sessions
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT (t0_session,target_key,horizon,benchmark_kind) DO UPDATE SET
+                )""",
+                conflict_tail="""ON CONFLICT (t0_session,target_key,horizon,benchmark_kind) DO UPDATE SET
                     benchmark_ref_id=EXCLUDED.benchmark_ref_id,
                     endpoint_session=EXCLUDED.endpoint_session,
                     basket_member_count=EXCLUDED.basket_member_count,
@@ -4258,7 +4440,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     outcome_quality=EXCLUDED.outcome_quality,reason_codes=EXCLUDED.reason_codes,
                     estimated_member_count=EXCLUDED.estimated_member_count,
                     max_quote_age_sessions=EXCLUDED.max_quote_age_sessions,updated_at=now()""",
-                benchmark_rows,
+                col_count=24,
+                rows=benchmark_rows,
             )
             industry_updates = [
                 row
@@ -4352,13 +4535,14 @@ def produce_formal_benchmarks_and_m5_for_t0(
             m5_limit_invalidation = None
             industry_benchmark_due_sessions = []
         if m5_outcome_rows:
-            cursor.executemany(
-                """INSERT INTO stock.formal_m5_control_outcomes (
+            _batch_insert_values(
+                cursor,
+                insert_head="""INSERT INTO stock.formal_m5_control_outcomes (
                     observation_id,horizon,variant,match_status,match_k,
                     control_return_num,control_return_den,excess_return_num,excess_return_den,
                     outcome_quality,reason_codes,estimated_control_count,max_quote_age_sessions
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT (observation_id,horizon,variant) DO UPDATE SET
+                )""",
+                conflict_tail="""ON CONFLICT (observation_id,horizon,variant) DO UPDATE SET
                     match_status=EXCLUDED.match_status,match_k=EXCLUDED.match_k,
                     control_return_num=EXCLUDED.control_return_num,
                     control_return_den=EXCLUDED.control_return_den,
@@ -4367,7 +4551,8 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     outcome_quality=EXCLUDED.outcome_quality,reason_codes=EXCLUDED.reason_codes,
                     estimated_control_count=EXCLUDED.estimated_control_count,
                     max_quote_age_sessions=EXCLUDED.max_quote_age_sessions,updated_at=now()""",
-                m5_outcome_rows,
+                col_count=13,
+                rows=m5_outcome_rows,
             )
         from stock_a.storage.postgres.formal_due_completion import (
             record_m5_completion_in_cursor,

@@ -1169,6 +1169,8 @@ def _persist_static_research_day(
                 source_capture_id=source_capture_id,
                 offset=0,
                 limit=MAX_SOURCE_SYMBOLS,
+                shared_compute_pool=shared_compute_pool,
+                worker_count=worker_count,
                 **kwargs,
             )
         source = page.get("source_version", {})
@@ -2449,6 +2451,7 @@ def prepare_source_research_day(
     prefetched_histories: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     prefetched_rel_market_1: Mapping[date, Mapping[str, Any]] | None = None,
     shared_compute_pool: Any = None,
+    worker_count: int = 1,
 ) -> tuple[ResearchDayFacts, dict[str, Any]]:
     """按选中的研究域独立准备一个交易日；只读Raw，默认永不写PG。"""
     started = time.perf_counter()
@@ -2528,6 +2531,8 @@ def prepare_source_research_day(
             limit=2 * MAX_SOURCE_SYMBOLS,
             _prefetched_before_result=_prefetched_before_launch_page,
             _include_after_launch_result=_after_launch_page_out is not None,
+            shared_compute_pool=shared_compute_pool,
+            worker_count=worker_count,
         )
         if _after_launch_page_out is not None:
             _after_page = d0.pop("_after_launch_result", None)
@@ -3040,6 +3045,7 @@ def run_source_research_day(
         prefetched_histories=prefetched_histories,
         prefetched_rel_market_1=prefetched_rel_market_1,
         shared_compute_pool=shared_compute_pool,
+        worker_count=worker_count,
     )
     if _after_launch_page_out is not None and "page" in launch_page_holder:
         _after_launch_page_out["page"] = launch_page_holder["page"]

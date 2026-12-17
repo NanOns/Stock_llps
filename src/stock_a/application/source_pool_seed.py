@@ -715,14 +715,24 @@ def validate_seed_worker_count(worker_count: int) -> None:
 def _stored_seed_core(candidate: Mapping[str, Any], saved: Mapping[str, Any]):
     """仅复用同一来源捕获、窗口及精确质量均闭合的画像字段。"""
     rows = candidate["history_rows"]
+    if not saved or not rows:
+        return None
+    saved_cap = str(saved.get("source_capture_id"))
+    last_row = rows[-1]
+    row_caps = {
+        str(c)
+        for c in (
+            last_row.get("source_capture_id"),
+            last_row.get("qfq_source_capture_id"),
+        )
+        if c is not None
+    }
     if (
-        not saved
-        or saved.get("source_symbol") != candidate["source_symbol"]
+        saved.get("source_symbol") != candidate["source_symbol"]
         or saved.get("price_coordinate") != "FORWARD_ADJUSTED"
-        or not rows
-        or str(saved.get("source_capture_id")) != str(rows[-1].get("source_capture_id"))
+        or saved_cap not in row_caps
         or saved.get("history_window_start") != rows[0].get("session_date")
-        or saved.get("history_window_end") != rows[-1].get("session_date")
+        or saved.get("history_window_end") != last_row.get("session_date")
         or saved.get("history_stored_session_count") != len(rows)
     ):
         return None
@@ -822,6 +832,7 @@ def _seed_preview(candidate: Mapping[str, Any], context: tuple[Any, ...]):
             seed_core_inputs=_stored_seed_core(
                 candidate, candidate.get("saved_profile", {})
             ),
+            _include_seed_cross_inputs=True,
         )
     except ResearchEntryError as error:
         if error.code != "PG_HISTORY_INPUT_CONFLICT":
@@ -851,28 +862,7 @@ def _seed_preview(candidate: Mapping[str, Any], context: tuple[Any, ...]):
         if target_observation.state == "CONFIRMED_SUSPENSION"
         else None
     )
-    coords_by_session = _resolve_qfq_coordinates(symbol, sessions, by_date)
-    observations = tuple(
-        _core_observation_from_pg_price_row(
-            by_date.get(day),
-            session=day,
-            source_capture_id=symbol_qfq_capture_id if day == target_session else None,
-            price_coordinate="FORWARD_ADJUSTED",
-            coordinate_id=coords_by_session[day],
-        )
-        for day in sessions
-    )
-    previous = None
-    prior_close = None
-    if len(sessions) > 1:
-        prior_calendar = MarketSessionCalendar(
-            preview["window"]["calendar_id"], revision, sessions[:-1]
-        )
-        previous = calculate_core_ma20(
-            observations[:-1], official_calendar=prior_calendar
-        )
-        prior_close = observations[-2].close
-    current_close = observations[-1].close
+    previous, prior_close, current_close = preview.pop("_seed_cross_inputs")
     return {
         "window": {"calendar_id": preview["window"]["calendar_id"]},
         "target_bar_status": preview["target_bar_status"],
@@ -948,14 +938,6 @@ def compute_source_pool_seed(
         or any(not isinstance(symbol, str) or not symbol for symbol in selected_symbols)
     ):
         raise ValueError("来源模式的指定代码集合无效")
-    rps = read_source_pool_rps(
-        config,
-        target_session=target_session,
-        research_cutoff=research_cutoff,
-        source_capture_id=source_capture_id,
-        prefetched_histories=prefetched_histories,
-        prefetched_history_sessions=prefetched_history_sessions,
-    )
     _, sessions, revision = resolve_pg_history_window(
         target_session.isoformat(), history_session_count
     )
@@ -981,14 +963,52 @@ def compute_source_pool_seed(
             "SEED_SELECTED_CROSS_SECTION_SCOPE_UNAVAILABLE:"
             f"{cross_bundle.get('reason') or cross_bundle.get('status')}"
         )
-    # R05/D03：严格区分同总体切换、更大排名池子集评价与显式回退，绝不用 issubset 冒充同一正式总体
+    # R05/D03：严格区分同总体切换、更大排名池子集评价与显式回退，绝不用 issubset 冒充同一正式总体。
+    # S1：优先利用已存横截面 bundle 避免白算一遍 24 天全池 read_source_pool_rps，仅在不命中时回退。
     cross_by_entity = (
         cross_bundle.get("by_entity", {})
         if cross_bundle.get("status") == "AVAILABLE"
         else {}
     )
-    old_symbols = set(rps["facts"])
     new_symbols = set(cross_by_entity)
+    univ_symbols = (
+        set(universe_result.get("members", ()))
+        if isinstance(universe_result, Mapping)
+        and universe_result.get("status") == "AVAILABLE"
+        else set()
+    )
+    can_skip_fallback_rps = (
+        cross_bundle.get("status") == "AVAILABLE"
+        and bool(new_symbols)
+        and bool(univ_symbols)
+        and (univ_symbols == new_symbols or univ_symbols < new_symbols)
+    )
+    if can_skip_fallback_rps:
+        old_symbols = univ_symbols
+        rps: dict[str, Any] = {
+            "target_session": target_session,
+            "research_cutoff": research_cutoff,
+            "source_capture_id": source_capture_id,
+            "scope": "SOURCE_POOL_NON_PIT_EXPLORATORY",
+            "coordinate": "FORWARD_ADJUSTED",
+            "price_coordinate": "FORWARD_ADJUSTED",
+            "time_role": "NON_PIT_RETROSPECTIVE",
+            "corporate_action_continuity": "NON_PIT_RETROSPECTIVE",
+            "formal_research_universe": "UNKNOWN",
+            "calendar_revision": revision,
+            "endpoint_counts": {},
+            "facts": {sym: {} for sym in sorted(old_symbols)},
+        }
+    else:
+        rps = read_source_pool_rps(
+            config,
+            target_session=target_session,
+            research_cutoff=research_cutoff,
+            source_capture_id=source_capture_id,
+            prefetched_histories=prefetched_histories,
+            prefetched_history_sessions=prefetched_history_sessions,
+        )
+        old_symbols = set(rps["facts"])
     exact_match = (
         cross_bundle.get("status") == "AVAILABLE"
         and bool(new_symbols)
