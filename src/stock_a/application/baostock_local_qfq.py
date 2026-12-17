@@ -1888,6 +1888,7 @@ def detect_factor_driven_rebase_candidates_in_cursor(
         "session_date",
         "bar_status",
         "qfq_bar_status",
+        "qfq_bar_reason",
         "price_quality",
         "qfq_price_quality",
         "raw_open",
@@ -1935,20 +1936,6 @@ def detect_factor_driven_rebase_candidates_in_cursor(
         "qfq_is_st_value",
         "qfq_is_st_quality",
     )
-    cursor.execute(
-        f"""
-        SELECT {", ".join(select_cols)}
-        FROM stock.source_raw_daily
-        WHERE source_symbol = ANY(%s::text[])
-        ORDER BY source_symbol, session_date
-        """,
-        (syms,),
-    )
-    fetched_rows = cursor.fetchall()
-    if isinstance(stats_out, dict):
-        stats_out["scanned_symbols"] = len(syms)
-        stats_out["scanned_rows"] = len(fetched_rows)
-
     per_sym_stats: dict[str, dict[str, Any]] = {
         sym: {
             "total_rows": 0,
@@ -1964,95 +1951,166 @@ def detect_factor_driven_rebase_candidates_in_cursor(
             "suspended_days": set(),
             "stored_dates_le_through": [],
             "nobar_candidate_dates": [],
+            "ipo_qfq_anchor_candidate_dates": [],
         }
         for sym in syms
     }
 
-    for row in fetched_rows:
-        rd = dict(zip(select_cols, row, strict=True))
-        sym = str(rd["source_symbol"]).upper()
-        sdate = rd["session_date"]
-        bar_status = str(rd["bar_status"] or "")
-        qfq_bar_status = str(rd["qfq_bar_status"] or "")
-        st = per_sym_stats.get(sym)
-        series = factor_series_by_symbol.get(sym)
-        if st is None or series is None:
-            continue
-        st["total_rows"] += 1
+    total_scanned_rows = 0
+    _sym_chunk_size = 500
+    for _sym_off in range(0, len(syms), _sym_chunk_size):
+        _sym_chunk = syms[_sym_off : _sym_off + _sym_chunk_size]
+        cursor.execute(
+            f"""
+            SELECT {", ".join(select_cols)}
+            FROM stock.source_raw_daily
+            WHERE source_symbol = ANY(%s::text[])
+            ORDER BY source_symbol, session_date
+            """,
+            (_sym_chunk,),
+        )
+        fetched_rows = cursor.fetchall()
+        total_scanned_rows += len(fetched_rows)
+        for row in fetched_rows:
+            rd = dict(zip(select_cols, row, strict=True))
+            sym = str(rd["source_symbol"]).upper()
+            sdate = rd["session_date"]
+            bar_status = str(rd["bar_status"] or "")
+            qfq_bar_status = str(rd["qfq_bar_status"] or "")
+            st = per_sym_stats.get(sym)
+            series = factor_series_by_symbol.get(sym)
+            if st is None or series is None:
+                continue
+            st["total_rows"] += 1
 
-        if sdate > through_session:
-            if bar_status == "TARGET_PRESENT" or qfq_bar_status == "TARGET_PRESENT":
-                st["rows_after_through"] += 1
-            continue
+            if sdate > through_session:
+                if bar_status == "TARGET_PRESENT" or qfq_bar_status == "TARGET_PRESENT":
+                    st["rows_after_through"] += 1
+                continue
 
-        st["stored_dates_le_through"].append(sdate)
-        if bar_status != "TARGET_PRESENT":
+            st["stored_dates_le_through"].append(sdate)
+            if bar_status != "TARGET_PRESENT":
+                if (
+                    sdate < series.query_start_date
+                    or sdate > series.observed_through_session
+                ):
+                    st["uncovered_range_rows"] += 1
+                # 合法无 Bar（如 TARGET_MISSING）不要求虚构价格，但若 QFQ 侧却有行则视为未核证异常
+                if qfq_bar_status == "TARGET_PRESENT":
+                    st["missing_qfq_rows"] += 1
+                elif (
+                    bar_status == "TARGET_MISSING"
+                    and qfq_bar_status == "TARGET_MISSING"
+                    and str(rd.get("raw_tradestatus_value") or "") != "1"
+                    and str(rd.get("qfq_tradestatus_value") or "") != "1"
+                ):
+                    st["nobar_candidate_dates"].append(sdate)
+                else:
+                    st["other_non_present_rows"] += 1
+                continue
+            if (
+                rd["raw_tradestatus_quality"] == "OBSERVED"
+                and str(rd["raw_tradestatus_value"] or "") == "0"
+            ):
+                st["suspended_days"].add(sdate)
+            elif rd["raw_close_quality"] == "OBSERVED" and rd["raw_close"] is not None:
+                rc_val = rd["raw_close"]
+                rc_dec = rc_val if isinstance(rc_val, Decimal) else Decimal(str(rc_val))
+                if rc_dec > Decimal("0"):
+                    st["valid_bar_days"].append(sdate)
             if (
                 sdate < series.query_start_date
                 or sdate > series.observed_through_session
             ):
                 st["uncovered_range_rows"] += 1
-            # 合法无 Bar（如 TARGET_MISSING）不要求虚构价格，但若 QFQ 侧却有行则视为未核证异常
-            if qfq_bar_status == "TARGET_PRESENT":
-                st["missing_qfq_rows"] += 1
-            elif (
-                bar_status == "TARGET_MISSING"
-                and qfq_bar_status == "TARGET_MISSING"
-                and str(rd.get("raw_tradestatus_value") or "") != "1"
-                and str(rd.get("qfq_tradestatus_value") or "") != "1"
-            ):
-                st["nobar_candidate_dates"].append(sdate)
-            else:
-                st["other_non_present_rows"] += 1
-            continue
-        if (
-            rd["raw_tradestatus_quality"] == "OBSERVED"
-            and str(rd["raw_tradestatus_value"] or "") == "0"
-        ):
-            st["suspended_days"].add(sdate)
-        elif (
-            rd["raw_close_quality"] == "OBSERVED"
-            and rd["raw_close"] is not None
-            and Decimal(str(rd["raw_close"])) > Decimal("0")
-        ):
-            st["valid_bar_days"].append(sdate)
-        if sdate < series.query_start_date or sdate > series.observed_through_session:
-            st["uncovered_range_rows"] += 1
-            continue
-        try:
-            factor = resolve_applicable_fore_adjust_factor(series, sdate)
-        except BaoAdjustFactorError:
-            st["anchor_error_rows"] += 1
-            continue
-        if qfq_bar_status != "TARGET_PRESENT":
-            # S12/S14-2：RAW 合法存在（含观测价或确证停牌行）且官方因子覆盖可求时，
-            # 缺 QFQ 可由已存合法 RAW3 × 官方因子本地精确生成补齐，纳入 DIFF 候选，避免永久卡死 UNVERIFIED。
-            st["recoverable_missing_qfq_rows"] += 1
-            st["diff_dates"].append(sdate)
-            continue
+                continue
+            try:
+                factor = resolve_applicable_fore_adjust_factor(series, sdate)
+            except BaoAdjustFactorError as factor_err:
+                if (
+                    factor_err.code == "FACTOR_ANCHOR_MISSING_BEFORE_FIRST_EVENT"
+                    and qfq_bar_status == "TARGET_MISSING"
+                    and str(rd.get("qfq_bar_reason") or "") == "QFQ_BAR_NOT_RETURNED"
+                ):
+                    st["ipo_qfq_anchor_candidate_dates"].append(sdate)
+                else:
+                    st["anchor_error_rows"] += 1
+                continue
+            if qfq_bar_status != "TARGET_PRESENT":
+                # S12/S14-2：RAW 合法存在（含观测价或确证停牌行）且官方因子覆盖可求时，
+                # 缺 QFQ 可由已存合法 RAW3 × 官方因子本地精确生成补齐，纳入 DIFF 候选，避免永久卡死 UNVERIFIED。
+                st["recoverable_missing_qfq_rows"] += 1
+                st["diff_dates"].append(sdate)
+                continue
 
-        # S14-2：统一复用与本地 QFQ 生成同源的比较原语，先核对五价质量、聚合价格质量与活动/制度/单位字段，
-        # 无论该日为交易日还是停牌日，防止 RAW 活动/制度/质量修订或变 UNKNOWN 后漏检。
-        non_price_ok, _mismatches = compare_stored_raw_qfq_non_price_and_quality(rd)
-        changed = not non_price_ok
-        pairs = (
-            (rd["raw_open"], rd["raw_open_quality"], rd["qfq_open"]),
-            (rd["raw_high"], rd["raw_high_quality"], rd["qfq_high"]),
-            (rd["raw_low"], rd["raw_low_quality"], rd["qfq_low"]),
-            (rd["raw_close"], rd["raw_close_quality"], rd["qfq_close"]),
-            (rd["raw_preclose"], rd["raw_preclose_quality"], rd["qfq_preclose"]),
+            # S14-2：统一复用与本地 QFQ 生成同源的比较原语，先核对五价质量、聚合价格质量与活动/制度/单位字段，
+            # 无论该日为交易日还是停牌日，防止 RAW 活动/制度/质量修订或变 UNKNOWN 后漏检。
+            non_price_ok, _mismatches = compare_stored_raw_qfq_non_price_and_quality(rd)
+            changed = not non_price_ok
+            if not changed:
+                pairs = (
+                    (rd["raw_open"], rd["raw_open_quality"], rd["qfq_open"]),
+                    (rd["raw_high"], rd["raw_high_quality"], rd["qfq_high"]),
+                    (rd["raw_low"], rd["raw_low_quality"], rd["qfq_low"]),
+                    (rd["raw_close"], rd["raw_close_quality"], rd["qfq_close"]),
+                    (
+                        rd["raw_preclose"],
+                        rd["raw_preclose_quality"],
+                        rd["qfq_preclose"],
+                    ),
+                )
+                for raw_val, raw_q, stored_qfq in pairs:
+                    if raw_q != "OBSERVED" or raw_val is None:
+                        continue
+                    raw_dec = (
+                        raw_val
+                        if isinstance(raw_val, Decimal)
+                        else Decimal(str(raw_val))
+                    )
+                    expected_qfq = raw_dec * factor
+                    if stored_qfq is None:
+                        changed = True
+                        break
+                    stored_dec = (
+                        stored_qfq
+                        if isinstance(stored_qfq, Decimal)
+                        else Decimal(str(stored_qfq))
+                    )
+                    if stored_dec != expected_qfq:
+                        changed = True
+                        break
+            st["compared_rows"] += 1
+            if changed:
+                st["diff_dates"].append(sdate)
+
+    if isinstance(stats_out, dict):
+        stats_out["scanned_symbols"] = len(syms)
+        stats_out["scanned_rows"] = total_scanned_rows
+
+    # 核验 IPO 首日 QFQ_BAR_NOT_RETURNED 合法锚点例外（与 completeness_ledger 同口径）：
+    # 仅当 source_baostock_stock_basic 权威确证 sdate == ipo_date 时豁免，否则仍严格计入 anchor_error_rows。
+    ipo_anchor_syms = [
+        sym for sym in syms if per_sym_stats[sym]["ipo_qfq_anchor_candidate_dates"]
+    ]
+    if ipo_anchor_syms:
+        confirmed_ipo_by_sym: dict[str, set[date]] = {}
+        cursor.execute(
+            """SELECT source_symbol, ipo_date
+               FROM stock.source_baostock_stock_basic
+               WHERE source_symbol = ANY(%s::text[])
+                 AND ipo_date IS NOT NULL
+                 AND field_quality <> 'CONFLICT_QUARANTINED'""",
+            (ipo_anchor_syms,),
         )
-        if not changed:
-            for raw_val, raw_q, stored_qfq in pairs:
-                if raw_q != "OBSERVED" or raw_val is None:
-                    continue
-                expected_qfq = Decimal(str(raw_val)) * factor
-                if stored_qfq is None or Decimal(str(stored_qfq)) != expected_qfq:
-                    changed = True
-                    break
-        st["compared_rows"] += 1
-        if changed:
-            st["diff_dates"].append(sdate)
+        for r in cursor.fetchall():
+            if r[0] and type(r[1]) is date:
+                confirmed_ipo_by_sym.setdefault(str(r[0]).upper(), set()).add(r[1])
+        for sym in ipo_anchor_syms:
+            st = per_sym_stats[sym]
+            valid_ipos = confirmed_ipo_by_sym.get(sym, set())
+            for cand_d in st["ipo_qfq_anchor_candidate_dates"]:
+                if cand_d not in valid_ipos:
+                    st["anchor_error_rows"] += 1
 
     # S15-3：仅对本批待对账证券核验已存有效观测区间内是否存在真实内部缺 Bar（复用权威官方日历与停牌/非上市证据），
     # 防止首次因子承接因内部缺 Bar 保留的 RECONCILE_REQUIRED 在下游对账时被 VERIFIED_EQUAL 错误关闭。
@@ -2494,72 +2552,98 @@ def load_verified_suspended_nobar_raw_evidence_for_local_qfq(
         )
     )
     out: dict[str, dict[date, tuple[tuple[str, ...], datetime, datetime]]] = {}
-    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _conn,
         cursor,
         _scope,
     ):
-        cursor.execute(
-            f"""
-            SELECT p.source_symbol,
-                   p.session_date,
-                   p.raw_response_fields,
-                   p.returned_fields,
-                   r.returned_fields AS req_returned_fields,
-                   p.raw_observed_started_at,
-                   p.raw_observed_completed_at,
-                   r.last_attempt_started_at,
-                   r.last_attempt_completed_at,
-                   p.observed_started_at,
-                   p.observed_completed_at
-            FROM stock.source_raw_daily p
-            {verified_join_sql}
-            WHERE p.source_symbol = ANY(%s::text[])
-              AND p.session_date = ANY(%s::date[])
-              AND p.bar_status = 'TARGET_MISSING'
-              AND p.price_quality = 'UNKNOWN'
-              AND {verified_where_sql}
-            ORDER BY p.source_symbol, p.session_date
-            """,
-            ("RAW_UNADJUSTED", "3", norm_syms, days),
-        )
-        for row in cursor.fetchall():
-            (
-                sym_v,
-                sdate_v,
-                raw_fields,
-                row_fields,
-                req_fields,
-                raw_s,
-                raw_c,
-                req_s,
-                req_c,
-                obs_s,
-                obs_c,
-            ) = row
-            if not sym_v or type(sdate_v) is not date:
-                continue
-            fields_src = raw_fields or row_fields or req_fields
-            if not fields_src:
-                continue
-            f_tup = tuple(
-                str(f) for f in fields_src if isinstance(f, str) and f.strip()
+        for _d_off in range(0, len(days), 60):
+            _day_chunk = days[_d_off : _d_off + 60]
+            cursor.execute(
+                f"""
+                WITH p AS MATERIALIZED (
+                    SELECT source_symbol,
+                           source_code,
+                           session_date,
+                           raw_source_capture_id,
+                           qfq_source_capture_id,
+                           bar_status,
+                           bar_reason,
+                           qfq_bar_status,
+                           qfq_bar_reason,
+                           price_quality,
+                           qfq_price_quality,
+                           raw_tradestatus_quality,
+                           raw_tradestatus_value,
+                           qfq_tradestatus_quality,
+                           qfq_tradestatus_value,
+                           raw_response_fields,
+                           returned_fields,
+                           raw_observed_started_at,
+                           raw_observed_completed_at,
+                           observed_started_at,
+                           observed_completed_at
+                    FROM stock.source_raw_daily
+                    WHERE source_symbol = ANY(%s::text[])
+                      AND session_date = ANY(%s::date[])
+                      AND bar_status = 'TARGET_MISSING'
+                      AND price_quality = 'UNKNOWN'
+                )
+                SELECT p.source_symbol,
+                       p.session_date,
+                       p.raw_response_fields,
+                       p.returned_fields,
+                       r.returned_fields AS req_returned_fields,
+                       p.raw_observed_started_at,
+                       p.raw_observed_completed_at,
+                       r.last_attempt_started_at,
+                       r.last_attempt_completed_at,
+                       p.observed_started_at,
+                       p.observed_completed_at
+                FROM p
+                {verified_join_sql}
+                WHERE {verified_where_sql}
+                ORDER BY p.source_symbol, p.session_date
+                """,
+                (norm_syms, _day_chunk, "RAW_UNADJUSTED", "3"),
             )
-            if not f_tup:
-                continue
-            started_dt = raw_s or req_s or obs_s
-            completed_dt = raw_c or req_c or obs_c
-            if (
-                not isinstance(started_dt, datetime)
-                or not isinstance(completed_dt, datetime)
-                or completed_dt < started_dt
-            ):
-                continue
-            out.setdefault(str(sym_v).upper(), {})[sdate_v] = (
-                f_tup,
-                started_dt,
-                completed_dt,
-            )
+            for row in cursor.fetchall():
+                (
+                    sym_v,
+                    sdate_v,
+                    raw_fields,
+                    row_fields,
+                    req_fields,
+                    raw_s,
+                    raw_c,
+                    req_s,
+                    req_c,
+                    obs_s,
+                    obs_c,
+                ) = row
+                if not sym_v or type(sdate_v) is not date:
+                    continue
+                fields_src = raw_fields or row_fields or req_fields
+                if not fields_src:
+                    continue
+                f_tup = tuple(
+                    str(f) for f in fields_src if isinstance(f, str) and f.strip()
+                )
+                if not f_tup:
+                    continue
+                started_dt = raw_s or req_s or obs_s
+                completed_dt = raw_c or req_c or obs_c
+                if (
+                    not isinstance(started_dt, datetime)
+                    or not isinstance(completed_dt, datetime)
+                    or completed_dt < started_dt
+                ):
+                    continue
+                out.setdefault(str(sym_v).upper(), {})[sdate_v] = (
+                    f_tup,
+                    started_dt,
+                    completed_dt,
+                )
     return out
 
 
@@ -2584,49 +2668,53 @@ def detect_stored_raw_preclose_gap_edges_in_cursor(
     )
     if not norm_syms or type(cutoff) is not date:
         return {}
-    cursor.execute(
-        """
-        SELECT source_symbol,
-               session_date,
-               bar_status,
-               raw_close,
-               raw_close_quality,
-               raw_preclose,
-               raw_preclose_quality,
-               raw_tradestatus_value,
-               raw_tradestatus_quality
-        FROM stock.source_raw_daily
-        WHERE source_symbol = ANY(%s::text[])
-          AND session_date <= %s
-          AND bar_status = 'TARGET_PRESENT'
-        ORDER BY source_symbol, session_date ASC
-        """,
-        (norm_syms, cutoff),
-    )
     valid_bars_by_sym: dict[str, list[tuple[date, Decimal, Decimal | None]]] = {}
     suspended_days_by_sym: dict[str, set[date]] = {}
     min_obs_date: date | None = None
-    for row in cursor.fetchall():
-        sym = str(row[0]).upper()
-        sdate = row[1]
-        if type(sdate) is not date:
-            continue
-        if min_obs_date is None or sdate < min_obs_date:
-            min_obs_date = sdate
-        if row[8] == "OBSERVED" and str(row[7] or "") == "0":
-            suspended_days_by_sym.setdefault(sym, set()).add(sdate)
-            continue
-        if row[4] != "OBSERVED" or row[3] is None:
-            continue
-        cur_close = Decimal(str(row[3]))
-        if cur_close <= Decimal("0"):
-            continue
-        cur_preclose: Decimal | None = None
-        if row[6] == "OBSERVED" and row[5] is not None:
-            pc_val = Decimal(str(row[5]))
-            if pc_val > Decimal("0"):
-                cur_preclose = pc_val
-        valid_bars_by_sym.setdefault(sym, []).append((sdate, cur_close, cur_preclose))
+    for _gap_off in range(0, len(norm_syms), 500):
+        _gap_syms = norm_syms[_gap_off : _gap_off + 500]
+        cursor.execute(
+            """
+            SELECT source_symbol,
+                   session_date,
+                   bar_status,
+                   raw_close,
+                   raw_close_quality,
+                   raw_preclose,
+                   raw_preclose_quality,
+                   raw_tradestatus_value,
+                   raw_tradestatus_quality
+            FROM stock.source_raw_daily
+            WHERE source_symbol = ANY(%s::text[])
+              AND session_date <= %s
+              AND bar_status = 'TARGET_PRESENT'
+            ORDER BY source_symbol, session_date ASC
+            """,
+            (_gap_syms, cutoff),
+        )
+        for row in cursor.fetchall():
+            sym = str(row[0]).upper()
+            sdate = row[1]
+            if type(sdate) is not date:
+                continue
+            if min_obs_date is None or sdate < min_obs_date:
+                min_obs_date = sdate
+            if row[8] == "OBSERVED" and str(row[7] or "") == "0":
+                suspended_days_by_sym.setdefault(sym, set()).add(sdate)
+                continue
+            if row[4] != "OBSERVED" or row[3] is None:
+                continue
+            cur_close = row[3] if isinstance(row[3], Decimal) else Decimal(str(row[3]))
+            if cur_close <= Decimal("0"):
+                continue
+            cur_preclose: Decimal | None = None
+            if row[6] == "OBSERVED" and row[5] is not None:
+                pc_val = row[5] if isinstance(row[5], Decimal) else Decimal(str(row[5]))
+                if pc_val > Decimal("0"):
+                    cur_preclose = pc_val
+            valid_bars_by_sym.setdefault(sym, []).append(
+                (sdate, cur_close, cur_preclose)
+            )
 
     if not valid_bars_by_sym:
         return {}

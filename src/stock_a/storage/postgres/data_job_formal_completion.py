@@ -21,6 +21,117 @@ from .data_job_completion import (
 )
 
 
+def confirm_t0_tdx_non_pit_only_in_cursor(
+    cursor: Any,
+    *,
+    target_session: date,
+    cutoff: date,
+    progress_rows_by_table: Mapping[str, tuple[Any, ...]] | None = None,
+) -> bool:
+    """确认 T0 无当日合法 TDX 快照但 [target_session, cutoff] 已存在通过读回核验的 NON_PIT 快照进度。"""
+    complete_progress_states = {"COMPLETED", "ALREADY_COMPLETE", "NO_CHANGE"}
+    cached_progress = progress_rows_by_table or {}
+    non_pit_progress_by_table: dict[str, tuple[Any, ...] | None] = {}
+    for business_table in (
+        "stock.tdx_sector_source_snapshots",
+        "stock.tdx_sector_catalog",
+        "stock.tdx_sector_members",
+    ):
+        row = cached_progress.get(business_table)
+        if (
+            row is None
+            or row[0] is None
+            or row[1] is None
+            or row[2] not in complete_progress_states
+            or row[3] is None
+            or row[4] is None
+            or row[5] != "COMPLETE_NON_PIT_CURRENT_MEMBERSHIP"
+            or row[6] is None
+        ):
+            cursor.execute(
+                """SELECT p.industry_snapshot_id,p.concept_snapshot_id,p.status,
+                          p.expected_rows,p.verified_rows,p.quality_status,p.completed_at
+                   FROM stock.data_job_progress p
+                   JOIN stock.data_jobs j ON j.job_id=p.job_id
+                   WHERE p.target_session>=%s
+                     AND p.target_session<=%s
+                     AND p.stage_code='SOURCE_SECTOR_MEMBERS'
+                     AND p.business_table=%s
+                     AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
+                     AND p.completed_at IS NOT NULL
+                     AND p.industry_snapshot_id IS NOT NULL
+                     AND p.concept_snapshot_id IS NOT NULL
+                     AND p.expected_rows IS NOT NULL
+                     AND p.verified_rows IS NOT NULL
+                     AND p.expected_rows=p.verified_rows
+                     AND p.quality_status='COMPLETE_NON_PIT_CURRENT_MEMBERSHIP'
+                   ORDER BY p.target_session ASC,
+                            COALESCE(p.updated_at,j.updated_at) DESC,
+                            p.job_id DESC
+                   LIMIT 1""",
+                (target_session, cutoff, business_table),
+            )
+            row = cursor.fetchone()
+        non_pit_progress_by_table[business_table] = row
+    non_pit_rows = list(non_pit_progress_by_table.values())
+    if not (
+        all(
+            row is not None
+            and row[0] is not None
+            and row[1] is not None
+            and row[2] in complete_progress_states
+            and row[3] is not None
+            and row[4] is not None
+            and row[5] == "COMPLETE_NON_PIT_CURRENT_MEMBERSHIP"
+            and row[6] is not None
+            for row in non_pit_rows
+        )
+        and len({(int(row[0]), int(row[1])) for row in non_pit_rows}) == 1
+    ):
+        return False
+    np_ind_id, np_con_id = (
+        int(non_pit_rows[0][0]),
+        int(non_pit_rows[0][1]),
+    )
+    if np_ind_id == np_con_id:
+        return False
+    np_array = [np_ind_id, np_con_id]
+    cursor.execute(
+        """SELECT snapshot_id,source_kind,clock_quality
+           FROM stock.tdx_sector_source_snapshots
+           WHERE snapshot_id=ANY(%s::bigint[])""",
+        (np_array,),
+    )
+    np_meta = {int(r[0]): (str(r[1]), str(r[2])) for r in cursor.fetchall()}
+    if np_meta != {
+        np_ind_id: ("TDX_TDXHY_CFG", "UNKNOWN"),
+        np_con_id: ("TDX_INFOHARBOR_BLOCK_DAT", "UNKNOWN"),
+    }:
+        return False
+    np_count_queries = {
+        "stock.tdx_sector_source_snapshots": (
+            "SELECT count(*) FROM stock.tdx_sector_source_snapshots "
+            "WHERE snapshot_id=ANY(%s::bigint[])"
+        ),
+        "stock.tdx_sector_catalog": (
+            "SELECT count(*) FROM stock.tdx_sector_catalog "
+            "WHERE snapshot_id=ANY(%s::bigint[])"
+        ),
+        "stock.tdx_sector_members": (
+            "SELECT count(*) FROM stock.tdx_sector_members m "
+            "JOIN stock.tdx_sector_catalog c ON c.id=m.catalog_id "
+            "WHERE c.snapshot_id=ANY(%s::bigint[])"
+        ),
+    }
+    for b_tbl, b_query in np_count_queries.items():
+        cursor.execute(b_query, (np_array,))
+        actual_cnt = int(cursor.fetchone()[0] or 0)
+        prog = non_pit_progress_by_table[b_tbl]
+        if int(prog[3]) != actual_cnt or int(prog[4]) != actual_cnt:
+            return False
+    return True
+
+
 def _fast_fraction_from_scalar(val: Any) -> Fraction | None:
     """将 int/Decimal/str 精确转换为 Fraction（整数 Decimal 走快路径，语义与 Fraction(str(val)) 完全一致）。"""
     if val is None:
@@ -286,7 +397,7 @@ def _formal_t0_forward_member_inputs_in_cursor(
                          AND p.target_session<=%s
                          AND p.stage_code='SOURCE_SECTOR_MEMBERS'
                          AND p.business_table=%s
-                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE')
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
                          AND p.completed_at IS NOT NULL
                          AND p.industry_snapshot_id IS NOT NULL
                          AND p.concept_snapshot_id IS NOT NULL
@@ -773,103 +884,12 @@ def _formal_t0_forward_member_inputs_in_cursor(
                     tdx_progress_complete = False
     tdx_non_pit_only_confirmed = False
     if not snapshot_ids_by_kind["INDUSTRY"] and not snapshot_ids_by_kind["CONCEPT"]:
-        non_pit_progress_by_table: dict[str, tuple[Any, ...] | None] = {}
-        for business_table in (
-            "stock.tdx_sector_source_snapshots",
-            "stock.tdx_sector_catalog",
-            "stock.tdx_sector_members",
-        ):
-            row = progress_rows_by_table.get(business_table)
-            if (
-                row is None
-                or row[0] is None
-                or row[1] is None
-                or row[2] not in complete_progress_states
-                or row[3] is None
-                or row[4] is None
-                or row[5] != "COMPLETE_NON_PIT_CURRENT_MEMBERSHIP"
-                or row[6] is None
-            ):
-                cursor.execute(
-                    """SELECT p.industry_snapshot_id,p.concept_snapshot_id,p.status,
-                              p.expected_rows,p.verified_rows,p.quality_status,p.completed_at
-                       FROM stock.data_job_progress p
-                       JOIN stock.data_jobs j ON j.job_id=p.job_id
-                       WHERE p.target_session>=%s
-                         AND p.target_session<=%s
-                         AND p.stage_code='SOURCE_SECTOR_MEMBERS'
-                         AND p.business_table=%s
-                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE')
-                         AND p.completed_at IS NOT NULL
-                         AND p.industry_snapshot_id IS NOT NULL
-                         AND p.concept_snapshot_id IS NOT NULL
-                         AND p.expected_rows IS NOT NULL
-                         AND p.verified_rows IS NOT NULL
-                         AND p.expected_rows=p.verified_rows
-                         AND p.quality_status='COMPLETE_NON_PIT_CURRENT_MEMBERSHIP'
-                       ORDER BY p.target_session ASC,
-                                COALESCE(p.updated_at,j.updated_at) DESC,
-                                p.job_id DESC
-                       LIMIT 1""",
-                    (target_session, cutoff, business_table),
-                )
-                row = cursor.fetchone()
-            non_pit_progress_by_table[business_table] = row
-        non_pit_rows = list(non_pit_progress_by_table.values())
-        if (
-            all(
-                row is not None
-                and row[0] is not None
-                and row[1] is not None
-                and row[2] in complete_progress_states
-                and row[3] is not None
-                and row[4] is not None
-                and row[5] == "COMPLETE_NON_PIT_CURRENT_MEMBERSHIP"
-                and row[6] is not None
-                for row in non_pit_rows
-            )
-            and len({(int(row[0]), int(row[1])) for row in non_pit_rows}) == 1
-        ):
-            np_ind_id, np_con_id = (
-                int(non_pit_rows[0][0]),
-                int(non_pit_rows[0][1]),
-            )
-            np_array = [np_ind_id, np_con_id]
-            cursor.execute(
-                """SELECT snapshot_id,source_kind,clock_quality
-                   FROM stock.tdx_sector_source_snapshots
-                   WHERE snapshot_id=ANY(%s::bigint[])""",
-                (np_array,),
-            )
-            np_meta = {int(r[0]): (str(r[1]), str(r[2])) for r in cursor.fetchall()}
-            if np_ind_id != np_con_id and np_meta == {
-                np_ind_id: ("TDX_TDXHY_CFG", "UNKNOWN"),
-                np_con_id: ("TDX_INFOHARBOR_BLOCK_DAT", "UNKNOWN"),
-            }:
-                np_count_queries = {
-                    "stock.tdx_sector_source_snapshots": (
-                        "SELECT count(*) FROM stock.tdx_sector_source_snapshots "
-                        "WHERE snapshot_id=ANY(%s::bigint[])"
-                    ),
-                    "stock.tdx_sector_catalog": (
-                        "SELECT count(*) FROM stock.tdx_sector_catalog "
-                        "WHERE snapshot_id=ANY(%s::bigint[])"
-                    ),
-                    "stock.tdx_sector_members": (
-                        "SELECT count(*) FROM stock.tdx_sector_members m "
-                        "JOIN stock.tdx_sector_catalog c ON c.id=m.catalog_id "
-                        "WHERE c.snapshot_id=ANY(%s::bigint[])"
-                    ),
-                }
-                counts_match = True
-                for b_tbl, b_query in np_count_queries.items():
-                    cursor.execute(b_query, (np_array,))
-                    actual_cnt = int(cursor.fetchone()[0] or 0)
-                    prog = non_pit_progress_by_table[b_tbl]
-                    if int(prog[3]) != actual_cnt or int(prog[4]) != actual_cnt:
-                        counts_match = False
-                        break
-                tdx_non_pit_only_confirmed = counts_match
+        tdx_non_pit_only_confirmed = confirm_t0_tdx_non_pit_only_in_cursor(
+            cursor,
+            target_session=target_session,
+            cutoff=cutoff,
+            progress_rows_by_table=progress_rows_by_table,
+        )
     tdx_members_by_board: dict[tuple[str, str], dict[str, dict[str, Any]] | None] = {}
     tdx_board_unavailable_reason: dict[tuple[str, str], str] = {}
     tdx_member_symbols: dict[tuple[int, str, str], set[str]] = {}
@@ -1507,7 +1527,7 @@ def read_formal_cohort_evaluation_keys(
                          AND p.business_table='stock.tdx_sector_members'
                          AND p.industry_snapshot_id IS NOT NULL
                          AND p.concept_snapshot_id IS NOT NULL
-                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE')
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
                          AND p.completed_at IS NOT NULL
                          AND p.expected_rows IS NOT NULL
                          AND p.verified_rows=p.expected_rows

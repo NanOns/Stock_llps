@@ -1883,7 +1883,7 @@ def read_formal_cohort_observation_manifest(
                          AND p.business_table='stock.tdx_sector_members'
                          AND p.industry_snapshot_id IS NOT NULL
                          AND p.concept_snapshot_id IS NOT NULL
-                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE')
+                         AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
                          AND p.completed_at IS NOT NULL
                          AND p.expected_rows IS NOT NULL
                          AND p.verified_rows=p.expected_rows

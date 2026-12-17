@@ -2522,6 +2522,7 @@ def _execute_baostock_source_stage(
                     and resolved_target_capture > 0
                     else None
                 ),
+                allow_from_completed=True,
             )
         return {
             "status": "INCOMPLETE",

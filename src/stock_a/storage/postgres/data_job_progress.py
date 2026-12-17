@@ -2352,6 +2352,7 @@ def mark_progress_unavailable(
     industry_snapshot_id: int | None = None,
     concept_snapshot_id: int | None = None,
     rule_ids: Sequence[str] | None = None,
+    allow_from_completed: bool = False,
 ) -> None:
     """将有局部输入缺口的表单元留为未计算。"""
     if status not in {"NOT_COMPUTED", "NOT_DUE", "BLOCKED", "INCOMPLETE"}:
@@ -2375,9 +2376,14 @@ def mark_progress_unavailable(
             "DATA_JOB_OUTPUT_IDENTITY_INVALID",
             "未计算进度规则范围必须为唯一非空规则ID集合",
         )
+    allowed_prev_statuses = (
+        "('NOT_STARTED','RUNNING','NO_CHANGE','COMPLETED')"
+        if allow_from_completed
+        else "('NOT_STARTED','RUNNING')"
+    )
     with source_raw._transaction(config, write=True) as (_connection, cursor, _scope):
         cursor.execute(
-            """UPDATE stock.data_job_progress
+            f"""UPDATE stock.data_job_progress
                SET status=%s,error_code=%s,error_message=%s,
                    source_capture_id=coalesce(%s,source_capture_id),
                    profile_revision=coalesce(%s,profile_revision),
@@ -2389,7 +2395,7 @@ def mark_progress_unavailable(
                    concept_snapshot_id=coalesce(%s,concept_snapshot_id),
                    updated_at=clock_timestamp(),completed_at=NULL
                WHERE job_id=%s AND stage_code=%s AND target_session=%s
-                 AND business_table=%s AND status IN ('NOT_STARTED','RUNNING')""",
+                 AND business_table=%s AND status IN {allowed_prev_statuses}""",
             (
                 status,
                 error_code,

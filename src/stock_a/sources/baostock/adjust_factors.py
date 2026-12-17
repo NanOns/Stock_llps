@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -71,6 +71,7 @@ class BaoAdjustFactorSeries:
     observed_completed_at: datetime | None = None
     query_end_date: date | None = None
     qfq_source_mode: str = LOCAL_QFQ_SOURCE_MODE
+    _factor_dates: tuple[date, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.coverage_status not in {"COMPLETE_EVENTS", "COMPLETE_NO_EVENTS"}:
@@ -127,6 +128,11 @@ class BaoAdjustFactorSeries:
                     f"{self.source_symbol} 存在晚于观察基准日 {self.observed_through_session} 的因子事件 "
                     f"{self.rows[-1].divid_operate_date}",
                 )
+        object.__setattr__(
+            self,
+            "_factor_dates",
+            tuple(row.divid_operate_date for row in self.rows),
+        )
 
 
 def parse_positive_decimal(
@@ -458,7 +464,7 @@ def resolve_applicable_fore_adjust_factor(
     if series.coverage_status == "COMPLETE_NO_EVENTS":
         return Decimal("1")
 
-    factor_dates = [r.divid_operate_date for r in series.rows]
+    factor_dates = series._factor_dates
     idx = bisect_right(factor_dates, session_date) - 1
     if idx < 0:
         raise BaoAdjustFactorError(
@@ -652,6 +658,80 @@ def compute_local_qfq_payload_from_stored_raw_row(
     return payload, factor
 
 
+_NON_PRICE_PRICE_FIELDS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("OPEN", "raw_open", "raw_open_quality", "qfq_open", "qfq_open_quality"),
+    ("HIGH", "raw_high", "raw_high_quality", "qfq_high", "qfq_high_quality"),
+    ("LOW", "raw_low", "raw_low_quality", "qfq_low", "qfq_low_quality"),
+    ("CLOSE", "raw_close", "raw_close_quality", "qfq_close", "qfq_close_quality"),
+    (
+        "PRECLOSE",
+        "raw_preclose",
+        "raw_preclose_quality",
+        "qfq_preclose",
+        "qfq_preclose_quality",
+    ),
+)
+_NON_PRICE_NUMERIC_SPECS: tuple[
+    tuple[str, str, str, str | None, str, str, str | None], ...
+] = (
+    (
+        "VOLUME",
+        "raw_volume",
+        "volume_quality",
+        "volume_unit_status",
+        "qfq_volume",
+        "qfq_volume_quality",
+        "qfq_volume_unit_status",
+    ),
+    (
+        "AMOUNT",
+        "raw_amount",
+        "amount_quality",
+        "amount_unit_status",
+        "qfq_amount",
+        "qfq_amount_quality",
+        "qfq_amount_unit_status",
+    ),
+    (
+        "TURN",
+        "raw_turn_value",
+        "raw_turn_quality",
+        None,
+        "qfq_turn_value",
+        "qfq_turn_quality",
+        None,
+    ),
+)
+_NON_PRICE_TEXT_SPECS: tuple[tuple[str, str, str, str, str], ...] = (
+    (
+        "TRADESTATUS",
+        "raw_tradestatus_value",
+        "raw_tradestatus_quality",
+        "qfq_tradestatus_value",
+        "qfq_tradestatus_quality",
+    ),
+    (
+        "IS_ST",
+        "raw_is_st_value",
+        "raw_is_st_quality",
+        "qfq_is_st_value",
+        "qfq_is_st_quality",
+    ),
+)
+
+
+def _quality_equal(rq: Any, qq: Any) -> bool:
+    if rq is None or qq is None:
+        return False
+    return str(rq) == str(qq)
+
+
+def _decimal_equal(qv: Any, rv: Any) -> bool:
+    if isinstance(qv, Decimal) and isinstance(rv, Decimal):
+        return qv == rv
+    return Decimal(str(qv)) == Decimal(str(rv))
+
+
 def compare_stored_raw_qfq_non_price_and_quality(
     row: Mapping[str, Any],
 ) -> tuple[bool, tuple[str, ...]]:
@@ -665,61 +745,27 @@ def compare_stored_raw_qfq_non_price_and_quality(
     """
     mismatches: list[str] = []
 
-    def _quality_equal(rq: Any, qq: Any) -> bool:
-        if rq is None or qq is None:
-            return False
-        return str(rq) == str(qq)
-
     # 1. 聚合价格质量
     if not _quality_equal(row.get("price_quality"), row.get("qfq_price_quality")):
         mismatches.append("PRICE_QUALITY_MISMATCH")
 
     # 2. 五价字段质量及非 OBSERVED 时的 QFQ 空值约束
-    for field_name in ("open", "high", "low", "close", "preclose"):
-        rq = row.get(f"raw_{field_name}_quality")
-        qq = row.get(f"qfq_{field_name}_quality")
-        rv = row.get(f"raw_{field_name}")
-        qv = row.get(f"qfq_{field_name}")
+    for label, rv_col, rq_col, qv_col, qq_col in _NON_PRICE_PRICE_FIELDS:
+        rq = row.get(rq_col)
+        qq = row.get(qq_col)
+        rv = row.get(rv_col)
+        qv = row.get(qv_col)
         if not _quality_equal(rq, qq):
-            mismatches.append(f"QFQ_{field_name.upper()}_QUALITY_MISMATCH")
+            mismatches.append(f"QFQ_{label}_QUALITY_MISMATCH")
             continue
         if str(rq) == "OBSERVED" and rv is not None:
             if qv is None:
-                mismatches.append(f"QFQ_{field_name.upper()}_MISSING")
+                mismatches.append(f"QFQ_{label}_MISSING")
         elif qv is not None:
-            mismatches.append(f"QFQ_{field_name.upper()}_STALE_VALUE")
+            mismatches.append(f"QFQ_{label}_STALE_VALUE")
 
     # 3. 数值活动字段（量、额、换手）：质量 + 单位状态 + 精确数值
-    numeric_specs = (
-        (
-            "VOLUME",
-            "raw_volume",
-            "volume_quality",
-            "volume_unit_status",
-            "qfq_volume",
-            "qfq_volume_quality",
-            "qfq_volume_unit_status",
-        ),
-        (
-            "AMOUNT",
-            "raw_amount",
-            "amount_quality",
-            "amount_unit_status",
-            "qfq_amount",
-            "qfq_amount_quality",
-            "qfq_amount_unit_status",
-        ),
-        (
-            "TURN",
-            "raw_turn_value",
-            "raw_turn_quality",
-            None,
-            "qfq_turn_value",
-            "qfq_turn_quality",
-            None,
-        ),
-    )
-    for label, r_col, rq_col, ru_col, q_col, qq_col, qu_col in numeric_specs:
+    for label, r_col, rq_col, ru_col, q_col, qq_col, qu_col in _NON_PRICE_NUMERIC_SPECS:
         rq = row.get(rq_col)
         qq = row.get(qq_col)
         rv = row.get(r_col)
@@ -727,7 +773,7 @@ def compare_stored_raw_qfq_non_price_and_quality(
         if not _quality_equal(rq, qq):
             mismatches.append(f"QFQ_{label}_QUALITY_MISMATCH")
         elif str(rq) == "OBSERVED" and rv is not None:
-            if qv is None or Decimal(str(qv)) != Decimal(str(rv)):
+            if qv is None or not _decimal_equal(qv, rv):
                 mismatches.append(f"QFQ_{label}_VALUE_MISMATCH")
         elif qv is not None:
             mismatches.append(f"QFQ_{label}_STALE_VALUE")
@@ -738,23 +784,7 @@ def compare_stored_raw_qfq_non_price_and_quality(
                 mismatches.append(f"QFQ_{label}_UNIT_MISMATCH")
 
     # 4. 文本制度字段（停复牌、ST）：质量 + 值
-    text_specs = (
-        (
-            "TRADESTATUS",
-            "raw_tradestatus_value",
-            "raw_tradestatus_quality",
-            "qfq_tradestatus_value",
-            "qfq_tradestatus_quality",
-        ),
-        (
-            "IS_ST",
-            "raw_is_st_value",
-            "raw_is_st_quality",
-            "qfq_is_st_value",
-            "qfq_is_st_quality",
-        ),
-    )
-    for label, r_col, rq_col, q_col, qq_col in text_specs:
+    for label, r_col, rq_col, q_col, qq_col in _NON_PRICE_TEXT_SPECS:
         rq = row.get(rq_col)
         qq = row.get(qq_col)
         rv = row.get(r_col)

@@ -442,7 +442,7 @@ def _read_tdx_board_catalog_in_cursor(
                WHERE p.target_session>=%s
                  AND p.target_session<=%s
                  AND p.business_table='stock.tdx_sector_members'
-                 AND p.status IN ('COMPLETED','ALREADY_COMPLETE')
+                 AND p.status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
                  AND p.completed_at IS NOT NULL
                  AND p.industry_snapshot_id IS NOT NULL
                  AND p.concept_snapshot_id IS NOT NULL

@@ -390,7 +390,7 @@ def has_unadopted_legacy_adjust_factors(
         or "postgresql" not in config
     ):
         return False
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=30000) as (
         _conn,
         cursor,
         _scope,
@@ -924,7 +924,7 @@ def plan_legacy_qfq_factor_adoption(
     - 存量已有合法 QFQ 历史不因新增因子表尚未初始化而失效；
     - 仅统计当前活跃/存量证券中缺少 0131 因子覆盖的清单，用于授权后的首次有界单股因子补齐与同基准对账。
     """
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _conn,
         cursor,
         _scope,
@@ -932,25 +932,31 @@ def plan_legacy_qfq_factor_adoption(
         tables_ready = adjust_factor_tables_available(cursor)
         cursor.execute(
             """
-            SELECT min(session_date),
+            SELECT source_symbol,
+                   min(session_date),
                    max(session_date),
-                   count(DISTINCT session_date),
-                   count(DISTINCT source_symbol),
                    count(*),
                    count(*) FILTER (WHERE qfq_close IS NOT NULL)
             FROM stock.source_raw_daily
-            """
-        )
-        min_d, max_d, day_cnt, all_sym_cnt, total_rows, qfq_rows = cursor.fetchone()
-        eff_target = target_session or max_d
-        cursor.execute(
-            """
-            SELECT DISTINCT source_symbol
-            FROM stock.source_raw_daily
+            GROUP BY source_symbol
             ORDER BY source_symbol
             """
         )
-        all_stored_syms = [str(r[0]).upper() for r in cursor.fetchall()]
+        sym_agg_rows = cursor.fetchall()
+        all_stored_syms = [str(r[0]).upper() for r in sym_agg_rows if r[0] is not None]
+        all_sym_cnt = len(all_stored_syms)
+        min_d = min((r[1] for r in sym_agg_rows if r[1] is not None), default=None)
+        max_d = max((r[2] for r in sym_agg_rows if r[2] is not None), default=None)
+        total_rows = sum(int(r[3] or 0) for r in sym_agg_rows)
+        qfq_rows = sum(int(r[4] or 0) for r in sym_agg_rows)
+        cursor.execute(
+            """
+            SELECT count(DISTINCT session_date)
+            FROM stock.source_raw_daily
+            """
+        )
+        day_cnt = int((cursor.fetchone() or (0,))[0] or 0)
+        eff_target = target_session or max_d
 
         active_syms: list[str] = []
         if eff_target is not None:

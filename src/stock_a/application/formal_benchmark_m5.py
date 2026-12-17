@@ -502,6 +502,21 @@ def _verified_qfq_close_with_basis(
             "QFQ2_SUPPLIER_REBASED_T0_AND_ENDPOINT_COMPARABLE_NON_PIT",
         )
 
+    # 若冻结 P0 本身即来自当前 t0_cap 且价格在容差内一致，且 [t0_session, session] 已通过
+    # qfq_series_economically_comparable 证明全程同经济坐标（如换基后重算的 T0 观察），
+    # 则 frozen_p0 与 ep_close 处于同一合法前复权坐标，不应被 without_rebase_span 误拒。
+    if (
+        frozen_capture_id is not None
+        and type(t0_cap) is int
+        and t0_cap == frozen_capture_id
+        and abs(t0_close - frozen_p0) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+    ):
+        return (
+            frozen_p0,
+            ep_close,
+            "QFQ2_CROSS_CAPTURE_ECONOMICALLY_COMPARABLE_AND_MATCHES_FROZEN_T0_CLOSE",
+        )
+
     without_rebase_span = session == t0_session or qfq_series_comparable_without_rebase(
         by_session,
         t0_session,
@@ -596,6 +611,7 @@ def _verified_full_qfq_path(
     trade_status_by_symbol_session: Mapping[tuple[str, date], set[str]],
     all_sessions: Sequence[date] | None = None,
     return_effective_p0: bool = False,
+    out_failure_reason: list[str] | None = None,
 ) -> dict[date, Fraction] | tuple[Fraction, dict[date, Fraction]] | None:
     """用单次覆盖响应或跨捕获连续经济坐标证明形成严格 T0..endpoint 路径。"""
     if frozen_p0 is None:
@@ -665,6 +681,7 @@ def _verified_full_qfq_path(
         BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE,
         qfq_series_comparable_without_rebase,
         qfq_series_economically_comparable,
+        trade_status_state_from_pg_row,
     )
 
     by_session = _symbol_session_row_map(
@@ -695,6 +712,13 @@ def _verified_full_qfq_path(
         frozen_capture_id is None or t0_cap != frozen_capture_id
     ):
         effective_p0 = t0_close
+    elif (
+        frozen_capture_id is not None
+        and type(t0_cap) is int
+        and t0_cap == frozen_capture_id
+        and abs(t0_close - frozen_p0) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE
+    ):
+        effective_p0 = frozen_p0
     elif abs(t0_close - frozen_p0) <= BAOSTOCK_QFQ_PRICE_COMPARE_TOLERANCE and (
         t0_session == endpoint_session
         or qfq_series_comparable_without_rebase(
@@ -708,6 +732,7 @@ def _verified_full_qfq_path(
     else:
         return None
     cross_path: dict[date, Fraction] = {}
+    saw_confirmed_mid_suspension = False
     for session in path_sessions:
         session_statuses = trade_status_by_symbol_session.get(
             (source_symbol, session), set()
@@ -722,8 +747,21 @@ def _verified_full_qfq_path(
             return None
         close = _row_is_actual_qfq(row, directory_trade_status=session_directory_status)
         if close is None:
+            row_trade_state, _ = trade_status_state_from_pg_row(
+                row, price_coordinate="FORWARD_ADJUSTED"
+            )
+            if (
+                session_directory_status == "SUSPENDED"
+                or row_trade_state == "CONFIRMED_SUSPENSION"
+            ):
+                saw_confirmed_mid_suspension = True
+                continue
             return None
         cross_path[session] = close
+    if saw_confirmed_mid_suspension:
+        if out_failure_reason is not None:
+            out_failure_reason.append("CONFIRMED_MID_PATH_SUSPENSION")
+        return None
     return (effective_p0, cross_path) if return_effective_p0 else cross_path
 
 
@@ -1112,6 +1150,8 @@ def _basket_endpoint(
     # 严格路径指标只用每个会话均有同T0锚定坐标的实际收盘；估值不填造OHLC/close。
     closes: dict[str, dict[date, tuple[Fraction | None, str | None, str]]] = {}
     strict_path_complete = True
+    strict_path_confirmed_mid_suspension = False
+    strict_path_other_incomplete = False
     for member in members:
         sym = str(member["source_symbol"])
         close_map: dict[date, tuple[Fraction | None, str | None, str]] = {}
@@ -1120,6 +1160,7 @@ def _basket_endpoint(
             member_frozen_cap = _parse_qfq_capture_from_coord(
                 member.get("coordinate_id")
             )
+        path_fail_reason: list[str] = []
         full_path_res = _verified_full_qfq_path(
             source_symbol=sym,
             t0_session=t0_session,
@@ -1132,10 +1173,15 @@ def _basket_endpoint(
             trade_status_by_symbol_session=trade_status_by_symbol_session,
             all_sessions=all_sessions,
             return_effective_p0=True,
+            out_failure_reason=path_fail_reason,
         )
         anchor_token = f"T0_ANCHORED:{t0_session.isoformat()}:{sym}"
         if full_path_res is None:
             strict_path_complete = False
+            if "CONFIRMED_MID_PATH_SUSPENSION" in path_fail_reason:
+                strict_path_confirmed_mid_suspension = True
+            else:
+                strict_path_other_incomplete = True
             close_map[t0_session] = (member.get("p0"), anchor_token, "UNKNOWN")
             for session in path_sessions:
                 close_map[session] = (None, anchor_token, "UNKNOWN")
@@ -1165,7 +1211,12 @@ def _basket_endpoint(
             "STRICT_PATH_QFQ2_RESPONSE_COVERS_T0_THROUGH_ENDPOINT_AND_MATCHES_FROZEN_T0_CLOSE"
         )
     elif quality != "MARKED_ESTIMATE":
-        reasons.append("STRICT_CLOSE_PATH_INCOMPLETE")
+        if strict_path_confirmed_mid_suspension and not strict_path_other_incomplete:
+            reasons.append(
+                "CONFIRMED_MID_PATH_SUSPENSION_EXCLUDED_FROM_STRICT_CLOSE_PATH"
+            )
+        else:
+            reasons.append("STRICT_CLOSE_PATH_INCOMPLETE")
     return {
         "outcome_quality": quality,
         "basket_member_count": len(members),
@@ -1610,6 +1661,20 @@ def produce_formal_benchmarks_and_m5_for_t0(
         )
         verified_snapshot_ids_by_pit = legal_t0_snaps["snapshot_ids_by_pit"]
         snapshot_meta_by_id = legal_t0_snaps["snapshot_meta_by_id"]
+        t0_tdx_non_pit_only_confirmed = False
+        if (
+            not verified_snapshot_ids_by_pit[False]["INDUSTRY"]
+            or not verified_snapshot_ids_by_pit[True]["INDUSTRY"]
+        ):
+            from stock_a.storage.postgres.data_job_formal_completion import (
+                confirm_t0_tdx_non_pit_only_in_cursor,
+            )
+
+            t0_tdx_non_pit_only_confirmed = confirm_t0_tdx_non_pit_only_in_cursor(
+                cursor,
+                target_session=t0_session,
+                cutoff=research_cutoff,
+            )
 
         all_snapshot_ids = sorted(
             set(
@@ -3857,6 +3922,11 @@ def produce_formal_benchmarks_and_m5_for_t0(
                                 and obs_industry_no_conflict
                                 and symbol not in identity_conflicts
                             )
+                            obs_industry_no_t0_snapshot_confirmed = (
+                                not obs_ind_snaps
+                                and t0_tdx_non_pit_only_confirmed
+                                and symbol not in identity_conflicts
+                            )
                             obs_is_suspended_t0 = trade_status_by_symbol_session.get(
                                 (symbol, t0_session)
                             ) == {"SUSPENDED"}
@@ -3879,7 +3949,10 @@ def produce_formal_benchmarks_and_m5_for_t0(
                             )
                             if (
                                 universe_complete
-                                and obs_industry_snapshot_present
+                                and (
+                                    obs_industry_snapshot_present
+                                    or obs_industry_no_t0_snapshot_confirmed
+                                )
                                 and obs_t0_price_confirmed
                                 and obs_upstream_features_complete
                                 and "TARGET_M5_FEATURES_OR_INDUSTRY_UNKNOWN"
@@ -4150,6 +4223,13 @@ def produce_formal_benchmarks_and_m5_for_t0(
                     reason_codes=EXCLUDED.reason_codes,updated_at=now()""",
                 target_rows,
             )
+        valid_target_keys = sorted({f"OBS:{row[0]}" for row in obs_rows})
+        cursor.execute(
+            """DELETE FROM stock.formal_forward_benchmarks
+               WHERE t0_session=%s
+                 AND NOT (target_key = ANY(%s::text[]))""",
+            (t0_session, valid_target_keys),
+        )
         if benchmark_rows:
             cursor.executemany(
                 """INSERT INTO stock.formal_forward_benchmarks (

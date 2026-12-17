@@ -721,22 +721,70 @@ def read_verified_price_symbol_days_in_cursor(
     verified_join_sql, verified_where_sql = _build_verified_price_join_and_where_sql(
         raw=raw, day_expr="p.session_date"
     )
+    narrow_cols = (
+        "source_symbol, source_code, session_date, "
+        "raw_source_capture_id, qfq_source_capture_id, "
+        "bar_status, bar_reason, qfq_bar_status, qfq_bar_reason, "
+        "price_quality, qfq_price_quality, "
+        "raw_tradestatus_quality, raw_tradestatus_value, "
+        "qfq_tradestatus_quality, qfq_tradestatus_value"
+    )
+    sym_set = set(ordered_syms)
+    filter_sym_in_sql = len(ordered_syms) <= 500
+    is_real_pg = getattr(cursor, "connection", None) is not None
+    prev_nestloop: str | None = None
+    if is_real_pg:
+        cursor.execute("SHOW enable_nestloop")
+        nl_row = cursor.fetchone()
+        prev_nestloop = (
+            str(nl_row[0]).lower() if nl_row and nl_row[0] is not None else "on"
+        )
+        cursor.execute("SET LOCAL enable_nestloop = off")
+        cursor.execute("SET LOCAL work_mem = '64MB'")
 
     verified_by_symbol: dict[str, set[date]] = {}
-    for start in range(0, len(ordered_days), 60):
-        day_chunk = ordered_days[start : start + 60]
-        cursor.execute(
-            f"""SELECT p.source_symbol, p.session_date
-                FROM stock.source_raw_daily p
-                {verified_join_sql}
-                WHERE p.session_date = ANY(%s::date[])
-                  AND p.source_symbol = ANY(%s::text[])
-                  AND {verified_where_sql}""",
-            (coord_u, flag, day_chunk, ordered_syms),
-        )
-        for sym_v, day_v in cursor.fetchall():
-            if sym_v and type(day_v) is date:
-                verified_by_symbol.setdefault(str(sym_v).upper(), set()).add(day_v)
+    try:
+        for start in range(0, len(ordered_days), 60):
+            day_chunk = ordered_days[start : start + 60]
+            if filter_sym_in_sql:
+                cursor.execute(
+                    f"""WITH p AS MATERIALIZED (
+                            SELECT {narrow_cols}
+                            FROM stock.source_raw_daily
+                            WHERE session_date = ANY(%s::date[])
+                              AND source_symbol = ANY(%s::text[])
+                        )
+                        SELECT p.source_symbol, p.session_date
+                        FROM p
+                        {verified_join_sql}
+                        WHERE {verified_where_sql}""",
+                    (day_chunk, ordered_syms, coord_u, flag),
+                )
+            else:
+                cursor.execute(
+                    f"""WITH p AS MATERIALIZED (
+                            SELECT {narrow_cols}
+                            FROM stock.source_raw_daily
+                            WHERE session_date = ANY(%s::date[])
+                        )
+                        SELECT p.source_symbol, p.session_date
+                        FROM p
+                        {verified_join_sql}
+                        WHERE {verified_where_sql}""",
+                    (day_chunk, coord_u, flag),
+                )
+            for sym_v, day_v in cursor.fetchall():
+                if sym_v and type(day_v) is date:
+                    sym_u = str(sym_v).upper()
+                    if filter_sym_in_sql or sym_u in sym_set:
+                        verified_by_symbol.setdefault(sym_u, set()).add(day_v)
+    finally:
+        if prev_nestloop is not None:
+            cursor.execute(
+                "SET LOCAL enable_nestloop = on"
+                if prev_nestloop == "on"
+                else "SET LOCAL enable_nestloop = off"
+            )
     return verified_by_symbol
 
 
@@ -772,22 +820,34 @@ def read_verified_suspended_nobar_pairs_in_cursor(
     verified_join_sql, verified_where_sql = _build_verified_price_join_and_where_sql(
         raw=raw, day_expr="p.session_date"
     )
+    narrow_cols = (
+        "source_symbol, source_code, session_date, "
+        "raw_source_capture_id, qfq_source_capture_id, "
+        "bar_status, bar_reason, qfq_bar_status, qfq_bar_reason, "
+        "price_quality, qfq_price_quality, "
+        "raw_tradestatus_quality, raw_tradestatus_value, "
+        "qfq_tradestatus_quality, qfq_tradestatus_value"
+    )
     verified_pairs: set[tuple[str, date]] = set()
     for start in range(0, len(ordered_days), 60):
         day_chunk = ordered_days[start : start + 60]
         cursor.execute(
-            f"""SELECT p.source_symbol, p.session_date
-                FROM stock.source_raw_daily p
+            f"""WITH p AS MATERIALIZED (
+                    SELECT {narrow_cols}
+                    FROM stock.source_raw_daily
+                    WHERE source_symbol = ANY(%s::text[])
+                      AND session_date = ANY(%s::date[])
+                      AND {bar_col} = 'TARGET_MISSING'
+                      AND {qual_col} = 'UNKNOWN'
+                      AND {ts_col}::text IS DISTINCT FROM '1'
+                )
+                SELECT p.source_symbol, p.session_date
+                FROM p
                 {verified_join_sql}
-                WHERE p.source_symbol = ANY(%s::text[])
-                  AND p.session_date = ANY(%s::date[])
-                  AND p.{bar_col} = 'TARGET_MISSING'
-                  AND p.{qual_col} = 'UNKNOWN'
-                  AND p.{ts_col}::text IS DISTINCT FROM '1'
-                  AND u.id IS NOT NULL
+                WHERE u.id IS NOT NULL
                   AND d.trade_status = 'SUSPENDED'
                   AND {verified_where_sql}""",
-            (coord_u, flag, ordered_syms, day_chunk),
+            (ordered_syms, day_chunk, coord_u, flag),
         )
         for row in cursor.fetchall():
             if row[0] and type(row[1]) is date:
@@ -915,7 +975,7 @@ def read_verified_price_symbol_days(
     """S07：只读事务批量读取各证券在指定价格坐标下已核验合法覆盖的交易日集合。"""
     if not sessions or not symbols:
         return {}
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _conn,
         cursor,
         _scope,
@@ -1064,6 +1124,7 @@ def invalidate_module_session_completeness_in_cursor(
     target_sessions: Sequence[date],
     status: str = "STALE",
     scope_key: str | None = None,
+    exclude_scope_keys: Sequence[str] | None = None,
     invalidated_reason: str = "UPSTREAM_SOURCE_CHANGED",
     upsert_missing: bool = True,
 ) -> list[date]:
@@ -1123,18 +1184,36 @@ def invalidate_module_session_completeness_in_cursor(
             )
         return sorted({r[0] for r in cursor.fetchall() if type(r[0]) is date})
 
-    cursor.execute(
-        """UPDATE stock.module_session_completeness
-           SET completeness_status = %s,
-               due_cutoff_session = NULL,
-               verified_research_cutoff = NULL,
-               invalidated_reason = %s,
-               updated_at = clock_timestamp()
-           WHERE module_code = %s
-             AND target_session = ANY(%s::date[])
-           RETURNING target_session""",
-        (status, invalidated_reason, norm_mod, ordered),
+    excluded_scopes = sorted(
+        {str(k).strip() for k in (exclude_scope_keys or ()) if str(k or "").strip()}
     )
+    if excluded_scopes:
+        cursor.execute(
+            """UPDATE stock.module_session_completeness
+               SET completeness_status = %s,
+                   due_cutoff_session = NULL,
+                   verified_research_cutoff = NULL,
+                   invalidated_reason = %s,
+                   updated_at = clock_timestamp()
+               WHERE module_code = %s
+                 AND target_session = ANY(%s::date[])
+                 AND NOT (scope_key = ANY(%s::text[]))
+               RETURNING target_session""",
+            (status, invalidated_reason, norm_mod, ordered, excluded_scopes),
+        )
+    else:
+        cursor.execute(
+            """UPDATE stock.module_session_completeness
+               SET completeness_status = %s,
+                   due_cutoff_session = NULL,
+                   verified_research_cutoff = NULL,
+                   invalidated_reason = %s,
+                   updated_at = clock_timestamp()
+               WHERE module_code = %s
+                 AND target_session = ANY(%s::date[])
+               RETURNING target_session""",
+            (status, invalidated_reason, norm_mod, ordered),
+        )
     affected = {r[0] for r in cursor.fetchall() if type(r[0]) is date}
     if upsert_missing:
         missing_days = [d for d in ordered if d not in affected]
@@ -1195,7 +1274,7 @@ def invalidate_module_session_completeness_in_cursor(
                 # PG 约束禁止 FEP_BASELINE 使用 'DEFAULT'，其精确子键由
                 # invalidate_fep_covering_sessions_in_cursor 覆盖，此处不写非法 DEFAULT。
                 pass
-            else:
+            elif "DEFAULT" not in excluded_scopes:
                 cursor.execute(
                     """INSERT INTO stock.module_session_completeness (
                            module_code,

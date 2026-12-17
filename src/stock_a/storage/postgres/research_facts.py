@@ -466,6 +466,7 @@ def _invalidate_downstream_stats_in_cursor(
                 cursor,
                 module_code="COHORT_STATS",
                 target_sessions=(target_session,),
+                exclude_scope_keys=None if invalidate_s2_t1 else ("S2_T1",),
                 invalidated_reason="UPSTREAM_SOURCE_CHANGED",
             )
         if invalidate_s2_t1:

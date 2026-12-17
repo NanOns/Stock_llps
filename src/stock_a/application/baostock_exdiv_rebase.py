@@ -456,7 +456,7 @@ def backfill_ex_dividend_qfq_history(
     unit_versions_by_sym: dict[str, set[str]] = {sym: set() for sym in target_symbols}
     unit_contracts_by_version: dict[str, BaoUnitContract] = {}
 
-    with source_raw._transaction(config, write=False, statement_timeout_ms=15000) as (
+    with source_raw._transaction(config, write=False, statement_timeout_ms=60000) as (
         _conn,
         cursor,
         _scope,
@@ -1125,112 +1125,153 @@ def backfill_ex_dividend_qfq_history(
                     query_completed_at,
                 ),
             )
-            sym_updated = 0
-            for item in sym_rows:
-                sdate = item["session_date"]
-                cursor.execute(
-                    """
-                    UPDATE stock.source_raw_daily
-                    SET qfq_source_capture_id = %s,
-                        qfq_open = %s,
-                        qfq_open_quality = %s,
-                        qfq_open_reason = %s,
-                        qfq_high = %s,
-                        qfq_high_quality = %s,
-                        qfq_high_reason = %s,
-                        qfq_low = %s,
-                        qfq_low_quality = %s,
-                        qfq_low_reason = %s,
-                        qfq_close = %s,
-                        qfq_close_quality = %s,
-                        qfq_close_reason = %s,
-                        qfq_preclose = %s,
-                        qfq_preclose_quality = %s,
-                        qfq_preclose_reason = %s,
-                        qfq_price_quality = %s,
-                        qfq_price_reason = %s,
-                        qfq_volume = %s,
-                        qfq_volume_quality = %s,
-                        qfq_volume_reason = %s,
-                        qfq_volume_unit_status = %s,
-                        qfq_amount = %s,
-                        qfq_amount_quality = %s,
-                        qfq_amount_reason = %s,
-                        qfq_amount_unit_status = %s,
-                        qfq_turn_value = %s,
-                        qfq_turn_quality = %s,
-                        qfq_turn_reason = %s,
-                        qfq_tradestatus_value = %s,
-                        qfq_tradestatus_quality = %s,
-                        qfq_tradestatus_reason = %s,
-                        qfq_is_st_value = %s,
-                        qfq_is_st_quality = %s,
-                        qfq_is_st_reason = %s,
-                        qfq_bar_status = %s,
-                        qfq_bar_reason = %s,
-                        qfq_response_session_date = %s,
-                        qfq_response_source_code = %s,
-                        qfq_adjustflag = 2,
-                        qfq_response_fields = %s,
-                        qfq_observed_started_at = %s,
-                        qfq_observed_completed_at = %s
-                    WHERE source_symbol = %s
-                      AND session_date = %s
-                    """,
-                    (
-                        new_qfq_capture_id,
-                        item["qfq_open"],
-                        item["qfq_open_quality"],
-                        item["qfq_open_reason"],
-                        item["qfq_high"],
-                        item["qfq_high_quality"],
-                        item["qfq_high_reason"],
-                        item["qfq_low"],
-                        item["qfq_low_quality"],
-                        item["qfq_low_reason"],
-                        item["qfq_close"],
-                        item["qfq_close_quality"],
-                        item["qfq_close_reason"],
-                        item["qfq_preclose"],
-                        item["qfq_preclose_quality"],
-                        item["qfq_preclose_reason"],
-                        item["qfq_price_quality"],
-                        item["qfq_price_reason"],
-                        item["qfq_volume"],
-                        item["qfq_volume_quality"],
-                        item["qfq_volume_reason"],
-                        item["qfq_volume_unit_status"],
-                        item["qfq_amount"],
-                        item["qfq_amount_quality"],
-                        item["qfq_amount_reason"],
-                        item["qfq_amount_unit_status"],
-                        item["qfq_turn_value"],
-                        item["qfq_turn_quality"],
-                        item["qfq_turn_reason"],
-                        item["qfq_tradestatus_value"],
-                        item["qfq_tradestatus_quality"],
-                        item["qfq_tradestatus_reason"],
-                        item["qfq_is_st_value"],
-                        item["qfq_is_st_quality"],
-                        item["qfq_is_st_reason"],
-                        item["qfq_bar_status"],
-                        item["qfq_bar_reason"],
-                        item["qfq_response_session_date"],
-                        item["qfq_response_source_code"],
-                        sym_fields,
-                        query_started_at,
-                        query_completed_at,
-                        sym,
-                        sdate,
-                    ),
+            _update_qfq_sql = """
+                UPDATE stock.source_raw_daily
+                SET qfq_source_capture_id = %s,
+                    qfq_open = %s,
+                    qfq_open_quality = %s,
+                    qfq_open_reason = %s,
+                    qfq_high = %s,
+                    qfq_high_quality = %s,
+                    qfq_high_reason = %s,
+                    qfq_low = %s,
+                    qfq_low_quality = %s,
+                    qfq_low_reason = %s,
+                    qfq_close = %s,
+                    qfq_close_quality = %s,
+                    qfq_close_reason = %s,
+                    qfq_preclose = %s,
+                    qfq_preclose_quality = %s,
+                    qfq_preclose_reason = %s,
+                    qfq_price_quality = %s,
+                    qfq_price_reason = %s,
+                    qfq_volume = %s,
+                    qfq_volume_quality = %s,
+                    qfq_volume_reason = %s,
+                    qfq_volume_unit_status = %s,
+                    qfq_amount = %s,
+                    qfq_amount_quality = %s,
+                    qfq_amount_reason = %s,
+                    qfq_amount_unit_status = %s,
+                    qfq_turn_value = %s,
+                    qfq_turn_quality = %s,
+                    qfq_turn_reason = %s,
+                    qfq_tradestatus_value = %s,
+                    qfq_tradestatus_quality = %s,
+                    qfq_tradestatus_reason = %s,
+                    qfq_is_st_value = %s,
+                    qfq_is_st_quality = %s,
+                    qfq_is_st_reason = %s,
+                    qfq_bar_status = %s,
+                    qfq_bar_reason = %s,
+                    qfq_response_session_date = %s,
+                    qfq_response_source_code = %s,
+                    qfq_adjustflag = 2,
+                    qfq_response_fields = %s,
+                    qfq_observed_started_at = %s,
+                    qfq_observed_completed_at = %s
+                WHERE source_symbol = %s
+                  AND session_date = %s
+            """
+            sym_param_rows = [
+                (
+                    new_qfq_capture_id,
+                    item["qfq_open"],
+                    item["qfq_open_quality"],
+                    item["qfq_open_reason"],
+                    item["qfq_high"],
+                    item["qfq_high_quality"],
+                    item["qfq_high_reason"],
+                    item["qfq_low"],
+                    item["qfq_low_quality"],
+                    item["qfq_low_reason"],
+                    item["qfq_close"],
+                    item["qfq_close_quality"],
+                    item["qfq_close_reason"],
+                    item["qfq_preclose"],
+                    item["qfq_preclose_quality"],
+                    item["qfq_preclose_reason"],
+                    item["qfq_price_quality"],
+                    item["qfq_price_reason"],
+                    item["qfq_volume"],
+                    item["qfq_volume_quality"],
+                    item["qfq_volume_reason"],
+                    item["qfq_volume_unit_status"],
+                    item["qfq_amount"],
+                    item["qfq_amount_quality"],
+                    item["qfq_amount_reason"],
+                    item["qfq_amount_unit_status"],
+                    item["qfq_turn_value"],
+                    item["qfq_turn_quality"],
+                    item["qfq_turn_reason"],
+                    item["qfq_tradestatus_value"],
+                    item["qfq_tradestatus_quality"],
+                    item["qfq_tradestatus_reason"],
+                    item["qfq_is_st_value"],
+                    item["qfq_is_st_quality"],
+                    item["qfq_is_st_reason"],
+                    item["qfq_bar_status"],
+                    item["qfq_bar_reason"],
+                    item["qfq_response_session_date"],
+                    item["qfq_response_source_code"],
+                    sym_fields,
+                    query_started_at,
+                    query_completed_at,
+                    sym,
+                    item["session_date"],
                 )
-                if int(cursor.rowcount or 0) != 1:
+                for item in sym_rows
+            ]
+            sym_updated = 0
+            if (
+                len(sym_param_rows) > 1
+                and getattr(cursor, "connection", None) is not None
+                and hasattr(cursor, "executemany")
+            ):
+                cursor.executemany(
+                    _update_qfq_sql + " RETURNING session_date",
+                    sym_param_rows,
+                    returning=True,
+                )
+                returned_dates: list[date] = []
+                idx_item = 0
+                while True:
+                    ret_rows = cursor.fetchall()
+                    if len(ret_rows) != 1:
+                        bad_d = (
+                            sym_rows[idx_item]["session_date"].isoformat()
+                            if idx_item < len(sym_rows)
+                            else "UNKNOWN"
+                        )
+                        raise BaoStockDailyJobError(
+                            "EX_DIVIDEND_QFQ_UPDATE_ROWCOUNT_MISMATCH",
+                            f"除权换基更新 {sym}@{bad_d} 影响行数={len(ret_rows)}，预期=1，已回滚事务。",
+                        )
+                    returned_dates.append(ret_rows[0][0])
+                    idx_item += 1
+                    if not cursor.nextset():
+                        break
+                if len(returned_dates) != len(sym_rows) or set(returned_dates) != set(
+                    sym_dates
+                ):
                     raise BaoStockDailyJobError(
-                        "EX_DIVIDEND_QFQ_UPDATE_ROWCOUNT_MISMATCH",
-                        f"除权换基更新 {sym}@{sdate.isoformat()} 影响行数={cursor.rowcount}，预期=1，已回滚事务。",
+                        "EX_DIVIDEND_QFQ_SYMBOL_ROWCOUNT_MISMATCH",
+                        f"除权换基更新 {sym} 返回行数={len(returned_dates)}，预期={len(sym_rows)}，已回滚事务。",
                     )
-                sym_updated += 1
-                expected_keys_written[(sym, sdate)] = item
+                for item in sym_rows:
+                    expected_keys_written[(sym, item["session_date"])] = item
+                sym_updated = len(returned_dates)
+            else:
+                for item, param_row in zip(sym_rows, sym_param_rows, strict=True):
+                    sdate = item["session_date"]
+                    cursor.execute(_update_qfq_sql, param_row)
+                    if int(cursor.rowcount or 0) != 1:
+                        raise BaoStockDailyJobError(
+                            "EX_DIVIDEND_QFQ_UPDATE_ROWCOUNT_MISMATCH",
+                            f"除权换基更新 {sym}@{sdate.isoformat()} 影响行数={cursor.rowcount}，预期=1，已回滚事务。",
+                        )
+                    sym_updated += 1
+                    expected_keys_written[(sym, sdate)] = item
             if sym_updated != len(sym_rows):
                 raise BaoStockDailyJobError(
                     "EX_DIVIDEND_QFQ_SYMBOL_ROWCOUNT_MISMATCH",
