@@ -809,6 +809,10 @@ def _execute_baostock_source_stage(
         "RAW_UNADJUSTED": set(),
         "FORWARD_ADJUSTED": set(),
     }
+    quality_regression_failed_symbols: dict[str, set[str]] = {
+        "RAW_UNADJUSTED": set(),
+        "FORWARD_ADJUSTED": set(),
+    }
     raw_revised_qfq_refresh_symbols: set[str] = set()
     missing_raw_days_by_symbol: dict[str, set[date]] = {}
     if explicit_recompute:
@@ -1146,6 +1150,19 @@ def _execute_baostock_source_stage(
                     persist_factor_resolution_in_cursor,
                 )
 
+                qfq_reg_blocked = {
+                    str(s).strip().upper()
+                    for s in (
+                        (
+                            persisted_result.get(
+                                "quality_regression_blocked_by_coordinate"
+                            )
+                            or {}
+                        ).get("FORWARD_ADJUSTED")
+                        or ()
+                    )
+                    if s
+                }
                 qfq_ok_in_batch = tuple(
                     sym
                     for sym, att in (
@@ -1153,6 +1170,7 @@ def _execute_baostock_source_stage(
                     ).items()
                     if isinstance(att, Mapping)
                     and att.get("status") == "RESPONSE_RECEIVED"
+                    and str(sym).strip().upper() not in qfq_reg_blocked
                 )
                 if qfq_ok_in_batch:
                     persist_factor_resolution_in_cursor(
@@ -1177,6 +1195,21 @@ def _execute_baostock_source_stage(
             on_persisted_in_tx=_invalidate_in_tx,
             allow_revision=eff_allow_revision,
         )
+        # S17：若 Writer 拦截了旧合法坐标降质覆写（如未知无 Bar 或低质量响应），
+        # 绝不能因保留旧合法物理事实而将本次失败的重算/局部刷新冒充成功。
+        reg_by_coord = persisted.get("quality_regression_blocked_by_coordinate") or {}
+        if isinstance(reg_by_coord, Mapping):
+            for reg_coord, reg_syms in reg_by_coord.items():
+                if reg_coord not in quality_regression_failed_symbols:
+                    continue
+                for reg_sym in reg_syms or ():
+                    reg_u = str(reg_sym).strip().upper()
+                    if not reg_u:
+                        continue
+                    request_complete_symbols[reg_coord].discard(reg_u)
+                    quality_regression_failed_symbols[reg_coord].add(reg_u)
+                    if explicit_recompute:
+                        recompute_failed_symbols[reg_coord].add(reg_u)
         # S12：只要本批 RAW 发生实际业务变化（含单补 RAW 缺失或 RAW 字段如 high 修订且 close 不变）
         # 且本批未同步写入该股 FORWARD_ADJUSTED，立即将其移出 QFQ 完成集合，
         # 强制由后续本地官方因子链基于 PG 最终合法 RAW 重新生成 QFQ，保证 RAW × factor == QFQ 精确同源。
@@ -2193,19 +2226,57 @@ def _execute_baostock_source_stage(
                         "universe_symbols": len(universe),
                     }
                 )
-            # S07-1 / S12：每个 chunk 均传入 qfq_factor_res，由 _invalidate_in_tx 按本 chunk 实际合法落库股切片持久化；
-            # 若本 chunk 包含 RAW 实际变化触发的 QFQ 同步重算股，允许在同 capture 上修订更新旧 QFQ，确保双坐标精确同源。
-            chunk_needs_qfq_revision = explicit_recompute or any(
-                s in raw_revised_qfq_refresh_symbols for s in chunk_syms
-            )
-            persist_outcome(
-                chunk_syms,
-                chunk_outcome,
-                count_login_batches=count_now,
-                factor_resolution=qfq_factor_res,
-                allow_revision_override=chunk_needs_qfq_revision,
-            )
-            rem_budget_counted = True
+            # S07-1 / S12 / S17：每个 chunk 均传入 qfq_factor_res，由 _invalidate_in_tx 按本 chunk 实际合法落库股切片持久化；
+            # 非显式重算场景下，仅对实际命中 raw_revised_qfq_refresh_symbols 的证券授予 allow_revision_override=True，
+            # 严禁借 chunk 将修订授权扩大到同批无关证券。
+            if explicit_recompute:
+                sub_batches = ((chunk_syms, True),)
+            else:
+                rev_syms = tuple(
+                    s for s in chunk_syms if s in raw_revised_qfq_refresh_symbols
+                )
+                normal_syms = tuple(
+                    s for s in chunk_syms if s not in raw_revised_qfq_refresh_symbols
+                )
+                sub_batches = tuple(
+                    (syms_part, allow_rev_flag)
+                    for syms_part, allow_rev_flag in (
+                        (rev_syms, True),
+                        (normal_syms, False),
+                    )
+                    if syms_part
+                )
+            for part_syms, part_allow_rev in sub_batches:
+                part_recs = tuple(
+                    rec
+                    for s in part_syms
+                    for rec in local_qfq_rem["qfq_records_by_symbol"].get(s, ())
+                )
+                part_att = {
+                    s: local_qfq_rem["qfq_attempts"][s]
+                    for s in part_syms
+                    if s in local_qfq_rem["qfq_attempts"]
+                }
+                count_now = not rem_budget_counted
+                part_outcome = {
+                    **chunk_outcome,
+                    "api_calls": int(qfq_factor_res.get("api_calls") or 0)
+                    if count_now
+                    else 0,
+                    "login_batches": int(qfq_factor_res.get("login_batches") or 0)
+                    if count_now
+                    else 0,
+                    "records": part_recs,
+                    "request_attempts": {"FORWARD_ADJUSTED": part_att},
+                }
+                persist_outcome(
+                    part_syms,
+                    part_outcome,
+                    count_login_batches=count_now,
+                    factor_resolution=qfq_factor_res,
+                    allow_revision_override=part_allow_rev,
+                )
+                rem_budget_counted = True
 
     if isinstance(plan, dict) and (
         resolved_factor_series_cache or resolved_official_exdiv_syms
@@ -2253,9 +2324,14 @@ def _execute_baostock_source_stage(
     ).get("RAW_UNADJUSTED", {})
     day_complete_map = final_px_check.get("session_complete_by_day", {})
     day_row_count_map = final_px_check.get("session_row_count_by_day", {})
-    has_recompute_failures = explicit_recompute and (
-        any(recompute_failed_symbols.values()) or md_partial_failure_info is not None
-    )
+    has_quality_regression_failures = any(quality_regression_failed_symbols.values())
+    has_recompute_failures = (
+        explicit_recompute
+        and (
+            any(recompute_failed_symbols.values())
+            or md_partial_failure_info is not None
+        )
+    ) or has_quality_regression_failures
     window_complete = (
         bool(final_px_check.get("complete"))
         and not has_recompute_failures
@@ -2306,9 +2382,14 @@ def _execute_baostock_source_stage(
                 if str(r).startswith(f"{session_text}:")
             ]
             if has_recompute_failures:
+                merged_failed: dict[str, set[str]] = {
+                    coord: set(recompute_failed_symbols.get(coord) or ())
+                    | set(quality_regression_failed_symbols.get(coord) or ())
+                    for coord in ("RAW_UNADJUSTED", "FORWARD_ADJUSTED")
+                }
                 failed_desc = "; ".join(
                     f"{coord}:{','.join(sorted(syms))}"
-                    for coord, syms in recompute_failed_symbols.items()
+                    for coord, syms in merged_failed.items()
                     if syms
                 )
                 if not failed_desc and md_partial_failure_info is not None:
@@ -2319,10 +2400,15 @@ def _execute_baostock_source_stage(
                     failed_desc = (
                         f"RAW_UNADJUSTED:{md_failed_days or 'PARTIAL_FAILURE'}"
                     )
-                reason_code = "BAOSTOCK_RECOMPUTE_FETCH_FAILED"
-                reason_detail = (
-                    f"显式来源重取存在未成功响应（{failed_desc}）；既有合法价格已保留"
-                )
+                if has_quality_regression_failures:
+                    reason_code = "BAOSTOCK_RECOMPUTE_QUALITY_REGRESSION_BLOCKED"
+                    reason_detail = (
+                        f"重算或局部刷新响应存在未核证空值/质量退化（{failed_desc}）；"
+                        "已保护既有合法价格与来源证据，本次重算未完成"
+                    )
+                else:
+                    reason_code = "BAOSTOCK_RECOMPUTE_FETCH_FAILED"
+                    reason_detail = f"显式来源重取存在未成功响应（{failed_desc}）；既有合法价格已保留"
             else:
                 reason_code = "BAOSTOCK_CAPTURE_COVERAGE_INCOMPLETE"
                 reason_detail = (
@@ -2361,12 +2447,16 @@ def _execute_baostock_source_stage(
             "names_result": names_result,
             "price_window_state": final_px_check,
             "reason_code": (
-                "BAOSTOCK_RECOMPUTE_FETCH_FAILED"
-                if has_recompute_failures
+                "BAOSTOCK_RECOMPUTE_QUALITY_REGRESSION_BLOCKED"
+                if has_quality_regression_failures
                 else (
-                    "BAOSTOCK_MARKET_DAY_FETCH_INCOMPLETE"
-                    if md_partial_failure_info is not None
-                    else "BAOSTOCK_CAPTURE_COVERAGE_INCOMPLETE"
+                    "BAOSTOCK_RECOMPUTE_FETCH_FAILED"
+                    if has_recompute_failures
+                    else (
+                        "BAOSTOCK_MARKET_DAY_FETCH_INCOMPLETE"
+                        if md_partial_failure_info is not None
+                        else "BAOSTOCK_CAPTURE_COVERAGE_INCOMPLETE"
+                    )
                 )
             ),
             **(

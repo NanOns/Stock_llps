@@ -1993,6 +1993,8 @@ def _persist_capture_requests(
     batch_completed_at: datetime,
     allow_revision: bool = False,
     verified_days_by_key: Mapping[tuple[str, str], set[date]] | None = None,
+    blocked_regression_by_key: Mapping[tuple[str, str], Mapping[str, Any]]
+    | None = None,
 ) -> tuple[
     dict[tuple[str, str], dict[str, Any]],
     dict[tuple[str, str], str | None],
@@ -2085,6 +2087,53 @@ def _persist_capture_requests(
             old_returned_fields = tuple(old[15] or ()) or None
             old_resolved = old_status in {"COMPLETED", "NO_DATA"}
             new_resolved = status in {"COMPLETED", "NO_DATA"}
+            reg_info = (
+                blocked_regression_by_key.get(key)
+                if isinstance(blocked_regression_by_key, Mapping)
+                else None
+            )
+            if allow_revision and reg_info:
+                written_valid_days = reg_info.get("written_valid_days") or ()
+                if old_resolved and not written_valid_days:
+                    # S17：显式重算整窗/全部命中降质拦截且无任何合法新日写入时，
+                    # 100% 保持同 capture 旧合法请求的 status/count/clock/returned_fields 纹丝不动，跳过 UPSERT。
+                    written[key] = {
+                        "capture_id": capture_id,
+                        "source_code": source_code,
+                        "adjustment_flag": adjustment_flag,
+                        "range_start_session": old[2],
+                        "range_end_session": old[3],
+                        "eligible_start_session": old[4],
+                        "eligible_end_session": old[5],
+                        "request_status": old_status,
+                        "attempt_count": old_attempts,
+                        "completed_through_session": old[8],
+                        "response_row_count": old_response_count,
+                        "last_attempt_started_at": old[10],
+                        "last_attempt_completed_at": old[11],
+                        "retry_after": old[12],
+                        "last_error_code": old[13],
+                        "last_error_message": old[14],
+                        "returned_fields": list(old_returned_fields)
+                        if old_returned_fields is not None
+                        else None,
+                    }
+                    continue
+                if old_resolved and written_valid_days:
+                    # S17：混合窗口（部分日合法修订、部分日降质被拦截）：
+                    # 同 capture 必须维持合法请求状态与不降级的响应行数/表头，防止旧保留行来源证据退化。
+                    if old_status == "COMPLETED" and status == "NO_DATA":
+                        status = old_status
+                    response_row_count = max(old_response_count, response_row_count)
+                    completed_through = old[8] or completed_through
+                    if old_returned_fields is not None and (
+                        returned_fields is None
+                        or _compatible_coordinate_schemas(
+                            old_returned_fields, returned_fields
+                        )
+                        is None
+                    ):
+                        returned_fields = old_returned_fields
             request_changed = (
                 old_status != status
                 or old_response_count != response_row_count
@@ -2161,6 +2210,24 @@ def _persist_capture_requests(
             last_completed = last_completed or old[11]
             if returned_fields is None:
                 returned_fields = old_returned_fields
+        else:
+            reg_info = (
+                blocked_regression_by_key.get(key)
+                if isinstance(blocked_regression_by_key, Mapping)
+                else None
+            )
+            if allow_revision and reg_info:
+                written_valid_days = reg_info.get("written_valid_days") or ()
+                if not written_valid_days:
+                    # S17：跨 capture 显式重算整窗无任何合法新日写入且命中旧合法值降质拦截时，
+                    # 新 capture 不得标为 COMPLETED/NO_DATA 冒充成功，如实落盘 RETRYABLE_FAILURE。
+                    status = "RETRYABLE_FAILURE"
+                    completed_through = None
+                    response_row_count = 0
+                    error_code = "QUALITY_REGRESSION_BLOCKED"
+                    error_message = (
+                        "显式重算响应发生未核证空值或质量退化，已保护既有合法事实"
+                    )
         if (
             last_started is not None
             and last_completed is not None
@@ -2427,6 +2494,92 @@ def _existing_raw_verified_valid(
     )
 
 
+def _incoming_raw_verified_valid(
+    incoming: Mapping[str, Any],
+    *,
+    request_status: str,
+    response_row_count: int,
+    verified_suspended_day: bool,
+) -> bool:
+    """S17：严格复用 completeness_ledger._build_verified_price_join_and_where_sql 的 RAW 合法覆盖分支，
+    判定新进 incoming RAW 行是否构成经过核证的合法坐标事实。
+    """
+    bar_status = incoming.get("bar_status")
+    if (
+        request_status == "COMPLETED"
+        and response_row_count > 0
+        and bar_status == "TARGET_PRESENT"
+        and (
+            incoming.get("price_quality") == "OBSERVED"
+            or (
+                incoming.get("raw_tradestatus_quality") == "OBSERVED"
+                and str(incoming.get("raw_tradestatus_value") or "") == "0"
+            )
+        )
+    ):
+        return True
+    if (
+        bar_status == "TARGET_MISSING"
+        and incoming.get("price_quality") == "UNKNOWN"
+        and verified_suspended_day
+        and (
+            (request_status == "NO_DATA" and response_row_count == 0)
+            or (request_status == "COMPLETED" and response_row_count > 0)
+        )
+    ):
+        return True
+    return False
+
+
+def _incoming_qfq_verified_valid(
+    incoming: Mapping[str, Any],
+    *,
+    request_status: str,
+    response_row_count: int,
+    verified_suspended_day: bool,
+    verified_ipo_day: bool,
+    effective_raw_bar_status: str | None,
+) -> bool:
+    """S17：严格复用 completeness_ledger._build_verified_price_join_and_where_sql 的 QFQ 三条合法覆盖分支，
+    判定新进 incoming QFQ 行是否构成经过核证的合法坐标事实。
+    """
+    qfq_bar_status = incoming.get("qfq_bar_status")
+    if (
+        request_status == "COMPLETED"
+        and response_row_count > 0
+        and qfq_bar_status == "TARGET_PRESENT"
+        and (
+            incoming.get("qfq_price_quality") == "OBSERVED"
+            or (
+                incoming.get("qfq_tradestatus_quality") == "OBSERVED"
+                and str(incoming.get("qfq_tradestatus_value") or "") == "0"
+            )
+        )
+    ):
+        return True
+    if (
+        qfq_bar_status == "TARGET_MISSING"
+        and incoming.get("qfq_price_quality") == "UNKNOWN"
+        and verified_suspended_day
+        and (
+            (request_status == "NO_DATA" and response_row_count == 0)
+            or (request_status == "COMPLETED" and response_row_count > 0)
+        )
+    ):
+        return True
+    if (
+        verified_ipo_day
+        and effective_raw_bar_status == "TARGET_PRESENT"
+        and qfq_bar_status == "TARGET_MISSING"
+        and incoming.get("qfq_bar_reason") == "QFQ_BAR_NOT_RETURNED"
+        and incoming.get("qfq_price_quality") == "UNKNOWN"
+        and request_status == "COMPLETED"
+        and response_row_count > 0
+    ):
+        return True
+    return False
+
+
 def _merge_price_row(
     existing: Mapping[str, Any] | None,
     incoming: Mapping[str, Any],
@@ -2439,6 +2592,8 @@ def _merge_price_row(
     existing_raw_verified_nobar: bool = False,
     existing_raw_verified_valid: bool | None = None,
     existing_qfq_verified_valid: bool | None = None,
+    incoming_raw_verified_valid: bool | None = None,
+    incoming_qfq_verified_valid: bool | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """只补齐未核验或失败坐标；复用唯一合法覆盖判据，保护已核验合法 RAW/QFQ 及原捕获证据，允许未核验缺口正常恢复。"""
     if existing is None:
@@ -2499,9 +2654,16 @@ def _merge_price_row(
         if existing_qfq_verified_valid is not None
         else (existing.get("qfq_source_capture_id") is not None)
     )
-    # S14-1 / S15-1 / S16-2：统一基于 completeness_ledger 合法覆盖判据保护已核验合法行（含跨 capture 与同 capture），
-    # 严禁普通 FILL 覆盖合法原值与捕获证据；对未通过合法覆盖核验的缺口（未知缺 Bar、坏来源/坏捕获证据）放行正常恢复。
-    preserve_existing_raw = (
+    # S14-1 / S15-1 / S16-2 / S17：统一基于 completeness_ledger 合法覆盖判据保护已核验合法行（含跨 capture 与同 capture）：
+    # - 普通 FILL（allow_revision=False）：严禁覆盖已核验合法原值与捕获证据，仅放行未核验缺口正常恢复；
+    # - 显式重算/局部刷新（allow_revision=True）：允许经过核证的合法修订，但严禁将已核验合法坐标降质覆写为未核证空响应或坏质量。
+    block_raw_regression = (
+        allow_revision
+        and raw_incoming_complete
+        and eff_existing_raw_verified
+        and incoming_raw_verified_valid is False
+    )
+    preserve_existing_raw = block_raw_regression or (
         not allow_revision
         and raw_incoming_complete
         and not raw_same_capture
@@ -2509,7 +2671,13 @@ def _merge_price_row(
         and eff_existing_raw_verified
     )
     eff_raw_incoming_complete = raw_incoming_complete and not preserve_existing_raw
-    preserve_existing_qfq = (
+    block_qfq_regression = (
+        allow_revision
+        and qfq_incoming_complete
+        and eff_existing_qfq_verified
+        and incoming_qfq_verified_valid is False
+    )
+    preserve_existing_qfq = block_qfq_regression or (
         not allow_revision
         and qfq_incoming_complete
         and not qfq_same_capture
@@ -2692,13 +2860,16 @@ def persist_baostock_price_batch(
             raw_requests=raw_attempts,
             qfq_requests=qfq_attempts,
         )
-        # S16-2：在更新 source_capture_requests 之前，严格复用 completeness_ledger 唯一合法覆盖判据
-        # 核验写入前各证券×日期的 RAW/QFQ 合法覆盖状态，统一支撑请求 UPSERT 与价格 merge 保护，
-        # 不再手写第二套残缺 JOIN 谓词，也不以请求成功冒充业务事实合法。
+        # S16-2 / S17：无论普通 FILL 还是显式 RECOMPUTE，均在更新 source_capture_requests 之前，
+        # 严格复用 completeness_ledger 唯一合法覆盖判据核验写入前各证券×日期的 RAW/QFQ 合法覆盖状态；
+        # 显式重算同时加载目录确证停牌与 IPO 证据，用于在请求 UPSERT 前精确判定降质拦截，
+        # 确保旧合法请求与旧合法事实均不被未核证空响应或低质量响应破坏。
         verified_raw_days_by_sym: dict[str, set[date]] = {}
         verified_qfq_days_by_sym: dict[str, set[date]] = {}
+        verified_suspended_days_by_sym: dict[str, set[date]] = {}
+        verified_ipo_days_by_sym: dict[str, set[date]] = {}
         verified_days_by_req_key: dict[tuple[str, str], set[date]] | None = None
-        if not allow_revision and eligible_codes:
+        if eligible_codes:
             all_eligible_syms = sorted(
                 {sym_v for sym_v, _days in eligible_codes.values()}
             )
@@ -2722,6 +2893,15 @@ def persist_baostock_price_batch(
                         symbols=all_eligible_syms,
                     )
                 )
+                if allow_revision:
+                    (
+                        verified_suspended_days_by_sym,
+                        verified_ipo_days_by_sym,
+                    ) = completeness_ledger.read_verified_suspended_and_ipo_days_in_cursor(
+                        cursor,
+                        sessions=all_eligible_sessions,
+                        symbols=all_eligible_syms,
+                    )
             verified_days_by_req_key = {}
             for scode_v, (sym_v, _days) in eligible_codes.items():
                 sym_u = sym_v.upper()
@@ -2732,55 +2912,30 @@ def persist_baostock_price_batch(
                     sym_u, set()
                 )
 
-        written_requests, previous_request_statuses, request_count = (
-            _persist_capture_requests(
-                cursor,
-                capture_id=source_capture_id,
-                range_start=range_start,
-                range_end=range_end,
-                eligible_codes=eligible_codes,
-                request_rows=attempts,
-                batch_started_at=started,
-                batch_completed_at=completed,
-                allow_revision=allow_revision,
-                verified_days_by_key=verified_days_by_req_key,
-            )
-        )
+        # S17：先在内存中构建本批 incoming 价格行并判定显式重算降质拦截，
+        # 确保在调用 _persist_capture_requests 前已知晓每个 (source_code, flag) 是否命中降质保护。
+        prepared_entries: list[dict[str, Any]] = []
+        blocked_regression_by_req_key: dict[tuple[str, str], dict[str, set[date]]] = {}
+        quality_regression_blocked_edges: list[tuple[str, date, str]] = []
+        quality_regression_blocked_by_coord: dict[str, set[str]] = {
+            RAW_COORDINATE: set(),
+            QFQ_COORDINATE: set(),
+        }
+        existing_raw_bar_status_by_key: dict[tuple[str, date], str | None] = {}
+        if allow_revision and record_by_key:
+            pre_syms = sorted({symbol for symbol, _session in record_by_key})
+            pre_sessions = sorted({session for _symbol, session in record_by_key})
+            if pre_syms and pre_sessions:
+                cursor.execute(
+                    """SELECT source_symbol, session_date, bar_status
+                       FROM stock.source_raw_daily
+                       WHERE source_symbol=ANY(%s::text[])
+                         AND session_date=ANY(%s::date[])""",
+                    (pre_syms, pre_sessions),
+                )
+                for p_sym, p_day, p_bar in cursor.fetchall():
+                    existing_raw_bar_status_by_key[(str(p_sym), p_day)] = p_bar
 
-        symbols = sorted({symbol for symbol, _session in record_by_key})
-        sessions = sorted({session for _symbol, session in record_by_key})
-        existing_rows: dict[tuple[str, date], dict[str, Any]] = {}
-        if symbols and sessions:
-            cursor.execute(
-                f"""SELECT {",".join(_PRICE_COLUMNS)} FROM stock.source_raw_daily
-                    WHERE source_symbol=ANY(%s::text[])
-                      AND session_date=ANY(%s::date[])
-                    FOR UPDATE""",
-                (symbols, sessions),
-            )
-            for row in cursor.fetchall():
-                existing = dict(zip(_PRICE_COLUMNS, row, strict=True))
-                existing_rows[
-                    (str(existing["source_symbol"]), existing["session_date"])
-                ] = existing
-
-        desired_rows: dict[tuple[str, date], dict[str, Any]] = {}
-        raw_rows_inserted = 0
-        raw_rows_updated = 0
-        raw_rows_unchanged = 0
-        price_rows_business_changed = 0
-        price_rows_business_changed_by_session: dict[date, int] = {}
-        raw_business_changed_by_session: dict[date, int] = {}
-        raw_business_changed_symbols: set[str] = set()
-        raw_revised_qfq_pending_edges: set[tuple[str, date]] = set()
-        raw_revised_qfq_pending_symbols: set[str] = set()
-        business_changed_symbols: set[str] = set()
-        qfq_exdiv_dirty_edges: set[tuple[str, date]] = set()
-        revised_keys: list[tuple[str, date]] = []
-        revised_activity_raw_keys: list[tuple[str, date]] = []
-        revised_birth_raw_keys: list[tuple[str, date]] = []
-        price_rows_inserted_by_session: dict[date, int] = {}
-        price_rows_updated_business_by_session: dict[date, int] = {}
         for key, record in record_by_key.items():
             source_symbol, session = key
             source_code, normalized_symbol = _normalized_code(
@@ -2860,6 +3015,164 @@ def persist_baostock_price_batch(
                 observed_started_at=started,
                 observed_completed_at=completed,
             )
+            sym_u = source_symbol.upper()
+            existing_raw_ok = session in verified_raw_days_by_sym.get(sym_u, set())
+            existing_qfq_ok = session in verified_qfq_days_by_sym.get(sym_u, set())
+            incoming_raw_ok: bool | None = None
+            incoming_qfq_ok: bool | None = None
+            if allow_revision:
+                susp_day = session in verified_suspended_days_by_sym.get(sym_u, set())
+                ipo_day = session in verified_ipo_days_by_sym.get(sym_u, set())
+                if raw_complete:
+                    incoming_raw_ok = _incoming_raw_verified_valid(
+                        incoming,
+                        request_status=str(raw_row_request["request_status"]),
+                        response_row_count=int(
+                            raw_row_request.get("response_row_count") or 0
+                        ),
+                        verified_suspended_day=susp_day,
+                    )
+                    if existing_raw_ok and not incoming_raw_ok:
+                        quality_regression_blocked_edges.append(
+                            (source_symbol, session, RAW_COORDINATE)
+                        )
+                        quality_regression_blocked_by_coord[RAW_COORDINATE].add(
+                            source_symbol
+                        )
+                        bucket = blocked_regression_by_req_key.setdefault(
+                            (source_code, "3"),
+                            {"blocked_days": set(), "written_valid_days": set()},
+                        )
+                        bucket["blocked_days"].add(session)
+                    elif incoming_raw_ok:
+                        bucket = blocked_regression_by_req_key.get((source_code, "3"))
+                        if bucket is not None:
+                            bucket["written_valid_days"].add(session)
+                eff_raw_bar_st = (
+                    incoming.get("bar_status")
+                    if (
+                        raw_complete
+                        and not (existing_raw_ok and incoming_raw_ok is False)
+                    )
+                    else existing_raw_bar_status_by_key.get(key)
+                )
+                if qfq_complete:
+                    incoming_qfq_ok = _incoming_qfq_verified_valid(
+                        incoming,
+                        request_status=str(qfq_row_request["request_status"]),
+                        response_row_count=int(
+                            qfq_row_request.get("response_row_count") or 0
+                        ),
+                        verified_suspended_day=susp_day,
+                        verified_ipo_day=ipo_day,
+                        effective_raw_bar_status=eff_raw_bar_st,
+                    )
+                    if existing_qfq_ok and not incoming_qfq_ok:
+                        quality_regression_blocked_edges.append(
+                            (source_symbol, session, QFQ_COORDINATE)
+                        )
+                        quality_regression_blocked_by_coord[QFQ_COORDINATE].add(
+                            source_symbol
+                        )
+                        bucket = blocked_regression_by_req_key.setdefault(
+                            (source_code, "2"),
+                            {"blocked_days": set(), "written_valid_days": set()},
+                        )
+                        bucket["blocked_days"].add(session)
+                    elif incoming_qfq_ok:
+                        bucket = blocked_regression_by_req_key.get((source_code, "2"))
+                        if bucket is not None:
+                            bucket["written_valid_days"].add(session)
+            prepared_entries.append(
+                {
+                    "key": key,
+                    "source_symbol": source_symbol,
+                    "session": session,
+                    "source_code": source_code,
+                    "raw_row_request": raw_row_request,
+                    "qfq_row_request": qfq_row_request,
+                    "raw_complete": raw_complete,
+                    "qfq_complete": qfq_complete,
+                    "incoming": incoming,
+                    "existing_raw_ok": existing_raw_ok,
+                    "existing_qfq_ok": existing_qfq_ok,
+                    "incoming_raw_ok": incoming_raw_ok,
+                    "incoming_qfq_ok": incoming_qfq_ok,
+                }
+            )
+        # 补齐混合窗口中排在 blocked_day 之前就已判定合法的 written_valid_days
+        if allow_revision and blocked_regression_by_req_key:
+            for item in prepared_entries:
+                scode_i = item["source_code"]
+                sess_i = item["session"]
+                if item["raw_complete"] and item["incoming_raw_ok"] is True:
+                    b_raw = blocked_regression_by_req_key.get((scode_i, "3"))
+                    if b_raw is not None:
+                        b_raw["written_valid_days"].add(sess_i)
+                if item["qfq_complete"] and item["incoming_qfq_ok"] is True:
+                    b_qfq = blocked_regression_by_req_key.get((scode_i, "2"))
+                    if b_qfq is not None:
+                        b_qfq["written_valid_days"].add(sess_i)
+
+        written_requests, previous_request_statuses, request_count = (
+            _persist_capture_requests(
+                cursor,
+                capture_id=source_capture_id,
+                range_start=range_start,
+                range_end=range_end,
+                eligible_codes=eligible_codes,
+                request_rows=attempts,
+                batch_started_at=started,
+                batch_completed_at=completed,
+                allow_revision=allow_revision,
+                verified_days_by_key=verified_days_by_req_key,
+                blocked_regression_by_key=blocked_regression_by_req_key or None,
+            )
+        )
+
+        symbols = sorted({symbol for symbol, _session in record_by_key})
+        sessions = sorted({session for _symbol, session in record_by_key})
+        existing_rows: dict[tuple[str, date], dict[str, Any]] = {}
+        if symbols and sessions:
+            cursor.execute(
+                f"""SELECT {",".join(_PRICE_COLUMNS)} FROM stock.source_raw_daily
+                    WHERE source_symbol=ANY(%s::text[])
+                      AND session_date=ANY(%s::date[])
+                    FOR UPDATE""",
+                (symbols, sessions),
+            )
+            for row in cursor.fetchall():
+                existing = dict(zip(_PRICE_COLUMNS, row, strict=True))
+                existing_rows[
+                    (str(existing["source_symbol"]), existing["session_date"])
+                ] = existing
+
+        desired_rows: dict[tuple[str, date], dict[str, Any]] = {}
+        raw_rows_inserted = 0
+        raw_rows_updated = 0
+        raw_rows_unchanged = 0
+        price_rows_business_changed = 0
+        price_rows_business_changed_by_session: dict[date, int] = {}
+        raw_business_changed_by_session: dict[date, int] = {}
+        raw_business_changed_symbols: set[str] = set()
+        raw_revised_qfq_pending_edges: set[tuple[str, date]] = set()
+        raw_revised_qfq_pending_symbols: set[str] = set()
+        business_changed_symbols: set[str] = set()
+        qfq_exdiv_dirty_edges: set[tuple[str, date]] = set()
+        revised_keys: list[tuple[str, date]] = []
+        revised_activity_raw_keys: list[tuple[str, date]] = []
+        revised_birth_raw_keys: list[tuple[str, date]] = []
+        price_rows_inserted_by_session: dict[date, int] = {}
+        price_rows_updated_business_by_session: dict[date, int] = {}
+        for item in prepared_entries:
+            key = item["key"]
+            source_symbol = item["source_symbol"]
+            session = item["session"]
+            source_code = item["source_code"]
+            raw_row_request = item["raw_row_request"]
+            qfq_row_request = item["qfq_row_request"]
+            qfq_complete = item["qfq_complete"]
+            incoming = item["incoming"]
             existing = existing_rows.get(key)
             merged, _is_new = _merge_price_row(
                 existing,
@@ -2869,18 +3182,10 @@ def persist_baostock_price_batch(
                 prior_statuses=previous_request_statuses,
                 source_code=source_code,
                 allow_revision=allow_revision,
-                existing_raw_verified_valid=(
-                    session
-                    in verified_raw_days_by_sym.get(source_symbol.upper(), set())
-                    if not allow_revision
-                    else None
-                ),
-                existing_qfq_verified_valid=(
-                    session
-                    in verified_qfq_days_by_sym.get(source_symbol.upper(), set())
-                    if not allow_revision
-                    else None
-                ),
+                existing_raw_verified_valid=item["existing_raw_ok"],
+                existing_qfq_verified_valid=item["existing_qfq_ok"],
+                incoming_raw_verified_valid=item["incoming_raw_ok"],
+                incoming_qfq_verified_valid=item["incoming_qfq_ok"],
             )
             desired_rows[key] = merged
             if _exdiv_comparison_basis_changed(existing, merged):
@@ -3183,14 +3488,35 @@ def persist_baostock_price_batch(
             row["request_status"] in {"COMPLETED", "NO_DATA"}
             for row in written_requests.values()
         )
+        has_quality_regression = bool(quality_regression_blocked_edges)
         result = {
-            "status": "COMPLETED" if all_requests_complete else "INCOMPLETE",
+            "status": (
+                "COMPLETED"
+                if (all_requests_complete and not has_quality_regression)
+                else "INCOMPLETE"
+            ),
             "source_capture_id": source_capture_id,
             "request_rows": request_readback_count,
             "price_rows_inserted": raw_rows_inserted,
             "price_rows_updated": raw_rows_updated,
             "price_rows_unchanged": raw_rows_unchanged,
             "price_rows_business_changed": price_rows_business_changed,
+            "quality_regression_blocked_symbols": sorted(
+                {
+                    sym
+                    for syms_set in quality_regression_blocked_by_coord.values()
+                    for sym in syms_set
+                }
+            ),
+            "quality_regression_blocked_by_coordinate": {
+                coord: sorted(syms_set)
+                for coord, syms_set in quality_regression_blocked_by_coord.items()
+                if syms_set
+            },
+            "quality_regression_blocked_edges": [
+                (sym, d.isoformat(), coord)
+                for sym, d, coord in sorted(quality_regression_blocked_edges)
+            ],
             "price_rows_business_changed_by_session": {
                 session.isoformat(): count
                 for session, count in sorted(

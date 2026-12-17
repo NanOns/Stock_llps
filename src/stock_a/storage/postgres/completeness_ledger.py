@@ -740,6 +740,54 @@ def read_verified_price_symbol_days_in_cursor(
     return verified_by_symbol
 
 
+def read_verified_suspended_and_ipo_days_in_cursor(
+    cursor: Any,
+    *,
+    sessions: Sequence[date],
+    symbols: Sequence[str],
+) -> tuple[dict[str, set[date]], dict[str, set[date]]]:
+    """S17：复用与 _build_verified_price_join_and_where_sql 完全一致的目录停牌与 IPO 证据谓词，
+    在当前事务内批量查询确证停牌日与已证 IPO 首日集合，供显式 RECOMPUTE/局部刷新防降质核验。
+    """
+    ordered_days = sorted({d for d in sessions if type(d) is date})
+    ordered_syms = sorted(
+        {str(s).strip().upper() for s in symbols if isinstance(s, str) and s.strip()}
+    )
+    if not ordered_days or not ordered_syms:
+        return {}, {}
+    suspended_by_sym: dict[str, set[date]] = {}
+    for start in range(0, len(ordered_days), 60):
+        day_chunk = ordered_days[start : start + 60]
+        cursor.execute(
+            """SELECT d.source_symbol, d.session_date
+               FROM stock.source_baostock_session_directory d
+               JOIN stock.source_session_completeness u
+                 ON u.source_domain = 'BAOSTOCK_UNIVERSE'
+                AND u.session_date = d.session_date
+                AND u.completeness_status = 'COMPLETE'
+                AND u.scope_capture_id = d.source_capture_id
+               WHERE d.session_date = ANY(%s::date[])
+                 AND d.source_symbol = ANY(%s::text[])
+                 AND d.trade_status = 'SUSPENDED'""",
+            (day_chunk, ordered_syms),
+        )
+        for sym_v, day_v in cursor.fetchall():
+            if sym_v and type(day_v) is date:
+                suspended_by_sym.setdefault(str(sym_v).upper(), set()).add(day_v)
+    ipo_by_sym: dict[str, set[date]] = {}
+    cursor.execute(
+        """SELECT b.source_symbol, b.ipo_date
+           FROM stock.source_baostock_stock_basic b
+           WHERE b.source_symbol = ANY(%s::text[])
+             AND b.ipo_date = ANY(%s::date[])""",
+        (ordered_syms, ordered_days),
+    )
+    for sym_v, day_v in cursor.fetchall():
+        if sym_v and type(day_v) is date:
+            ipo_by_sym.setdefault(str(sym_v).upper(), set()).add(day_v)
+    return suspended_by_sym, ipo_by_sym
+
+
 def read_verified_price_symbol_days(
     config: Mapping[str, Any],
     *,

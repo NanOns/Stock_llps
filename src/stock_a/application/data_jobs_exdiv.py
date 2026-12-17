@@ -900,8 +900,22 @@ def run_ex_dividend_rebase_in_source_stage(
 
     from stock_a.storage.postgres import completeness_ledger
 
+    # S17：换基写入时已将受影响历史日标为 EXDIV_REBASE_WRITTEN(PENDING)，
+    # 换基完成后必须同步复核这些受影响历史日并闭环标回 CLEAN，避免后续重复日更误扫历史 PENDING 日。
+    rebased_affected_days: list[date] = []
+    for raw_d in ex_div_backfill.get("affected_sessions") or ():
+        if type(raw_d) is date and raw_d <= cutoff:
+            rebased_affected_days.append(raw_d)
+        elif isinstance(raw_d, str) and raw_d:
+            try:
+                parsed_d = date.fromisoformat(raw_d)
+                if parsed_d <= cutoff:
+                    rebased_affected_days.append(parsed_d)
+            except ValueError:
+                pass
+    post_verify_sessions = tuple(sorted({*sessions, *rebased_affected_days}))
     verify_res = completeness_ledger.verify_and_mark_qfq_exdiv_sessions(
-        config, target_sessions=sessions, job_id=job_id, cutoff=cutoff
+        config, target_sessions=post_verify_sessions, job_id=job_id, cutoff=cutoff
     )
     ex_div_backfill["post_verify_exdiv_status"] = verify_res
     if verify_res.get("rebase_required_sessions"):
