@@ -20,6 +20,13 @@ import json
 from typing import Any
 from uuid import UUID
 
+from stock_a.storage.postgres.data_jobs_exdiv_convergence import (
+    query_formal_t0_changed_sessions_in_cursor,
+    resolve_d2_existing_days_in_cursor,
+    resolve_forward_and_sector_followup_in_cursor,
+    resolve_segmented_profile_sessions_in_cursor,
+)
+
 
 def compute_large_invalidation_fingerprint(
     *,
@@ -1679,6 +1686,7 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     ) = None,
     segment_strict_scaled_dates_by_symbol: (Mapping[str, Sequence[date]] | None) = None,
     segment_strict_breakpoints_by_symbol: (Mapping[str, Sequence[date]] | None) = None,
+    non_strict_changed_sessions_by_symbol: (Mapping[str, Sequence[date]] | None) = None,
     non_proportional_symbols: Sequence[str] | None = None,
     true_non_proportional_symbols: Sequence[str] | None = None,
     non_proportional_changed_sessions: Sequence[date] | None = None,
@@ -1766,6 +1774,31 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             bps = tuple(sorted({d for d in (raw_bps or ()) if type(d) is date}))
             if bps:
                 seg_strict_bp_by_sym[sym_u] = bps
+    non_strict_by_sym: dict[str, tuple[date, ...]] = {}
+    if isinstance(non_strict_changed_sessions_by_symbol, Mapping):
+        for raw_sym, raw_ns in non_strict_changed_sessions_by_symbol.items():
+            sym_u = str(raw_sym).strip().upper()
+            if not sym_u:
+                continue
+            ns = tuple(sorted({d for d in (raw_ns or ()) if type(d) is date}))
+            if ns:
+                non_strict_by_sym[sym_u] = ns
+    elif seg_strict_scaled_by_sym and non_pure_changed_set:
+        for sym_u in seg_strict_scaled_by_sym:
+            bp_set = set(seg_strict_bp_by_sym.get(sym_u, ()))
+            inferred_ns = tuple(sorted(non_pure_changed_set - bp_set))
+            if inferred_ns:
+                non_strict_by_sym[sym_u] = inferred_ns
+
+    all_syms_strict_or_segmented = (
+        not raw_changed_set
+        and bool(symbol_list)
+        and bool(seg_strict_scaled_by_sym)
+        and set(symbol_list).issubset(
+            set(pure_events_by_sym.keys()) | set(seg_strict_scaled_by_sym.keys())
+        )
+    )
+    all_non_strict_days = sorted({d for ds in non_strict_by_sym.values() for d in ds})
 
     # C01：严格要求全批均为严格纯比例实证且无非纯比例/无 RAW 变化时才启用收敛模式；
     ex_dividend_targeted = (
@@ -2091,24 +2124,39 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             cs_sessions = set(ex_div_from_days)
         profile_sessions = profile_sessions | cs_sessions
     else:
-        cursor.execute(
-            """SELECT DISTINCT target_session
-               FROM stock.source_symbol_price_profiles
-               WHERE target_session >= %s
-                 AND history_window_start <= %s
-                 AND history_window_end >= %s
-                 AND EXISTS (
-                     SELECT 1 FROM unnest(%s::date[]) AS ch(d)
-                     WHERE history_window_start <= ch.d AND ch.d <= history_window_end
-                 )""",
-            (
-                min_changed,
-                max_changed,
-                min_changed,
-                changed_sorted,
-            ),
-        )
-        profile_sessions = {row[0] for row in cursor.fetchall()} | changed_set
+        if not raw_changed_set and seg_strict_scaled_by_sym and symbol_list:
+            profile_sessions = resolve_segmented_profile_sessions_in_cursor(
+                cursor,
+                symbol_list=symbol_list,
+                changed_set=changed_set,
+                changed_sorted=changed_sorted,
+                min_changed=min_changed,
+                max_changed=max_changed,
+                official_sessions=official_sessions,
+                pure_events_by_sym=pure_events_by_sym,
+                seg_strict_scaled_by_sym=seg_strict_scaled_by_sym,
+                seg_strict_bp_by_sym=seg_strict_bp_by_sym,
+                non_strict_by_sym=non_strict_by_sym,
+            )
+        else:
+            cursor.execute(
+                """SELECT DISTINCT target_session
+                   FROM stock.source_symbol_price_profiles
+                   WHERE target_session >= %s
+                     AND history_window_start <= %s
+                     AND history_window_end >= %s
+                     AND EXISTS (
+                         SELECT 1 FROM unnest(%s::date[]) AS ch(d)
+                         WHERE history_window_start <= ch.d AND ch.d <= history_window_end
+                     )""",
+                (
+                    min_changed,
+                    max_changed,
+                    min_changed,
+                    changed_sorted,
+                ),
+            )
+            profile_sessions = {row[0] for row in cursor.fetchall()} | changed_set
 
         cursor.execute(
             """SELECT target_session
@@ -2463,16 +2511,20 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         r04_affected = [d for d in r04_affected if d >= effective_business_preserve]
         if effective_business_preserve <= calendar_ceiling:
             r04_affected = sorted(set(r04_affected) | {effective_business_preserve})
+    d2_existing_days_for_t0: set[date] = set()
     if r04_affected:
-        r04_min_day = min(r04_affected)
-        cursor.execute(
-            """SELECT DISTINCT session_date FROM stock.d2_episode_day_states
-               WHERE session_date >= %s""",
-            (r04_min_day,),
+        d2_existing_days = resolve_d2_existing_days_in_cursor(
+            cursor,
+            r04_affected=r04_affected,
+            all_syms_strict_or_segmented=all_syms_strict_or_segmented,
         )
-        d2_existing_days = {row[0] for row in cursor.fetchall() if type(row[0]) is date}
+        d2_existing_days_for_t0 = set(d2_existing_days)
         d2_aff_days = sorted(d2_existing_days | set(r04_affected))
-        d2_eff_days = sorted(d2_existing_days) if ex_dividend_targeted else d2_aff_days
+        d2_eff_days = (
+            sorted(d2_existing_days)
+            if (ex_dividend_targeted or all_syms_strict_or_segmented)
+            else d2_aff_days
+        )
         for tbl in (
             "stock.d0_parent_scenario_detail_facts",
             "stock.stock_near_miss_day_facts",
@@ -2572,63 +2624,31 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
     # E08 & C01：Formal T0 与跨除权日前瞻/共享基准/M5 对照组精准失效
     downstream_stats_pairs: set[tuple[date, int]] = set()
     if changed_set:
-        first_changed_session = (
-            effective_business_preserve
-            if effective_business_preserve is not None
-            else min(changed_set)
-        )
-        cursor.execute(
-            """SELECT target_session FROM stock.formal_cohort_evaluations
-               WHERE target_session >= %s
-               UNION SELECT target_session FROM stock.formal_cohort_event_subrows
-               WHERE target_session >= %s
-               UNION SELECT t0_session FROM stock.formal_research_observations
-               WHERE t0_session >= %s
-               UNION SELECT t0_session FROM stock.formal_forward_benchmark_members
-               WHERE t0_session >= %s
-               UNION SELECT t0_session FROM stock.formal_forward_target_outcomes
-               WHERE t0_session >= %s
-               UNION SELECT t0_session FROM stock.formal_forward_benchmarks
-               WHERE t0_session >= %s
-               UNION SELECT t0_session FROM stock.formal_m5_matched_controls
-               WHERE t0_session >= %s
-               UNION SELECT t0_session FROM stock.formal_structure_first_events
-               WHERE t0_session >= %s
-               UNION SELECT ob.t0_session FROM stock.formal_m5_control_outcomes o
-               JOIN stock.formal_research_observations ob ON ob.id=o.observation_id
-               WHERE ob.t0_session >= %s
-               ORDER BY 1""",
-            (first_changed_session,) * 9,
-        )
-        full_t0_seed = (
-            {d for d in changed_set if d >= first_changed_session}
-            if effective_business_preserve is not None
-            else set(changed_set)
-        )
-        t0_changed = sorted(full_t0_seed | {row[0] for row in cursor.fetchall()})
-        cursor.execute(
-            """SELECT DISTINCT target_session
-               FROM stock.data_job_progress
-               WHERE target_session >= %s
-                 AND business_table=ANY(%s::text[])
-                 AND status IN ('COMPLETED','ALREADY_COMPLETE','NO_CHANGE')
-               ORDER BY target_session""",
-            (
-                first_changed_session,
-                [
-                    "stock.formal_cohort_evaluations",
-                    "stock.formal_cohort_event_subrows",
-                    "stock.formal_research_observations",
-                    "stock.formal_forward_benchmark_members",
-                    "stock.formal_forward_target_outcomes",
-                    "stock.formal_forward_benchmarks",
-                    "stock.formal_m5_matched_controls",
-                    "stock.formal_m5_control_outcomes",
-                    "stock.formal_structure_first_events",
-                ],
-            ),
-        )
-        t0_changed = sorted(set(t0_changed) | {row[0] for row in cursor.fetchall()})
+        if all_syms_strict_or_segmented:
+            t0_upstream_days = sorted(
+                profile_sessions
+                | cs_sessions
+                | d0_focus_sessions
+                | d1_sessions
+                | d2_existing_days_for_t0
+            )
+            t0_changed = query_formal_t0_changed_sessions_in_cursor(
+                cursor, exact_days=t0_upstream_days
+            )
+        else:
+            first_changed_session = (
+                effective_business_preserve
+                if effective_business_preserve is not None
+                else min(changed_set)
+            )
+            full_t0_seed = (
+                {d for d in changed_set if d >= first_changed_session}
+                if effective_business_preserve is not None
+                else set(changed_set)
+            )
+            t0_changed = query_formal_t0_changed_sessions_in_cursor(
+                cursor, min_session=first_changed_session, seed_days=full_t0_seed
+            )
         t0_changed_set = set(t0_changed)
         cursor.execute(
             """SELECT DISTINCT id,t0_session
@@ -2661,11 +2681,16 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     is_physical_delete=False,
                 )
 
-        if ex_dividend_targeted or is_mixed_rebase_batch:
-            # E08 非破坏性探测：按每股真实事件边界构造严格纯比例股跨界 (sym, t0_session, horizon) 精确集合，
-            # 仅探测已存受影响记录并标台账 STALE，完整保留冻结成员/冻结观测/未到期 NOT_DUE 与旧物理行。
+        if ex_dividend_targeted or is_mixed_rebase_batch or seg_strict_bp_by_sym:
+            # E08 非破坏性探测：按每股真实事件边界与分段比例跳变边界构造跨界 (sym, t0_session, horizon) 精确集合，
+            # 仅探测已存非 NOT_DUE 受影响记录并标台账 STALE，完整保留冻结成员/冻结观测/未到期 NOT_DUE 与已闭合未跨段结果。
             cross_triples: set[tuple[str, date, int]] = set()
+            cross_events_map: dict[str, set[date]] = {}
             for sym_u, ev_days in pure_events_by_sym.items():
+                cross_events_map.setdefault(sym_u, set()).update(ev_days)
+            for sym_u, bp_days in seg_strict_bp_by_sym.items():
+                cross_events_map.setdefault(sym_u, set()).update(bp_days)
+            for sym_u, ev_days in cross_events_map.items():
                 for ev_day in ev_days:
                     ev_idx = sess_index.get(ev_day)
                     if ev_idx is None:
@@ -2841,9 +2866,13 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
         if not ex_dividend_targeted:
             horizon_by_t0: dict[date, set[int]] = {}
             non_pure_fwd_days = (
-                sorted(non_pure_changed_set)
-                if is_mixed_rebase_batch
-                else changed_sorted
+                all_non_strict_days
+                if all_syms_strict_or_segmented
+                else (
+                    sorted(non_pure_changed_set)
+                    if is_mixed_rebase_batch
+                    else changed_sorted
+                )
             )
             for changed_day in non_pure_fwd_days:
                 endpoint_index = sess_index.get(changed_day)
@@ -2892,80 +2921,24 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
                     downstream_stats_pairs.add((t0_session, int(h_val)))
 
     if symbol_list:
-        fwd_rows: list[Any] = []
-        fwd_existing_pairs: set[tuple[date, int]] = set()
-        if ex_dividend_targeted or is_mixed_rebase_batch:
-            ev_pair_syms: list[str] = []
-            ev_pair_days: list[date] = []
-            for sym_u, evs in sorted(pure_events_by_sym.items()):
-                for ev_d in evs:
-                    ev_pair_syms.append(sym_u)
-                    ev_pair_days.append(ev_d)
-            if ev_pair_syms:
-                cursor.execute(
-                    """WITH ev_pairs(sym, ev_day) AS (
-                           SELECT * FROM unnest(%s::text[], %s::date[])
-                       )
-                       SELECT DISTINCT f.target_session, f.horizon
-                       FROM stock.source_forward_path_facts f
-                       JOIN ev_pairs ep
-                         ON f.source_symbol = ep.sym
-                       WHERE f.target_session <= ep.ev_day
-                         AND ep.ev_day <= f.endpoint_session""",
-                    (ev_pair_syms, ev_pair_days),
-                )
-                fwd_rows.extend(cursor.fetchall())
-        if not ex_dividend_targeted:
-            fwd_non_pure_syms = (
-                sorted(non_pure_sym_set) if is_mixed_rebase_batch else symbol_list
+        all_fwd_pairs, sf_affected_triples = (
+            resolve_forward_and_sector_followup_in_cursor(
+                cursor,
+                ex_dividend_targeted=ex_dividend_targeted,
+                is_mixed_rebase_batch=is_mixed_rebase_batch,
+                all_syms_strict_or_segmented=all_syms_strict_or_segmented,
+                symbol_list=symbol_list,
+                pure_events_by_sym=pure_events_by_sym,
+                seg_strict_bp_by_sym=seg_strict_bp_by_sym,
+                non_strict_by_sym=non_strict_by_sym,
+                non_pure_sym_set=non_pure_sym_set,
+                all_non_strict_days=all_non_strict_days,
+                non_pure_changed_set=non_pure_changed_set,
+                changed_sorted=changed_sorted,
+                official_sessions=official_sessions,
+                sess_index=sess_index,
             )
-            fwd_non_pure_days = (
-                sorted(non_pure_changed_set)
-                if is_mixed_rebase_batch
-                else changed_sorted
-            )
-            if fwd_non_pure_syms and fwd_non_pure_days:
-                cursor.execute(
-                    """SELECT DISTINCT f.target_session, f.horizon
-                       FROM stock.source_forward_path_facts f
-                       WHERE f.source_symbol = ANY(%s::text[])
-                         AND EXISTS (
-                             SELECT 1
-                             FROM unnest(%s::date[]) AS ch(d)
-                             WHERE f.target_session <= ch.d
-                               AND ch.d <= f.endpoint_session
-                         )""",
-                    (fwd_non_pure_syms, fwd_non_pure_days),
-                )
-                fwd_rows.extend(cursor.fetchall())
-                fwd_candidate_t0s: set[date] = set(fwd_non_pure_days)
-                for ch_d in fwd_non_pure_days:
-                    ch_idx = sess_index.get(ch_d)
-                    if ch_idx is None:
-                        continue
-                    for off in range(1, 21):
-                        if ch_idx - off >= 0:
-                            fwd_candidate_t0s.add(official_sessions[ch_idx - off])
-                if fwd_candidate_t0s:
-                    cursor.execute(
-                        """SELECT DISTINCT f.target_session, f.horizon
-                           FROM stock.source_forward_path_facts f
-                           WHERE f.target_session = ANY(%s::date[])
-                             AND EXISTS (
-                                 SELECT 1
-                                 FROM unnest(%s::date[]) AS ch(d)
-                                 WHERE f.target_session <= ch.d
-                                   AND ch.d <= f.endpoint_session
-                             )""",
-                        (sorted(fwd_candidate_t0s), fwd_non_pure_days),
-                    )
-                    fwd_existing_pairs = {
-                        (row[0], int(row[1]))
-                        for row in cursor.fetchall()
-                        if type(row[0]) is date
-                    }
-        fwd_hit_pairs = {(r[0], int(r[1])) for r in fwd_rows if type(r[0]) is date}
-        all_fwd_pairs = fwd_hit_pairs | fwd_existing_pairs
+        )
         if all_fwd_pairs:
             fwd_affected_days = {p[0] for p in all_fwd_pairs}
             _mark(
@@ -2977,86 +2950,6 @@ def invalidate_derived_for_raw_price_changes_in_cursor(
             )
             downstream_stats_pairs.update(all_fwd_pairs)
 
-        # S01-2 非破坏性探测：板块脉冲 SECTOR_FOLLOWUP 跨期结果只读探测受影响日并标台账 STALE。
-        sf_affected_triples: set[tuple[date, str, int]] = set()
-        if ex_dividend_targeted or is_mixed_rebase_batch:
-            sf_ev_syms: list[str] = []
-            sf_ev_days: list[date] = []
-            for sym_u, evs in sorted(pure_events_by_sym.items()):
-                for ev_d in evs:
-                    sf_ev_syms.append(sym_u)
-                    sf_ev_days.append(ev_d)
-            if sf_ev_syms:
-                cursor.execute(
-                    """WITH ev_pairs(sym, ev_day) AS (
-                           SELECT * FROM unnest(%s::text[], %s::date[])
-                       )
-                       SELECT DISTINCT p.target_session, p.board_kind, f.horizon_sessions
-                       FROM stock.source_sector_pulse_followup_facts f
-                       JOIN stock.source_sector_cross_period_pulse_facts p
-                         ON f.pulse_fact_id = p.id
-                       JOIN stock.tdx_sector_members m
-                         ON m.catalog_id = p.catalog_id
-                       JOIN ev_pairs ep
-                         ON m.source_symbol = ep.sym
-                       WHERE p.target_session <= ep.ev_day
-                         AND ep.ev_day <= f.target_session""",
-                    (sf_ev_syms, sf_ev_days),
-                )
-                sf_affected_triples.update(
-                    (r[0], str(r[1]), int(r[2]))
-                    for r in cursor.fetchall()
-                    if type(r[0]) is date
-                )
-        if not ex_dividend_targeted:
-            sf_non_pure_syms = (
-                sorted(non_pure_sym_set) if is_mixed_rebase_batch else symbol_list
-            )
-            sf_non_pure_days = (
-                sorted(non_pure_changed_set)
-                if is_mixed_rebase_batch
-                else changed_sorted
-            )
-            if sf_non_pure_days:
-                if sf_non_pure_syms:
-                    cursor.execute(
-                        """SELECT DISTINCT p.target_session, p.board_kind, f.horizon_sessions
-                           FROM stock.source_sector_pulse_followup_facts f
-                           JOIN stock.source_sector_cross_period_pulse_facts p
-                             ON f.pulse_fact_id = p.id
-                           WHERE EXISTS (
-                               SELECT 1
-                               FROM stock.tdx_sector_members m
-                               WHERE m.catalog_id = p.catalog_id
-                                 AND m.source_symbol = ANY(%s::text[])
-                           )
-                           AND EXISTS (
-                               SELECT 1
-                               FROM unnest(%s::date[]) AS ch(d)
-                               WHERE p.target_session <= ch.d
-                                 AND ch.d <= f.target_session
-                           )""",
-                        (sf_non_pure_syms, sf_non_pure_days),
-                    )
-                else:
-                    cursor.execute(
-                        """SELECT DISTINCT p.target_session, p.board_kind, f.horizon_sessions
-                           FROM stock.source_sector_pulse_followup_facts f
-                           JOIN stock.source_sector_cross_period_pulse_facts p
-                             ON f.pulse_fact_id = p.id
-                           WHERE EXISTS (
-                               SELECT 1
-                               FROM unnest(%s::date[]) AS ch(d)
-                               WHERE p.target_session <= ch.d
-                                 AND ch.d <= f.target_session
-                           )""",
-                        (sf_non_pure_days,),
-                    )
-                sf_affected_triples.update(
-                    (r[0], str(r[1]), int(r[2]))
-                    for r in cursor.fetchall()
-                    if type(r[0]) is date
-                )
         if sf_affected_triples:
             sf_t0_list = sorted({t[0] for t in sf_affected_triples})
             for sf_tbl in (

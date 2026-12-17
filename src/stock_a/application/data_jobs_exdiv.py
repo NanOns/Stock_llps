@@ -624,32 +624,40 @@ def run_ex_dividend_rebase_in_source_stage(
         aff_by_sym = rebase_tx_summary.get("affected_sessions_by_symbol") or {}
 
         # TASK-06 要求 7/8（R5 保守有效性策略）+ 分段精确零误差收敛：
-        # 绝不将 ROUNDING_COMPATIBLE_PROPORTIONAL 全股并入 pure_events；
-        # 仅当股票存在已证严格零误差分段（e=0）及明确比例跳变边界时，将非严格日与跳变边界日
-        # 保留在保守失效集合中，严格零误差段内同侧缩放日走单股绝对画像刷新与横截面定点收敛。
+        # 1) 全历史单一比例（仅 1 个事件边界）的 STRICT_PROPORTIONAL 股走原有全历史纯比例收敛；
+        # 2) 多段各自严格但 k 不同（>=2 个边界）的 STRICT_PROPORTIONAL 股，以及早段舍入/非比例但
+        #    近段经逐日五价实证严格零误差（e=0）的股，统一走分段精确零误差收敛：
+        #    仅非严格日 ∪ 比例跳变边界日进入 non_pure_changed，严禁把旧分红边界设为全局 preserve_t0_before
+        #    导致半年历史全量标脏，同时绝不放宽半 ULP 误差界。
+        convergent_pure_events: dict[str, tuple[date, ...]] = {}
+        multi_seg_strict_syms: set[str] = set()
+        if isinstance(pure_events, Mapping):
+            for raw_sym, raw_evs in pure_events.items():
+                sym_u = str(raw_sym).strip().upper()
+                if not sym_u:
+                    continue
+                evs = tuple(
+                    sorted(
+                        {d for d in (raw_evs or ()) if type(d) is date and d <= cutoff}
+                    )
+                )
+                if not evs:
+                    continue
+                if len(evs) == 1:
+                    merged_evs = set(convergent_pure_events.get(sym_u, ())) | set(evs)
+                    convergent_pure_events[sym_u] = tuple(sorted(merged_evs))
+                else:
+                    multi_seg_strict_syms.add(sym_u)
+
         true_non_prop_syms = tuple(
             sorted(
                 {
                     str(s).strip().upper()
-                    for s in (*non_pure_syms, *rounding_syms)
+                    for s in (*non_pure_syms, *rounding_syms, *multi_seg_strict_syms)
                     if str(s).strip()
                 }
             )
         )
-        convergent_sources = (pure_events,)
-
-        convergent_pure_events: dict[str, tuple[date, ...]] = {}
-        for src_map in convergent_sources:
-            if not isinstance(src_map, Mapping):
-                continue
-            for raw_sym, raw_evs in src_map.items():
-                sym_u = str(raw_sym).strip().upper()
-                if not sym_u:
-                    continue
-                evs = {d for d in (raw_evs or ()) if type(d) is date and d <= cutoff}
-                if evs:
-                    merged_evs = set(convergent_pure_events.get(sym_u, ())) | evs
-                    convergent_pure_events[sym_u] = tuple(sorted(merged_evs))
         for sym_u, evs in convergent_pure_events.items():
             if evs:
                 prev_min = pure_events_for_refresh.get(sym_u)
@@ -670,12 +678,13 @@ def run_ex_dividend_rebase_in_source_stage(
             if convergent_ev_days
             else (target_day if true_non_prop_syms else None)
         )
-        # 按分段零误差证据拆解非比例变化日：
-        # - 具备严格零误差分段的 rounding 股：仅非严格日 ∪ 比例跳变边界日进入 non_pure_changed，
-        #   严格零误差段内单侧缩放日进入 seg_strict_scaled_by_sym 走单股画像刷新；
-        # - 无严格分段的非纯比例股：保持全量实际变化日进入 non_pure_changed。
+        # 按分段零误差证据拆解非单段纯比例股的变化日：
+        # - 具备已证严格零误差分段（e=0）且通过全部整股硬门禁（最新段严格 k=1、无 RAW/状态/量额/质量变化）的股：
+        #   仅非严格日 ∪ 比例跳变边界日进入 non_pure_changed，严格零误差段内同侧缩放日进入 seg_strict_scaled_by_sym；
+        # - 无严格分段证据的非纯比例股：保持全量实际变化日进入 non_pure_changed。
         seg_strict_scaled_by_sym: dict[str, tuple[date, ...]] = {}
         seg_strict_breakpoints_by_sym: dict[str, tuple[date, ...]] = {}
+        non_strict_changed_by_sym_out: dict[str, tuple[date, ...]] = {}
         for sym_u, bp_raw in strict_breakpoints_by_sym.items():
             bps = tuple(
                 sorted({d for d in (bp_raw or ()) if type(d) is date and d <= cutoff})
@@ -695,18 +704,44 @@ def run_ex_dividend_rebase_in_source_stage(
                 )
             )
             s_bps = seg_strict_breakpoints_by_sym.get(s, ())
-            if s in rounding_syms and s_scaled and s_bps:
+            s_non_strict = tuple(
+                sorted(
+                    {
+                        d
+                        for d in (non_strict_changed_by_sym.get(s) or ())
+                        if type(d) is date and d <= cutoff
+                    }
+                )
+            )
+            if s_scaled and s_bps:
                 seg_strict_scaled_by_sym[s] = s_scaled
-                for d in (
-                    *(non_strict_changed_by_sym.get(s) or ()),
-                    *s_bps,
-                ):
-                    if type(d) is date and d <= cutoff:
-                        non_pure_changed_set.add(d)
+                if s_non_strict:
+                    non_strict_changed_by_sym_out[s] = s_non_strict
+                refresh_bound = max(
+                    max(s_bps),
+                    date.fromordinal(max(s_scaled).toordinal() + 1),
+                )
+                prev_rb = pure_events_for_refresh.get(s)
+                pure_events_for_refresh[s] = (
+                    refresh_bound if prev_rb is None else max(prev_rb, refresh_bound)
+                )
+                for d in (*s_non_strict, *s_bps):
+                    non_pure_changed_set.add(d)
             else:
-                for d in actual_changed_by_sym.get(s) or aff_by_sym.get(s) or ():
-                    if type(d) is date and d <= cutoff:
-                        non_pure_changed_set.add(d)
+                s_all = tuple(
+                    sorted(
+                        {
+                            d
+                            for d in (
+                                actual_changed_by_sym.get(s) or aff_by_sym.get(s) or ()
+                            )
+                            if type(d) is date and d <= cutoff
+                        }
+                    )
+                )
+                if s_all:
+                    non_strict_changed_by_sym_out[s] = s_all
+                    non_pure_changed_set.update(s_all)
         non_pure_changed = sorted(non_pure_changed_set)
         live_cb = (
             plan.get("_live_progress_callback") if isinstance(plan, Mapping) else None
@@ -736,10 +771,13 @@ def run_ex_dividend_rebase_in_source_stage(
             else None
         )
         # 构造涨停专题精确 QFQ 变更键（绝不以全股票×全日期笛卡尔积扩大删除）：
-        # - 严格纯比例股：
-        #   1) limit_qfq_changed_keys_set：仅事件日 ev 及 >= ev 的实际变化日（精准命中跨 ev 的事件与固定篮子，保护 < ev 同侧纯比例收益）；
-        #   2) limit_profile_qfq_changed_keys_set：< earliest_ev 侧真实改价日（N07：仅刷新受影响绝对价格画像 pre_highest_close20，不重算纯比例收益/追踪/结局）；
-        # - 真实非纯比例股：该股实际变化的精确日期集合。
+        # - 单段严格纯比例股：
+        #   1) limit_qfq_changed_keys_set：仅事件日 ev 及 >= ev 的实际变化日（保护 < ev 同侧纯比例收益）；
+        #   2) limit_profile_qfq_changed_keys_set：< earliest_ev 侧真实改价日（N07：仅刷新 pre_highest_close20）；
+        # - 分段严格零误差股：
+        #   1) limit_qfq_changed_keys_set：非严格变化日 ∪ 比例跳变边界日（跨段与非严格精准重算）；
+        #   2) limit_profile_qfq_changed_keys_set：严格零误差段内同侧缩放日（N07：仅刷新 pre_highest_close20）；
+        # - 无严格分段证据的非纯比例股：该股全部实际变化日期。
         limit_qfq_changed_keys_set: set[tuple[str, date]] = set()
         limit_profile_qfq_changed_keys_set: set[tuple[str, date]] = set()
         for sym_u, evs in convergent_pure_events.items():
@@ -755,9 +793,22 @@ def run_ex_dividend_rebase_in_source_stage(
                     else:
                         limit_profile_qfq_changed_keys_set.add((sym_u, ch_d))
         for sym_u in true_non_prop_syms:
-            for ch_d in actual_changed_by_sym.get(sym_u) or aff_by_sym.get(sym_u) or ():
-                if type(ch_d) is date:
-                    limit_qfq_changed_keys_set.add((sym_u, ch_d))
+            if sym_u in seg_strict_scaled_by_sym:
+                for ch_d in (
+                    *(non_strict_changed_by_sym_out.get(sym_u) or ()),
+                    *(seg_strict_breakpoints_by_sym.get(sym_u) or ()),
+                ):
+                    if type(ch_d) is date:
+                        limit_qfq_changed_keys_set.add((sym_u, ch_d))
+                for ch_d in seg_strict_scaled_by_sym.get(sym_u) or ():
+                    if type(ch_d) is date:
+                        limit_profile_qfq_changed_keys_set.add((sym_u, ch_d))
+            else:
+                for ch_d in (
+                    actual_changed_by_sym.get(sym_u) or aff_by_sym.get(sym_u) or ()
+                ):
+                    if type(ch_d) is date:
+                        limit_qfq_changed_keys_set.add((sym_u, ch_d))
         prior_hist = (
             set(plan.get("_cumulative_invalidation_deleted_hist_sessions") or ())
             if isinstance(plan, Mapping)
@@ -794,6 +845,8 @@ def run_ex_dividend_rebase_in_source_stage(
                 or None,
                 segment_strict_scaled_dates_by_symbol=seg_strict_scaled_by_sym or None,
                 segment_strict_breakpoints_by_symbol=seg_strict_breakpoints_by_sym
+                or None,
+                non_strict_changed_sessions_by_symbol=non_strict_changed_by_sym_out
                 or None,
                 non_proportional_symbols=true_non_prop_syms,
                 true_non_proportional_symbols=true_non_prop_syms or None,

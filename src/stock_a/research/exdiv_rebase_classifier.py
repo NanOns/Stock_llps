@@ -114,7 +114,11 @@ class SymbolRebaseClassification:
     def has_strict_segment_convergence(self) -> bool:
         """部分分段严格零误差（e=0）且存在明确比例跳变边界时，可按分段与真实依赖窗口收敛。"""
         return (
-            self.category == "ROUNDING_COMPATIBLE_PROPORTIONAL"
+            self.category
+            in (
+                "ROUNDING_COMPATIBLE_PROPORTIONAL",
+                "NON_PROPORTIONAL_OR_UNPROVEN",
+            )
             and bool(self.strict_scaled_changed_dates)
             and bool(self.strict_scale_breakpoints)
         )
@@ -545,6 +549,7 @@ def classify_symbol_qfq_rebase(
     rounding_segment_bounds: list[tuple[int, Fraction, Fraction]] = []
     all_segments_strict = True
     rounding_precision_unknown_detail: str | None = None
+    first_non_prop_reject: tuple[str, str] | None = None
     total_prior_compared_days = 0
 
     for idx_seg, seg_dates in enumerate(segment_buckets):
@@ -553,8 +558,11 @@ def classify_symbol_qfq_rebase(
         is_latest_segment = idx_seg == len(candidate_events)
         strict_k: Fraction | None = None
         seg_strict_ok = True
+        seg_non_prop = False
         k_min: Fraction | None = None
         k_max: Fraction | None = None
+        seg_ratio_min: Fraction | None = None
+        seg_ratio_max: Fraction | None = None
         compared_days = 0
         compared_points = 0
         has_non_suspended_day = False
@@ -666,6 +674,10 @@ def classify_symbol_qfq_rebase(
                         f"{sdate.isoformat()} {price_key} 非正或精度不可解析。",
                     )
                 ratio_exact = p_new / p_old
+                if seg_ratio_min is None or ratio_exact < seg_ratio_min:
+                    seg_ratio_min = ratio_exact
+                if seg_ratio_max is None or ratio_exact > seg_ratio_max:
+                    seg_ratio_max = ratio_exact
                 if strict_k is None:
                     strict_k = ratio_exact
                 elif ratio_exact != strict_k:
@@ -679,25 +691,46 @@ def classify_symbol_qfq_rebase(
                             "无法推导供应方报价误差界。"
                         )
                     if not seg_strict_ok:
-                        return _reject(
-                            "INSUFFICIENT_PRICE_PRECISION",
-                            rounding_precision_unknown_detail,
-                        )
-                else:
+                        if is_latest_segment:
+                            return _reject(
+                                "INSUFFICIENT_PRICE_PRECISION",
+                                rounding_precision_unknown_detail,
+                            )
+                        seg_non_prop = True
+                        if first_non_prop_reject is None:
+                            first_non_prop_reject = (
+                                "INSUFFICIENT_PRICE_PRECISION",
+                                rounding_precision_unknown_detail,
+                            )
+                elif not seg_non_prop:
                     if p_old <= e_old or p_new <= e_new:
-                        return _reject(
-                            "INSUFFICIENT_PRICE_PRECISION",
-                            f"{sdate.isoformat()} {price_key} 数值不大于字段误差界，无法严格证明正比例。",
+                        msg = f"{sdate.isoformat()} {price_key} 数值不大于字段误差界，无法严格证明正比例。"
+                        if is_latest_segment:
+                            return _reject("INSUFFICIENT_PRICE_PRECISION", msg)
+                        seg_non_prop = True
+                        seg_strict_ok = False
+                        if first_non_prop_reject is None:
+                            first_non_prop_reject = (
+                                "INSUFFICIENT_PRICE_PRECISION",
+                                msg,
+                            )
+                    else:
+                        updated = _update_ratio_bounds(
+                            p_old, p_new, e_old, e_new, k_min, k_max
                         )
-                    updated = _update_ratio_bounds(
-                        p_old, p_new, e_old, e_new, k_min, k_max
-                    )
-                    if updated is None:
-                        return _reject(
-                            "NON_PROPORTIONAL_RATIO_RESIDUAL",
-                            f"{sdate.isoformat()} {price_key} 超出单段单一正比例因子误差界。",
-                        )
-                    k_min, k_max = updated
+                        if updated is None:
+                            msg = f"{sdate.isoformat()} {price_key} 超出单段单一正比例因子误差界。"
+                            if is_latest_segment:
+                                return _reject("NON_PROPORTIONAL_RATIO_RESIDUAL", msg)
+                            seg_non_prop = True
+                            seg_strict_ok = False
+                            if first_non_prop_reject is None:
+                                first_non_prop_reject = (
+                                    "NON_PROPORTIONAL_RATIO_RESIDUAL",
+                                    msg,
+                                )
+                        else:
+                            k_min, k_max = updated
                 compared_points += 1
 
             # 6) preclose 按是否跨最新候选边界区分语义（已确认 OBSERVED）
@@ -737,6 +770,10 @@ def classify_symbol_qfq_rebase(
                         )
             else:
                 pc_ratio = pc_new / pc_old
+                if seg_ratio_min is None or pc_ratio < seg_ratio_min:
+                    seg_ratio_min = pc_ratio
+                if seg_ratio_max is None or pc_ratio > seg_ratio_max:
+                    seg_ratio_max = pc_ratio
                 if strict_k is None:
                     strict_k = pc_ratio
                 elif pc_ratio != strict_k:
@@ -747,25 +784,46 @@ def classify_symbol_qfq_rebase(
                             f"{sdate.isoformat()} qfq_preclose 缺少小数位精度证据。"
                         )
                     if not seg_strict_ok:
-                        return _reject(
-                            "INSUFFICIENT_PRICE_PRECISION",
-                            rounding_precision_unknown_detail,
-                        )
-                else:
+                        if is_latest_segment:
+                            return _reject(
+                                "INSUFFICIENT_PRICE_PRECISION",
+                                rounding_precision_unknown_detail,
+                            )
+                        seg_non_prop = True
+                        if first_non_prop_reject is None:
+                            first_non_prop_reject = (
+                                "INSUFFICIENT_PRICE_PRECISION",
+                                rounding_precision_unknown_detail,
+                            )
+                elif not seg_non_prop:
                     if pc_old <= e_pc_old or pc_new <= e_pc_new:
-                        return _reject(
-                            "INSUFFICIENT_PRICE_PRECISION",
-                            f"{sdate.isoformat()} qfq_preclose 数值不大于字段误差界。",
+                        msg = f"{sdate.isoformat()} qfq_preclose 数值不大于字段误差界。"
+                        if is_latest_segment:
+                            return _reject("INSUFFICIENT_PRICE_PRECISION", msg)
+                        seg_non_prop = True
+                        seg_strict_ok = False
+                        if first_non_prop_reject is None:
+                            first_non_prop_reject = (
+                                "INSUFFICIENT_PRICE_PRECISION",
+                                msg,
+                            )
+                    else:
+                        updated = _update_ratio_bounds(
+                            pc_old, pc_new, e_pc_old, e_pc_new, k_min, k_max
                         )
-                    updated = _update_ratio_bounds(
-                        pc_old, pc_new, e_pc_old, e_pc_new, k_min, k_max
-                    )
-                    if updated is None:
-                        return _reject(
-                            "NON_PROPORTIONAL_RATIO_RESIDUAL",
-                            f"{sdate.isoformat()} qfq_preclose 超出单段单一正比例因子误差界。",
-                        )
-                    k_min, k_max = updated
+                        if updated is None:
+                            msg = f"{sdate.isoformat()} qfq_preclose 超出单段单一正比例因子误差界。"
+                            if is_latest_segment:
+                                return _reject("NON_PROPORTIONAL_RATIO_RESIDUAL", msg)
+                            seg_non_prop = True
+                            seg_strict_ok = False
+                            if first_non_prop_reject is None:
+                                first_non_prop_reject = (
+                                    "NON_PROPORTIONAL_RATIO_RESIDUAL",
+                                    msg,
+                                )
+                        else:
+                            k_min, k_max = updated
                 compared_points += 1
 
             compared_days += 1
@@ -783,21 +841,32 @@ def classify_symbol_qfq_rebase(
         if is_latest_segment and (not seg_strict_ok or strict_k != Fraction(1)):
             seg_strict_ok = False
 
-        if not seg_strict_ok:
+        if seg_non_prop:
+            seg_strict_ok = False
+            all_segments_strict = False
+        elif not seg_strict_ok:
             all_segments_strict = False
             if (
                 rounding_precision_unknown_detail is not None
                 or k_min is None
                 or k_max is None
             ):
-                return _reject(
-                    "INSUFFICIENT_PRICE_PRECISION",
+                msg = (
                     rounding_precision_unknown_detail
-                    or "缺少真实字段小数位精度证据，无法证明舍入误差区间相容。",
+                    or "缺少真实字段小数位精度证据，无法证明舍入误差区间相容。"
                 )
+                if is_latest_segment:
+                    return _reject("INSUFFICIENT_PRICE_PRECISION", msg)
+                seg_non_prop = True
+                if first_non_prop_reject is None:
+                    first_non_prop_reject = ("INSUFFICIENT_PRICE_PRECISION", msg)
 
-        eff_k_min = strict_k if (seg_strict_ok and strict_k is not None) else k_min
-        eff_k_max = strict_k if (seg_strict_ok and strict_k is not None) else k_max
+        if seg_non_prop:
+            eff_k_min = seg_ratio_min if seg_ratio_min is not None else k_min
+            eff_k_max = seg_ratio_max if seg_ratio_max is not None else k_max
+        else:
+            eff_k_min = strict_k if (seg_strict_ok and strict_k is not None) else k_min
+            eff_k_max = strict_k if (seg_strict_ok and strict_k is not None) else k_max
         if eff_k_min is None or eff_k_max is None:
             return _reject(
                 "INSUFFICIENT_COMPARISON_EVIDENCE",
@@ -890,6 +959,48 @@ def classify_symbol_qfq_rebase(
             for boundary_i in range(prev_bucket_idx, cur_bucket_idx):
                 if boundary_i < len(candidate_events):
                     scale_breakpoints_set.add(candidate_events[boundary_i])
+
+    if first_non_prop_reject is not None:
+        rej_code, rej_detail = first_non_prop_reject
+        # 绝不放宽半 ULP 误差界：整股保持 NON_PROPORTIONAL_OR_UNPROVEN；
+        # 仅当最新段严格 k=1 且确实存在经逐日五价实证严格零误差（e=0）的历史分段时，
+        # 如实保留分段严格证据，供下游按真实依赖窗口与跳变边界做精确零误差收敛。
+        latest_seg_strict_identity = bool(
+            segment_proofs
+            and segment_proof_indices[-1] == len(candidate_events)
+            and segment_proofs[-1].is_strict
+            and segment_proofs[-1].strict_k == Fraction(1)
+        )
+        can_emit_strict_segments = (
+            latest_seg_strict_identity
+            and bool(strict_scaled_changed_set)
+            and bool(scale_breakpoints_set)
+        )
+        return SymbolRebaseClassification(
+            source_symbol=sym,
+            category="NON_PROPORTIONAL_OR_UNPROVEN",
+            reason_code=rej_code,
+            event_sessions=(),
+            earliest_event_session=None,
+            extra_response_dates=(),
+            missing_stored_dates=(),
+            segment_proofs=tuple(segment_proofs),
+            detail=rej_detail,
+            actual_changed_dates=actual_changed,
+            non_strict_changed_dates=(
+                tuple(sorted(non_strict_changed_set))
+                if can_emit_strict_segments
+                else actual_changed
+            ),
+            strict_scale_breakpoints=(
+                tuple(sorted(scale_breakpoints_set)) if can_emit_strict_segments else ()
+            ),
+            strict_scaled_changed_dates=(
+                tuple(sorted(strict_scaled_changed_set))
+                if can_emit_strict_segments
+                else ()
+            ),
+        )
 
     if all_segments_strict:
         scale_breakpoints_set.update(effective_events)
