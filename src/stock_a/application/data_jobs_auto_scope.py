@@ -1225,6 +1225,7 @@ def compute_auto_daily_scope(
     limit_research_only_sessions: list[str] = []
     limit_outcome_only_sessions: list[str] = []
     limit_birth_only_sessions: list[str] = []
+    limit_commonality_only_sessions: list[str] = []
     limit_candidate_days = tuple(day for day in biz_expected_days if day in eligible)
     limit_scope_error = None
     if limit_candidate_days and has_applied_migration(coordinator.config, 127):
@@ -1314,6 +1315,28 @@ def compute_auto_daily_scope(
             if pending_in_scope:
                 fully_complete_biz_days -= pending_in_scope
 
+        # 0132 市场共性窄表独立缺口检测（仅在 0132 已部署且非纯基础模式时检查，0131 环境零开销跳过）
+        if has_applied_migration(coordinator.config, 132):
+            from stock_a.storage.postgres.limit_commonality import (
+                read_limit_commonality_refresh_days,
+            )
+
+            try:
+                comm_refresh = read_limit_commonality_refresh_days(
+                    coordinator.config,
+                    cutoff=target,
+                    sessions=official_sessions,
+                    candidate_days=limit_candidate_days,
+                )
+            except Exception as exc:  # noqa: BLE001
+                limit_scope_error = (
+                    limit_scope_error or f"涨停市场共性缺口检查失败：{exc}"
+                )
+                comm_refresh = []
+            limit_commonality_only_sessions = sorted(
+                day.isoformat() for day in comm_refresh if day <= target
+            )
+
     biz_cov = coordinator._contiguous_coverage(
         eligible, fully_complete_biz_days, anchor_start=biz_anchor, target=target
     )
@@ -1322,6 +1345,7 @@ def compute_auto_daily_scope(
         | set(limit_research_only_sessions)
         | set(limit_outcome_only_sessions)
         | set(limit_birth_only_sessions)
+        | set(limit_commonality_only_sessions)
     )
     non_mature_pending_biz = sorted(
         {
@@ -1473,6 +1497,7 @@ def compute_auto_daily_scope(
         "limit_research_only_sessions": limit_research_only_sessions,
         "limit_outcome_only_sessions": limit_outcome_only_sessions,
         "limit_birth_only_sessions": limit_birth_only_sessions,
+        "limit_commonality_only_sessions": limit_commonality_only_sessions,
         "limit_scope_error": limit_scope_error,
         "fundamental_due_checks": financial_due,
         "fund_change_pending": fund_change_pending,

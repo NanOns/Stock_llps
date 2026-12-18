@@ -2359,6 +2359,7 @@ def build_data_job_plan(
     }
     limit_birth_only_days: set[date] = set()
     limit_outcome_only_days: set[date] = set()
+    limit_commonality_days: set[date] = set()
     if use_auto_daily:
         limit_output_days.update(
             date.fromisoformat(day)
@@ -2371,6 +2372,10 @@ def build_data_job_plan(
         limit_birth_only_days.update(
             date.fromisoformat(day)
             for day in auto_daily_scope.get("limit_birth_only_sessions", ())
+        )
+        limit_commonality_days.update(
+            date.fromisoformat(day)
+            for day in auto_daily_scope.get("limit_commonality_only_sessions", ())
         )
         limit_outcome_only_days -= limit_output_days
         limit_birth_only_days -= limit_output_days | limit_outcome_only_days
@@ -2391,6 +2396,14 @@ def build_data_job_plan(
     for day_obj in sorted(limit_output_days) if specialty_ready else ():
         for stage, table in _LIMIT_RESEARCH_STAGE_TABLES.items():
             _unit(units, stage=stage, target_session=day_obj, business_table=table)
+    # 0132 市场共性独立注册：仅当存在共性独立补缺日时注册（0131 未部署时 auto_daily_scope 为空，绝不注册伪单元）
+    for day_obj in sorted(limit_commonality_days) if specialty_ready else ():
+        _unit(
+            units,
+            stage="LIMIT_COMMONALITY",
+            target_session=day_obj,
+            business_table="stock.limit_board_commonality_day",
+        )
     for day in module_output_sessions.get("CROSS_SECTION", ()):
         day_obj = date.fromisoformat(day) if isinstance(day, str) else day
         for table in _STAGE_TABLES["CROSS_SECTION"]:

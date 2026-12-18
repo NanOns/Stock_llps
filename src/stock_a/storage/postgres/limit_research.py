@@ -263,9 +263,14 @@ def _mark_limit_coverage_needs_refresh_in_cursor(
             table="stock.limit_research_coverage_day",
             invalidated_days=marked,
         )
-        if physical_delete:
-            from .limit_commonality import invalidate_limit_commonality_days_in_cursor
+        from .limit_commonality import (
+            invalidate_limit_commonality_days_in_cursor,
+            mark_limit_commonality_stale_in_cursor,
+        )
 
+        # 非破坏性标 STALE（阻断脏读）；显式物理清理时再删派生窄表行
+        mark_limit_commonality_stale_in_cursor(cursor, sessions=marked)
+        if physical_delete:
             invalidate_limit_commonality_days_in_cursor(cursor, sessions=marked)
             cursor.execute(
                 """
@@ -4514,10 +4519,13 @@ def read_limit_history(
     group_by: str,
     view: str = "RETROSPECTIVE",
     sample_group: str | None = None,
+    board_kind: str | None = None,
+    board_native_id: str | None = None,
+    theme_id: int | None = None,
     offset: int = 0,
     limit: int = 50,
 ) -> dict[str, Any]:
-    """仅聚合现存期限行，同时独立统计已到期却缺行的样本。"""
+    """仅聚合现存期限行，同时独立统计已到期却缺行的样本（支持同组/同主题筛选及前置双分母对照）。"""
     window = tuple(day for day in sessions if start <= day <= end)
     due_by_birth = {
         birth: due
@@ -4528,7 +4536,10 @@ def read_limit_history(
     }
     from .catalysts import _T0_DISPOSITION_VALID, _T0_EFFECTIVE_GRADE
     from .formal_cohort import FORMAL_STOCK_RULES
-    from .limit_commonality import commonality_schema_ready_in_cursor
+    from .limit_commonality import (
+        commonality_schema_ready_in_cursor,
+        read_limit_history_prior_signal_comparison_in_cursor,
+    )
 
     commonality_ready = False
     if group_by == "commonality_intensity":
@@ -4557,17 +4568,21 @@ def read_limit_history(
                                   ELSE 'UNKNOWN' END""",
         "commonality_intensity": (
             """CASE WHEN bounds.saved_before IS NOT NULL THEN 'UNKNOWN'
-                    WHEN comm_max.max_confirmed >= 5 THEN 'HIGH_CLUSTER_GE5'
-                    WHEN comm_max.max_confirmed >= 2 THEN 'MID_CLUSTER_2_4'
-                    WHEN comm_max.max_confirmed >= 1 THEN 'SINGLE_OR_UNCLUSTERED'
+                    WHEN comm_max.max_confirmed >= 2 THEN 'MULTI_STOCK_CLUSTER'
+                    WHEN comm_max.max_confirmed = 1 THEN 'SINGLE_STOCK_IN_BOARD'
                     ELSE 'UNKNOWN' END"""
             if commonality_ready
             else "'UNKNOWN'::text"
         ),
         "participation_kind": """
-            CASE WHEN prev_part.prev_session IS NULL OR NOT prev_part.prev_cov_ready THEN 'UNKNOWN'
+            CASE WHEN prev_part.prev_session IS NULL
+                      OR e.listing_start IS NULL
+                      OR prev_part.prev_session < e.listing_start
+                 THEN 'UNKNOWN'
                  WHEN prev_part.prev_confirmed THEN 'CONTINUED_PARTICIPATION'
-                 ELSE 'NEW_PARTICIPATION' END
+                 WHEN prev_part.prev_cov_complete OR prev_part.prev_assessed_not_up
+                 THEN 'NEW_PARTICIPATION'
+                 ELSE 'UNKNOWN' END
         """,
     }[group_by]
     group_join = {
@@ -4681,8 +4696,16 @@ def read_limit_history(
                 SELECT MAX(grp.board_confirmed) AS max_confirmed
                 FROM (
                     SELECT lbc.board_kind, lbc.board_native_id,
-                           SUM(COALESCE(lbc.confirmed_total_count, 0)) AS board_confirmed
+                           SUM(lbc.confirmed_total_count) AS board_confirmed
                     FROM stock.limit_board_commonality_day lbc
+                    JOIN stock.module_session_completeness r03_mc
+                      ON r03_mc.module_code = 'R03_SECTOR_NATIVE'
+                     AND r03_mc.scope_key = 'DEFAULT'
+                     AND r03_mc.target_session = lbc.trade_date
+                     AND r03_mc.completeness_status = 'COMPLETE'
+                     AND lbc.snapshot_id = CASE lbc.board_kind
+                         WHEN 'INDUSTRY' THEN r03_mc.industry_snapshot_id
+                         ELSE r03_mc.concept_snapshot_id END
                     JOIN stock.tdx_sector_catalog tc
                       ON tc.snapshot_id = lbc.snapshot_id
                      AND tc.board_kind = lbc.board_kind
@@ -4692,7 +4715,16 @@ def read_limit_history(
                      AND tm.source_symbol = e.source_symbol
                     WHERE lbc.trade_date = e.t0_session
                       AND bounds.saved_before IS NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM stock.module_session_completeness cmc
+                          WHERE cmc.module_code = 'LIMIT_COMMONALITY'
+                            AND cmc.scope_key = 'DEFAULT'
+                            AND cmc.target_session = lbc.trade_date
+                            AND cmc.completeness_status <> 'COMPLETE'
+                      )
                     GROUP BY lbc.board_kind, lbc.board_native_id
+                    HAVING COUNT(*) = 4
+                       AND COUNT(lbc.confirmed_total_count) = 4
                 ) grp
             ) comm_max ON TRUE
             """
@@ -4704,13 +4736,23 @@ def read_limit_history(
                 SELECT ps.prev_session,
                        EXISTS (
                            SELECT 1 FROM stock.limit_research_coverage_day pc
-                           WHERE pc.trade_date = ps.prev_session AND NOT pc.needs_refresh
-                       ) AS prev_cov_ready,
+                           WHERE pc.trade_date = ps.prev_session
+                             AND NOT pc.needs_refresh
+                             AND pc.assessment_status = 'COMPLETE'
+                       ) AS prev_cov_complete,
+                       EXISTS (
+                           SELECT 1 FROM stock.source_price_limit_day_facts pl
+                           WHERE pl.target_session = ps.prev_session
+                             AND pl.source_symbol = e.source_symbol
+                             AND pl.limit_status = 'ASSESSABLE'
+                             AND pl.close_limit_up = 'FALSE'
+                       ) AS prev_assessed_not_up,
                        EXISTS (
                            SELECT 1 FROM stock.limit_research_event pe
                            WHERE pe.t0_session = ps.prev_session
                              AND pe.source_symbol = e.source_symbol
-                             AND (e.listing_start IS NULL OR pe.listing_start = e.listing_start)
+                             AND e.listing_start IS NOT NULL
+                             AND pe.listing_start = e.listing_start
                              AND pe.currently_confirmed
                        ) AS prev_confirmed
                 FROM (
@@ -4806,6 +4848,39 @@ def read_limit_history(
                 WHERE e.currently_confirmed AND e.t0_session = ANY(%s::date[])
                   AND (%s::timestamptz IS NULL OR e.evidence_changed_at < %s)
                   AND (%s::timestamptz IS NULL OR c.computed_at < %s)
+                  AND (
+                      %s::text IS NULL OR %s::text IS NULL OR EXISTS (
+                          SELECT 1
+                          FROM stock.module_session_completeness f_mc
+                          JOIN stock.tdx_sector_catalog f_tc
+                            ON f_tc.board_kind = %s
+                           AND f_tc.board_native_id = %s
+                           AND f_tc.snapshot_id = CASE %s
+                               WHEN 'INDUSTRY' THEN f_mc.industry_snapshot_id
+                               ELSE f_mc.concept_snapshot_id END
+                          JOIN stock.tdx_sector_members f_tm
+                            ON f_tm.catalog_id = f_tc.id
+                           AND f_tm.source_symbol = e.source_symbol
+                          WHERE f_mc.module_code = 'R03_SECTOR_NATIVE'
+                            AND f_mc.scope_key = 'DEFAULT'
+                            AND f_mc.target_session = e.t0_session
+                            AND f_mc.completeness_status = 'COMPLETE'
+                      )
+                  )
+                  AND (
+                      %s::bigint IS NULL OR EXISTS (
+                          SELECT 1
+                          FROM stock.catalyst_theme_event f_te
+                          JOIN stock.catalyst_stock_relation f_sr
+                            ON f_sr.catalyst_event_id = f_te.catalyst_event_id
+                           AND f_sr.source_symbol = e.source_symbol
+                           AND e.listing_start IS NOT NULL
+                           AND f_sr.listing_start = e.listing_start
+                           AND f_sr.relation_kind IN ('DIRECT', 'INDIRECT')
+                          WHERE f_te.theme_id = %s
+                            AND (bounds.saved_before IS NULL OR f_sr.updated_at < bounds.saved_before)
+                      )
+                  )
             )
     """
     params = (
@@ -4822,6 +4897,13 @@ def read_limit_history(
         saved_before,
         saved_before,
         saved_before,
+        board_kind,
+        board_native_id,
+        board_kind,
+        board_native_id,
+        board_kind,
+        theme_id,
+        theme_id,
     )
     with _transaction(config, write=False, statement_timeout_ms=60000) as (
         _,
@@ -5093,6 +5175,23 @@ def read_limit_history(
                 else "UNKNOWN"
             ),
         )
+        comparison["prior_signal_comparison"] = (
+            read_limit_history_prior_signal_comparison_in_cursor(
+                cursor,
+                window_sessions=window,
+                all_sessions=sessions,
+                saved_before=saved_before,
+                board_kind=board_kind,
+                board_native_id=board_native_id,
+            )
+            if group_by == "early"
+            else None
+        )
+        comparison["scope_filter"] = {
+            "board_kind": board_kind,
+            "board_native_id": board_native_id,
+            "theme_id": theme_id,
+        }
     for item in items:
         for metric in metric_qualities:
             item[f"{metric}_unknown"] = (

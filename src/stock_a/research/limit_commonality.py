@@ -280,61 +280,85 @@ def compute_board_commonality_metrics(
     *,
     bucket_rows: Mapping[str, Mapping[str, Any]],
     market_board_coverage: Mapping[str, Mapping[str, Any]] | None,
+    market_day_status: str | None = None,
 ) -> dict[str, Any]:
     """按 R2 §10.1/§13.3 合同精确计算单个板块单日的聚集密度、期望、超额与倍数。
 
     参数：
     - bucket_rows: {security_board -> 行字典（含 assessable_count/confirmed_roster_count 等）}
     - market_board_coverage: {board -> {"assessable": N_r, "close_limit_up": K_r}}（来自当日覆盖表）
+    - market_day_status: 当日全市场覆盖日表状态（如 COMPLETE/PARTIAL/NOT_COMPUTED，缺省按板别覆盖核验）
     """
-    unknown_row = bucket_rows.get("UNKNOWN") or {}
+    unknown_row = bucket_rows.get("UNKNOWN")
     known_rows = {b: bucket_rows.get(b) for b in TARGET_BOARDS}
+    all_four_buckets_present = unknown_row is not None and all(
+        known_rows[b] is not None for b in TARGET_BOARDS
+    )
 
-    # 校验名录内分母三板别是否齐全且非 NULL（绝不把 SQL SUM 吞掉 NULL 后的结果当完整分母）
-    roster_denominator_complete = all(
+    # 校验名录内三板别数值是否齐全且非 NULL（绝不把 SQL SUM 吞掉 NULL 后的结果当完整分母）
+    roster_counts_present = all(
         known_rows[b] is not None
         and known_rows[b].get("assessable_count") is not None
         and known_rows[b].get("confirmed_roster_count") is not None
         for b in TARGET_BOARDS
     )
+    known_buckets_complete = all(
+        known_rows[b] is not None
+        and str(known_rows[b].get("assessment_status") or "") == "COMPLETE"
+        for b in TARGET_BOARDS
+    )
+    unknown_uncertain_fields = (
+        "unknown_eligibility_count",
+        "unknown_st_count",
+        "missing_raw_or_limit_count",
+        "unknown_limit_count",
+    )
+    unknown_has_uncertain = unknown_row is None or any(
+        unknown_row.get(f) is None or int(unknown_row.get(f) or 0) > 0
+        for f in unknown_uncertain_fields
+    )
+    confirmed_extra = (
+        unknown_row.get("confirmed_extra_count") if unknown_row is not None else None
+    )
+    extra_known = unknown_row is not None and confirmed_extra is not None
 
-    confirmed_extra = unknown_row.get("confirmed_extra_count")
-    if roster_denominator_complete:
+    # 区分「名录内可评估子集统计」与「严格完整分母」
+    n_total: int | None = None
+    k_roster: int | None = None
+    extra_val: int | None = None if confirmed_extra is None else int(confirmed_extra)
+    confirmed_total: int | None = None
+    observed_roster_density: Fraction | None = None
+
+    if roster_counts_present:
         n_total = sum(int(known_rows[b]["assessable_count"]) for b in TARGET_BOARDS)
         k_roster = sum(
             int(known_rows[b]["confirmed_roster_count"]) for b in TARGET_BOARDS
         )
-        extra_val = int(confirmed_extra or 0)
-        confirmed_total = k_roster + extra_val
-        density = Fraction(k_roster, n_total) if n_total > 0 else None
-    else:
-        n_total = None
-        k_roster = None
-        extra_val = None if confirmed_extra is None else int(confirmed_extra)
-        # 保已证确证下界（名录不可枚举时在 UNKNOWN.confirmed_total_count，或部分已知层合计）
-        if unknown_row.get("confirmed_total_count") is not None:
-            confirmed_total = int(unknown_row["confirmed_total_count"]) + sum(
-                int(known_rows[b]["confirmed_total_count"])
-                for b in TARGET_BOARDS
-                if known_rows[b] is not None
-                and known_rows[b].get("confirmed_total_count") is not None
-            )
+        observed_roster_density = Fraction(k_roster, n_total) if n_total > 0 else None
+        if extra_known:
+            confirmed_total = k_roster + int(confirmed_extra)
+        elif (
+            unknown_row is not None
+            and unknown_row.get("confirmed_total_count") is not None
+        ):
+            confirmed_total = k_roster + int(unknown_row["confirmed_total_count"])
         else:
-            known_totals = [
-                int(known_rows[b]["confirmed_total_count"])
-                for b in TARGET_BOARDS
-                if known_rows[b] is not None
-                and known_rows[b].get("confirmed_total_count") is not None
-            ]
-            confirmed_total = sum(known_totals) if known_totals else 0
-        density = None
+            confirmed_total = k_roster
+    else:
+        # 仅保留真实已证确证下界；空行/全 NULL 绝不归 0
+        confirmed_parts = [
+            int(row["confirmed_total_count"])
+            for row in bucket_rows.values()
+            if row and row.get("confirmed_total_count") is not None
+        ]
+        confirmed_total = sum(confirmed_parts) if confirmed_parts else None
 
-    # 计算分制度期望 E_g、excess_g、lift_g，并严格做跨层守恒对账
+    # 严格跨层守恒对账（含 N>=K>=0, 0<=k<=n<=N, k<=K, 以及非涨停子集守恒 n-k <= N-K）
     reconciliation_ok = True
     reconciliation_errors: list[str] = []
-    expected: Fraction | None = None
-    excess: Fraction | None = None
-    lift: Fraction | None = None
+    if not all_four_buckets_present:
+        reconciliation_ok = False
+        reconciliation_errors.append("MISSING_SECURITY_BOARD_BUCKET")
 
     market_complete = market_board_coverage is not None and all(
         b in market_board_coverage
@@ -342,22 +366,31 @@ def compute_board_commonality_metrics(
         and market_board_coverage[b].get("close_limit_up") is not None
         for b in TARGET_BOARDS
     )
+    market_day_complete = market_day_status in {None, "COMPLETE"}
 
-    if roster_denominator_complete and market_complete:
-        e_acc = Fraction(0)
+    e_acc = Fraction(0)
+    if roster_counts_present and market_complete:
         for b in TARGET_BOARDS:
             n_gr = int(known_rows[b]["assessable_count"])
             k_gr = int(known_rows[b]["confirmed_roster_count"])
             n_r = int(market_board_coverage[b]["assessable"])
             k_r = int(market_board_coverage[b]["close_limit_up"])
+            if n_r < 0 or k_r < 0 or k_r > n_r:
+                reconciliation_ok = False
+                reconciliation_errors.append(
+                    f"{b}:invalid_market_coverage(N_r={n_r},K_r={k_r})"
+                )
+                continue
             if k_gr < 0 or n_gr < 0 or k_gr > n_gr:
                 reconciliation_ok = False
                 reconciliation_errors.append(f"{b}:k_gr({k_gr})>n_gr({n_gr})")
                 continue
             if n_r == 0:
-                if n_gr > 0:
+                if n_gr > 0 or k_gr > 0:
                     reconciliation_ok = False
-                    reconciliation_errors.append(f"{b}:n_gr({n_gr})>N_r(0)")
+                    reconciliation_errors.append(
+                        f"{b}:n_gr({n_gr}),k_gr({k_gr})>N_r(0)"
+                    )
                 # 已证 N_r=0 且 n_gr=0 期望贡献 0，不计算 0/0
                 continue
             if n_gr > n_r or k_gr > k_r:
@@ -366,41 +399,78 @@ def compute_board_commonality_metrics(
                     f"{b}:exceeds_market(n_gr={n_gr},N_r={n_r},k_gr={k_gr},K_r={k_r})"
                 )
                 continue
+            if (n_gr - k_gr) > (n_r - k_r):
+                reconciliation_ok = False
+                reconciliation_errors.append(
+                    f"{b}:non_limit_exceeds_market(n_gr-k_gr={n_gr - k_gr},N_r-K_r={n_r - k_r})"
+                )
+                continue
             e_acc += Fraction(n_gr * k_r, n_r)
-        if reconciliation_ok:
-            expected = e_acc
-            excess = Fraction(k_roster) - expected
-            lift = Fraction(k_roster) / expected if expected > 0 else None
-    elif roster_denominator_complete and not market_complete:
+    elif roster_counts_present and not market_complete:
         reconciliation_ok = False
         reconciliation_errors.append("MARKET_BOARD_COVERAGE_INCOMPLETE")
 
-    # 汇总未知与成员总数
-    member_parts = [
-        int(row["member_count"])
-        for row in bucket_rows.values()
-        if row and row.get("member_count") is not None
-    ]
-    member_total = sum(member_parts) if member_parts else None
+    # 严格完整分母判定：四桶齐全 + 三已知层 COMPLETE + UNKNOWN 无未知资格/限价 + 名录外计数已知 + 市场覆盖完整 + 对账通过
+    # 注：名录外确证（confirmed_extra_count > 0）本身不破坏名录内同域分母及 E/excess/lift 的合法性
+    denominator_complete = bool(
+        all_four_buckets_present
+        and roster_counts_present
+        and known_buckets_complete
+        and not unknown_has_uncertain
+        and extra_known
+        and market_complete
+        and market_day_complete
+        and reconciliation_ok
+    )
 
-    def _sum_optional(field: str) -> int | None:
-        vals = [
-            int(row[field])
-            for row in bucket_rows.values()
-            if row and row.get(field) is not None
-        ]
-        if not vals:
+    density: Fraction | None = None
+    expected: Fraction | None = None
+    excess: Fraction | None = None
+    lift: Fraction | None = None
+    if denominator_complete:
+        density = observed_roster_density
+        expected = e_acc
+        excess = Fraction(k_roster) - expected
+        lift = Fraction(k_roster) / expected if expected > 0 else None
+    elif not reconciliation_ok:
+        # 对账失败时绝不输出伪密度
+        observed_roster_density = None
+
+    # 汇总成员总数与互斥分类：必须全部四桶齐全且均非 NULL 才求和，绝不忽略 NULL 冒充完整
+    def _sum_all_buckets(field: str) -> int | None:
+        if not all_four_buckets_present:
             return None
-        if not roster_denominator_complete:
-            return None
+        vals: list[int] = []
+        for b in COMMONALITY_SECURITY_BOARDS:
+            row = bucket_rows.get(b)
+            if not row or row.get(field) is None:
+                return None
+            vals.append(int(row[field]))
         return sum(vals)
 
-    unknown_eligibility = _sum_optional("unknown_eligibility_count")
-    unknown_st = _sum_optional("unknown_st_count")
-    missing_raw_or_limit = _sum_optional("missing_raw_or_limit_count")
-    unknown_limit = _sum_optional("unknown_limit_count")
-    excluded_st = _sum_optional("excluded_st_count")
-    not_applicable = _sum_optional("not_applicable_count")
+    if all_four_buckets_present and all(
+        bucket_rows[b].get("member_count") is not None
+        for b in COMMONALITY_SECURITY_BOARDS
+    ):
+        member_total: int | None = sum(
+            int(bucket_rows[b]["member_count"]) for b in COMMONALITY_SECURITY_BOARDS
+        )
+    elif (
+        unknown_row is not None
+        and unknown_row.get("member_count") is not None
+        and not roster_counts_present
+    ):
+        # 名录不可枚举时，总成员数保存在 UNKNOWN.member_count
+        member_total = int(unknown_row["member_count"])
+    else:
+        member_total = None
+
+    unknown_eligibility = _sum_all_buckets("unknown_eligibility_count")
+    unknown_st = _sum_all_buckets("unknown_st_count")
+    missing_raw_or_limit = _sum_all_buckets("missing_raw_or_limit_count")
+    unknown_limit = _sum_all_buckets("unknown_limit_count")
+    excluded_st = _sum_all_buckets("excluded_st_count")
+    not_applicable = _sum_all_buckets("not_applicable_count")
 
     bucket_statuses = [
         str(row.get("assessment_status") or "NOT_COMPUTED")
@@ -409,11 +479,7 @@ def compute_board_commonality_metrics(
     ]
     if not bucket_statuses:
         overall_status = "NOT_COMPUTED"
-    elif (
-        roster_denominator_complete
-        and reconciliation_ok
-        and all(s == "COMPLETE" for s in bucket_statuses)
-    ):
+    elif denominator_complete and all(s == "COMPLETE" for s in bucket_statuses):
         overall_status = "COMPLETE"
     elif any(s in {"COMPLETE", "PARTIAL"} for s in bucket_statuses):
         overall_status = "PARTIAL"
@@ -444,10 +510,11 @@ def compute_board_commonality_metrics(
         "confirmed_extra_count": extra_val,
         "confirmed_total_count": confirmed_total,
         "density": density,
+        "observed_roster_density": observed_roster_density,
         "expected": expected,
         "excess": excess,
         "lift": lift,
-        "denominator_complete": roster_denominator_complete and reconciliation_ok,
+        "denominator_complete": denominator_complete,
         "reconciliation_ok": reconciliation_ok,
         "reconciliation_errors": reconciliation_errors,
         "assessment_status": overall_status,
@@ -539,6 +606,7 @@ def compute_rolling_commonality_windows(
             "window_sessions": w,
             "available_calendar_sessions": expected_days,
             "valid_denominator_sessions": valid_denom_days,
+            "density_defined_sessions": len(daily_densities),
             "valid_confirmed_sessions": valid_confirmed_days,
             "confirmed_events_sum": sum_confirmed_total
             if valid_confirmed_days > 0
@@ -573,6 +641,7 @@ def compute_rolling_commonality_windows(
             "window_sessions": baseline_window,
             "available_prior_sessions": len(prior_days),
             "valid_sessions": prior_valid,
+            "density_defined_sessions": len(prior_densities),
             "median_density": _fraction_median(prior_densities),
             "median_excess": _fraction_median(prior_excesses),
             "coverage_label": f"{prior_valid}/{baseline_window}",
@@ -589,8 +658,10 @@ def compute_rolling_commonality_windows(
 
 def compute_adjacent_session_evolution(
     *,
-    curr_confirmed: Set[str],
+    curr_confirmed: Set[str] | None,
     prev_confirmed: Set[str] | None,
+    curr_identities: Mapping[str, date | None] | None = None,
+    prev_identities: Mapping[str, date | None] | None = None,
     curr_board_members: Set[str] | None = None,
     prev_board_members: Set[str] | None = None,
     curr_evidence_by_symbol: Mapping[str, LimitDayEvidence] | None = None,
@@ -600,51 +671,92 @@ def compute_adjacent_session_evolution(
     curr_status: str = "COMPLETE",
     prev_status: str | None = None,
 ) -> dict[str, Any]:
-    """计算严格相邻官方会话的确定性原子演化（缺前日绝不跨缺口补值，不自创退潮/高潮阈值）。"""
+    """计算严格相邻官方会话的确定性原子演化（缺前日或当日均绝不跨缺口补值，同码不同上市段不延续）。"""
+    empty_base = {
+        "status": "UNKNOWN",
+        "continued_count": None,
+        "added_count": None,
+        "left_count": None,
+        "net_change": None,
+        "continued_symbols": [],
+        "added_symbols": [],
+        "left_symbols": [],
+        "added_existing_member_symbols": [],
+        "added_new_member_symbols": [],
+        "left_assessed_not_limit_up_symbols": [],
+        "left_removed_from_board_symbols": [],
+        "left_ineligible_or_suspended_symbols": [],
+        "left_unknown_limit_or_eligibility_symbols": [],
+        "left_identity_unresolved_symbols": [],
+        "identity_changed_symbols": [],
+        "snapshot_changed": None,
+        "board_members_added_count": None,
+        "board_members_removed_count": None,
+        "prev_is_lower_bound": prev_status == "PARTIAL",
+        "curr_is_lower_bound": curr_status == "PARTIAL",
+        "new_cluster_signal": False,
+    }
+    if curr_confirmed is None or curr_status in {None, "NOT_COMPUTED"}:
+        return {
+            **empty_base,
+            "reason": "CURRENT_SESSION_MISSING_OR_NOT_COMPUTED",
+        }
     if prev_confirmed is None or prev_status in {None, "NOT_COMPUTED"}:
         return {
-            "status": "UNKNOWN",
+            **empty_base,
             "reason": "PREVIOUS_SESSION_MISSING_OR_NOT_COMPUTED",
-            "continued_count": None,
-            "added_count": None,
-            "left_count": None,
-            "net_change": None,
-            "continued_symbols": [],
-            "added_symbols": [],
-            "left_symbols": [],
-            "added_existing_member_symbols": [],
-            "added_new_member_symbols": [],
-            "left_assessed_not_limit_up_symbols": [],
-            "left_removed_from_board_symbols": [],
-            "left_ineligible_or_suspended_symbols": [],
-            "left_unknown_limit_or_eligibility_symbols": [],
-            "left_identity_unresolved_symbols": [],
-            "snapshot_changed": None,
-            "board_members_added_count": None,
-            "board_members_removed_count": None,
-            "new_cluster_signal": False,
         }
 
     curr_set = frozenset(curr_confirmed)
     prev_set = frozenset(prev_confirmed)
-    continued = sorted(curr_set & prev_set)
-    added = sorted(curr_set - prev_set)
-    left = sorted(prev_set - curr_set)
+    unresolved_set = set(curr_unresolved_identity or ())
+
+    # 按真实上市段身份区分延续 vs 同码换上市段 vs 身份未证
+    continued: list[str] = []
+    added: list[str] = []
+    left: list[str] = []
+    identity_changed: list[str] = []
+    both_syms = sorted(curr_set & prev_set)
+    for sym in both_syms:
+        if sym in unresolved_set:
+            added.append(sym)
+            left.append(sym)
+            continue
+        if curr_identities is not None or prev_identities is not None:
+            c_ls = (curr_identities or {}).get(sym)
+            p_ls = (prev_identities or {}).get(sym)
+            if c_ls is None or p_ls is None:
+                # 任一端缺失上市段证据：不能断言同一主体延续
+                unresolved_set.add(sym)
+                added.append(sym)
+                left.append(sym)
+                continue
+            if c_ls != p_ls:
+                # 同代码不同上市段：明确为不同主体，绝不判延续
+                identity_changed.append(sym)
+                added.append(sym)
+                left.append(sym)
+                continue
+        continued.append(sym)
+
+    added.extend(sorted(curr_set - prev_set))
+    left.extend(sorted(prev_set - curr_set))
+    added.sort()
+    left.sort()
 
     snapshot_changed = (
         curr_snapshot_id is not None
         and prev_snapshot_id is not None
         and curr_snapshot_id != prev_snapshot_id
     )
+    members_comparable = (
+        curr_board_members is not None and prev_board_members is not None
+    )
     members_added_count = (
-        len(curr_board_members - prev_board_members)
-        if curr_board_members is not None and prev_board_members is not None
-        else None
+        len(curr_board_members - prev_board_members) if members_comparable else None
     )
     members_removed_count = (
-        len(prev_board_members - curr_board_members)
-        if curr_board_members is not None and prev_board_members is not None
-        else None
+        len(prev_board_members - curr_board_members) if members_comparable else None
     )
 
     added_existing: list[str] = []
@@ -655,7 +767,6 @@ def compute_adjacent_session_evolution(
         else:
             added_existing.append(sym)
 
-    unresolved_set = curr_unresolved_identity or frozenset()
     left_not_limit_up: list[str] = []
     left_removed_board: list[str] = []
     left_ineligible: list[str] = []
@@ -663,7 +774,7 @@ def compute_adjacent_session_evolution(
     left_unresolved: list[str] = []
 
     for sym in left:
-        if sym in unresolved_set:
+        if sym in unresolved_set or sym in identity_changed:
             left_unresolved.append(sym)
             continue
         if curr_board_members is not None and sym not in curr_board_members:
@@ -680,16 +791,18 @@ def compute_adjacent_session_evolution(
         else:
             left_unknown.append(sym)
 
-    # 新增聚集事实提示：前日 < 2 且当日 >= 2，且非纯成员变更导致的假新增
-    both_sufficient = curr_status in {"COMPLETE", "PARTIAL"} and prev_status in {
-        "COMPLETE",
-        "PARTIAL",
-    }
+    # 新增聚集事实提示：
+    # 1. 前日必须 COMPLETE 才能充分证明 prev < 2（PARTIAL 前日仅为下界，不可证不足 2）；
+    # 2. 当日至少 COMPLETE 或 PARTIAL 且可比原有成员中已确证 >= 2；
+    # 3. 快照变化时须具备真实成员集合比较（成员未变或原有成员已达 >=2 均可合法判定）。
+    can_compare_members = (not snapshot_changed) or members_comparable
     comparable_curr_count = (
-        len(curr_set) - len(added_new_member) if snapshot_changed else len(curr_set)
+        len(curr_set) - len(added_new_member) if members_comparable else len(curr_set)
     )
     new_cluster_signal = bool(
-        both_sufficient
+        prev_status == "COMPLETE"
+        and curr_status in {"COMPLETE", "PARTIAL"}
+        and can_compare_members
         and len(prev_set) < 2
         and len(curr_set) >= 2
         and comparable_curr_count >= 2
@@ -697,7 +810,12 @@ def compute_adjacent_session_evolution(
 
     evo_status = (
         "COMPLETE"
-        if curr_status == "COMPLETE" and prev_status == "COMPLETE" and not left_unknown
+        if (
+            curr_status == "COMPLETE"
+            and prev_status == "COMPLETE"
+            and not left_unknown
+            and not left_unresolved
+        )
         else "PARTIAL"
     )
     return {
@@ -717,9 +835,12 @@ def compute_adjacent_session_evolution(
         "left_ineligible_or_suspended_symbols": left_ineligible,
         "left_unknown_limit_or_eligibility_symbols": left_unknown,
         "left_identity_unresolved_symbols": left_unresolved,
+        "identity_changed_symbols": identity_changed,
         "snapshot_changed": snapshot_changed,
         "board_members_added_count": members_added_count,
         "board_members_removed_count": members_removed_count,
+        "prev_is_lower_bound": prev_status == "PARTIAL",
+        "curr_is_lower_bound": curr_status == "PARTIAL",
         "new_cluster_signal": new_cluster_signal,
     }
 
@@ -763,11 +884,21 @@ def deduplicate_theme_candidates_by_overlap(
 
     for raw in ordered_candidates:
         cand = dict(raw)
-        stocks = cand.get("stocks") or ()
+        stocks = list(cand.get("stocks") or ())
+        cand["stocks"] = stocks
+
+        def _identity_token(item: Mapping[str, Any]) -> str:
+            sym = str(item.get("source_symbol") or "").strip().upper()
+            ls = item.get("listing_start")
+            ls_str = ls.isoformat() if isinstance(ls, date) else str(ls or "").strip()
+            return f"{sym}|{ls_str}" if sym else ""
+
         sym_set = frozenset(
-            str(s.get("source_symbol") or "").strip().upper()
+            tok
             for s in stocks
-            if isinstance(s, Mapping) and str(s.get("source_symbol") or "").strip()
+            if isinstance(s, Mapping)
+            for tok in (_identity_token(s),)
+            if tok
         )
         tkey = str(cand.get("theme_key") or cand.get("name") or "")
         tid = cand.get("theme_id")
@@ -777,22 +908,36 @@ def deduplicate_theme_candidates_by_overlap(
             or (tid is not None and cand.get("evidence_stock_count", 0) > 0)
         )
 
-        # 空集合不参与集合重叠归并
-        if not sym_set:
+        # 空集合不参与集合重叠归并（但同 theme_id 仍归并）
+        if not sym_set and tid is None:
             anchors.append(cand)
             anchor_sets.append(sym_set)
             continue
 
         matched_anchor: dict[str, Any] | None = None
         matched_overlap: dict[str, Any] | None = None
-        for anchor, a_set in zip(anchors, anchor_sets, strict=True):
-            if not a_set:
-                continue
-            # 已绑定同一 theme_id 直接归并
+        matched_same_theme_id = False
+        for idx_a, (anchor, a_set) in enumerate(zip(anchors, anchor_sets, strict=True)):
+            # 已绑定同一真实 theme_id 直接归并并合并独有样本/线索（不丢弃）
             if tid is not None and anchor.get("theme_id") == tid:
                 matched_anchor = anchor
                 matched_overlap = compute_group_overlap(a_set, sym_set)
+                matched_same_theme_id = True
+                existing_tokens = set(a_set)
+                for s in stocks:
+                    if isinstance(s, Mapping):
+                        tok = _identity_token(s)
+                        if tok and tok not in existing_tokens:
+                            anchor.setdefault("stocks", []).append(s)
+                            existing_tokens.add(tok)
+                anchor_sets[idx_a] = frozenset(existing_tokens)
+                anchor["limit_up_count"] = max(
+                    int(anchor.get("limit_up_count") or 0),
+                    len(anchor.get("stocks") or ()),
+                )
                 break
+            if not a_set or not sym_set:
+                continue
             ov = compute_group_overlap(a_set, sym_set)
             j = ov["jaccard"]
             if j is None:
@@ -804,9 +949,9 @@ def deduplicate_theme_candidates_by_overlap(
                 break
             # 高重叠 J >= threshold 且无独立机制、无独有高辨识度异常样本
             if j >= jaccard_threshold and not has_independent_mechanism:
-                unique_syms = set(ov["right_unique"])
+                unique_tokens = set(ov["right_unique"])
                 has_unique_abnormal = any(
-                    str(s.get("source_symbol") or "").strip().upper() in unique_syms
+                    _identity_token(s) in unique_tokens
                     and (
                         int(s.get("streak_count") or 1) >= 2
                         or bool(s.get("has_independent_catalyst"))
@@ -820,6 +965,9 @@ def deduplicate_theme_candidates_by_overlap(
                     break
 
         if matched_anchor is not None and matched_overlap is not None:
+            unique_syms_clean = sorted(
+                {tok.split("|", 1)[0] for tok in matched_overlap["right_unique"]}
+            )
             anchor_aliases = matched_anchor.setdefault("affiliated_groups", [])
             anchor_aliases.append(
                 {
@@ -828,10 +976,9 @@ def deduplicate_theme_candidates_by_overlap(
                     "board_kind": cand.get("board_kind"),
                     "board_native_id": cand.get("board_native_id"),
                     "overlap_count": matched_overlap["overlap_count"],
-                    "jaccard": float(matched_overlap["jaccard"])
-                    if matched_overlap["jaccard"] is not None
-                    else None,
-                    "unique_symbols": matched_overlap["right_unique"],
+                    "jaccard": fraction_to_float(matched_overlap["jaccard"]),
+                    "unique_symbols": unique_syms_clean,
+                    "merged_same_theme_id": matched_same_theme_id,
                 }
             )
             folded.append(
@@ -842,12 +989,12 @@ def deduplicate_theme_candidates_by_overlap(
                     "board_native_id": cand.get("board_native_id"),
                     "covered_by_anchor_key": matched_anchor.get("theme_key"),
                     "overlap_count": matched_overlap["overlap_count"],
-                    "jaccard": float(matched_overlap["jaccard"])
-                    if matched_overlap["jaccard"] is not None
-                    else None,
-                    "unique_symbols": matched_overlap["right_unique"],
+                    "jaccard": fraction_to_float(matched_overlap["jaccard"]),
+                    "unique_symbols": unique_syms_clean,
                     "not_admitted_reason": (
-                        "EXACT_SET_OVERLAP_WITH_ANCHOR"
+                        "SAME_THEME_ID_MERGED"
+                        if matched_same_theme_id
+                        else "EXACT_SET_OVERLAP_WITH_ANCHOR"
                         if matched_overlap["jaccard"] == Fraction(1)
                         else "HIGH_OVERLAP_JACCARD_WITH_ANCHOR"
                     ),
@@ -868,20 +1015,36 @@ def fraction_to_float(value: Fraction | None, digits: int = 6) -> float | None:
 
 
 def commonality_group_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
-    """确定性研究排序：分母完整优先 → 新增聚集 → 超额降序 → 确认数降序 → 密度降序 → 稳定板块键。"""
+    """确定性研究排序（保持 Fraction 精确比较，排序前绝不 round）：分母完整 → 新增聚集 → 超额 → 确认数 → 密度 → 稳定板块键。"""
     denom_ok = 1 if item.get("denominator_complete") else 0
     new_cluster = 1 if item.get("new_cluster_signal") else 0
     excess = item.get("excess")
-    excess_val = float(excess) if excess is not None else float("-inf")
+    excess_present = 1 if excess is not None else 0
+    excess_exact = (
+        excess
+        if isinstance(excess, Fraction)
+        else Fraction(str(excess))
+        if excess is not None
+        else Fraction(0)
+    )
     confirmed = int(item.get("confirmed_total_count") or 0)
     density = item.get("density")
-    density_val = float(density) if density is not None else -1.0
+    density_present = 1 if density is not None else 0
+    density_exact = (
+        density
+        if isinstance(density, Fraction)
+        else Fraction(str(density))
+        if density is not None
+        else Fraction(0)
+    )
     return (
         -denom_ok,
         -new_cluster,
-        -excess_val,
+        -excess_present,
+        -excess_exact,
         -confirmed,
-        -density_val,
+        -density_present,
+        -density_exact,
         str(item.get("board_kind") or ""),
         str(item.get("board_native_id") or ""),
     )

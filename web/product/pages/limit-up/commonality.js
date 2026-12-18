@@ -186,7 +186,14 @@ export async function renderDailyCommonalityTopBar(
  */
 export function renderCommonalityWorkspace(
   container,
-  { targetSession, researchDate, signal, onOpenEvent, initialBoard = null },
+  {
+    targetSession,
+    researchDate,
+    signal,
+    onOpenEvent,
+    onOpenHistoryForBoard,
+    initialBoard = null,
+  },
 ) {
   let state = {
     boardKind: "",
@@ -199,6 +206,16 @@ export function renderCommonalityWorkspace(
   };
   let localController = null;
   let drillController = null;
+  if (signal) {
+    signal.addEventListener(
+      "abort",
+      () => {
+        localController?.abort();
+        drillController?.abort();
+      },
+      { once: true },
+    );
+  }
 
   const wrapper = document.createElement("div");
   wrapper.className = "limit-up-stack";
@@ -371,8 +388,13 @@ export function renderCommonalityWorkspace(
             key: "density",
             label: "密度 ρ",
             numeric: true,
-            render: (row) =>
-              row.density == null ? "NA" : formatPercent(row.density),
+            render: (row) => {
+              if (row.density != null) return formatPercent(row.density);
+              if (row.observed_roster_density != null) {
+                return `${formatPercent(row.observed_roster_density)}（子集）`;
+              }
+              return "NA";
+            },
           },
           {
             key: "expected",
@@ -404,12 +426,15 @@ export function renderCommonalityWorkspace(
           },
           {
             key: "evolution",
-            label: "原子变化 / Rotation",
+            label: "原子变化 / Native / Rotation",
             render: (row) => {
               const parts = [];
               if (row.new_cluster_signal) parts.push("新增聚集");
               if (row.single_stock_streak_only) parts.push("单股连板");
               if (row.snapshot_changed_vs_prev) parts.push("成员快照变动");
+              if (row.sector_context?.native_maturity) {
+                parts.push(`Native:${row.sector_context.native_maturity}`);
+              }
               if (row.sector_context?.rotation_state) {
                 parts.push(row.sector_context.rotation_state);
               }
@@ -557,15 +582,26 @@ export function renderCommonalityWorkspace(
         loadBoardDrilldown();
       };
 
-      headerBar.append(limitUpTabBtn, peerTabBtn, openSectorBtn);
+      const openHistoryBtn = document.createElement("button");
+      openHistoryBtn.type = "button";
+      openHistoryBtn.className = "btn btn-sm";
+      openHistoryBtn.textContent = "查看该板块历史研究";
+      openHistoryBtn.onclick = () => onOpenHistoryForBoard?.(board);
+
+      headerBar.append(
+        limitUpTabBtn,
+        peerTabBtn,
+        openHistoryBtn,
+        openSectorBtn,
+      );
 
       const evoBlock = createEvidenceBlock({
         summary: `${seriesRes.board_name || board.board_native_id} · 近30会话统计与相邻日原子演化`,
         open: true,
         rows: [
           [
-            "近30会话事件次数 / 去重证券数",
-            `${formatInt(seriesRes.recent_events_count)} 次 / ${formatInt(seriesRes.recent_unique_symbol_count)} 只（不互换）`,
+            "近30会话事件次数 / 去重主体数",
+            `${formatInt(seriesRes.recent_events_count)} 次 / ${formatInt(seriesRes.recent_unique_symbol_count)} 只${seriesRes.recent_unresolved_identity_events ? `（另身份未证 ${formatInt(seriesRes.recent_unresolved_identity_events)} 次）` : ""}（不互换）`,
           ],
           [
             "近5日 / 近20日合并密度（证券-日）",
@@ -579,7 +615,7 @@ export function renderCommonalityWorkspace(
             "相邻会话原子演化（延续 / 新增 / 离开 / 净变化）",
             evo.status === "UNKNOWN"
               ? `未知（${evo.reason || "前一官方会话缺失"}）`
-              : `${formatInt(evo.continued_count)} / +${formatInt(evo.added_count)} / -${formatInt(evo.left_count)} / 净 ${evo.net_change > 0 ? `+${evo.net_change}` : evo.net_change}`,
+              : `${formatInt(evo.continued_count)} / +${formatInt(evo.added_count)} / -${formatInt(evo.left_count)} / 净 ${evo.net_change > 0 ? `+${evo.net_change}` : evo.net_change}${evo.prev_is_lower_bound || evo.curr_is_lower_bound ? "（部分覆盖下界）" : ""}`,
           ],
           ...(evo.status !== "UNKNOWN"
             ? [
@@ -588,14 +624,14 @@ export function renderCommonalityWorkspace(
                   `${formatInt(evo.added_existing_member_symbols?.length)} / ${formatInt(evo.added_new_member_symbols?.length)}`,
                 ],
                 [
-                  "离开拆解（已证不涨停 / 移出板块 / 停牌或ST / 限价未知）",
-                  `${formatInt(evo.left_assessed_not_limit_up_symbols?.length)} / ${formatInt(evo.left_removed_from_board_symbols?.length)} / ${formatInt(evo.left_ineligible_or_suspended_symbols?.length)} / ${formatInt(evo.left_unknown_limit_or_eligibility_symbols?.length)}`,
+                  "离开拆解（已证不涨停 / 移出板块 / 停牌或ST / 限价未知 / 身份未证）",
+                  `${formatInt(evo.left_assessed_not_limit_up_symbols?.length)} / ${formatInt(evo.left_removed_from_board_symbols?.length)} / ${formatInt(evo.left_ineligible_or_suspended_symbols?.length)} / ${formatInt(evo.left_unknown_limit_or_eligibility_symbols?.length)} / ${formatInt(evo.left_identity_unresolved_symbols?.length)}`,
                 ],
               ]
             : []),
           [
-            "现役板块 Native / Rotation",
-            `${seriesRes.sector_context?.native_maturity || "未知"} / ${seriesRes.sector_context?.rotation_state || "未知"}`,
+            "现役板块 Native / 宽度 / 行情覆盖 / Rotation",
+            `${seriesRes.sector_context?.native_maturity || "未知"} / ${seriesRes.sector_context?.breadth_up_ratio == null ? "未知" : formatPercent(seriesRes.sector_context.breadth_up_ratio)} / ${seriesRes.sector_context?.quote_coverage == null ? "未知" : formatPercent(seriesRes.sector_context.quote_coverage)} / ${seriesRes.sector_context?.rotation_state || "未知"}`,
           ],
         ],
       });
@@ -649,6 +685,49 @@ export function renderCommonalityWorkspace(
         emptyState: { kind: "empty", title: "近30会话无共性记录" },
       });
 
+      const membersSummaryBlock = (() => {
+        const ps = membersRes.profile_summary;
+        if (!ps) return null;
+        if (state.memberScope === "LIMIT_UP") {
+          return createEvidenceBlock({
+            summary: `全组涨停画像统计（共 ${formatInt(ps.group_total_count)} 只）与当前页统计分列`,
+            open: false,
+            rows: [
+              [
+                "全组连板分布（精确首板 / 连板≥2 / 未知）",
+                `${formatInt(ps.group_exact_first_count)} / ${formatInt(ps.group_multi_streak_count)} / ${formatInt(ps.group_unknown_streak_count)}`,
+              ],
+              [
+                "全组 RAW 成交额合计（非净流入）",
+                `${ps.group_raw_amount_sum == null ? "未知" : formatInt(ps.group_raw_amount_sum)}（已知 ${formatInt(ps.group_raw_amount_known)} · 未知 ${formatInt(ps.group_raw_amount_unknown)}）`,
+              ],
+              [
+                "当前页连板分布（精确首板 / 连板≥2 / 未知）",
+                `${formatInt(ps.page_exact_first_count)} / ${formatInt(ps.page_multi_streak_count)} / ${formatInt(ps.page_unknown_streak_count)}`,
+              ],
+              [
+                "当前页 RAW 成交额合计",
+                `${ps.page_raw_amount_sum == null ? "未知" : formatInt(ps.page_raw_amount_sum)}（已知 ${formatInt(ps.page_raw_amount_known)} · 未知 ${formatInt(ps.page_raw_amount_unknown)}）`,
+              ],
+            ],
+          });
+        }
+        return createEvidenceBlock({
+          summary: `专题内未涨停同类统计（全组已证可评估 ${formatInt(ps.group_non_limit_total)} 只）`,
+          open: false,
+          rows: [
+            [
+              "当前页结构分类（有信号 / 无信号 / 输入未知）",
+              `${formatInt(ps.page_with_signal)} / ${formatInt(ps.page_without_signal)} / ${formatInt(ps.page_structure_unknown)}`,
+            ],
+            [
+              "范围说明",
+              membersRes.scope_note || "仅限涨停专题内部观察，不写入正式选股。",
+            ],
+          ],
+        });
+      })();
+
       const membersHost = document.createElement("div");
       membersHost.className = "panel";
       if (state.memberScope === "LIMIT_UP") {
@@ -690,6 +769,12 @@ export function renderCommonalityWorkspace(
               label: "RPS20 / 趋势",
               render: (r) =>
                 `${r.daily_context?.rps20 ?? "未知"} / ${r.daily_context?.trend || "未知"}`,
+            },
+            {
+              key: "risk_level",
+              label: "风险 / D1 锚",
+              render: (r) =>
+                `${r.daily_context?.risk_level || "未知"} / ${(r.daily_context?.anchor_states || []).join("、") || "无"}`,
             },
             {
               key: "review_status",
@@ -765,7 +850,13 @@ export function renderCommonalityWorkspace(
         });
       }
 
-      drillHost.replaceChildren(evoBlock, headerBar, membersHost, seriesHost);
+      drillHost.replaceChildren(
+        evoBlock,
+        headerBar,
+        ...(membersSummaryBlock ? [membersSummaryBlock] : []),
+        membersHost,
+        seriesHost,
+      );
     } catch (error) {
       if (activeSignal.aborted) return;
       drillHost.replaceChildren(

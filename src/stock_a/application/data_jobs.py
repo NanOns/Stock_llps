@@ -6055,6 +6055,12 @@ def _execute_shared_production_chain_impl(
         if unit.get("stage_code") == "LIMIT_RESEARCH_EVENTS"
         and unit.get("status") == "NOT_STARTED"
     }
+    planned_limit_commonality_days = {
+        unit["target_session"]
+        for unit in plan.get("stage_units", ())
+        if unit.get("stage_code") == "LIMIT_COMMONALITY"
+        and unit.get("status") == "NOT_STARTED"
+    }
     finish_limit_tracking = None
     daily_scope = plan.get("daily_scope_summary")
     limit_scope_error = (
@@ -6075,6 +6081,7 @@ def _execute_shared_production_chain_impl(
         and not research_modules
         and not planned_limit_days
         and not planned_limit_birth_days
+        and not planned_limit_commonality_days
     ):
         if selected_sources - _ALL_SOURCE_MODULES:
             raise DataJobError(
@@ -6142,7 +6149,9 @@ def _execute_shared_production_chain_impl(
                 new_units,
                 stage=stage,
                 target_session=day,
-                business_table=_LIMIT_RESEARCH_STAGE_TABLES[stage],
+                business_table=(
+                    _LIMIT_RESEARCH_STAGE_TABLES.get(stage) or _STAGE_TABLES[stage][0]
+                ),
             )
             (unit,) = new_units
             data_job_pg.register_dynamic_progress_units(
@@ -6926,11 +6935,108 @@ def _execute_shared_production_chain_impl(
             limit_refresh_outcomes.update(refresh_outcomes)
             limit_failed_birth_days.update(failed_birth_days)
 
+    def _run_limit_commonality_stage(extra_candidate_days: Sequence[date] = ()) -> None:
+        """阶段 C：行业/GN 市场共性窄表独立离线生产（0132 未部署自动跳过；纯基础模式不暗中生产；消费 Writer 状态）。"""
+        if not specialty_ready or not has_applied_migration(config, 132):
+            return
+        # 纯基础模式（无业务模块、无涨停计划且无共性独立补缺日）绝不暗中生产共性
+        if not (
+            planned_limit_commonality_days
+            or limit_candidate_day_set
+            or extra_candidate_days
+            or ("R03_SECTOR_NATIVE" in research_modules)
+        ):
+            return
+        from stock_a.storage.postgres.limit_commonality import (
+            persist_limit_board_commonality_for_session,
+            read_limit_commonality_refresh_days,
+        )
+
+        # 仅把真实出生/共性受影响日传入候选，绝不因 M5 到期日无限扩大历史扫描
+        cand_days = sorted(
+            (
+                set(planned_limit_commonality_days)
+                | set(limit_candidate_day_set)
+                | {d for d in extra_candidate_days if d in session_set_cal}
+            )
+            & session_set_cal
+        )
+        commonality_days = read_limit_commonality_refresh_days(
+            config,
+            cutoff=cutoff,
+            sessions=calendar_sessions,
+            candidate_days=tuple(cand_days),
+        )
+        for c_day in commonality_days:
+            if c_day in limit_failed_birth_days:
+                continue
+            try:
+                _begin_limit_stage_shared("LIMIT_COMMONALITY", c_day)
+                res = persist_limit_board_commonality_for_session(
+                    config,
+                    session=c_day,
+                    cutoff=cutoff,
+                    precomputed_classification=limit_birth_classifications.get(
+                        c_day.isoformat()
+                    ),
+                )
+                r_status = str(res.get("status") or "")
+                if r_status in {"COMPLETED", "NO_CHANGE"}:
+                    _record_limit_stage_shared(
+                        "LIMIT_COMMONALITY",
+                        c_day,
+                        rows=int(res.get("row_count") or 0),
+                        quality="COMPLETE",
+                        no_change=(r_status == "NO_CHANGE"),
+                    )
+                elif r_status in {"SCHEMA_NOT_DEPLOYED", "MISSING_R03_BINDING"}:
+                    # 客观缺绑定或未部署：明确 NO_CHANGE 退出，不无限重试
+                    _record_limit_stage_shared(
+                        "LIMIT_COMMONALITY",
+                        c_day,
+                        rows=0,
+                        quality=r_status,
+                        no_change=True,
+                    )
+                else:
+                    # PARTIAL（对账失配）或 MISSING_OR_STALE_BIRTH_COVERAGE：绝不静默成功
+                    reasons = ",".join(res.get("reconciliation_reasons") or ())
+                    err_msg = f"涨停市场共性({c_day})未闭合：status={r_status}" + (
+                        f", reasons={reasons}" if reasons else ""
+                    )
+                    stage_err = DataJobError(
+                        "LIMIT_COMMONALITY_INCOMPLETE",
+                        err_msg,
+                        status=409,
+                    )
+                    _mark_limit_stage_failed(
+                        "LIMIT_COMMONALITY",
+                        c_day,
+                        error=stage_err,
+                        message_prefix=f"涨停市场共性({c_day})未闭合",
+                    )
+                    incomplete_stage_errors.append(
+                        ("LIMIT_COMMONALITY_INCOMPLETE", err_msg)
+                    )
+            except Exception as error:  # noqa: BLE001
+                _mark_limit_stage_failed(
+                    "LIMIT_COMMONALITY",
+                    c_day,
+                    error=error,
+                    message_prefix=f"涨停专题市场共性({c_day})未闭合",
+                )
+                incomplete_stage_errors.append(
+                    (
+                        extract_error_code(error),
+                        f"涨停专题市场共性({c_day})未闭合：{str(error)[:300]}",
+                    )
+                )
+
     def _run_unified_limit_finish() -> None:
-        """P02/P03 唯一统一后置刷新入口：先刷新真实待核出生，再精准刷新受影响 DAY 与 OUTCOME。"""
+        """P02/P03 唯一统一后置刷新入口：先刷新真实待核出生，再精准刷新受影响 DAY 与 OUTCOME，最后执行独立共性生产。"""
         if not specialty_ready:
             return
-        if not (
+        has_legacy_limit_work = bool(
             limit_candidate_day_set
             or planned_limit_outcome_days
             or limit_refresh_tracking
@@ -6939,7 +7045,9 @@ def _execute_shared_production_chain_impl(
             or post_limit_tracking
             or post_limit_outcomes
             or post_limit_m5_due_check_days
-        ):
+        )
+        if not has_legacy_limit_work:
+            _run_limit_commonality_stage()
             return
         from stock_a.research.limit_research import ACTIVE_SESSION_COUNT
         from stock_a.storage.postgres.limit_research import (
@@ -7122,6 +7230,7 @@ def _execute_shared_production_chain_impl(
             (day_stage_days | outcome_stage_days) & session_set_cal
         )
         if not all_finish_days:
+            _run_limit_commonality_stage(tuple(sorted(post_births_to_run)))
             return
         if basic_capture_id is None:
             fallback_scope = _check_baostock_universe_complete(
@@ -7258,38 +7367,10 @@ def _execute_shared_production_chain_impl(
                     no_change=not did_rebuild,
                 )
 
-        # 阶段 C：行业/GN 市场共性窄表离线生产（0132 未部署时自动跳过，绝不阻断旧日更；
-        # 首启仅补最近 30 官方会话中已具备合法 R03 绑定与出生覆盖的日期，同任务内复用出生分类结果）
-        from stock_a.storage.postgres.limit_commonality import (
-            persist_limit_board_commonality_for_session,
-            read_limit_commonality_refresh_days,
+        # 阶段 C：独立调用市场共性生产（仅传真实出生/日级受影响日，绝不把纯 M5 到期日混入共性候选）
+        _run_limit_commonality_stage(
+            tuple(sorted((day_stage_days | post_births_to_run) & session_set_cal))
         )
-
-        commonality_days = read_limit_commonality_refresh_days(
-            config,
-            cutoff=cutoff,
-            sessions=calendar_sessions,
-            candidate_days=tuple(all_finish_days),
-        )
-        for c_day in commonality_days:
-            if c_day in limit_failed_birth_days:
-                continue
-            try:
-                persist_limit_board_commonality_for_session(
-                    config,
-                    session=c_day,
-                    cutoff=cutoff,
-                    precomputed_classification=limit_birth_classifications.get(
-                        c_day.isoformat()
-                    ),
-                )
-            except Exception as error:  # noqa: BLE001
-                incomplete_stage_errors.append(
-                    (
-                        extract_error_code(error),
-                        f"涨停专题市场共性({c_day})未闭合：{str(error)[:300]}",
-                    )
-                )
 
     finish_limit_tracking = _run_unified_limit_finish
 

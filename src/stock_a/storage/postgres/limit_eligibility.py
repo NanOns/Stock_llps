@@ -54,6 +54,190 @@ class LimitDayClassificationBundle:
     disproven: set[str]
 
 
+def _build_symbol_evidence_row(
+    *,
+    row: tuple[Any, ...],
+    session: date,
+    directory: dict[str, str],
+) -> tuple[str, LimitDayEvidence, LimitBirth | None, bool]:
+    """统一由单行 SQL 结果构建 LimitDayEvidence、LimitBirth 与 disproven 判定（全仓唯一口径）。"""
+    (
+        symbol,
+        market,
+        basic_board,
+        security_type,
+        ipo_date,
+        out_date,
+        basic_quality,
+        raw_board,
+        st,
+        st_quality,
+        close,
+        close_quality,
+        raw_capture_id,
+        status,
+        close_up,
+        touched_up,
+        one_word,
+        upper,
+        quality,
+        lower,
+        exact,
+    ) = row
+    board = directory.get(symbol) or basic_board
+    board_conflict = any(
+        value is not None and value != board for value in (basic_board, raw_board)
+    )
+    identity_status, _, _ = classify_code_level_stock_identity(
+        symbol=symbol,
+        market=market,
+        board=board,
+        basic=(security_type, ipo_date, out_date, basic_quality),
+        target_session=session,
+    )
+    listing_proven = not board_conflict and identity_status == "ELIGIBLE"
+    is_st = (st == "1") if st_quality == "OBSERVED" and st in {"0", "1"} else None
+    if close_up == "TRUE" and (
+        close_quality != "OBSERVED" or close is None or close <= 0 or not upper
+    ):
+        close_up = "UNKNOWN"
+    evidence = LimitDayEvidence(
+        None if board_conflict else board,
+        security_type if basic_quality == "OBSERVED" else None,
+        listing_proven,
+        is_st,
+        status,
+        close_up,
+        touched_up,
+    )
+    birth: LimitBirth | None = None
+    if listing_proven and status == "ASSESSABLE" and close_up == "TRUE":
+        birth = LimitBirth(
+            board,
+            raw_capture_id,
+            upper,
+            close,
+            quality,
+            "UNKNOWN",
+            "当日资格已证，跨期身份需独立核对",
+            ipo_date,
+            lower,
+            exact,
+            one_word if one_word in {"TRUE", "FALSE"} else "UNKNOWN",
+        )
+    is_disproven = bool(
+        not board_conflict
+        and listing_proven
+        and security_type == "STOCK"
+        and (
+            is_st is True
+            or status in {"NA_SUSPENDED", "NA_NO_PRICE_LIMIT"}
+            or (status == "ASSESSABLE" and close_up == "FALSE")
+        )
+    )
+    return str(symbol), evidence, birth, is_disproven
+
+
+def load_limit_symbol_evidence_in_cursor(
+    cursor: Any,
+    *,
+    session: date,
+    cutoff: date,
+    symbols: Sequence[str],
+    directory_capture_id: int | None,
+    stock_basic_capture_id: int | None,
+) -> tuple[dict[str, LimitDayEvidence], dict[str, date | None], set[str]]:
+    """有界读取指定证券集合的当日资格证据与上市段（绝不扫描全市场名录，供 GET 下钻与共性补漏复用）。
+
+    返回：
+    - evidence_by_symbol: {source_symbol -> LimitDayEvidence}
+    - listing_start_by_symbol: {source_symbol -> ipo_date | None}（仅合法 OBSERVED 主资料）
+    - in_directory_symbols: 属于当日选定名录的子集
+    """
+    if session > cutoff:
+        raise ValueError("涨停专题目标日超过研究截止")
+    clean_symbols = sorted({str(s).strip() for s in symbols if str(s).strip()})
+    if not clean_symbols:
+        return {}, {}, set()
+
+    directory: dict[str, str] = {}
+    if directory_capture_id is not None:
+        cursor.execute(
+            """
+            SELECT d.source_symbol, d.board
+            FROM stock.source_baostock_session_directory d
+            JOIN stock.source_captures c ON c.capture_id = d.source_capture_id
+            WHERE d.session_date = %s AND d.source_capture_id = %s
+              AND c.provider = 'BAOSTOCK' AND c.range_end_session <= %s
+              AND d.source_symbol = ANY(%s::text[])
+            """,
+            (session, directory_capture_id, cutoff, clean_symbols),
+        )
+        directory = {str(sym): str(brd) for sym, brd in cursor.fetchall()}
+
+    cursor.execute(
+        """
+        WITH requested_symbols AS (
+            SELECT unnest(%s::text[]) AS source_symbol
+        ), basics AS (
+            SELECT b.source_symbol, b.market, b.board, b.security_type, b.ipo_date,
+                   b.out_date, b.field_quality
+            FROM stock.source_baostock_stock_basic b
+            JOIN stock.source_captures c ON c.capture_id = b.source_capture_id
+            WHERE c.capture_id = %s AND c.provider = 'BAOSTOCK'
+              AND c.range_end_session <= %s
+              AND b.source_symbol = ANY(%s::text[])
+        ), prices AS (
+            SELECT r.* FROM stock.source_raw_daily r
+            JOIN stock.source_captures c ON c.capture_id = r.raw_source_capture_id
+            WHERE r.session_date = %s AND c.provider = 'BAOSTOCK'
+              AND c.range_end_session <= %s
+              AND r.source_symbol = ANY(%s::text[])
+        )
+        SELECT wanted.source_symbol, b.market, b.board, b.security_type, b.ipo_date,
+               b.out_date, b.field_quality, r.board, r.raw_is_st_value,
+               r.raw_is_st_quality, r.raw_close, r.raw_close_quality,
+               r.raw_source_capture_id, l.limit_status, l.close_limit_up,
+               l.touched_limit_up, l.one_word_limit_up, l.upper_limit, l.quality,
+               s.lower_bound_streak, s.exact_streak
+        FROM requested_symbols wanted
+        LEFT JOIN basics b USING (source_symbol)
+        LEFT JOIN prices r USING (source_symbol)
+        LEFT JOIN stock.source_price_limit_day_facts l
+          ON l.target_session = r.session_date AND l.source_symbol = r.source_symbol
+         AND l.source_capture_id = r.raw_source_capture_id
+        LEFT JOIN stock.source_limit_up_streak_day_facts s
+          ON s.target_session = l.target_session AND s.source_symbol = l.source_symbol
+         AND s.source_capture_id = l.source_capture_id
+        ORDER BY wanted.source_symbol
+        """,
+        (
+            clean_symbols,
+            stock_basic_capture_id,
+            cutoff,
+            clean_symbols,
+            session,
+            cutoff,
+            clean_symbols,
+        ),
+    )
+    evidence_by_symbol: dict[str, LimitDayEvidence] = {}
+    listing_start_by_symbol: dict[str, date | None] = {}
+    for row in cursor.fetchall():
+        sym, ev, _birth, _disp = _build_symbol_evidence_row(
+            row=row, session=session, directory=directory
+        )
+        evidence_by_symbol[sym] = ev
+        ipo_date = row[4]
+        basic_quality = row[6]
+        listing_start_by_symbol[sym] = (
+            ipo_date
+            if basic_quality == "OBSERVED" and isinstance(ipo_date, date)
+            else None
+        )
+    return evidence_by_symbol, listing_start_by_symbol, set(directory.keys())
+
+
 def load_limit_day_classification_in_cursor(
     cursor: Any,
     *,
@@ -159,79 +343,13 @@ def load_limit_day_classification_in_cursor(
     birth_candidates: dict[str, LimitBirth] = {}
     disproven: set[str] = set()
     for row in cursor.fetchall():
-        (
-            symbol,
-            market,
-            basic_board,
-            security_type,
-            ipo_date,
-            out_date,
-            basic_quality,
-            raw_board,
-            st,
-            st_quality,
-            close,
-            close_quality,
-            raw_capture_id,
-            status,
-            close_up,
-            touched_up,
-            one_word,
-            upper,
-            quality,
-            lower,
-            exact,
-        ) = row
-        board = directory.get(symbol) or basic_board
-        board_conflict = any(
-            value is not None and value != board for value in (basic_board, raw_board)
+        symbol, ev, birth, is_disproven = _build_symbol_evidence_row(
+            row=row, session=session, directory=directory
         )
-        identity_status, _, _ = classify_code_level_stock_identity(
-            symbol=symbol,
-            market=market,
-            board=board,
-            basic=(security_type, ipo_date, out_date, basic_quality),
-            target_session=session,
-        )
-        listing_proven = not board_conflict and identity_status == "ELIGIBLE"
-        is_st = (st == "1") if st_quality == "OBSERVED" and st in {"0", "1"} else None
-        if close_up == "TRUE" and (
-            close_quality != "OBSERVED" or close is None or close <= 0 or not upper
-        ):
-            close_up = "UNKNOWN"
-        evidence_by_symbol[symbol] = LimitDayEvidence(
-            None if board_conflict else board,
-            security_type if basic_quality == "OBSERVED" else None,
-            listing_proven,
-            is_st,
-            status,
-            close_up,
-            touched_up,
-        )
-        if listing_proven and status == "ASSESSABLE" and close_up == "TRUE":
-            birth_candidates[symbol] = LimitBirth(
-                board,
-                raw_capture_id,
-                upper,
-                close,
-                quality,
-                "UNKNOWN",
-                "当日资格已证，跨期身份需独立核对",
-                ipo_date,
-                lower,
-                exact,
-                one_word if one_word in {"TRUE", "FALSE"} else "UNKNOWN",
-            )
-        if (
-            not board_conflict
-            and listing_proven
-            and security_type == "STOCK"
-            and (
-                is_st is True
-                or status in {"NA_SUSPENDED", "NA_NO_PRICE_LIMIT"}
-                or (status == "ASSESSABLE" and close_up == "FALSE")
-            )
-        ):
+        evidence_by_symbol[symbol] = ev
+        if birth is not None:
+            birth_candidates[symbol] = birth
+        if is_disproven:
             disproven.add(symbol)
 
     directory_reconciled = directory_reconciled and expected_symbols == {

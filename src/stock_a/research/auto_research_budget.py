@@ -533,12 +533,69 @@ def select_daily_research_admission(
         else 0
     )
 
-    # 4. 去重主线/主题（<= 8 条，准入前先做非传递性高重叠去冗余）与每条主线代表股（<= 3 只）
+    # 4. 预计算历史复核去重股保留额度 H_reserved（置于主题代表股分配之前，避免 24 代表股挤占历史复核）
+    persisted_ind_set = set(admitted_ind_set)
     folded_theme_candidates: list[dict[str, Any]] = []
     finance_allowance_used = 0
     finance_allowance_cap = 0
     if has_started and not freeze_admitted_set:
-        ordered_themes_raw = sorted(theme_candidates, key=_theme_rank_key)
+        ordered_hist = sorted(historical_review_candidates, key=_sample_rank_key)
+        h_rem_slots = max(0, budget.historical_review_max - len(admitted_hist_set))
+        h_reserved_keys: set[tuple[str, str]] = set()
+        for item in ordered_hist:
+            if len(h_reserved_keys) >= h_rem_slots:
+                break
+            if str(item.get("kind") or "STOCK").upper() == "THEME":
+                continue
+            sk = stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
+            hkey = f"STOCK:{sk[0]}:{sk[1]}"
+            if (
+                sk[0]
+                and sk not in admitted_stock_meta
+                and hkey not in admitted_hist_set
+            ):
+                h_reserved_keys.add(sk)
+
+        def _remaining_h_reserved() -> int:
+            rem_keys = [sk for sk in h_reserved_keys if sk not in admitted_stock_meta]
+            return min(
+                len(rem_keys),
+                max(
+                    0, budget.total_deep_research_stocks_max - len(admitted_stock_meta)
+                ),
+            )
+
+        # 先规范化既有已准入主题键（确保已准入锚组优先排前且不可撤回），再执行非传递性 Jaccard 去冗余
+        normalized_themes: list[dict[str, Any]] = []
+        for raw_t in theme_candidates:
+            t_copy = dict(raw_t)
+            raw_tkey = str(
+                t_copy.get("theme_key")
+                or (
+                    f"THEME:{t_copy['theme_id']}"
+                    if t_copy.get("theme_id") is not None
+                    else t_copy.get("name") or ""
+                )
+            ).strip()
+            if not raw_tkey:
+                continue
+            existing_key = _resolve_existing_theme_key(
+                raw_tkey,
+                theme_id=t_copy.get("theme_id"),
+                board_kind=t_copy.get("board_kind"),
+                board_native_id=t_copy.get("board_native_id"),
+            )
+            t_copy["theme_key"] = existing_key or raw_tkey
+            t_copy["_already_admitted"] = existing_key is not None
+            normalized_themes.append(t_copy)
+
+        ordered_themes_raw = sorted(
+            normalized_themes,
+            key=lambda x: (
+                0 if x.get("_already_admitted") else 1,
+                _theme_rank_key(x),
+            ),
+        )
         ordered_themes, folded_theme_candidates = (
             deduplicate_theme_candidates_by_overlap(
                 ordered_themes_raw,
@@ -547,14 +604,7 @@ def select_daily_research_admission(
         )
         seen_candidate_theme_keys: set[str] = set()
         for theme in ordered_themes:
-            raw_tkey = str(
-                theme.get("theme_key")
-                or (
-                    f"THEME:{theme['theme_id']}"
-                    if theme.get("theme_id") is not None
-                    else theme.get("name") or ""
-                )
-            ).strip()
+            raw_tkey = str(theme.get("theme_key") or "").strip()
             if not raw_tkey:
                 continue
             existing_key = _resolve_existing_theme_key(
@@ -590,21 +640,27 @@ def select_daily_research_admission(
                     "board_kind": theme.get("board_kind"),
                     "board_native_id": theme.get("board_native_id"),
                     "is_historical_review": is_hist,
+                    "affiliated_groups": list(theme.get("affiliated_groups") or ()),
                 }
                 _register_theme_aliases(tkey, admitted_theme_meta[tkey])
                 theme_stock_members[tkey] = []
                 if is_hist:
                     admitted_hist_set.add(f"THEME:{tkey}")
-            elif is_hist and not admitted_theme_meta[tkey]["is_historical_review"]:
-                hkey = f"THEME:{tkey}"
-                if (
-                    hkey in admitted_hist_set
-                    or len(admitted_hist_set) < budget.historical_review_max
-                ):
-                    admitted_theme_meta[tkey]["is_historical_review"] = True
-                    admitted_hist_set.add(hkey)
+            else:
+                if theme.get("affiliated_groups"):
+                    admitted_theme_meta[tkey].setdefault(
+                        "affiliated_groups", []
+                    ).extend(theme["affiliated_groups"])
+                if is_hist and not admitted_theme_meta[tkey]["is_historical_review"]:
+                    hkey = f"THEME:{tkey}"
+                    if (
+                        hkey in admitted_hist_set
+                        or len(admitted_hist_set) < budget.historical_review_max
+                    ):
+                        admitted_theme_meta[tkey]["is_historical_review"] = True
+                        admitted_hist_set.add(hkey)
 
-            # 选出该主题内最多 stocks_per_theme_max (3) 只代表股（已有代表股保留，同股多主题共享复用）
+            # 选出该主题内最多 stocks_per_theme_max (3) 只代表股（已有代表股保留，同股多主题共享复用，且不挤占历史复核保留额）
             reps = theme_stock_members.setdefault(tkey, [])
             raw_members = list(theme.get("stocks") or ())
             raw_members.sort(key=_sample_rank_key)
@@ -622,7 +678,11 @@ def select_daily_research_admission(
                     if tkey not in stock_linked_themes[sk]:
                         stock_linked_themes[sk].append(tkey)
                     continue
-                if len(admitted_stock_meta) >= budget.total_deep_research_stocks_max:
+                reserve_needed = 0 if sk in h_reserved_keys else _remaining_h_reserved()
+                if (
+                    len(admitted_stock_meta) + reserve_needed
+                    >= budget.total_deep_research_stocks_max
+                ):
                     continue
                 admitted_stock_keys.append(sk)
                 admitted_stock_meta[sk] = {
@@ -639,27 +699,15 @@ def select_daily_research_admission(
                 if tkey not in stock_linked_themes[sk]:
                     stock_linked_themes[sk].append(tkey)
 
-        # 5. 预计算已确定尚未占用的历史复核去重股保留额度 H_reserved（防止新独立股挤占历史复核）
-        ordered_hist = sorted(historical_review_candidates, key=_sample_rank_key)
-        h_rem_slots = max(0, budget.historical_review_max - len(admitted_hist_set))
-        h_reserved_keys: set[tuple[str, str]] = set()
-        for item in ordered_hist:
-            if len(h_reserved_keys) >= h_rem_slots:
-                break
-            if str(item.get("kind") or "STOCK").upper() == "THEME":
-                continue
-            sk = stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
-            hkey = f"STOCK:{sk[0]}:{sk[1]}"
-            if (
-                sk[0]
-                and sk not in admitted_stock_meta
-                and hkey not in admitted_hist_set
-            ):
-                h_reserved_keys.add(sk)
-        h_reserved = min(
-            len(h_reserved_keys),
-            max(0, budget.total_deep_research_stocks_max - len(admitted_stock_meta)),
-        )
+        # 核验折叠锚组是否真实准入：若锚组未准入，绝不宣称附属组已被覆盖研究
+        for folded_item in folded_theme_candidates:
+            anchor_key = str(folded_item.get("covered_by_anchor_key") or "")
+            anchor_admitted = anchor_key in admitted_theme_meta
+            folded_item["anchor_admitted"] = anchor_admitted
+            if not anchor_admitted:
+                folded_item["not_admitted_reason"] = "ANCHOR_NOT_ADMITTED_BUDGET_LIMIT"
+
+        h_reserved = _remaining_h_reserved()
 
         # 6. 主线之外独立深研（<= 6 只，市场驱动优先 → 纯财务辅助最多 2 且仅用剩余额度）
         has_themes = bool(admitted_theme_meta)
@@ -698,8 +746,9 @@ def select_daily_research_admission(
                 continue
             if len(admitted_ind_set) >= budget.independent_catalyst_stocks_max:
                 break
+            reserve_needed = 0 if sk in h_reserved_keys else _remaining_h_reserved()
             if (
-                len(admitted_stock_meta) + h_reserved
+                len(admitted_stock_meta) + reserve_needed
                 >= budget.total_deep_research_stocks_max
             ):
                 break
@@ -715,13 +764,14 @@ def select_daily_research_admission(
             }
             admitted_ind_set.add(sk)
 
-        # 6b. 再计算纯财务辅助剩余额度（保守计入来源不明既有独立股，不因重启刷新 2 席）
+        # 6b. 再计算纯财务辅助剩余额度（仅对持久化既有来源不明独立股保守计入 F_used，绝不误计本轮 6a 新分配的市场变化股）
         existing_pure_fin_used = sum(
             1
-            for sk in admitted_ind_set
+            for sk in persisted_ind_set
             if admitted_stock_meta.get(sk, {}).get("primary_limit_event_id") is None
             and sk not in samples_by_stock
         )
+        h_reserved = _remaining_h_reserved()
         finance_allowance_cap = min(
             max(0, DEFAULT_PURE_FINANCE_INDEPENDENT_MAX - existing_pure_fin_used),
             max(0, budget.independent_catalyst_stocks_max - len(admitted_ind_set)),

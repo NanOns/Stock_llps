@@ -406,6 +406,7 @@ _LIMIT_RESEARCH_STAGE_TABLES = {
 
 _STAGE_TABLES = {
     **{stage: (table,) for stage, table in _LIMIT_RESEARCH_STAGE_TABLES.items()},
+    "LIMIT_COMMONALITY": ("stock.limit_board_commonality_day",),
     "FUND_QUARTER": ("stock.fund_quarter_check",),
     "FUND_CHANGE": ("stock.fund_change_fact",),
     "FUND_VALUATION": ("stock.fund_valuation_day",),
@@ -515,6 +516,7 @@ _STAGE_ORDER = {
     "LIMIT_RESEARCH_EVENTS": 3,
     "LIMIT_RESEARCH_DAY": 3,
     "LIMIT_RESEARCH_OUTCOME": 3,
+    "LIMIT_COMMONALITY": 3,
     "CROSS_SECTION": 3,
     "MARKET_BREADTH": 3,
     "CORE_PROFILE": 4,
@@ -716,6 +718,7 @@ _STAGE_LABELS: dict[str, str] = {
     "LIMIT_RESEARCH_EVENTS": "涨停专题出生",
     "LIMIT_RESEARCH_DAY": "涨停专题活动观察",
     "LIMIT_RESEARCH_OUTCOME": "涨停专题期限结果",
+    "LIMIT_COMMONALITY": "涨停市场共性聚合",
     "MARKET_BREADTH": "市场宽度",
     "MARKET_PARTICIPATION": "成交参与",
     "MARKET_INDICES_ENV": "参考指数因子与市场复合环境",

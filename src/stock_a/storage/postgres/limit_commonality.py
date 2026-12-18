@@ -13,11 +13,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
+from fractions import Fraction
 from typing import Any
 
 from stock_a.research.limit_commonality import (
     COMMONALITY_BOARD_KINDS,
+    COMMONALITY_SECURITY_BOARDS,
     BoardCommonalityRow,
     aggregate_board_commonality_day,
     commonality_group_sort_key,
@@ -31,11 +33,34 @@ from stock_a.research.limit_research import TARGET_BOARDS
 from .limit_eligibility import (
     LimitDayClassificationBundle,
     load_limit_day_classification_in_cursor,
+    load_limit_symbol_evidence_in_cursor,
 )
 from .source_raw import _transaction
 
 INITIAL_COMMONALITY_WINDOW_SESSIONS = 30
 MAX_SERIES_WINDOW_SESSIONS = 30
+COMMONALITY_MODULE_CODE = "LIMIT_COMMONALITY"
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+def _research_day_cutoff_clock(research_date: date | None) -> datetime:
+    """将研究自然日转为 Asia/Shanghai 当日结束时钟（用于可见性门禁）。"""
+    now = datetime.now(timezone.utc)
+    if research_date is None:
+        return now
+    day_end = datetime(
+        research_date.year,
+        research_date.month,
+        research_date.day,
+        tzinfo=_SHANGHAI_TZ,
+    ) + timedelta(days=1)
+    return min(day_end.astimezone(timezone.utc), now)
+
+
+def _completeness_table_ready_in_cursor(cursor: Any) -> bool:
+    cursor.execute("SELECT to_regclass('stock.module_session_completeness')")
+    row = cursor.fetchone()
+    return bool(row and row[0] is not None)
 
 
 def commonality_schema_ready_in_cursor(cursor: Any) -> bool:
@@ -51,37 +76,42 @@ def commonality_schema_ready(config: Mapping[str, Any]) -> bool:
         return commonality_schema_ready_in_cursor(cursor)
 
 
-def resolve_r03_board_snapshots_in_cursor(
+def resolve_r03_board_snapshots_batch_in_cursor(
     cursor: Any,
     *,
-    session: date,
+    sessions: Sequence[date],
     clock: datetime | None = None,
-) -> dict[str, int]:
-    """按现役 R03 目标日已完成绑定（含合法 NO_CHANGE）解析当日行业/概念快照 ID，绝不前填。"""
+) -> dict[date, dict[str, int]]:
+    """批量按现役 R03 目标日已完成绑定（含合法 NO_CHANGE）解析各日行业/概念快照 ID，绝不前填。"""
+    clean_days = sorted({d for d in sessions if type(d) is date})
+    if not clean_days:
+        return {}
     cursor.execute(
         """
-        WITH ledger_native AS (
-            SELECT completeness_status, updated_at,
+        WITH wanted AS (
+            SELECT unnest(%s::date[]) AS target_session
+        ), ledger_native AS (
+            SELECT target_session, completeness_status, updated_at,
                    industry_snapshot_id, concept_snapshot_id
             FROM stock.module_session_completeness
             WHERE module_code = 'R03_SECTOR_NATIVE'
               AND scope_key = 'DEFAULT'
-              AND target_session = %s
-            LIMIT 1
+              AND target_session = ANY(%s::date[])
         ), latest_stage AS (
-            SELECT status, expected_rows, verified_rows, updated_at,
+            SELECT DISTINCT ON (target_session)
+                   target_session, status, expected_rows, verified_rows, updated_at,
                    industry_snapshot_id, concept_snapshot_id
             FROM stock.data_job_progress
-            WHERE target_session = %s
+            WHERE target_session = ANY(%s::date[])
               AND business_table = 'stock.r03_sector_native_day_facts'
-            ORDER BY updated_at DESC, job_id DESC
-            LIMIT 1
+            ORDER BY target_session, updated_at DESC, job_id DESC
         )
-        SELECT COALESCE(ln.industry_snapshot_id, ls.industry_snapshot_id) AS industry_snapshot_id,
+        SELECT w.target_session,
+               COALESCE(ln.industry_snapshot_id, ls.industry_snapshot_id) AS industry_snapshot_id,
                COALESCE(ln.concept_snapshot_id, ls.concept_snapshot_id) AS concept_snapshot_id
-        FROM (SELECT 1) _one
-        LEFT JOIN ledger_native ln ON TRUE
-        LEFT JOIN latest_stage ls ON TRUE
+        FROM wanted w
+        LEFT JOIN ledger_native ln ON ln.target_session = w.target_session
+        LEFT JOIN latest_stage ls ON ls.target_session = w.target_session
         WHERE (
             ln.completeness_status = 'COMPLETE'
             AND (%s::timestamptz IS NULL OR ln.updated_at <= %s)
@@ -92,29 +122,49 @@ def resolve_r03_board_snapshots_in_cursor(
             AND (%s::timestamptz IS NULL OR ls.updated_at <= %s)
         )
         """,
-        (session, session, clock, clock, clock, clock),
+        (clean_days, clean_days, clean_days, clock, clock, clock, clock),
     )
-    row = cursor.fetchone()
-    if not row:
-        return {}
-    result: dict[str, int] = {}
-    if row[0] is not None:
-        result["INDUSTRY"] = int(row[0])
-    if row[1] is not None:
-        result["CONCEPT"] = int(row[1])
-    if result and clock is not None:
-        # 校验快照 observed_at 不晚于 clock
+    out: dict[date, dict[str, int]] = {}
+    all_snap_ids: set[int] = set()
+    for day, ind_snap, con_snap in cursor.fetchall():
+        entry: dict[str, int] = {}
+        if ind_snap is not None:
+            entry["INDUSTRY"] = int(ind_snap)
+            all_snap_ids.add(int(ind_snap))
+        if con_snap is not None:
+            entry["CONCEPT"] = int(con_snap)
+            all_snap_ids.add(int(con_snap))
+        if entry:
+            out[day] = entry
+    if out and clock is not None and all_snap_ids:
         cursor.execute(
             """
             SELECT snapshot_id
             FROM stock.tdx_sector_source_snapshots
             WHERE snapshot_id = ANY(%s::bigint[]) AND observed_at <= %s
             """,
-            (list(result.values()), clock),
+            (sorted(all_snap_ids), clock),
         )
         valid_ids = {int(r[0]) for r in cursor.fetchall()}
-        result = {k: v for k, v in result.items() if v in valid_ids}
-    return result
+        filtered: dict[date, dict[str, int]] = {}
+        for day, entry in out.items():
+            kept = {k: v for k, v in entry.items() if v in valid_ids}
+            if kept:
+                filtered[day] = kept
+        out = filtered
+    return out
+
+
+def resolve_r03_board_snapshots_in_cursor(
+    cursor: Any,
+    *,
+    session: date,
+    clock: datetime | None = None,
+) -> dict[str, int]:
+    """按现役 R03 目标日已完成绑定（含合法 NO_CHANGE）解析当日行业/概念快照 ID，绝不前填。"""
+    return resolve_r03_board_snapshots_batch_in_cursor(
+        cursor, sessions=(session,), clock=clock
+    ).get(session, {})
 
 
 def _load_board_members_for_snapshots_in_cursor(
@@ -156,27 +206,68 @@ def _load_market_board_coverage_in_cursor(
     cursor: Any,
     *,
     sessions: Sequence[date],
-) -> dict[date, dict[str, dict[str, int]]]:
-    """批量读取 stock.limit_research_coverage_board_day 作为全局 N_r / K_r 权威分母。"""
+    clock: datetime | None = None,
+) -> tuple[dict[date, dict[str, dict[str, int]]], dict[date, str]]:
+    """批量读取 stock.limit_research_coverage_board_day 作为全局 N_r / K_r 权威分母，并返回日级覆盖状态。"""
     if not sessions:
-        return {}
+        return {}, {}
     cursor.execute(
         """
-        SELECT b.trade_date, b.board, b.assessable, b.close_limit_up, b.target_board
-        FROM stock.limit_research_coverage_board_day b
-        JOIN stock.limit_research_coverage_day d ON d.trade_date = b.trade_date
-        WHERE b.trade_date = ANY(%s::date[]) AND NOT d.needs_refresh
+        SELECT d.trade_date, d.assessment_status, b.board, b.assessable,
+               b.close_limit_up, b.target_board
+        FROM stock.limit_research_coverage_day d
+        LEFT JOIN stock.limit_research_coverage_board_day b
+          ON b.trade_date = d.trade_date
+        WHERE d.trade_date = ANY(%s::date[])
+          AND NOT d.needs_refresh
+          AND (%s::timestamptz IS NULL OR d.computed_at <= %s)
         """,
-        (list(sessions),),
+        (list(sessions), clock, clock),
     )
     out: dict[date, dict[str, dict[str, int]]] = {}
-    for trade_day, board, assessable, close_up, target_board in cursor.fetchall():
-        out.setdefault(trade_day, {})[str(board)] = {
-            "assessable": int(assessable),
-            "close_limit_up": int(close_up),
-            "target_board": int(target_board),
-        }
-    return out
+    day_status: dict[date, str] = {}
+    for (
+        trade_day,
+        assess_status,
+        board,
+        assessable,
+        close_up,
+        target_board,
+    ) in cursor.fetchall():
+        day_status[trade_day] = str(assess_status or "NOT_COMPUTED")
+        if board is not None:
+            out.setdefault(trade_day, {})[str(board)] = {
+                "assessable": int(assessable),
+                "close_limit_up": int(close_up),
+                "target_board": int(target_board),
+            }
+    return out, day_status
+
+
+def mark_limit_commonality_stale_in_cursor(
+    cursor: Any,
+    *,
+    sessions: Sequence[date],
+    reason: str = "上游涨停覆盖或 R03 板块快照已变更，共性派生待刷新。",
+) -> int:
+    """非破坏性标记指定交易日的共性完成态为 STALE（阻断脏读，绝不误删原 T0 或历史证据）。"""
+    clean_days = sorted({d for d in sessions if type(d) is date})
+    if not clean_days or not _completeness_table_ready_in_cursor(cursor):
+        return 0
+    cursor.execute(
+        """
+        UPDATE stock.module_session_completeness
+        SET completeness_status = 'STALE',
+            invalidated_reason = %s,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE module_code = %s
+          AND scope_key = 'DEFAULT'
+          AND target_session = ANY(%s::date[])
+          AND completeness_status <> 'STALE'
+        """,
+        (reason, COMMONALITY_MODULE_CODE, clean_days),
+    )
+    return int(cursor.rowcount or 0)
 
 
 def invalidate_limit_commonality_days_in_cursor(
@@ -184,10 +275,13 @@ def invalidate_limit_commonality_days_in_cursor(
     *,
     sessions: Sequence[date],
 ) -> int:
-    """精准清理指定受影响交易日的共性派生行（仅当 RAW/限价/名录或当日 TDX 快照变更时调用）。"""
+    """精准清理指定受影响交易日的共性派生行并标 STALE（仅当显式物理清理或源修订时调用）。"""
     clean_days = sorted({d for d in sessions if type(d) is date})
     if not clean_days or not commonality_schema_ready_in_cursor(cursor):
         return 0
+    mark_limit_commonality_stale_in_cursor(
+        cursor, sessions=clean_days, reason="物理清理受影响交易日共性派生行。"
+    )
     cursor.execute(
         """
         DELETE FROM stock.limit_board_commonality_day
@@ -206,20 +300,55 @@ def read_limit_commonality_refresh_days(
     candidate_days: Sequence[date] = (),
     initial_window_sessions: int = INITIAL_COMMONALITY_WINDOW_SESSIONS,
 ) -> list[date]:
-    """识别需要补算或重算共性窄表的合法交易日（首启仅最近 30 官方会话中具备合法绑定日）。"""
+    """识别需要补算或重算共性窄表的合法交易日（首启仅最近 30 会话；已产历史修订同步纳入；完整四桶+完成态校验）。"""
     valid_sessions = [d for d in sessions if d <= cutoff]
     if not valid_sessions:
         return []
+    valid_set = set(valid_sessions)
     recent_window = valid_sessions[-max(1, int(initial_window_sessions)) :]
-    probe_days = sorted(
-        (set(recent_window) | {d for d in candidate_days if d <= cutoff})
-        & set(valid_sessions)
-    )
-    if not probe_days:
-        return []
     with _transaction(config, write=False) as (_, cursor, _):
         if not commonality_schema_ready_in_cursor(cursor):
             return []
+        # 除最近 30 会话与显式候选日外，同步纳入历史已产或已登记完成态的日期，避免历史修订被 30 日窗口漏掉
+        existing_tracked_days: set[date] = set()
+        cursor.execute(
+            """
+            SELECT DISTINCT trade_date
+            FROM stock.limit_board_commonality_day
+            WHERE trade_date <= %s
+            """,
+            (cutoff,),
+        )
+        existing_tracked_days.update(
+            r[0] for r in cursor.fetchall() if type(r[0]) is date
+        )
+        has_completeness = _completeness_table_ready_in_cursor(cursor)
+        if has_completeness:
+            cursor.execute(
+                """
+                SELECT target_session
+                FROM stock.module_session_completeness
+                WHERE module_code = %s
+                  AND scope_key = 'DEFAULT'
+                  AND target_session <= %s
+                """,
+                (COMMONALITY_MODULE_CODE, cutoff),
+            )
+            existing_tracked_days.update(
+                r[0] for r in cursor.fetchall() if type(r[0]) is date
+            )
+
+        probe_days = sorted(
+            (
+                set(recent_window)
+                | {d for d in candidate_days if d <= cutoff}
+                | existing_tracked_days
+            )
+            & valid_set
+        )
+        if not probe_days:
+            return []
+
         cursor.execute(
             """
             SELECT d.trade_date, d.computed_at
@@ -232,40 +361,134 @@ def read_limit_commonality_refresh_days(
         if not cov_by_day:
             return []
 
+        cov_days = sorted(cov_by_day.keys())
+        snaps_by_day = resolve_r03_board_snapshots_batch_in_cursor(
+            cursor, sessions=cov_days
+        )
+        if not snaps_by_day:
+            return []
+
+        # 批量读取每个绑定快照在目录中的真实合法板块数（期望行数 = 板块数 × 4 桶）
+        all_snaps = sorted(
+            {
+                snap_id
+                for day_snaps in snaps_by_day.values()
+                for snap_id in day_snaps.values()
+            }
+        )
+        catalog_board_counts: dict[tuple[int, str], int] = {}
+        if all_snaps:
+            cursor.execute(
+                """
+                SELECT snapshot_id, board_kind, COUNT(DISTINCT board_native_id)
+                FROM stock.tdx_sector_catalog
+                WHERE snapshot_id = ANY(%s::bigint[])
+                  AND board_kind IN ('INDUSTRY', 'CONCEPT')
+                GROUP BY snapshot_id, board_kind
+                """,
+                (all_snaps,),
+            )
+            for snap_id, bkind, cnt in cursor.fetchall():
+                catalog_board_counts[(int(snap_id), str(bkind))] = int(cnt)
+
+        target_days = sorted(snaps_by_day.keys())
         cursor.execute(
             """
-            SELECT trade_date, board_kind, MIN(snapshot_id) AS min_snap,
-                   MAX(snapshot_id) AS max_snap, MIN(computed_at) AS min_comp
+            SELECT trade_date, board_kind,
+                   COUNT(*) AS row_cnt,
+                   COUNT(DISTINCT board_native_id) AS board_cnt,
+                   MIN(snapshot_id) AS min_snap,
+                   MAX(snapshot_id) AS max_snap,
+                   MIN(computed_at) AS min_comp
             FROM stock.limit_board_commonality_day
             WHERE trade_date = ANY(%s::date[])
             GROUP BY trade_date, board_kind
             """,
-            (sorted(cov_by_day.keys()),),
+            (target_days,),
         )
-        existing: dict[date, dict[str, tuple[int, int, datetime]]] = {}
-        for day, bkind, min_snap, max_snap, min_comp in cursor.fetchall():
-            existing.setdefault(day, {})[str(bkind)] = (
+        existing_rows: dict[date, dict[str, tuple[int, int, int, int, datetime]]] = {}
+        for day, bkind, rcnt, bcnt, min_snap, max_snap, min_comp in cursor.fetchall():
+            existing_rows.setdefault(day, {})[str(bkind)] = (
+                int(rcnt),
+                int(bcnt),
                 int(min_snap),
                 int(max_snap),
                 min_comp,
             )
 
-        need_days: list[date] = []
-        for day in sorted(cov_by_day.keys()):
-            snaps = resolve_r03_board_snapshots_in_cursor(cursor, session=day)
-            if not snaps:
-                # 历史无 R03 合法目标日绑定：不补造、不前填，跳过生产
-                continue
-            saved_kinds = existing.get(day, {})
-            cov_comp = cov_by_day[day]
-            up_to_date = set(saved_kinds.keys()) == set(snaps.keys()) and all(
-                saved_kinds[k][0] == snaps[k]
-                and saved_kinds[k][1] == snaps[k]
-                and saved_kinds[k][2] >= cov_comp
-                for k in snaps
+        completeness_by_day: dict[
+            date, tuple[str, int | None, int | None, datetime]
+        ] = {}
+        if has_completeness:
+            cursor.execute(
+                """
+                SELECT target_session, completeness_status,
+                       industry_snapshot_id, concept_snapshot_id, last_verified_at
+                FROM stock.module_session_completeness
+                WHERE module_code = %s
+                  AND scope_key = 'DEFAULT'
+                  AND target_session = ANY(%s::date[])
+                """,
+                (COMMONALITY_MODULE_CODE, target_days),
             )
-            if not up_to_date:
+            for day, cstat, ind_s, con_s, last_v in cursor.fetchall():
+                completeness_by_day[day] = (
+                    str(cstat),
+                    int(ind_s) if ind_s is not None else None,
+                    int(con_s) if con_s is not None else None,
+                    last_v,
+                )
+
+        need_days: list[date] = []
+        bucket_multiplier = len(COMMONALITY_SECURITY_BOARDS)
+        for day in target_days:
+            snaps = snaps_by_day[day]
+            cov_comp = cov_by_day[day]
+            saved_kinds = existing_rows.get(day, {})
+            # 1. 核对目录×四桶物理键完整（缺任意一组或四桶缺任意一层立即发现）
+            expected_kinds = {
+                k
+                for k, sid in snaps.items()
+                if catalog_board_counts.get((sid, k), 0) > 0
+            }
+            if set(saved_kinds.keys()) != expected_kinds:
                 need_days.append(day)
+                continue
+            rows_match = True
+            for k in expected_kinds:
+                exp_boards = catalog_board_counts.get((snaps[k], k), 0)
+                rcnt, bcnt, min_snap, max_snap, _min_comp = saved_kinds[k]
+                if (
+                    min_snap != snaps[k]
+                    or max_snap != snaps[k]
+                    or bcnt != exp_boards
+                    or rcnt != exp_boards * bucket_multiplier
+                ):
+                    rows_match = False
+                    break
+            if not rows_match:
+                need_days.append(day)
+                continue
+
+            # 2. 核对完成水位（复用 module_session_completeness，彻底避免 IS DISTINCT FROM 导致的永久重算）
+            if has_completeness:
+                mc = completeness_by_day.get(day)
+                if mc is None:
+                    need_days.append(day)
+                    continue
+                cstat, mc_ind, mc_con, last_v = mc
+                if (
+                    cstat != "COMPLETE"
+                    or mc_ind != snaps.get("INDUSTRY")
+                    or mc_con != snaps.get("CONCEPT")
+                    or last_v < cov_comp
+                ):
+                    need_days.append(day)
+                    continue
+            else:
+                if any(saved_kinds[k][4] < cov_comp for k in expected_kinds):
+                    need_days.append(day)
+                    continue
         return need_days
 
 
@@ -336,16 +559,12 @@ def persist_limit_board_commonality_for_session(
             {sym for syms in members_by_key.values() for sym in syms}
         )
 
-        # 同任务内复用出生分类结果；若出生已完成或部分成员未覆盖，只读按同口径还原
+        # 同任务内复用出生分类结果；绝不把板块额外符号混入全局 coverage 计算，仅按需有界补齐缺失成员证据
         if (
             precomputed_classification is not None
             and precomputed_classification.session == session
             and precomputed_classification.directory_capture_id == dir_cap_id
             and precomputed_classification.stock_basic_capture_id == basic_cap_id
-            and all(
-                sym in precomputed_classification.evidence_by_symbol
-                for sym in all_board_symbols
-            )
         ):
             bundle = precomputed_classification
         else:
@@ -356,17 +575,50 @@ def persist_limit_board_commonality_for_session(
                 directory_capture_id=dir_cap_id,
                 stock_basic_capture_id=basic_cap_id,
                 directory_reconciled=(dir_status == "RECONCILED"),
-                extra_symbols=all_board_symbols,
+                extra_symbols=(),
             )
 
-        # 与已保存的 coverage_day / coverage_board_day 核对总确认数与三板别口径一致
-        reconciliation_mismatch = len(bundle.coverage.confirmed) != int(
-            saved_confirmed_total or 0
+        evidence_map = dict(bundle.evidence_by_symbol)
+        missing_board_symbols = [
+            sym for sym in all_board_symbols if sym not in evidence_map
+        ]
+        if missing_board_symbols:
+            extra_ev, _extra_ls, _extra_in_dir = load_limit_symbol_evidence_in_cursor(
+                cursor,
+                session=session,
+                cutoff=cutoff,
+                symbols=missing_board_symbols,
+                directory_capture_id=dir_cap_id,
+                stock_basic_capture_id=basic_cap_id,
+            )
+            evidence_map.update(extra_ev)
+
+        # 集合级严格对账（绝不只比较 COUNT）：核对真实 T0 键集合、名录外集合及三板别覆盖一致
+        cursor.execute(
+            """
+            SELECT source_symbol, listing_start, outside_roster
+            FROM stock.limit_research_event
+            WHERE t0_session = %s AND currently_confirmed
+            """,
+            (session,),
         )
-        if not reconciliation_mismatch and bundle.coverage.board_counts is not None:
-            saved_board_cov = _load_market_board_coverage_in_cursor(
+        saved_t0_rows = cursor.fetchall()
+        saved_t0_symbols = {str(r[0]) for r in saved_t0_rows}
+        saved_extra_symbols = {str(r[0]) for r in saved_t0_rows if r[2] is True}
+        reconciliation_reasons: list[str] = []
+        if len(saved_t0_rows) != int(saved_confirmed_total or 0):
+            reconciliation_reasons.append("CONFIRMED_TOTAL_COUNT_MISMATCH")
+        if saved_t0_symbols != set(bundle.coverage.confirmed):
+            reconciliation_reasons.append("CONFIRMED_T0_SYMBOL_SET_MISMATCH")
+        if bundle.roster is not None:
+            calc_extra = set(bundle.coverage.extra_confirmed or ())
+            if saved_extra_symbols != calc_extra:
+                reconciliation_reasons.append("EXTRA_CONFIRMED_SYMBOL_SET_MISMATCH")
+        if bundle.coverage.board_counts is not None:
+            saved_board_cov_map, _ = _load_market_board_coverage_in_cursor(
                 cursor, sessions=(session,)
-            ).get(session, {})
+            )
+            saved_board_cov = saved_board_cov_map.get(session, {})
             for b in TARGET_BOARDS:
                 calc_b = bundle.coverage.board_counts.get(b) or {}
                 saved_b = saved_board_cov.get(b)
@@ -375,14 +627,15 @@ def persist_limit_board_commonality_for_session(
                     or int(calc_b.get("close_limit_up", -1))
                     != saved_b["close_limit_up"]
                 ):
-                    reconciliation_mismatch = True
+                    reconciliation_reasons.append(f"BOARD_COVERAGE_MISMATCH:{b}")
                     break
+        reconciliation_mismatch = bool(reconciliation_reasons)
 
         rows: list[BoardCommonalityRow] = aggregate_board_commonality_day(
             trade_date=session,
             roster=bundle.roster,
             coverage=bundle.coverage,
-            evidence_by_symbol=bundle.evidence_by_symbol,
+            evidence_by_symbol=evidence_map,
             board_members_by_key=members_by_key,
             snapshot_id_by_kind=snaps,
             source_time_quality_by_kind={k: "NON_PIT" for k in snaps},
@@ -552,11 +805,54 @@ def persist_limit_board_commonality_for_session(
             )
             deleted_rows = int(cursor.rowcount or 0)
 
+        # 同事务登记/刷新现役 module_session_completeness 完成水位（同输入 0 写入也推进 last_verified_at，避免永久重算）
+        if _completeness_table_ready_in_cursor(cursor):
+            comp_status = "INCOMPLETE" if reconciliation_mismatch else "COMPLETE"
+            inv_reason = (
+                ",".join(reconciliation_reasons) if reconciliation_mismatch else None
+            )
+            cursor.execute(
+                """
+                INSERT INTO stock.module_session_completeness (
+                    module_code, scope_key, target_session, completeness_status,
+                    row_count, expected_row_count,
+                    industry_snapshot_id, concept_snapshot_id,
+                    invalidated_reason, verified_research_cutoff,
+                    last_verified_at, updated_at
+                )
+                VALUES (%s, 'DEFAULT', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (module_code, scope_key, target_session)
+                DO UPDATE SET
+                    completeness_status = EXCLUDED.completeness_status,
+                    row_count = EXCLUDED.row_count,
+                    expected_row_count = EXCLUDED.expected_row_count,
+                    industry_snapshot_id = EXCLUDED.industry_snapshot_id,
+                    concept_snapshot_id = EXCLUDED.concept_snapshot_id,
+                    invalidated_reason = EXCLUDED.invalidated_reason,
+                    verified_research_cutoff = EXCLUDED.verified_research_cutoff,
+                    last_verified_at = EXCLUDED.last_verified_at,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (
+                    COMMONALITY_MODULE_CODE,
+                    session,
+                    comp_status,
+                    len(rows),
+                    len(rows),
+                    snaps.get("INDUSTRY"),
+                    snaps.get("CONCEPT"),
+                    inv_reason,
+                    cutoff,
+                    computed_at,
+                    computed_at,
+                ),
+            )
+
         overall_status = (
-            "NO_CHANGE"
-            if written_rows == 0 and deleted_rows == 0
-            else "PARTIAL"
+            "PARTIAL"
             if reconciliation_mismatch
+            else "NO_CHANGE"
+            if written_rows == 0 and deleted_rows == 0
             else "COMPLETED"
         )
         return {
@@ -566,6 +862,7 @@ def persist_limit_board_commonality_for_session(
             "written_rows": written_rows,
             "deleted_rows": deleted_rows,
             "reconciliation_mismatch": reconciliation_mismatch,
+            "reconciliation_reasons": reconciliation_reasons,
             "snapshot_ids": snaps,
         }
 
@@ -576,17 +873,46 @@ def _fetch_commonality_rows_by_day_board(
     sessions: Sequence[date],
     board_kind: str | None = None,
     board_native_id: str | None = None,
+    clock: datetime | None = None,
 ) -> tuple[
     dict[tuple[date, str, str], dict[str, dict[str, Any]]],
     dict[tuple[str, str], str],
     dict[tuple[date, str, str], int],
     dict[tuple[date, str, str], str],
 ]:
-    """批量从窄表读取指定日期集合（及可选单组）的分层行与板块名称。"""
+    """批量从窄表读取当前合法有效的分层行与板块名称（统一 R03 快照绑定、STALE 阻断与时钟门禁）。"""
     if not sessions:
         return {}, {}, {}, {}
-    clauses = ["t.trade_date = ANY(%s::date[])"]
-    params: list[Any] = [list(sessions)]
+    valid_snaps_by_day = resolve_r03_board_snapshots_batch_in_cursor(
+        cursor, sessions=sessions, clock=clock
+    )
+    if not valid_snaps_by_day:
+        return {}, {}, {}, {}
+
+    valid_days = sorted(valid_snaps_by_day.keys())
+    # 若 module_session_completeness 明确标 STALE / INCOMPLETE，阻断该日旧行读取
+    if _completeness_table_ready_in_cursor(cursor):
+        cursor.execute(
+            """
+            SELECT target_session, completeness_status
+            FROM stock.module_session_completeness
+            WHERE module_code = %s
+              AND scope_key = 'DEFAULT'
+              AND target_session = ANY(%s::date[])
+            """,
+            (COMMONALITY_MODULE_CODE, valid_days),
+        )
+        blocked_days = {day for day, st in cursor.fetchall() if str(st) != "COMPLETE"}
+        if blocked_days:
+            valid_days = [d for d in valid_days if d not in blocked_days]
+    if not valid_days:
+        return {}, {}, {}, {}
+
+    clauses = [
+        "t.trade_date = ANY(%s::date[])",
+        "(%s::timestamptz IS NULL OR (t.computed_at <= %s AND cov.computed_at <= %s))",
+    ]
+    params: list[Any] = [valid_days, clock, clock, clock]
     if board_kind in COMMONALITY_BOARD_KINDS:
         clauses.append("t.board_kind = %s")
         params.append(board_kind)
@@ -623,12 +949,16 @@ def _fetch_commonality_rows_by_day_board(
     quality_by_key: dict[tuple[date, str, str], str] = {}
     for raw in cursor.fetchall():
         row = dict(zip(cols, raw, strict=True))
-        key = (row["trade_date"], str(row["board_kind"]), str(row["board_native_id"]))
+        d = row["trade_date"]
+        bk = str(row["board_kind"])
+        expected_snap = valid_snaps_by_day.get(d, {}).get(bk)
+        if expected_snap is None or int(row["snapshot_id"]) != expected_snap:
+            # 绑定快照已变更但尚未重算：绝不把旧快照行冒充当前有效结果
+            continue
+        key = (d, bk, str(row["board_native_id"]))
         by_key.setdefault(key, {})[str(row["security_board"])] = row
         if row.get("board_name"):
-            names[(str(row["board_kind"]), str(row["board_native_id"]))] = str(
-                row["board_name"]
-            )
+            names[(bk, str(row["board_native_id"]))] = str(row["board_name"])
         snap_by_key[key] = int(row["snapshot_id"])
         quality_by_key[key] = str(row["source_time_quality"] or "NON_PIT")
     return by_key, names, snap_by_key, quality_by_key
@@ -638,49 +968,148 @@ def _load_sector_context_for_day_in_cursor(
     cursor: Any,
     *,
     session: date,
+    clock: datetime | None = None,
 ) -> dict[tuple[str, str], dict[str, Any]]:
-    """只读关联现役 R03 Native 与 Rotation 阶段事实，不修改现役公式。"""
+    """按现役 module_session_completeness 门禁与真实物理列只读加载 R03 Native 与 Rotation 阶段事实。"""
     context: dict[tuple[str, str], dict[str, Any]] = {}
+    # 遵循现役 R03 完成态门禁（与 limit_research.py::refresh_limit_board_changes 同口径）
     cursor.execute(
         """
-        SELECT board_kind, board_native_id, maturity_status, breadth_up_ratio,
-               quote_coverage, assessment_status
-        FROM stock.r03_sector_native_day_facts
-        WHERE trade_date = %s
-        """,
-        (session,),
-    )
-    for bkind, bid, maturity, breadth, qcov, astat in cursor.fetchall():
-        context[(str(bkind), str(bid))] = {
-            "native_maturity": maturity,
-            "breadth_up_ratio": float(breadth) if breadth is not None else None,
-            "quote_coverage": float(qcov) if qcov is not None else None,
-            "native_status": astat,
-            "rotation_state": None,
-            "rotation_status": None,
-        }
-    cursor.execute(
-        """
-        SELECT board_kind, board_native_id, rotation_state, assessment_status
-        FROM stock.r03_sector_rotation_board_day_facts
-        WHERE trade_date = %s
-        """,
-        (session,),
-    )
-    for bkind, bid, rot_state, rot_status in cursor.fetchall():
-        entry = context.setdefault(
-            (str(bkind), str(bid)),
-            {
-                "native_maturity": None,
-                "breadth_up_ratio": None,
-                "quote_coverage": None,
-                "native_status": None,
-                "rotation_state": None,
-                "rotation_status": None,
-            },
+        WITH targets(business_table, module_code) AS (
+            VALUES
+                ('stock.r03_sector_native_day_facts', 'R03_SECTOR_NATIVE'),
+                ('stock.r03_sector_rotation_board_day_facts', 'R03_SECTOR_ROTATION')
+        ), progress AS (
+            SELECT DISTINCT ON (p.business_table)
+                   p.business_table, p.status, p.updated_at
+            FROM stock.data_job_progress p
+            JOIN targets t ON t.business_table = p.business_table
+            WHERE p.target_session = %s
+            ORDER BY p.business_table, p.updated_at DESC, p.job_id DESC
         )
-        entry["rotation_state"] = rot_state
-        entry["rotation_status"] = rot_status
+        SELECT t.module_code
+        FROM targets t
+        LEFT JOIN stock.module_session_completeness mc
+          ON mc.module_code = t.module_code
+         AND mc.scope_key = 'DEFAULT'
+         AND mc.target_session = %s
+        LEFT JOIN progress p ON p.business_table = t.business_table
+        WHERE (
+            mc.completeness_status = 'COMPLETE'
+            AND (%s::timestamptz IS NULL OR mc.updated_at <= %s)
+        ) OR (
+            mc.target_session IS NULL
+            AND p.status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+            AND (%s::timestamptz IS NULL OR p.updated_at <= %s)
+        )
+        """,
+        (session, session, clock, clock, clock, clock),
+    )
+    ready_modules = {str(r[0]) for r in cursor.fetchall()}
+
+    if "R03_SECTOR_NATIVE" in ready_modules:
+        cursor.execute(
+            """
+            SELECT board_kind, board_id, display_maturity, display_quality,
+                   health_state, exhaustion_level, emergence_level,
+                   breadth, ma20_width, member_count, actual_quote_count,
+                   suspended_count, unknown_quote_count
+            FROM stock.r03_sector_native_day_facts
+            WHERE trade_date = %s
+            """,
+            (session,),
+        )
+        for (
+            bkind,
+            bid,
+            display_maturity,
+            display_quality,
+            health_state,
+            exhaustion_level,
+            emergence_level,
+            breadth,
+            ma20_width,
+            member_cnt,
+            actual_quote_cnt,
+            suspended_cnt,
+            unknown_quote_cnt,
+        ) in cursor.fetchall():
+            qcov = (
+                round(float(actual_quote_cnt) / float(member_cnt), 6)
+                if member_cnt is not None
+                and int(member_cnt) > 0
+                and actual_quote_cnt is not None
+                else None
+            )
+            context[(str(bkind), str(bid))] = {
+                "native_maturity": display_maturity,
+                "native_quality": display_quality,
+                "health_state": health_state,
+                "exhaustion_level": exhaustion_level,
+                "emergence_level": emergence_level,
+                "breadth_up_ratio": float(breadth) if breadth is not None else None,
+                "ma20_width": float(ma20_width) if ma20_width is not None else None,
+                "quote_coverage": qcov,
+                "actual_quote_count": int(actual_quote_cnt)
+                if actual_quote_cnt is not None
+                else None,
+                "member_count": int(member_cnt) if member_cnt is not None else None,
+                "suspended_count": int(suspended_cnt)
+                if suspended_cnt is not None
+                else None,
+                "unknown_quote_count": int(unknown_quote_cnt)
+                if unknown_quote_cnt is not None
+                else None,
+                "rotation_state": None,
+                "rotation_pulse_raw_state": None,
+                "rotation_status": "NOT_COMPUTED",
+            }
+
+    if "R03_SECTOR_ROTATION" in ready_modules:
+        cursor.execute(
+            """
+            SELECT board_kind, board_id, rotation_state, pulse_raw_state,
+                   last_known_state, reason_code
+            FROM stock.r03_sector_rotation_board_day_facts
+            WHERE trade_date = %s
+            """,
+            (session,),
+        )
+        for (
+            bkind,
+            bid,
+            rot_state,
+            pulse_raw,
+            last_known,
+            reason_code,
+        ) in cursor.fetchall():
+            entry = context.setdefault(
+                (str(bkind), str(bid)),
+                {
+                    "native_maturity": None,
+                    "native_quality": "NOT_COMPUTED",
+                    "health_state": None,
+                    "exhaustion_level": None,
+                    "emergence_level": None,
+                    "breadth_up_ratio": None,
+                    "ma20_width": None,
+                    "quote_coverage": None,
+                    "actual_quote_count": None,
+                    "member_count": None,
+                    "suspended_count": None,
+                    "unknown_quote_count": None,
+                    "rotation_state": None,
+                    "rotation_pulse_raw_state": None,
+                    "rotation_status": "NOT_COMPUTED",
+                },
+            )
+            entry["rotation_state"] = rot_state
+            entry["rotation_pulse_raw_state"] = pulse_raw
+            entry["rotation_last_known_state"] = last_known
+            entry["rotation_reason_code"] = reason_code
+            entry["rotation_status"] = (
+                "UNKNOWN" if rot_state == "UNKNOWN" else "OBSERVED"
+            )
     return context
 
 
@@ -688,27 +1117,60 @@ def _load_board_linked_themes_in_cursor(
     cursor: Any,
     *,
     research_date: date | None = None,
+    clock: datetime | None = None,
 ) -> dict[tuple[str, str], list[dict[str, Any]]]:
-    """只读加载现役 catalyst_board_relation 已绑定产业主题。"""
+    """只读加载现役 catalyst_board_relation + catalyst_theme_day 已绑定产业主题（严格遵循时间可见性）。"""
+    cutoff_clock = clock or _research_day_cutoff_clock(research_date)
     cursor.execute(
         """
         SELECT br.board_kind, br.board_native_id, t.theme_id, t.name,
-               t.lifecycle_stage, t.research_date
+               d.state, d.research_date, d.change_kind, d.accepted_at,
+               d.coverage_status, d.counterpoints, br.mechanism
         FROM stock.catalyst_board_relation br
         JOIN stock.catalyst_theme t ON t.theme_id = br.theme_id
-        WHERE (%s::date IS NULL OR t.research_date <= %s)
-        ORDER BY t.theme_id DESC
+        LEFT JOIN LATERAL (
+            SELECT day.state, day.research_date, day.change_kind,
+                   day.accepted_at, day.coverage_status, day.counterpoints
+            FROM stock.catalyst_theme_day day
+            WHERE day.theme_id = t.theme_id
+              AND (%s::date IS NULL OR day.research_date <= %s)
+              AND day.accepted_at <= %s
+            ORDER BY day.research_date DESC, day.accepted_at DESC
+            LIMIT 1
+        ) d ON TRUE
+        WHERE br.linked_at <= %s
+        ORDER BY d.research_date DESC NULLS LAST, t.theme_id DESC
         """,
-        (research_date, research_date),
+        (research_date, research_date, cutoff_clock, cutoff_clock),
     )
     out: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for bkind, bid, tid, name, stage, rdate in cursor.fetchall():
+    for (
+        bkind,
+        bid,
+        tid,
+        name,
+        state,
+        rdate,
+        change_kind,
+        accepted_at,
+        cov_status,
+        counterpoints,
+        mechanism,
+    ) in cursor.fetchall():
         out.setdefault((str(bkind), str(bid)), []).append(
             {
                 "theme_id": int(tid),
                 "name": str(name),
-                "lifecycle_stage": stage,
+                "state": state,
+                "lifecycle_stage": state,
                 "research_date": rdate.isoformat() if isinstance(rdate, date) else None,
+                "change_kind": change_kind,
+                "accepted_at": accepted_at.isoformat()
+                if accepted_at is not None
+                else None,
+                "coverage_status": cov_status,
+                "counterpoints": counterpoints,
+                "mechanism": mechanism,
             }
         )
     return out
@@ -722,6 +1184,9 @@ def _serialize_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
         "confirmed_extra_count": metrics["confirmed_extra_count"],
         "confirmed_total_count": metrics["confirmed_total_count"],
         "density": fraction_to_float(metrics["density"]),
+        "observed_roster_density": fraction_to_float(
+            metrics.get("observed_roster_density")
+        ),
         "expected": fraction_to_float(metrics["expected"]),
         "excess": fraction_to_float(metrics["excess"]),
         "lift": fraction_to_float(metrics["lift"]),
@@ -796,8 +1261,8 @@ def read_limit_commonality_groups(
                 cursor, sessions=window_days, board_kind=board_kind
             )
         )
-        market_cov_by_day = _load_market_board_coverage_in_cursor(
-            cursor, sessions=window_days
+        market_cov_by_day, market_day_status_by_day = (
+            _load_market_board_coverage_in_cursor(cursor, sessions=window_days)
         )
         day_keys = [(bkind, bid) for (d, bkind, bid) in by_key.keys() if d == session]
         if not day_keys:
@@ -823,9 +1288,10 @@ def read_limit_commonality_groups(
                 "items": [],
             }
 
+        cutoff_clock = _research_day_cutoff_clock(research_date)
         sector_ctx = _load_sector_context_for_day_in_cursor(cursor, session=session)
         linked_themes = _load_board_linked_themes_in_cursor(
-            cursor, research_date=research_date
+            cursor, research_date=research_date, clock=cutoff_clock
         )
 
         # 计算当日未映射至任何当日已绑定板块的 T0 数量与当日总确证 T0 数
@@ -858,36 +1324,70 @@ def read_limit_commonality_groups(
             len(confirmed_t0_syms - mapped_t0_syms) if snaps_today else None
         )
 
-        # 跨行业已证产业主题摘要（仅报告支持样本数，不编造市场全体分母）
+        # 跨行业已证产业主题摘要（严格按 listing_start、真实业务关系、支持证据与可见时钟门禁；不编造市场全体分母）
         cursor.execute(
             """
-            SELECT t.theme_id, t.name, t.lifecycle_stage, t.research_date,
+            SELECT t.theme_id, t.name, d.state, d.research_date, d.coverage_status,
                    COUNT(DISTINCT e.limit_event_id) AS matched_t0_count,
-                   COUNT(DISTINCT e.source_symbol) AS matched_symbol_count
+                   COUNT(DISTINCT (e.source_symbol, COALESCE(e.listing_start::text, ''))) AS matched_symbol_count
             FROM stock.catalyst_theme t
+            JOIN LATERAL (
+                SELECT day.state, day.research_date, day.coverage_status
+                FROM stock.catalyst_theme_day day
+                WHERE day.theme_id = t.theme_id
+                  AND (%s::date IS NULL OR day.research_date <= %s)
+                  AND day.accepted_at <= %s
+                ORDER BY day.research_date DESC, day.accepted_at DESC
+                LIMIT 1
+            ) d ON TRUE
             JOIN stock.catalyst_theme_event te ON te.theme_id = t.theme_id
-            JOIN stock.catalyst_stock_relation sr ON sr.catalyst_event_id = te.catalyst_event_id
+            JOIN stock.catalyst_event ev
+              ON ev.catalyst_event_id = te.catalyst_event_id
+             AND ev.verification_status IN ('VERIFIED', 'PARTIAL')
+             AND ev.accepted_at <= %s
+            JOIN stock.catalyst_stock_relation sr
+              ON sr.catalyst_event_id = te.catalyst_event_id
+             AND sr.relation_kind IN ('DIRECT', 'INDIRECT')
+             AND sr.updated_at <= %s
+            JOIN stock.catalyst_evidence ce
+              ON ce.catalyst_event_id = sr.catalyst_event_id
+             AND ce.evidence_id = sr.evidence_id
+             AND ce.stance = 'SUPPORT'
+             AND ce.accepted_at <= %s
             JOIN stock.limit_research_event e
               ON e.source_symbol = sr.source_symbol
+             AND e.listing_start = sr.listing_start
              AND e.t0_session = %s AND e.currently_confirmed
-            WHERE (%s::date IS NULL OR t.research_date <= %s)
-            GROUP BY t.theme_id, t.name, t.lifecycle_stage, t.research_date
+            JOIN stock.limit_research_coverage_day cov
+              ON cov.trade_date = e.t0_session AND NOT cov.needs_refresh
+            GROUP BY t.theme_id, t.name, d.state, d.research_date, d.coverage_status
             ORDER BY matched_symbol_count DESC, t.theme_id DESC
             LIMIT 30
             """,
-            (session, research_date, research_date),
+            (
+                research_date,
+                research_date,
+                cutoff_clock,
+                cutoff_clock,
+                cutoff_clock,
+                cutoff_clock,
+                session,
+            ),
         )
         cross_industry_themes = [
             {
                 "theme_id": int(tid),
                 "name": str(tname),
-                "lifecycle_stage": stage,
+                "state": state,
+                "lifecycle_stage": state,
                 "research_date": rdate.isoformat() if isinstance(rdate, date) else None,
+                "coverage_status": cov_status,
                 "matched_t0_count": int(t0_cnt),
                 "matched_symbol_count": int(sym_cnt),
                 "denominator_note": "SEMANTIC_THEME_NO_MARKET_DENOMINATOR",
+                "pit_note": "RETROSPECTIVE_OR_RESEARCH_DATE_VISIBLE",
             }
-            for tid, tname, stage, rdate, t0_cnt, sym_cnt in cursor.fetchall()
+            for tid, tname, state, rdate, cov_status, t0_cnt, sym_cnt in cursor.fetchall()
         ]
 
         # 组装每组完整指标、前 20 日基线与相邻日变化提示
@@ -896,6 +1396,19 @@ def read_limit_commonality_groups(
         new_cluster_groups = 0
         denom_complete_groups = 0
 
+        # 对「前日 COMPLETE 且 <2、当日 >=2 但快照 ID 变更」的少数候选组，批量核验原成员可比涨停数，避免合法快照更新漏判新增
+        snap_changed_candidates: list[tuple[str, str, int, int]] = []
+        raw_entries: list[
+            tuple[
+                str,
+                str,
+                dict[str, Any],
+                dict[str, Any] | None,
+                dict[str, Any],
+                int | None,
+                int | None,
+            ]
+        ] = []
         for bkind, bid in sorted(set(day_keys)):
             metrics_by_day: dict[date, dict[str, Any]] = {}
             for d in window_days:
@@ -904,6 +1417,7 @@ def read_limit_commonality_groups(
                     metrics_by_day[d] = compute_board_commonality_metrics(
                         bucket_rows=buckets,
                         market_board_coverage=market_cov_by_day.get(d),
+                        market_day_status=market_day_status_by_day.get(d),
                     )
             today_m = metrics_by_day[session]
             prev_m = metrics_by_day.get(prev_session) if prev_session else None
@@ -912,22 +1426,98 @@ def read_limit_commonality_groups(
                 target_session=session,
                 metrics_by_session=metrics_by_day,
             )
+            prev_snap = (
+                snap_by_key.get((prev_session, bkind, bid)) if prev_session else None
+            )
+            today_snap = snap_by_key.get((session, bkind, bid))
             prev_confirmed = (
                 int(prev_m["confirmed_total_count"])
                 if prev_m is not None
                 and prev_m.get("confirmed_total_count") is not None
                 else None
             )
-            today_confirmed = int(today_m["confirmed_total_count"] or 0)
-            prev_snap = (
-                snap_by_key.get((prev_session, bkind, bid)) if prev_session else None
+            today_confirmed = (
+                int(today_m["confirmed_total_count"])
+                if today_m.get("confirmed_total_count") is not None
+                else 0
             )
-            today_snap = snap_by_key.get((session, bkind, bid))
-            new_cluster_signal = bool(
-                prev_confirmed is not None
+            if (
+                prev_m is not None
+                and prev_m.get("assessment_status") == "COMPLETE"
+                and prev_confirmed is not None
                 and prev_confirmed < 2
                 and today_confirmed >= 2
-                and prev_snap == today_snap
+                and prev_snap is not None
+                and today_snap is not None
+                and prev_snap != today_snap
+            ):
+                snap_changed_candidates.append((bkind, bid, prev_snap, today_snap))
+            raw_entries.append(
+                (bkind, bid, today_m, prev_m, rolling, prev_snap, today_snap)
+            )
+
+        comparable_new_cluster_keys: set[tuple[str, str]] = set()
+        if snap_changed_candidates and confirmed_t0_syms:
+            cursor.execute(
+                """
+                WITH pairs AS (
+                    SELECT * FROM unnest(%s::text[], %s::text[], %s::bigint[], %s::bigint[])
+                        AS p(board_kind, board_native_id, prev_snap, curr_snap)
+                )
+                SELECT p.board_kind, p.board_native_id,
+                       COUNT(DISTINCT m_curr.source_symbol) AS comparable_t0_cnt
+                FROM pairs p
+                JOIN stock.tdx_sector_catalog c_curr
+                  ON c_curr.snapshot_id = p.curr_snap
+                 AND c_curr.board_kind = p.board_kind
+                 AND c_curr.board_native_id = p.board_native_id
+                JOIN stock.tdx_sector_members m_curr
+                  ON m_curr.catalog_id = c_curr.id
+                 AND m_curr.source_symbol = ANY(%s::text[])
+                JOIN stock.tdx_sector_catalog c_prev
+                  ON c_prev.snapshot_id = p.prev_snap
+                 AND c_prev.board_kind = p.board_kind
+                 AND c_prev.board_native_id = p.board_native_id
+                JOIN stock.tdx_sector_members m_prev
+                  ON m_prev.catalog_id = c_prev.id
+                 AND m_prev.source_symbol = m_curr.source_symbol
+                GROUP BY p.board_kind, p.board_native_id
+                """,
+                (
+                    [x[0] for x in snap_changed_candidates],
+                    [x[1] for x in snap_changed_candidates],
+                    [x[2] for x in snap_changed_candidates],
+                    [x[3] for x in snap_changed_candidates],
+                    sorted(confirmed_t0_syms),
+                ),
+            )
+            for bkind, bid, comp_cnt in cursor.fetchall():
+                if int(comp_cnt or 0) >= 2:
+                    comparable_new_cluster_keys.add((str(bkind), str(bid)))
+
+        for bkind, bid, today_m, prev_m, rolling, prev_snap, today_snap in raw_entries:
+            prev_confirmed = (
+                int(prev_m["confirmed_total_count"])
+                if prev_m is not None
+                and prev_m.get("confirmed_total_count") is not None
+                else None
+            )
+            today_confirmed = (
+                int(today_m["confirmed_total_count"])
+                if today_m.get("confirmed_total_count") is not None
+                else 0
+            )
+            # 严格合同：前日必须 COMPLETE 才能证明不足 2；快照相同或快照变化但原成员中已有 >=2 只涨停均可合法判新增
+            new_cluster_signal = bool(
+                prev_m is not None
+                and prev_m.get("assessment_status") == "COMPLETE"
+                and prev_confirmed is not None
+                and prev_confirmed < 2
+                and today_confirmed >= 2
+                and (
+                    prev_snap == today_snap
+                    or (bkind, bid) in comparable_new_cluster_keys
+                )
             )
             if today_confirmed > 0:
                 active_groups += 1
@@ -951,6 +1541,9 @@ def read_limit_commonality_groups(
                 "confirmed_delta_vs_prev": (
                     today_confirmed - prev_confirmed
                     if prev_confirmed is not None
+                    and prev_m is not None
+                    and prev_m.get("assessment_status") == "COMPLETE"
+                    and today_m.get("assessment_status") == "COMPLETE"
                     else None
                 ),
                 "snapshot_changed_vs_prev": (
@@ -972,7 +1565,7 @@ def read_limit_commonality_groups(
             else all_items
         )
 
-        # 确定性稳定排序
+        # 确定性稳定排序（排序前保持 Fraction 精确比较，绝不先 round/float）
         sort_upper = str(sort or "EXCESS").upper()
         if sort_upper == "CONFIRMED":
             filtered.sort(
@@ -985,7 +1578,8 @@ def read_limit_commonality_groups(
             filtered.sort(
                 key=lambda x: (
                     -(1 if x["denominator_complete"] else 0),
-                    -(float(x["density"]) if x["density"] is not None else -1.0),
+                    -(1 if x["density"] is not None else 0),
+                    -(x["density"] if x["density"] is not None else Fraction(0)),
                     commonality_group_sort_key(x),
                 )
             )
@@ -993,7 +1587,8 @@ def read_limit_commonality_groups(
             filtered.sort(
                 key=lambda x: (
                     -(1 if x["denominator_complete"] else 0),
-                    -(float(x["lift"]) if x["lift"] is not None else -1.0),
+                    -(1 if x["lift"] is not None else 0),
+                    -(x["lift"] if x["lift"] is not None else Fraction(0)),
                     commonality_group_sort_key(x),
                 )
             )
@@ -1085,8 +1680,8 @@ def read_limit_commonality_series(
                 board_native_id=board_native_id,
             )
         )
-        market_cov_by_day = _load_market_board_coverage_in_cursor(
-            cursor, sessions=window_days
+        market_cov_by_day, market_day_status_by_day = (
+            _load_market_board_coverage_in_cursor(cursor, sessions=window_days)
         )
 
         metrics_by_day: dict[date, dict[str, Any]] = {}
@@ -1116,6 +1711,7 @@ def read_limit_commonality_series(
             m = compute_board_commonality_metrics(
                 bucket_rows=buckets,
                 market_board_coverage=market_cov_by_day.get(d),
+                market_day_status=market_day_status_by_day.get(d),
             )
             metrics_by_day[d] = m
             sm = _serialize_metrics(m)
@@ -1147,22 +1743,24 @@ def read_limit_commonality_series(
             )
         )
 
-        # 统计窗口内真实事件次数 vs 去重证券数（同一证券多次 T0 绝不混淆）
+        # 统计窗口内真实事件次数 vs 去重上市段主体数（同一证券多次 T0 绝不混淆，缺 listing_start 不合并假主体）
         valid_snap_days = [
             (d, snap_by_key[(d, board_kind, board_native_id)])
             for d in window_days
             if (d, board_kind, board_native_id) in snap_by_key
         ]
         recent_events_count = 0
-        recent_unique_symbols: set[str] = set()
+        recent_unique_identities: set[tuple[str, date]] = set()
+        recent_unresolved_identity_events = 0
         t0_by_day: dict[date, set[str]] = {}
+        t0_identity_by_day: dict[date, dict[str, date | None]] = {}
         if valid_snap_days:
             cursor.execute(
                 """
                 WITH day_snaps AS (
                     SELECT * FROM unnest(%s::date[], %s::bigint[]) AS ds(trade_date, snapshot_id)
                 )
-                SELECT ds.trade_date, e.source_symbol, e.limit_event_id
+                SELECT ds.trade_date, e.source_symbol, e.listing_start, e.limit_event_id
                 FROM day_snaps ds
                 JOIN stock.tdx_sector_catalog c
                   ON c.snapshot_id = ds.snapshot_id
@@ -1172,6 +1770,8 @@ def read_limit_commonality_series(
                   ON e.t0_session = ds.trade_date
                  AND e.source_symbol = m.source_symbol
                  AND e.currently_confirmed
+                JOIN stock.limit_research_coverage_day cov
+                  ON cov.trade_date = e.t0_session AND NOT cov.needs_refresh
                 """,
                 (
                     [d for d, _ in valid_snap_days],
@@ -1180,12 +1780,19 @@ def read_limit_commonality_series(
                     board_native_id,
                 ),
             )
-            for t_day, sym, _ev_id in cursor.fetchall():
+            for t_day, sym, listing_start, _ev_id in cursor.fetchall():
+                sym_str = str(sym)
                 recent_events_count += 1
-                recent_unique_symbols.add(str(sym))
-                t0_by_day.setdefault(t_day, set()).add(str(sym))
+                if isinstance(listing_start, date):
+                    recent_unique_identities.add((sym_str, listing_start))
+                else:
+                    recent_unresolved_identity_events += 1
+                t0_by_day.setdefault(t_day, set()).add(sym_str)
+                t0_identity_by_day.setdefault(t_day, {})[sym_str] = (
+                    listing_start if isinstance(listing_start, date) else None
+                )
 
-        # 严格相邻官方会话原子演化（目标日 vs 上一官方会话）
+        # 严格相邻官方会话原子演化（目标日 vs 上一官方会话；仅对 left_probe 有界读取，绝不全市场分类）
         curr_snap = snap_by_key.get((session, board_kind, board_native_id))
         prev_snap = (
             snap_by_key.get((prev_session, board_kind, board_native_id))
@@ -1218,6 +1825,7 @@ def read_limit_commonality_series(
             prev_members = {str(r[0]) for r in cursor.fetchall()}
 
         curr_evidence = None
+        curr_unresolved_identity: set[str] = set()
         left_probe = (
             (t0_by_day.get(prev_session, set()) - t0_by_day.get(session, set()))
             if prev_session and prev_snap is not None and curr_snap is not None
@@ -1226,7 +1834,7 @@ def read_limit_commonality_series(
         if left_probe:
             cursor.execute(
                 """
-                SELECT directory_capture_id, stock_basic_capture_id, directory_status
+                SELECT directory_capture_id, stock_basic_capture_id
                 FROM stock.limit_research_coverage_day
                 WHERE trade_date = %s AND NOT needs_refresh
                 """,
@@ -1234,27 +1842,42 @@ def read_limit_commonality_series(
             )
             crow = cursor.fetchone()
             if crow:
-                bundle = load_limit_day_classification_in_cursor(
-                    cursor,
-                    session=session,
-                    cutoff=cutoff,
-                    directory_capture_id=crow[0],
-                    stock_basic_capture_id=crow[1],
-                    directory_reconciled=(crow[2] == "RECONCILED"),
-                    extra_symbols=sorted(left_probe),
+                curr_evidence, curr_ls_map, _in_dir = (
+                    load_limit_symbol_evidence_in_cursor(
+                        cursor,
+                        session=session,
+                        cutoff=cutoff,
+                        symbols=sorted(left_probe),
+                        directory_capture_id=crow[0],
+                        stock_basic_capture_id=crow[1],
+                    )
                 )
-                curr_evidence = bundle.evidence_by_symbol
+                prev_id_map = t0_identity_by_day.get(prev_session, {})
+                for sym in left_probe:
+                    p_ls = prev_id_map.get(sym)
+                    c_ls = curr_ls_map.get(sym)
+                    if p_ls is None or c_ls is None or p_ls != c_ls:
+                        curr_unresolved_identity.add(sym)
 
         adjacent_evolution = compute_adjacent_session_evolution(
-            curr_confirmed=t0_by_day.get(session, set()),
+            curr_confirmed=(
+                t0_by_day.get(session, set()) if curr_snap is not None else None
+            ),
             prev_confirmed=(
                 t0_by_day.get(prev_session, set())
                 if prev_session is not None and prev_snap is not None
                 else None
             ),
+            curr_identities=t0_identity_by_day.get(session)
+            if curr_snap is not None
+            else None,
+            prev_identities=t0_identity_by_day.get(prev_session)
+            if prev_session is not None and prev_snap is not None
+            else None,
             curr_board_members=curr_members,
             prev_board_members=prev_members,
             curr_evidence_by_symbol=curr_evidence,
+            curr_unresolved_identity=curr_unresolved_identity,
             curr_snapshot_id=curr_snap,
             prev_snapshot_id=prev_snap,
             curr_status=(
@@ -1284,7 +1907,8 @@ def read_limit_commonality_series(
             ),
             "window_sessions": len(window_days),
             "recent_events_count": recent_events_count,
-            "recent_unique_symbol_count": len(recent_unique_symbols),
+            "recent_unique_symbol_count": len(recent_unique_identities),
+            "recent_unresolved_identity_events": recent_unresolved_identity_events,
             "rolling": rolling,
             "adjacent_evolution": adjacent_evolution,
             "sector_context": sector_ctx,
@@ -1312,6 +1936,21 @@ def read_limit_commonality_members(
         raise ValueError("member_scope 仅支持 LIMIT_UP / NON_LIMIT_UP")
 
     with _transaction(config, write=False) as (_, cursor, _):
+        if not commonality_schema_ready_in_cursor(cursor):
+            return {
+                "view": "members",
+                "member_scope": scope,
+                "status": "NOT_DEPLOYED",
+                "target_session": session.isoformat(),
+                "board_kind": board_kind,
+                "board_native_id": board_native_id,
+                "total": 0,
+                "offset": offset,
+                "limit": limit,
+                "items": [],
+                "profile_summary": None,
+            }
+
         snaps = resolve_r03_board_snapshots_in_cursor(cursor, session=session)
         snap_id = snaps.get(board_kind)
         if snap_id is None:
@@ -1356,25 +1995,61 @@ def read_limit_commonality_members(
             }
         board_name = str(rows[0][0] or board_native_id)
         member_symbols = [str(r[1]) for r in rows if r[1]]
+        cutoff_clock = _research_day_cutoff_clock(research_date)
 
         if scope == "LIMIT_UP":
             from .limit_research import read_limit_daily_context
 
+            # 全组聚合统计（与当前页统计分列，避免第一页样本冒充全组画像）
             cursor.execute(
                 """
-                SELECT COUNT(*)
+                SELECT COUNT(*) AS total_cnt,
+                       COUNT(*) FILTER (WHERE e.t0_streak_exact = 1) AS exact_first_cnt,
+                       COUNT(*) FILTER (
+                           WHERE COALESCE(e.t0_streak_exact, 0) >= 2
+                              OR COALESCE(e.t0_streak_lower_bound, 0) >= 2
+                       ) AS multi_streak_cnt,
+                       COUNT(*) FILTER (
+                           WHERE e.t0_streak_exact IS NULL
+                             AND COALESCE(e.t0_streak_lower_bound, 0) < 2
+                       ) AS unknown_streak_cnt,
+                       SUM(
+                           CASE WHEN rc.provider = 'BAOSTOCK'
+                                 AND r.amount_quality = 'OBSERVED'
+                                 AND r.amount_unit_status = 'CNY_VERIFIED'
+                                THEN r.raw_amount END
+                       ) AS group_raw_amount_sum,
+                       COUNT(*) FILTER (
+                           WHERE rc.provider = 'BAOSTOCK'
+                             AND r.amount_quality = 'OBSERVED'
+                             AND r.amount_unit_status = 'CNY_VERIFIED'
+                             AND r.raw_amount IS NOT NULL
+                       ) AS group_raw_amount_known
                 FROM stock.limit_research_event e
                 JOIN stock.limit_research_coverage_day d
                   ON d.trade_date = e.t0_session AND NOT d.needs_refresh
+                LEFT JOIN stock.source_raw_daily r
+                  ON r.session_date = e.t0_session AND r.source_symbol = e.source_symbol
+                 AND r.raw_source_capture_id = e.raw_source_capture_id
+                LEFT JOIN stock.source_captures rc
+                  ON rc.capture_id = r.raw_source_capture_id
+                 AND rc.range_end_session <= %s
                 WHERE e.t0_session = %s AND e.currently_confirmed
                   AND e.source_symbol = ANY(%s::text[])
                 """,
-                (session, member_symbols),
+                (cutoff, session, member_symbols),
             )
-            (total,) = cursor.fetchone()
+            (
+                total,
+                group_exact_first,
+                group_multi_streak,
+                group_unknown_streak,
+                group_raw_amount_sum,
+                group_raw_amount_known,
+            ) = cursor.fetchone()
             cursor.execute(
                 """
-                SELECT e.limit_event_id, e.source_symbol, e.board_at_t0,
+                SELECT e.limit_event_id, e.source_symbol, e.listing_start, e.board_at_t0,
                        e.outside_roster, e.raw_limit_price, e.raw_t0_close,
                        e.t0_streak_exact, e.t0_streak_lower_bound, e.t0_one_word,
                        e.pre_ret5, e.pre_ret20, e.pre_position20, e.pre_position20_quality,
@@ -1382,8 +2057,14 @@ def read_limit_commonality_members(
                        e.birth_platform_breakout, e.birth_trend_acceleration,
                        e.birth_d2_scenario, e.birth_board_resonance,
                        e.t0_evidence_quality,
-                       r.raw_amount, r.raw_turn,
-                       b.display_name,
+                       CASE WHEN rc.provider = 'BAOSTOCK'
+                             AND r.amount_quality = 'OBSERVED'
+                             AND r.amount_unit_status = 'CNY_VERIFIED'
+                            THEN r.raw_amount END AS raw_amount,
+                       CASE WHEN rc.provider = 'BAOSTOCK'
+                             AND r.raw_turn_quality = 'OBSERVED'
+                            THEN r.raw_turn_value END AS raw_turn,
+                       COALESCE(b.code_name, sd.session_code_name) AS display_name,
                        latest_a.review_status, latest_a.summary AS review_summary
                 FROM stock.limit_research_event e
                 JOIN stock.limit_research_coverage_day d
@@ -1391,19 +2072,32 @@ def read_limit_commonality_members(
                 LEFT JOIN stock.source_raw_daily r
                   ON r.session_date = e.t0_session AND r.source_symbol = e.source_symbol
                  AND r.raw_source_capture_id = e.raw_source_capture_id
+                LEFT JOIN stock.source_captures rc
+                  ON rc.capture_id = r.raw_source_capture_id
+                 AND rc.range_end_session <= %s
                 LEFT JOIN LATERAL (
-                    SELECT sb.display_name
+                    SELECT sb.code_name
                     FROM stock.source_baostock_stock_basic sb
                     WHERE sb.source_symbol = e.source_symbol
                       AND sb.source_capture_id = d.stock_basic_capture_id
                     LIMIT 1
                 ) b ON TRUE
                 LEFT JOIN LATERAL (
+                    SELECT dir.session_code_name
+                    FROM stock.source_baostock_session_directory dir
+                    WHERE dir.session_date = e.t0_session
+                      AND dir.source_symbol = e.source_symbol
+                      AND dir.source_capture_id = d.directory_capture_id
+                    LIMIT 1
+                ) sd ON TRUE
+                LEFT JOIN LATERAL (
                     SELECT a.review_status, a.summary
                     FROM stock.limit_catalyst_assessment a
                     WHERE a.limit_event_id = e.limit_event_id
                       AND (%s::date IS NULL OR a.research_date <= %s)
-                    ORDER BY a.research_date DESC LIMIT 1
+                      AND a.accepted_at <= %s
+                    ORDER BY a.research_date DESC, a.accepted_at DESC
+                    LIMIT 1
                 ) latest_a ON TRUE
                 WHERE e.t0_session = %s AND e.currently_confirmed
                   AND e.source_symbol = ANY(%s::text[])
@@ -1411,7 +2105,16 @@ def read_limit_commonality_members(
                          e.limit_event_id ASC
                 OFFSET %s LIMIT %s
                 """,
-                (research_date, research_date, session, member_symbols, offset, limit),
+                (
+                    cutoff,
+                    research_date,
+                    research_date,
+                    cutoff_clock,
+                    session,
+                    member_symbols,
+                    offset,
+                    limit,
+                ),
             )
             cols = [c.name for c in cursor.description]
             page_rows = [dict(zip(cols, raw, strict=True)) for raw in cursor.fetchall()]
@@ -1443,6 +2146,9 @@ def read_limit_commonality_members(
                 items.append(
                     {
                         **r,
+                        "listing_start": r["listing_start"].isoformat()
+                        if isinstance(r.get("listing_start"), date)
+                        else None,
                         "raw_limit_price": float(r["raw_limit_price"])
                         if r.get("raw_limit_price") is not None
                         else None,
@@ -1471,6 +2177,8 @@ def read_limit_commonality_members(
                         "review_status": r.get("review_status") or "PENDING",
                     }
                 )
+            total_int = int(total or 0)
+            grp_amt_known_int = int(group_raw_amount_known or 0)
             return {
                 "view": "members",
                 "member_scope": "LIMIT_UP",
@@ -1481,10 +2189,19 @@ def read_limit_commonality_members(
                 "board_name": board_name,
                 "snapshot_id": snap_id,
                 "source_time_quality": "NON_PIT",
-                "total": int(total),
+                "total": total_int,
                 "offset": offset,
                 "limit": limit,
                 "profile_summary": {
+                    "group_total_count": total_int,
+                    "group_exact_first_count": int(group_exact_first or 0),
+                    "group_multi_streak_count": int(group_multi_streak or 0),
+                    "group_unknown_streak_count": int(group_unknown_streak or 0),
+                    "group_raw_amount_sum": round(float(group_raw_amount_sum), 2)
+                    if grp_amt_known_int > 0 and group_raw_amount_sum is not None
+                    else None,
+                    "group_raw_amount_known": grp_amt_known_int,
+                    "group_raw_amount_unknown": total_int - grp_amt_known_int,
                     "page_exact_first_count": exact_first,
                     "page_multi_streak_count": multi_streak,
                     "page_unknown_streak_count": unknown_streak,
@@ -1497,7 +2214,7 @@ def read_limit_commonality_members(
                 "items": items,
             }
 
-        # NON_LIMIT_UP：仅限当日已证 close_limit_up='FALSE' 的可评估同板块成员（绝不把未知限价当未涨停）
+        # NON_LIMIT_UP：仅对选中板块成员做有界资格判定（绝不触发全市场分类扫描）
         cursor.execute(
             """
             SELECT directory_capture_id, stock_basic_capture_id, directory_status
@@ -1522,22 +2239,35 @@ def read_limit_commonality_members(
                 "items": [],
                 "profile_summary": None,
             }
-        bundle = load_limit_day_classification_in_cursor(
+        # 查询当日该板块内已确证 T0，排除之
+        cursor.execute(
+            """
+            SELECT source_symbol
+            FROM stock.limit_research_event
+            WHERE t0_session = %s AND currently_confirmed
+              AND source_symbol = ANY(%s::text[])
+            """,
+            (session, member_symbols),
+        )
+        confirmed_in_board = {str(r[0]) for r in cursor.fetchall()}
+        ev_by_sym, ls_by_sym, in_dir_syms = load_limit_symbol_evidence_in_cursor(
             cursor,
             session=session,
             cutoff=cutoff,
+            symbols=member_symbols,
             directory_capture_id=crow[0],
             stock_basic_capture_id=crow[1],
-            directory_reconciled=(crow[2] == "RECONCILED"),
-            extra_symbols=member_symbols,
         )
         from stock_a.research.limit_research import _classify
 
+        # 仅保留在当日合法名录内（若名录可枚举）且已证 close_not_limit_up 的非涨停同类
+        has_dir = crow[0] is not None
         non_limit_symbols = sorted(
             sym
             for sym in member_symbols
-            if sym not in bundle.coverage.confirmed
-            and _classify(bundle.evidence_by_symbol.get(sym)) == "close_not_limit_up"
+            if sym not in confirmed_in_board
+            and (not has_dir or sym in in_dir_syms)
+            and _classify(ev_by_sym.get(sym)) == "close_not_limit_up"
         )
         total = len(non_limit_symbols)
         page_syms = non_limit_symbols[offset : offset + limit]
@@ -1557,7 +2287,12 @@ def read_limit_commonality_members(
                 "offset": offset,
                 "limit": limit,
                 "items": [],
-                "profile_summary": None,
+                "profile_summary": {
+                    "group_non_limit_total": total,
+                    "page_with_signal": 0,
+                    "page_without_signal": 0,
+                    "page_structure_unknown": 0,
+                },
             }
 
         from .limit_research import read_limit_daily_context
@@ -1567,9 +2302,22 @@ def read_limit_commonality_members(
         )
         cursor.execute(
             """
-            SELECT r.source_symbol, r.raw_close, r.raw_amount, r.raw_turn,
-                   l.touched_limit_up, b.display_name
+            SELECT r.source_symbol,
+                   CASE WHEN r.raw_close_quality = 'OBSERVED' THEN r.raw_close END AS raw_close,
+                   CASE WHEN rc.provider = 'BAOSTOCK'
+                         AND r.amount_quality = 'OBSERVED'
+                         AND r.amount_unit_status = 'CNY_VERIFIED'
+                        THEN r.raw_amount END AS raw_amount,
+                   CASE WHEN rc.provider = 'BAOSTOCK'
+                         AND r.raw_turn_quality = 'OBSERVED'
+                        THEN r.raw_turn_value END AS raw_turn,
+                   l.touched_limit_up,
+                   COALESCE(b.code_name, sd.session_code_name) AS display_name
             FROM stock.source_raw_daily r
+            JOIN stock.source_captures rc
+              ON rc.capture_id = r.raw_source_capture_id
+             AND rc.provider = 'BAOSTOCK'
+             AND rc.range_end_session <= %s
             LEFT JOIN stock.source_price_limit_day_facts l
               ON l.target_session = r.session_date
              AND l.source_symbol = r.source_symbol
@@ -1577,9 +2325,13 @@ def read_limit_commonality_members(
             LEFT JOIN stock.source_baostock_stock_basic b
               ON b.source_symbol = r.source_symbol
              AND b.source_capture_id = %s
+            LEFT JOIN stock.source_baostock_session_directory sd
+              ON sd.session_date = r.session_date
+             AND sd.source_symbol = r.source_symbol
+             AND sd.source_capture_id = %s
             WHERE r.session_date = %s AND r.source_symbol = ANY(%s::text[])
             """,
-            (crow[1], session, page_syms),
+            (cutoff, crow[1], crow[0], session, page_syms),
         )
         raw_map = {
             str(sym): {
@@ -1592,15 +2344,48 @@ def read_limit_commonality_members(
             for sym, cl, amt, turn, touched, dname in cursor.fetchall()
         }
         items = []
+        _ACTIVE_POSITIVE_ANCHOR_STATES = {
+            "BREAKOUT",
+            "BREAKOUT_CONFIRMED",
+            "RETEST",
+            "RETEST_HOLD",
+            "TRIGGERED",
+            "ACTIVE",
+            "LAUNCH",
+        }
         for sym in page_syms:
             ctx = daily_ctx.get((session, sym), {})
             rm = raw_map.get(sym, {})
-            has_signal = bool(
-                ctx.get("anchor_states")
-                or ctx.get("rps5_change_state") in {"IMPROVED", "EMERGING"}
-                or ctx.get("trend") in {"UPTREND", "UPTREND_STRONG"}
+            anchor_quality = str(ctx.get("anchor_quality") or "NOT_COMPUTED")
+            anchor_states = [
+                str(s).upper() for s in (ctx.get("anchor_states") or ()) if s
+            ]
+            has_verified_anchor = anchor_quality == "OBSERVED" and any(
+                st in _ACTIVE_POSITIVE_ANCHOR_STATES for st in anchor_states
             )
-            has_profile = ctx.get("trend") is not None or ctx.get("rps20") is not None
+            has_verified_rps = str(ctx.get("rps5_change_state") or "").upper() in {
+                "IMPROVED",
+                "EMERGING",
+                "NEW_HIGH",
+                "BREAKOUT",
+            } or str(ctx.get("rps20_change_state") or "").upper() in {
+                "IMPROVED",
+                "EMERGING",
+                "NEW_HIGH",
+                "BREAKOUT",
+            }
+            trend_observed = str(ctx.get("trend_quality") or "").upper() == "OBSERVED"
+            has_verified_trend = trend_observed and str(
+                ctx.get("trend") or ""
+            ).upper() in {"UPTREND", "UPTREND_STRONG", "STRONG_UP"}
+            has_signal = bool(
+                has_verified_anchor or has_verified_rps or has_verified_trend
+            )
+            has_profile = bool(
+                trend_observed
+                or str(ctx.get("rps20_quality") or "").upper() == "OBSERVED"
+                or anchor_quality == "OBSERVED"
+            )
             peer_category = (
                 "PEER_WITH_STRUCTURE_SIGNAL"
                 if has_signal
@@ -1608,13 +2393,15 @@ def read_limit_commonality_members(
                 if has_profile
                 else "PEER_STRUCTURE_INPUT_UNKNOWN"
             )
+            ls_val = ls_by_sym.get(sym)
             items.append(
                 {
                     "source_symbol": sym,
-                    "display_name": rm.get("display_name"),
-                    "board": bundle.evidence_by_symbol[sym].board
-                    if sym in bundle.evidence_by_symbol
+                    "listing_start": ls_val.isoformat()
+                    if isinstance(ls_val, date)
                     else None,
+                    "display_name": rm.get("display_name"),
+                    "board": ev_by_sym[sym].board if sym in ev_by_sym else None,
                     "raw_close": rm.get("raw_close"),
                     "raw_amount": rm.get("raw_amount"),
                     "raw_turn": rm.get("raw_turn"),
@@ -1639,17 +2426,18 @@ def read_limit_commonality_members(
             "limit": limit,
             "items": items,
             "profile_summary": {
-                "with_signal": sum(
+                "group_non_limit_total": total,
+                "page_with_signal": sum(
                     1
                     for i in items
                     if i["peer_category"] == "PEER_WITH_STRUCTURE_SIGNAL"
                 ),
-                "without_signal": sum(
+                "page_without_signal": sum(
                     1
                     for i in items
                     if i["peer_category"] == "PEER_WITHOUT_STRUCTURE_SIGNAL"
                 ),
-                "structure_unknown": sum(
+                "page_structure_unknown": sum(
                     1
                     for i in items
                     if i["peer_category"] == "PEER_STRUCTURE_INPUT_UNKNOWN"
@@ -1664,9 +2452,11 @@ def read_commonality_summary_for_auto(
     market_session: date | None,
     clock: datetime,
     samples_by_symbol: Mapping[str, Mapping[str, Any]],
+    sessions: Sequence[date] | None = None,
     top_excess_limit: int = 8,
+    members_preview_limit: int = 10,
 ) -> dict[str, Any]:
-    """为 Auto 准入与轻量上下文提供完整程序候选及分层摘要（0132 未部署时优雅返回 NOT_DEPLOYED）。"""
+    """为 Auto 准入与轻量上下文提供完整程序候选及分层摘要（严格官方日历、时钟与绑定门禁）。"""
     if market_session is None:
         return {
             "status": "NO_MARKET_SESSION",
@@ -1677,7 +2467,8 @@ def read_commonality_summary_for_auto(
             "group_total": 0,
             "new_group_total": 0,
             "residual_t0_total": len(samples_by_symbol),
-            "unmapped_t0_count": len(samples_by_symbol),
+            "unmapped_t0_count": None,
+            "mapping_unknown_t0_count": len(samples_by_symbol),
             "has_more": False,
         }
     if not commonality_schema_ready_in_cursor(cursor):
@@ -1691,22 +2482,39 @@ def read_commonality_summary_for_auto(
             "new_group_total": 0,
             "residual_t0_total": len(samples_by_symbol),
             "unmapped_t0_count": None,
+            "mapping_unknown_t0_count": len(samples_by_symbol),
             "has_more": False,
         }
 
-    # 查找上一官方会话（从已存共性日或覆盖日中取严格前一日）
-    cursor.execute(
-        """
-        SELECT DISTINCT trade_date
-        FROM stock.limit_board_commonality_day
-        WHERE trade_date <= %s
-        ORDER BY trade_date DESC
-        LIMIT 2
-        """,
-        (market_session,),
+    # 严格使用官方交易日历查找相邻上一会话（绝不跨缺日取窄表最近两行）
+    if sessions:
+        cal_days = sorted(
+            {d for d in sessions if type(d) is date and d <= market_session}
+        )
+    else:
+        cursor.execute(
+            """
+            SELECT session_date
+            FROM stock.calendar_sessions
+            WHERE is_open AND session_date <= %s
+            ORDER BY session_date DESC
+            LIMIT 2
+            """,
+            (market_session,),
+        )
+        cal_days = sorted(r[0] for r in cursor.fetchall() if type(r[0]) is date)
+
+    if not cal_days or cal_days[-1] != market_session:
+        prev_day = None
+    else:
+        prev_day = cal_days[-2] if len(cal_days) >= 2 else None
+
+    probe_days = [d for d in (prev_day, market_session) if d is not None]
+    by_key, names, snap_by_key, _ = _fetch_commonality_rows_by_day_board(
+        cursor, sessions=probe_days, clock=clock
     )
-    days = [r[0] for r in cursor.fetchall()]
-    if not days or days[0] != market_session:
+    today_keys = [(bk, bid) for (d, bk, bid) in by_key.keys() if d == market_session]
+    if not today_keys:
         return {
             "status": "NOT_COMPUTED",
             "groups_all": [],
@@ -1717,17 +2525,18 @@ def read_commonality_summary_for_auto(
             "new_group_total": 0,
             "residual_t0_total": len(samples_by_symbol),
             "unmapped_t0_count": None,
+            "mapping_unknown_t0_count": len(samples_by_symbol),
             "has_more": False,
         }
-    prev_day = days[1] if len(days) >= 2 else None
-    probe_days = [d for d in (prev_day, market_session) if d is not None]
-    by_key, names, snap_by_key, _ = _fetch_commonality_rows_by_day_board(
-        cursor, sessions=probe_days
-    )
-    market_cov = _load_market_board_coverage_in_cursor(cursor, sessions=probe_days)
-    sector_ctx = _load_sector_context_for_day_in_cursor(cursor, session=market_session)
 
-    # 批量获取当日确证 T0 所属板块成员映射
+    market_cov, market_day_status = _load_market_board_coverage_in_cursor(
+        cursor, sessions=probe_days, clock=clock
+    )
+    sector_ctx = _load_sector_context_for_day_in_cursor(
+        cursor, session=market_session, clock=clock
+    )
+
+    # 批量获取当日合法时钟前已绑定快照的 T0 成员映射
     snaps = resolve_r03_board_snapshots_in_cursor(
         cursor, session=market_session, clock=clock
     )
@@ -1754,25 +2563,114 @@ def read_commonality_summary_for_auto(
                 )
                 mapped_t0_symbols.add(sym_str)
 
-    groups_all: list[dict[str, Any]] = []
-    for (d, bkind, bid), buckets in by_key.items():
-        if d != market_session:
-            continue
+    # 预检快照变更但前日 COMPLETE < 2、当日 >= 2 的候选组真实成员可比性
+    snap_changed_pairs: list[tuple[str, str, int, int]] = []
+    pre_entries: list[
+        tuple[
+            str,
+            str,
+            dict[str, Any],
+            dict[str, Any] | None,
+            list[dict[str, Any]],
+            int | None,
+            int | None,
+        ]
+    ] = []
+    for bkind, bid in sorted(set(today_keys)):
+        buckets = by_key[(market_session, bkind, bid)]
         m = compute_board_commonality_metrics(
-            bucket_rows=buckets, market_board_coverage=market_cov.get(market_session)
+            bucket_rows=buckets,
+            market_board_coverage=market_cov.get(market_session),
+            market_day_status=market_day_status.get(market_session),
         )
         confirmed_total = int(m["confirmed_total_count"] or 0)
         members = board_t0_members.get((bkind, bid), [])
-        max_streak = max((int(s.get("streak_count") or 1) for s in members), default=0)
-        if confirmed_total == 0 and not members:
+        # 若窄表记录确证 >= 1 但按 clock 读取的真实 T0 成员为空，绝不作为空 stocks 伪候选
+        if confirmed_total == 0 or not members:
             continue
         prev_buckets = by_key.get((prev_day, bkind, bid)) if prev_day else None
         prev_m = (
             compute_board_commonality_metrics(
-                bucket_rows=prev_buckets, market_board_coverage=market_cov.get(prev_day)
+                bucket_rows=prev_buckets,
+                market_board_coverage=market_cov.get(prev_day),
+                market_day_status=market_day_status.get(prev_day),
             )
             if prev_buckets
             else None
+        )
+        prev_snap = snap_by_key.get((prev_day, bkind, bid)) if prev_day else None
+        today_snap = snap_by_key.get((market_session, bkind, bid))
+        prev_confirmed = (
+            int(prev_m["confirmed_total_count"])
+            if prev_m is not None and prev_m.get("confirmed_total_count") is not None
+            else None
+        )
+        if (
+            prev_m is not None
+            and prev_m.get("assessment_status") == "COMPLETE"
+            and prev_confirmed is not None
+            and prev_confirmed < 2
+            and confirmed_total >= 2
+            and prev_snap is not None
+            and today_snap is not None
+            and prev_snap != today_snap
+        ):
+            snap_changed_pairs.append((bkind, bid, prev_snap, today_snap))
+        pre_entries.append((bkind, bid, m, prev_m, members, prev_snap, today_snap))
+
+    comparable_new_keys: set[tuple[str, str]] = set()
+    if snap_changed_pairs and samples_by_symbol:
+        cursor.execute(
+            """
+            WITH pairs AS (
+                SELECT * FROM unnest(%s::text[], %s::text[], %s::bigint[], %s::bigint[])
+                    AS p(board_kind, board_native_id, prev_snap, curr_snap)
+            )
+            SELECT p.board_kind, p.board_native_id,
+                   COUNT(DISTINCT m_curr.source_symbol) AS comparable_t0_cnt
+            FROM pairs p
+            JOIN stock.tdx_sector_catalog c_curr
+              ON c_curr.snapshot_id = p.curr_snap
+             AND c_curr.board_kind = p.board_kind
+             AND c_curr.board_native_id = p.board_native_id
+            JOIN stock.tdx_sector_members m_curr
+              ON m_curr.catalog_id = c_curr.id
+             AND m_curr.source_symbol = ANY(%s::text[])
+            JOIN stock.tdx_sector_catalog c_prev
+              ON c_prev.snapshot_id = p.prev_snap
+             AND c_prev.board_kind = p.board_kind
+             AND c_prev.board_native_id = p.board_native_id
+            JOIN stock.tdx_sector_members m_prev
+              ON m_prev.catalog_id = c_prev.id
+             AND m_prev.source_symbol = m_curr.source_symbol
+            GROUP BY p.board_kind, p.board_native_id
+            """,
+            (
+                [x[0] for x in snap_changed_pairs],
+                [x[1] for x in snap_changed_pairs],
+                [x[2] for x in snap_changed_pairs],
+                [x[3] for x in snap_changed_pairs],
+                sorted(samples_by_symbol.keys()),
+            ),
+        )
+        for bkind, bid, comp_cnt in cursor.fetchall():
+            if int(comp_cnt or 0) >= 2:
+                comparable_new_keys.add((str(bkind), str(bid)))
+
+    groups_all: list[dict[str, Any]] = []
+    for bkind, bid, m, prev_m, members, prev_snap, today_snap in pre_entries:
+        confirmed_total = int(m["confirmed_total_count"] or 0)
+        # 严格区分精确连板与下界连板，绝不把缺失默认 1 当已证首板
+        max_streak = max(
+            (
+                int(s["t0_streak_exact"])
+                if s.get("t0_streak_exact") is not None
+                else int(s["t0_streak_lower_bound"])
+                if s.get("t0_streak_lower_bound") is not None
+                else 0
+                for s in members
+            ),
+            default=0,
         )
         prev_confirmed = (
             int(prev_m["confirmed_total_count"])
@@ -1780,11 +2678,12 @@ def read_commonality_summary_for_auto(
             else None
         )
         new_cluster = bool(
-            prev_confirmed is not None
+            prev_m is not None
+            and prev_m.get("assessment_status") == "COMPLETE"
+            and prev_confirmed is not None
             and prev_confirmed < 2
             and confirmed_total >= 2
-            and snap_by_key.get((prev_day, bkind, bid))
-            == snap_by_key.get((market_session, bkind, bid))
+            and (prev_snap == today_snap or (bkind, bid) in comparable_new_keys)
         )
         groups_all.append(
             {
@@ -1795,19 +2694,21 @@ def read_commonality_summary_for_auto(
                 "board_kind": bkind,
                 "board_native_id": bid,
                 "stocks": members,
-                "limit_up_count": confirmed_total,
+                "limit_up_count": len(members),
+                "narrow_confirmed_total_count": confirmed_total,
                 "confirmed_roster_count": m["confirmed_roster_count"],
                 "confirmed_extra_count": m["confirmed_extra_count"],
                 "assessable_count": m["assessable_count"],
                 "density": fraction_to_float(m["density"]),
                 "expected": fraction_to_float(m["expected"]),
                 "excess": fraction_to_float(m["excess"]),
+                "excess_exact": m["excess"],
                 "lift": fraction_to_float(m["lift"]),
                 "denominator_complete": m["denominator_complete"],
                 "assessment_status": m["assessment_status"],
                 "new_cluster_signal": new_cluster,
                 "prev_confirmed_total_count": prev_confirmed,
-                "single_stock_streak_only": confirmed_total == 1 and max_streak >= 2,
+                "single_stock_streak_only": len(members) == 1 and max_streak >= 2,
                 "max_streak": max_streak,
                 "sector_context": sector_ctx.get((bkind, bid), {}),
                 "has_new_fact": new_cluster,
@@ -1818,40 +2719,54 @@ def read_commonality_summary_for_auto(
             }
         )
 
-    groups_all.sort(
-        key=lambda g: (
+    if not groups_all and samples_by_symbol:
+        return {
+            "status": "NOT_COMPUTED",
+            "groups_all": [],
+            "top_excess_groups": [],
+            "new_cluster_groups": [],
+            "residual_t0_items": [],
+            "group_total": 0,
+            "new_group_total": 0,
+            "residual_t0_total": len(samples_by_symbol),
+            "unmapped_t0_count": len(set(samples_by_symbol.keys()) - mapped_t0_symbols)
+            if snaps
+            else None,
+            "mapping_unknown_t0_count": 0 if snaps else len(samples_by_symbol),
+            "has_more": False,
+        }
+
+    # 头部 8 组严格按分母完整 + 精确 excess 排序（不被 new_cluster_signal 挤占）；new_cluster_groups 另列全量
+    def _excess_sort_key(g: Mapping[str, Any]) -> tuple[Any, ...]:
+        ex = g.get("excess_exact")
+        ex_present = 1 if ex is not None else 0
+        ex_val = ex if isinstance(ex, Fraction) else Fraction(0)
+        return (
             -(1 if g["denominator_complete"] else 0),
-            -(1 if g["new_cluster_signal"] else 0),
-            -(g["excess"] if g["excess"] is not None else float("-inf")),
+            -ex_present,
+            -ex_val,
             -int(g["limit_up_count"] or 0),
             g["theme_key"],
         )
-    )
-    top_groups = groups_all[: max(1, int(top_excess_limit))]
-    new_groups = [g for g in groups_all if g["new_cluster_signal"]]
 
-    covered_by_top: set[str] = {
-        str(s["source_symbol"])
-        for g in top_groups
-        for s in g.get("stocks") or ()
-        if s.get("source_symbol")
-    }
-    residual_items = [
-        {
-            "limit_event_id": s.get("limit_event_id"),
-            "source_symbol": sym,
-            "board_at_t0": s.get("board_at_t0"),
-            "streak_count": s.get("streak_count"),
-            "has_new_change": s.get("has_new_change"),
-            "unmapped_board": sym not in mapped_t0_symbols,
-        }
-        for sym, s in sorted(samples_by_symbol.items())
-        if sym not in covered_by_top
-    ]
-    return {
-        "status": "AVAILABLE",
-        "groups_all": groups_all,
-        "top_excess_groups": [
+    groups_by_excess = sorted(groups_all, key=_excess_sort_key)
+    top_groups = groups_by_excess[: max(1, int(top_excess_limit))]
+    new_groups = sorted(
+        [g for g in groups_all if g["new_cluster_signal"]],
+        key=_excess_sort_key,
+    )
+
+    # 仅把实际传输给 AI 的头部成员计入 covered_by_top，防止第 11+ 只尾部样本被漏掉
+    preview_cap = max(1, int(members_preview_limit))
+    top_payloads: list[dict[str, Any]] = []
+    covered_by_top: set[str] = set()
+    for g in top_groups:
+        all_members = list(g.get("stocks") or ())
+        shown = all_members[:preview_cap]
+        for s in shown:
+            if s.get("source_symbol"):
+                covered_by_top.add(str(s["source_symbol"]))
+        top_payloads.append(
             {
                 "board_kind": g["board_kind"],
                 "board_native_id": g["board_native_id"],
@@ -1871,13 +2786,44 @@ def read_commonality_summary_for_auto(
                     {
                         "limit_event_id": s.get("limit_event_id"),
                         "source_symbol": s.get("source_symbol"),
+                        "t0_streak_exact": s.get("t0_streak_exact"),
+                        "t0_streak_lower_bound": s.get("t0_streak_lower_bound"),
                     }
-                    for s in (g.get("stocks") or ())[:10]
+                    for s in shown
                 ],
-                "members_total": len(g.get("stocks") or ()),
+                "members_total": len(all_members),
+                "members_truncated": len(all_members) > len(shown),
             }
-            for g in top_groups
-        ],
+        )
+
+    residual_items = [
+        {
+            "limit_event_id": s.get("limit_event_id"),
+            "source_symbol": sym,
+            "listing_start": s["listing_start"].isoformat()
+            if isinstance(s.get("listing_start"), date)
+            else s.get("listing_start"),
+            "board_at_t0": s.get("board_at_t0"),
+            "t0_streak_exact": s.get("t0_streak_exact"),
+            "t0_streak_lower_bound": s.get("t0_streak_lower_bound"),
+            "streak_is_exact": s.get("t0_streak_exact") is not None,
+            "has_new_change": s.get("has_new_change"),
+            "unmapped_board": (sym not in mapped_t0_symbols) if snaps else None,
+            "mapping_status": (
+                "MAPPED"
+                if sym in mapped_t0_symbols
+                else "UNMAPPED"
+                if snaps
+                else "MAPPING_UNKNOWN"
+            ),
+        }
+        for sym, s in sorted(samples_by_symbol.items())
+        if sym not in covered_by_top
+    ]
+    return {
+        "status": "AVAILABLE",
+        "groups_all": groups_by_excess,
+        "top_excess_groups": top_payloads,
         "new_cluster_groups": [
             {
                 "board_kind": g["board_kind"],
@@ -1894,6 +2840,208 @@ def read_commonality_summary_for_auto(
         "group_total": len(groups_all),
         "new_group_total": len(new_groups),
         "residual_t0_total": len(residual_items),
-        "unmapped_t0_count": len(set(samples_by_symbol.keys()) - mapped_t0_symbols),
+        "unmapped_t0_count": len(set(samples_by_symbol.keys()) - mapped_t0_symbols)
+        if snaps
+        else None,
+        "mapping_unknown_t0_count": 0 if snaps else len(samples_by_symbol),
         "has_more": len(groups_all) > len(top_groups),
+    }
+
+
+def read_limit_history_prior_signal_comparison_in_cursor(
+    cursor: Any,
+    *,
+    window_sessions: Sequence[date],
+    all_sessions: Sequence[date],
+    saved_before: datetime | None = None,
+    board_kind: str | None = None,
+    board_native_id: str | None = None,
+) -> dict[str, Any]:
+    """落实 R2 §16.3 前置 D0/D1 信号双分母对照：统计「前置信号总体 → 次日可评估涨停发生率 / 非涨停对照」。
+
+    严格合同：
+    - 前置信号仅取严格前一日（prev_session < t0_session）的 D0 正式准入与 D1 结构信号，绝不用未来信息；
+    - 遵循 module_session_completeness 门禁与 limit_research_coverage_day 有效覆盖；
+    - 缺合法数据或前置模块未完成时诚实返回 NOT_COMPUTED，绝不伪造对照或策略收益。
+    """
+    if saved_before is not None:
+        return {
+            "status": "NOT_COMPUTED",
+            "reason": "AS_SAVED_PRIOR_SIGNAL_CONTROL_UNAVAILABLE",
+            "denominator_note": "前置信号总体→次日涨停发生率需完整历史对照，AS_SAVED 视角暂不构造回溯对照。",
+            "evaluated_sessions": 0,
+            "prior_signal_assessable_total": None,
+            "prior_signal_limit_up_count": None,
+            "prior_signal_non_limit_up_count": None,
+            "prior_signal_limit_up_rate": None,
+            "non_signal_assessable_total": None,
+            "non_signal_limit_up_count": None,
+            "non_signal_limit_up_rate": None,
+        }
+    session_idx = {d: i for i, d in enumerate(all_sessions)}
+    pairs: list[tuple[date, date]] = []
+    for d in window_sessions:
+        idx = session_idx.get(d)
+        if idx is not None and idx > 0:
+            pairs.append((d, all_sessions[idx - 1]))
+    if not pairs:
+        return {
+            "status": "NOT_COMPUTED",
+            "reason": "NO_ADJACENT_PRIOR_SESSION_IN_WINDOW",
+            "denominator_note": "前置信号总体→次日涨停发生率（与已涨停样本内前置占比分母不同）。",
+            "evaluated_sessions": 0,
+            "prior_signal_assessable_total": None,
+            "prior_signal_limit_up_count": None,
+            "prior_signal_non_limit_up_count": None,
+            "prior_signal_limit_up_rate": None,
+            "non_signal_assessable_total": None,
+            "non_signal_limit_up_count": None,
+            "non_signal_limit_up_rate": None,
+        }
+
+    # 若指定了板块筛选，仅取当日合法绑定快照下的板块成员作为有界对照范围
+    board_filter_active = bool(
+        board_kind in COMMONALITY_BOARD_KINDS and board_native_id
+    )
+    day_list = [p[0] for p in pairs]
+    prev_list = [p[1] for p in pairs]
+    snap_by_day: dict[date, int] = {}
+    if board_filter_active:
+        snaps_map = resolve_r03_board_snapshots_batch_in_cursor(
+            cursor, sessions=day_list
+        )
+        for d in day_list:
+            sid = snaps_map.get(d, {}).get(str(board_kind))
+            if sid is not None:
+                snap_by_day[d] = sid
+        if not snap_by_day:
+            return {
+                "status": "NOT_COMPUTED",
+                "reason": "BOARD_BINDING_MISSING_IN_WINDOW",
+                "denominator_note": "选中板块在历史窗口内缺少合法 R03 绑定快照，无法构造前置信号对照。",
+                "evaluated_sessions": 0,
+                "prior_signal_assessable_total": None,
+                "prior_signal_limit_up_count": None,
+                "prior_signal_non_limit_up_count": None,
+                "prior_signal_limit_up_rate": None,
+                "non_signal_assessable_total": None,
+                "non_signal_limit_up_count": None,
+                "non_signal_limit_up_rate": None,
+            }
+        pairs = [(d, p) for d, p in pairs if d in snap_by_day]
+        day_list = [p[0] for p in pairs]
+        prev_list = [p[1] for p in pairs]
+
+    board_join_sql = (
+        """
+        JOIN stock.tdx_sector_catalog tc
+          ON tc.snapshot_id = p.snap_id
+         AND tc.board_kind = %s
+         AND tc.board_native_id = %s
+        JOIN stock.tdx_sector_members tm
+          ON tm.catalog_id = tc.id
+         AND tm.source_symbol = l.source_symbol
+        """
+        if board_filter_active
+        else ""
+    )
+    snap_array = [snap_by_day.get(d) for d in day_list]
+    sql_params: list[Any] = [day_list, prev_list, snap_array]
+    if board_filter_active:
+        sql_params.extend([board_kind, board_native_id])
+
+    cursor.execute(
+        f"""
+        WITH pairs AS (
+            SELECT * FROM unnest(%s::date[], %s::date[], %s::bigint[])
+                AS p(trade_date, prev_session, snap_id)
+        ), valid_days AS (
+            SELECT p.trade_date, p.prev_session, p.snap_id
+            FROM pairs p
+            JOIN stock.limit_research_coverage_day cov
+              ON cov.trade_date = p.trade_date
+             AND NOT cov.needs_refresh
+             AND cov.assessment_status = 'COMPLETE'
+            WHERE EXISTS (
+                SELECT 1 FROM stock.module_session_completeness mc
+                WHERE mc.module_code IN ('D0', 'D1')
+                  AND mc.scope_key = 'DEFAULT'
+                  AND mc.target_session = p.prev_session
+                  AND mc.completeness_status = 'COMPLETE'
+            )
+        ), prior_signals AS (
+            SELECT DISTINCT vd.trade_date, d0.source_symbol
+            FROM valid_days vd
+            JOIN stock.source_d0_formal_admission_day_facts d0
+              ON d0.target_session = vd.prev_session
+             AND d0.raw_state = 'TRUE'
+             AND d0.admission_status = 'READY'
+            UNION
+            SELECT DISTINCT vd.trade_date, d1.source_symbol
+            FROM valid_days vd
+            JOIN stock.source_d1_structure_day_facts d1
+              ON d1.target_session = vd.prev_session
+             AND d1.generation_state = 'GENERATED'
+             AND d1.anchor_created_session = vd.prev_session
+        ), assessable_next AS (
+            SELECT p.trade_date, l.source_symbol, l.close_limit_up,
+                   (ps.source_symbol IS NOT NULL) AS has_prior_signal
+            FROM valid_days p
+            JOIN stock.source_price_limit_day_facts l
+              ON l.target_session = p.trade_date
+             AND l.limit_status = 'ASSESSABLE'
+             AND l.close_limit_up IN ('TRUE', 'FALSE')
+            {board_join_sql}
+            LEFT JOIN prior_signals ps
+              ON ps.trade_date = p.trade_date
+             AND ps.source_symbol = l.source_symbol
+        )
+        SELECT (SELECT COUNT(*) FROM valid_days) AS evaluated_sessions,
+               COUNT(*) FILTER (WHERE has_prior_signal) AS sig_total,
+               COUNT(*) FILTER (WHERE has_prior_signal AND close_limit_up = 'TRUE') AS sig_up,
+               COUNT(*) FILTER (WHERE has_prior_signal AND close_limit_up = 'FALSE') AS sig_non_up,
+               COUNT(*) FILTER (WHERE NOT has_prior_signal) AS nonsig_total,
+               COUNT(*) FILTER (WHERE NOT has_prior_signal AND close_limit_up = 'TRUE') AS nonsig_up
+        FROM assessable_next
+        """,
+        tuple(sql_params),
+    )
+    row = cursor.fetchone()
+    eval_days = int(row[0] or 0) if row else 0
+    if eval_days == 0:
+        return {
+            "status": "NOT_COMPUTED",
+            "reason": "NO_COMPLETE_PRIOR_D0_D1_SESSIONS",
+            "denominator_note": "窗口内缺少同时具备完整涨停覆盖与前日完整 D0/D1 信号的交易日。",
+            "evaluated_sessions": 0,
+            "prior_signal_assessable_total": None,
+            "prior_signal_limit_up_count": None,
+            "prior_signal_non_limit_up_count": None,
+            "prior_signal_limit_up_rate": None,
+            "non_signal_assessable_total": None,
+            "non_signal_limit_up_count": None,
+            "non_signal_limit_up_rate": None,
+        }
+    sig_total = int(row[1] or 0)
+    sig_up = int(row[2] or 0)
+    sig_non_up = int(row[3] or 0)
+    nonsig_total = int(row[4] or 0)
+    nonsig_up = int(row[5] or 0)
+    return {
+        "status": "AVAILABLE" if eval_days == len(window_sessions) else "PARTIAL",
+        "reason": None,
+        "denominator_note": "分母1=前日D0/D1前置信号总体中当日可评估样本数（含非涨停对照）；与分母2（已涨停样本中的前置占比）严格分离；仅市场路径观察非策略收益。",
+        "evaluated_sessions": eval_days,
+        "window_sessions": len(window_sessions),
+        "prior_signal_assessable_total": sig_total,
+        "prior_signal_limit_up_count": sig_up,
+        "prior_signal_non_limit_up_count": sig_non_up,
+        "prior_signal_limit_up_rate": fraction_to_float(Fraction(sig_up, sig_total))
+        if sig_total > 0
+        else None,
+        "non_signal_assessable_total": nonsig_total,
+        "non_signal_limit_up_count": nonsig_up,
+        "non_signal_limit_up_rate": fraction_to_float(Fraction(nonsig_up, nonsig_total))
+        if nonsig_total > 0
+        else None,
     }

@@ -549,8 +549,12 @@ def collect_market_admission_candidates(
     samples_by_symbol: dict[str, dict[str, Any]] = {
         str(item["source_symbol"]): item for item in samples
     }
+    samples_by_identity: dict[tuple[str, str], dict[str, Any]] = {
+        stock_dedup_key(item.get("source_symbol"), item.get("listing_start")): item
+        for item in samples
+    }
 
-    # 财务变化与显著市场变化（批量，有界）
+    # 财务变化与显著市场变化（批量，有界；按真实 (source_symbol, listing_start) 身份合并，不让纯财务先占 seen 或跨上市段污染）
     finance_rows = _auto_financial_candidates(
         cursor, research_date=research_date, through=clock, after=None, limit=60
     )
@@ -564,60 +568,81 @@ def collect_market_admission_candidates(
         limit=60,
     )
 
-    change_symbols = {
-        str(row.get("source_symbol") or "").strip().upper()
-        for row in change_rows
-        if row.get("source_symbol")
-    }
-    independent_candidates: list[dict[str, Any]] = []
-    seen_ind: set[tuple[str, str]] = set()
-    for row in finance_rows:
-        sym = str(row.get("source_symbol") or "")
-        ls = row.get("listing_start")
-        sk = stock_dedup_key(sym, ls)
-        if sym in samples_by_symbol:
-            samples_by_symbol[sym]["has_independent_catalyst"] = True
-        if sk[0] and sk not in seen_ind:
-            seen_ind.add(sk)
-            sample = samples_by_symbol.get(sym)
-            has_market_signal = (sample is not None) or (sym.upper() in change_symbols)
-            independent_candidates.append(
-                {
-                    "source_symbol": sym,
-                    "listing_start": ls,
-                    "limit_event_id": sample["limit_event_id"] if sample else None,
-                    "streak_count": sample["streak_count"] if sample else 0,
-                    "has_independent_catalyst": True,
-                    "has_new_change": True,
-                    "is_pure_finance": not has_market_signal,
-                    "candidate_source": (
-                        "MARKET_WITH_FINANCE" if has_market_signal else "PURE_FINANCE"
-                    ),
-                }
-            )
+    change_by_identity: dict[tuple[str, str], Mapping[str, Any]] = {}
     for row in change_rows:
         sym = str(row.get("source_symbol") or "")
-        sample = samples_by_symbol.get(sym)
-        if sample is not None:
-            sample["has_new_change"] = True
+        ls_val = row.get("listing_start")
+        sk = stock_dedup_key(sym, ls_val)
+        if not sk[0]:
+            continue
+        if sk in samples_by_identity:
+            samples_by_identity[sk]["has_new_change"] = True
+        elif not sk[1] and sym in samples_by_symbol:
+            sample_m = samples_by_symbol[sym]
+            sample_m["has_new_change"] = True
+            sk = stock_dedup_key(sym, sample_m.get("listing_start"))
+        change_by_identity.setdefault(sk, row)
+
+    finance_by_identity: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for row in finance_rows:
+        sym = str(row.get("source_symbol") or "")
+        ls_val = row.get("listing_start")
+        sk = stock_dedup_key(sym, ls_val)
+        if not sk[0]:
+            continue
+        if sk in samples_by_identity:
+            samples_by_identity[sk]["has_independent_catalyst"] = True
+        finance_by_identity.setdefault(sk, row)
+
+    independent_candidates: list[dict[str, Any]] = []
+    # 先处理全部市场变化身份（含市场变化+财务重叠），再处理纯财务身份
+    seen_ind: set[tuple[str, str]] = set()
+    for sk, row in change_by_identity.items():
+        if sk in seen_ind:
+            continue
+        seen_ind.add(sk)
+        sym = str(row.get("source_symbol") or "")
+        sample = samples_by_identity.get(sk)
+        has_fin = sk in finance_by_identity
         ls_val = row.get("listing_start") or (
             sample["listing_start"] if sample else None
         )
-        sk = stock_dedup_key(sym, ls_val)
-        if sk[0] and sk not in seen_ind:
-            seen_ind.add(sk)
-            independent_candidates.append(
-                {
-                    "source_symbol": sym,
-                    "listing_start": ls_val,
-                    "limit_event_id": row.get("latest_t0_event_id"),
-                    "streak_count": sample["streak_count"] if sample else 0,
-                    "has_independent_catalyst": False,
-                    "has_new_change": True,
-                    "is_pure_finance": False,
-                    "candidate_source": "MARKET_CHANGE",
-                }
-            )
+        independent_candidates.append(
+            {
+                "source_symbol": sym,
+                "listing_start": ls_val,
+                "limit_event_id": row.get("latest_t0_event_id")
+                or (sample["limit_event_id"] if sample else None),
+                "streak_count": sample["streak_count"] if sample else 0,
+                "has_independent_catalyst": has_fin,
+                "has_new_change": True,
+                "is_pure_finance": False,
+                "candidate_source": (
+                    "MARKET_WITH_FINANCE" if has_fin else "MARKET_CHANGE"
+                ),
+            }
+        )
+    for sk, row in finance_by_identity.items():
+        if sk in seen_ind:
+            continue
+        seen_ind.add(sk)
+        sym = str(row.get("source_symbol") or "")
+        sample = samples_by_identity.get(sk)
+        has_market_signal = sample is not None
+        independent_candidates.append(
+            {
+                "source_symbol": sym,
+                "listing_start": row.get("listing_start"),
+                "limit_event_id": sample["limit_event_id"] if sample else None,
+                "streak_count": sample["streak_count"] if sample else 0,
+                "has_independent_catalyst": True,
+                "has_new_change": True,
+                "is_pure_finance": not has_market_signal,
+                "candidate_source": (
+                    "MARKET_WITH_FINANCE" if has_market_signal else "PURE_FINANCE"
+                ),
+            }
+        )
 
     # 已有主题候选（全量有界，不按页面截断）
     raw_themes = _auto_theme_candidates(
@@ -630,20 +655,34 @@ def collect_market_admission_candidates(
         pending_only=False,
     )
     theme_ids = [int(t["theme_id"]) for t in raw_themes]
-    theme_linked_symbols: dict[int, set[str]] = {}
+    theme_linked_identities: dict[int, set[tuple[str, str]]] = {}
     theme_linked_boards: dict[int, set[tuple[str, str]]] = {}
     if theme_ids:
         cursor.execute(
             """
-            SELECT te.theme_id, sr.source_symbol
+            SELECT te.theme_id, sr.source_symbol, sr.listing_start
             FROM stock.catalyst_theme_event te
-            JOIN stock.catalyst_stock_relation sr USING (catalyst_event_id)
-            WHERE te.theme_id = ANY(%s::bigint[]) AND sr.updated_at <= %s
+            JOIN stock.catalyst_event ev
+              ON ev.catalyst_event_id = te.catalyst_event_id
+             AND ev.verification_status IN ('VERIFIED', 'PARTIAL')
+             AND ev.accepted_at <= %s
+            JOIN stock.catalyst_stock_relation sr
+              ON sr.catalyst_event_id = te.catalyst_event_id
+             AND sr.relation_kind IN ('DIRECT', 'INDIRECT')
+             AND sr.updated_at <= %s
+            JOIN stock.catalyst_evidence ce
+              ON ce.catalyst_event_id = sr.catalyst_event_id
+             AND ce.evidence_id = sr.evidence_id
+             AND ce.stance = 'SUPPORT'
+             AND ce.accepted_at <= %s
+            WHERE te.theme_id = ANY(%s::bigint[])
             """,
-            (theme_ids, clock),
+            (clock, clock, clock, theme_ids),
         )
-        for tid, sym in cursor.fetchall():
-            theme_linked_symbols.setdefault(int(tid), set()).add(str(sym))
+        for tid, sym, ls in cursor.fetchall():
+            theme_linked_identities.setdefault(int(tid), set()).add(
+                stock_dedup_key(sym, ls)
+            )
         cursor.execute(
             """
             SELECT theme_id, board_kind, board_native_id
@@ -686,25 +725,27 @@ def collect_market_admission_candidates(
     for t in raw_themes:
         tid = int(t["theme_id"])
         member_samples: list[dict[str, Any]] = []
-        seen_syms: set[str] = set()
-        # 优先复用已有真实个股关系线索
-        ev_syms = theme_linked_symbols.get(tid, set())
-        for sym in sorted(ev_syms):
-            sample = samples_by_symbol.get(sym)
-            if sample is not None and sym not in seen_syms:
+        seen_identities: set[tuple[str, str]] = set()
+        # 优先复用已有真实个股关系线索（按 (source_symbol, listing_start) 隔离不同上市主体）
+        ev_identities = theme_linked_identities.get(tid, set())
+        for sk in sorted(ev_identities):
+            sample = samples_by_identity.get(sk)
+            if sample is not None and sk not in seen_identities:
                 sample["has_shared_theme_evidence"] = True
                 member_samples.append(sample)
-                seen_syms.add(sym)
+                seen_identities.add(sk)
         # 再关联该主题绑定的 TDX 板块内当日涨停成员
         for bkey in theme_linked_boards.get(tid, set()):
             covered_boards.add(bkey)
             bc = board_cluster_by_key.get(bkey)
             if bc:
                 for sample in bc["stocks"]:
-                    sym = str(sample["source_symbol"])
-                    if sym not in seen_syms:
+                    sk = stock_dedup_key(
+                        sample.get("source_symbol"), sample.get("listing_start")
+                    )
+                    if sk not in seen_identities:
                         member_samples.append(sample)
-                        seen_syms.add(sym)
+                        seen_identities.add(sk)
         has_trigger = bool(
             t.get("review_pending")
             or t.get("time_due")
@@ -723,7 +764,7 @@ def collect_market_admission_candidates(
                 "candidate_kind": "EXISTING_THEME",
                 "stocks": member_samples,
                 "limit_up_count": len(member_samples),
-                "evidence_stock_count": len(ev_syms),
+                "evidence_stock_count": len(ev_identities),
                 "has_new_counter": bool(t.get("new_counter")),
                 "has_new_fact": bool(t.get("new_fact")),
                 "time_due": bool(t.get("time_due")),
@@ -751,26 +792,41 @@ def collect_market_admission_candidates(
         bkind = raw_c.get("board_kind")
         bid = raw_c.get("board_native_id")
         if bkind in {"INDUSTRY", "CONCEPT"} and isinstance(bid, str) and bid.strip():
-            tkey = f"BOARD:{bkind}:{bid.strip()}"
+            bid_clean = bid.strip()
+            bc = board_cluster_by_key.get((bkind, bid_clean))
+            # 严禁 AI 伪造不存在的板块或把非板块成员塞进 BOARD_CLUSTER：须与程序合法板块真实成员核验
+            if bc is None:
+                continue
+            tkey = f"BOARD:{bkind}:{bid_clean}"
             ckind = "BOARD_CLUSTER"
+            bid = bid_clean
+            real_board_syms = {
+                str(s.get("source_symbol") or "") for s in (bc.get("stocks") or ())
+            }
         else:
             tkey = f"CANDIDATE:{_candidate_slug(name)}"
             ckind = "MARKET_CANDIDATE"
             bkind = None
             bid = None
+            real_board_syms = None
         cand_stocks: list[dict[str, Any]] = []
-        seen_cand_syms: set[str] = set()
+        seen_cand_identities: set[tuple[str, str]] = set()
         for raw_sym in raw_c.get("candidate_symbols") or ():
             norm_sym = normalize_baostock_symbol(raw_sym)
-            if (
-                norm_sym
-                and norm_sym in samples_by_symbol
-                and norm_sym not in seen_cand_syms
-            ):
-                seen_cand_syms.add(norm_sym)
-                cand_stocks.append(samples_by_symbol[norm_sym])
-        if not cand_stocks and bkind and bid:
-            bc = board_cluster_by_key.get((bkind, bid.strip()))
+            if not norm_sym or norm_sym not in samples_by_symbol:
+                continue
+            if real_board_syms is not None and norm_sym not in real_board_syms:
+                continue
+            sample_obj = samples_by_symbol[norm_sym]
+            sk = stock_dedup_key(
+                sample_obj.get("source_symbol"), sample_obj.get("listing_start")
+            )
+            if sk not in seen_cand_identities:
+                seen_cand_identities.add(sk)
+                cand_stocks.append(sample_obj)
+        if ckind == "BOARD_CLUSTER":
+            # 即使提交了子集，也复用程序已核验的完整合法板块成员，不因 AI 截断缩小真实组
+            bc = board_cluster_by_key.get((bkind, bid))
             if bc:
                 cand_stocks = list(bc["stocks"])
         # R2 §11.2/S09：跨行业 MARKET_CANDIDATE 至少需 2 只去重真实当日确证样本，拒绝空 T0 伪候选
@@ -1012,6 +1068,14 @@ def admit_daily_research(
         "admission_status": summary["admission_status"],
         "daily_research_budget": summary,
         "board_clusters_summary": collected["board_clusters_summary"],
+        "folded_theme_candidates": selection.get("folded_theme_candidates") or [],
+        "affiliated_groups_by_theme": {
+            t["theme_key"]: t.get("affiliated_groups") or []
+            for t in selection.get("selected_themes") or ()
+            if t.get("affiliated_groups")
+        },
+        "finance_allowance_cap": selection.get("finance_allowance_cap"),
+        "finance_allowance_used": selection.get("finance_allowance_used"),
     }
 
 

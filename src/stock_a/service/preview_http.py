@@ -4953,6 +4953,9 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "horizon",
                         "group_by",
                         "sample_group",
+                        "board_kind",
+                        "board_native_id",
+                        "theme_id",
                         "offset",
                         "limit",
                         "view",
@@ -5002,6 +5005,28 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "LIMIT_HISTORY_QUERY_INVALID",
                         "历史观察日须为官方交易会话。",
                     )
+                board_kind = values.get("board_kind")
+                board_native_id = values.get("board_native_id")
+                if board_kind is not None and board_kind not in {"INDUSTRY", "CONCEPT"}:
+                    raise PreviewHttpError(
+                        400,
+                        "LIMIT_HISTORY_QUERY_INVALID",
+                        "历史研究板块类型仅支持 INDUSTRY / CONCEPT。",
+                    )
+                if board_native_id is not None:
+                    board_native_id = board_native_id.strip() or None
+                if (board_kind is None) != (board_native_id is None):
+                    raise PreviewHttpError(
+                        400,
+                        "LIMIT_HISTORY_QUERY_INVALID",
+                        "按板块筛选历史研究时须同时指定 board_kind 与 board_native_id。",
+                    )
+                theme_id_raw = values.get("theme_id")
+                theme_id = (
+                    _positive_id(theme_id_raw, "CATALYST_THEME_ID_INVALID", "主题ID")
+                    if theme_id_raw
+                    else None
+                )
                 result = read_limit_history(
                     self.preview_server.state.config,
                     start=start,
@@ -5012,6 +5037,9 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     group_by=group_by,
                     view=view,
                     sample_group=values.get("sample_group"),
+                    board_kind=board_kind,
+                    board_native_id=board_native_id,
+                    theme_id=theme_id,
                     offset=_nonnegative_int(values.get("offset", "0"), "offset"),
                     limit=_positive_int(
                         _nonnegative_int(values.get("limit", "50"), "limit", 100),

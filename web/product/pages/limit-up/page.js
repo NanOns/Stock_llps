@@ -169,6 +169,7 @@ export function mount(root, context = {}) {
   let detailChart = null;
   let showUnresolved = false;
   let pendingCommonalityBoard = null;
+  let historyBoardFilter = null;
   const themeId = context.params?.themeId;
   const symbolFilter = context.params?.symbol;
   let activeTab = themeId
@@ -310,7 +311,7 @@ export function mount(root, context = {}) {
   group.setAttribute("aria-label", "历史样本分组");
   for (const [key, label] of [
     ["board", "按板别"],
-    ["commonality_intensity", "按 T0 板块聚集强度（需0132）"],
+    ["commonality_intensity", "按 T0 板块聚集情况（多股/单股，需0132）"],
     ["participation_kind", "按新增参与 vs 延续参与"],
     ["streak", "按梯队证据"],
     ["one_word", "按一字涨停"],
@@ -430,6 +431,9 @@ export function mount(root, context = {}) {
               horizon: horizon.value,
               group_by: group.value,
               view: researchView.value,
+              board_kind: historyBoardFilter?.board_kind || undefined,
+              board_native_id: historyBoardFilter?.board_native_id || undefined,
+              theme_id: themeId || undefined,
             }
           : {
               target_session: target,
@@ -1169,6 +1173,14 @@ export function mount(root, context = {}) {
       signal: controller?.signal,
       initialBoard,
       onOpenEvent: (eventId, ctx) => loadEvent(eventId, ctx),
+      onOpenHistoryForBoard: (boardRow) => {
+        historyBoardFilter = {
+          board_kind: boardRow.board_kind,
+          board_native_id: boardRow.board_native_id,
+          board_name: boardRow.board_name || boardRow.board_native_id,
+        };
+        tabs.setActive("history");
+      },
     });
 
     summary.append(
@@ -1337,6 +1349,51 @@ export function mount(root, context = {}) {
     const comparison = result.scope_comparison;
     const historyBody = document.createElement("div");
     historyBody.className = "panel-body limit-up-stack";
+    if (historyBoardFilter) {
+      const filterNotice = document.createElement("div");
+      filterNotice.className = "panel-tools";
+      const badge = document.createElement("span");
+      badge.className = "text-muted";
+      badge.textContent = `当前板块筛选：${historyBoardFilter.board_kind} · ${historyBoardFilter.board_name}`;
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "btn btn-sm";
+      clearBtn.textContent = "清除板块筛选";
+      clearBtn.onclick = () => {
+        historyBoardFilter = null;
+        load(0);
+      };
+      filterNotice.append(badge, clearBtn);
+      historyBody.append(filterNotice);
+    }
+    const priorComp = comparison?.prior_signal_comparison;
+    if (priorComp) {
+      historyBody.append(
+        createEvidenceBlock({
+          summary: `前置 D0/D1 信号双分母对照（${statusLabel(priorComp.status)}）`,
+          open: true,
+          rows: [
+            ["双分母说明", priorComp.denominator_note || "—"],
+            [
+              "有效评价会话",
+              `${formatInt(priorComp.evaluated_sessions)}${priorComp.window_sessions ? ` / ${formatInt(priorComp.window_sessions)}` : ""}`,
+            ],
+            [
+              "前置信号总体（可评估 / 次日涨停 / 非涨停对照 / 涨停发生率）",
+              priorComp.prior_signal_assessable_total == null
+                ? `未计算（${priorComp.reason || "缺合法输入"}）`
+                : `${formatInt(priorComp.prior_signal_assessable_total)} / ${formatInt(priorComp.prior_signal_limit_up_count)} / ${formatInt(priorComp.prior_signal_non_limit_up_count)} / ${priorComp.prior_signal_limit_up_rate == null ? "NA" : formatPercent(priorComp.prior_signal_limit_up_rate)}`,
+            ],
+            [
+              "同期无前置信号对照（可评估 / 次日涨停 / 涨停发生率）",
+              priorComp.non_signal_assessable_total == null
+                ? "未计算"
+                : `${formatInt(priorComp.non_signal_assessable_total)} / ${formatInt(priorComp.non_signal_limit_up_count)} / ${priorComp.non_signal_limit_up_rate == null ? "NA" : formatPercent(priorComp.non_signal_limit_up_rate)}`,
+            ],
+          ],
+        }),
+      );
+    }
     historyBody.append(
       createEvidenceBlock({
         summary: `T+${result.horizon} · 描述性历史收益`,

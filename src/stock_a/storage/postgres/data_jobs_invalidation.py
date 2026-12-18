@@ -1254,6 +1254,7 @@ _LIMIT_TABLE_TO_STAGE_MOD: dict[str, set[str]] = {
     "stock.limit_stock_day": {"LIMIT_RESEARCH_DAY"},
     "stock.limit_stock_board_change": {"LIMIT_RESEARCH_DAY"},
     "stock.limit_research_outcome": {"LIMIT_RESEARCH_OUTCOME"},
+    "stock.limit_board_commonality_day": {"LIMIT_COMMONALITY"},
 }
 
 _LIMIT_TABLE_TO_PROGRESS_TABLE: dict[str, str] = {
@@ -1265,6 +1266,7 @@ _LIMIT_TABLE_TO_PROGRESS_TABLE: dict[str, str] = {
     "stock.limit_stock_day": "stock.limit_tracking_day",
     "stock.limit_stock_board_change": "stock.limit_tracking_day",
     "stock.limit_research_outcome": "stock.limit_research_outcome",
+    "stock.limit_board_commonality_day": "stock.limit_board_commonality_day",
 }
 
 

@@ -68,6 +68,7 @@ _EXT01_RESET_TABLES_BY_VERSION = {
     124: {"limit_catalyst_assessment", "limit_catalyst_link"},
     125: {"fund_change_fact"},
     126: {"limit_stock_board_change"},
+    132: {"limit_board_commonality_day"},
 }
 _BASE_BUSINESS_FACT_TABLES = frozenset(
     {
