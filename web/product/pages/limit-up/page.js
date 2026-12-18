@@ -4,6 +4,10 @@ import {
   appendHypotheses,
   sourceLink,
 } from "../../components/catalyst-evidence.js";
+import {
+  renderCommonalityWorkspace,
+  renderDailyCommonalityTopBar,
+} from "./commonality.js";
 import { renderDataTable } from "../../components/data-table.js";
 import { createEvidenceBlock } from "../../components/evidence.js";
 import { createStatusView } from "../../components/status-view.js";
@@ -164,6 +168,7 @@ export function mount(root, context = {}) {
   let detailRequest = null;
   let detailChart = null;
   let showUnresolved = false;
+  let pendingCommonalityBoard = null;
   const themeId = context.params?.themeId;
   const symbolFilter = context.params?.symbol;
   let activeTab = themeId
@@ -305,6 +310,8 @@ export function mount(root, context = {}) {
   group.setAttribute("aria-label", "历史样本分组");
   for (const [key, label] of [
     ["board", "按板别"],
+    ["commonality_intensity", "按 T0 板块聚集强度（需0132）"],
+    ["participation_kind", "按新增参与 vs 延续参与"],
     ["streak", "按梯队证据"],
     ["one_word", "按一字涨停"],
     ["early", "按提前发现证据"],
@@ -379,7 +386,7 @@ export function mount(root, context = {}) {
       { id: "daily", label: "今日涨停" },
       { id: "tracking", label: "30日追踪池" },
       { id: "changes", label: "变化发现" },
-      { id: "clusters", label: "催化聚类" },
+      { id: "clusters", label: "市场共性" },
       { id: "history", label: "历史研究" },
     ],
     activeId: activeTab,
@@ -489,6 +496,17 @@ export function mount(root, context = {}) {
       if (tab === "tracking" || tab === "changes") {
         renderTracking(result, offset, tab === "changes");
         return;
+      }
+      if (tab === "daily" && offset === 0) {
+        renderDailyCommonalityTopBar(summary, {
+          targetSession: target,
+          researchDate: result.research_date || context.params?.researchDate,
+          signal,
+          onSelectBoard(boardRow) {
+            pendingCommonalityBoard = boardRow;
+            tabs.setActive("clusters");
+          },
+        });
       }
       const coverage = result.coverage;
       if (coverage) {
@@ -1139,16 +1157,34 @@ export function mount(root, context = {}) {
   }
 
   function renderClusters(result, offset) {
+    const initialBoard = pendingCommonalityBoard;
+    pendingCommonalityBoard = null;
+
+    const commonalitySection = document.createElement("div");
+    commonalitySection.className = "limit-up-stack";
+    summary.append(commonalitySection);
+    renderCommonalityWorkspace(commonalitySection, {
+      targetSession: result.target_session,
+      researchDate: result.research_date,
+      signal: controller?.signal,
+      initialBoard,
+      onOpenEvent: (eventId, ctx) => loadEvent(eventId, ctx),
+    });
+
     summary.append(
       createEvidenceBlock({
-        summary: "当日涨停催化聚类",
-        open: true,
+        summary:
+          "已查证事件证据聚类（/clusters 原有功能保留，与上方确定性市场共性分区独立）",
+        open: Boolean(themeId || (result.items && result.items.length > 0)),
         rows: [
           ["交易日", result.target_session],
           ["截至研究自然日", result.research_date],
           ["归因覆盖", statusLabel(result.status)],
           ["确认T0", formatInt(result.confirmed_t0_count)],
-          ["全量未核证T0（不等于必须研究）", formatInt(result.unverified_t0_count)],
+          [
+            "全量未核证T0（不等于必须研究）",
+            formatInt(result.unverified_t0_count),
+          ],
           ["AI 入选待查T0", formatInt(result.pending_t0_count)],
           [
             "深研范围说明",
@@ -1318,7 +1354,10 @@ export function mount(root, context = {}) {
               ? "仅显示仍可读的已保存结果，后续替换的旧值无法还原"
               : "采用当前有效的后验事实",
           ],
-          ["样本解释", "重复个股与重叠窗口可能相关"],
+          [
+            "样本解释",
+            "市场路径观察（T0涨停收盘非可执行买入价，非策略收益）；事件数与去重证券数分列，重复个股与重叠窗口可能相关",
+          ],
           [
             "完整覆盖 / 已评价 / 应覆盖会话",
             `${formatInt(comparison.complete_sessions)} / ${formatInt(comparison.evaluated_sessions)} / ${formatInt(comparison.expected_sessions)}`,

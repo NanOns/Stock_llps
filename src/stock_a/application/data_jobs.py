@@ -6114,6 +6114,7 @@ def _execute_shared_production_chain_impl(
     post_limit_tracking: set[date] = set()
     post_limit_outcomes: set[date] = set()
     post_limit_m5_due_check_days: set[date] = set()
+    limit_birth_classifications: dict[str, Any] = {}
     _LIMIT_BIRTH_TABLES = frozenset(
         {
             "stock.limit_research_event",
@@ -6852,6 +6853,7 @@ def _execute_shared_production_chain_impl(
                         invalidation_out=birth_inv_out,
                         max_unconfirmed_invalidation_days=derived_guard_days,
                         confirmed_invalidation_fingerprint=derived_confirmed_fp,
+                        classification_out=limit_birth_classifications,
                     )
                     # N04/P05/Q02：出生纠错产生的真实物理删除日期立即纳入本次合法补算，同时排除当前正在生产的自身单元。
                     _absorb_limit_invalidation(
@@ -7021,6 +7023,7 @@ def _execute_shared_production_chain_impl(
                         invalidation_out=b_inv_out,
                         max_unconfirmed_invalidation_days=derived_guard_days,
                         confirmed_invalidation_fingerprint=derived_confirmed_fp,
+                        classification_out=limit_birth_classifications,
                     )
                     _absorb_limit_invalidation(
                         b_inv_out,
@@ -7253,6 +7256,39 @@ def _execute_shared_production_chain_impl(
                     rows=rows,
                     quality=quality,
                     no_change=not did_rebuild,
+                )
+
+        # 阶段 C：行业/GN 市场共性窄表离线生产（0132 未部署时自动跳过，绝不阻断旧日更；
+        # 首启仅补最近 30 官方会话中已具备合法 R03 绑定与出生覆盖的日期，同任务内复用出生分类结果）
+        from stock_a.storage.postgres.limit_commonality import (
+            persist_limit_board_commonality_for_session,
+            read_limit_commonality_refresh_days,
+        )
+
+        commonality_days = read_limit_commonality_refresh_days(
+            config,
+            cutoff=cutoff,
+            sessions=calendar_sessions,
+            candidate_days=tuple(all_finish_days),
+        )
+        for c_day in commonality_days:
+            if c_day in limit_failed_birth_days:
+                continue
+            try:
+                persist_limit_board_commonality_for_session(
+                    config,
+                    session=c_day,
+                    cutoff=cutoff,
+                    precomputed_classification=limit_birth_classifications.get(
+                        c_day.isoformat()
+                    ),
+                )
+            except Exception as error:  # noqa: BLE001
+                incomplete_stage_errors.append(
+                    (
+                        extract_error_code(error),
+                        f"涨停专题市场共性({c_day})未闭合：{str(error)[:300]}",
+                    )
                 )
 
     finish_limit_tracking = _run_unified_limit_finish

@@ -2059,6 +2059,24 @@ def read_auto_context(
             upper_id=upper_id,
         )
         source_gaps = _source_gaps(cursor, day=server_today, before=clock)
+        from .auto_research_admission import _collect_full_limit_up_samples
+        from .limit_commonality import read_commonality_summary_for_auto
+
+        full_t0_samples = _collect_full_limit_up_samples(
+            cursor,
+            market_session=market_session,
+            cutoff=research_cutoff,
+            clock=clock,
+        )
+        commonality_ctx = read_commonality_summary_for_auto(
+            cursor,
+            market_session=market_session,
+            clock=clock,
+            samples_by_symbol={str(s["source_symbol"]): s for s in full_t0_samples},
+        )
+        commonality_payload = {
+            k: v for k, v in commonality_ctx.items() if k != "groups_all"
+        }
 
         rows: list[dict[str, Any]] = []
         admitted_stock_set = set(admission_state["stock_key_set"])
@@ -2281,6 +2299,7 @@ def read_auto_context(
         "market_overview_status": budget_summary["market_overview_status"],
         "lightweight_summary_only": not admission_state["admitted"],
         "market_source_gaps": source_gaps,
+        "commonality": commonality_payload,
         "change_session": change_session,
         "changes": changes[:limit],
         "next_change_cursor": {

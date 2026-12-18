@@ -24,6 +24,16 @@ from datetime import date
 from typing import Any
 
 
+from stock_a.research.limit_commonality import (
+    DEFAULT_OVERLAP_JACCARD_THRESHOLD,
+    deduplicate_theme_candidates_by_overlap,
+)
+
+DEFAULT_PURE_FINANCE_INDEPENDENT_MAX = (
+    2  # 暂定研究调度上限（仅用市场分配后剩余独立额度，不新增配置/预算表）
+)
+
+
 @dataclass(frozen=True)
 class AutoResearchBudget:
     """单个研究自然日（北京时间）AI 深研硬上限配置（可调整运行预算）。"""
@@ -225,7 +235,7 @@ def _sample_rank_key(sample: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 def _theme_rank_key(theme: Mapping[str, Any]) -> tuple[Any, ...]:
-    """按真实可供给字段排序：续做→新反证→真实触发(新事实/到期/条件)→板块涨停聚集→关联证据股数→稳定键。"""
+    """按真实可供给字段排序：续做→新反证→新增聚集/真实触发→分母完整→超额→板块涨停数→关联证据→稳定键。"""
     partial_first = (
         1
         if str(theme.get("review_state") or "").upper()
@@ -233,6 +243,7 @@ def _theme_rank_key(theme: Mapping[str, Any]) -> tuple[Any, ...]:
         else 0
     )
     has_counter = 1 if theme.get("has_new_counter") else 0
+    has_new_cluster = 1 if theme.get("new_cluster_signal") else 0
     has_trigger = (
         1
         if (
@@ -241,6 +252,13 @@ def _theme_rank_key(theme: Mapping[str, Any]) -> tuple[Any, ...]:
             or theme.get("condition_pending")
         )
         else 0
+    )
+    denom_ok = 1 if theme.get("denominator_complete") else 0
+    raw_excess = theme.get("excess")
+    excess_val = (
+        float(raw_excess)
+        if raw_excess is not None and not isinstance(raw_excess, bool)
+        else float("-inf")
     )
     limit_up_cnt = _int_metric(
         theme.get("limit_up_count")
@@ -254,7 +272,10 @@ def _theme_rank_key(theme: Mapping[str, Any]) -> tuple[Any, ...]:
     return (
         -partial_first,
         -has_counter,
+        -has_new_cluster,
         -has_trigger,
+        -denom_ok,
+        -excess_val,
         -limit_up_cnt,
         -evidence_cnt,
         tkey,
@@ -512,9 +533,18 @@ def select_daily_research_admission(
         else 0
     )
 
-    # 4. 去重主线/主题（<= 8 条）与每条主线代表股（<= 3 只，共享总去重股 <= 30）
+    # 4. 去重主线/主题（<= 8 条，准入前先做非传递性高重叠去冗余）与每条主线代表股（<= 3 只）
+    folded_theme_candidates: list[dict[str, Any]] = []
+    finance_allowance_used = 0
+    finance_allowance_cap = 0
     if has_started and not freeze_admitted_set:
-        ordered_themes = sorted(theme_candidates, key=_theme_rank_key)
+        ordered_themes_raw = sorted(theme_candidates, key=_theme_rank_key)
+        ordered_themes, folded_theme_candidates = (
+            deduplicate_theme_candidates_by_overlap(
+                ordered_themes_raw,
+                jaccard_threshold=DEFAULT_OVERLAP_JACCARD_THRESHOLD,
+            )
+        )
         seen_candidate_theme_keys: set[str] = set()
         for theme in ordered_themes:
             raw_tkey = str(
@@ -609,15 +639,69 @@ def select_daily_research_admission(
                 if tkey not in stock_linked_themes[sk]:
                     stock_linked_themes[sk].append(tkey)
 
-        # 5. 主线之外独立催化深研（<= 6 只，计入总去重股 <= 30，排除已入选个股）
-        ordered_ind = sorted(independent_stock_candidates, key=_sample_rank_key)
-        for item in ordered_ind:
+        # 5. 预计算已确定尚未占用的历史复核去重股保留额度 H_reserved（防止新独立股挤占历史复核）
+        ordered_hist = sorted(historical_review_candidates, key=_sample_rank_key)
+        h_rem_slots = max(0, budget.historical_review_max - len(admitted_hist_set))
+        h_reserved_keys: set[tuple[str, str]] = set()
+        for item in ordered_hist:
+            if len(h_reserved_keys) >= h_rem_slots:
+                break
+            if str(item.get("kind") or "STOCK").upper() == "THEME":
+                continue
+            sk = stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
+            hkey = f"STOCK:{sk[0]}:{sk[1]}"
+            if (
+                sk[0]
+                and sk not in admitted_stock_meta
+                and hkey not in admitted_hist_set
+            ):
+                h_reserved_keys.add(sk)
+        h_reserved = min(
+            len(h_reserved_keys),
+            max(0, budget.total_deep_research_stocks_max - len(admitted_stock_meta)),
+        )
+
+        # 6. 主线之外独立深研（<= 6 只，市场驱动优先 → 纯财务辅助最多 2 且仅用剩余额度）
+        has_themes = bool(admitted_theme_meta)
+        market_ind_candidates: list[Mapping[str, Any]] = []
+        pure_finance_candidates: list[Mapping[str, Any]] = []
+        seen_ind_merge: set[tuple[str, str]] = set()
+
+        for item in sorted(independent_stock_candidates, key=_sample_rank_key):
+            sk = stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
+            if not sk[0] or sk in admitted_stock_meta or sk in seen_ind_merge:
+                continue
+            seen_ind_merge.add(sk)
+            is_pure_fin = bool(item.get("is_pure_finance")) or (
+                str(item.get("candidate_source") or "").upper() == "PURE_FINANCE"
+            )
+            if is_pure_fin:
+                pure_finance_candidates.append(item)
+            else:
+                market_ind_candidates.append(item)
+
+        for sample in sorted(limit_up_samples, key=_sample_rank_key):
+            if not _qualifies_for_independent_admission(sample, has_themes=has_themes):
+                continue
+            sk = stock_dedup_key(
+                sample.get("source_symbol"), sample.get("listing_start")
+            )
+            if not sk[0] or sk in admitted_stock_meta or sk in seen_ind_merge:
+                continue
+            seen_ind_merge.add(sk)
+            market_ind_candidates.append(sample)
+
+        # 6a. 先分配市场驱动独立股（含市场+财务重叠股，绝不被纯财务挤占）
+        for item in sorted(market_ind_candidates, key=_sample_rank_key):
             sk = stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
             if not sk[0] or sk in admitted_stock_meta:
                 continue
             if len(admitted_ind_set) >= budget.independent_catalyst_stocks_max:
                 break
-            if len(admitted_stock_meta) >= budget.total_deep_research_stocks_max:
+            if (
+                len(admitted_stock_meta) + h_reserved
+                >= budget.total_deep_research_stocks_max
+            ):
                 break
             admitted_stock_keys.append(sk)
             admitted_stock_meta[sk] = {
@@ -631,40 +715,41 @@ def select_daily_research_admission(
             }
             admitted_ind_set.add(sk)
 
-        # 6. 若独立催化与总股数仍有剩余额度，仅从具备真实独立线索/异动/高辨识度连板的涨停样本补选
-        if (
-            len(admitted_ind_set) < budget.independent_catalyst_stocks_max
-            and len(admitted_stock_meta) < budget.total_deep_research_stocks_max
-        ):
-            has_themes = bool(admitted_theme_meta)
-            for sample in sorted(limit_up_samples, key=_sample_rank_key):
-                if len(admitted_ind_set) >= budget.independent_catalyst_stocks_max:
-                    break
-                if len(admitted_stock_meta) >= budget.total_deep_research_stocks_max:
-                    break
-                if not _qualifies_for_independent_admission(
-                    sample, has_themes=has_themes
-                ):
-                    continue
-                sk = stock_dedup_key(
-                    sample.get("source_symbol"), sample.get("listing_start")
-                )
-                if not sk[0] or sk in admitted_stock_meta:
-                    continue
-                admitted_stock_keys.append(sk)
-                admitted_stock_meta[sk] = {
-                    "source_symbol": sk[0],
-                    "listing_start": sk[1] or None,
-                    "admission_role": "INDEPENDENT",
-                    "is_historical_review": False,
-                    "primary_limit_event_id": _primary_event_id(
-                        sk, sample.get("limit_event_id")
-                    ),
-                }
-                admitted_ind_set.add(sk)
+        # 6b. 再计算纯财务辅助剩余额度（保守计入来源不明既有独立股，不因重启刷新 2 席）
+        existing_pure_fin_used = sum(
+            1
+            for sk in admitted_ind_set
+            if admitted_stock_meta.get(sk, {}).get("primary_limit_event_id") is None
+            and sk not in samples_by_stock
+        )
+        finance_allowance_cap = min(
+            max(0, DEFAULT_PURE_FINANCE_INDEPENDENT_MAX - existing_pure_fin_used),
+            max(0, budget.independent_catalyst_stocks_max - len(admitted_ind_set)),
+            max(
+                0,
+                budget.total_deep_research_stocks_max
+                - len(admitted_stock_meta)
+                - h_reserved,
+            ),
+        )
+        for item in sorted(pure_finance_candidates, key=_sample_rank_key):
+            if finance_allowance_used >= finance_allowance_cap:
+                break
+            sk = stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
+            if not sk[0] or sk in admitted_stock_meta:
+                continue
+            admitted_stock_keys.append(sk)
+            admitted_stock_meta[sk] = {
+                "source_symbol": sk[0],
+                "listing_start": sk[1] or None,
+                "admission_role": "INDEPENDENT",
+                "is_historical_review": False,
+                "primary_limit_event_id": None,
+            }
+            admitted_ind_set.add(sk)
+            finance_allowance_used += 1
 
         # 7. 历史重点复核（<= 5 个，计入对应主题/股票总额，不另开额度）
-        ordered_hist = sorted(historical_review_candidates, key=_sample_rank_key)
         for item in ordered_hist:
             kind = str(item.get("kind") or "STOCK").upper()
             if kind == "THEME":
@@ -949,6 +1034,12 @@ def select_daily_research_admission(
         ],
         "selected_independent_stocks": selected_independent_stocks,
         "selected_historical_reviews": selected_historical_reviews,
+        "folded_theme_candidates": folded_theme_candidates,
+        "finance_allowance_summary": {
+            "pure_finance_max": DEFAULT_PURE_FINANCE_INDEPENDENT_MAX,
+            "pure_finance_allowance": finance_allowance_cap,
+            "pure_finance_selected": finance_allowance_used,
+        },
         "selected_limit_event_ids": selected_limit_event_ids,
         "item_status_by_event_id": item_status_by_event_id,
         "stock_linked_themes": {

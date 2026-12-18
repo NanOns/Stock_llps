@@ -4858,6 +4858,27 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(200, {"ok": True, **result})
                 return
+            if parsed.path == "/api/product/limit-up/commonality":
+                from stock_a.service.research_routes import (
+                    handle_limit_commonality_get,
+                )
+
+                result = handle_limit_commonality_get(
+                    raw_path=self.path,
+                    config=self.preview_server.state.config,
+                    research_cutoff=self.preview_server.state.research_cutoff,
+                    helpers={
+                        "PreviewHttpError": PreviewHttpError,
+                        "_query": _query,
+                        "_iso_date": _iso_date,
+                        "_nonnegative_int": _nonnegative_int,
+                        "_positive_int": _positive_int,
+                        "_official_calendar": _official_calendar,
+                        "_require_research_cutoff": _require_research_cutoff,
+                    },
+                )
+                self._send_json(200, {"ok": True, **result})
+                return
             if parsed.path == "/api/product/limit-up/clusters":
                 from datetime import timedelta
 
@@ -4964,6 +4985,8 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "market",
                         "risk",
                         "industry",
+                        "commonality_intensity",
+                        "participation_kind",
                     }
                     or view not in {"RETROSPECTIVE", "AS_SAVED"}
                 ):

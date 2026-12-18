@@ -280,6 +280,7 @@ def _collect_full_limit_up_samples(
         f"""
         SELECT e.limit_event_id, e.source_symbol, e.listing_start, e.t0_session,
                e.board_at_t0, e.raw_limit_price, e.t0_evidence_quality,
+               e.t0_streak_exact, e.t0_streak_lower_bound,
                COALESCE(e.t0_streak_exact, e.t0_streak_lower_bound, 1) AS streak_count,
                COALESCE(s.change_kinds, ARRAY[]::text[]) AS change_kinds,
                latest_a.review_status AS latest_review_status,
@@ -343,6 +344,8 @@ def _collect_full_limit_up_samples(
                 "board_at_t0": row["board_at_t0"],
                 "raw_limit_price": row["raw_limit_price"],
                 "t0_evidence_quality": row["t0_evidence_quality"],
+                "t0_streak_exact": row.get("t0_streak_exact"),
+                "t0_streak_lower_bound": row.get("t0_streak_lower_bound"),
                 "streak_count": int(row["streak_count"] or 1),
                 "has_industry_relation": bool(row.get("has_industry_relation")),
                 "has_new_change": bool(non_trivial_changes),
@@ -561,6 +564,11 @@ def collect_market_admission_candidates(
         limit=60,
     )
 
+    change_symbols = {
+        str(row.get("source_symbol") or "").strip().upper()
+        for row in change_rows
+        if row.get("source_symbol")
+    }
     independent_candidates: list[dict[str, Any]] = []
     seen_ind: set[tuple[str, str]] = set()
     for row in finance_rows:
@@ -572,6 +580,7 @@ def collect_market_admission_candidates(
         if sk[0] and sk not in seen_ind:
             seen_ind.add(sk)
             sample = samples_by_symbol.get(sym)
+            has_market_signal = (sample is not None) or (sym.upper() in change_symbols)
             independent_candidates.append(
                 {
                     "source_symbol": sym,
@@ -580,6 +589,10 @@ def collect_market_admission_candidates(
                     "streak_count": sample["streak_count"] if sample else 0,
                     "has_independent_catalyst": True,
                     "has_new_change": True,
+                    "is_pure_finance": not has_market_signal,
+                    "candidate_source": (
+                        "MARKET_WITH_FINANCE" if has_market_signal else "PURE_FINANCE"
+                    ),
                 }
             )
     for row in change_rows:
@@ -601,6 +614,8 @@ def collect_market_admission_candidates(
                     "streak_count": sample["streak_count"] if sample else 0,
                     "has_independent_catalyst": False,
                     "has_new_change": True,
+                    "is_pure_finance": False,
+                    "candidate_source": "MARKET_CHANGE",
                 }
             )
 
@@ -640,12 +655,28 @@ def collect_market_admission_candidates(
         for tid, bkind, bid in cursor.fetchall():
             theme_linked_boards.setdefault(int(tid), set()).add((str(bkind), str(bid)))
 
-    board_clusters = _collect_board_cluster_candidates(
+    from .limit_commonality import read_commonality_summary_for_auto
+
+    commonality_summary = read_commonality_summary_for_auto(
         cursor,
         market_session=market_session,
         clock=clock,
         samples_by_symbol=samples_by_symbol,
     )
+    if commonality_summary.get("status") == "AVAILABLE":
+        board_clusters = [
+            g
+            for g in commonality_summary.get("groups_all") or ()
+            if int(g.get("limit_up_count") or 0) >= 2
+            or int(g.get("max_streak") or 0) >= 2
+        ]
+    else:
+        board_clusters = _collect_board_cluster_candidates(
+            cursor,
+            market_session=market_session,
+            clock=clock,
+            samples_by_symbol=samples_by_symbol,
+        )
     board_cluster_by_key = {
         (item["board_kind"], item["board_native_id"]): item for item in board_clusters
     }
@@ -728,14 +759,25 @@ def collect_market_admission_candidates(
             bkind = None
             bid = None
         cand_stocks: list[dict[str, Any]] = []
+        seen_cand_syms: set[str] = set()
         for raw_sym in raw_c.get("candidate_symbols") or ():
             norm_sym = normalize_baostock_symbol(raw_sym)
-            if norm_sym and norm_sym in samples_by_symbol:
+            if (
+                norm_sym
+                and norm_sym in samples_by_symbol
+                and norm_sym not in seen_cand_syms
+            ):
+                seen_cand_syms.add(norm_sym)
                 cand_stocks.append(samples_by_symbol[norm_sym])
         if not cand_stocks and bkind and bid:
             bc = board_cluster_by_key.get((bkind, bid.strip()))
             if bc:
                 cand_stocks = list(bc["stocks"])
+        # R2 §11.2/S09：跨行业 MARKET_CANDIDATE 至少需 2 只去重真实当日确证样本，拒绝空 T0 伪候选
+        if ckind == "MARKET_CANDIDATE" and len(cand_stocks) < 2:
+            continue
+        if ckind == "BOARD_CLUSTER" and not cand_stocks:
+            continue
         theme_candidates.append(
             {
                 "theme_key": tkey,
@@ -765,15 +807,31 @@ def collect_market_admission_candidates(
         "theme_candidates": theme_candidates,
         "independent_stock_candidates": independent_candidates,
         "historical_review_candidates": historical_candidates,
+        "commonality_summary": {
+            k: v for k, v in commonality_summary.items() if k != "groups_all"
+        },
         "board_clusters_summary": [
             {
                 "board_kind": bc["board_kind"],
                 "board_native_id": bc["board_native_id"],
                 "board_name": bc["name"],
                 "limit_up_count": bc["limit_up_count"],
+                "excess": bc.get("excess"),
+                "density": bc.get("density"),
+                "new_cluster_signal": bool(bc.get("new_cluster_signal")),
             }
             for bc in sorted(
-                board_clusters, key=lambda x: (-x["limit_up_count"], x["theme_key"])
+                board_clusters,
+                key=lambda x: (
+                    -(1 if x.get("new_cluster_signal") else 0),
+                    -(
+                        float(x["excess"])
+                        if x.get("excess") is not None
+                        else float("-inf")
+                    ),
+                    -int(x.get("limit_up_count") or 0),
+                    x["theme_key"],
+                ),
             )[:12]
         ],
     }

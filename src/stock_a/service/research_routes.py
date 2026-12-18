@@ -422,3 +422,153 @@ def handle_limit_daily_get(
         offset=_nonnegative_int(values.get("offset", "0"), "offset"),
         limit=_positive_int(limit, "limit", 100),
     )
+
+
+def handle_limit_commonality_get(
+    *,
+    raw_path: str,
+    config: Any,
+    research_cutoff: Any,
+    helpers: dict[str, Any],
+) -> dict[str, Any]:
+    """处理 /api/product/limit-up/commonality 只读 GET 请求（groups / series / members）。"""
+    from stock_a.research.limit_commonality import COMMONALITY_BOARD_KINDS
+    from stock_a.storage.postgres.limit_commonality import (
+        read_limit_commonality_groups,
+        read_limit_commonality_members,
+        read_limit_commonality_series,
+    )
+
+    err = helpers["PreviewHttpError"]
+    _query = helpers["_query"]
+    _iso_date = helpers["_iso_date"]
+    _nonnegative_int = helpers["_nonnegative_int"]
+    _positive_int = helpers["_positive_int"]
+    _official_calendar = helpers["_official_calendar"]
+    _require_research_cutoff = helpers["_require_research_cutoff"]
+
+    values = _query(
+        raw_path,
+        {
+            "target_session",
+            "research_date",
+            "view",
+            "board_kind",
+            "board_native_id",
+            "sort",
+            "only_active",
+            "member_scope",
+            "window",
+            "offset",
+            "limit",
+        },
+    )
+    target = _iso_date(values.get("target_session"))
+    _require_research_cutoff(target, research_cutoff)
+    sessions = _official_calendar(target)["sessions"]
+    if target not in sessions:
+        raise err(
+            400,
+            "LIMIT_COMMONALITY_SESSION_INVALID",
+            "共性查询目标日须为官方交易会话。",
+        )
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    research_date_raw = values.get("research_date")
+    research_date = (
+        _iso_date(research_date_raw, "research_date")
+        if research_date_raw is not None
+        else today
+    )
+    if research_date > today:
+        raise err(
+            400,
+            "CATALYST_RESEARCH_DATE_INVALID",
+            "研究自然日不得晚于今天。",
+        )
+
+    view = str(values.get("view", "groups")).strip().lower()
+    if view not in {"groups", "series", "members"}:
+        raise err(
+            400,
+            "LIMIT_COMMONALITY_VIEW_INVALID",
+            "共性查询视图仅支持 groups / series / members。",
+        )
+
+    board_kind = values.get("board_kind")
+    if board_kind is not None and board_kind not in COMMONALITY_BOARD_KINDS:
+        raise err(
+            400,
+            "LIMIT_COMMONALITY_BOARD_KIND_INVALID",
+            "板块类型仅支持 INDUSTRY / CONCEPT。",
+        )
+    board_native_id = values.get("board_native_id")
+    if board_native_id is not None:
+        board_native_id = board_native_id.strip()
+        if not board_native_id:
+            board_native_id = None
+
+    offset = _nonnegative_int(values.get("offset", "0"), "offset")
+    limit = _positive_int(
+        _nonnegative_int(values.get("limit", "50"), "limit", 100), "limit", 100
+    )
+
+    if view == "groups":
+        sort = str(values.get("sort", "EXCESS")).upper()
+        if sort not in {"EXCESS", "CONFIRMED", "DENSITY", "LIFT"}:
+            raise err(
+                400,
+                "LIMIT_COMMONALITY_SORT_INVALID",
+                "共性排序仅支持 EXCESS / CONFIRMED / DENSITY / LIFT。",
+            )
+        return read_limit_commonality_groups(
+            config,
+            session=target,
+            sessions=sessions,
+            cutoff=research_cutoff,
+            board_kind=board_kind,
+            sort=sort,
+            only_active=(values.get("only_active") == "1"),
+            offset=offset,
+            limit=limit,
+            research_date=research_date,
+        )
+
+    if not board_kind or not board_native_id:
+        raise err(
+            400,
+            "LIMIT_COMMONALITY_BOARD_REQUIRED",
+            "series 与 members 视图须指定 board_kind 和 board_native_id。",
+        )
+
+    if view == "series":
+        window = _positive_int(
+            _nonnegative_int(values.get("window", "30"), "window", 30), "window", 30
+        )
+        return read_limit_commonality_series(
+            config,
+            session=target,
+            sessions=sessions,
+            cutoff=research_cutoff,
+            board_kind=board_kind,
+            board_native_id=board_native_id,
+            window_sessions=window,
+        )
+
+    member_scope = str(values.get("member_scope", "LIMIT_UP")).upper()
+    if member_scope not in {"LIMIT_UP", "NON_LIMIT_UP"}:
+        raise err(
+            400,
+            "LIMIT_COMMONALITY_MEMBER_SCOPE_INVALID",
+            "member_scope 仅支持 LIMIT_UP / NON_LIMIT_UP。",
+        )
+    return read_limit_commonality_members(
+        config,
+        session=target,
+        cutoff=research_cutoff,
+        board_kind=board_kind,
+        board_native_id=board_native_id,
+        member_scope=member_scope,
+        offset=offset,
+        limit=limit,
+        research_date=research_date,
+    )

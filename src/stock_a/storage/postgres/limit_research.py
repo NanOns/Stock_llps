@@ -264,6 +264,9 @@ def _mark_limit_coverage_needs_refresh_in_cursor(
             invalidated_days=marked,
         )
         if physical_delete:
+            from .limit_commonality import invalidate_limit_commonality_days_in_cursor
+
+            invalidate_limit_commonality_days_in_cursor(cursor, sessions=marked)
             cursor.execute(
                 """
                 DELETE FROM stock.limit_research_coverage_board_day
@@ -3554,19 +3557,11 @@ _BIRTH_ACTIVITY_JOIN = """
 """
 
 
-@dataclass(frozen=True)
-class LimitBirth:
-    board: str
-    raw_source_capture_id: int
-    raw_limit_price: Decimal
-    raw_close: Decimal
-    evidence_quality: str
-    identity_quality: str
-    identity_reason: str | None
-    listing_start: date | None
-    streak_lower_bound: int | None
-    streak_exact: int | None
-    one_word: str
+from .limit_eligibility import (
+    LimitBirth,
+    LimitDayClassificationBundle,
+    load_limit_day_classification_in_cursor,
+)
 
 
 def persist_limit_birth_from_source(
@@ -3582,187 +3577,28 @@ def persist_limit_birth_from_source(
     invalidation_out: dict[str, Any] | None = None,
     max_unconfirmed_invalidation_days: int | None = None,
     confirmed_invalidation_fingerprint: str | None = None,
+    classification_out: dict[str, LimitDayClassificationBundle] | None = None,
 ) -> LimitDayCoverage:
-    """用已选名录与同日现役限价事实生产出生样本。"""
+    """用已选名录与同日现役限价事实生产出生样本；可选通过 classification_out 同任务内存共享分类。"""
     if session > cutoff:
         raise ValueError("涨停专题目标日超过研究截止")
     with _transaction(config, write=True, statement_timeout_ms=60000) as (_, cursor, _):
-        cursor.execute(
-            """
-            SELECT d.source_symbol, d.board
-            FROM stock.source_baostock_session_directory d
-            JOIN stock.source_captures c ON c.capture_id = d.source_capture_id
-            WHERE d.session_date = %s AND d.source_capture_id = %s
-              AND c.provider = 'BAOSTOCK' AND c.range_end_session <= %s
-            ORDER BY d.source_symbol
-            """,
-            (session, directory_capture_id, cutoff),
+        bundle = load_limit_day_classification_in_cursor(
+            cursor,
+            session=session,
+            cutoff=cutoff,
+            directory_capture_id=directory_capture_id,
+            stock_basic_capture_id=stock_basic_capture_id,
+            directory_reconciled=directory_reconciled,
         )
-        directory_rows = cursor.fetchall()
-        directory = dict(directory_rows)
-        roster = set(directory) if directory or directory_reconciled else None
-        directory_reconciled = (
-            directory_reconciled
-            and roster is not None
-            and len(directory_rows) == len(directory)
-        )
-        expected_symbols: set[str] = set()
-        if directory_reconciled:
-            cursor.execute(
-                """
-                SELECT b.source_symbol FROM stock.source_baostock_stock_basic b
-                JOIN stock.source_captures c ON c.capture_id = b.source_capture_id
-                WHERE b.source_capture_id = %s
-                  AND c.provider = 'BAOSTOCK' AND c.range_end_session <= %s
-                  AND b.field_quality = 'OBSERVED' AND b.security_type = 'STOCK'
-                  AND b.market IN ('SH', 'SZ') AND b.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
-                  AND b.ipo_date <= %s AND (b.out_date IS NULL OR b.out_date > %s)
-                """,
-                (stock_basic_capture_id, cutoff, session, session),
-            )
-            expected_symbols = {row[0] for row in cursor.fetchall()}
-            directory_reconciled = stock_basic_capture_id is not None
-
-        cursor.execute(
-            """
-            WITH requested_symbols AS (
-                SELECT unnest(%s::text[]) AS source_symbol
-                UNION
-                SELECT source_symbol FROM stock.source_price_limit_day_facts
-                WHERE target_session = %s AND close_limit_up = 'TRUE'
-                UNION
-                SELECT source_symbol FROM stock.limit_research_event
-                WHERE t0_session = %s
-            ), basics AS (
-                SELECT b.source_symbol, b.market, b.board, b.security_type, b.ipo_date,
-                       b.out_date, b.field_quality
-                FROM stock.source_baostock_stock_basic b
-                JOIN stock.source_captures c ON c.capture_id = b.source_capture_id
-                WHERE c.capture_id = %s AND c.provider = 'BAOSTOCK'
-                  AND c.range_end_session <= %s
-            ), prices AS (
-                SELECT r.* FROM stock.source_raw_daily r
-                JOIN stock.source_captures c ON c.capture_id = r.raw_source_capture_id
-                WHERE r.session_date = %s AND c.provider = 'BAOSTOCK'
-                  AND c.range_end_session <= %s
-            )
-            SELECT wanted.source_symbol, b.market, b.board, b.security_type, b.ipo_date,
-                   b.out_date, b.field_quality, r.board, r.raw_is_st_value,
-                   r.raw_is_st_quality, r.raw_close, r.raw_close_quality,
-                   r.raw_source_capture_id, l.limit_status, l.close_limit_up,
-                   l.touched_limit_up, l.one_word_limit_up, l.upper_limit, l.quality,
-                   s.lower_bound_streak, s.exact_streak
-            FROM requested_symbols wanted
-            LEFT JOIN basics b USING (source_symbol)
-            LEFT JOIN prices r USING (source_symbol)
-            LEFT JOIN stock.source_price_limit_day_facts l
-              ON l.target_session = r.session_date AND l.source_symbol = r.source_symbol
-             AND l.source_capture_id = r.raw_source_capture_id
-            LEFT JOIN stock.source_limit_up_streak_day_facts s
-              ON s.target_session = l.target_session AND s.source_symbol = l.source_symbol
-             AND s.source_capture_id = l.source_capture_id
-            ORDER BY wanted.source_symbol
-            """,
-            (
-                sorted(directory),
-                session,
-                session,
-                stock_basic_capture_id,
-                cutoff,
-                session,
-                cutoff,
-            ),
-        )
-        evidence_by_symbol = {}
-        birth_candidates = {}
-        disproven = set()
-        for row in cursor.fetchall():
-            (
-                symbol,
-                market,
-                basic_board,
-                security_type,
-                ipo_date,
-                out_date,
-                basic_quality,
-                raw_board,
-                st,
-                st_quality,
-                close,
-                close_quality,
-                raw_capture_id,
-                status,
-                close_up,
-                touched_up,
-                one_word,
-                upper,
-                quality,
-                lower,
-                exact,
-            ) = row
-            board = directory.get(symbol) or basic_board
-            board_conflict = any(
-                value is not None and value != board
-                for value in (basic_board, raw_board)
-            )
-            identity_status, _, _ = classify_code_level_stock_identity(
-                symbol=symbol,
-                market=market,
-                board=board,
-                basic=(security_type, ipo_date, out_date, basic_quality),
-                target_session=session,
-            )
-            listing_proven = not board_conflict and identity_status == "ELIGIBLE"
-            is_st = (
-                (st == "1") if st_quality == "OBSERVED" and st in {"0", "1"} else None
-            )
-            if close_up == "TRUE" and (
-                close_quality != "OBSERVED" or close is None or close <= 0 or not upper
-            ):
-                close_up = "UNKNOWN"
-            evidence_by_symbol[symbol] = LimitDayEvidence(
-                None if board_conflict else board,
-                security_type if basic_quality == "OBSERVED" else None,
-                listing_proven,
-                is_st,
-                status,
-                close_up,
-                touched_up,
-            )
-            if listing_proven and status == "ASSESSABLE" and close_up == "TRUE":
-                birth_candidates[symbol] = LimitBirth(
-                    board,
-                    raw_capture_id,
-                    upper,
-                    close,
-                    quality,
-                    "UNKNOWN",
-                    "当日资格已证，跨期身份需独立核对",
-                    ipo_date,
-                    lower,
-                    exact,
-                    one_word if one_word in {"TRUE", "FALSE"} else "UNKNOWN",
-                )
-            if (
-                not board_conflict
-                and listing_proven
-                and security_type == "STOCK"
-                and (
-                    is_st is True
-                    or status in {"NA_SUSPENDED", "NA_NO_PRICE_LIMIT"}
-                    or (status == "ASSESSABLE" and close_up == "FALSE")
-                )
-            ):
-                disproven.add(symbol)
-        directory_reconciled = directory_reconciled and expected_symbols == {
-            symbol for symbol in directory if evidence_by_symbol[symbol].listing_proven
+        if classification_out is not None:
+            classification_out[session.isoformat()] = bundle
+        roster = bundle.roster
+        coverage = bundle.coverage
+        births = {
+            symbol: bundle.birth_candidates[symbol] for symbol in coverage.confirmed
         }
-        coverage = classify_limit_day(
-            roster=roster,
-            roster_reconciled=directory_reconciled,
-            evidence_by_symbol=evidence_by_symbol,
-        )
-        births = {symbol: birth_candidates[symbol] for symbol in coverage.confirmed}
+        disproven = bundle.disproven
         cursor.execute("SELECT CURRENT_TIMESTAMP")
         (computed_at,) = cursor.fetchone()
         birth_inval_report = replace_limit_birth_day(
@@ -4692,6 +4528,12 @@ def read_limit_history(
     }
     from .catalysts import _T0_DISPOSITION_VALID, _T0_EFFECTIVE_GRADE
     from .formal_cohort import FORMAL_STOCK_RULES
+    from .limit_commonality import commonality_schema_ready_in_cursor
+
+    commonality_ready = False
+    if group_by == "commonality_intensity":
+        with _transaction(config, write=False) as (_, check_cur, _):
+            commonality_ready = commonality_schema_ready_in_cursor(check_cur)
 
     group_column = {
         "board": "e.board_at_t0",
@@ -4713,6 +4555,20 @@ def read_limit_history(
                                   WHEN e.birth_board_resonance THEN 'BOARD_RESONANCE'
                                   WHEN e.birth_board_resonance IS FALSE THEN 'NO_BOARD_RESONANCE'
                                   ELSE 'UNKNOWN' END""",
+        "commonality_intensity": (
+            """CASE WHEN bounds.saved_before IS NOT NULL THEN 'UNKNOWN'
+                    WHEN comm_max.max_confirmed >= 5 THEN 'HIGH_CLUSTER_GE5'
+                    WHEN comm_max.max_confirmed >= 2 THEN 'MID_CLUSTER_2_4'
+                    WHEN comm_max.max_confirmed >= 1 THEN 'SINGLE_OR_UNCLUSTERED'
+                    ELSE 'UNKNOWN' END"""
+            if commonality_ready
+            else "'UNKNOWN'::text"
+        ),
+        "participation_kind": """
+            CASE WHEN prev_part.prev_session IS NULL OR NOT prev_part.prev_cov_ready THEN 'UNKNOWN'
+                 WHEN prev_part.prev_confirmed THEN 'CONTINUED_PARTICIPATION'
+                 ELSE 'NEW_PARTICIPATION' END
+        """,
     }[group_by]
     group_join = {
         "structure": """
@@ -4818,6 +4674,49 @@ def read_limit_history(
                   )
                 ORDER BY f.report_end DESC LIMIT 1
             ) financial ON TRUE
+        """,
+        "commonality_intensity": (
+            """
+            LEFT JOIN LATERAL (
+                SELECT MAX(grp.board_confirmed) AS max_confirmed
+                FROM (
+                    SELECT lbc.board_kind, lbc.board_native_id,
+                           SUM(COALESCE(lbc.confirmed_total_count, 0)) AS board_confirmed
+                    FROM stock.limit_board_commonality_day lbc
+                    JOIN stock.tdx_sector_catalog tc
+                      ON tc.snapshot_id = lbc.snapshot_id
+                     AND tc.board_kind = lbc.board_kind
+                     AND tc.board_native_id = lbc.board_native_id
+                    JOIN stock.tdx_sector_members tm
+                      ON tm.catalog_id = tc.id
+                     AND tm.source_symbol = e.source_symbol
+                    WHERE lbc.trade_date = e.t0_session
+                      AND bounds.saved_before IS NULL
+                    GROUP BY lbc.board_kind, lbc.board_native_id
+                ) grp
+            ) comm_max ON TRUE
+            """
+            if commonality_ready
+            else ""
+        ),
+        "participation_kind": """
+            LEFT JOIN LATERAL (
+                SELECT ps.prev_session,
+                       EXISTS (
+                           SELECT 1 FROM stock.limit_research_coverage_day pc
+                           WHERE pc.trade_date = ps.prev_session AND NOT pc.needs_refresh
+                       ) AS prev_cov_ready,
+                       EXISTS (
+                           SELECT 1 FROM stock.limit_research_event pe
+                           WHERE pe.t0_session = ps.prev_session
+                             AND pe.source_symbol = e.source_symbol
+                             AND (e.listing_start IS NULL OR pe.listing_start = e.listing_start)
+                             AND pe.currently_confirmed
+                       ) AS prev_confirmed
+                FROM (
+                    SELECT bounds.sessions[array_position(bounds.sessions, e.t0_session) - 1] AS prev_session
+                ) ps
+            ) prev_part ON TRUE
         """,
     }.get(group_by, "")
     metric_qualities = {
