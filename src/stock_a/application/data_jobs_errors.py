@@ -277,6 +277,10 @@ def build_job_error_summary(
     job_status = str(task.get("status") or "").upper()
     err_code = str(task.get("last_error_code") or "").strip()
     err_msg = sanitize_error_text(task.get("last_error_message") or "", max_len=1000)
+    _transient_recompute_codes = (
+        "UPSTREAM_RECOMPUTED",
+        "UPSTREAM_SOURCE_CHANGED",
+    )
     failed_stages: list[dict[str, Any]] = []
     completed_stages = 0
     for st in stage_summary:
@@ -284,7 +288,16 @@ def build_job_error_summary(
         inc_cnt = int(st.get("incomplete") or 0)
         tot = int(st.get("total") or 0)
         done = int(st.get("succeeded") or 0) + int(st.get("not_due") or 0)
-        if f_cnt > 0 or inc_cnt > 0:
+        first_err_text = sanitize_error_text(st.get("first_error") or "", max_len=300)
+        is_running_recompute_marker = (
+            job_status == "RUNNING"
+            and f_cnt == 0
+            and inc_cnt > 0
+            and any(
+                f"[{code}]" in first_err_text for code in _transient_recompute_codes
+            )
+        )
+        if (f_cnt > 0 or inc_cnt > 0) and not is_running_recompute_marker:
             failed_stages.append(
                 {
                     "stage_code": st.get("stage_code"),
@@ -293,10 +306,7 @@ def build_job_error_summary(
                     "incomplete_count": inc_cnt,
                     "first_session": st.get("first_session"),
                     "last_session": st.get("last_session"),
-                    "first_error": sanitize_error_text(
-                        st.get("first_error") or "", max_len=300
-                    )
-                    or None,
+                    "first_error": first_err_text or None,
                 }
             )
         elif tot > 0 and done >= tot:
@@ -362,10 +372,14 @@ def build_job_error_summary(
         action_hint = (
             "当前受权限或前置依赖阻断：请按说明开启对应授权或补齐前置条件后再运行。"
         )
-    elif job_status == "INCOMPLETE" and not err_code:
+    elif (
+        (job_status == "INCOMPLETE" and not err_code)
+        or code_u in _transient_recompute_codes
+        or any(f"[{code}]" in effective_msg for code in _transient_recompute_codes)
+    ):
         category = "PARTIAL_INCOMPLETE"
         retryable = True
-        action_hint = "部分阶段因依赖或来源缺证未闭合，独立已完成阶段已保留；补齐缺失输入后再次点击日更即可仅补剩余缺口。"
+        action_hint = "上游已修订或部分阶段依赖未闭合，独立已完成阶段已保留；补齐前置或直接再次点击日更即可仅补剩余缺口。"
     else:
         category = "CONTRACT_OR_CONFIG"
         retryable = False

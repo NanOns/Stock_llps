@@ -2190,6 +2190,11 @@ def read_business_table_count(
                 d1_history_session_count,
             ),
         ),
+        "stock.source_d1_anchor_day_observations": (
+            """SELECT count(*) FROM stock.source_d1_anchor_day_observations
+               WHERE target_session=%s""",
+            lambda: (target_session,),
+        ),
         "stock.source_research_enrollments": (
             """SELECT count(*) FROM stock.source_research_enrollments e
                JOIN stock.source_d0_launch_day_facts d ON d.id=e.d0_fact_id

@@ -3072,6 +3072,16 @@ def run_source_research_day(
                 ),
             )
             report.setdefault("d1", {})["active_anchor_persistence"] = d1_anchor_persist
+            obs_cnt = int(d1_anchor_persist.get("observations_upserted") or 0)
+            write_result.setdefault("rows_expected", {})[
+                "source_d1_anchor_day_observations"
+            ] = obs_cnt
+            write_result.setdefault("rows_inserted", {})[
+                "source_d1_anchor_day_observations"
+            ] = obs_cnt
+            write_result.setdefault("producer_versions", {})[
+                "source_d1_anchor_day_observations"
+            ] = facts.d1_producer_version
         if callable(on_d0_d1_persisted):
             on_d0_d1_persisted(write_result, report)
         if include_static:

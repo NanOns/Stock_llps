@@ -8827,6 +8827,7 @@ def _execute_shared_production_chain_impl(
                     not in {
                         "stock.source_d1_structure_day_facts",
                         "stock.source_d1_material_anchor_day_facts",
+                        "stock.source_d1_anchor_day_observations",
                     }
                     or include_d1
                 )
