@@ -251,6 +251,10 @@ export function renderCommonalityWorkspace(
     signal,
     onOpenEvent,
     onOpenHistoryForBoard,
+    onOpenTrackingForBoard,
+    onOpenChangesForBoard,
+    onOpenTrackingForTheme,
+    onOpenHistoryForTheme,
     initialBoard = null,
   },
 ) {
@@ -609,6 +613,28 @@ export function renderCommonalityWorkspace(
         };
         bar.append(pSel);
       }
+
+      const openThemeTrackingBtn = document.createElement("button");
+      openThemeTrackingBtn.type = "button";
+      openThemeTrackingBtn.className = "btn btn-sm";
+      openThemeTrackingBtn.textContent = "进入30日追踪";
+      openThemeTrackingBtn.onclick = () =>
+        onOpenTrackingForTheme?.({
+          theme_id: theme.theme_id,
+          name: tmeta.name || theme.name || `#${theme.theme_id}`,
+        });
+
+      const openThemeHistoryBtn = document.createElement("button");
+      openThemeHistoryBtn.type = "button";
+      openThemeHistoryBtn.className = "btn btn-sm";
+      openThemeHistoryBtn.textContent = "查看该主题历史研究";
+      openThemeHistoryBtn.onclick = () =>
+        onOpenHistoryForTheme?.({
+          theme_id: theme.theme_id,
+          name: tmeta.name || theme.name || `#${theme.theme_id}`,
+        });
+
+      bar.append(openThemeTrackingBtn, openThemeHistoryBtn);
 
       const closeBtn = document.createElement("button");
       closeBtn.type = "button";
@@ -1050,6 +1076,18 @@ export function renderCommonalityWorkspace(
         loadBoardDrilldown();
       };
 
+      const openTrackingBtn = document.createElement("button");
+      openTrackingBtn.type = "button";
+      openTrackingBtn.className = "btn btn-sm";
+      openTrackingBtn.textContent = "进入30日追踪";
+      openTrackingBtn.onclick = () => onOpenTrackingForBoard?.(board);
+
+      const openChangesBtn = document.createElement("button");
+      openChangesBtn.type = "button";
+      openChangesBtn.className = "btn btn-sm";
+      openChangesBtn.textContent = "进入变化发现";
+      openChangesBtn.onclick = () => onOpenChangesForBoard?.(board);
+
       const openHistoryBtn = document.createElement("button");
       openHistoryBtn.type = "button";
       openHistoryBtn.className = "btn btn-sm";
@@ -1078,6 +1116,8 @@ export function renderCommonalityWorkspace(
         limitUpTabBtn,
         peerTabBtn,
         ...(state.memberScope === "NON_LIMIT_UP" ? [peerCategorySelect] : []),
+        openTrackingBtn,
+        openChangesBtn,
         openHistoryBtn,
         openSectorBtn,
       );

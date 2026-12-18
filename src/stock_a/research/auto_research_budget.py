@@ -861,11 +861,13 @@ def select_daily_research_admission(
                 hkey = f"STOCK:{sk[0]}:{sk[1]}"
                 if not sk[0]:
                     continue
+                hist_ev_id = item.get("limit_event_id")
                 already_hist = hkey in admitted_hist_set
-                if (
-                    not already_hist
-                    and len(admitted_hist_set) >= budget.historical_review_max
-                ):
+                if already_hist:
+                    # 现役表每股仅保留一个已承诺 primary_limit_event_id：同股已有历史复核承诺时，
+                    # 其余未选历史 T0 留在后续自然日推进，不覆盖已承诺 primary 也不假称同时准入。
+                    continue
+                if len(admitted_hist_set) >= budget.historical_review_max:
                     break
                 if sk not in admitted_stock_meta:
                     if (
@@ -879,13 +881,26 @@ def select_daily_research_admission(
                         "listing_start": sk[1] or None,
                         "admission_role": "HISTORICAL_STOCK",
                         "is_historical_review": True,
-                        "primary_limit_event_id": _primary_event_id(
-                            sk, item.get("limit_event_id")
-                        ),
+                        "primary_limit_event_id": _primary_event_id(sk, hist_ev_id),
                     }
+                    admitted_hist_set.add(hkey)
                 else:
-                    admitted_stock_meta[sk]["is_historical_review"] = True
-                admitted_hist_set.add(hkey)
+                    existing_meta = admitted_stock_meta[sk]
+                    existing_primary = existing_meta.get("primary_limit_event_id")
+                    already_hist_locked = bool(
+                        existing_meta.get("is_historical_review")
+                        and existing_primary is not None
+                    )
+                    # 当日新锚 T0 已天然处于当前锚白名单中；若同股又被选入历史 T0 复核，
+                    # 将 primary_limit_event_id 绑定为该历史 T0，使当日新 T0 与已承诺历史 T0 均可独立派发与提交。
+                    if hist_ev_id is not None:
+                        existing_meta["is_historical_review"] = True
+                        if not already_hist_locked:
+                            existing_meta["primary_limit_event_id"] = int(hist_ev_id)
+                        admitted_hist_set.add(hkey)
+                    elif existing_primary is None:
+                        existing_meta["is_historical_review"] = True
+                        admitted_hist_set.add(hkey)
 
     # 8. 构建选中主线、独立股与历史复核结构
     selected_themes: list[dict[str, Any]] = []

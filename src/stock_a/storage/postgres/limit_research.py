@@ -4272,27 +4272,81 @@ def read_limit_event(
             if t0_index + horizon < len(sessions)
         }
         cursor.execute(
-            f"""
+            """
             SELECT o.* FROM stock.limit_research_outcome o
             JOIN unnest(%s::smallint[], %s::date[]) AS k(horizon, due)
               ON o.horizon = k.horizon AND o.due_session = k.due
             WHERE o.limit_event_id = %s AND k.due <= %s
-              AND o.invalidated_at IS NULL
-              AND NOT ({_OUTCOME_PENDING})
             ORDER BY o.horizon
             """,
             (list(expected_due), list(expected_due.values()), event_id, as_of),
         )
         outcomes = {}
         unavailable_horizons: set[int] = set()
+        invalidated_horizons: set[int] = set()
         for row in rows():
-            last_changed = max(
-                row["computed_at"], row["invalidated_at"] or row["computed_at"]
-            )
-            if saved_before is not None and last_changed >= saved_before:
+            if row["invalidated_at"] is not None:
+                if saved_before is not None:
+                    unavailable_horizons.add(row["horizon"])
+                else:
+                    invalidated_horizons.add(row["horizon"])
+                continue
+            if saved_before is not None and row["computed_at"] >= saved_before:
                 unavailable_horizons.add(row["horizon"])
-            else:
-                outcomes[row["horizon"]] = row
+                continue
+            ep_q = row.get("endpoint_quality")
+            mkt_q = (
+                "NOT_COMPUTED"
+                if "NOT_COMPUTED" in (ep_q, row.get("market_quality"))
+                else row.get("market_quality")
+            )
+            sec_q = (
+                "NOT_COMPUTED"
+                if "NOT_COMPUTED" in (ep_q, row.get("sector_quality"))
+                else row.get("sector_quality")
+            )
+            metric_qual_map = {
+                "end_return": ep_q,
+                "mfe": row.get("mfe_quality"),
+                "mae": row.get("mae_quality"),
+                "mdd": row.get("mdd_quality"),
+                "peak_age": row.get("peak_age_quality"),
+                "relimit_count": row.get("relimit_quality"),
+                "market_excess": mkt_q,
+                "sector_excess": sec_q,
+            }
+            pending_metrics = [
+                metric
+                for metric, qual in metric_qual_map.items()
+                if qual == "NOT_COMPUTED"
+            ]
+            if ep_q == "NOT_COMPUTED":
+                row["end_return"] = None
+            if mkt_q == "NOT_COMPUTED":
+                row["market_excess"] = None
+            if sec_q == "NOT_COMPUTED":
+                row["sector_excess"] = None
+            for metric_field, qual_key in (
+                ("mfe", "mfe_quality"),
+                ("mae", "mae_quality"),
+                ("mdd", "mdd_quality"),
+                ("peak_age", "peak_age_quality"),
+                ("relimit_count", "relimit_quality"),
+            ):
+                if row.get(qual_key) == "NOT_COMPUTED":
+                    row[metric_field] = None
+            row["pending_metrics"] = pending_metrics
+            row["metric_statuses"] = {
+                metric: (
+                    "PENDING_REFRESH" if qual == "NOT_COMPUTED" else (qual or "UNKNOWN")
+                )
+                for metric, qual in metric_qual_map.items()
+            }
+            row["status"] = (
+                "PARTIAL_PENDING_REFRESH" if pending_metrics else "EVALUATED"
+            )
+            row["path_note"] = "涨停收盘市场路径，不是可成交策略收益"
+            outcomes[row["horizon"]] = row
         cursor.execute(
             f"""
             SELECT a.*, ({_T0_NEW_DISPUTE}) AS reopened_by_dispute,
@@ -4460,7 +4514,12 @@ def read_limit_event(
                 if index > as_of_index
                 else "HISTORY_UNAVAILABLE"
                 if term in unavailable_horizons
+                else "INVALIDATED_PENDING_REFRESH"
+                if term in invalidated_horizons
                 else "NOT_COMPUTED",
+                "pending_metrics": [],
+                "metric_statuses": {},
+                "path_note": "涨停收盘市场路径，不是可成交策略收益",
             }
     if pre_t0_inputs is not None:
         loo = read_r03_loo_support_fact(
@@ -4519,6 +4578,7 @@ def read_limit_history(
     horizon: int,
     group_by: str,
     view: str = "RETROSPECTIVE",
+    research_date: date | None = None,
     sample_group: str | None = None,
     board_kind: str | None = None,
     board_native_id: str | None = None,
@@ -4526,751 +4586,26 @@ def read_limit_history(
     offset: int = 0,
     limit: int = 50,
 ) -> dict[str, Any]:
-    """仅聚合现存期限行，同时独立统计已到期却缺行的样本（支持同组/同主题筛选及前置双分母对照）。"""
-    window = tuple(day for day in sessions if start <= day <= end)
-    due_by_birth = {
-        birth: due
-        for index, birth in enumerate(sessions)
-        if start <= birth <= end
-        and index + horizon < len(sessions)
-        and (due := sessions[index + horizon]) <= as_of
-    }
-    from .catalysts import _T0_DISPOSITION_VALID, _T0_EFFECTIVE_GRADE
-    from .formal_cohort import FORMAL_STOCK_RULES
-    from .limit_commonality import (
-        commonality_schema_ready_in_cursor,
-        read_limit_history_prior_signal_comparison_in_cursor,
-    )
+    """薄转发至 limit_commonality_history.read_limit_history（已拆离以控单文件体积）。"""
+    from .limit_commonality_history import read_limit_history as _impl
 
-    commonality_ready = False
-    if group_by == "commonality_intensity":
-        with _transaction(config, write=False) as (_, check_cur, _):
-            commonality_ready = commonality_schema_ready_in_cursor(check_cur)
-
-    group_column = {
-        "board": "e.board_at_t0",
-        "all": "'ALL'::text",
-        "streak": """
-            CASE WHEN e.t0_streak_exact IS NOT NULL THEN e.t0_streak_exact::text || '板'
-                 WHEN e.t0_streak_lower_bound IS NOT NULL THEN '至少' || e.t0_streak_lower_bound::text || '板'
-                 ELSE 'UNKNOWN' END
-        """,
-        "one_word": "e.t0_one_word",
-        "early": "e.early_discovery_quality",
-        "catalyst": "COALESCE(assessment.attribution_grade, 'UNKNOWN')",
-        "financial": "COALESCE(financial.change_kind, 'UNKNOWN')",
-        "market": "COALESCE(environment.raw_label, 'UNKNOWN')",
-        "risk": "COALESCE(prior_risk.risk_level, 'UNKNOWN')",
-        "industry": "COALESCE(o.sector_benchmark_ref, 'UNKNOWN')",
-        "structure": "COALESCE(labels.kind, 'UNKNOWN')",
-        "board_resonance": """CASE WHEN bounds.saved_before IS NOT NULL THEN 'UNKNOWN'
-                                  WHEN e.birth_board_resonance THEN 'BOARD_RESONANCE'
-                                  WHEN e.birth_board_resonance IS FALSE THEN 'NO_BOARD_RESONANCE'
-                                  ELSE 'UNKNOWN' END""",
-        "commonality_intensity": (
-            """CASE WHEN bounds.saved_before IS NOT NULL THEN 'UNKNOWN'
-                    WHEN comm_max.max_confirmed >= 2 THEN 'MULTI_STOCK_CLUSTER'
-                    WHEN comm_max.max_confirmed = 1 THEN 'SINGLE_STOCK_IN_BOARD'
-                    ELSE 'UNKNOWN' END"""
-            if commonality_ready
-            else "'UNKNOWN'::text"
-        ),
-        "participation_kind": """
-            CASE WHEN prev_part.prev_session IS NULL
-                      OR e.listing_start IS NULL
-                      OR prev_part.prev_session < e.listing_start
-                 THEN 'UNKNOWN'
-                 WHEN prev_part.prev_confirmed THEN 'CONTINUED_PARTICIPATION'
-                 WHEN prev_part.prev_cov_complete OR prev_part.prev_assessed_not_up
-                 THEN 'NEW_PARTICIPATION'
-                 ELSE 'UNKNOWN' END
-        """,
-    }[group_by]
-    group_join = {
-        "structure": """
-            LEFT JOIN LATERAL (
-                SELECT DISTINCT kind
-                FROM (VALUES
-                    ('PLATFORM_BREAKOUT', e.birth_platform_breakout),
-                    ('TREND_ACCELERATION', e.birth_trend_acceleration),
-                    (e.birth_d2_scenario, e.birth_d2_status = 'SELECTED'),
-                    ('NO_BIRTH_STRUCTURE', e.birth_platform_breakout IS FALSE
-                        AND e.birth_trend_acceleration IS FALSE AND e.birth_d2_status = 'NOT_APPLICABLE')
-                ) AS label(kind, present)
-                WHERE bounds.saved_before IS NULL AND present AND kind IS NOT NULL
-            ) labels ON TRUE
-        """,
-        "risk": """
-            LEFT JOIN stock.stock_risk_day_facts prior_risk
-              ON prior_risk.source_symbol = e.source_symbol
-             AND prior_risk.target_session = bounds.sessions[array_position(bounds.sessions, e.t0_session) - 1]
-             AND prior_risk.target_session >= e.listing_start
-             AND prior_risk.risk_quality = 'OBSERVED'
-             AND bounds.saved_before IS NULL
-             AND NOT EXISTS (
-                 SELECT 1 FROM stock.module_session_completeness mc
-                 WHERE mc.module_code = 'D2_LIFECYCLE'
-                   AND mc.scope_key = 'DEFAULT'
-                   AND mc.target_session = prior_risk.target_session
-                   AND mc.completeness_status <> 'COMPLETE'
-             )
-        """,
-        "market": """
-            LEFT JOIN stock.source_market_environment_day_facts environment
-              ON environment.target_session = e.t0_session
-             AND environment.raw_status = 'KNOWN' AND environment.breadth_source_kind = 'FORMAL_UNIVERSE'
-             AND bounds.saved_before IS NULL
-             AND NOT EXISTS (
-                 SELECT 1 FROM stock.module_session_completeness mc
-                 WHERE mc.module_code = 'MARKET_INDICES_ENV'
-                   AND mc.scope_key = 'DEFAULT'
-                   AND mc.target_session = environment.target_session
-                   AND mc.completeness_status <> 'COMPLETE'
-             )
-        """,
-        "catalyst": f"""
-            LEFT JOIN LATERAL (
-                SELECT CASE WHEN ({_T0_DISPOSITION_VALID}) AND NOT EXISTS (
-                      SELECT 1
-                      FROM stock.limit_catalyst_link link
-                      JOIN stock.catalyst_event event USING (catalyst_event_id)
-                      JOIN stock.catalyst_evidence evidence USING (catalyst_event_id, evidence_id)
-                      WHERE link.limit_event_id = a.limit_event_id
-                        AND link.research_date = a.research_date
-                        AND (
-                            GREATEST(event.accepted_at, evidence.accepted_at, event.verification_at)
-                              > review_clock.review_before
-                            OR (bounds.saved_before IS NOT NULL AND link.role = 'SUPPORT' AND (
-                                evidence.access_status <> 'ACCESSED'
-                                OR evidence.access_attested_at IS NULL
-                                OR evidence.access_attested_at > review_clock.review_before
-                                OR evidence.published_at IS NULL
-                                OR evidence.published_at > review_clock.review_before
-                            ))
-                        )
-                  ) THEN ({_T0_EFFECTIVE_GRADE}) END AS attribution_grade
-                FROM stock.limit_catalyst_assessment a
-                CROSS JOIN LATERAL (
-                    SELECT CASE WHEN bounds.saved_before IS NULL
-                                THEN (bounds.as_of + 1)::timestamp AT TIME ZONE 'Asia/Shanghai'
-                                ELSE (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
-                           END AS review_before
-                ) review_clock
-                WHERE a.limit_event_id = e.limit_event_id AND a.research_date <= bounds.as_of
-                  AND a.accepted_at < review_clock.review_before
-                ORDER BY a.research_date DESC LIMIT 1
-            ) assessment ON TRUE
-        """,
-        "financial": """
-            LEFT JOIN LATERAL (
-                SELECT CASE WHEN f.change_kind = 'COMPARABLE_DELTA' THEN 'NO_SIGN_TRANSITION'
-                            ELSE f.change_kind END AS change_kind
-                FROM stock.fund_change_fact f
-                WHERE f.source_symbol = e.source_symbol AND f.listing_start = e.listing_start
-                  AND f.family = 'PROFIT' AND f.metric_code = 'net_profit'
-                  AND f.comparison_kind = 'YOY' AND f.report_end <= e.t0_session
-                  AND f.quality = 'OBSERVED'
-                  AND f.current_value IS NOT NULL AND f.prior_value IS NOT NULL
-                  AND f.prior_report_end IS NOT NULL AND f.delta_unit = 'CNY'
-                  AND bounds.saved_before IS NULL
-                  AND f.available_at <= (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
-                  AND EXISTS (
-                      SELECT 1 FROM stock.fund_profit_quarter p
-                      WHERE p.source_symbol = f.source_symbol AND p.listing_start = f.listing_start
-                        AND p.report_end = f.report_end
-                        AND COALESCE(p.first_observed_at, p.value_available_at)
-                              <= (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
-                        AND NOT EXISTS (
-                            SELECT 1 FROM stock.fund_profit_quarter newer
-                            WHERE newer.source_symbol = p.source_symbol AND newer.listing_start = p.listing_start
-                              AND newer.report_end > p.report_end AND newer.report_end <= e.t0_session
-                              AND COALESCE(newer.first_observed_at, newer.value_available_at)
-                                  <= (e.t0_session + TIME '15:00') AT TIME ZONE 'Asia/Shanghai'
-                        )
-                  )
-                ORDER BY f.report_end DESC LIMIT 1
-            ) financial ON TRUE
-        """,
-        "commonality_intensity": (
-            """
-            LEFT JOIN LATERAL (
-                SELECT MAX(grp.board_confirmed) AS max_confirmed
-                FROM (
-                    SELECT lbc.board_kind, lbc.board_native_id, SUM(lbc.confirmed_total_count) AS board_confirmed
-                    FROM stock.limit_board_commonality_day lbc
-                    JOIN stock.module_session_completeness r03_mc
-                      ON r03_mc.module_code = 'R03_SECTOR_NATIVE' AND r03_mc.scope_key = 'DEFAULT'
-                     AND r03_mc.target_session = lbc.trade_date AND r03_mc.completeness_status = 'COMPLETE'
-                     AND lbc.snapshot_id = CASE lbc.board_kind WHEN 'INDUSTRY' THEN r03_mc.industry_snapshot_id ELSE r03_mc.concept_snapshot_id END
-                    JOIN stock.module_session_completeness cmc
-                      ON cmc.module_code = 'LIMIT_COMMONALITY' AND cmc.scope_key = 'DEFAULT'
-                     AND cmc.target_session = lbc.trade_date AND cmc.completeness_status = 'COMPLETE'
-                     AND cmc.last_verified_at >= c.computed_at
-                     AND cmc.industry_snapshot_id IS NOT DISTINCT FROM r03_mc.industry_snapshot_id
-                     AND cmc.concept_snapshot_id IS NOT DISTINCT FROM r03_mc.concept_snapshot_id
-                    JOIN stock.tdx_sector_catalog tc
-                      ON tc.snapshot_id = lbc.snapshot_id AND tc.board_kind = lbc.board_kind AND tc.board_native_id = lbc.board_native_id
-                    JOIN stock.tdx_sector_members tm ON tm.catalog_id = tc.id AND tm.source_symbol = e.source_symbol
-                    WHERE lbc.trade_date = e.t0_session AND bounds.saved_before IS NULL
-                    GROUP BY lbc.board_kind, lbc.board_native_id
-                    HAVING COUNT(*) = 4 AND COUNT(lbc.confirmed_total_count) = 4
-                ) grp
-            ) comm_max ON TRUE
-            """
-            if commonality_ready
-            else ""
-        ),
-        "participation_kind": """
-            LEFT JOIN LATERAL (
-                SELECT ps.prev_session,
-                       EXISTS (
-                           SELECT 1 FROM stock.limit_research_coverage_day pc
-                           WHERE pc.trade_date = ps.prev_session AND NOT pc.needs_refresh
-                             AND pc.assessment_status = 'COMPLETE'
-                             AND (bounds.saved_before IS NULL OR pc.computed_at < bounds.saved_before)
-                       ) AS prev_cov_complete,
-                       EXISTS (
-                           SELECT 1 FROM stock.limit_research_coverage_day pc
-                           JOIN stock.source_baostock_session_directory pd
-                             ON pd.session_date = pc.trade_date AND pd.source_capture_id = pc.directory_capture_id AND pd.source_symbol = e.source_symbol
-                           JOIN stock.source_raw_daily pr
-                             ON pr.session_date = pc.trade_date AND pr.source_symbol = e.source_symbol AND pr.board = pd.board
-                            AND pr.raw_is_st_quality = 'OBSERVED' AND pr.raw_is_st_value = '0'
-                           JOIN stock.source_price_limit_day_facts pl
-                             ON pl.target_session = pc.trade_date AND pl.source_symbol = e.source_symbol AND pl.source_capture_id = pr.raw_source_capture_id
-                            AND pl.limit_status = 'ASSESSABLE' AND pl.close_limit_up = 'FALSE'
-                           WHERE pc.trade_date = ps.prev_session AND NOT pc.needs_refresh AND bounds.saved_before IS NULL
-                             AND e.listing_start IS NOT NULL AND e.listing_start <= ps.prev_session
-                       ) AS prev_assessed_not_up,
-                       EXISTS (
-                           SELECT 1 FROM stock.limit_research_event pe
-                           JOIN stock.limit_research_coverage_day pc
-                             ON pc.trade_date = pe.t0_session AND NOT pc.needs_refresh
-                            AND (bounds.saved_before IS NULL OR pc.computed_at < bounds.saved_before)
-                           WHERE pe.t0_session = ps.prev_session AND pe.source_symbol = e.source_symbol
-                             AND e.listing_start IS NOT NULL AND pe.listing_start = e.listing_start
-                             AND pe.currently_confirmed
-                             AND (bounds.saved_before IS NULL OR pe.evidence_changed_at < bounds.saved_before)
-                       ) AS prev_confirmed
-                FROM (SELECT bounds.sessions[array_position(bounds.sessions, e.t0_session) - 1] AS prev_session) ps
-            ) prev_part ON TRUE
-        """,
-    }.get(group_by, "")
-    metric_qualities = {
-        "end_return": "endpoint_quality",
-        "mfe": "mfe_quality",
-        "mae": "mae_quality",
-        "mdd": "mdd_quality",
-        "market_excess": "market_excess_quality",
-        "sector_excess": "sector_excess_quality",
-        "peak_age": "peak_age_quality",
-        "relimit_count": "relimit_quality",
-        "ever_relimit_value": "relimit_quality",
-    }
-    distribution_metrics = (
-        "end_return",
-        "mfe",
-        "mae",
-        "mdd",
-        "market_excess",
-        "sector_excess",
+    return _impl(
+        config,
+        start=start,
+        end=end,
+        as_of=as_of,
+        sessions=sessions,
+        horizon=horizon,
+        group_by=group_by,
+        view=view,
+        research_date=research_date,
+        sample_group=sample_group,
+        board_kind=board_kind,
+        board_native_id=board_native_id,
+        theme_id=theme_id,
+        offset=offset,
+        limit=limit,
     )
-    aggregations = ", ".join(
-        [
-            f"""COUNT({metric}) AS {metric}_n,
-                COUNT(*) FILTER (WHERE {metric} IS NULL AND {quality} = 'NOT_COMPUTED')
-                    AS {metric}_pending_refresh"""
-            for metric, quality in metric_qualities.items()
-        ]
-        + [
-            f"""AVG({metric}) AS {metric}_mean,
-                percentile_cont(0.5) WITHIN GROUP (ORDER BY {metric}) AS {metric}_median,
-                percentile_cont(0.25) WITHIN GROUP (ORDER BY {metric}) AS {metric}_p25,
-                percentile_cont(0.75) WITHIN GROUP (ORDER BY {metric}) AS {metric}_p75"""
-            for metric in distribution_metrics
-        ]
-        + ["AVG(peak_age) AS peak_age_mean", "AVG(relimit_count) AS relimit_count_mean"]
-    )
-    saved_before = (
-        datetime.combine(
-            as_of + timedelta(days=1), time.min, tzinfo=timezone(timedelta(hours=8))
-        )
-        if view == "AS_SAVED"
-        else None
-    )
-    base_sql = f"""
-            WITH bounds AS (
-                SELECT %s::date AS as_of, %s::timestamptz AS saved_before, %s::date[] AS sessions,
-                       %s::smallint AS horizon
-            ),
-            expected AS (SELECT * FROM unnest(%s::date[], %s::date[]) AS k(birth, due)),
-            base AS (
-                SELECT {group_column} AS group_key,
-                       e.limit_event_id, e.source_symbol, e.listing_start, e.t0_session,
-                       e.pre_position20, e.pre_position20_quality,
-                       k.due IS NOT NULL AS due,
-                       o.limit_event_id AS generated_id, o.endpoint_kind, e.early_discovery_quality,
-                       (bounds.saved_before IS NOT NULL AND k.due IS NOT NULL AND o.limit_event_id IS NULL
-                        AND EXISTS (
-                            SELECT 1 FROM stock.limit_research_outcome hidden
-                            WHERE hidden.limit_event_id = e.limit_event_id AND hidden.horizon = bounds.horizon
-                              AND hidden.due_session = k.due
-                              AND GREATEST(hidden.computed_at, hidden.invalidated_at) >= bounds.saved_before
-                        )) AS history_unavailable,
-                       o.endpoint_quality, o.mfe_quality, o.mae_quality, o.mdd_quality,
-                       CASE WHEN 'NOT_COMPUTED' IN (o.endpoint_quality, o.market_quality)
-                            THEN 'NOT_COMPUTED' ELSE o.market_quality END AS market_excess_quality,
-                       CASE WHEN 'NOT_COMPUTED' IN (o.endpoint_quality, o.sector_quality)
-                            THEN 'NOT_COMPUTED' ELSE o.sector_quality END AS sector_excess_quality,
-                       CASE WHEN o.endpoint_kind = 'ACTUAL_CLOSE'
-                            THEN o.end_return END AS end_return,
-                       o.mfe, o.mae, o.mdd, o.market_excess, o.sector_excess,
-                       o.ever_relimit, o.relimit_count, o.relimit_count_lower_bound, o.relimit_quality, o.peak_age, o.peak_age_quality,
-                       CASE o.ever_relimit WHEN 'TRUE' THEN 1 WHEN 'FALSE' THEN 0 END AS ever_relimit_value,
-                       CASE WHEN o.endpoint_kind = 'VERIFIED_TERMINAL_VALUE' THEN o.end_return END AS terminal_return,
-                       CASE WHEN o.endpoint_kind = 'SUSPENSION_ESTIMATE' THEN o.end_return END AS estimated_return
-                FROM stock.limit_research_event e
-                CROSS JOIN bounds
-                JOIN stock.limit_research_coverage_day c
-                  ON c.trade_date = e.t0_session AND NOT c.needs_refresh
-                LEFT JOIN expected k ON k.birth = e.t0_session
-                LEFT JOIN stock.limit_research_outcome o
-                  ON o.limit_event_id = e.limit_event_id AND o.horizon = bounds.horizon
-                 AND o.due_session = k.due
-                 AND o.invalidated_at IS NULL
-                 AND (%s::timestamptz IS NULL OR GREATEST(o.computed_at, o.invalidated_at) < %s)
-                {group_join}
-                WHERE e.currently_confirmed AND e.t0_session = ANY(%s::date[])
-                  AND (%s::timestamptz IS NULL OR e.evidence_changed_at < %s)
-                  AND (%s::timestamptz IS NULL OR c.computed_at < %s)
-                  AND (
-                      %s::text IS NULL OR %s::text IS NULL OR EXISTS (
-                          SELECT 1
-                          FROM stock.module_session_completeness f_mc
-                          JOIN stock.tdx_sector_catalog f_tc ON f_tc.board_kind = %s AND f_tc.board_native_id = %s
-                           AND f_tc.snapshot_id = CASE %s WHEN 'INDUSTRY' THEN f_mc.industry_snapshot_id ELSE f_mc.concept_snapshot_id END
-                          JOIN stock.tdx_sector_members f_tm ON f_tm.catalog_id = f_tc.id AND f_tm.source_symbol = e.source_symbol
-                          WHERE f_mc.module_code = 'R03_SECTOR_NATIVE' AND f_mc.scope_key = 'DEFAULT'
-                            AND f_mc.target_session = e.t0_session AND f_mc.completeness_status = 'COMPLETE'
-                      )
-                  )
-                  AND (
-                      %s::bigint IS NULL OR EXISTS (
-                          SELECT 1 FROM stock.catalyst_theme_event f_te
-                          JOIN stock.catalyst_event f_ev ON f_ev.catalyst_event_id = f_te.catalyst_event_id
-                           AND f_ev.verification_status = 'VERIFIED'
-                           AND f_ev.verification_at IS NOT NULL
-                           AND (bounds.saved_before IS NULL OR (f_ev.accepted_at < bounds.saved_before AND f_ev.verification_at < bounds.saved_before))
-                          JOIN stock.catalyst_stock_relation f_sr ON f_sr.catalyst_event_id = f_te.catalyst_event_id
-                           AND f_sr.source_symbol = e.source_symbol AND e.listing_start IS NOT NULL AND f_sr.listing_start = e.listing_start
-                           AND f_sr.confidence = 'VERIFIED' AND f_sr.relation_kind IN ('DIRECT', 'INDIRECT')
-                           AND (bounds.saved_before IS NULL OR f_sr.updated_at < bounds.saved_before)
-                          JOIN stock.catalyst_evidence f_ce ON f_ce.catalyst_event_id = f_sr.catalyst_event_id AND f_ce.evidence_id = f_sr.evidence_id
-                           AND f_ce.stance = 'SUPPORT' AND f_ce.access_status = 'ACCESSED'
-                           AND f_ce.retrieved_at IS NOT NULL AND f_ce.access_attested_at IS NOT NULL
-                           AND (bounds.saved_before IS NULL OR (f_ce.accepted_at < bounds.saved_before AND f_ce.retrieved_at < bounds.saved_before AND f_ce.access_attested_at < bounds.saved_before))
-                          WHERE f_te.theme_id = %s AND f_te.role <> 'COUNTER'
-                            AND (bounds.saved_before IS NULL OR f_te.linked_at < bounds.saved_before)
-                            AND NOT EXISTS (
-                                SELECT 1 FROM stock.catalyst_event f_cev
-                                JOIN stock.catalyst_evidence f_cce ON f_cce.catalyst_event_id = f_cev.catalyst_event_id
-                                WHERE f_cev.related_event_id = f_ev.catalyst_event_id AND f_cev.relation_type = 'COUNTER'
-                                  AND f_cev.verification_status = 'VERIFIED' AND f_cev.verification_at IS NOT NULL
-                                  AND f_cce.access_status = 'ACCESSED' AND f_cce.stance = 'SUPPORT'
-                                  AND f_cce.retrieved_at IS NOT NULL AND f_cce.access_attested_at IS NOT NULL
-                                  AND (bounds.saved_before IS NULL OR (f_cev.verification_at < bounds.saved_before AND f_cev.accepted_at < bounds.saved_before AND f_cce.retrieved_at < bounds.saved_before AND f_cce.access_attested_at < bounds.saved_before))
-                            )
-                      )
-                  )
-            )
-    """
-    params = (
-        as_of,
-        saved_before,
-        list(sessions),
-        horizon,
-        list(due_by_birth),
-        list(due_by_birth.values()),
-        saved_before,
-        saved_before,
-        list(window),
-        saved_before,
-        saved_before,
-        saved_before,
-        saved_before,
-        board_kind,
-        board_native_id,
-        board_kind,
-        board_native_id,
-        board_kind,
-        theme_id,
-        theme_id,
-    )
-    with _transaction(config, write=False, statement_timeout_ms=60000) as (
-        _,
-        cursor,
-        _,
-    ):
-        if sample_group is not None:
-            cursor.execute(
-                f"""
-                {base_sql}, matching AS (
-                    SELECT * FROM base WHERE group_key = %s
-                ), page AS (
-                    SELECT * FROM matching ORDER BY t0_session DESC, limit_event_id DESC
-                    OFFSET %s LIMIT %s
-                ), result_count AS (
-                    SELECT COUNT(*) AS total FROM matching
-                )
-                SELECT result_count.total, page.* FROM result_count LEFT JOIN page ON TRUE
-                ORDER BY page.t0_session DESC, page.limit_event_id DESC
-                """,
-                (*params, sample_group, offset, limit),
-            )
-            columns = [column.name for column in cursor.description]
-            records = [dict(zip(columns, row, strict=True)) for row in cursor]
-            total = records[0]["total"]
-            items = [
-                record for record in records if record["limit_event_id"] is not None
-            ]
-            for item in items:
-                item.pop("total")
-            return {"total": total, "items": items}
-        cursor.execute(
-            f"""
-            {base_sql}, per_day AS (
-                SELECT group_key, t0_session, AVG(end_return) AS return_mean
-                FROM base GROUP BY group_key, t0_session
-            ), daily AS (
-                SELECT group_key, AVG(return_mean) AS equal_day_return_mean, COUNT(return_mean) AS equal_day_return_n
-                FROM per_day GROUP BY group_key
-            )
-            SELECT b.group_key, COUNT(*) AS samples,
-                   COUNT(DISTINCT (source_symbol, listing_start)) AS stocks,
-                   COUNT(DISTINCT t0_session) AS sessions,
-                   COUNT(pre_position20) AS pre_position20_n,
-                   percentile_cont(0.5) WITHIN GROUP (ORDER BY pre_position20) AS pre_position20_median,
-                   COUNT(*) FILTER (WHERE early_discovery_quality = 'OBSERVED') AS early_observed,
-                   COUNT(*) FILTER (WHERE early_discovery_quality IN ('OBSERVED', 'NO_HIT')) AS early_evaluable,
-                   COUNT(*) FILTER (WHERE early_discovery_quality = 'RETROSPECTIVE_MATCH') AS early_retrospective,
-                   COUNT(*) FILTER (WHERE early_discovery_quality = 'NOT_COMPUTED') AS early_uncomputed,
-                   COUNT(*) FILTER (WHERE due) AS mature,
-                   COUNT(generated_id) AS generated,
-                   COUNT(*) FILTER (WHERE due AND generated_id IS NULL AND NOT history_unavailable) AS uncomputed,
-                   COUNT(*) FILTER (WHERE history_unavailable) AS history_unavailable,
-                   COUNT(*) FILTER (WHERE due IS NOT TRUE) AS not_due,
-                   COUNT(*) FILTER (WHERE endpoint_kind = 'SUSPENSION_ESTIMATE') AS estimated,
-                   COUNT(*) FILTER (WHERE endpoint_kind = 'VERIFIED_TERMINAL_VALUE') AS terminal,
-                   COUNT(terminal_return) AS terminal_return_n, AVG(terminal_return) AS terminal_return_mean,
-                   COUNT(estimated_return) AS estimated_return_n, AVG(estimated_return) AS estimated_return_mean,
-                   COUNT(*) FILTER (WHERE end_return > 0) AS positive_end_return_n,
-                   COUNT(*) FILTER (WHERE ever_relimit = 'TRUE') AS ever_relimit_true,
-                   COUNT(*) FILTER (WHERE ever_relimit = 'FALSE') AS ever_relimit_false,
-                   COUNT(*) FILTER (WHERE ever_relimit = 'UNKNOWN'
-                                     AND relimit_quality <> 'NOT_COMPUTED') AS ever_relimit_unknown,
-                   COUNT(*) FILTER (WHERE relimit_quality = 'NOT_COMPUTED') AS relimit_needs_refresh,
-                   COUNT(relimit_count_lower_bound) FILTER (WHERE relimit_quality IN ('OBSERVED', 'PARTIAL')) AS relimit_lower_bound_n,
-                   AVG(relimit_count_lower_bound) FILTER (WHERE relimit_quality IN ('OBSERVED', 'PARTIAL')) AS relimit_lower_bound_mean,
-                   d.equal_day_return_mean, d.equal_day_return_n,
-                   {aggregations}
-            FROM base b JOIN daily d USING (group_key)
-            GROUP BY b.group_key, d.equal_day_return_mean, d.equal_day_return_n ORDER BY b.group_key
-            """,
-            params,
-        )
-        columns = [column.name for column in cursor.description]
-        items = [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
-        cursor.execute(
-            """
-            WITH cutoff AS (SELECT %s::timestamptz AS saved_before),
-            scope AS (
-                SELECT d.*, (
-                    d.trade_date IS NOT NULL AND NOT d.needs_refresh
-                    AND (cutoff.saved_before IS NULL OR d.computed_at < cutoff.saved_before)
-                ) AS visible,
-                cutoff.saved_before IS NOT NULL AND d.computed_at >= cutoff.saved_before AS replaced
-                FROM unnest(%s::date[]) AS wanted(day)
-                CROSS JOIN cutoff
-                LEFT JOIN stock.limit_research_coverage_day d ON d.trade_date = wanted.day
-            )
-            SELECT COUNT(*) AS expected_sessions,
-                   COUNT(*) FILTER (WHERE visible) AS evaluated_sessions,
-                   COUNT(*) FILTER (WHERE visible AND assessment_status = 'COMPLETE') AS complete_sessions,
-                   COUNT(*) FILTER (WHERE replaced) AS history_unavailable_sessions,
-                   COUNT(close_not_limit_up) FILTER (WHERE visible) AS sessions_with_roster_counts,
-                   SUM(close_not_limit_up) FILTER (WHERE visible) AS confirmed_non_limit_stock_days,
-                   SUM(assessable) FILTER (WHERE visible) AS assessable_stock_days
-            FROM scope
-            """,
-            (saved_before, list(window)),
-        )
-        columns = [column.name for column in cursor.description]
-        comparison = dict(zip(columns, cursor.fetchone(), strict=True))
-        cursor.execute(
-            """
-            WITH bounds AS (
-                SELECT %s::timestamptz AS saved_before, %s::date[] AS sessions,
-                       %s::text[] AS cohort_stages, %s::smallint AS horizon
-            ),
-            expected AS (SELECT * FROM unnest(%s::date[], %s::date[]) AS k(birth, due)),
-            progress AS (
-                SELECT DISTINCT ON (p.target_session, p.stage_code, p.business_table)
-                       p.target_session, p.stage_code, p.business_table, p.status,
-                       p.expected_rows, p.verified_rows, p.completed_at
-                FROM stock.data_job_progress p CROSS JOIN bounds
-                WHERE p.target_session = ANY(bounds.sessions)
-                  AND (p.stage_code = ANY(bounds.cohort_stages) OR p.stage_code = 'FORMAL_BENCHMARK_M5')
-                  AND p.business_table IN ('stock.formal_research_observations',
-                                           'stock.formal_cohort_evaluations',
-                                           'stock.formal_cohort_event_subrows',
-                                           'stock.formal_forward_target_outcomes')
-                  AND NOT (p.status IN ('NOT_STARTED', 'NO_CHANGE')
-                           AND p.completed_at IS NULL AND p.expected_rows IS NULL)
-                ORDER BY p.target_session, p.stage_code, p.business_table, p.updated_at DESC, p.job_id DESC
-            ), completed AS (
-                SELECT p.* FROM progress p CROSS JOIN bounds
-                WHERE p.status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
-                  AND p.expected_rows = p.verified_rows AND p.completed_at IS NOT NULL
-                  AND (bounds.saved_before IS NULL OR p.completed_at < bounds.saved_before)
-                  AND NOT (
-                      p.stage_code = 'FORMAL_BENCHMARK_M5'
-                      AND EXISTS (
-                          SELECT 1 FROM stock.module_session_completeness mc
-                          WHERE mc.module_code = 'FORMAL_BENCHMARK_M5'
-                            AND mc.scope_key = 'DEFAULT'
-                            AND mc.target_session = p.target_session
-                            AND mc.completeness_status <> 'COMPLETE'
-                      )
-                  )
-                  AND NOT (
-                      p.stage_code LIKE 'FORMAL_COHORT:%%'
-                      AND EXISTS (
-                          SELECT 1 FROM stock.module_session_completeness mc
-                          WHERE mc.module_code = 'FORMAL_COHORT'
-                            AND mc.target_session = p.target_session
-                            AND (mc.scope_key = 'DEFAULT'
-                                 OR mc.scope_key = substring(p.stage_code FROM 15)
-                                 OR mc.scope_key LIKE substring(p.stage_code FROM 15) || ':%%')
-                            AND mc.completeness_status <> 'COMPLETE'
-                      )
-                  )
-            ), cohort_rules AS (
-                SELECT p.target_session, p.stage_code FROM completed p CROSS JOIN bounds
-                WHERE p.stage_code = ANY(bounds.cohort_stages)
-                  AND p.business_table IN ('stock.formal_research_observations',
-                                           'stock.formal_cohort_evaluations',
-                                           'stock.formal_cohort_event_subrows')
-                GROUP BY p.target_session, p.stage_code HAVING COUNT(*) = 3
-            ), covered AS (
-                SELECT d.trade_date FROM stock.limit_research_coverage_day d CROSS JOIN bounds
-                JOIN (
-                    SELECT target_session, COUNT(*) AS rules FROM cohort_rules GROUP BY target_session
-                ) p ON p.target_session = d.trade_date AND p.rules = cardinality(bounds.cohort_stages)
-                WHERE d.trade_date = ANY(bounds.sessions) AND NOT d.needs_refresh
-                  AND d.assessment_status = 'COMPLETE'
-                  AND (bounds.saved_before IS NULL OR d.computed_at < bounds.saved_before)
-            ), cohort_observations AS (
-                SELECT o.id, o.t0_session, o.source_symbol
-                FROM stock.formal_research_observations o
-                CROSS JOIN bounds
-                JOIN cohort_rules rule ON rule.target_session = o.t0_session
-                  AND rule.stage_code = 'FORMAL_COHORT:' || o.rule_id
-                WHERE o.t0_session = ANY(bounds.sessions) AND o.entity_type = 'STOCK'
-                  AND o.enrollment_kind IN ('ENTRY', 'REENTRY') AND o.source_symbol IS NOT NULL
-                  AND (bounds.saved_before IS NULL OR (
-                      o.time_lane = 'L' AND o.source_available_at IS NOT NULL
-                      AND o.first_captured_at IS NOT NULL
-                      AND GREATEST(o.created_at, o.updated_at, o.source_available_at, o.first_captured_at)
-                            < bounds.saved_before
-                  ))
-            ), candidates AS (
-                SELECT o.id, o.t0_session, o.source_symbol
-                FROM cohort_observations o CROSS JOIN bounds
-                JOIN stock.limit_research_coverage_day d ON d.trade_date = o.t0_session AND NOT d.needs_refresh
-                JOIN stock.source_price_limit_day_facts l
-                  ON l.target_session = o.t0_session AND l.source_symbol = o.source_symbol
-                 AND l.limit_status = 'ASSESSABLE' AND l.close_limit_up = 'FALSE'
-                 AND l.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
-                JOIN stock.source_raw_daily raw
-                  ON raw.session_date = l.target_session AND raw.source_symbol = l.source_symbol
-                 AND raw.raw_source_capture_id = l.source_capture_id
-                 AND raw.raw_is_st_quality = 'OBSERVED' AND raw.raw_is_st_value = '0'
-                JOIN stock.source_baostock_session_directory dir
-                  ON dir.session_date = l.target_session AND dir.source_symbol = l.source_symbol
-                 AND dir.source_capture_id = d.directory_capture_id
-                WHERE bounds.horizon <> 30 AND (bounds.saved_before IS NULL OR (
-                    d.computed_at < bounds.saved_before AND raw.raw_observed_completed_at < bounds.saved_before
-                ))
-            ), security_days AS (
-                SELECT c.t0_session, c.source_symbol, k.due IS NOT NULL AS due,
-                       CASE WHEN COUNT(DISTINCT f.target_return_numerator / f.target_return_denominator) = 1
-                            THEN MIN(f.target_return_numerator / f.target_return_denominator) END AS actual_return
-                FROM candidates c CROSS JOIN bounds
-                LEFT JOIN expected k ON k.birth = c.t0_session
-                LEFT JOIN completed p ON p.target_session = c.t0_session
-                  AND p.stage_code = 'FORMAL_BENCHMARK_M5' AND p.business_table = 'stock.formal_forward_target_outcomes'
-                LEFT JOIN stock.formal_forward_target_outcomes f
-                  ON p.target_session IS NOT NULL AND f.observation_id = c.id AND f.horizon = bounds.horizon AND f.endpoint_session = k.due
-                 AND f.outcome_quality = 'OBSERVED' AND f.target_return_denominator > 0
-                 AND f.quote_age_sessions IS NULL AND f.terminal_value_quality = 'NOT_APPLICABLE'
-                 AND (bounds.saved_before IS NULL OR GREATEST(f.created_at, f.updated_at) < bounds.saved_before)
-                GROUP BY c.t0_session, c.source_symbol, k.due
-            )
-            SELECT COUNT(*) FILTER (WHERE due), COUNT(*) FILTER (WHERE NOT due),
-                   COUNT(actual_return), COUNT(DISTINCT t0_session) FILTER (WHERE actual_return IS NOT NULL),
-                   AVG(actual_return), (SELECT COUNT(*) FROM covered),
-                   (SELECT COUNT(DISTINCT (t0_session, source_symbol)) FROM cohort_observations),
-                   (SELECT COUNT(DISTINCT source_symbol) FROM cohort_observations),
-                   (SELECT COUNT(DISTINCT t0_session) FROM cohort_observations)
-            FROM security_days
-            """,
-            (
-                saved_before,
-                list(window),
-                [f"FORMAL_COHORT:{rule}" for rule in FORMAL_STOCK_RULES],
-                horizon,
-                list(due_by_birth),
-                list(due_by_birth.values()),
-            ),
-        )
-        (
-            control_due,
-            control_not_due,
-            control_n,
-            control_days,
-            control_mean,
-            control_covered,
-            cohort_days,
-            cohort_stocks,
-            cohort_sessions,
-        ) = cursor.fetchone()
-        comparison.update(
-            cohort_stock_days=cohort_days if cohort_days or control_covered else None,
-            cohort_stocks=cohort_stocks if cohort_stocks or control_covered else None,
-            cohort_sessions=cohort_sessions
-            if cohort_sessions or control_covered
-            else None,
-            non_limit_cohort_candidates=control_due + control_not_due,
-            non_limit_cohort_mature=control_due,
-            non_limit_cohort_not_due=control_not_due,
-            non_limit_cohort_mature_missing=control_due - control_n,
-            non_limit_cohort_return_sessions=control_days,
-            non_limit_cohort_covered_sessions=control_covered,
-            non_limit_cohort_return_n=control_n,
-            non_limit_cohort_return_mean=control_mean,
-            non_limit_cohort_status=(
-                "NOT_APPLICABLE"
-                if horizon == 30
-                else (
-                    "AVAILABLE"
-                    if control_n == control_due and control_covered == len(window)
-                    else "PARTIAL"
-                )
-                if control_n
-                else "NOT_COMPUTED"
-                if control_due
-                else "NOT_DUE"
-                if control_not_due
-                else "EMPTY"
-                if window and control_covered == len(window)
-                else "UNKNOWN"
-            ),
-        )
-        comparison["prior_signal_comparison"] = (
-            read_limit_history_prior_signal_comparison_in_cursor(
-                cursor,
-                window_sessions=window,
-                all_sessions=sessions,
-                as_of=as_of,
-                saved_before=saved_before,
-                board_kind=board_kind,
-                board_native_id=board_native_id,
-                theme_id=theme_id,
-            )
-            if group_by == "early"
-            else None
-        )
-        comparison["scope_filter"] = {
-            "board_kind": board_kind,
-            "board_native_id": board_native_id,
-            "theme_id": theme_id,
-            "theme_filter_pit_note": (
-                (
-                    "AS_SAVED_VISIBLE_BEFORE_CUTOFF"
-                    if saved_before
-                    else "RETROSPECTIVE_NON_PIT"
-                )
-                if theme_id is not None
-                else None
-            ),
-        }
-    for item in items:
-        for metric in metric_qualities:
-            item[f"{metric}_unknown"] = (
-                item["generated"]
-                - item[f"{metric}_n"]
-                - item[f"{metric}_pending_refresh"]
-            )
-        item["end_return_unknown"] -= (
-            item["estimated_return_n"] + item["terminal_return_n"]
-        )
-        item["metric_coverage"] = {
-            metric: {
-                "mature": item["mature"],
-                "generated": item["generated"],
-                "n": item[f"{metric}_n"],
-                "unknown": item[f"{metric}_unknown"],
-                "pending_refresh": item[f"{metric}_pending_refresh"],
-                "missing": item["uncomputed"],
-                "history_unavailable": item["history_unavailable"],
-                "not_due": item["not_due"],
-                "estimated": item["estimated_return_n"]
-                if metric == "end_return"
-                else 0,
-                "terminal": item["terminal_return_n"] if metric == "end_return" else 0,
-            }
-            for metric in metric_qualities
-        }
-        for name, numerator, denominator in (
-            ("early_discovery_rate", item["early_observed"], item["early_evaluable"]),
-            ("early_coverage_rate", item["early_evaluable"], item["samples"]),
-            (
-                "positive_end_return_rate",
-                item["positive_end_return_n"],
-                item["end_return_n"],
-            ),
-            (
-                "ever_relimit_rate",
-                item["ever_relimit_true"],
-                item["ever_relimit_true"] + item["ever_relimit_false"],
-            ),
-        ):
-            item[name] = Decimal(numerator) / denominator if denominator else None
-    return {
-        "status": (
-            ("AVAILABLE" if items else "EMPTY")
-            if window and comparison["complete_sessions"] == len(window)
-            else "PARTIAL"
-            if items or comparison["evaluated_sessions"]
-            else "HISTORY_UNAVAILABLE"
-            if comparison["history_unavailable_sessions"]
-            else "NOT_COMPUTED"
-        ),
-        "as_of": as_of,
-        "horizon": horizon,
-        "group_by": group_by,
-        "group_quality": (
-            "HISTORY_UNAVAILABLE" if saved_before is not None else "NON_PIT"
-        )
-        if group_by in {"market", "risk", "financial", "structure", "board_resonance"}
-        else ("T0_SAVED" if saved_before is not None else "NON_PIT")
-        if group_by == "catalyst"
-        else None,
-        "view": view,
-        "saved_before": saved_before,
-        "scope_comparison": comparison,
-        "items": items,
-    }
 
 
 LIMIT_TRACKING_SORTS = {

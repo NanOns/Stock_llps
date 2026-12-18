@@ -170,6 +170,20 @@ export function mount(root, context = {}) {
   let showUnresolved = false;
   let pendingCommonalityBoard = null;
   let historyBoardFilter = null;
+  let historyThemeFilter = context.params?.themeId
+    ? {
+        theme_id: context.params.themeId,
+        name: `#${context.params.themeId}`,
+      }
+    : null;
+  let trackingBoardFilter = null;
+  let trackingThemeFilter = context.params?.themeId
+    ? {
+        theme_id: context.params.themeId,
+        name: `#${context.params.themeId}`,
+      }
+    : null;
+  let trackingThemeScope = "VERIFIED_INDUSTRY";
   const themeId = context.params?.themeId;
   const symbolFilter = context.params?.symbol;
   let activeTab = themeId
@@ -311,12 +325,17 @@ export function mount(root, context = {}) {
   group.setAttribute("aria-label", "历史样本分组");
   for (const [key, label] of [
     ["board", "按板别"],
-    ["commonality_intensity", "按 T0 板块聚集情况（多股/单股，需0132）"],
-    ["participation_kind", "按市场层前日新增 vs 延续涨停"],
+    [
+      "commonality_intensity",
+      "按 T0 聚集强度（选定板块为同组超额，未选定为多板块重叠）",
+    ],
+    ["participation_kind", "按参与性质（选定板块为同组新增/延续/成员变化）"],
     ["streak", "按梯队证据"],
     ["one_word", "按一字涨停"],
-    ["early", "按提前发现证据"],
-    ["catalyst", "催化归因（依研究视角）"],
+    ["early", "按提前发现证据（含双分母对照）"],
+    ["catalyst", "按独立 T0 催化归因（依研究时钟）"],
+    ["industry_evidence", "按产业关系核证证据（区分 T0 可见与后验）"],
+    ["post_event_behavior", "按 T0 后发回踩/二次启动/风险演变（非 T0 预测）"],
     ["structure", "出生结构标签（分组可重叠）"],
     ["board_resonance", "出生板块共振"],
     ["financial", "按 T0 收盘已可得的利润变化"],
@@ -328,6 +347,13 @@ export function mount(root, context = {}) {
     group.add(new Option(label, key));
   }
   const groupField = createField("分组", group);
+
+  const statUnit = document.createElement("select");
+  statUnit.className = "select-sm";
+  statUnit.setAttribute("aria-label", "历史统计口径");
+  statUnit.add(new Option("按独立 T0 事件统计", "EVENT"));
+  statUnit.add(new Option("按去重已证公司等权统计", "COMPANY"));
+  const statUnitField = createField("统计口径", statUnit);
 
   const horizon = document.createElement("select");
   horizon.className = "select-sm";
@@ -341,9 +367,18 @@ export function mount(root, context = {}) {
   const researchView = document.createElement("select");
   researchView.className = "select-sm";
   researchView.setAttribute("aria-label", "历史研究视角");
-  researchView.add(new Option("当前复盘", "RETROSPECTIVE"));
-  researchView.add(new Option("截至观察日已保存", "AS_SAVED"));
+  researchView.add(
+    new Option("当前复盘（证据截至于观察日 as_of）", "RETROSPECTIVE"),
+  );
+  researchView.add(new Option("截至观察日已保存（AS_SAVED）", "AS_SAVED"));
   const researchViewField = createField("研究视角", researchView);
+
+  const historyClockMode = document.createElement("select");
+  historyClockMode.className = "select-sm";
+  historyClockMode.setAttribute("aria-label", "研究证据时钟");
+  historyClockMode.add(new Option("与观察日 as_of 一致", "AS_OF"));
+  historyClockMode.add(new Option("当前最新后验研究日（NON_PIT）", "CURRENT"));
+  const historyClockField = createField("证据时钟", historyClockMode);
 
   filterBar.append(
     boardField,
@@ -358,7 +393,9 @@ export function mount(root, context = {}) {
     untilDateField,
     horizonField,
     groupField,
+    statUnitField,
     researchViewField,
+    historyClockField,
   );
 
   function syncFilters(id) {
@@ -378,7 +415,9 @@ export function mount(root, context = {}) {
     untilDateField.hidden = !isHistory;
     horizonField.hidden = !isHistory;
     groupField.hidden = !isHistory;
+    statUnitField.hidden = !isHistory;
     researchViewField.hidden = !isHistory;
+    historyClockField.hidden = !isHistory || researchView.value === "AS_SAVED";
     filterBar.hidden = id === "clusters";
   }
 
@@ -422,18 +461,28 @@ export function mount(root, context = {}) {
     );
     if (!target) return;
     try {
+      const todayIso = new Date(Date.now() + 8 * 3600 * 1000)
+        .toISOString()
+        .slice(0, 10);
+      const historyResearchDate =
+        researchView.value === "AS_SAVED"
+          ? target
+          : historyClockMode.value === "CURRENT"
+            ? todayIso
+            : target;
       const params =
         tab === "history"
           ? {
               from: fromDate.value || appState.availableDates.at(-1) || target,
               to: untilDate.value || target,
               as_of: target,
+              research_date: historyResearchDate,
               horizon: horizon.value,
               group_by: group.value,
               view: researchView.value,
               board_kind: historyBoardFilter?.board_kind || undefined,
               board_native_id: historyBoardFilter?.board_native_id || undefined,
-              theme_id: themeId || undefined,
+              theme_id: historyThemeFilter?.theme_id || undefined,
             }
           : {
               target_session: target,
@@ -446,9 +495,26 @@ export function mount(root, context = {}) {
                 tab === "daily" ? reviewFilter.value || undefined : undefined,
               symbol:
                 tab !== "clusters" ? symbolFilter || undefined : undefined,
-              theme_id: ["clusters", "tracking", "changes"].includes(tab)
-                ? themeId
-                : undefined,
+              theme_id:
+                tab === "clusters"
+                  ? themeId
+                  : ["tracking", "changes"].includes(tab) && !showUnresolved
+                    ? trackingThemeFilter?.theme_id || undefined
+                    : undefined,
+              theme_scope:
+                ["tracking", "changes"].includes(tab) &&
+                !showUnresolved &&
+                trackingThemeFilter?.theme_id
+                  ? trackingThemeScope
+                  : undefined,
+              board_kind:
+                ["tracking", "changes"].includes(tab) && !showUnresolved
+                  ? trackingBoardFilter?.board_kind || undefined
+                  : undefined,
+              board_native_id:
+                ["tracking", "changes"].includes(tab) && !showUnresolved
+                  ? trackingBoardFilter?.board_native_id || undefined
+                  : undefined,
               research_date: ["clusters", "daily"].includes(tab)
                 ? context.params?.researchDate
                 : undefined,
@@ -1085,17 +1151,45 @@ export function mount(root, context = {}) {
         );
       }
       for (const row of result.outcomes) {
+        const outcomeStatusLabel =
+          {
+            EVALUATED: "已评价",
+            PARTIAL_PENDING_REFRESH: "部分指标待刷新（其余有效值已保留）",
+            INVALIDATED_PENDING_REFRESH: "整行已失效待刷新（旧值已隐藏）",
+            NOT_DUE: "未到期",
+            HISTORY_UNAVAILABLE: "历史已替换不可还原",
+            NOT_COMPUTED: "已到期缺行（未计算）",
+          }[row.status] || statusLabel(row.status || "UNKNOWN");
+        const metricValOrPending = (metricKey, formatted) =>
+          row.metric_statuses?.[metricKey] === "PENDING_REFRESH"
+            ? "待刷新"
+            : formatted;
         details.append(
           createEvidenceBlock({
-            summary: `T+${row.horizon} · ${row.due_session || "到期日未覆盖"}`,
+            summary: `T+${row.horizon} · ${row.due_session || "到期日未覆盖"} · ${outcomeStatusLabel}`,
             rows: [
+              ["期限状态", outcomeStatusLabel],
+              [
+                "路径说明",
+                row.path_note || "涨停收盘市场路径，不是可成交策略收益",
+              ],
+              ...(row.pending_metrics?.length
+                ? [["待刷新指标", row.pending_metrics.join("、")]]
+                : []),
               [
                 "端点类型",
-                ENDPOINT_LABELS[row.endpoint_kind] ||
-                  statusLabel(row.status || "UNKNOWN"),
+                ENDPOINT_LABELS[row.endpoint_kind] || outcomeStatusLabel,
               ],
-              ["端点状态", statusLabel(row.endpoint_quality || row.status)],
-              ["端点收益", formatPercent(row.end_return)],
+              [
+                "端点状态",
+                row.metric_statuses?.end_return === "PENDING_REFRESH"
+                  ? "待刷新"
+                  : statusLabel(row.endpoint_quality || row.status),
+              ],
+              [
+                "端点收益",
+                metricValOrPending("end_return", formatPercent(row.end_return)),
+              ],
               ...(row.quote_age_sessions != null
                 ? [
                     [
@@ -1104,31 +1198,59 @@ export function mount(root, context = {}) {
                     ],
                   ]
                 : []),
-              ["最大有利波动", formatPercent(row.mfe)],
+              [
+                "最大有利波动",
+                metricValOrPending("mfe", formatPercent(row.mfe)),
+              ],
               ["最大有利波动质量", statusLabel(row.mfe_quality)],
-              ["最大不利波动", formatPercent(row.mae)],
+              [
+                "最大不利波动",
+                metricValOrPending("mae", formatPercent(row.mae)),
+              ],
               ["最大不利波动质量", statusLabel(row.mae_quality)],
-              ["最大回撤", formatPercent(row.mdd)],
+              [
+                "最大回撤（正幅度）",
+                metricValOrPending("mdd", formatPercent(row.mdd)),
+              ],
               ["最大回撤质量", statusLabel(row.mdd_quality)],
-              ["首次达峰日龄", formatInt(row.peak_age)],
+              [
+                "首次达峰日龄",
+                metricValOrPending("peak_age", formatInt(row.peak_age)),
+              ],
               ["达峰质量", statusLabel(row.peak_age_quality)],
               ["市场参照指数", row.market_benchmark_symbol],
               ["市场收益", formatPercent(row.market_return)],
-              ["市场超额", formatPercent(row.market_excess)],
+              [
+                "市场超额",
+                metricValOrPending(
+                  "market_excess",
+                  formatPercent(row.market_excess),
+                ),
+              ],
               ["市场基准质量", statusLabel(row.market_quality)],
               ["固定行业参照", row.sector_benchmark_ref],
               ["行业收益", formatPercent(row.sector_return)],
-              ["行业超额", formatPercent(row.sector_excess)],
+              [
+                "行业超额",
+                metricValOrPending(
+                  "sector_excess",
+                  formatPercent(row.sector_excess),
+                ),
+              ],
               ["行业基准质量", statusLabel(row.sector_quality)],
               [
                 "再次涨停",
-                statusLabel(
-                  row.relimit_quality === "NOT_COMPUTED"
-                    ? "NOT_COMPUTED"
-                    : row.ever_relimit,
+                row.relimit_quality === "NOT_COMPUTED"
+                  ? "待刷新"
+                  : statusLabel(row.ever_relimit),
+              ],
+              [
+                "再次涨停精确次数",
+                metricValOrPending(
+                  "relimit_count",
+                  formatInt(row.relimit_count),
                 ),
               ],
-              ["再次涨停精确次数", formatInt(row.relimit_count)],
               ["再次涨停次数下界", formatInt(row.relimit_count_lower_bound)],
               ["再次涨停质量", statusLabel(row.relimit_quality)],
               ...[
@@ -1178,6 +1300,40 @@ export function mount(root, context = {}) {
           board_kind: boardRow.board_kind,
           board_native_id: boardRow.board_native_id,
           board_name: boardRow.board_name || boardRow.board_native_id,
+        };
+        tabs.setActive("history");
+      },
+      onOpenTrackingForBoard: (boardRow) => {
+        showUnresolved = false;
+        trackingBoardFilter = {
+          board_kind: boardRow.board_kind,
+          board_native_id: boardRow.board_native_id,
+          board_name: boardRow.board_name || boardRow.board_native_id,
+        };
+        tabs.setActive("tracking");
+      },
+      onOpenChangesForBoard: (boardRow) => {
+        showUnresolved = false;
+        trackingBoardFilter = {
+          board_kind: boardRow.board_kind,
+          board_native_id: boardRow.board_native_id,
+          board_name: boardRow.board_name || boardRow.board_native_id,
+        };
+        tabs.setActive("changes");
+      },
+      onOpenTrackingForTheme: (themeRow) => {
+        showUnresolved = false;
+        trackingThemeFilter = {
+          theme_id: themeRow.theme_id,
+          name: themeRow.name || `#${themeRow.theme_id}`,
+        };
+        trackingThemeScope = "VERIFIED_INDUSTRY";
+        tabs.setActive("tracking");
+      },
+      onOpenHistoryForTheme: (themeRow) => {
+        historyThemeFilter = {
+          theme_id: themeRow.theme_id,
+          name: themeRow.name || `#${themeRow.theme_id}`,
         };
         tabs.setActive("history");
       },
@@ -1349,21 +1505,37 @@ export function mount(root, context = {}) {
     const comparison = result.scope_comparison;
     const historyBody = document.createElement("div");
     historyBody.className = "panel-body limit-up-stack";
-    if (historyBoardFilter) {
+    if (historyBoardFilter || historyThemeFilter) {
       const filterNotice = document.createElement("div");
       filterNotice.className = "panel-tools";
-      const badge = document.createElement("span");
-      badge.className = "text-muted";
-      badge.textContent = `当前板块筛选：${historyBoardFilter.board_kind} · ${historyBoardFilter.board_name}`;
-      const clearBtn = document.createElement("button");
-      clearBtn.type = "button";
-      clearBtn.className = "btn btn-sm";
-      clearBtn.textContent = "清除板块筛选";
-      clearBtn.onclick = () => {
-        historyBoardFilter = null;
-        load(0);
-      };
-      filterNotice.append(badge, clearBtn);
+      if (historyBoardFilter) {
+        const badge = document.createElement("span");
+        badge.className = "text-muted";
+        badge.textContent = `当前板块筛选：${historyBoardFilter.board_kind} · ${historyBoardFilter.board_name}`;
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.className = "btn btn-sm";
+        clearBtn.textContent = "清除板块筛选";
+        clearBtn.onclick = () => {
+          historyBoardFilter = null;
+          load(0);
+        };
+        filterNotice.append(badge, clearBtn);
+      }
+      if (historyThemeFilter) {
+        const tBadge = document.createElement("span");
+        tBadge.className = "text-muted";
+        tBadge.textContent = `当前产业主题筛选（已证正向）：${historyThemeFilter.name}`;
+        const clearTBtn = document.createElement("button");
+        clearTBtn.type = "button";
+        clearTBtn.className = "btn btn-sm";
+        clearTBtn.textContent = "清除主题筛选";
+        clearTBtn.onclick = () => {
+          historyThemeFilter = null;
+          load(0);
+        };
+        filterNotice.append(tBadge, clearTBtn);
+      }
       historyBody.append(filterNotice);
     }
     const priorComp = comparison?.prior_signal_comparison;
@@ -1417,7 +1589,12 @@ export function mount(root, context = {}) {
         summary: `T+${result.horizon} · 描述性历史收益`,
         open: true,
         rows: [
-          ["观察日", result.as_of],
+          ["市场结果观察日 as_of", result.as_of],
+          [
+            "研究证据截止日 / 时钟模式",
+            `${result.effective_research_date || result.as_of} · ${result.evidence_clock_mode || "—"}`,
+          ],
+          ["分组口径质量", result.group_quality || "—"],
           ["覆盖状态", statusLabel(result.status)],
           [
             "研究视角",
@@ -1427,11 +1604,18 @@ export function mount(root, context = {}) {
             "历史限制",
             result.saved_before
               ? "仅显示仍可读的已保存结果，后续替换的旧值无法还原"
-              : "采用当前有效的后验事实",
+              : result.path_note || "采用当前有效的后验事实（NON_PIT）",
           ],
           [
-            "样本解释",
-            "市场路径观察（T0涨停收盘非可执行买入价，非策略收益）；事件数与去重证券数分列，重复个股与重叠窗口可能相关",
+            "统计口径",
+            statUnit.value === "COMPANY"
+              ? "去重已证公司等权（先按 (symbol, listing_start) 求有效事件均值，再对公司等权；未知上市段单列不入分母）"
+              : "独立 T0 事件统计（同时提供去重已证公司等权切换与 T0 日等权均值）",
+          ],
+          [
+            "对照范围说明",
+            comparison.control_scope_note ||
+              "来源名录范围的描述性计数，未进行样本匹配",
           ],
           [
             "完整覆盖 / 已评价 / 应覆盖会话",
@@ -1522,44 +1706,112 @@ export function mount(root, context = {}) {
         ],
       }),
     );
+    const isCompanyMode = statUnit.value === "COMPANY";
+    const groupLabelMap = {
+      ALL: "全部样本",
+      EXACT: "连板数确切",
+      LOWER_BOUND_ONLY: "仅连板下界",
+      UNKNOWN: "缺证",
+      TRUE: "一字涨停",
+      FALSE: "其他涨停",
+      OBSERVED: "提前发现有实证",
+      NO_HIT: "规则覆盖齐全且无提前命中",
+      RETROSPECTIVE_MATCH: "后验匹配",
+      NOT_COMPUTED: "未评价",
+      GROUP_EXCESS_POSITIVE: "同组制度超额 > 0",
+      GROUP_EXCESS_ZERO: "同组制度超额 = 0",
+      GROUP_EXCESS_NEGATIVE: "同组制度超额 < 0",
+      GROUP_METRICS_UNKNOWN: "同组聚集指标未知（缺绑定/缺分母/未部署0132）",
+      MARKET_MULTI_STOCK_CLUSTER: "未定组多板块重叠（最大确认 >= 2）",
+      MARKET_SINGLE_STOCK_IN_BOARD: "未定组单股板块（最大确认 = 1）",
+      GROUP_NEW_PARTICIPATION: "同组已证新参与（前日同组成员且已证非涨停）",
+      GROUP_CONTINUED_PARTICIPATION: "同组延续涨停（前日同组成员且确证涨停）",
+      GROUP_MEMBER_ADDED: "板块成员变更（前日不在本板块）",
+      GROUP_PRIOR_INELIGIBLE: "前日资格不适用（ST/停牌/无制度）",
+      MARKET_NEW_PARTICIPATION: "市场层已证新涨停（前日已证非涨停）",
+      MARKET_CONTINUED_PARTICIPATION: "市场层延续涨停（前日确证涨停）",
+      MARKET_PRIOR_INELIGIBLE: "市场层前日资格不适用（ST/停牌/无制度）",
+      T0_VERIFIED_POSITIVE: "T0 当日已公开且已核证正向产业关系",
+      T0_VERIFIED_NEGATIVE: "T0 当日已公开且已核证负向产业关系",
+      T0_UNVERIFIED_OR_NONE: "T0 当日无已证产业关系",
+      POST_T0_RETRO_VERIFIED_POSITIVE: "T0 后核证正向产业关系（后验 NON_PIT）",
+      RETRO_VERIFIED_NEGATIVE: "后验已核证负向产业关系（NON_PIT）",
+      UNVERIFIED_OR_NONE: "无已证产业关系或待核",
+      UNKNOWN_IDENTITY: "上市段未知",
+      NO_POST_OBSERVATION: "无 T0 后观察记录",
+      POST_RISK_OR_LIMIT_DOWN_NO_RESTART:
+        "后发风险上升/跌停且无二次启动（后发特征）",
+      POST_OBSERVED_NO_RESTART_OR_RISK_UP:
+        "后发观察无二次启动或风险上升（后发特征）",
+      ...FINANCIAL_CHANGE_LABELS,
+      DEFENSIVE: "防御",
+      EXPANSIVE: "扩张",
+      IMPROVING: "改善",
+      MIXED: "分化",
+      LOW: "低风险",
+      MEDIUM: "中风险",
+      HIGH: "高风险",
+      EXTREME: "极高风险",
+    };
     for (const item of result.items) {
       const drilldown = document.createElement("button");
       drilldown.type = "button";
       drilldown.className = "btn btn-sm btn-primary";
-      drilldown.textContent = `查看 ${item.samples} 条样本`;
+      drilldown.textContent = `查看 ${item.samples} 条独立事件样本`;
       drilldown.onclick = () => loadHistorySamples(params, item.group_key);
+      const cs = item.company_stats || {};
+      const cm = cs.metrics || {};
       const groupBlock = createEvidenceBlock({
         summary:
           BOARDS[item.group_key] ||
-          {
-            ALL: "全部样本",
-            EXACT: "连板数确切",
-            LOWER_BOUND_ONLY: "仅连板下界",
-            UNKNOWN: "缺证",
-            TRUE: "一字涨停",
-            FALSE: "其他涨停",
-            OBSERVED: "提前发现有实证",
-            NO_HIT: "规则覆盖齐全且无提前命中",
-            RETROSPECTIVE_MATCH: "后验匹配",
-            NOT_COMPUTED: "未评价",
-            ...FINANCIAL_CHANGE_LABELS,
-            DEFENSIVE: "防御",
-            EXPANSIVE: "扩张",
-            IMPROVING: "改善",
-            MIXED: "分化",
-            LOW: "低风险",
-            MEDIUM: "中风险",
-            HIGH: "高风险",
-            EXTREME: "极高风险",
-          }[item.group_key] ||
+          groupLabelMap[item.group_key] ||
           item.group_key,
         open: true,
         rows: [
           [
-            "样本 / 证券 / T0日",
-            `${item.samples} / ${item.stocks} / ${item.sessions}`,
+            "独立事件 / 已证公司 / 未知上市段事件 / T0日",
+            `${item.samples} / ${item.stocks} / ${formatInt(item.unknown_identity_samples || 0)} / ${item.sessions}`,
           ],
           ["已到期 / 已计算", `${item.mature} / ${item.generated}`],
+          ...(isCompanyMode
+            ? [
+                [
+                  "去重公司等权收益均值 / 中位数",
+                  `${formatPercent(cm.end_return?.mean)} / ${formatPercent(cm.end_return?.median)} · 有效公司 ${formatInt(cm.end_return?.n || 0)}`,
+                ],
+                [
+                  "去重公司收益四分位区间",
+                  `${formatPercent(cm.end_return?.p25)} 至 ${formatPercent(cm.end_return?.p75)}`,
+                ],
+                [
+                  "去重公司市场超额 / 板块超额中位数",
+                  `${formatPercent(cm.market_excess?.median)}（n=${formatInt(cm.market_excess?.n || 0)}） / ${formatPercent(cm.sector_excess?.median)}（n=${formatInt(cm.sector_excess?.n || 0)}）`,
+                ],
+                [
+                  "去重公司 MFE / MAE / MDD 中位数",
+                  `${formatPercent(cm.mfe?.median)} / ${formatPercent(cm.mae?.median)} / ${formatPercent(cm.mdd?.median)}`,
+                ],
+                [
+                  "去重公司再次涨停均值",
+                  `${formatPercent(cs.ever_relimit_mean)} · 有效公司 ${formatInt(cs.ever_relimit_n || 0)}`,
+                ],
+              ]
+            : [
+                ["实际收盘收益均值", formatPercent(item.end_return_mean)],
+                ["实际收盘收益中位数", formatPercent(item.end_return_median)],
+                [
+                  "实际收盘收益四分位区间",
+                  `${formatPercent(item.end_return_p25)} 至 ${formatPercent(item.end_return_p75)}`,
+                ],
+                [
+                  "市场超额 / 板块超额中位数",
+                  `${formatPercent(item.market_excess_median)} / ${formatPercent(item.sector_excess_median)}`,
+                ],
+                [
+                  "MFE / MAE / MDD（正幅度）中位数",
+                  `${formatPercent(item.mfe_median)} / ${formatPercent(item.mae_median)} / ${formatPercent(item.mdd_median)}`,
+                ],
+              ]),
           [
             "前20会话价格位置中位数",
             `${formatPercent(item.pre_position20_median)} · 有效 ${item.pre_position20_n}`,
@@ -1573,12 +1825,6 @@ export function mount(root, context = {}) {
             `${formatPercent(item.early_discovery_rate)} · 可评估 ${item.early_evaluable} / ${item.samples}`,
           ],
           ["未计算 / 未到期", `${item.uncomputed} / ${item.not_due}`],
-          ["实际收盘收益均值", formatPercent(item.end_return_mean)],
-          ["实际收盘收益中位数", formatPercent(item.end_return_median)],
-          [
-            "实际收盘收益四分位区间",
-            `${formatPercent(item.end_return_p25)} 至 ${formatPercent(item.end_return_p75)}`,
-          ],
           [
             "T0日等权收益均值",
             `${formatPercent(item.equal_day_return_mean)} · 有效日 ${item.equal_day_return_n}`,
@@ -1708,20 +1954,81 @@ export function mount(root, context = {}) {
   }
 
   function renderTracking(result, offset, changesOnly) {
+    const fc = result.filter_coverage;
+    if (!showUnresolved && (trackingBoardFilter || trackingThemeFilter)) {
+      const filterBarBox = document.createElement("div");
+      filterBarBox.className = "panel-tools";
+      if (trackingBoardFilter) {
+        const bSpan = document.createElement("span");
+        bSpan.className = "text-muted";
+        bSpan.textContent = `板块追踪筛选（按各 T0 当日 R03 历史成员）：${trackingBoardFilter.board_kind} · ${trackingBoardFilter.board_name}`;
+        const clearB = document.createElement("button");
+        clearB.type = "button";
+        clearB.className = "btn btn-sm";
+        clearB.textContent = "清除板块筛选";
+        clearB.onclick = () => {
+          trackingBoardFilter = null;
+          load(0);
+        };
+        filterBarBox.append(bSpan, clearB);
+      }
+      if (trackingThemeFilter) {
+        const tSpan = document.createElement("span");
+        tSpan.className = "text-muted";
+        tSpan.textContent = `主题筛选：${trackingThemeFilter.name}`;
+        const scopeSel = document.createElement("select");
+        scopeSel.className = "select-sm";
+        scopeSel.setAttribute("aria-label", "主题追踪筛选口径");
+        scopeSel.add(new Option("仅已核证正向产业关系", "VERIFIED_INDUSTRY"));
+        scopeSel.add(new Option("有效已归因事件聚类", "ATTRIBUTED_EVENT"));
+        scopeSel.value = trackingThemeScope;
+        scopeSel.onchange = () => {
+          trackingThemeScope = scopeSel.value;
+          load(0);
+        };
+        const clearT = document.createElement("button");
+        clearT.type = "button";
+        clearT.className = "btn btn-sm";
+        clearT.textContent = "清除主题筛选";
+        clearT.onclick = () => {
+          trackingThemeFilter = null;
+          load(0);
+        };
+        filterBarBox.append(tSpan, scopeSel, clearT);
+      }
+      summary.append(filterBarBox);
+    }
+    const coverageRows = [
+      ["观察日", result.target_session],
+      ["状态", statusLabel(result.status)],
+      [
+        changesOnly ? "发现变化的证券" : "活动证券",
+        result.total == null ? "未知（筛选绑定缺失）" : formatInt(result.total),
+      ],
+      ["完整覆盖会话", formatInt(result.observed_sessions)],
+      ["独立身份缺口", formatInt(result.unresolved_event_count)],
+    ];
+    if (fc?.board_filter) {
+      const bf = fc.board_filter;
+      coverageRows.push([
+        "板块筛选历史绑定覆盖",
+        `${bf.binding_status} · 绑定 ${formatInt(bf.bound_sessions)}/${formatInt(bf.window_sessions)} 会话（目录存在 ${formatInt(bf.catalog_found_sessions)} 日）`,
+      ]);
+      coverageRows.push(["板块筛选说明", bf.pit_note]);
+    }
+    if (fc?.theme_filter) {
+      const tf = fc.theme_filter;
+      coverageRows.push([
+        "主题关系分列（正向已证 / 负向已证 / 反证争议 / 待核）",
+        `${formatInt(tf.verified_positive_events)} / ${formatInt(tf.verified_negative_events)} / ${formatInt(tf.disputed_or_counter_events)} / ${formatInt(tf.candidate_unverified_events)}（截至 ${tf.effective_research_date}）`,
+      ]);
+      coverageRows.push(["主题筛选口径", tf.pit_note]);
+    }
     summary.append(
       createEvidenceBlock({
         summary: "观察窗口覆盖",
         open: true,
-        rows: [
-          ["观察日", result.target_session],
-          ["状态", statusLabel(result.status)],
-          [
-            changesOnly ? "发现变化的证券" : "活动证券",
-            formatInt(result.total),
-          ],
-          ["完整覆盖会话", formatInt(result.observed_sessions)],
-          ["独立身份缺口", formatInt(result.unresolved_event_count)],
-        ],
+        rows: coverageRows,
       }),
     );
     if (!changesOnly) {
@@ -1765,9 +2072,24 @@ export function mount(root, context = {}) {
     renderDataTable(samples, {
       columns: [
         { key: "source_symbol", label: "证券" },
-        { key: "latest_t0_session", label: "最新T0" },
+        {
+          key: "latest_t0_session",
+          label: "最新全局T0",
+          render: (row) =>
+            row.group_filter_active && row.latest_t0_matches_filter === false
+              ? `${row.latest_t0_session}（非当前组；组内匹配 ${row.latest_matched_t0_session || "—"}）`
+              : row.latest_t0_session,
+        },
         { key: "earliest_active_t0_session", label: "最早活动T0" },
-        { key: "active_event_count", label: "活动样本", numeric: true },
+        {
+          key: "active_event_count",
+          label: "活动样本",
+          numeric: true,
+          render: (row) =>
+            row.group_filter_active
+              ? `${formatInt(row.matched_event_count || 0)} / ${formatInt(row.active_event_count)}`
+              : formatInt(row.active_event_count),
+        },
         { key: "age_latest", label: "最新日龄", numeric: true },
         {
           key: "day_return",
@@ -1862,10 +2184,25 @@ export function mount(root, context = {}) {
           ).append(actionBar);
         }
         const eventBlocks = item.events.map((event) => {
+          const matchBadge = item.group_filter_active
+            ? event.matches_group_filter
+              ? " · [命中当前筛选]"
+              : " · [同股其他活动T0，非当前筛选组]"
+            : "";
           const evBlock = createEvidenceBlock({
-            summary: `${event.birth_symbol} · T0 ${event.t0_session}`,
+            summary: `${event.birth_symbol} · T0 ${event.t0_session}${matchBadge}`,
             open: true,
             rows: [
+              ...(item.group_filter_active
+                ? [
+                    [
+                      "筛选归属",
+                      event.matches_group_filter
+                        ? "命中当前板块/主题筛选"
+                        : "非当前筛选组（同股全局活动样本，不计为组内事件）",
+                    ],
+                  ]
+                : []),
               ["官方会话日龄", event.age],
               ["剩余会话", 30 - event.age],
               ["身份状态", statusLabel(event.identity_state)],
@@ -1906,7 +2243,10 @@ export function mount(root, context = {}) {
     });
   }
 
-  const refresh = () => load();
+  const refresh = () => {
+    syncFilters(activeTab);
+    load();
+  };
   trackingSort.addEventListener("change", refresh);
   ageMin.addEventListener("change", refresh);
   ageMax.addEventListener("change", refresh);
@@ -1918,7 +2258,9 @@ export function mount(root, context = {}) {
   fromDate.addEventListener("change", refresh);
   untilDate.addEventListener("change", refresh);
   group.addEventListener("change", refresh);
+  statUnit.addEventListener("change", refresh);
   researchView.addEventListener("change", refresh);
+  historyClockMode.addEventListener("change", refresh);
   horizon.addEventListener("change", refresh);
   const unbindDate = subscribe("date-changing", refresh);
   const unbindData = subscribe("business-data-updated", refresh);
@@ -1941,7 +2283,9 @@ export function mount(root, context = {}) {
       fromDate.removeEventListener("change", refresh);
       untilDate.removeEventListener("change", refresh);
       group.removeEventListener("change", refresh);
+      statUnit.removeEventListener("change", refresh);
       researchView.removeEventListener("change", refresh);
+      historyClockMode.removeEventListener("change", refresh);
       horizon.removeEventListener("change", refresh);
     },
   };

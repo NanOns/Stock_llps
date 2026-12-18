@@ -296,6 +296,10 @@ def handle_limit_tracking_get(
         "age_min",
         "age_max",
         "theme_id",
+        "theme_scope",
+        "board_kind",
+        "board_native_id",
+        "research_date",
     }
     if changes_only:
         allowed.add("change")
@@ -326,8 +330,56 @@ def handle_limit_tracking_get(
         if values.get("theme_id") is not None
         else None
     )
+    theme_scope = str(values.get("theme_scope") or "VERIFIED_INDUSTRY").strip().upper()
+    if theme_scope not in {"VERIFIED_INDUSTRY", "ATTRIBUTED_EVENT"}:
+        raise err(
+            400,
+            "LIMIT_THEME_SCOPE_INVALID",
+            "主题筛选口径仅支持 VERIFIED_INDUSTRY / ATTRIBUTED_EVENT。",
+        )
+    board_kind = values.get("board_kind")
+    board_native_id = values.get("board_native_id")
+    if board_kind is not None:
+        board_kind = board_kind.strip().upper() or None
+    if board_native_id is not None:
+        board_native_id = board_native_id.strip() or None
+    if board_kind is not None and board_kind not in {"INDUSTRY", "CONCEPT"}:
+        raise err(
+            400,
+            "LIMIT_BOARD_FILTER_INVALID",
+            "追踪池板块筛选类型仅支持 INDUSTRY / CONCEPT。",
+        )
+    if (board_kind is None) != (board_native_id is None):
+        raise err(
+            400,
+            "LIMIT_BOARD_FILTER_INVALID",
+            "按板块筛选追踪池时须同时指定 board_kind 与 board_native_id。",
+        )
+    unresolved_only = values.get("unresolved") == "1"
+    if unresolved_only and (theme_id is not None or board_kind is not None):
+        raise err(
+            400,
+            "LIMIT_TRACKING_FILTER_UNSUPPORTED",
+            "未解析身份样本暂不支持叠加板块或主题筛选。",
+        )
     target = _iso_date(values.get("target_session"))
     _require_research_cutoff(target, research_cutoff)
+    research_date = None
+    if values.get("research_date") is not None:
+        today = datetime.now(timezone(timedelta(hours=8))).date()
+        research_date = _iso_date(values.get("research_date"), "research_date")
+        if research_date > today:
+            raise err(
+                400,
+                "CATALYST_RESEARCH_DATE_INVALID",
+                "研究自然日不得晚于今天。",
+            )
+        if research_date < target:
+            raise err(
+                400,
+                "CATALYST_RESEARCH_DATE_INVALID",
+                "研究自然日不得早于观察日。",
+            )
     limit = _nonnegative_int(values.get("limit", "50"), "limit", 100)
     sort = values.get("sort", "LATEST")
     if sort not in LIMIT_TRACKING_SORTS:
@@ -342,11 +394,15 @@ def handle_limit_tracking_get(
         changes_only=changes_only,
         change_kind=change,
         symbol=symbol,
-        unresolved_only=values.get("unresolved") == "1",
+        unresolved_only=unresolved_only,
         sort=sort,
         age_min=age_min,
         age_max=age_max,
         theme_id=theme_id,
+        theme_scope=theme_scope,
+        board_kind=board_kind,
+        board_native_id=board_native_id,
+        research_date=research_date,
     )
 
 

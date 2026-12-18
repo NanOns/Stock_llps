@@ -1141,13 +1141,25 @@ def admit_daily_research(
             raise RuntimeError(
                 "EXTENSION_SCHEMA_NOT_APPLIED: 迁移 0129（auto_research_admission_day）尚未部署。"
             )
-        market_session = _market_anchor(cursor, cutoff=cutoff, clock=now)
+        detected_market_session = _market_anchor(cursor, cutoff=cutoff, clock=now)
         existing = read_daily_admission_state(cursor, research_date=research_day)
+        existing_anchor = (
+            existing.get("market_session") if existing.get("admitted") else None
+        )
+        # 相同自然日行情锚不可倒退，且候选收集锚与保存锚严格统一（防止旧 cutoff 候选污染新锚）
+        if existing_anchor is not None and (
+            detected_market_session is None or detected_market_session < existing_anchor
+        ):
+            market_session = existing_anchor
+        else:
+            market_session = detected_market_session
         effective_budget = resolve_effective_daily_budget(existing, budget)
         collected = collect_market_admission_candidates(
             cursor,
             research_date=research_day,
-            cutoff=cutoff,
+            cutoff=max(cutoff, market_session)
+            if market_session is not None
+            else cutoff,
             clock=now,
             market_session=market_session,
             submitted_theme_candidates=submitted_theme_candidates,
@@ -1189,7 +1201,7 @@ def admit_daily_research(
                     WHEN EXCLUDED.market_session IS NOT NULL
                          AND (
                              stock.auto_research_admission_day.market_session IS NULL
-                             OR EXCLUDED.market_session > stock.auto_research_admission_day.market_session
+                             OR EXCLUDED.market_session >= stock.auto_research_admission_day.market_session
                          )
                     THEN EXCLUDED.confirmed_t0_total
                     ELSE stock.auto_research_admission_day.confirmed_t0_total
@@ -1264,7 +1276,19 @@ def admit_daily_research(
                 VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                 ON CONFLICT (research_date, source_symbol, listing_start_key) DO UPDATE SET
                     is_historical_review = stock.auto_research_admission_stock.is_historical_review
-                        OR EXCLUDED.is_historical_review
+                        OR EXCLUDED.is_historical_review,
+                    primary_limit_event_id = CASE
+                        WHEN stock.auto_research_admission_stock.is_historical_review
+                             AND stock.auto_research_admission_stock.primary_limit_event_id IS NOT NULL
+                        THEN stock.auto_research_admission_stock.primary_limit_event_id
+                        WHEN EXCLUDED.is_historical_review
+                             AND EXCLUDED.primary_limit_event_id IS NOT NULL
+                        THEN EXCLUDED.primary_limit_event_id
+                        ELSE COALESCE(
+                            stock.auto_research_admission_stock.primary_limit_event_id,
+                            EXCLUDED.primary_limit_event_id
+                        )
+                    END
                 """,
                 (
                     research_day,

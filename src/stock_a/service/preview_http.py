@@ -4941,7 +4941,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, **result})
                 return
             if parsed.path == "/api/product/limit-up/history":
+                from datetime import timedelta
+
                 from stock_a.research.limit_research import OUTCOME_HORIZONS
+                from stock_a.storage.postgres.limit_commonality_history import (
+                    LIMIT_HISTORY_GROUP_BYS,
+                )
                 from stock_a.storage.postgres.limit_research import read_limit_history
 
                 values = _query(
@@ -4950,6 +4955,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "from",
                         "to",
                         "as_of",
+                        "research_date",
                         "horizon",
                         "group_by",
                         "sample_group",
@@ -4974,23 +4980,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     start > end
                     or end > as_of
                     or horizon not in OUTCOME_HORIZONS
-                    or group_by
-                    not in {
-                        "all",
-                        "board",
-                        "streak",
-                        "structure",
-                        "board_resonance",
-                        "one_word",
-                        "early",
-                        "catalyst",
-                        "financial",
-                        "market",
-                        "risk",
-                        "industry",
-                        "commonality_intensity",
-                        "participation_kind",
-                    }
+                    or group_by not in LIMIT_HISTORY_GROUP_BYS
                     or view not in {"RETROSPECTIVE", "AS_SAVED"}
                 ):
                     raise PreviewHttpError(
@@ -4998,6 +4988,24 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "LIMIT_HISTORY_QUERY_INVALID",
                         "历史研究日期、期限或分组无效",
                     )
+                research_date = None
+                if values.get("research_date") is not None:
+                    today = datetime.now(timezone(timedelta(hours=8))).date()
+                    research_date = _iso_date(
+                        values.get("research_date"), "research_date"
+                    )
+                    if research_date > today:
+                        raise PreviewHttpError(
+                            400,
+                            "CATALYST_RESEARCH_DATE_INVALID",
+                            "研究自然日不得晚于今天。",
+                        )
+                    if research_date < as_of:
+                        raise PreviewHttpError(
+                            400,
+                            "CATALYST_RESEARCH_DATE_INVALID",
+                            "研究自然日不得早于历史观察日 as_of。",
+                        )
                 sessions = _official_calendar(as_of)["sessions"]
                 if as_of not in sessions:
                     raise PreviewHttpError(
@@ -5036,6 +5044,7 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     horizon=horizon,
                     group_by=group_by,
                     view=view,
+                    research_date=research_date,
                     sample_group=values.get("sample_group"),
                     board_kind=board_kind,
                     board_native_id=board_native_id,
