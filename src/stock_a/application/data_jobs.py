@@ -6953,8 +6953,8 @@ def _execute_shared_production_chain_impl(
         ):
             return
         from stock_a.storage.postgres.limit_commonality import (
+            inspect_limit_commonality_days,
             persist_limit_board_commonality_for_session,
-            read_limit_commonality_refresh_days,
         )
 
         # 仅把已计划共性日与本轮显式触发日传入（首启严格限最近 30 会话 + 历史已产修订，绝不把旧 limit_candidate_day_set 全量扩窗）
@@ -6965,11 +6965,16 @@ def _execute_shared_production_chain_impl(
             )
             & session_set_cal
         )
-        commonality_days = read_limit_commonality_refresh_days(
+        commonality_states = inspect_limit_commonality_days(
             config,
             cutoff=cutoff,
             sessions=calendar_sessions,
             candidate_days=tuple(cand_days),
+        )
+        commonality_days = sorted(
+            day
+            for day, st in commonality_states.items()
+            if st.get("status") == "NEED_REFRESH"
         )
         handled_commonality_days: set[date] = set()
         for c_day in commonality_days:
@@ -7048,7 +7053,7 @@ def _execute_shared_production_chain_impl(
                         f"涨停专题市场共性({c_day})未闭合：{str(error)[:300]}",
                     )
                 )
-        # 收口已计划但无需重算（或未落入 refresh_days）的 LIMIT_COMMONALITY 单元，防止悬空 NOT_STARTED
+        # 收口已计划但未落入 refresh_days 的 LIMIT_COMMONALITY 单元：严格复用同一完成判据，绝不将缺绑定/缺覆盖/超范围冒充 COMPLETE
         for p_day in sorted(planned_limit_commonality_days - handled_commonality_days):
             if ("LIMIT_COMMONALITY", p_day) not in limit_units:
                 continue
@@ -7064,14 +7069,35 @@ def _execute_shared_production_chain_impl(
                     error=dep_err,
                     message_prefix=f"涨停市场共性({p_day})未闭合",
                 )
-            else:
+                continue
+            p_state = commonality_states.get(p_day) or {"status": "OUT_OF_SCOPE"}
+            p_status = str(p_state.get("status") or "OUT_OF_SCOPE")
+            if p_status == "ALREADY_COMPLETE":
+                exp_rows = int(p_state.get("expected_rows") or 0)
+                ver_rows = int(p_state.get("verified_rows") or 0)
                 _record_limit_stage_shared(
                     "LIMIT_COMMONALITY",
                     p_day,
-                    rows=0,
-                    expected_rows=0,
+                    rows=ver_rows,
+                    expected_rows=exp_rows,
                     quality="COMPLETE",
                     no_change=True,
+                )
+            else:
+                err_msg = f"涨停市场共性({p_day})未闭合：state={p_status}"
+                dep_err = DataJobError(
+                    "LIMIT_COMMONALITY_INCOMPLETE",
+                    err_msg,
+                    status=409,
+                )
+                _mark_limit_stage_failed(
+                    "LIMIT_COMMONALITY",
+                    p_day,
+                    error=dep_err,
+                    message_prefix=f"涨停市场共性({p_day})未闭合",
+                )
+                incomplete_stage_errors.append(
+                    ("LIMIT_COMMONALITY_INCOMPLETE", err_msg)
                 )
 
     def _run_unified_limit_finish() -> None:

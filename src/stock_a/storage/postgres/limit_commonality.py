@@ -108,11 +108,23 @@ def resolve_r03_board_snapshots_batch_in_cursor(
             ORDER BY target_session, updated_at DESC, job_id DESC
         )
         SELECT w.target_session,
-               CASE WHEN ln.completeness_status = 'COMPLETE'
-                    THEN ln.industry_snapshot_id
+               CASE WHEN ln.completeness_status = 'COMPLETE' THEN
+                    COALESCE(
+                        ln.industry_snapshot_id,
+                        CASE WHEN ls.status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+                                  AND ls.expected_rows = ls.verified_rows
+                                  AND (%s::timestamptz IS NULL OR ls.updated_at <= %s)
+                             THEN ls.industry_snapshot_id END
+                    )
                     ELSE ls.industry_snapshot_id END AS industry_snapshot_id,
-               CASE WHEN ln.completeness_status = 'COMPLETE'
-                    THEN ln.concept_snapshot_id
+               CASE WHEN ln.completeness_status = 'COMPLETE' THEN
+                    COALESCE(
+                        ln.concept_snapshot_id,
+                        CASE WHEN ls.status IN ('COMPLETED', 'ALREADY_COMPLETE', 'NO_CHANGE')
+                                  AND ls.expected_rows = ls.verified_rows
+                                  AND (%s::timestamptz IS NULL OR ls.updated_at <= %s)
+                             THEN ls.concept_snapshot_id END
+                    )
                     ELSE ls.concept_snapshot_id END AS concept_snapshot_id
         FROM wanted w
         LEFT JOIN ledger_native ln ON ln.target_session = w.target_session
@@ -127,7 +139,19 @@ def resolve_r03_board_snapshots_batch_in_cursor(
             AND (%s::timestamptz IS NULL OR ls.updated_at <= %s)
         )
         """,
-        (clean_days, clean_days, clean_days, clock, clock, clock, clock),
+        (
+            clean_days,
+            clean_days,
+            clean_days,
+            clock,
+            clock,
+            clock,
+            clock,
+            clock,
+            clock,
+            clock,
+            clock,
+        ),
     )
     out: dict[date, dict[str, int]] = {}
     all_snap_ids: set[int] = set()
@@ -297,7 +321,7 @@ def invalidate_limit_commonality_days_in_cursor(
     return int(cursor.rowcount or 0)
 
 
-def read_limit_commonality_refresh_days(
+def inspect_limit_commonality_days(
     config: Mapping[str, Any],
     *,
     cutoff: date,
@@ -305,16 +329,40 @@ def read_limit_commonality_refresh_days(
     candidate_days: Sequence[date] = (),
     explicit_maintenance_days: Sequence[date] = (),
     initial_window_sessions: int = INITIAL_COMMONALITY_WINDOW_SESSIONS,
-) -> list[date]:
-    """识别需要补算或重算共性窄表的合法交易日（首启严格限最近 30 官方会话；已产历史修订单独纳入；全目录×四桶业务键精确校验）。"""
+) -> dict[date, dict[str, Any]]:
+    """统一核验目标日集合的共性完成与待刷新状态（计划、刷新与收口复用同一判据）。"""
     valid_sessions = [d for d in sessions if d <= cutoff]
-    if not valid_sessions:
-        return []
     valid_set = set(valid_sessions)
-    recent_window = valid_sessions[-max(1, int(initial_window_sessions)) :]
+    recent_window = (
+        valid_sessions[-max(1, int(initial_window_sessions)) :]
+        if valid_sessions
+        else []
+    )
+    requested_days = sorted(
+        {d for d in (*candidate_days, *explicit_maintenance_days) if type(d) is date}
+    )
+    states: dict[date, dict[str, Any]] = {}
     with _transaction(config, write=False) as (_, cursor, _):
         if not commonality_schema_ready_in_cursor(cursor):
-            return []
+            for day in requested_days:
+                states[day] = {
+                    "status": "SCHEMA_NOT_DEPLOYED",
+                    "expected_rows": 0,
+                    "verified_rows": 0,
+                    "snapshot_ids": {},
+                }
+            return states
+
+        if not valid_sessions:
+            for day in requested_days:
+                states[day] = {
+                    "status": "OUT_OF_SCOPE",
+                    "expected_rows": 0,
+                    "verified_rows": 0,
+                    "snapshot_ids": {},
+                }
+            return states
+
         # 仅将历史已产或已登记完成态的日期纳入修订追踪，绝不因旧业务初始化 candidate_days 扩大首启 30 会话窗口
         existing_tracked_days: set[date] = set()
         cursor.execute(
@@ -353,8 +401,17 @@ def read_limit_commonality_refresh_days(
         probe_days = sorted(
             (scoped_base | candidate_in_scope | explicit_set) & valid_set
         )
+        probe_set = set(probe_days)
+        for day in requested_days:
+            if day not in probe_set:
+                states[day] = {
+                    "status": "OUT_OF_SCOPE",
+                    "expected_rows": 0,
+                    "verified_rows": 0,
+                    "snapshot_ids": {},
+                }
         if not probe_days:
-            return []
+            return states
 
         cursor.execute(
             """
@@ -365,15 +422,31 @@ def read_limit_commonality_refresh_days(
             (probe_days,),
         )
         cov_by_day = {day: computed_at for day, computed_at in cursor.fetchall()}
+        for day in probe_days:
+            if day not in cov_by_day:
+                states[day] = {
+                    "status": "MISSING_OR_STALE_BIRTH_COVERAGE",
+                    "expected_rows": 0,
+                    "verified_rows": 0,
+                    "snapshot_ids": {},
+                }
         if not cov_by_day:
-            return []
+            return states
 
         cov_days = sorted(cov_by_day.keys())
         snaps_by_day = resolve_r03_board_snapshots_batch_in_cursor(
             cursor, sessions=cov_days
         )
+        for day in cov_days:
+            if day not in snaps_by_day:
+                states[day] = {
+                    "status": "MISSING_R03_BINDING",
+                    "expected_rows": 0,
+                    "verified_rows": 0,
+                    "snapshot_ids": {},
+                }
         if not snaps_by_day:
-            return []
+            return states
 
         target_days = sorted(snaps_by_day.keys())
         # 全业务键精确比对：核对每个目标日的 (board_kind, board_native_id, security_board, snapshot_id)
@@ -384,7 +457,9 @@ def read_limit_commonality_refresh_days(
             for bkind, snap_id in snaps_by_day[day].items()
             if bkind in COMMONALITY_BOARD_KINDS
         ]
-        key_diff_by_day: dict[date, tuple[int, int, int, int, datetime | None]] = {}
+        key_diff_by_day: dict[
+            date, tuple[int, int, int, int, int, datetime | None]
+        ] = {}
         if day_kind_pairs:
             cursor.execute(
                 """
@@ -422,6 +497,7 @@ def read_limit_commonality_refresh_days(
                 )
                 SELECT trade_date,
                        COUNT(*) FILTER (WHERE in_expected) AS exp_cnt,
+                       COUNT(*) FILTER (WHERE in_actual) AS act_cnt,
                        COUNT(*) FILTER (WHERE in_expected AND NOT in_actual) AS missing_cnt,
                        COUNT(*) FILTER (WHERE in_actual AND NOT in_expected) AS extra_cnt,
                        COUNT(*) FILTER (WHERE snap_mismatch) AS snap_mismatch_cnt,
@@ -440,6 +516,7 @@ def read_limit_commonality_refresh_days(
             for (
                 day,
                 exp_cnt,
+                act_cnt,
                 miss_cnt,
                 extra_cnt,
                 snap_mis,
@@ -447,6 +524,7 @@ def read_limit_commonality_refresh_days(
             ) in cursor.fetchall():
                 key_diff_by_day[day] = (
                     int(exp_cnt or 0),
+                    int(act_cnt or 0),
                     int(miss_cnt or 0),
                     int(extra_cnt or 0),
                     int(snap_mis or 0),
@@ -479,40 +557,66 @@ def read_limit_commonality_refresh_days(
                     last_v,
                 )
 
-        need_days: list[date] = []
         for day in target_days:
             snaps = snaps_by_day[day]
             cov_comp = cov_by_day[day]
-            exp_cnt, miss_cnt, extra_cnt, snap_mis, min_comp = key_diff_by_day.get(
-                day, (0, 0, 0, 0, None)
+            exp_cnt, act_cnt, miss_cnt, extra_cnt, snap_mis, min_comp = (
+                key_diff_by_day.get(day, (0, 0, 0, 0, 0, None))
             )
+            needs_refresh = False
             # 1. 全目录×四桶业务键精确一致（缺键、多键、快照失配一律重算）
             if miss_cnt > 0 or extra_cnt > 0 or snap_mis > 0:
-                need_days.append(day)
-                continue
-
+                needs_refresh = True
             # 2. 核对完成水位（复用 module_session_completeness，同输入重确认后下次 0 工作）
-            if has_completeness:
+            elif has_completeness:
                 mc = completeness_by_day.get(day)
                 if mc is None:
-                    need_days.append(day)
-                    continue
-                cstat, mc_ind, mc_con, mc_rcnt, mc_ercnt, last_v = mc
-                if (
-                    cstat != "COMPLETE"
-                    or mc_ind != snaps.get("INDUSTRY")
-                    or mc_con != snaps.get("CONCEPT")
-                    or mc_rcnt != exp_cnt
-                    or mc_ercnt != exp_cnt
-                    or last_v < cov_comp
-                ):
-                    need_days.append(day)
-                    continue
+                    needs_refresh = True
+                else:
+                    cstat, mc_ind, mc_con, mc_rcnt, mc_ercnt, last_v = mc
+                    if (
+                        cstat != "COMPLETE"
+                        or mc_ind != snaps.get("INDUSTRY")
+                        or mc_con != snaps.get("CONCEPT")
+                        or mc_rcnt != exp_cnt
+                        or mc_ercnt != exp_cnt
+                        or last_v < cov_comp
+                    ):
+                        needs_refresh = True
             else:
                 if exp_cnt > 0 and (min_comp is None or min_comp < cov_comp):
-                    need_days.append(day)
-                    continue
-        return need_days
+                    needs_refresh = True
+
+            states[day] = {
+                "status": "NEED_REFRESH" if needs_refresh else "ALREADY_COMPLETE",
+                "expected_rows": exp_cnt,
+                "verified_rows": act_cnt,
+                "snapshot_ids": dict(snaps),
+            }
+        return states
+
+
+def read_limit_commonality_refresh_days(
+    config: Mapping[str, Any],
+    *,
+    cutoff: date,
+    sessions: Sequence[date],
+    candidate_days: Sequence[date] = (),
+    explicit_maintenance_days: Sequence[date] = (),
+    initial_window_sessions: int = INITIAL_COMMONALITY_WINDOW_SESSIONS,
+) -> list[date]:
+    """识别需要补算或重算共性窄表的合法交易日（首启严格限最近 30 官方会话；已产历史修订单独纳入；全目录×四桶业务键精确校验）。"""
+    states = inspect_limit_commonality_days(
+        config,
+        cutoff=cutoff,
+        sessions=sessions,
+        candidate_days=candidate_days,
+        explicit_maintenance_days=explicit_maintenance_days,
+        initial_window_sessions=initial_window_sessions,
+    )
+    return sorted(
+        day for day, st in states.items() if st.get("status") == "NEED_REFRESH"
+    )
 
 
 def persist_limit_board_commonality_for_session(
@@ -945,10 +1049,10 @@ def persist_limit_board_commonality_for_session(
                     module_code, scope_key, target_session, completeness_status,
                     row_count, expected_row_count,
                     industry_snapshot_id, concept_snapshot_id,
-                    invalidated_reason, verified_research_cutoff,
+                    invalidated_reason,
                     last_verified_at, updated_at
                 )
-                VALUES (%s, 'DEFAULT', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, 'DEFAULT', %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (module_code, scope_key, target_session)
                 DO UPDATE SET
                     completeness_status = EXCLUDED.completeness_status,
@@ -957,7 +1061,6 @@ def persist_limit_board_commonality_for_session(
                     industry_snapshot_id = EXCLUDED.industry_snapshot_id,
                     concept_snapshot_id = EXCLUDED.concept_snapshot_id,
                     invalidated_reason = EXCLUDED.invalidated_reason,
-                    verified_research_cutoff = EXCLUDED.verified_research_cutoff,
                     last_verified_at = EXCLUDED.last_verified_at,
                     updated_at = EXCLUDED.updated_at
                 """,
@@ -970,7 +1073,6 @@ def persist_limit_board_commonality_for_session(
                     snaps.get("INDUSTRY"),
                     snaps.get("CONCEPT"),
                     inv_reason,
-                    cutoff,
                     computed_at,
                     computed_at,
                 ),

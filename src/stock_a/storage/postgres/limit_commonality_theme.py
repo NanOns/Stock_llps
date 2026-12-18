@@ -696,10 +696,20 @@ def _load_bounded_financial_comparison_in_cursor(
             val_avail=val_avail,
             clock=clock,
         )
-        entry["financial_status"] = "AVAILABLE" if quality else "PARTIAL"
-        entry["quality_note"] = (
-            f"报告期 {entry['latest_report_end']}（披露 {entry['published_date'] or '未知'}；质量 {quality}，仅展示原生指标不推断分产品订单）"
+        has_profit_visible = any(
+            v is not None
+            for v in (entry["roe_avg"], entry["np_margin"], entry["gp_margin"])
         )
+        if has_profit_visible:
+            entry["financial_status"] = "AVAILABLE" if quality else "PARTIAL"
+            entry["quality_note"] = (
+                f"报告期 {entry['latest_report_end']}（披露 {entry['published_date'] or '未知'}；质量 {quality}，仅展示原生指标不推断分产品订单）"
+            )
+        else:
+            entry["financial_status"] = "PARTIAL"
+            entry["quality_note"] = (
+                f"报告期 {entry['latest_report_end']} 盈利指标因披露时钟未到或冲突暂不可见（质量 {quality or 'UNKNOWN'}）。"
+            )
 
     # 2. 最新可见成长季报（同上市段 + 时钟门禁）
     cursor.execute(
@@ -1427,6 +1437,8 @@ def read_limit_commonality_theme_members(
         non_limit_candidate_unverified_count = 0
         non_limit_disputed_count = 0
         non_limit_ineligible_count = 0
+        non_limit_unknown_eligibility_count = 0
+        non_limit_coverage_available: bool | None = None
 
         if scope == "LIMIT_UP":
             candidate_subjects = [
@@ -1462,8 +1474,10 @@ def read_limit_commonality_theme_members(
                 else:
                     non_limit_candidate_unverified_count += 1
 
-            # 复用现役 limit_eligibility 批量核验该小集合当日可评估资格与上市段一致性
+            # 复用现役 limit_eligibility 与 _classify 严格三态核验该小集合当日可评估资格与上市段一致性
             if verified_non_t0:
+                from stock_a.research.limit_research import _classify
+
                 cursor.execute(
                     """
                     SELECT directory_capture_id, stock_basic_capture_id
@@ -1473,6 +1487,7 @@ def read_limit_commonality_theme_members(
                     (session,),
                 )
                 cov_row = cursor.fetchone()
+                non_limit_coverage_available = cov_row is not None
                 if cov_row:
                     ev_map, ls_map, _in_dir = load_limit_symbol_evidence_in_cursor(
                         cursor,
@@ -1486,25 +1501,24 @@ def read_limit_commonality_theme_members(
                         sym, rel_ls = subj
                         ev_obj = ev_map.get(sym)
                         cur_ls = ls_map.get(sym)
-                        # 同上市段且当日非已证停牌/无涨跌幅限制/退市/ST/北交所/涨停
-                        if (
-                            ev_obj is not None
-                            and cur_ls == rel_ls
-                            and getattr(ev_obj, "listing_proven", False) is True
-                            and getattr(ev_obj, "security_type", None) == "STOCK"
-                            and getattr(ev_obj, "is_st", None) is not True
-                            and getattr(ev_obj, "board", None)
-                            in {"MAIN_BOARD", "GEM", "STAR_BOARD"}
-                            and getattr(ev_obj, "limit_status", None)
-                            not in {"NA_SUSPENDED", "NA_NO_PRICE_LIMIT"}
-                            and getattr(ev_obj, "close_limit_up", None) != "TRUE"
-                        ):
+                        if ev_obj is None or cur_ls != rel_ls:
+                            non_limit_unknown_eligibility_count += 1
+                            continue
+                        cls_result = _classify(ev_obj)
+                        if cls_result == "close_not_limit_up":
                             candidate_subjects.append(subj)
+                        elif cls_result in {
+                            "unknown_eligibility",
+                            "unknown_st",
+                            "missing_raw_or_limit",
+                            "unknown_limit",
+                        }:
+                            non_limit_unknown_eligibility_count += 1
                         else:
                             non_limit_ineligible_count += 1
                 else:
-                    # 当日涨停覆盖未计算时仍保留已证产业关系观察，但明确资格状态未知
-                    candidate_subjects = list(verified_non_t0)
+                    # 当日无有效涨停覆盖时绝不把未知混作已证非涨停，全部单列未知资格
+                    non_limit_unknown_eligibility_count += len(verified_non_t0)
 
         # 8. 批量加载正式 D0/D1/D2/RPS/LOO/Risk/Priority 信号（复用 members 子模块）
         cand_syms = [s[0] for s in candidate_subjects]
@@ -1643,6 +1657,8 @@ def read_limit_commonality_theme_members(
                 "non_limit_candidate_unverified_excluded_count": non_limit_candidate_unverified_count,
                 "non_limit_disputed_excluded_count": non_limit_disputed_count,
                 "non_limit_ineligible_excluded_count": non_limit_ineligible_count,
+                "non_limit_unknown_eligibility_excluded_count": non_limit_unknown_eligibility_count,
+                "non_limit_coverage_available": non_limit_coverage_available,
                 "peer_category_counts": peer_category_counts
                 if scope == "NON_LIMIT_UP"
                 else None,

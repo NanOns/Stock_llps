@@ -179,6 +179,18 @@ def _load_formal_signals_and_context_batch_in_cursor(
             WHERE %s::date IS NOT NULL
               AND r.session_date = %s
               AND r.source_symbol = ANY(%s::text[])
+        ), pulse_latest AS (
+            SELECT DISTINCT ON (pt.source_symbol)
+                   pt.source_symbol,
+                   pt.rps5_change_state,
+                   pt.rps20_change_state
+            FROM stock.source_rps_pulse_t0_change_facts pt
+            WHERE %s
+              AND %s::date IS NOT NULL
+              AND pt.target_session = %s
+              AND pt.previous_session = %s
+              AND pt.source_symbol = ANY(%s::text[])
+            ORDER BY pt.source_symbol, pt.recorded_at DESC
         )
         SELECT s.source_symbol,
                qc.capture_id AS qfq_capture_id,
@@ -218,17 +230,7 @@ def _load_formal_signals_and_context_batch_in_cursor(
          AND px.target_session = %s
          AND px.source_symbol = s.source_symbol
          AND px.price_capture_id = pr.qfq_source_capture_id
-        LEFT JOIN LATERAL (
-            SELECT pt.rps5_change_state, pt.rps20_change_state
-            FROM stock.source_rps_pulse_t0_change_facts pt
-            WHERE %s
-              AND %s::date IS NOT NULL
-              AND pt.target_session = %s
-              AND pt.previous_session = %s
-              AND pt.source_symbol = s.source_symbol
-            ORDER BY pt.recorded_at DESC
-            LIMIT 1
-        ) pulse ON TRUE
+        LEFT JOIN pulse_latest pulse ON pulse.source_symbol = s.source_symbol
         LEFT JOIN stock.stock_risk_day_facts r
           ON %s
          AND r.target_session = %s
@@ -250,6 +252,11 @@ def _load_formal_signals_and_context_batch_in_cursor(
             prev_session,
             prev_session,
             clean_symbols,
+            rps_pulse_ready,
+            prev_session,
+            session,
+            prev_session,
+            clean_symbols,
             cutoff,
             core_ready,
             session,
@@ -257,10 +264,6 @@ def _load_formal_signals_and_context_batch_in_cursor(
             session,
             prev_xsec_ready,
             prev_session,
-            prev_session,
-            rps_pulse_ready,
-            prev_session,
-            session,
             prev_session,
             d2_ready,
             session,

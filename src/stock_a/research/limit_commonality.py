@@ -198,6 +198,9 @@ def aggregate_board_commonality_day(
                 bucket_members["UNKNOWN"] += 1
                 if sym in extra_confirmed:
                     unknown_extra_confirmed += 1
+                elif cls == "excluded_bj" or str(sym).upper().startswith("BJ."):
+                    # 北交所按合同明确排除于涨停研究范围，仅计入 UNKNOWN 成员总数，绝不误计为未知资格
+                    pass
                 elif cls == "unknown_eligibility":
                     bucket_counts["UNKNOWN"]["unknown_eligibility"] += 1
                 elif cls == "excluded_st":
