@@ -1219,7 +1219,12 @@ export function mount(root, context = {}) {
               ],
               ["达峰质量", statusLabel(row.peak_age_quality)],
               ["市场参照指数", row.market_benchmark_symbol],
-              ["市场收益", formatPercent(row.market_return)],
+              [
+                "市场收益",
+                row.market_quality === "NOT_COMPUTED"
+                  ? "待刷新"
+                  : formatPercent(row.market_return),
+              ],
               [
                 "市场超额",
                 metricValOrPending(
@@ -1229,7 +1234,12 @@ export function mount(root, context = {}) {
               ],
               ["市场基准质量", statusLabel(row.market_quality)],
               ["固定行业参照", row.sector_benchmark_ref],
-              ["行业收益", formatPercent(row.sector_return)],
+              [
+                "行业收益",
+                row.sector_quality === "NOT_COMPUTED"
+                  ? "待刷新"
+                  : formatPercent(row.sector_return),
+              ],
               [
                 "行业超额",
                 metricValOrPending(
@@ -1251,7 +1261,12 @@ export function mount(root, context = {}) {
                   formatInt(row.relimit_count),
                 ),
               ],
-              ["再次涨停次数下界", formatInt(row.relimit_count_lower_bound)],
+              [
+                "再次涨停次数下界",
+                row.relimit_quality === "NOT_COMPUTED"
+                  ? "待刷新"
+                  : formatInt(row.relimit_count_lower_bound),
+              ],
               ["再次涨停质量", statusLabel(row.relimit_quality)],
               ...[
                 ["端点原因", "endpoint"],
@@ -1618,9 +1633,29 @@ export function mount(root, context = {}) {
               "来源名录范围的描述性计数，未进行样本匹配",
           ],
           [
-            "完整覆盖 / 已评价 / 应覆盖会话",
+            "全市场完整覆盖 / 已评价 / 应覆盖会话（背景）",
             `${formatInt(comparison.complete_sessions)} / ${formatInt(comparison.evaluated_sessions)} / ${formatInt(comparison.expected_sessions)}`,
           ],
+          ...(comparison.scope_coverage?.board_filter
+            ? [
+                [
+                  "选定板块绑定 / 目录命中 / 可评估完整 / 请求窗口",
+                  `${comparison.scope_coverage.board_filter.binding_status} · 绑定 ${formatInt(comparison.scope_coverage.board_filter.bound_sessions)} / 目录 ${formatInt(comparison.scope_coverage.board_filter.catalog_found_sessions)} / 可评估完整 ${formatInt(comparison.scope_coverage.board_filter.evaluable_complete_sessions)} / 窗口 ${formatInt(comparison.scope_coverage.requested_window_sessions)}`,
+                ],
+                [
+                  "选定板块覆盖说明",
+                  comparison.scope_coverage.board_filter.pit_note,
+                ],
+              ]
+            : []),
+          ...(comparison.scope_coverage?.theme_filter
+            ? [
+                [
+                  "选定产业主题范围说明",
+                  comparison.scope_coverage.theme_filter.note,
+                ],
+              ]
+            : []),
           ...(result.saved_before
             ? [
                 [
@@ -1629,15 +1664,21 @@ export function mount(root, context = {}) {
                 ],
               ]
             : []),
-          ["可枚举名录会话", formatInt(comparison.sessions_with_roster_counts)],
-          ["名录内可评估证券日", formatInt(comparison.assessable_stock_days)],
           [
-            "名录内确认未涨停证券日",
+            "全市场可枚举名录会话（背景）",
+            formatInt(comparison.sessions_with_roster_counts),
+          ],
+          [
+            "全市场名录内可评估证券日（背景）",
+            formatInt(comparison.assessable_stock_days),
+          ],
+          [
+            "全市场名录内确认未涨停证券日（背景）",
             formatInt(comparison.confirmed_non_limit_stock_days),
           ],
-          ["对照口径", "来源名录范围的描述性计数，未进行样本匹配"],
+          ["对照口径", "同域非涨停对照与全市场背景分列，未进行样本匹配"],
           [
-            "同期名录内非涨停 Cohort 证券日",
+            "同域非涨停 Cohort 证券日（对照）",
             formatInt(comparison.non_limit_cohort_candidates),
           ],
           [
@@ -1739,10 +1780,14 @@ export function mount(root, context = {}) {
       UNVERIFIED_OR_NONE: "无已证产业关系或待核",
       UNKNOWN_IDENTITY: "上市段未知",
       NO_POST_OBSERVATION: "无 T0 后观察记录",
-      POST_RISK_OR_LIMIT_DOWN_NO_RESTART:
-        "后发风险上升/跌停且无二次启动（后发特征）",
-      POST_OBSERVED_NO_RESTART_OR_RISK_UP:
-        "后发观察无二次启动或风险上升（后发特征）",
+      POST_RISK_WORSENED_OR_LIMIT_DOWN_NO_RESTART:
+        "后发风险恶化/跌停且无二次启动（后发特征）",
+      POST_OBSERVED_NO_RESTART_OR_RISK_WORSENED:
+        "窗口成熟完整且无二次启动或风险恶化/跌停（后发特征）",
+      POST_WINDOW_NOT_DUE_NO_EVENT_YET:
+        "观察窗口未到期且暂未发生启动或风险恶化（未成熟）",
+      POST_OBSERVATION_INCOMPLETE_OR_UNKNOWN:
+        "后发观察缺日/身份断裂或风险/结构证据不足（未知）",
       ...FINANCIAL_CHANGE_LABELS,
       DEFENSIVE: "防御",
       EXPANSIVE: "扩张",

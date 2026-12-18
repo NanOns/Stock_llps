@@ -4295,23 +4295,18 @@ def read_limit_event(
                 unavailable_horizons.add(row["horizon"])
                 continue
             ep_q = row.get("endpoint_quality")
-            mkt_q = (
-                "NOT_COMPUTED"
-                if "NOT_COMPUTED" in (ep_q, row.get("market_quality"))
-                else row.get("market_quality")
-            )
-            sec_q = (
-                "NOT_COMPUTED"
-                if "NOT_COMPUTED" in (ep_q, row.get("sector_quality"))
-                else row.get("sector_quality")
-            )
+            mkt_raw_q = row.get("market_quality")
+            sec_raw_q = row.get("sector_quality")
+            relimit_q = row.get("relimit_quality")
+            mkt_q = "NOT_COMPUTED" if "NOT_COMPUTED" in (ep_q, mkt_raw_q) else mkt_raw_q
+            sec_q = "NOT_COMPUTED" if "NOT_COMPUTED" in (ep_q, sec_raw_q) else sec_raw_q
             metric_qual_map = {
                 "end_return": ep_q,
                 "mfe": row.get("mfe_quality"),
                 "mae": row.get("mae_quality"),
                 "mdd": row.get("mdd_quality"),
                 "peak_age": row.get("peak_age_quality"),
-                "relimit_count": row.get("relimit_quality"),
+                "relimit_count": relimit_q,
                 "market_excess": mkt_q,
                 "sector_excess": sec_q,
             }
@@ -4322,16 +4317,23 @@ def read_limit_event(
             ]
             if ep_q == "NOT_COMPUTED":
                 row["end_return"] = None
+            if mkt_raw_q == "NOT_COMPUTED":
+                row["market_return"] = None
             if mkt_q == "NOT_COMPUTED":
                 row["market_excess"] = None
+            if sec_raw_q == "NOT_COMPUTED":
+                row["sector_return"] = None
             if sec_q == "NOT_COMPUTED":
                 row["sector_excess"] = None
+            if relimit_q == "NOT_COMPUTED":
+                row["ever_relimit"] = None
+                row["relimit_count"] = None
+                row["relimit_count_lower_bound"] = None
             for metric_field, qual_key in (
                 ("mfe", "mfe_quality"),
                 ("mae", "mae_quality"),
                 ("mdd", "mdd_quality"),
                 ("peak_age", "peak_age_quality"),
-                ("relimit_count", "relimit_quality"),
             ):
                 if row.get(qual_key) == "NOT_COMPUTED":
                     row[metric_field] = None

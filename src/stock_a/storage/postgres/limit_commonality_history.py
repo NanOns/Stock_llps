@@ -704,16 +704,98 @@ def read_limit_history(
                     "note": "未选定单一板块组；多板块重叠仅作市场层描述，不代表单一客观组制度超额强度，请先选择板块组。",
                 }
 
+        board_clock = (
+            saved_before - timedelta(microseconds=1)
+            if saved_before is not None
+            else None
+        )
         board_bound_sessions_count: int | None = None
+        board_catalog_sessions_count: int | None = None
+        board_replaced_sessions = 0
+        board_binding_status: str | None = None
+        board_name: str | None = None
+        board_binding_days: list[date] = []
+        board_binding_sids: list[int] = []
+        window_catalog_days: list[date] = []
         if board_filter_active:
+            session_idx_map = {d: i for i, d in enumerate(sessions)}
+            prev_sessions_needed = {
+                sessions[idx - 1]
+                for d in window
+                if (idx := session_idx_map.get(d)) is not None and idx > 0
+            }
+            all_board_query_days = sorted(set(window) | prev_sessions_needed)
             snaps_map = resolve_r03_board_snapshots_batch_in_cursor(
-                cursor, sessions=window, clock=saved_before
+                cursor, sessions=all_board_query_days, clock=board_clock
             )
-            board_bound_sessions_count = sum(
-                1
-                for day in window
+            all_bound_snaps = {
+                day: snaps_map[day][str(board_kind)]
+                for day in all_board_query_days
                 if snaps_map.get(day, {}).get(str(board_kind)) is not None
+            }
+            window_bound_snaps = {
+                day: all_bound_snaps[day] for day in window if day in all_bound_snaps
+            }
+            if saved_before is not None and len(window_bound_snaps) < len(window):
+                missing_days = [d for d in window if d not in window_bound_snaps]
+                current_snaps_map = resolve_r03_board_snapshots_batch_in_cursor(
+                    cursor, sessions=missing_days, clock=None
+                )
+                board_replaced_sessions = sum(
+                    1
+                    for d in missing_days
+                    if current_snaps_map.get(d, {}).get(str(board_kind)) is not None
+                )
+            unique_sids = sorted(set(all_bound_snaps.values()))
+            catalog_sids: set[int] = set()
+            if unique_sids:
+                cursor.execute(
+                    """
+                    SELECT snapshot_id, board_name
+                    FROM stock.tdx_sector_catalog
+                    WHERE snapshot_id = ANY(%s::bigint[])
+                      AND board_kind = %s
+                      AND board_native_id = %s
+                    ORDER BY snapshot_id DESC
+                    """,
+                    (unique_sids, board_kind, board_native_id),
+                )
+                for sid, bname in cursor.fetchall():
+                    catalog_sids.add(int(sid))
+                    if board_name is None and bname:
+                        board_name = str(bname)
+            window_catalog_days = [
+                day for day in window if window_bound_snaps.get(day) in catalog_sids
+            ]
+            board_bound_sessions_count = len(window_bound_snaps)
+            board_catalog_sessions_count = len(window_catalog_days)
+            board_binding_days = sorted(all_bound_snaps.keys())
+            board_binding_sids = [all_bound_snaps[d] for d in board_binding_days]
+            if not window:
+                board_binding_status = "NO_WINDOW_SESSIONS"
+            elif board_bound_sessions_count == 0:
+                board_binding_status = (
+                    "HISTORY_UNAVAILABLE"
+                    if saved_before is not None and board_replaced_sessions > 0
+                    else "UNKNOWN_BINDING_MISSING"
+                )
+            elif board_catalog_sessions_count == 0:
+                board_binding_status = "UNKNOWN_CATALOG_MISSING"
+            elif board_bound_sessions_count < len(
+                window
+            ) or board_catalog_sessions_count < len(window):
+                board_binding_status = "PARTIAL_BINDING"
+            else:
+                board_binding_status = "COMPLETE_BINDING"
+
+        theme_name: str | None = None
+        if theme_filter_active:
+            cursor.execute(
+                "SELECT name FROM stock.catalyst_theme WHERE theme_id = %s",
+                (theme_id,),
             )
+            trow = cursor.fetchone()
+            theme_name = str(trow[0]) if trow and trow[0] else None
 
         # M08-01：commonality_intensity 与 participation_kind 严格区分选定客观组与市场层
         if group_by == "commonality_intensity":
@@ -791,50 +873,24 @@ def read_limit_history(
                         SELECT ps.prev_session,
                                EXISTS (
                                    SELECT 1
-                                   FROM stock.module_session_completeness pmc
+                                   FROM board_bindings pbb
                                    JOIN stock.tdx_sector_catalog ptc
-                                     ON ptc.board_kind = bounds.board_kind
+                                     ON ptc.snapshot_id = pbb.snapshot_id
+                                    AND ptc.board_kind = bounds.board_kind
                                     AND ptc.board_native_id = bounds.board_native_id
-                                    AND ptc.snapshot_id = CASE bounds.board_kind
-                                        WHEN 'INDUSTRY' THEN pmc.industry_snapshot_id
-                                        ELSE pmc.concept_snapshot_id
-                                    END
-                                   JOIN stock.tdx_sector_source_snapshots psnap
-                                     ON psnap.id = ptc.snapshot_id
-                                   WHERE pmc.module_code = 'R03_SECTOR_NATIVE'
-                                     AND pmc.scope_key = 'DEFAULT'
-                                     AND pmc.target_session = ps.prev_session
-                                     AND pmc.completeness_status = 'COMPLETE'
-                                     AND (bounds.saved_before IS NULL OR (
-                                         pmc.last_verified_at IS NOT NULL
-                                         AND pmc.last_verified_at < bounds.saved_before
-                                         AND psnap.captured_at < bounds.saved_before
-                                     ))
+                                   WHERE pbb.trade_date = ps.prev_session
                                ) AS prev_board_catalog_ready,
                                EXISTS (
                                    SELECT 1
-                                   FROM stock.module_session_completeness pmc
+                                   FROM board_bindings pbb
                                    JOIN stock.tdx_sector_catalog ptc
-                                     ON ptc.board_kind = bounds.board_kind
+                                     ON ptc.snapshot_id = pbb.snapshot_id
+                                    AND ptc.board_kind = bounds.board_kind
                                     AND ptc.board_native_id = bounds.board_native_id
-                                    AND ptc.snapshot_id = CASE bounds.board_kind
-                                        WHEN 'INDUSTRY' THEN pmc.industry_snapshot_id
-                                        ELSE pmc.concept_snapshot_id
-                                    END
                                    JOIN stock.tdx_sector_members ptm
                                      ON ptm.catalog_id = ptc.id
                                     AND ptm.source_symbol = e.source_symbol
-                                   JOIN stock.tdx_sector_source_snapshots psnap
-                                     ON psnap.id = ptc.snapshot_id
-                                   WHERE pmc.module_code = 'R03_SECTOR_NATIVE'
-                                     AND pmc.scope_key = 'DEFAULT'
-                                     AND pmc.target_session = ps.prev_session
-                                     AND pmc.completeness_status = 'COMPLETE'
-                                     AND (bounds.saved_before IS NULL OR (
-                                         pmc.last_verified_at IS NOT NULL
-                                         AND pmc.last_verified_at < bounds.saved_before
-                                         AND psnap.captured_at < bounds.saved_before
-                                     ))
+                                   WHERE pbb.trade_date = ps.prev_session
                                ) AS prev_in_selected_board,
                                EXISTS (
                                    SELECT 1 FROM stock.limit_research_event pe
@@ -1194,21 +1250,92 @@ def read_limit_history(
                     SELECT
                         CASE
                             WHEN COUNT(m.trade_date) = 0 THEN 'NO_POST_OBSERVATION'
-                            WHEN MIN(m.age) FILTER (WHERE m.restart_anchor_id IS NOT NULL) IS NOT NULL THEN
-                                'POST_RESTART_AT_T_PLUS_' || (MIN(m.age) FILTER (WHERE m.restart_anchor_id IS NOT NULL))::text
-                            WHEN BOOL_OR(s.change_kinds && ARRAY['RISK_UP', 'LIMIT_DOWN']::text[]) THEN
-                                'POST_RISK_OR_LIMIT_DOWN_NO_RESTART'
-                            ELSE 'POST_OBSERVED_NO_RESTART_OR_RISK_UP'
+                            WHEN MIN(m.age) FILTER (
+                                WHERE m.identity_state = 'CONTINUOUS'
+                                  AND s.trade_date IS NOT NULL
+                                  AND m.restart_anchor_id IS NOT NULL
+                            ) IS NOT NULL THEN
+                                'POST_RESTART_AT_T_PLUS_' || (
+                                    MIN(m.age) FILTER (
+                                        WHERE m.identity_state = 'CONTINUOUS'
+                                          AND s.trade_date IS NOT NULL
+                                          AND m.restart_anchor_id IS NOT NULL
+                                    )
+                                )::text
+                            WHEN BOOL_OR(
+                                m.identity_state = 'CONTINUOUS'
+                                AND s.trade_date IS NOT NULL
+                                AND (
+                                    s.change_kinds && ARRAY['RISK_WORSENED', 'LIMIT_DOWN']::text[]
+                                    OR s.close_limit_down = 'TRUE'
+                                )
+                            ) THEN 'POST_RISK_WORSENED_OR_LIMIT_DOWN_NO_RESTART'
+                            WHEN k.due IS NULL THEN 'POST_WINDOW_NOT_DUE_NO_EVENT_YET'
+                            WHEN bounds.saved_before IS NULL
+                             AND COUNT(DISTINCT m.trade_date) = bounds.horizon
+                             AND BOOL_AND(
+                                 m.identity_state = 'CONTINUOUS'
+                                 AND s.trade_date IS NOT NULL
+                                 AND s.previous_session IS NOT NULL
+                                 AND s.close_limit_down IN ('FALSE', 'NA')
+                                 AND rf_cur.source_symbol IS NOT NULL
+                                 AND rf_prev.source_symbol IS NOT NULL
+                                 AND EXISTS (
+                                     SELECT 1 FROM stock.module_session_completeness mc
+                                     WHERE mc.module_code = 'D1'
+                                       AND mc.scope_key = 'DEFAULT'
+                                       AND mc.target_session = s.trade_date
+                                       AND mc.completeness_status = 'COMPLETE'
+                                 )
+                                 AND EXISTS (
+                                     SELECT 1 FROM stock.module_session_completeness mc
+                                     WHERE mc.module_code = 'D1'
+                                       AND mc.scope_key = 'DEFAULT'
+                                       AND mc.target_session = s.previous_session
+                                       AND mc.completeness_status = 'COMPLETE'
+                                 )
+                                 AND EXISTS (
+                                     SELECT 1 FROM stock.module_session_completeness mc
+                                     WHERE mc.module_code = 'D2_LIFECYCLE'
+                                       AND mc.scope_key = 'DEFAULT'
+                                       AND mc.target_session = s.trade_date
+                                       AND mc.completeness_status = 'COMPLETE'
+                                 )
+                                 AND EXISTS (
+                                     SELECT 1 FROM stock.module_session_completeness mc
+                                     WHERE mc.module_code = 'D2_LIFECYCLE'
+                                       AND mc.scope_key = 'DEFAULT'
+                                       AND mc.target_session = s.previous_session
+                                       AND mc.completeness_status = 'COMPLETE'
+                                 )
+                             ) THEN 'POST_OBSERVED_NO_RESTART_OR_RISK_WORSENED'
+                            ELSE 'POST_OBSERVATION_INCOMPLETE_OR_UNKNOWN'
                         END AS behavior_group
                     FROM stock.limit_event_observation m
                     JOIN stock.limit_tracking_day td
                       ON td.trade_date = m.trade_date AND NOT td.needs_refresh
                      AND (bounds.saved_before IS NULL OR td.computed_at < bounds.saved_before)
                     LEFT JOIN stock.limit_stock_day s
-                      ON s.trade_date = m.trade_date AND s.source_symbol = m.current_symbol
+                      ON s.trade_date = m.trade_date
+                     AND s.source_symbol = m.current_symbol
+                     AND m.identity_state = 'CONTINUOUS'
                      AND (bounds.saved_before IS NULL OR s.computed_at < bounds.saved_before)
+                    LEFT JOIN stock.stock_risk_day_facts rf_cur
+                      ON bounds.saved_before IS NULL
+                     AND s.trade_date IS NOT NULL
+                     AND rf_cur.source_symbol = s.source_symbol
+                     AND rf_cur.target_session = s.trade_date
+                     AND rf_cur.risk_quality = 'OBSERVED'
+                    LEFT JOIN stock.stock_risk_day_facts rf_prev
+                      ON bounds.saved_before IS NULL
+                     AND s.trade_date IS NOT NULL
+                     AND s.previous_session IS NOT NULL
+                     AND rf_prev.source_symbol = s.source_symbol
+                     AND rf_prev.target_session = s.previous_session
+                     AND rf_prev.risk_quality = 'OBSERVED'
                     WHERE m.limit_event_id = e.limit_event_id
                       AND m.age > 0
+                      AND m.age <= bounds.horizon
                       AND m.trade_date <= bounds.as_of
                       AND (k.due IS NULL OR m.trade_date <= k.due)
                 ) post_beh ON TRUE
@@ -1324,6 +1451,7 @@ def read_limit_history(
             ),
             expected AS (SELECT * FROM unnest(%s::date[], %s::date[]) AS k(birth, due)),
             sel_comm AS (SELECT * FROM unnest(%s::date[], %s::text[]) AS sc(trade_date, intensity_group)),
+            board_bindings AS (SELECT * FROM unnest(%s::date[], %s::bigint[]) AS bb(trade_date, snapshot_id)),
             base AS (
                 SELECT {group_column} AS group_key,
                        e.limit_event_id, e.source_symbol, e.listing_start, e.t0_session,
@@ -1351,16 +1479,19 @@ def read_limit_history(
                             THEN o.market_excess END AS market_excess,
                        CASE WHEN 'NOT_COMPUTED' NOT IN (o.endpoint_quality, o.sector_quality)
                             THEN o.sector_excess END AS sector_excess,
-                       o.ever_relimit,
+                       CASE WHEN o.relimit_quality <> 'NOT_COMPUTED' THEN o.ever_relimit END AS ever_relimit,
                        CASE WHEN o.relimit_quality <> 'NOT_COMPUTED' THEN o.relimit_count END AS relimit_count,
-                       o.relimit_count_lower_bound, o.relimit_quality,
+                       CASE WHEN o.relimit_quality IN ('OBSERVED', 'PARTIAL') THEN o.relimit_count_lower_bound END AS relimit_count_lower_bound,
+                       o.relimit_quality,
                        CASE WHEN o.peak_age_quality <> 'NOT_COMPUTED' THEN o.peak_age END AS peak_age,
                        o.peak_age_quality,
                        CASE WHEN o.relimit_quality <> 'NOT_COMPUTED' AND o.ever_relimit = 'TRUE' THEN 1
                             WHEN o.relimit_quality <> 'NOT_COMPUTED' AND o.ever_relimit = 'FALSE' THEN 0
                        END AS ever_relimit_value,
-                       CASE WHEN o.endpoint_kind = 'VERIFIED_TERMINAL_VALUE' THEN o.end_return END AS terminal_return,
-                       CASE WHEN o.endpoint_kind = 'SUSPENSION_ESTIMATE' THEN o.end_return END AS estimated_return
+                       CASE WHEN o.endpoint_kind = 'VERIFIED_TERMINAL_VALUE' AND o.endpoint_quality <> 'NOT_COMPUTED'
+                            THEN o.end_return END AS terminal_return,
+                       CASE WHEN o.endpoint_kind = 'SUSPENSION_ESTIMATE' AND o.endpoint_quality <> 'NOT_COMPUTED'
+                            THEN o.end_return END AS estimated_return
                 FROM stock.limit_research_event e
                 CROSS JOIN bounds
                 JOIN stock.limit_research_coverage_day c
@@ -1378,27 +1509,14 @@ def read_limit_history(
                   AND (
                       bounds.board_kind IS NULL OR bounds.board_native_id IS NULL OR EXISTS (
                           SELECT 1
-                          FROM stock.module_session_completeness f_mc
+                          FROM board_bindings f_bb
                           JOIN stock.tdx_sector_catalog f_tc
-                            ON f_tc.board_kind = bounds.board_kind
+                            ON f_tc.snapshot_id = f_bb.snapshot_id
+                           AND f_tc.board_kind = bounds.board_kind
                            AND f_tc.board_native_id = bounds.board_native_id
-                           AND f_tc.snapshot_id = CASE bounds.board_kind
-                               WHEN 'INDUSTRY' THEN f_mc.industry_snapshot_id
-                               ELSE f_mc.concept_snapshot_id
-                           END
-                          JOIN stock.tdx_sector_source_snapshots f_snap
-                            ON f_snap.id = f_tc.snapshot_id
                           JOIN stock.tdx_sector_members f_tm
                             ON f_tm.catalog_id = f_tc.id AND f_tm.source_symbol = e.source_symbol
-                          WHERE f_mc.module_code = 'R03_SECTOR_NATIVE'
-                            AND f_mc.scope_key = 'DEFAULT'
-                            AND f_mc.target_session = e.t0_session
-                            AND f_mc.completeness_status = 'COMPLETE'
-                            AND (bounds.saved_before IS NULL OR (
-                                f_mc.last_verified_at IS NOT NULL
-                                AND f_mc.last_verified_at < bounds.saved_before
-                                AND f_snap.captured_at < bounds.saved_before
-                            ))
+                          WHERE f_bb.trade_date = e.t0_session
                       )
                   )
                   AND (
@@ -1436,12 +1554,44 @@ def read_limit_history(
             list(due_by_birth.values()),
             sel_comm_days,
             sel_comm_labels,
+            board_binding_days,
+            board_binding_sids,
             list(window),
             theme_id,
             theme_id,
         )
 
         if sample_group is not None:
+            if board_filter_active and board_binding_status in {
+                "HISTORY_UNAVAILABLE",
+                "UNKNOWN_BINDING_MISSING",
+                "UNKNOWN_CATALOG_MISSING",
+            }:
+                return {
+                    "status": "HISTORY_UNAVAILABLE"
+                    if board_binding_status == "HISTORY_UNAVAILABLE"
+                    else "UNKNOWN",
+                    "total": None,
+                    "items": [],
+                    "as_of": as_of,
+                    "effective_research_date": effective_research_date,
+                    "evidence_clock_mode": evidence_clock_mode,
+                    "view": view,
+                    "group_by": group_by,
+                    "sample_group": sample_group,
+                    "scope_coverage": {
+                        "requested_window_sessions": len(window),
+                        "board_filter": {
+                            "board_kind": board_kind,
+                            "board_native_id": board_native_id,
+                            "board_name": board_name,
+                            "bound_sessions": board_bound_sessions_count,
+                            "catalog_found_sessions": board_catalog_sessions_count,
+                            "history_unavailable_sessions": board_replaced_sessions,
+                            "binding_status": board_binding_status,
+                        },
+                    },
+                }
             cursor.execute(
                 f"""
                 {base_sql}, matching AS (
@@ -1474,6 +1624,22 @@ def read_limit_history(
                 "view": view,
                 "group_by": group_by,
                 "sample_group": sample_group,
+                "scope_coverage": {
+                    "requested_window_sessions": len(window),
+                    "board_filter": (
+                        {
+                            "board_kind": board_kind,
+                            "board_native_id": board_native_id,
+                            "board_name": board_name,
+                            "bound_sessions": board_bound_sessions_count,
+                            "catalog_found_sessions": board_catalog_sessions_count,
+                            "history_unavailable_sessions": board_replaced_sessions,
+                            "binding_status": board_binding_status,
+                        }
+                        if board_filter_active
+                        else None
+                    ),
+                },
             }
 
         cursor.execute(
@@ -1518,13 +1684,17 @@ def read_limit_history(
                    COUNT(*) FILTER (WHERE b.due AND b.generated_id IS NULL AND NOT b.history_unavailable) AS uncomputed,
                    COUNT(*) FILTER (WHERE b.history_unavailable) AS history_unavailable,
                    COUNT(*) FILTER (WHERE b.due IS NOT TRUE) AS not_due,
-                   COUNT(*) FILTER (WHERE b.endpoint_kind = 'SUSPENSION_ESTIMATE') AS estimated,
-                   COUNT(*) FILTER (WHERE b.endpoint_kind = 'VERIFIED_TERMINAL_VALUE') AS terminal,
+                   COUNT(*) FILTER (WHERE b.endpoint_kind = 'SUSPENSION_ESTIMATE'
+                                     AND b.endpoint_quality <> 'NOT_COMPUTED') AS estimated,
+                   COUNT(*) FILTER (WHERE b.endpoint_kind = 'VERIFIED_TERMINAL_VALUE'
+                                     AND b.endpoint_quality <> 'NOT_COMPUTED') AS terminal,
                    COUNT(b.terminal_return) AS terminal_return_n, AVG(b.terminal_return) AS terminal_return_mean,
                    COUNT(b.estimated_return) AS estimated_return_n, AVG(b.estimated_return) AS estimated_return_mean,
                    COUNT(*) FILTER (WHERE b.end_return > 0) AS positive_end_return_n,
-                   COUNT(*) FILTER (WHERE b.ever_relimit = 'TRUE') AS ever_relimit_true,
-                   COUNT(*) FILTER (WHERE b.ever_relimit = 'FALSE') AS ever_relimit_false,
+                   COUNT(*) FILTER (WHERE b.ever_relimit = 'TRUE'
+                                     AND b.relimit_quality <> 'NOT_COMPUTED') AS ever_relimit_true,
+                   COUNT(*) FILTER (WHERE b.ever_relimit = 'FALSE'
+                                     AND b.relimit_quality <> 'NOT_COMPUTED') AS ever_relimit_false,
                    COUNT(*) FILTER (WHERE b.ever_relimit = 'UNKNOWN'
                                      AND b.relimit_quality <> 'NOT_COMPUTED') AS ever_relimit_unknown,
                    COUNT(*) FILTER (WHERE b.relimit_quality = 'NOT_COMPUTED') AS relimit_needs_refresh,
@@ -1550,11 +1720,12 @@ def read_limit_history(
             """
             WITH cutoff AS (SELECT %s::timestamptz AS saved_before),
             scope AS (
-                SELECT d.*, (
+                SELECT wanted.day, d.*, (
                     d.trade_date IS NOT NULL AND NOT d.needs_refresh
                     AND (cutoff.saved_before IS NULL OR d.computed_at < cutoff.saved_before)
                 ) AS visible,
-                cutoff.saved_before IS NOT NULL AND d.computed_at >= cutoff.saved_before AS replaced
+                cutoff.saved_before IS NOT NULL AND d.computed_at >= cutoff.saved_before AS replaced,
+                (NOT %s::boolean OR wanted.day = ANY(%s::date[])) AS in_board_scope
                 FROM unnest(%s::date[]) AS wanted(day)
                 CROSS JOIN cutoff
                 LEFT JOIN stock.limit_research_coverage_day d ON d.trade_date = wanted.day
@@ -1563,12 +1734,14 @@ def read_limit_history(
                    COUNT(*) FILTER (WHERE visible) AS evaluated_sessions,
                    COUNT(*) FILTER (WHERE visible AND assessment_status = 'COMPLETE') AS complete_sessions,
                    COUNT(*) FILTER (WHERE replaced) AS history_unavailable_sessions,
+                   COUNT(*) FILTER (WHERE visible AND in_board_scope) AS scope_evaluated_sessions,
+                   COUNT(*) FILTER (WHERE visible AND assessment_status = 'COMPLETE' AND in_board_scope) AS scope_complete_sessions,
                    COUNT(close_not_limit_up) FILTER (WHERE visible) AS sessions_with_roster_counts,
                    SUM(close_not_limit_up) FILTER (WHERE visible) AS confirmed_non_limit_stock_days,
                    SUM(assessable) FILTER (WHERE visible) AS assessable_stock_days
             FROM scope
             """,
-            (saved_before, list(window)),
+            (saved_before, board_filter_active, window_catalog_days, list(window)),
         )
         columns = [column.name for column in cursor.description]
         comparison = dict(zip(columns, cursor.fetchone(), strict=True))
@@ -1594,11 +1767,23 @@ def read_limit_history(
                 if horizon == 30
                 else "NOT_COMPUTED",
             )
-        elif board_filter_active and (board_bound_sessions_count or 0) == 0:
+        elif board_filter_active and (board_catalog_sessions_count or 0) == 0:
             comparison.update(
-                control_scope="SELECTED_BOARD_BINDING_MISSING",
-                control_scope_note="选中板块在窗口内缺少合法 R03 目标日绑定快照，无法构造同域非涨停对照（不回退全市场均值）。",
-                board_bound_sessions=0,
+                control_scope=(
+                    "SELECTED_BOARD_HISTORY_UNAVAILABLE"
+                    if board_binding_status == "HISTORY_UNAVAILABLE"
+                    else "SELECTED_BOARD_CATALOG_MISSING"
+                    if board_binding_status == "UNKNOWN_CATALOG_MISSING"
+                    else "SELECTED_BOARD_BINDING_MISSING"
+                ),
+                control_scope_note=(
+                    "AS_SAVED 视角下选中板块的历史 R03 绑定已被后续快照替换不可还原，同域非涨停对照保持 HISTORY_UNAVAILABLE。"
+                    if board_binding_status == "HISTORY_UNAVAILABLE"
+                    else "选中板块在窗口内已绑定 R03 快照中未找到对应板块目录，无法构造同域非涨停对照（不回退全市场均值）。"
+                    if board_binding_status == "UNKNOWN_CATALOG_MISSING"
+                    else "选中板块在窗口内缺少合法 R03 目标日绑定快照，无法构造同域非涨停对照（不回退全市场均值）。"
+                ),
+                board_bound_sessions=board_bound_sessions_count,
                 cohort_stock_days=None,
                 cohort_stocks=None,
                 cohort_sessions=None,
@@ -1612,6 +1797,8 @@ def read_limit_history(
                 non_limit_cohort_return_mean=None,
                 non_limit_cohort_status="NOT_APPLICABLE"
                 if horizon == 30
+                else "HISTORY_UNAVAILABLE"
+                if board_binding_status == "HISTORY_UNAVAILABLE"
                 else "UNKNOWN",
             )
         else:
@@ -1619,28 +1806,15 @@ def read_limit_history(
                 """
                 AND EXISTS (
                     SELECT 1
-                    FROM stock.module_session_completeness cb_mc
+                    FROM board_bindings cb_bb
                     JOIN stock.tdx_sector_catalog cb_tc
-                      ON cb_tc.board_kind = bounds.board_kind
+                      ON cb_tc.snapshot_id = cb_bb.snapshot_id
+                     AND cb_tc.board_kind = bounds.board_kind
                      AND cb_tc.board_native_id = bounds.board_native_id
-                     AND cb_tc.snapshot_id = CASE bounds.board_kind
-                         WHEN 'INDUSTRY' THEN cb_mc.industry_snapshot_id
-                         ELSE cb_mc.concept_snapshot_id
-                     END
-                    JOIN stock.tdx_sector_source_snapshots cb_snap
-                      ON cb_snap.id = cb_tc.snapshot_id
                     JOIN stock.tdx_sector_members cb_tm
                       ON cb_tm.catalog_id = cb_tc.id
                      AND cb_tm.source_symbol = o.source_symbol
-                    WHERE cb_mc.module_code = 'R03_SECTOR_NATIVE'
-                      AND cb_mc.scope_key = 'DEFAULT'
-                      AND cb_mc.target_session = o.t0_session
-                      AND cb_mc.completeness_status = 'COMPLETE'
-                      AND (bounds.saved_before IS NULL OR (
-                          cb_mc.last_verified_at IS NOT NULL
-                          AND cb_mc.last_verified_at < bounds.saved_before
-                          AND cb_snap.captured_at < bounds.saved_before
-                      ))
+                    WHERE cb_bb.trade_date = o.t0_session
                 )
                 """
                 if board_filter_active
@@ -1654,6 +1828,8 @@ def read_limit_history(
                            %s::text AS board_kind, %s::text AS board_native_id
                 ),
                 expected AS (SELECT * FROM unnest(%s::date[], %s::date[]) AS k(birth, due)),
+                board_bindings AS (SELECT * FROM unnest(%s::date[], %s::bigint[]) AS bb(trade_date, snapshot_id)),
+                board_catalog_days AS (SELECT unnest(%s::date[]) AS trade_date),
                 progress AS (
                     SELECT DISTINCT ON (p.target_session, p.stage_code, p.business_table)
                            p.target_session, p.stage_code, p.business_table, p.status,
@@ -1710,6 +1886,12 @@ def read_limit_history(
                     WHERE d.trade_date = ANY(bounds.sessions) AND NOT d.needs_refresh
                       AND d.assessment_status = 'COMPLETE'
                       AND (bounds.saved_before IS NULL OR d.computed_at < bounds.saved_before)
+                      AND (
+                          bounds.board_kind IS NULL OR bounds.board_native_id IS NULL
+                          OR EXISTS (
+                              SELECT 1 FROM board_catalog_days bcd WHERE bcd.trade_date = d.trade_date
+                          )
+                      )
                 ), cohort_observations AS (
                     SELECT o.id, o.t0_session, o.source_symbol
                     FROM stock.formal_research_observations o
@@ -1775,6 +1957,9 @@ def read_limit_history(
                     board_native_id,
                     list(due_by_birth),
                     list(due_by_birth.values()),
+                    board_binding_days,
+                    board_binding_sids,
+                    window_catalog_days,
                 ),
             )
             (
@@ -1789,14 +1974,14 @@ def read_limit_history(
                 cohort_sessions,
             ) = cursor.fetchone()
             board_partial_binding = board_filter_active and (
-                (board_bound_sessions_count or 0) < len(window)
+                board_binding_status != "COMPLETE_BINDING"
             )
             comparison.update(
                 control_scope="SELECTED_BOARD_SAME_DOMAIN"
                 if board_filter_active
                 else "ALL_MARKET_BACKGROUND",
                 control_scope_note=(
-                    f"同板块合法 R03 历史成员内已入组正式信号（Formal Cohort/M5）非涨停对照（非全市场无信号总体；绑定 {board_bound_sessions_count}/{len(window)} 会话）。"
+                    f"同板块合法 R03 历史成员内已入组正式信号（Formal Cohort/M5）非涨停对照（非全市场无信号总体；绑定 {board_bound_sessions_count}/{len(window)}、目录命中 {board_catalog_sessions_count}/{len(window)} 会话）。"
                     if board_filter_active
                     else "全市场已入组正式信号（Formal Cohort/M5）非涨停对照（全市场背景，非全市场无信号总体；horizon=30 为 NOT_APPLICABLE）。"
                 ),
@@ -1840,6 +2025,52 @@ def read_limit_history(
                     else "UNKNOWN"
                 ),
             )
+
+        comparison["scope_coverage"] = {
+            "requested_window_sessions": len(window),
+            "market_evaluated_sessions": comparison["evaluated_sessions"],
+            "market_complete_sessions": comparison["complete_sessions"],
+            "market_history_unavailable_sessions": comparison[
+                "history_unavailable_sessions"
+            ],
+            "scope_kind": (
+                "BOARD_AND_THEME"
+                if board_filter_active and theme_filter_active
+                else "BOARD"
+                if board_filter_active
+                else "THEME"
+                if theme_filter_active
+                else "ALL_MARKET"
+            ),
+            "board_filter": (
+                {
+                    "board_kind": board_kind,
+                    "board_native_id": board_native_id,
+                    "board_name": board_name,
+                    "bound_sessions": board_bound_sessions_count,
+                    "catalog_found_sessions": board_catalog_sessions_count,
+                    "evaluable_sessions": comparison["scope_evaluated_sessions"],
+                    "evaluable_complete_sessions": comparison[
+                        "scope_complete_sessions"
+                    ],
+                    "history_unavailable_sessions": board_replaced_sessions,
+                    "binding_status": board_binding_status,
+                    "pit_note": "按窗口内各官方会话合法 R03 目标日绑定快照与目录筛选（NON_PIT），缺绑定或无目录日不视作有效零样本。",
+                }
+                if board_filter_active
+                else None
+            ),
+            "theme_filter": (
+                {
+                    "theme_id": theme_id,
+                    "theme_name": theme_name,
+                    "universe_status": "THEME_UNIVERSE_UNAVAILABLE",
+                    "note": "产业主题无完整历史总体，同域非涨停对照保持 NOT_COMPUTED；当前数据库未证产业关系可能为零，不混同已核无关联。",
+                }
+                if theme_filter_active
+                else None
+            ),
+        }
 
         comparison["prior_signal_comparison"] = (
             read_limit_history_prior_signal_comparison_in_cursor(
@@ -1962,16 +2193,39 @@ def read_limit_history(
     else:
         group_quality = "AS_SAVED" if saved_before is not None else "NON_PIT"
 
-    return {
-        "status": (
+    if not window:
+        final_status = "NOT_COMPUTED"
+    elif board_filter_active and board_binding_status == "HISTORY_UNAVAILABLE":
+        final_status = "HISTORY_UNAVAILABLE"
+    elif board_filter_active and board_binding_status in {
+        "UNKNOWN_BINDING_MISSING",
+        "UNKNOWN_CATALOG_MISSING",
+    }:
+        final_status = "UNKNOWN"
+    elif board_filter_active:
+        final_status = (
             ("AVAILABLE" if items else "EMPTY")
-            if window and comparison["complete_sessions"] == len(window)
+            if board_binding_status == "COMPLETE_BINDING"
+            and comparison["scope_complete_sessions"] == len(window)
+            else "PARTIAL"
+            if items or comparison["scope_evaluated_sessions"]
+            else "HISTORY_UNAVAILABLE"
+            if comparison["history_unavailable_sessions"] or board_replaced_sessions
+            else "NOT_COMPUTED"
+        )
+    else:
+        final_status = (
+            ("AVAILABLE" if items else "EMPTY")
+            if comparison["complete_sessions"] == len(window)
             else "PARTIAL"
             if items or comparison["evaluated_sessions"]
             else "HISTORY_UNAVAILABLE"
             if comparison["history_unavailable_sessions"]
             else "NOT_COMPUTED"
-        ),
+        )
+
+    return {
+        "status": final_status,
         "as_of": as_of,
         "effective_research_date": effective_research_date,
         "evidence_clock_mode": evidence_clock_mode,
