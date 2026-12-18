@@ -741,48 +741,126 @@ def _load_verified_industry_relations_in_cursor(
     listing_start_by_symbol: Mapping[str, date | None],
     clock: datetime,
 ) -> dict[str, list[dict[str, Any]]]:
-    """只读查询成员在现役 catalyst_stock_relation 中具备可信 SUPPORT 证据的已证产业关联（绝不用 TDX 成员冒充）。"""
+    """只读查询成员在现役 catalyst_stock_relation 中严格核证的产业关联（需 VERIFIED 关系、ACCESSED 原文时钟与无已核反证）。"""
+    from .limit_commonality_theme import classify_relation_evidence_tier
+
     clean_symbols = sorted({str(s) for s in symbols if s})
     if not clean_symbols:
         return {}
     cursor.execute(
         """
         SELECT DISTINCT sr.source_symbol, sr.listing_start, sr.relation_kind,
-               t.theme_id, t.name
+               sr.direction, sr.confidence,
+               t.theme_id, t.name, te.role AS theme_event_role,
+               ev.verification_status, ev.verification_at,
+               ce.evidence_id, ce.url, ce.stance, ce.access_status,
+               ce.retrieved_at, ce.access_attested_at,
+               EXISTS (
+                   SELECT 1
+                   FROM stock.catalyst_event cev
+                   JOIN stock.catalyst_evidence cce
+                     ON cce.catalyst_event_id = cev.catalyst_event_id
+                   WHERE cev.related_event_id = ev.catalyst_event_id
+                     AND cev.relation_type = 'COUNTER'
+                     AND cev.verification_status = 'VERIFIED'
+                     AND cev.verification_at IS NOT NULL
+                     AND cev.verification_at <= %s
+                     AND cev.accepted_at <= %s
+                     AND cce.access_status = 'ACCESSED'
+                     AND cce.stance = 'SUPPORT'
+                     AND cce.retrieved_at IS NOT NULL
+                     AND cce.retrieved_at <= %s
+                     AND cce.access_attested_at IS NOT NULL
+                     AND cce.access_attested_at <= %s
+               ) AS has_verified_counter
         FROM stock.catalyst_stock_relation sr
         JOIN stock.catalyst_evidence ce
           ON ce.catalyst_event_id = sr.catalyst_event_id
          AND ce.evidence_id = sr.evidence_id
-         AND ce.stance = 'SUPPORT'
          AND ce.accepted_at <= %s
         JOIN stock.catalyst_event ev
           ON ev.catalyst_event_id = sr.catalyst_event_id
-         AND ev.verification_status IN ('VERIFIED', 'PARTIAL')
          AND ev.accepted_at <= %s
         JOIN stock.catalyst_theme_event te
           ON te.catalyst_event_id = sr.catalyst_event_id
          AND te.linked_at <= %s
         JOIN stock.catalyst_theme t ON t.theme_id = te.theme_id
         WHERE sr.source_symbol = ANY(%s::text[])
-          AND sr.relation_kind IN ('DIRECT', 'INDIRECT')
           AND sr.updated_at <= %s
         ORDER BY sr.source_symbol, t.theme_id DESC
         """,
-        (clock, clock, clock, clean_symbols, clock),
+        (clock, clock, clock, clock, clock, clock, clock, clean_symbols, clock),
     )
-    out: dict[str, list[dict[str, Any]]] = {}
-    for sym, ls_date, rel_kind, tid, tname in cursor.fetchall():
+    disputed_pairs: set[tuple[str, int]] = set()
+    verified_rows: list[tuple[str, int, dict[str, Any]]] = []
+    for (
+        sym,
+        ls_date,
+        rel_kind,
+        direction,
+        confidence,
+        tid,
+        tname,
+        te_role,
+        ev_verdict,
+        ev_ver_at,
+        evi_id,
+        evi_url,
+        evi_stance,
+        evi_access,
+        evi_ret,
+        evi_att,
+        has_counter,
+    ) in cursor.fetchall():
         sym_str = str(sym)
         expected_ls = listing_start_by_symbol.get(sym_str)
         if expected_ls is None or ls_date != expected_ls:
             continue
-        out.setdefault(sym_str, []).append(
-            {
-                "theme_id": int(tid),
-                "theme_name": str(tname),
-                "relation_kind": str(rel_kind),
-            }
+        tier, _reasons = classify_relation_evidence_tier(
+            confidence=confidence,
+            relation_kind=rel_kind,
+            evidence_stance=evi_stance,
+            access_status=evi_access,
+            retrieved_at=evi_ret,
+            access_attested_at=evi_att,
+            event_verification_status=ev_verdict,
+            event_verification_at=ev_ver_at,
+            theme_event_role=te_role,
+            has_verified_counter_event=bool(has_counter),
+            clock=clock,
         )
+        tid_int = int(tid)
+        if tier == "DISPUTED_OR_COUNTER":
+            disputed_pairs.add((sym_str, tid_int))
+        elif tier == "VERIFIED":
+            verified_rows.append(
+                (
+                    sym_str,
+                    tid_int,
+                    {
+                        "theme_id": tid_int,
+                        "theme_name": str(tname),
+                        "relation_kind": str(rel_kind),
+                        "direction": str(direction or "UNKNOWN"),
+                        "evidence_id": int(evi_id),
+                        "url": str(evi_url),
+                        "relation_tier": "VERIFIED",
+                        "access_attested_at": evi_att.isoformat()
+                        if evi_att is not None
+                        else None,
+                        "verification_at": ev_ver_at.isoformat()
+                        if ev_ver_at is not None
+                        else None,
+                    },
+                )
+            )
+    out: dict[str, list[dict[str, Any]]] = {}
+    seen_sym_theme: set[tuple[str, int]] = set()
+    for sym_str, tid_int, payload in verified_rows:
+        if (sym_str, tid_int) in disputed_pairs or (sym_str, tid_int) in seen_sym_theme:
+            continue
+        seen_sym_theme.add((sym_str, tid_int))
+        out.setdefault(sym_str, []).append(payload)
     return out
 
 

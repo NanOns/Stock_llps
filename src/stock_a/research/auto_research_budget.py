@@ -536,8 +536,18 @@ def select_daily_research_admission(
     # 4. 预计算历史复核去重股保留额度 H_reserved（置于主题代表股分配之前，避免 24 代表股挤占历史复核）
     persisted_ind_set = set(admitted_ind_set)
     folded_theme_candidates: list[dict[str, Any]] = []
-    finance_allowance_used = 0
-    finance_allowance_cap = 0
+    existing_pure_fin_used_init = sum(
+        1
+        for sk in persisted_ind_set
+        if admitted_stock_meta.get(sk, {}).get("primary_limit_event_id") is None
+        and sk not in samples_by_stock
+    )
+    finance_allowance_used = existing_pure_fin_used_init
+    finance_allowance_cap = min(
+        max(0, DEFAULT_PURE_FINANCE_INDEPENDENT_MAX - existing_pure_fin_used_init),
+        max(0, budget.independent_catalyst_stocks_max - len(admitted_ind_set)),
+        max(0, budget.total_deep_research_stocks_max - len(admitted_stock_meta)),
+    )
     if has_started and not freeze_admitted_set:
         ordered_hist = sorted(historical_review_candidates, key=_sample_rank_key)
         h_rem_slots = max(0, budget.historical_review_max - len(admitted_hist_set))
@@ -765,12 +775,7 @@ def select_daily_research_admission(
             admitted_ind_set.add(sk)
 
         # 6b. 再计算纯财务辅助剩余额度（仅对持久化既有来源不明独立股保守计入 F_used，绝不误计本轮 6a 新分配的市场变化股）
-        existing_pure_fin_used = sum(
-            1
-            for sk in persisted_ind_set
-            if admitted_stock_meta.get(sk, {}).get("primary_limit_event_id") is None
-            and sk not in samples_by_stock
-        )
+        existing_pure_fin_used = existing_pure_fin_used_init
         h_reserved = _remaining_h_reserved()
         finance_allowance_cap = min(
             max(0, DEFAULT_PURE_FINANCE_INDEPENDENT_MAX - existing_pure_fin_used),
@@ -782,8 +787,9 @@ def select_daily_research_admission(
                 - h_reserved,
             ),
         )
+        finance_new_selected = 0
         for item in sorted(pure_finance_candidates, key=_sample_rank_key):
-            if finance_allowance_used >= finance_allowance_cap:
+            if finance_new_selected >= finance_allowance_cap:
                 break
             sk = stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
             if not sk[0] or sk in admitted_stock_meta:
@@ -797,7 +803,8 @@ def select_daily_research_admission(
                 "primary_limit_event_id": None,
             }
             admitted_ind_set.add(sk)
-            finance_allowance_used += 1
+            finance_new_selected += 1
+        finance_allowance_used = existing_pure_fin_used + finance_new_selected
 
         # 7. 历史重点复核（<= 5 个，计入对应主题/股票总额，不另开额度）
         for item in ordered_hist:
@@ -1089,6 +1096,14 @@ def select_daily_research_admission(
             "pure_finance_max": DEFAULT_PURE_FINANCE_INDEPENDENT_MAX,
             "pure_finance_allowance": finance_allowance_cap,
             "pure_finance_selected": finance_allowance_used,
+            "pure_finance_remaining": max(
+                0,
+                min(
+                    DEFAULT_PURE_FINANCE_INDEPENDENT_MAX - finance_allowance_used,
+                    budget.independent_catalyst_stocks_max - len(admitted_ind_set),
+                    budget.total_deep_research_stocks_max - len(admitted_stock_meta),
+                ),
+            ),
         },
         "selected_limit_event_ids": selected_limit_event_ids,
         "item_status_by_event_id": item_status_by_event_id,

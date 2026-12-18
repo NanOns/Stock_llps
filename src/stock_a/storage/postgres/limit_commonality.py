@@ -1283,15 +1283,25 @@ def _load_board_linked_themes_in_cursor(
     research_date: date | None = None,
     clock: datetime | None = None,
 ) -> dict[tuple[str, str], list[dict[str, Any]]]:
-    """只读加载现役 catalyst_board_relation + catalyst_theme_day 已绑定产业主题（严格遵循时间可见性）。"""
+    """只读加载现役 catalyst_board_relation + catalyst_theme_day 已绑定产业主题（严格核验关联原文访问与核证时钟）。"""
     cutoff_clock = clock or _research_day_cutoff_clock(research_date)
     cursor.execute(
         """
         SELECT br.board_kind, br.board_native_id, t.theme_id, t.name,
                d.state, d.research_date, d.change_kind, d.accepted_at,
-               d.coverage_status, d.counterpoints, br.mechanism
+               d.coverage_status, d.counterpoints, br.mechanism,
+               br.catalyst_event_id, br.evidence_id,
+               ev.verification_status, ev.verification_at,
+               ce.access_status, ce.retrieved_at, ce.access_attested_at, ce.stance
         FROM stock.catalyst_board_relation br
         JOIN stock.catalyst_theme t ON t.theme_id = br.theme_id
+        JOIN stock.catalyst_event ev
+          ON ev.catalyst_event_id = br.catalyst_event_id
+         AND ev.accepted_at <= %s
+        JOIN stock.catalyst_evidence ce
+          ON ce.catalyst_event_id = br.catalyst_event_id
+         AND ce.evidence_id = br.evidence_id
+         AND ce.accepted_at <= %s
         LEFT JOIN LATERAL (
             SELECT day.state, day.research_date, day.change_kind,
                    day.accepted_at, day.coverage_status, day.counterpoints
@@ -1305,7 +1315,14 @@ def _load_board_linked_themes_in_cursor(
         WHERE br.linked_at <= %s
         ORDER BY d.research_date DESC NULLS LAST, t.theme_id DESC
         """,
-        (research_date, research_date, cutoff_clock, cutoff_clock),
+        (
+            cutoff_clock,
+            cutoff_clock,
+            research_date,
+            research_date,
+            cutoff_clock,
+            cutoff_clock,
+        ),
     )
     out: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for (
@@ -1320,7 +1337,40 @@ def _load_board_linked_themes_in_cursor(
         cov_status,
         counterpoints,
         mechanism,
+        ev_id,
+        evi_id,
+        ev_verdict,
+        ev_ver_at,
+        ce_access,
+        ce_ret,
+        ce_att,
+        ce_stance,
     ) in cursor.fetchall():
+        attested_ok = bool(
+            ce_access == "ACCESSED"
+            and ce_ret is not None
+            and ce_ret <= cutoff_clock
+            and ce_att is not None
+            and ce_att <= cutoff_clock
+        )
+        verdict_visible = (
+            str(ev_verdict)
+            if (ev_ver_at is not None and ev_ver_at <= cutoff_clock)
+            else "UNVERIFIED"
+        )
+        if verdict_visible == "DISPUTED" or str(ce_stance or "").upper() == "COUNTER":
+            evidence_status = "DISPUTED_OR_COUNTER"
+            evidence_verified = False
+        elif (
+            attested_ok
+            and verdict_visible == "VERIFIED"
+            and str(ce_stance or "").upper() == "SUPPORT"
+        ):
+            evidence_status = "VERIFIED_ACCESSED"
+            evidence_verified = True
+        else:
+            evidence_status = "CANDIDATE_UNVERIFIED"
+            evidence_verified = False
         out.setdefault((str(bkind), str(bid)), []).append(
             {
                 "theme_id": int(tid),
@@ -1335,6 +1385,10 @@ def _load_board_linked_themes_in_cursor(
                 "coverage_status": cov_status,
                 "counterpoints": counterpoints,
                 "mechanism": mechanism,
+                "catalyst_event_id": int(ev_id),
+                "evidence_id": int(evi_id),
+                "evidence_verified": evidence_verified,
+                "evidence_status": evidence_status,
             }
         )
     return out
@@ -1671,11 +1725,24 @@ def read_limit_commonality_groups(
     offset: int = 0,
     limit: int = 50,
     research_date: date | None = None,
+    theme_offset: int = 0,
+    theme_limit: int = 30,
 ) -> dict[str, Any]:
     """只读查询目标日全量行业/GN 市场共性分组（含近 30 会话窗口、基线、Rotation 与独立分页）。"""
     if session > cutoff:
         raise ValueError("查询日期超过研究截止")
     with _transaction(config, write=False) as (_, cursor, _):
+        cutoff_clock = _research_day_cutoff_clock(research_date)
+        snaps_today = resolve_r03_board_snapshots_in_cursor(cursor, session=session)
+        cross_themes_res = read_cross_industry_themes_summary_in_cursor(
+            cursor,
+            session=session,
+            research_date=research_date,
+            clock=cutoff_clock,
+            industry_snapshot_id=snaps_today.get("INDUSTRY"),
+            offset=theme_offset,
+            limit=theme_limit,
+        )
         if not commonality_schema_ready_in_cursor(cursor):
             return {
                 "view": "groups",
@@ -1685,7 +1752,11 @@ def read_limit_commonality_groups(
                 "source_time_quality": "UNKNOWN",
                 "summary": None,
                 "market_board_coverage": {},
-                "cross_industry_themes": [],
+                "cross_industry_themes": cross_themes_res["items"],
+                "cross_industry_themes_total": cross_themes_res["total"],
+                "cross_industry_themes_offset": cross_themes_res["offset"],
+                "cross_industry_themes_limit": cross_themes_res["limit"],
+                "cross_industry_themes_has_more": cross_themes_res["has_more"],
                 "total": 0,
                 "offset": offset,
                 "limit": limit,
@@ -1721,14 +1792,17 @@ def read_limit_commonality_groups(
                     "confirmed_t0_total": None,
                 },
                 "market_board_coverage": market_cov_by_day.get(session, {}),
-                "cross_industry_themes": [],
+                "cross_industry_themes": cross_themes_res["items"],
+                "cross_industry_themes_total": cross_themes_res["total"],
+                "cross_industry_themes_offset": cross_themes_res["offset"],
+                "cross_industry_themes_limit": cross_themes_res["limit"],
+                "cross_industry_themes_has_more": cross_themes_res["has_more"],
                 "total": 0,
                 "offset": offset,
                 "limit": limit,
                 "items": [],
             }
 
-        cutoff_clock = _research_day_cutoff_clock(research_date)
         sector_ctx = _load_sector_context_for_day_in_cursor(cursor, session=session)
         linked_themes = _load_board_linked_themes_in_cursor(
             cursor, research_date=research_date, clock=cutoff_clock
@@ -1736,7 +1810,6 @@ def read_limit_commonality_groups(
 
         # 计算当日未映射至行业/GN 的覆盖质量（严格配对 board_kind/snapshot_id，绝不把单侧绑定当全量映射）
         # 并一次性读取全部确证 T0 的 listing_start 与精确/下界连板，供单股连板标签与新增聚集统一判定
-        snaps_today = resolve_r03_board_snapshots_in_cursor(cursor, session=session)
         cursor.execute(
             """
             SELECT e.source_symbol, e.listing_start, e.t0_streak_exact, e.t0_streak_lower_bound
@@ -1764,74 +1837,7 @@ def read_limit_commonality_groups(
         mapping_unknown_t0_count = mapping_info["mapping_unknown_t0_count"]
         board_t0_syms = mapping_info["board_t0_symbols"]
 
-        # 跨行业已证产业主题摘要（严格按 listing_start、真实业务关系、支持证据与可见时钟门禁；不编造市场全体分母）
-        cursor.execute(
-            """
-            SELECT t.theme_id, t.name, d.state, d.research_date, d.coverage_status,
-                   COUNT(DISTINCT e.limit_event_id) AS matched_t0_count,
-                   COUNT(DISTINCT (e.source_symbol, COALESCE(e.listing_start::text, ''))) AS matched_symbol_count
-            FROM stock.catalyst_theme t
-            JOIN LATERAL (
-                SELECT day.state, day.research_date, day.coverage_status
-                FROM stock.catalyst_theme_day day
-                WHERE day.theme_id = t.theme_id
-                  AND (%s::date IS NULL OR day.research_date <= %s)
-                  AND day.accepted_at <= %s
-                ORDER BY day.research_date DESC, day.accepted_at DESC
-                LIMIT 1
-            ) d ON TRUE
-            JOIN stock.catalyst_theme_event te
-              ON te.theme_id = t.theme_id
-             AND te.linked_at <= %s
-            JOIN stock.catalyst_event ev
-              ON ev.catalyst_event_id = te.catalyst_event_id
-             AND ev.verification_status IN ('VERIFIED', 'PARTIAL')
-             AND ev.accepted_at <= %s
-            JOIN stock.catalyst_stock_relation sr
-              ON sr.catalyst_event_id = te.catalyst_event_id
-             AND sr.relation_kind IN ('DIRECT', 'INDIRECT')
-             AND sr.updated_at <= %s
-            JOIN stock.catalyst_evidence ce
-              ON ce.catalyst_event_id = sr.catalyst_event_id
-             AND ce.evidence_id = sr.evidence_id
-             AND ce.stance = 'SUPPORT'
-             AND ce.accepted_at <= %s
-            JOIN stock.limit_research_event e
-              ON e.source_symbol = sr.source_symbol
-             AND e.listing_start = sr.listing_start
-             AND e.t0_session = %s AND e.currently_confirmed
-            JOIN stock.limit_research_coverage_day cov
-              ON cov.trade_date = e.t0_session AND NOT cov.needs_refresh
-            GROUP BY t.theme_id, t.name, d.state, d.research_date, d.coverage_status
-            ORDER BY matched_symbol_count DESC, t.theme_id DESC
-            LIMIT 30
-            """,
-            (
-                research_date,
-                research_date,
-                cutoff_clock,
-                cutoff_clock,
-                cutoff_clock,
-                cutoff_clock,
-                cutoff_clock,
-                session,
-            ),
-        )
-        cross_industry_themes = [
-            {
-                "theme_id": int(tid),
-                "name": str(tname),
-                "state": state,
-                "lifecycle_stage": state,
-                "research_date": rdate.isoformat() if isinstance(rdate, date) else None,
-                "coverage_status": cov_status,
-                "matched_t0_count": int(t0_cnt),
-                "matched_symbol_count": int(sym_cnt),
-                "denominator_note": "SEMANTIC_THEME_NO_MARKET_DENOMINATOR",
-                "pit_note": "RETROSPECTIVE_OR_RESEARCH_DATE_VISIBLE",
-            }
-            for tid, tname, state, rdate, cov_status, t0_cnt, sym_cnt in cursor.fetchall()
-        ]
+        cross_industry_themes = cross_themes_res["items"]
 
         # 组装每组完整指标、前 20 日基线与相邻日变化提示
         all_items: list[dict[str, Any]] = []
@@ -2079,6 +2085,10 @@ def read_limit_commonality_groups(
             },
             "market_board_coverage": market_cov_by_day.get(session, {}),
             "cross_industry_themes": cross_industry_themes,
+            "cross_industry_themes_total": cross_themes_res["total"],
+            "cross_industry_themes_offset": cross_themes_res["offset"],
+            "cross_industry_themes_limit": cross_themes_res["limit"],
+            "cross_industry_themes_has_more": cross_themes_res["has_more"],
             "total": total,
             "offset": offset,
             "limit": limit,
@@ -2896,6 +2906,16 @@ def read_commonality_summary_for_auto(
                 "prev_confirmed_total": g["prev_confirmed_total_count"],
                 "excess": g["excess"],
                 "assessable": g["assessable_count"],
+                "members": [
+                    {
+                        "limit_event_id": s.get("limit_event_id"),
+                        "source_symbol": s.get("source_symbol"),
+                        "t0_streak_exact": s.get("t0_streak_exact"),
+                        "t0_streak_lower_bound": s.get("t0_streak_lower_bound"),
+                    }
+                    for s in list(g.get("stocks") or ())[:preview_cap]
+                ],
+                "members_total": len(g.get("stocks") or ()),
             }
             for g in new_groups
         ],
@@ -2903,12 +2923,19 @@ def read_commonality_summary_for_auto(
         "group_total": len(groups_all),
         "new_group_total": len(new_groups),
         "residual_t0_total": len(residual_items),
+        "remaining_group_count": max(0, len(groups_all) - len(top_groups)),
         "unmapped_t0_count": mapping_info["unmapped_t0_count"],
         "mapping_unknown_t0_count": mapping_info["mapping_unknown_t0_count"],
         "mapping_coverage_status": mapping_info["mapping_coverage_status"],
         "bound_board_kinds": mapping_info["bound_board_kinds"],
         "missing_board_kinds": mapping_info["missing_board_kinds"],
         "has_more": len(groups_all) > len(top_groups),
+        "more_groups_endpoint": (
+            "/api/product/limit-up/commonality?view=groups"
+            if len(groups_all) > len(top_groups)
+            else None
+        ),
+        "stock_context_endpoint_hint": "stock-a research-auto stock-context",
     }
 
 
@@ -2918,4 +2945,8 @@ from .limit_commonality_history import (  # noqa: E402, F401
 )
 from .limit_commonality_members import (  # noqa: E402, F401
     read_limit_commonality_members,
+)
+from .limit_commonality_theme import (  # noqa: E402, F401
+    read_cross_industry_themes_summary_in_cursor,
+    read_limit_commonality_theme_members,
 )

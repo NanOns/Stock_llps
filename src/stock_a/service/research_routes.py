@@ -437,6 +437,7 @@ def handle_limit_commonality_get(
         read_limit_commonality_groups,
         read_limit_commonality_members,
         read_limit_commonality_series,
+        read_limit_commonality_theme_members,
     )
 
     err = helpers["PreviewHttpError"]
@@ -455,6 +456,9 @@ def handle_limit_commonality_get(
             "view",
             "board_kind",
             "board_native_id",
+            "theme_id",
+            "theme_offset",
+            "theme_limit",
             "sort",
             "only_active",
             "member_scope",
@@ -488,11 +492,11 @@ def handle_limit_commonality_get(
         )
 
     view = str(values.get("view", "groups")).strip().lower()
-    if view not in {"groups", "series", "members"}:
+    if view not in {"groups", "series", "members", "theme_members"}:
         raise err(
             400,
             "LIMIT_COMMONALITY_VIEW_INVALID",
-            "共性查询视图仅支持 groups / series / members。",
+            "共性查询视图仅支持 groups / series / members / theme_members。",
         )
 
     board_kind = values.get("board_kind")
@@ -521,6 +525,12 @@ def handle_limit_commonality_get(
                 "LIMIT_COMMONALITY_SORT_INVALID",
                 "共性排序仅支持 EXCESS / CONFIRMED / DENSITY / LIFT。",
             )
+        theme_offset = _nonnegative_int(values.get("theme_offset", "0"), "theme_offset")
+        theme_limit = _positive_int(
+            _nonnegative_int(values.get("theme_limit", "30"), "theme_limit", 100),
+            "theme_limit",
+            100,
+        )
         return read_limit_commonality_groups(
             config,
             session=target,
@@ -532,6 +542,53 @@ def handle_limit_commonality_get(
             offset=offset,
             limit=limit,
             research_date=research_date,
+            theme_offset=theme_offset,
+            theme_limit=theme_limit,
+        )
+
+    if view == "theme_members":
+        raw_tid = values.get("theme_id")
+        if raw_tid is None or not str(raw_tid).strip().isdecimal():
+            raise err(
+                400,
+                "LIMIT_COMMONALITY_THEME_ID_REQUIRED",
+                "theme_members 视图须指定正整数 theme_id。",
+            )
+        theme_id = _positive_int(int(str(raw_tid).strip()), "theme_id", 2**63 - 1)
+        member_scope = str(values.get("member_scope", "LIMIT_UP")).upper()
+        if member_scope not in {"LIMIT_UP", "NON_LIMIT_UP"}:
+            raise err(
+                400,
+                "LIMIT_COMMONALITY_MEMBER_SCOPE_INVALID",
+                "member_scope 仅支持 LIMIT_UP / NON_LIMIT_UP。",
+            )
+        peer_category_raw = values.get("peer_category")
+        peer_category = (
+            str(peer_category_raw).strip().upper()
+            if peer_category_raw is not None and str(peer_category_raw).strip()
+            else None
+        )
+        if peer_category is not None and peer_category not in {
+            "PEER_WITH_STRUCTURE_SIGNAL",
+            "PEER_WITHOUT_STRUCTURE_SIGNAL",
+            "PEER_STRUCTURE_INPUT_UNKNOWN",
+        }:
+            raise err(
+                400,
+                "LIMIT_COMMONALITY_PEER_CATEGORY_INVALID",
+                "peer_category 仅支持 PEER_WITH_STRUCTURE_SIGNAL / PEER_WITHOUT_STRUCTURE_SIGNAL / PEER_STRUCTURE_INPUT_UNKNOWN。",
+            )
+        return read_limit_commonality_theme_members(
+            config,
+            session=target,
+            cutoff=research_cutoff,
+            theme_id=theme_id,
+            member_scope=member_scope,
+            offset=offset,
+            limit=limit,
+            research_date=research_date,
+            sessions=sessions,
+            peer_category=peer_category,
         )
 
     if not board_kind or not board_native_id:

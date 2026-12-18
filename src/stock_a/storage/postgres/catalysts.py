@@ -1926,15 +1926,39 @@ def _auto_theme_candidates(
     after_theme_id: int | None,
     limit: int,
     pending_only: bool = False,
+    prioritize_triggers: bool = False,
+    theme_ids: Sequence[int] | None = None,
 ) -> list[dict[str, Any]]:
-    cursor.execute(
+    filter_ids = (
+        sorted({int(tid) for tid in theme_ids if tid is not None})
+        if theme_ids is not None
+        else None
+    )
+    order_clause = (
         """
+        ORDER BY (CASE WHEN triggers.new_counter THEN 0 ELSE 1 END),
+                 (CASE WHEN triggers.time_due
+                            OR COALESCE(d.next_check_status = 'OCCURRED_PENDING_REVIEW', FALSE)
+                       THEN 0 ELSE 1 END),
+                 (CASE WHEN triggers.new_fact THEN 0 ELSE 1 END),
+                 (CASE WHEN pending.review_pending THEN 0 ELSE 1 END),
+                 d.research_date DESC,
+                 t.theme_id DESC
+        """
+        if prioritize_triggers
+        else "ORDER BY t.theme_id"
+    )
+    cursor.execute(
+        f"""
         WITH research_window AS (SELECT %s::timestamptz AS through, %s::date AS market_session)
         SELECT t.name, t.scope_description, d.theme_id, d.research_date, d.next_check_at,
                d.next_check_session, d.next_check_condition, d.next_check_status, d.next_check_event_id,
                d.state, d.change_kind, d.market_session, d.accepted_at,
                triggers.time_due, triggers.condition_pending, triggers.new_fact,
-               triggers.new_counter, triggers.coverage_gap_domains, pending.review_pending
+               triggers.new_counter, triggers.coverage_gap_domains,
+               (d.state NOT IN ('INACTIVE', 'REFUTED')
+                AND cardinality(triggers.coverage_gap_domains) > 0) AS has_coverage_gap,
+               pending.review_pending
         FROM stock.catalyst_theme t
         CROSS JOIN research_window w
         JOIN LATERAL (
@@ -1975,20 +1999,23 @@ def _auto_theme_candidates(
             ) changes
         ) triggers
         CROSS JOIN LATERAL (
-            SELECT triggers.time_due OR triggers.condition_pending OR triggers.new_fact
-                OR COALESCE(d.next_check_status = 'OCCURRED_PENDING_REVIEW', FALSE)
-                OR (d.state NOT IN ('INACTIVE', 'REFUTED')
-                    AND cardinality(triggers.coverage_gap_domains) > 0) AS review_pending
+            -- 严格区分「实质待复核触发（到期/已发生/新事实/新反证）」与「条件仍待核/常规覆盖缺口」
+            SELECT triggers.time_due OR triggers.new_fact OR triggers.new_counter
+                OR COALESCE(d.next_check_status = 'OCCURRED_PENDING_REVIEW', FALSE) AS review_pending
         ) pending
-        WHERE (NOT %s OR pending.review_pending) AND t.theme_id > %s AND (%s::bigint IS NULL OR t.theme_id <= %s)
+        WHERE (NOT %s OR pending.review_pending)
+          AND (%s::bigint[] IS NULL OR t.theme_id = ANY(%s::bigint[]))
+          AND t.theme_id > %s AND (%s::bigint IS NULL OR t.theme_id <= %s)
           AND (d.state NOT IN ('INACTIVE', 'REFUTED') OR pending.review_pending)
-        ORDER BY t.theme_id LIMIT %s
+        {order_clause} LIMIT %s
         """,
         (
             clock,
             market_session,
             sorted(SOURCE_DOMAINS),
             pending_only,
+            filter_ids,
+            filter_ids,
             after_theme_id or 0,
             upper_theme_id,
             upper_theme_id,
@@ -2040,8 +2067,18 @@ def read_auto_context(
                 (research_cutoff, clock),
             )
             (upper_id,) = cursor.fetchone()
-        market_session = _market_anchor(cursor, cutoff=research_cutoff, clock=clock)
+        latest_market_session = _market_anchor(
+            cursor, cutoff=research_cutoff, clock=clock
+        )
         admission_state = read_daily_admission_state(cursor, research_date=server_today)
+        # 若当日已准入且已持久化有效行情锚，优先与当日准入锚保持一致（不借新锚冒充旧准入候选）；
+        # 若尚未准入或旧锚为空，则使用最新合法行情锚。
+        market_session = (
+            admission_state["market_session"]
+            if admission_state.get("admitted")
+            and admission_state.get("market_session") is not None
+            else latest_market_session
+        )
         budget_summary = build_admission_status_summary(
             cursor,
             research_date=server_today,
@@ -2087,56 +2124,132 @@ def read_auto_context(
             samples_by_symbol={str(s["source_symbol"]): s for s in full_t0_samples},
             sessions=official_sessions,
         )
-        # 在已准入上下文中实时按 Jaccard>=0.8 提供已准入主题的附属高重叠板块映射（无新增持久化预算表）
+        # 在已准入上下文中基于「完整程序锚组样本」调用唯一非传递性去冗余纯核重建附属高重叠板块映射
+        # （严禁使用最多3只 representative_stocks 代替完整锚组算 Jaccard，折叠组绝不自动标为已完成研究）
         affiliated_by_theme: dict[str, list[dict[str, Any]]] = {}
+        unreconstructable_anchor_themes: list[str] = []
         if admission_state["admitted"] and commonality_ctx.get("status") == "AVAILABLE":
+            from stock_a.research.auto_research_budget import (
+                DEFAULT_OVERLAP_JACCARD_THRESHOLD,
+            )
+            from stock_a.research.limit_commonality import (
+                deduplicate_theme_candidates_by_overlap,
+            )
+
+            groups_all_list = list(commonality_ctx.get("groups_all") or ())
+            group_by_board = {
+                (str(g.get("board_kind") or ""), str(g.get("board_native_id") or "")): g
+                for g in groups_all_list
+                if g.get("board_kind") and g.get("board_native_id")
+            }
+            group_by_key = {
+                str(g.get("theme_key") or ""): g
+                for g in groups_all_list
+                if g.get("theme_key")
+            }
+            # 若已准入对象包含已登记 EXISTING_THEME，批量读取其绑定板块以还原完整锚组样本
+            admitted_existing_tids = sorted(
+                {
+                    int(t["theme_id"])
+                    for t in (budget_summary.get("selected_themes") or ())
+                    if t.get("theme_id") is not None
+                }
+            )
+            theme_boards_map: dict[int, list[tuple[str, str]]] = {}
+            if admitted_existing_tids:
+                cursor.execute(
+                    """
+                    SELECT theme_id, board_kind, board_native_id
+                    FROM stock.catalyst_board_relation
+                    WHERE theme_id = ANY(%s::bigint[]) AND linked_at <= %s
+                    """,
+                    (admitted_existing_tids, clock),
+                )
+                for tid_r, bk_r, bid_r in cursor.fetchall():
+                    theme_boards_map.setdefault(int(tid_r), []).append(
+                        (str(bk_r), str(bid_r))
+                    )
+
             admitted_theme_keys = {
                 str(t.get("theme_key") or "")
                 for t in (budget_summary.get("selected_themes") or ())
                 if t.get("theme_key")
             }
-            theme_stock_sets: dict[str, set[str]] = {}
+            anchor_candidates_for_dedup: list[dict[str, Any]] = []
             for t in budget_summary.get("selected_themes") or ():
                 tkey = str(t.get("theme_key") or "")
                 if not tkey:
                     continue
-                syms = {
-                    str(s.get("source_symbol") or "")
-                    for s in (t.get("stocks") or ())
-                    if s.get("source_symbol")
-                }
-                if syms:
-                    theme_stock_sets[tkey] = syms
-            for g in commonality_ctx.get("groups_all") or ():
-                gkey = str(g.get("theme_key") or "")
-                if not gkey or gkey in admitted_theme_keys:
+                full_stocks: list[dict[str, Any]] = []
+                bkind_t = t.get("board_kind")
+                bid_t = t.get("board_native_id")
+                if bkind_t and bid_t and (str(bkind_t), str(bid_t)) in group_by_board:
+                    full_stocks = list(
+                        group_by_board[(str(bkind_t), str(bid_t))].get("stocks") or ()
+                    )
+                elif tkey in group_by_key:
+                    full_stocks = list(group_by_key[tkey].get("stocks") or ())
+                elif t.get("theme_id") is not None:
+                    seen_s: set[str] = set()
+                    for bpair in theme_boards_map.get(int(t["theme_id"]), ()):
+                        bg = group_by_board.get(bpair)
+                        if bg:
+                            for st in bg.get("stocks") or ():
+                                sym_s = str(st.get("source_symbol") or "")
+                                if sym_s and sym_s not in seen_s:
+                                    seen_s.add(sym_s)
+                                    full_stocks.append(st)
+                if not full_stocks:
+                    unreconstructable_anchor_themes.append(tkey)
                     continue
-                gsyms = {
-                    str(s.get("source_symbol") or "")
-                    for s in (g.get("stocks") or ())
-                    if s.get("source_symbol")
-                }
-                if not gsyms:
-                    continue
-                for tkey, tsyms in theme_stock_sets.items():
-                    inter = gsyms & tsyms
-                    union = gsyms | tsyms
-                    if union and (len(inter) * 5 >= len(union) * 4):
-                        affiliated_by_theme.setdefault(tkey, []).append(
-                            {
-                                "board_kind": g.get("board_kind"),
-                                "board_native_id": g.get("board_native_id"),
-                                "board_name": g.get("name"),
-                                "overlap_count": len(inter),
-                                "unique_symbols": sorted(gsyms - tsyms),
-                            }
-                        )
-                        break
+                anchor_candidates_for_dedup.append(
+                    {
+                        "theme_key": tkey,
+                        "theme_id": t.get("theme_id"),
+                        "name": t.get("name") or tkey,
+                        "board_kind": bkind_t,
+                        "board_native_id": bid_t,
+                        "stocks": full_stocks,
+                        "_already_admitted": True,
+                    }
+                )
+            non_admitted_groups = [
+                dict(g, _already_admitted=False)
+                for g in groups_all_list
+                if str(g.get("theme_key") or "") not in admitted_theme_keys
+            ]
+            if anchor_candidates_for_dedup and non_admitted_groups:
+                kept_after_dedup, _folded_now = deduplicate_theme_candidates_by_overlap(
+                    anchor_candidates_for_dedup + non_admitted_groups,
+                    jaccard_threshold=DEFAULT_OVERLAP_JACCARD_THRESHOLD,
+                )
+                for kept_item in kept_after_dedup:
+                    tkey = str(kept_item.get("theme_key") or "")
+                    if tkey in admitted_theme_keys and kept_item.get(
+                        "affiliated_groups"
+                    ):
+                        affiliated_by_theme[tkey] = list(kept_item["affiliated_groups"])
         commonality_payload = {
             k: v for k, v in commonality_ctx.items() if k != "groups_all"
         }
         if affiliated_by_theme:
             commonality_payload["affiliated_groups_by_theme"] = affiliated_by_theme
+            commonality_payload["affiliated_groups_note"] = (
+                "基于当日完整程序锚组样本实时非传递性重建（Jaccard>=0.8），"
+                "折叠附属组仅作关联线索参考，不自动标记为已完成深研。"
+            )
+        if unreconstructable_anchor_themes:
+            commonality_payload["unreconstructable_anchor_themes"] = (
+                unreconstructable_anchor_themes
+            )
+        if (
+            latest_market_session is not None
+            and market_session is not None
+            and latest_market_session > market_session
+        ):
+            commonality_payload["newer_market_session_available"] = (
+                latest_market_session.isoformat()
+            )
 
         rows: list[dict[str, Any]] = []
         admitted_stock_set = set(admission_state["stock_key_set"])
@@ -2279,28 +2392,27 @@ def read_auto_context(
         check_nodes: list[dict[str, Any]] = []
         admitted_theme_ids = set(admission_state["theme_ids"])
         if admission_state["admitted"] and admitted_theme_ids:
+            # 直接按已准入小集合 theme_ids 精确读取，防止高 ID 已选主题被全表低 ID 分页漏掉
             raw_check_nodes = _auto_theme_candidates(
                 cursor,
                 clock=clock,
                 market_session=market_session,
                 upper_theme_id=upper_theme_id,
                 after_theme_id=after_theme_id,
-                limit=max(limit + 1, len(admitted_theme_ids) + 1),
+                limit=limit + 1,
+                theme_ids=sorted(admitted_theme_ids),
             )
             for node in raw_check_nodes:
                 tid = int(node["theme_id"])
-                if tid in admitted_theme_ids:
-                    tkey = admission_state["theme_key_by_id"].get(tid)
-                    node["theme_key"] = tkey
-                    node["representative_stocks"] = [
-                        {"source_symbol": sk[0], "listing_start": sk[1] or None}
-                        for sk in admission_state["theme_stock_members"].get(
-                            tkey or "", []
-                        )
-                    ]
-                    check_nodes.append(node)
-                    if len(check_nodes) > limit:
-                        break
+                tkey = admission_state["theme_key_by_id"].get(tid)
+                node["theme_key"] = tkey
+                node["representative_stocks"] = [
+                    {"source_symbol": sk[0], "listing_start": sk[1] or None}
+                    for sk in admission_state["theme_stock_members"].get(tkey or "", [])
+                ]
+                check_nodes.append(node)
+                if len(check_nodes) > limit:
+                    break
             if check_nodes:
                 cursor.execute(
                     """
@@ -4238,7 +4350,13 @@ def submit_research_facts(
         effective_budget = resolve_effective_daily_budget(
             admission_state, daily_budget_cfg
         )
-        market_session = _market_anchor(cursor, cutoff=cutoff, clock=received)
+        latest_market_session = _market_anchor(cursor, cutoff=cutoff, clock=received)
+        market_session = (
+            admission_state["market_session"]
+            if admission_state.get("admitted")
+            and admission_state.get("market_session") is not None
+            else latest_market_session
+        )
         accepted = []
         rejected: list[dict[str, Any]] = []
         rejected_refs: set[str] = set()
@@ -4528,7 +4646,13 @@ def submit_research_facts(
         for index, item in enumerate(relations):
 
             def save_relation():
+                if not admission_state.get("admitted"):
+                    raise ValueError(
+                        "RESEARCH_ADMISSION_REQUIRED: 当日尚未执行研究准入（admit），拒绝直接提交公司事件关系。"
+                    )
                 validate_dependencies(item)
+                # 共享公开事实可合法支持多公司（默认 UNVERIFIED 且不使未准入股呈已完成），
+                # 但不得借未准入对象绕过 stock_reviews / assessments / coverage 预算约束。
                 return _save_stock_relation(cursor, item, events_by_ref)
 
             saved = save_object(
@@ -4590,26 +4714,24 @@ def submit_research_facts(
 
             def save_assessment():
                 validate_dependencies(item)
-                res = _save_limit_assessment(
-                    cursor,
-                    item,
-                    received,
-                    events_by_ref,
-                    market_session,
-                    rejected_relations=rejected_relations,
-                )
+                raw_limit_id = item.get("limit_event_id")
+                if type(raw_limit_id) is not int or not 0 < raw_limit_id < 2**63:
+                    raise ValueError("归因须提供真实涨停样本ID")
                 cursor.execute(
                     """
-                    SELECT source_symbol, listing_start
-                    FROM stock.limit_research_event
-                    WHERE limit_event_id = %s
+                    SELECT e.source_symbol, e.listing_start, e.t0_session
+                    FROM stock.limit_research_event e
+                    JOIN stock.limit_research_coverage_day cov
+                      ON cov.trade_date = e.t0_session AND NOT cov.needs_refresh
+                    WHERE e.limit_event_id = %s AND e.currently_confirmed
                     """,
-                    (res[0],),
+                    (raw_limit_id,),
                 )
                 ev_row = cursor.fetchone()
                 if ev_row is None:
-                    raise ValueError("归因样本缺失真实证券键")
-                sk = stock_dedup_key(ev_row[0], ev_row[1])
+                    raise ValueError("归因样本不存在或已失效")
+                ev_sym, ev_ls, ev_t0_session = ev_row
+                sk = stock_dedup_key(ev_sym, ev_ls)
                 validate_daily_submission_budget(
                     kind="STOCK",
                     admission_state=admission_state,
@@ -4618,7 +4740,30 @@ def submit_research_facts(
                     is_historical_review=bool(item.get("is_historical_review")),
                     related_theme_key=item.get("theme_key"),
                 )
-                return res, ev_row
+                # 严格约束提交的 limit_event_id 必须属于当日准入允许研究的 T0 对象（当前有效行情锚 T0 或已承诺 primary_limit_event_id），
+                # 防止同一已准入公司提交任意未选中历史 T0（先校验后写，拒绝时 SAVEPOINT 回滚保证零写残留）
+                stock_meta = admission_state["stocks_by_key"].get(sk, {})
+                primary_ev_id = stock_meta.get("primary_limit_event_id")
+                admitted_anchor = market_session
+                is_primary_t0 = (
+                    primary_ev_id is not None and int(primary_ev_id) == raw_limit_id
+                )
+                is_anchor_t0 = (
+                    admitted_anchor is not None and ev_t0_session == admitted_anchor
+                )
+                if not (is_primary_t0 or is_anchor_t0):
+                    raise ValueError(
+                        "RESEARCH_TARGET_NOT_ADMITTED: 提交的涨停样本 limit_event_id 不属于当日准入的当前行情锚 T0 或已承诺历史复核 T0，拒绝越界提交。"
+                    )
+                res = _save_limit_assessment(
+                    cursor,
+                    item,
+                    received,
+                    events_by_ref,
+                    market_session,
+                    rejected_relations=rejected_relations,
+                )
+                return res, (ev_sym, ev_ls)
 
             saved = save_object(
                 "assessments",

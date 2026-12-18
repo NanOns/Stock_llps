@@ -4858,14 +4858,28 @@ def read_limit_history(
                       %s::bigint IS NULL OR EXISTS (
                           SELECT 1 FROM stock.catalyst_theme_event f_te
                           JOIN stock.catalyst_event f_ev ON f_ev.catalyst_event_id = f_te.catalyst_event_id
-                           AND f_ev.verification_status IN ('VERIFIED', 'PARTIAL')
-                           AND (bounds.saved_before IS NULL OR f_ev.accepted_at < bounds.saved_before)
+                           AND f_ev.verification_status = 'VERIFIED'
+                           AND f_ev.verification_at IS NOT NULL
+                           AND (bounds.saved_before IS NULL OR (f_ev.accepted_at < bounds.saved_before AND f_ev.verification_at < bounds.saved_before))
                           JOIN stock.catalyst_stock_relation f_sr ON f_sr.catalyst_event_id = f_te.catalyst_event_id
                            AND f_sr.source_symbol = e.source_symbol AND e.listing_start IS NOT NULL AND f_sr.listing_start = e.listing_start
-                           AND f_sr.relation_kind IN ('DIRECT', 'INDIRECT') AND (bounds.saved_before IS NULL OR f_sr.updated_at < bounds.saved_before)
+                           AND f_sr.confidence = 'VERIFIED' AND f_sr.relation_kind IN ('DIRECT', 'INDIRECT')
+                           AND (bounds.saved_before IS NULL OR f_sr.updated_at < bounds.saved_before)
                           JOIN stock.catalyst_evidence f_ce ON f_ce.catalyst_event_id = f_sr.catalyst_event_id AND f_ce.evidence_id = f_sr.evidence_id
-                           AND f_ce.stance = 'SUPPORT' AND (bounds.saved_before IS NULL OR f_ce.accepted_at < bounds.saved_before)
-                          WHERE f_te.theme_id = %s AND (bounds.saved_before IS NULL OR f_te.linked_at < bounds.saved_before)
+                           AND f_ce.stance = 'SUPPORT' AND f_ce.access_status = 'ACCESSED'
+                           AND f_ce.retrieved_at IS NOT NULL AND f_ce.access_attested_at IS NOT NULL
+                           AND (bounds.saved_before IS NULL OR (f_ce.accepted_at < bounds.saved_before AND f_ce.retrieved_at < bounds.saved_before AND f_ce.access_attested_at < bounds.saved_before))
+                          WHERE f_te.theme_id = %s AND f_te.role <> 'COUNTER'
+                            AND (bounds.saved_before IS NULL OR f_te.linked_at < bounds.saved_before)
+                            AND NOT EXISTS (
+                                SELECT 1 FROM stock.catalyst_event f_cev
+                                JOIN stock.catalyst_evidence f_cce ON f_cce.catalyst_event_id = f_cev.catalyst_event_id
+                                WHERE f_cev.related_event_id = f_ev.catalyst_event_id AND f_cev.relation_type = 'COUNTER'
+                                  AND f_cev.verification_status = 'VERIFIED' AND f_cev.verification_at IS NOT NULL
+                                  AND f_cce.access_status = 'ACCESSED' AND f_cce.stance = 'SUPPORT'
+                                  AND f_cce.retrieved_at IS NOT NULL AND f_cce.access_attested_at IS NOT NULL
+                                  AND (bounds.saved_before IS NULL OR (f_cev.verification_at < bounds.saved_before AND f_cev.accepted_at < bounds.saved_before AND f_cce.retrieved_at < bounds.saved_before AND f_cce.access_attested_at < bounds.saved_before))
+                            )
                       )
                   )
             )

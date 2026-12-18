@@ -287,10 +287,39 @@ def _collect_full_limit_up_samples(
                COALESCE(latest_a.is_valid, FALSE) AS latest_review_valid,
                EXISTS (
                    SELECT 1 FROM stock.catalyst_stock_relation r
+                   JOIN stock.catalyst_evidence ce
+                     ON ce.catalyst_event_id = r.catalyst_event_id
+                    AND ce.evidence_id = r.evidence_id
+                    AND ce.stance = 'SUPPORT'
+                    AND ce.access_status = 'ACCESSED'
+                    AND ce.retrieved_at IS NOT NULL AND ce.retrieved_at <= %s
+                    AND ce.access_attested_at IS NOT NULL AND ce.access_attested_at <= %s
+                    AND ce.accepted_at <= %s
+                   JOIN stock.catalyst_event ev
+                     ON ev.catalyst_event_id = r.catalyst_event_id
+                    AND ev.verification_status = 'VERIFIED'
+                    AND ev.verification_at IS NOT NULL AND ev.verification_at <= %s
+                    AND ev.accepted_at <= %s
                    WHERE r.source_symbol = e.source_symbol
-                     AND (e.listing_start IS NULL OR r.listing_start = e.listing_start)
+                     AND e.listing_start IS NOT NULL
+                     AND r.listing_start = e.listing_start
+                     AND r.confidence = 'VERIFIED'
                      AND r.relation_kind IN ('DIRECT', 'INDIRECT')
                      AND r.updated_at <= %s
+                     AND NOT EXISTS (
+                         SELECT 1 FROM stock.catalyst_event cev
+                         JOIN stock.catalyst_evidence cce
+                           ON cce.catalyst_event_id = cev.catalyst_event_id
+                         WHERE cev.related_event_id = ev.catalyst_event_id
+                           AND cev.relation_type = 'COUNTER'
+                           AND cev.verification_status = 'VERIFIED'
+                           AND cev.verification_at IS NOT NULL AND cev.verification_at <= %s
+                           AND cev.accepted_at <= %s
+                           AND cce.access_status = 'ACCESSED'
+                           AND cce.stance = 'SUPPORT'
+                           AND cce.retrieved_at IS NOT NULL AND cce.retrieved_at <= %s
+                           AND cce.access_attested_at IS NOT NULL AND cce.access_attested_at <= %s
+                     )
                ) AS has_industry_relation
         FROM stock.limit_research_event e
         JOIN stock.limit_research_coverage_day c
@@ -317,7 +346,25 @@ def _collect_full_limit_up_samples(
           AND e.evidence_changed_at <= %s
         ORDER BY e.limit_event_id
         """,
-        (clock, clock, clock, clock, market_session, cutoff, clock, clock),
+        (
+            clock,
+            clock,
+            clock,
+            clock,
+            clock,
+            clock,
+            clock,
+            clock,
+            clock,
+            clock,
+            clock,
+            clock,
+            clock,
+            market_session,
+            cutoff,
+            clock,
+            clock,
+        ),
     )
     rows = _records(cursor)
     samples: list[dict[str, Any]] = []
@@ -469,16 +516,22 @@ def _collect_historical_review_candidates(
 
     candidates: list[dict[str, Any]] = []
     # 1. 历史已准入但未完成（或 PARTIAL/FAILED）的个股（近 7 自然日内有当前研究价值的缺口）
+    # 按 (source_symbol, listing_start_key, COALESCE(primary_limit_event_id, 0)) 去重，防止同股多个未处置独立 T0 被吞
     since_date = research_date - timedelta(days=7)
     cursor.execute(
         f"""
-        SELECT DISTINCT ON (s.source_symbol, s.listing_start_key)
+        SELECT DISTINCT ON (s.source_symbol, s.listing_start_key, COALESCE(s.primary_limit_event_id, 0))
                s.source_symbol, s.listing_start, s.primary_limit_event_id,
                s.research_date AS prev_research_date,
                latest_a.review_status AS latest_review_status
         FROM stock.auto_research_admission_stock s
         LEFT JOIN stock.limit_research_event e
-          ON e.limit_event_id = s.primary_limit_event_id AND e.currently_confirmed
+          ON e.limit_event_id = s.primary_limit_event_id
+         AND e.currently_confirmed
+         AND EXISTS (
+             SELECT 1 FROM stock.limit_research_coverage_day cov
+             WHERE cov.trade_date = e.t0_session AND NOT cov.needs_refresh
+         )
         LEFT JOIN LATERAL (
             SELECT a.review_status, ({_T0_DISPOSITION_VALID}) AS is_valid
             FROM stock.limit_catalyst_assessment a
@@ -499,7 +552,8 @@ def _collect_historical_review_candidates(
                    ) AS cov_valid
             FROM stock.catalyst_stock_day r
             WHERE r.source_symbol = s.source_symbol
-              AND (s.listing_start IS NULL OR r.listing_start = s.listing_start)
+              AND s.listing_start IS NOT NULL
+              AND r.listing_start = s.listing_start
               AND r.research_date >= s.research_date
               AND r.accepted_at <= %s
             ORDER BY r.research_date DESC, r.accepted_at DESC LIMIT 1
@@ -507,9 +561,12 @@ def _collect_historical_review_candidates(
         WHERE s.research_date >= %s AND s.research_date < %s
           AND (
               (e.limit_event_id IS NOT NULL AND NOT COALESCE(latest_a.is_valid, FALSE))
-              OR (e.limit_event_id IS NULL AND NOT COALESCE(latest_d.cov_valid, FALSE))
+              OR (
+                  s.primary_limit_event_id IS NULL
+                  AND NOT COALESCE(latest_d.cov_valid, FALSE)
+              )
           )
-        ORDER BY s.source_symbol, s.listing_start_key, s.research_date DESC
+        ORDER BY s.source_symbol, s.listing_start_key, COALESCE(s.primary_limit_event_id, 0), s.research_date DESC
         LIMIT 30
         """,
         (clock, clock, clock, since_date, research_date),
@@ -522,6 +579,45 @@ def _collect_historical_review_candidates(
                 "listing_start": listing_start,
                 "limit_event_id": ev_id,
                 "review_state": str(prev_status or "PARTIAL").upper(),
+            }
+        )
+
+    # 2. 近 7 自然日曾准入但当日未提交有效完成记录的历史已绑定主题（不扫全历史未选主题）
+    cursor.execute(
+        """
+        SELECT DISTINCT ON (t.theme_id)
+               t.theme_id, t.theme_key, t.theme_name, t.board_kind, t.board_native_id,
+               t.research_date AS prev_research_date,
+               latest_td.coverage_status
+        FROM stock.auto_research_admission_theme t
+        LEFT JOIN LATERAL (
+            SELECT d.coverage_status, d.state
+            FROM stock.catalyst_theme_day d
+            WHERE d.theme_id = t.theme_id
+              AND d.research_date >= t.research_date
+              AND d.accepted_at <= %s
+            ORDER BY d.research_date DESC, d.accepted_at DESC
+            LIMIT 1
+        ) latest_td ON TRUE
+        WHERE t.research_date >= %s AND t.research_date < %s
+          AND t.theme_id IS NOT NULL
+          AND COALESCE(latest_td.coverage_status, 'PARTIAL') <> 'COMPLETE'
+          AND COALESCE(latest_td.state, '') NOT IN ('INACTIVE', 'REFUTED')
+        ORDER BY t.theme_id, t.research_date DESC
+        LIMIT 15
+        """,
+        (clock, since_date, research_date),
+    )
+    for tid, tkey, tname, bkind, bid, _prev_day, cov_status in cursor.fetchall():
+        candidates.append(
+            {
+                "kind": "THEME",
+                "theme_id": int(tid),
+                "theme_key": f"THEME:{int(tid)}",
+                "name": str(tname or tkey),
+                "board_kind": bkind,
+                "board_native_id": bid,
+                "review_state": str(cov_status or "PARTIAL").upper(),
             }
         )
     return candidates
@@ -644,7 +740,7 @@ def collect_market_admission_candidates(
             }
         )
 
-    # 已有主题候选（全量有界，不按页面截断）
+    # 已有主题候选（按真实触发优先级有界排序，确保高 ID 反证/到期/新事实不被前 120 条无触发候选挤掉）
     raw_themes = _auto_theme_candidates(
         cursor,
         clock=clock,
@@ -653,36 +749,103 @@ def collect_market_admission_candidates(
         after_theme_id=None,
         limit=120,
         pending_only=False,
+        prioritize_triggers=True,
     )
     theme_ids = [int(t["theme_id"]) for t in raw_themes]
-    theme_linked_identities: dict[int, set[tuple[str, str]]] = {}
+    theme_verified_identities: dict[int, set[tuple[str, str]]] = {}
+    theme_candidate_identities: dict[int, set[tuple[str, str]]] = {}
     theme_linked_boards: dict[int, set[tuple[str, str]]] = {}
     if theme_ids:
+        from .limit_commonality_theme import classify_relation_evidence_tier
+
         cursor.execute(
             """
-            SELECT te.theme_id, sr.source_symbol, sr.listing_start
+            SELECT te.theme_id, te.role, sr.source_symbol, sr.listing_start,
+                   sr.relation_kind, sr.confidence,
+                   ev.verification_status, ev.verification_at,
+                   ce.stance, ce.access_status, ce.retrieved_at, ce.access_attested_at,
+                   EXISTS (
+                       SELECT 1 FROM stock.catalyst_event cev
+                       JOIN stock.catalyst_evidence cce
+                         ON cce.catalyst_event_id = cev.catalyst_event_id
+                       WHERE cev.related_event_id = ev.catalyst_event_id
+                         AND cev.relation_type = 'COUNTER'
+                         AND cev.verification_status = 'VERIFIED'
+                         AND cev.verification_at IS NOT NULL AND cev.verification_at <= %s
+                         AND cev.accepted_at <= %s
+                         AND cce.access_status = 'ACCESSED'
+                         AND cce.stance = 'SUPPORT'
+                         AND cce.retrieved_at IS NOT NULL AND cce.retrieved_at <= %s
+                         AND cce.access_attested_at IS NOT NULL AND cce.access_attested_at <= %s
+                   ) AS has_verified_counter
             FROM stock.catalyst_theme_event te
             JOIN stock.catalyst_event ev
               ON ev.catalyst_event_id = te.catalyst_event_id
-             AND ev.verification_status IN ('VERIFIED', 'PARTIAL')
              AND ev.accepted_at <= %s
             JOIN stock.catalyst_stock_relation sr
               ON sr.catalyst_event_id = te.catalyst_event_id
-             AND sr.relation_kind IN ('DIRECT', 'INDIRECT')
              AND sr.updated_at <= %s
             JOIN stock.catalyst_evidence ce
               ON ce.catalyst_event_id = sr.catalyst_event_id
              AND ce.evidence_id = sr.evidence_id
-             AND ce.stance = 'SUPPORT'
              AND ce.accepted_at <= %s
             WHERE te.theme_id = ANY(%s::bigint[])
+              AND te.linked_at <= %s
             """,
-            (clock, clock, clock, theme_ids),
+            (
+                clock,
+                clock,
+                clock,
+                clock,
+                clock,
+                clock,
+                clock,
+                theme_ids,
+                clock,
+            ),
         )
-        for tid, sym, ls in cursor.fetchall():
-            theme_linked_identities.setdefault(int(tid), set()).add(
-                stock_dedup_key(sym, ls)
+        disputed_theme_sk: set[tuple[int, tuple[str, str]]] = set()
+        for (
+            tid,
+            te_role,
+            sym,
+            ls,
+            rel_kind,
+            confidence,
+            ev_verdict,
+            ev_ver_at,
+            ce_stance,
+            ce_access,
+            ce_ret,
+            ce_att,
+            has_counter,
+        ) in cursor.fetchall():
+            tid_int = int(tid)
+            sk = stock_dedup_key(sym, ls)
+            if not sk[0] or not sk[1]:
+                continue
+            tier, _reasons = classify_relation_evidence_tier(
+                confidence=confidence,
+                relation_kind=rel_kind,
+                evidence_stance=ce_stance,
+                access_status=ce_access,
+                retrieved_at=ce_ret,
+                access_attested_at=ce_att,
+                event_verification_status=ev_verdict,
+                event_verification_at=ev_ver_at,
+                theme_event_role=te_role,
+                has_verified_counter_event=bool(has_counter),
+                clock=clock,
             )
+            if tier == "DISPUTED_OR_COUNTER":
+                disputed_theme_sk.add((tid_int, sk))
+            elif tier == "VERIFIED":
+                theme_verified_identities.setdefault(tid_int, set()).add(sk)
+            else:
+                theme_candidate_identities.setdefault(tid_int, set()).add(sk)
+        for tid_int, sk in disputed_theme_sk:
+            if tid_int in theme_verified_identities:
+                theme_verified_identities[tid_int].discard(sk)
         cursor.execute(
             """
             SELECT theme_id, board_kind, board_native_id
@@ -735,100 +898,163 @@ def collect_market_admission_candidates(
     covered_boards: set[tuple[str, str]] = set()
 
     theme_candidates: list[dict[str, Any]] = []
+    theme_candidate_by_key: dict[str, dict[str, Any]] = {}
     for t in raw_themes:
         tid = int(t["theme_id"])
         member_samples: list[dict[str, Any]] = []
         seen_identities: set[tuple[str, str]] = set()
-        # 优先复用已有真实个股关系线索（按 (source_symbol, listing_start) 隔离不同上市主体）
-        ev_identities = theme_linked_identities.get(tid, set())
+        # 优先复用严格核证的已证产业关系（按 (source_symbol, listing_start) 隔离不同上市主体）
+        ev_identities = theme_verified_identities.get(tid, set())
+        cand_identities = theme_candidate_identities.get(tid, set()) - ev_identities
         for sk in sorted(ev_identities):
             sample = samples_by_identity.get(sk)
             if sample is not None and sk not in seen_identities:
                 sample["has_shared_theme_evidence"] = True
                 member_samples.append(sample)
                 seen_identities.add(sk)
-        # 再关联该主题绑定的 TDX 板块内当日涨停成员
-        for bkey in theme_linked_boards.get(tid, set()):
-            covered_boards.add(bkey)
+        # 事件已核但关系待核的当日涨停可作为研究线索参与样本，但不打已证标签、不计入 evidence_stock_count
+        for sk in sorted(cand_identities):
+            sample = samples_by_identity.get(sk)
+            if sample is not None and sk not in seen_identities:
+                member_samples.append(sample)
+                seen_identities.add(sk)
+        # 再关联该主题绑定的 TDX 板块内当日涨停成员；不因旧板块挂靠屏蔽独立新增聚集异常
+        linked_bkeys = theme_linked_boards.get(tid, set())
+        best_board_excess: float | None = None
+        best_board_denom_complete = False
+        best_board_new_cluster = False
+        for bkey in linked_bkeys:
             bc = board_cluster_by_key.get(bkey)
             if bc:
-                for sample in bc["stocks"]:
+                bc_stocks = list(bc.get("stocks") or ())
+                bc_sks = {
+                    stock_dedup_key(s.get("source_symbol"), s.get("listing_start"))
+                    for s in bc_stocks
+                }
+                has_verified_overlap = bool(ev_identities & bc_sks)
+                if bc.get("new_cluster_signal"):
+                    best_board_new_cluster = True
+                if bc.get("denominator_complete"):
+                    best_board_denom_complete = True
+                if bc.get("excess") is not None:
+                    ex_f = float(bc["excess"])
+                    if best_board_excess is None or ex_f > best_board_excess:
+                        best_board_excess = ex_f
+                for sample in bc_stocks:
                     sk = stock_dedup_key(
                         sample.get("source_symbol"), sample.get("listing_start")
                     )
                     if sk not in seen_identities:
                         member_samples.append(sample)
                         seen_identities.add(sk)
-        has_trigger = bool(
-            t.get("review_pending")
-            or t.get("time_due")
-            or t.get("condition_pending")
+                # 仅当板块无独立新增聚集异常或已有该板块已证公司关系支撑时，才由旧主题覆盖该板块
+                if not bc.get("new_cluster_signal") or has_verified_overlap:
+                    covered_boards.add(bkey)
+        # 严格区分「实质复核触发」与「条件仍待核/常规覆盖缺口」（M06-04）
+        has_substantive_trigger = bool(
+            t.get("time_due")
             or t.get("new_fact")
             or t.get("new_counter")
+            or str(t.get("next_check_status") or "").upper()
+            == "OCCURRED_PENDING_REVIEW"
         )
-        # 仅当存在真实触发、新反证或当日涨停聚集时纳入候选，不强制凑数
-        if not has_trigger and not member_samples:
+        # 仅当存在实质触发或当日涨停聚集时纳入候选，不把长期未满足条件或每日自动过期的覆盖缺口天天重复塞进复核
+        if not has_substantive_trigger and not member_samples:
             continue
-        theme_candidates.append(
-            {
-                "theme_key": f"THEME:{tid}",
-                "theme_id": tid,
-                "name": t["name"],
-                "candidate_kind": "EXISTING_THEME",
-                "stocks": member_samples,
-                "limit_up_count": len(member_samples),
-                "evidence_stock_count": len(ev_identities),
-                "has_new_counter": bool(t.get("new_counter")),
-                "has_new_fact": bool(t.get("new_fact")),
-                "time_due": bool(t.get("time_due")),
-                "condition_pending": bool(t.get("condition_pending")),
-                "is_historical_review": bool(
-                    t.get("research_date")
-                    and t["research_date"] < research_date
-                    and has_trigger
-                ),
-            }
-        )
+        tkey = f"THEME:{tid}"
+        cand_obj = {
+            "theme_key": tkey,
+            "theme_id": tid,
+            "name": t["name"],
+            "candidate_kind": "EXISTING_THEME",
+            "stocks": member_samples,
+            "limit_up_count": len(member_samples),
+            "evidence_stock_count": len(ev_identities),
+            "candidate_clue_stock_count": len(cand_identities),
+            "has_new_counter": bool(t.get("new_counter")),
+            "has_new_fact": bool(t.get("new_fact")),
+            "time_due": bool(t.get("time_due")),
+            "condition_pending": bool(t.get("condition_pending")),
+            "has_coverage_gap": bool(t.get("has_coverage_gap")),
+            "new_cluster_signal": best_board_new_cluster,
+            "denominator_complete": best_board_denom_complete,
+            "excess": best_board_excess,
+            "is_historical_review": bool(
+                t.get("research_date")
+                and t["research_date"] < research_date
+                and has_substantive_trigger
+            ),
+        }
+        theme_candidates.append(cand_obj)
+        theme_candidate_by_key[tkey] = cand_obj
 
     # 未被已有主题覆盖的真实板块涨停聚集作为新主线候选（无已登记 AI 主题时也能形成候选）
     for bkey, bc in board_cluster_by_key.items():
         if bkey not in covered_boards:
-            theme_candidates.append(bc)
+            bc_copy = dict(bc)
+            theme_candidates.append(bc_copy)
+            theme_candidate_by_key[str(bc_copy["theme_key"])] = bc_copy
 
-    # 市场概览阶段可选提交的轻量新主线候选（参与同一选择器，不绕过预算）
+    # 市场概览阶段可选提交的轻量新主线候选（同键去重、绝不消除程序 excess、假设绝不冒充已证新事实）
     for raw_c in submitted_theme_candidates or ():
         if not isinstance(raw_c, Mapping):
             continue
         name = str(raw_c.get("name") or "").strip()
         if not name or len(name) > 160:
             continue
-        bkind = raw_c.get("board_kind")
-        bid = raw_c.get("board_native_id")
-        if bkind in {"INDUSTRY", "CONCEPT"} and isinstance(bid, str) and bid.strip():
-            bid_clean = bid.strip()
-            bc = board_cluster_by_key.get((bkind, bid_clean))
+        raw_bkind = raw_c.get("board_kind")
+        raw_bid = raw_c.get("board_native_id")
+        has_board_fields = raw_bkind is not None or (
+            isinstance(raw_bid, str) and bool(raw_bid.strip())
+        )
+        if has_board_fields:
+            if (
+                raw_bkind not in {"INDUSTRY", "CONCEPT"}
+                or not isinstance(raw_bid, str)
+                or not raw_bid.strip()
+            ):
+                # 传入非法/不完整板块键直接拒绝，绝不静默降级为 MARKET_CANDIDATE 语义假设
+                continue
+            bid_clean = raw_bid.strip()
+            bc = board_cluster_by_key.get((raw_bkind, bid_clean))
             # 严禁 AI 伪造不存在的板块或把非板块成员塞进 BOARD_CLUSTER：须与程序合法板块真实成员核验
             if bc is None:
                 continue
-            tkey = f"BOARD:{bkind}:{bid_clean}"
-            ckind = "BOARD_CLUSTER"
-            bid = bid_clean
-            real_board_syms = {
-                str(s.get("source_symbol") or "") for s in (bc.get("stocks") or ())
-            }
-        else:
-            tkey = f"CANDIDATE:{_candidate_slug(name)}"
-            ckind = "MARKET_CANDIDATE"
-            bkind = None
-            bid = None
-            real_board_syms = None
+            tkey = f"BOARD:{raw_bkind}:{bid_clean}"
+            existing_cand = theme_candidate_by_key.get(tkey)
+            if existing_cand is not None:
+                # 已存在真实程序 BOARD_CLUSTER：不新建重复候选、不覆写 excess/密度/new_cluster_signal，仅附加轻量待查问题
+                if raw_c.get("questions"):
+                    existing_cand.setdefault("ai_research_questions", []).extend(
+                        [
+                            str(q).strip()
+                            for q in raw_c.get("questions") or ()
+                            if str(q).strip()
+                        ][:5]
+                    )
+                continue
+            if (raw_bkind, bid_clean) in covered_boards:
+                continue
+            bc_copy = dict(bc)
+            if raw_c.get("questions"):
+                bc_copy["ai_research_questions"] = [
+                    str(q).strip()
+                    for q in raw_c.get("questions") or ()
+                    if str(q).strip()
+                ][:5]
+            theme_candidates.append(bc_copy)
+            theme_candidate_by_key[tkey] = bc_copy
+            continue
+
+        # 跨行业语义假设（MARKET_CANDIDATE）：严格同键去重、至少 2 只去重真实当日确证样本、绝不标 has_new_fact=True
+        tkey = f"CANDIDATE:{_candidate_slug(name)}"
+        if tkey in theme_candidate_by_key:
+            continue
         cand_stocks: list[dict[str, Any]] = []
         seen_cand_identities: set[tuple[str, str]] = set()
         for raw_sym in raw_c.get("candidate_symbols") or ():
             norm_sym = normalize_baostock_symbol(raw_sym)
             if not norm_sym or norm_sym not in samples_by_symbol:
-                continue
-            if real_board_syms is not None and norm_sym not in real_board_syms:
                 continue
             sample_obj = samples_by_symbol[norm_sym]
             sk = stock_dedup_key(
@@ -837,36 +1063,27 @@ def collect_market_admission_candidates(
             if sk not in seen_cand_identities:
                 seen_cand_identities.add(sk)
                 cand_stocks.append(sample_obj)
-        if ckind == "BOARD_CLUSTER":
-            # 即使提交了子集，也复用程序已核验的完整合法板块成员，不因 AI 截断缩小真实组
-            bc = board_cluster_by_key.get((bkind, bid))
-            if bc:
-                cand_stocks = list(bc["stocks"])
-        # R2 §11.2/S09：跨行业 MARKET_CANDIDATE 至少需 2 只去重真实当日确证样本，拒绝空 T0 伪候选
-        if ckind == "MARKET_CANDIDATE" and len(cand_stocks) < 2:
+        if len(cand_stocks) < 2:
             continue
-        if ckind == "BOARD_CLUSTER" and not cand_stocks:
-            continue
-        theme_candidates.append(
-            {
-                "theme_key": tkey,
-                "theme_id": None,
-                "name": name,
-                "candidate_kind": ckind,
-                "board_kind": bkind,
-                "board_native_id": bid.strip()
-                if isinstance(bid, str) and bid.strip()
-                else None,
-                "stocks": cand_stocks,
-                "limit_up_count": len(cand_stocks),
-                "evidence_stock_count": 0,
-                "has_new_fact": True,
-                "has_new_counter": False,
-                "time_due": False,
-                "condition_pending": False,
-                "is_historical_review": False,
-            }
-        )
+        cand_obj = {
+            "theme_key": tkey,
+            "theme_id": None,
+            "name": name,
+            "candidate_kind": "MARKET_CANDIDATE",
+            "board_kind": None,
+            "board_native_id": None,
+            "stocks": cand_stocks,
+            "limit_up_count": len(cand_stocks),
+            "evidence_stock_count": 0,
+            "is_ai_hypothesis": True,
+            "has_new_fact": False,
+            "has_new_counter": False,
+            "time_due": False,
+            "condition_pending": False,
+            "is_historical_review": False,
+        }
+        theme_candidates.append(cand_obj)
+        theme_candidate_by_key[tkey] = cand_obj
 
     historical_candidates = _collect_historical_review_candidates(
         cursor, research_date=research_date, clock=clock
@@ -959,6 +1176,24 @@ def admit_daily_research(
             )
             VALUES (%s, %s, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (research_date) DO UPDATE SET
+                market_session = CASE
+                    WHEN EXCLUDED.market_session IS NOT NULL
+                         AND (
+                             stock.auto_research_admission_day.market_session IS NULL
+                             OR EXCLUDED.market_session > stock.auto_research_admission_day.market_session
+                         )
+                    THEN EXCLUDED.market_session
+                    ELSE stock.auto_research_admission_day.market_session
+                END,
+                confirmed_t0_total = CASE
+                    WHEN EXCLUDED.market_session IS NOT NULL
+                         AND (
+                             stock.auto_research_admission_day.market_session IS NULL
+                             OR EXCLUDED.market_session > stock.auto_research_admission_day.market_session
+                         )
+                    THEN EXCLUDED.confirmed_t0_total
+                    ELSE stock.auto_research_admission_day.confirmed_t0_total
+                END,
                 market_overview_admitted = stock.auto_research_admission_day.market_overview_admitted
                     OR EXCLUDED.market_overview_admitted,
                 market_overview_status = CASE
@@ -1072,6 +1307,9 @@ def admit_daily_research(
             budget=budget,
             admission_state=readback,
         )
+    fin_summary = selection.get("finance_allowance_summary") or {}
+    fin_cap = fin_summary.get("pure_finance_allowance")
+    fin_used = fin_summary.get("pure_finance_selected")
     return {
         "stage_code": "CATALYST_RESEARCH_ADMISSION",
         "research_date": research_day,
@@ -1087,8 +1325,18 @@ def admit_daily_research(
             for t in selection.get("selected_themes") or ()
             if t.get("affiliated_groups")
         },
-        "finance_allowance_cap": selection.get("finance_allowance_cap"),
-        "finance_allowance_used": selection.get("finance_allowance_used"),
+        "finance_allowance_cap": fin_cap,
+        "finance_allowance_used": fin_used,
+        "finance_allowance_summary": {
+            "pure_finance_max": fin_summary.get("pure_finance_max"),
+            "pure_finance_allowance": fin_cap,
+            "pure_finance_selected": fin_used,
+            "pure_finance_remaining": (
+                max(0, int(fin_cap) - int(fin_used))
+                if fin_cap is not None and fin_used is not None
+                else None
+            ),
+        },
     }
 
 
@@ -1185,8 +1433,9 @@ def _collect_admitted_stock_research_details(
     research_date: date,
     clock: datetime,
     admission_state: Mapping[str, Any],
+    market_session: date | None = None,
 ) -> dict[tuple[str, str], dict[str, Any]]:
-    """批量读取当日已准入股票的独立研究维度状态（严格区分公司研究完成与涨停事件归因完成）。"""
+    """批量读取当日已准入股票的独立研究维度状态（严格区分公司研究与每个独立 T0 归因，未知上市段不跨主体继承）。"""
     if not admission_state.get("admitted"):
         return {}
     stocks = list(admission_state.get("stocks") or ())
@@ -1194,6 +1443,7 @@ def _collect_admitted_stock_research_details(
         return {}
     from .catalysts import _COMPANY_COVERAGE_VALID, _T0_DISPOSITION_VALID
 
+    effective_session = market_session or admission_state.get("market_session")
     primary_event_ids = sorted(
         {
             int(item["primary_limit_event_id"])
@@ -1201,14 +1451,17 @@ def _collect_admitted_stock_research_details(
             if item.get("primary_limit_event_id") is not None
         }
     )
-    t0_state_by_event: dict[int, tuple[str, bool]] = {}
+    t0_state_by_event: dict[int, tuple[str, bool, bool]] = {}
     if primary_event_ids:
         cursor.execute(
             f"""
             SELECT e.limit_event_id,
                    latest_a.review_status,
-                   COALESCE(latest_a.is_valid, FALSE) AS is_valid
+                   COALESCE(latest_a.is_valid, FALSE) AS is_valid,
+                   (e.currently_confirmed AND cov.trade_date IS NOT NULL AND NOT cov.needs_refresh) AS event_active
             FROM stock.limit_research_event e
+            LEFT JOIN stock.limit_research_coverage_day cov
+              ON cov.trade_date = e.t0_session
             LEFT JOIN LATERAL (
                 SELECT a.review_status,
                        ({_T0_DISPOSITION_VALID}) AS is_valid
@@ -1219,14 +1472,14 @@ def _collect_admitted_stock_research_details(
                 ORDER BY a.research_date DESC LIMIT 1
             ) latest_a ON TRUE
             WHERE e.limit_event_id = ANY(%s::bigint[])
-              AND e.currently_confirmed
             """,
             (clock, clock, primary_event_ids),
         )
-        for ev_id, r_status, is_valid in cursor.fetchall():
+        for ev_id, r_status, is_valid, ev_active in cursor.fetchall():
             t0_state_by_event[int(ev_id)] = (
                 str(r_status or "").upper(),
-                bool(is_valid),
+                bool(is_valid) and bool(ev_active),
+                bool(ev_active),
             )
 
     stock_keys = [
@@ -1235,6 +1488,46 @@ def _collect_admitted_stock_research_details(
     ]
     syms = [sk[0] for sk in stock_keys]
     ls_keys = [sk[1] for sk in stock_keys]
+
+    # 同步检查当前有效行情锚下的当日合法 T0（避免同日推进锚后旧 primary 完成掩盖新 T0）
+    anchor_t0_by_key: dict[tuple[str, str], list[tuple[int, str, bool]]] = {}
+    if effective_session is not None and syms:
+        cursor.execute(
+            f"""
+            WITH wanted AS (
+                SELECT * FROM unnest(%s::text[], %s::text[]) AS k(source_symbol, listing_start_key)
+            )
+            SELECT e.source_symbol, COALESCE(e.listing_start::text, '') AS ls_key,
+                   e.limit_event_id,
+                   latest_a.review_status,
+                   COALESCE(latest_a.is_valid, FALSE) AS is_valid
+            FROM wanted w
+            JOIN stock.limit_research_event e
+              ON e.source_symbol = w.source_symbol
+             AND w.listing_start_key <> ''
+             AND e.listing_start::text = w.listing_start_key
+             AND e.t0_session = %s
+             AND e.currently_confirmed
+            JOIN stock.limit_research_coverage_day cov
+              ON cov.trade_date = e.t0_session AND NOT cov.needs_refresh
+            LEFT JOIN LATERAL (
+                SELECT a.review_status,
+                       ({_T0_DISPOSITION_VALID}) AS is_valid
+                FROM stock.limit_catalyst_assessment a
+                CROSS JOIN (SELECT %s::timestamptz AS review_before) review_clock
+                WHERE a.limit_event_id = e.limit_event_id
+                  AND a.accepted_at <= %s
+                ORDER BY a.research_date DESC LIMIT 1
+            ) latest_a ON TRUE
+            """,
+            (syms, ls_keys, effective_session, clock, clock),
+        )
+        for sym, ls_k, ev_id, r_status, is_valid in cursor.fetchall():
+            sk = stock_dedup_key(sym, ls_k)
+            anchor_t0_by_key.setdefault(sk, []).append(
+                (int(ev_id), str(r_status or "").upper(), bool(is_valid))
+            )
+
     stock_day_by_key: dict[tuple[str, str], tuple[date | None, str, bool]] = {}
     cursor.execute(
         f"""
@@ -1258,7 +1551,8 @@ def _collect_admitted_stock_research_details(
                    ) AS cov_valid
             FROM stock.catalyst_stock_day r
             WHERE r.source_symbol = w.source_symbol
-              AND (w.listing_start_key = '' OR r.listing_start::text = w.listing_start_key)
+              AND w.listing_start_key <> ''
+              AND r.listing_start::text = w.listing_start_key
               AND r.research_date <= %s
               AND r.accepted_at <= %s
             ORDER BY r.research_date DESC, r.accepted_at DESC
@@ -1280,31 +1574,51 @@ def _collect_admitted_stock_research_details(
         sk = stock_dedup_key(item.get("source_symbol"), item.get("listing_start"))
         ev_id = item.get("primary_limit_event_id")
         is_hist = bool(item.get("is_historical_review"))
-        t0_info = t0_state_by_event.get(int(ev_id)) if ev_id is not None else None
         sd_info = stock_day_by_key.get(sk)
 
-        company_completed = bool(sd_info is not None and sd_info[2])
+        company_completed = bool(sk[1] and sd_info is not None and sd_info[2])
         company_date = (
             sd_info[0].isoformat()
             if company_completed and isinstance(sd_info[0], date)
             else None
         )
-        has_confirmed_limit_event = t0_info is not None
+
+        # 收集该股所有适用的 T0 事件状态（已承诺 primary T0 + 当前有效行情锚当日 T0）
+        tracked_t0_states: list[tuple[str, bool, bool]] = []
+        seen_ev_ids: set[int] = set()
+        if ev_id is not None:
+            ev_int = int(ev_id)
+            seen_ev_ids.add(ev_int)
+            t0_info = t0_state_by_event.get(ev_int)
+            if t0_info is not None:
+                tracked_t0_states.append(t0_info)
+            else:
+                # primary_limit_event_id 存在但事件已失效/不可见：绝不落入公司研究掩盖为已完成
+                tracked_t0_states.append(("STALE_OR_INVALID", False, False))
+        for a_ev_id, a_status, a_valid in anchor_t0_by_key.get(sk, ()):
+            if a_ev_id not in seen_ev_ids:
+                seen_ev_ids.add(a_ev_id)
+                tracked_t0_states.append((a_status, a_valid, True))
+
+        has_tracked_limit_event = bool(tracked_t0_states)
         limit_completed: bool | None = (
-            bool(t0_info[1]) if has_confirmed_limit_event else None
+            all(valid and active for _st, valid, active in tracked_t0_states)
+            if has_tracked_limit_event
+            else None
         )
 
-        if has_confirmed_limit_event:
-            # 绑定确证涨停事件时，必须以涨停事件归因本身是否有效完成为准；
-            # 即使公司研究已完成，也绝不掩盖未完成的涨停事件归因，而是提示复用公司研究仅补事件归因。
+        if has_tracked_limit_event:
             if limit_completed:
                 state = "REVIEWED_OR_REUSED"
-            elif t0_info[0]:
+            elif any(
+                (not active) or (st in {"PARTIAL", "FAILED", "STALE_OR_INVALID"})
+                for st, valid, active in tracked_t0_states
+                if not (valid and active)
+            ):
                 state = "PARTIAL_OR_FAILED"
             else:
                 state = "SELECTED_PENDING"
         else:
-            # 无确证涨停事件绑定的纯公司研究股票，按公司研究覆盖有效处置判定
             if company_completed and (sd_info[0] == research_date or is_hist):
                 state = "REVIEWED_OR_REUSED"
             else:
@@ -1370,6 +1684,7 @@ def build_admission_status_summary(
         research_date=research_date,
         clock=clock,
         admission_state=admission_state,
+        market_session=market_session,
     )
     admitted_stock_states = {
         sk: str(info["research_state"]) for sk, info in admitted_stock_details.items()

@@ -259,19 +259,26 @@ export function renderCommonalityWorkspace(
     sort: "EXCESS",
     onlyActive: true,
     offset: 0,
+    themeOffset: 0,
     selectedBoard: initialBoard,
+    selectedTheme: null,
+    themeMemberScope: "LIMIT_UP",
+    themePeerCategory: "",
+    themeMemberOffset: 0,
     memberScope: "LIMIT_UP",
     peerCategory: "",
     memberOffset: 0,
   };
   let localController = null;
   let drillController = null;
+  let themeDrillController = null;
   if (signal) {
     signal.addEventListener(
       "abort",
       () => {
         localController?.abort();
         drillController?.abort();
+        themeDrillController?.abort();
       },
       { once: true },
     );
@@ -324,11 +331,400 @@ export function renderCommonalityWorkspace(
   groupsHost.className = "panel";
   const crossThemeHost = document.createElement("div");
   crossThemeHost.className = "limit-up-stack";
+  const themeDrillHost = document.createElement("div");
+  themeDrillHost.className = "limit-up-stack";
   const drillHost = document.createElement("div");
   drillHost.className = "limit-up-stack";
 
-  wrapper.append(toolbar, summaryHost, groupsHost, crossThemeHost, drillHost);
+  wrapper.append(
+    toolbar,
+    summaryHost,
+    groupsHost,
+    crossThemeHost,
+    themeDrillHost,
+    drillHost,
+  );
   container.replaceChildren(wrapper);
+
+  const CROSS_INDUSTRY_STATUS_LABELS = {
+    CONFIRMED_CROSS_INDUSTRY: "已证跨行业共同样本",
+    CONFIRMED_CROSS_INDUSTRY_MIXED_DIRECTION: "已证跨行业（含负向暴露）",
+    SINGLE_INDUSTRY_VERIFIED: "同行业已证主题",
+    INDUSTRY_MAPPING_UNKNOWN: "行业映射缺证（不称跨行业）",
+    SINGLE_SUBJECT_ONLY: "仅单只已证主体",
+    CANDIDATE_OR_DISPUTED_ONLY: "仅待核线索或反证",
+  };
+
+  const RELATION_TIER_LABELS = {
+    VERIFIED: "已核证产业关系",
+    CANDIDATE_UNVERIFIED: "待核线索（未证）",
+    DISPUTED_OR_COUNTER: "存在争议/反证",
+  };
+
+  const DIRECTION_LABELS = {
+    POSITIVE: "正向暴露",
+    NEGATIVE: "负向暴露（非受益）",
+    MIXED: "混合暴露",
+    UNKNOWN: "方向未知",
+  };
+
+  const FIN_DIR_LABELS = {
+    POSITIVE_YOY: "同比为正",
+    NEGATIVE_YOY: "同比为负",
+    FLAT_YOY: "同比持平",
+    UNKNOWN: "缺证/未知",
+  };
+
+  function renderCrossIndustryThemesSection(result) {
+    crossThemeHost.replaceChildren();
+    const items = result.cross_industry_themes || [];
+    const total = result.cross_industry_themes_total ?? items.length;
+    if (!items.length && total === 0) return;
+
+    const panel = document.createElement("div");
+    panel.className = "panel";
+    const heading = document.createElement("div");
+    heading.className = "panel-header";
+    const titleEl = document.createElement("h3");
+    titleEl.textContent = `跨行业产业主题与证据线索（共 ${formatInt(total)} 条；无市场全体分母，与TDX板块分列）`;
+    heading.append(titleEl);
+    const tableHost = document.createElement("div");
+    renderDataTable(tableHost, {
+      columns: [
+        {
+          key: "name",
+          label: "产业主题",
+          render: (t) => t.name || `#${t.theme_id}`,
+        },
+        {
+          key: "cross_industry_status",
+          label: "跨行业核证判定",
+          render: (t) =>
+            CROSS_INDUSTRY_STATUS_LABELS[t.cross_industry_status] ||
+            t.cross_industry_status ||
+            "未知",
+        },
+        {
+          key: "verified",
+          label: "已证T0（受益/负向）",
+          render: (t) =>
+            `${formatInt(t.verified_symbol_count || 0)}股（${formatInt(t.verified_beneficiary_symbol_count || 0)}正 / ${formatInt(t.verified_negative_symbol_count || 0)}负）`,
+        },
+        {
+          key: "industries",
+          label: "已证行业分布",
+          render: (t) =>
+            t.distinct_industry_count == null
+              ? "行业未知"
+              : `${formatInt(t.distinct_industry_count)}行业（${(t.industry_names || []).slice(0, 3).join("、") || "-"}）`,
+        },
+        {
+          key: "pending",
+          label: "待核线索 / 反证",
+          render: (t) =>
+            `待核 ${formatInt(t.candidate_unverified_symbol_count || 0)} / 反证 ${formatInt(t.disputed_symbol_count || 0)}`,
+        },
+        {
+          key: "state",
+          label: "研究状态 / 覆盖 / PIT",
+          render: (t) =>
+            `${t.lifecycle_stage || "未研究"} · ${statusLabel(t.coverage_status || "UNKNOWN")} · ${t.pit_status === "NON_PIT_CURRENT_RELATION" ? "NON_PIT" : "当日时钟"}`,
+        },
+      ],
+      rows: items,
+      total,
+      offset: state.themeOffset,
+      limit: 30,
+      getRowKey: (t) => String(t.theme_id),
+      emptyState: { kind: "empty", title: "当日无关联产业主题" },
+      onPageChange: (next) => {
+        state.themeOffset = next;
+        loadGroups(state.offset);
+      },
+      onRowClick: (row) => {
+        state.selectedTheme = row;
+        state.themeMemberOffset = 0;
+        loadThemeDrilldown();
+      },
+    });
+    panel.append(heading, tableHost);
+    crossThemeHost.append(panel);
+    if (state.selectedTheme) {
+      loadThemeDrilldown();
+    }
+  }
+
+  async function loadThemeDrilldown() {
+    const theme = state.selectedTheme;
+    if (!theme) return;
+    themeDrillController?.abort();
+    themeDrillController = new AbortController();
+    const activeSignal = themeDrillController.signal;
+
+    themeDrillHost.replaceChildren(
+      createStatusView({
+        kind: "loading",
+        title: `读取产业主题「${theme.name}」证据、成员与财务对照…`,
+      }),
+    );
+
+    try {
+      const res = await requestRead("/api/product/limit-up/commonality", {
+        params: {
+          target_session: targetSession,
+          research_date: researchDate || undefined,
+          view: "theme_members",
+          theme_id: theme.theme_id,
+          member_scope: state.themeMemberScope,
+          peer_category:
+            state.themeMemberScope === "NON_LIMIT_UP" && state.themePeerCategory
+              ? state.themePeerCategory
+              : undefined,
+          offset: state.themeMemberOffset,
+          limit: COMMONALITY_PAGE_SIZE,
+        },
+        domain: "limit-up",
+        tradeDate: targetSession,
+        cache: false,
+        signal: activeSignal,
+      });
+      if (activeSignal.aborted || signal?.aborted) return;
+
+      const tmeta = res.theme || {};
+      const sum = res.summary || {};
+      const finDist = Object.entries(sum.page_financial_directions || {})
+        .map(([k, v]) => `${FIN_DIR_LABELS[k] || k}: ${formatInt(v)}`)
+        .join(" · ");
+
+      const evidenceRows = [
+        [
+          "跨行业判定",
+          `${CROSS_INDUSTRY_STATUS_LABELS[sum.cross_industry_status] || sum.cross_industry_status || "未知"} · ${sum.status_note || ""}`,
+        ],
+        [
+          "传导机制与覆盖",
+          `${tmeta.mechanism || "待研究"}（覆盖：${statusLabel(tmeta.coverage_status || "NOT_RESEARCHED")} · ${tmeta.pit_status === "NON_PIT_CURRENT_RELATION" ? "NON_PIT 后验关系" : "按研究时钟"}）`,
+        ],
+        [
+          "反证与竞争解释",
+          tmeta.counterpoints ||
+            (tmeta.hypotheses?.length
+              ? `已记录 ${formatInt(tmeta.hypotheses.length)} 条竞争解释`
+              : "暂无已记录反证或竞争解释"),
+        ],
+        [
+          "验证节点",
+          [
+            tmeta.next_check_status ? `状态:${tmeta.next_check_status}` : "",
+            tmeta.next_check_session ? `会话:${tmeta.next_check_session}` : "",
+            tmeta.next_check_condition
+              ? `条件:${tmeta.next_check_condition}`
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" · ") || "未设验证节点",
+        ],
+        [
+          "已关联事件与原文",
+          (res.events || []).length
+            ? (res.events || [])
+                .slice(0, 5)
+                .map(
+                  (ev) =>
+                    `[#${ev.catalyst_event_id} ${ev.role}/${ev.verification_status}] ${ev.title}（原文 ${formatInt((ev.evidences || []).length)} 条）`,
+                )
+                .join("；")
+            : "暂无已登记原文事件",
+        ],
+        [
+          "当前页财务方向分布",
+          finDist ||
+            "暂无可用财务数据（不同公司财务方向独立展示，不合并强归为共同改善）",
+        ],
+      ];
+      if (state.themeMemberScope === "NON_LIMIT_UP") {
+        evidenceRows.push([
+          "未涨停已证产业同类排除说明",
+          `已排除待核/未证关系 ${formatInt(sum.non_limit_candidate_unverified_excluded_count || 0)} 只、争议/反证 ${formatInt(sum.non_limit_disputed_excluded_count || 0)} 只、当日不具备资格 ${formatInt(sum.non_limit_ineligible_excluded_count || 0)} 只；仅限专题内观察，不入正式选股/Focus/Cohort`,
+        ]);
+      }
+
+      const infoBlock = createEvidenceBlock({
+        summary: `产业主题下钻：${tmeta.name || theme.name}（独立 T0 归因与公司研究分列）`,
+        open: true,
+        rows: evidenceRows,
+      });
+
+      const bar = document.createElement("div");
+      bar.className = "filter-bar";
+      const scopeSel = document.createElement("select");
+      scopeSel.className = "select-sm";
+      scopeSel.setAttribute("aria-label", "主题成员视角");
+      scopeSel.add(
+        new Option("主题当日涨停 T0（含已证/待核/反证）", "LIMIT_UP"),
+      );
+      scopeSel.add(
+        new Option(
+          "未涨停已证产业同类（跨行业/跨板块，专题内）",
+          "NON_LIMIT_UP",
+        ),
+      );
+      scopeSel.value = state.themeMemberScope;
+      scopeSel.onchange = () => {
+        state.themeMemberScope = scopeSel.value;
+        state.themeMemberOffset = 0;
+        loadThemeDrilldown();
+      };
+      bar.append(scopeSel);
+
+      if (state.themeMemberScope === "NON_LIMIT_UP") {
+        const pSel = document.createElement("select");
+        pSel.className = "select-sm";
+        pSel.setAttribute("aria-label", "产业同类结构筛选");
+        const pCounts = sum.peer_category_counts || {};
+        pSel.add(new Option("全部已证产业同类", ""));
+        pSel.add(
+          new Option(
+            `同类且有结构变化 (${formatInt(pCounts.PEER_WITH_STRUCTURE_SIGNAL || 0)})`,
+            "PEER_WITH_STRUCTURE_SIGNAL",
+          ),
+        );
+        pSel.add(
+          new Option(
+            `同类无结构信号 (${formatInt(pCounts.PEER_WITHOUT_STRUCTURE_SIGNAL || 0)})`,
+            "PEER_WITHOUT_STRUCTURE_SIGNAL",
+          ),
+        );
+        pSel.add(
+          new Option(
+            `结构输入未知 (${formatInt(pCounts.PEER_STRUCTURE_INPUT_UNKNOWN || 0)})`,
+            "PEER_STRUCTURE_INPUT_UNKNOWN",
+          ),
+        );
+        pSel.value = state.themePeerCategory;
+        pSel.onchange = () => {
+          state.themePeerCategory = pSel.value;
+          state.themeMemberOffset = 0;
+          loadThemeDrilldown();
+        };
+        bar.append(pSel);
+      }
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "btn-secondary btn-sm";
+      closeBtn.textContent = "关闭主题下钻";
+      closeBtn.onclick = () => {
+        state.selectedTheme = null;
+        themeDrillHost.replaceChildren();
+      };
+      bar.append(closeBtn);
+
+      const tableHost = document.createElement("div");
+      tableHost.className = "panel";
+      renderDataTable(tableHost, {
+        columns: [
+          {
+            key: "source_symbol",
+            label: "证券 / 行业",
+            render: (r) => {
+              const inds = (r.industries || [])
+                .map((x) => x.board_name)
+                .join("、");
+              return `${r.source_symbol} · ${r.stock_name || ""}（${inds || "行业未知"}）`;
+            },
+          },
+          {
+            key: "relation_tier",
+            label: "关系核证 / 方向 / 机制",
+            render: (r) =>
+              `${RELATION_TIER_LABELS[r.relation_tier] || r.relation_tier} · ${r.relation_kind}/${DIRECTION_LABELS[r.direction] || r.direction}`,
+          },
+          {
+            key: "evidences",
+            label: "原文证据 / 机制说明",
+            render: (r) => {
+              const evs = r.relation_evidences || [];
+              const first = evs[0];
+              const evText = first
+                ? `证据#${first.evidence_id}(${first.access_status}) ${first.source_name || ""}`
+                : "无原文";
+              return `${evText} · ${(r.mechanism || "").slice(0, 40)}`;
+            },
+          },
+          {
+            key: "disposition",
+            label:
+              state.themeMemberScope === "LIMIT_UP"
+                ? "独立T0归因 / 公司研究"
+                : "正式结构三态（D0/D1/D2）",
+            render: (r) =>
+              state.themeMemberScope === "LIMIT_UP"
+                ? `T0:${statusLabel(r.t0_review_status || "NOT_ASSESSED")}(${r.t0_attribution_grade || "UNKNOWN"}) / 公司:${statusLabel(r.company_review_status || "NOT_RESEARCHED")}`
+                : `${PEER_CATEGORY_LABELS[r.peer_category] || r.peer_category || "未知"}（D0:${r.d0_state}/D1:${r.d1_state}/D2:${r.d2_state}）`,
+          },
+          {
+            key: "financial",
+            label: "财务披露对照（报告期/同比/估值）",
+            render: (r) => {
+              const f = r.financial || {};
+              if (f.financial_status === "NOT_AVAILABLE") {
+                return "缺证/无分析时点前可用披露";
+              }
+              const yoy = f.yoy_pni ?? f.yoy_ni ?? f.yoy_net_profit;
+              const yoyText =
+                yoy == null ? "同比未知" : `净利同比 ${formatNum(yoy, 2)}`;
+              const peText =
+                f.pe_ttm == null ? "PE未知" : `PE ${formatNum(f.pe_ttm, 1)}`;
+              return `${f.latest_report_end || "报告期未知"}(披${f.published_date || "未知"}) · ${yoyText}(${FIN_DIR_LABELS[f.financial_direction] || "未知"}) · ${peText}`;
+            },
+          },
+        ],
+        rows: res.items || [],
+        total: res.total || 0,
+        offset: state.themeMemberOffset,
+        limit: COMMONALITY_PAGE_SIZE,
+        emptyState: {
+          kind: "empty",
+          title:
+            state.themeMemberScope === "LIMIT_UP"
+              ? "该主题当日无关联涨停 T0"
+              : "该主题当日无已证未涨停产业同类",
+        },
+        onPageChange: (next) => {
+          state.themeMemberOffset = next;
+          loadThemeDrilldown();
+        },
+        onRowClick: (row) => {
+          if (state.themeMemberScope === "LIMIT_UP" && row.limit_event_id) {
+            onOpenEvent?.(row.limit_event_id, {
+              as_of: targetSession,
+              research_date: researchDate || targetSession,
+              view: "RETROSPECTIVE",
+            });
+          } else {
+            navigateToStock(row.source_symbol, {
+              from: "limit-up",
+              tradeDate: targetSession,
+            });
+          }
+        },
+      });
+
+      themeDrillHost.replaceChildren(infoBlock, bar, tableHost);
+    } catch (error) {
+      if (activeSignal.aborted) return;
+      themeDrillHost.replaceChildren(
+        createStatusView({
+          kind: "error",
+          title: "产业主题下钻读取失败",
+          detail: error.message,
+          actionLabel: "重试",
+          onAction: () => loadThemeDrilldown(),
+        }),
+      );
+    }
+  }
 
   async function loadGroups(nextOffset = 0) {
     state.offset = nextOffset;
@@ -351,6 +747,8 @@ export function renderCommonalityWorkspace(
           only_active: state.onlyActive ? "1" : "0",
           offset: state.offset,
           limit: COMMONALITY_PAGE_SIZE,
+          theme_offset: state.themeOffset,
+          theme_limit: 30,
         },
         domain: "limit-up",
         tradeDate: targetSession,
@@ -369,10 +767,11 @@ export function renderCommonalityWorkspace(
             title: formatCommonalityStatus(result.status),
             detail:
               result.status === "NOT_DEPLOYED"
-                ? "0132 迁移尚未部署，下方「事件证据聚类」仍可正常浏览。"
-                : "当日缺少合法 R03 目标日绑定或尚未离线生产共性窄表。",
+                ? "0132 迁移尚未部署，下方「跨行业产业主题」与「事件证据聚类」仍可正常浏览。"
+                : "当日缺少合法 R03 目标日绑定或尚未离线生产共性窄表，独立可见的产业主题证据仍在下方展示。",
           }),
         );
+        renderCrossIndustryThemesSection(result);
         return;
       }
 
@@ -544,18 +943,7 @@ export function renderCommonalityWorkspace(
         },
       });
 
-      if (result.cross_industry_themes?.length) {
-        crossThemeHost.append(
-          createEvidenceBlock({
-            summary: `跨行业已证产业主题（${result.cross_industry_themes.length} 条；无市场全体分母，仅报支持样本数）`,
-            open: false,
-            rows: result.cross_industry_themes.map((t) => [
-              t.name,
-              `当日关联T0 ${formatInt(t.matched_t0_count)}（去重股 ${formatInt(t.matched_symbol_count)}） · 阶段 ${t.lifecycle_stage || "未知"} · 不计算伪密度`,
-            ]),
-          }),
-        );
-      }
+      renderCrossIndustryThemesSection(result);
 
       if (state.selectedBoard) {
         loadBoardDrilldown();
