@@ -436,7 +436,9 @@ def compute_auto_daily_scope(
         coordinator.config, sessions=sorted(pulse_check_days)
     )
     resolved_pulse_snaps = resolve_source_sector_snapshot_pairs_by_session(
-        coordinator.config, sorted(pulse_check_days)
+        coordinator.config,
+        sorted(pulse_check_days),
+        stored_snapshots=stored_pulse_snaps,
     )
     stored_pulse_captures = read_stored_sector_pulse_capture_ids_by_session(
         coordinator.config, sessions=biz_expected_days

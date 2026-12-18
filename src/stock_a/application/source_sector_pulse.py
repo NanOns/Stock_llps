@@ -12,6 +12,7 @@ from stock_a.application.pg_research import read_source_version_context
 from stock_a.storage.postgres.sector_pulse_facts import (
     persist_source_sector_pulse_day,
     read_source_sector_pulse_day,
+    read_stored_sector_pulse_snapshots_by_session,
 )
 from stock_a.storage.postgres.sector_pulse_transitions import (
     persist_source_sector_pulse_transitions,
@@ -291,8 +292,16 @@ def resolve_source_sector_snapshot_pair(config: Mapping[str, Any]) -> dict[str, 
 def resolve_source_sector_snapshot_pairs_by_session(
     config: Mapping[str, Any],
     sessions: Sequence[date],
+    *,
+    stored_snapshots: Mapping[date, Mapping[str, int]] | None = None,
 ) -> dict[str, dict[str, int]]:
-    """按目标官方会话日期解析同次观察的行业与GN快照对；优先精确匹配会话日，否则回退最新合法配对。"""
+    """按目标官方会话日期解析同次观察的行业与GN快照对。
+
+    优先级：
+    1. 目标会话日当日采集的同次观察快照对；
+    2. 该历史日已在 PG 落库的合法 SECTOR_PULSE 绑定快照对（防止后续新采 TDX 快照漂移覆盖历史日）；
+    3. 最新合法配对（首次初始化/无历史落库时的 NON_PIT 回退）。
+    """
     from datetime import timedelta
 
     catalog = query_tdx_sector_source_snapshot_catalog(dict(config))
@@ -345,6 +354,18 @@ def resolve_source_sector_snapshot_pairs_by_session(
         "INDUSTRY": int(latest_ind["snapshot_id"]),
         "CONCEPT": int(latest_con["snapshot_id"]),
     }
+    valid_pairs = {
+        (int(ind["snapshot_id"]), int(con["snapshot_id"])) for ind, con in candidates
+    }
+    missing_days = [day for day in sessions if not by_day.get(day)]
+    stored_by_day: Mapping[date, Mapping[str, int]] = {}
+    if missing_days:
+        if stored_snapshots is not None:
+            stored_by_day = stored_snapshots
+        else:
+            stored_by_day = read_stored_sector_pulse_snapshots_by_session(
+                config, sessions=missing_days
+            )
     out: dict[str, dict[str, int]] = {}
     for day in sessions:
         day_cands = by_day.get(day)
@@ -362,6 +383,20 @@ def resolve_source_sector_snapshot_pairs_by_session(
                 "CONCEPT": int(con_d["snapshot_id"]),
             }
         else:
+            stored_pair = stored_by_day.get(day)
+            if (
+                isinstance(stored_pair, Mapping)
+                and stored_pair.get("INDUSTRY") is not None
+                and stored_pair.get("CONCEPT") is not None
+            ):
+                s_ind = int(stored_pair["INDUSTRY"])
+                s_con = int(stored_pair["CONCEPT"])
+                if (s_ind, s_con) in valid_pairs:
+                    out[day.isoformat()] = {
+                        "INDUSTRY": s_ind,
+                        "CONCEPT": s_con,
+                    }
+                    continue
             out[day.isoformat()] = dict(default_pair)
     return out
 

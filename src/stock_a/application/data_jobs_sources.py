@@ -472,23 +472,38 @@ def _persist_sector_membership_stage(
         old_sector_reason = plan.get("sector_snapshot_pair", {}).get("reason_code")
         stored_prev_snaps: dict[date, dict[str, int]] = {}
         transition_pairs = plan.get("sector_transition_pairs")
-        if isinstance(plan.get("sector_snapshot_ids_by_session"), dict) and isinstance(
-            transition_pairs, Mapping
-        ):
+        if isinstance(plan.get("sector_snapshot_ids_by_session"), dict):
             from stock_a.storage.postgres.sector_pulse_facts import (
                 read_stored_sector_pulse_snapshots_by_session,
             )
 
-            prev_days = [
-                date.fromisoformat(prev_text)
-                for prev_text in transition_pairs.values()
-                if isinstance(prev_text, str) and prev_text
-            ]
+            target_day_text = plan.get("target_session")
+            target_day_obj = (
+                date.fromisoformat(target_day_text)
+                if isinstance(target_day_text, str) and target_day_text
+                else None
+            )
+            stored_check_days: set[date] = set()
+            if isinstance(transition_pairs, Mapping):
+                for prev_text in transition_pairs.values():
+                    if isinstance(prev_text, str) and prev_text:
+                        stored_check_days.add(date.fromisoformat(prev_text))
+            for unit in units:
+                u_day = unit.get("target_session")
+                u_day_obj = (
+                    u_day
+                    if isinstance(u_day, date)
+                    else (date.fromisoformat(str(u_day)) if u_day else None)
+                )
+                if u_day_obj is not None and (
+                    target_day_obj is None or u_day_obj < target_day_obj
+                ):
+                    stored_check_days.add(u_day_obj)
             stored_prev_snaps = (
                 read_stored_sector_pulse_snapshots_by_session(
-                    config, sessions=prev_days
+                    config, sessions=sorted(stored_check_days)
                 )
-                if prev_days
+                if stored_check_days
                 else {}
             )
         _update_plan_sector_snapshots_after_membership_stage(

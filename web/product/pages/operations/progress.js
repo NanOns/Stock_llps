@@ -1068,17 +1068,24 @@ export function mountJobProgressPanel(container, { mode }) {
         errBox.append(msgSpan, confirmBtn);
       } else {
         const topLine = document.createElement("div");
+        const isContractNotComputed =
+          errSummary?.category === "CONTRACT_NOT_COMPUTED";
         const retryPill = document.createElement("span");
-        retryPill.className = `ops-stage-pill ${errSummary?.retryable ? "is-incomplete" : "is-failed"}`;
+        retryPill.className = `ops-stage-pill ${
+          errSummary?.retryable || isContractNotComputed
+            ? "is-incomplete"
+            : "is-failed"
+        }`;
         retryPill.style.marginRight = "8px";
-        retryPill.textContent =
-          errSummary?.category === "RATE_LIMIT_OR_RISK"
+        retryPill.textContent = isContractNotComputed
+          ? "合同保留未计算"
+          : errSummary?.category === "RATE_LIMIT_OR_RISK"
             ? "风控保护·勿频繁重试"
             : errSummary?.retryable
               ? "可断点续跑"
               : "需排查修复";
         const reasonSpan = document.createElement("span");
-        reasonSpan.textContent = `失败/未完原因：${displayErrText}`;
+        reasonSpan.textContent = `${isContractNotComputed ? "合同边界说明" : "失败/未完原因"}：${displayErrText}`;
         topLine.append(retryPill, reasonSpan);
         errBox.appendChild(topLine);
         const metaParts = [];
@@ -1261,7 +1268,13 @@ export function mountJobProgressPanel(container, { mode }) {
           [
             "错误分类 / 重试建议",
             errSummary?.has_error
-              ? `${errSummary.category}（${errSummary.retryable ? "可断点续跑" : "不可盲目重试"}）${errSummary.action_hint ? ` · ${errSummary.action_hint}` : ""}`
+              ? `${errSummary.category}（${
+                  errSummary.category === "CONTRACT_NOT_COMPUTED"
+                    ? "合同保留未计算，无需重试"
+                    : errSummary.retryable
+                      ? "可断点续跑"
+                      : "不可盲目重试"
+                }）${errSummary.action_hint ? ` · ${errSummary.action_hint}` : ""}`
               : "无异常",
           ],
         ],

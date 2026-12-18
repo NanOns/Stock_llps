@@ -1092,6 +1092,13 @@ def _update_plan_sector_snapshots_after_membership_stage(
         else {}
     )
 
+    stored_by_iso = {
+        (d.isoformat() if isinstance(d, date) else str(d)): valid_p
+        for d, v in (stored_prev_snaps or {}).items()
+        if (valid_p := _valid_snapshot_pair_ids(v)) is not None
+    }
+    target_day_key = plan.get("target_session")
+
     def _assign_if_unprotected(day_key: str) -> None:
         if not day_key:
             return
@@ -1104,9 +1111,16 @@ def _update_plan_sector_snapshots_after_membership_stage(
         if day_key in verified_days:
             snap_by_day[day_key] = dict(verified_days[day_key])
             return
+        if (
+            isinstance(target_day_key, str)
+            and target_day_key
+            and day_key < target_day_key
+            and day_key in stored_by_iso
+        ):
+            snap_by_day[day_key] = dict(stored_by_iso[day_key])
+            return
         snap_by_day[day_key] = dict(snapshot_ids)
 
-    target_day_key = plan.get("target_session")
     if isinstance(target_day_key, str) and target_day_key:
         _assign_if_unprotected(target_day_key)
     for unit in units:

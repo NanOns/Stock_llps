@@ -281,6 +281,7 @@ def build_job_error_summary(
         "UPSTREAM_RECOMPUTED",
         "UPSTREAM_SOURCE_CHANGED",
     )
+    _contract_not_computed_codes = ("SECTOR_TRANSITION_SNAPSHOT_INCOMPARABLE",)
     failed_stages: list[dict[str, Any]] = []
     completed_stages = 0
     for st in stage_summary:
@@ -344,6 +345,31 @@ def build_job_error_summary(
 
     err_kind, _ = classify_baostock_retry_error(effective_code, effective_msg)
     code_u = effective_code.upper()
+
+    def _has_any_code(text: str, codes: tuple[str, ...]) -> bool:
+        return any(f"[{code}]" in text or code in text for code in codes)
+
+    has_any_real_failure = any(
+        int(s.get("failed_count") or 0) > 0 for s in failed_stages
+    )
+    all_stage_errors_contract_not_computed = bool(failed_stages) and all(
+        int(s.get("failed_count") or 0) == 0
+        and bool(s.get("first_error"))
+        and _has_any_code(str(s.get("first_error")), _contract_not_computed_codes)
+        for s in failed_stages
+    )
+    is_contract_not_computed_only = (
+        not has_any_real_failure
+        and job_status not in {"FAILED", "BLOCKED", "INTERRUPTED"}
+        and (
+            (
+                code_u in _contract_not_computed_codes
+                and (not failed_stages or all_stage_errors_contract_not_computed)
+            )
+            or (not err_code and all_stage_errors_contract_not_computed)
+        )
+    )
+
     if (
         code_u == "LARGE_INVALIDATION_CONFIRMATION_REQUIRED"
         or "LARGE_INVALIDATION_CONFIRMATION_REQUIRED" in effective_msg
@@ -372,6 +398,12 @@ def build_job_error_summary(
         action_hint = (
             "当前受权限或前置依赖阻断：请按说明开启对应授权或补齐前置条件后再运行。"
         )
+    elif is_contract_not_computed_only:
+        if not effective_code:
+            effective_code = "SECTOR_TRANSITION_SNAPSHOT_INCOMPARABLE"
+        category = "CONTRACT_NOT_COMPUTED"
+        retryable = False
+        action_hint = "相邻两日 TDX 行业/GN 成员快照不同，依合同该日相邻变化诚实保留未计算（NOT_COMPUTED），不属于程序或配置故障，无需重试；其余阶段不受影响。"
     elif (
         (job_status == "INCOMPLETE" and not err_code)
         or code_u in _transient_recompute_codes
