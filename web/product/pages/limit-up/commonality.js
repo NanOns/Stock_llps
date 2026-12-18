@@ -31,6 +31,46 @@ function formatNum(value, digits = 2) {
   return Number(value).toFixed(digits);
 }
 
+function formatDistSummary(dist, formatter) {
+  if (!dist) return "未知";
+  const known = formatInt(dist.known_count);
+  const unk = formatInt(dist.unknown_count);
+  if (!dist.known_count) return `全部未知（未知 ${unk}）`;
+  const med = formatter(dist.median);
+  const p25 = formatter(dist.p25);
+  const p75 = formatter(dist.p75);
+  return `中位 ${med}（P25 ${p25} ~ P75 ${p75} · 已知 ${known} / 未知 ${unk}）`;
+}
+
+function formatCatSummary(dist) {
+  if (!dist) return "未知";
+  const entries = Object.entries(dist.counts || {});
+  const body = entries.length
+    ? entries.map(([k, v]) => `${k}:${formatInt(v)}`).join(" · ")
+    : "无已证项";
+  return `${body}（已知 ${formatInt(dist.known_count)} / 未知 ${formatInt(dist.unknown_count)}）`;
+}
+
+function formatMappingSummary(summary) {
+  const s = summary || {};
+  const missing = s.missing_board_kinds || [];
+  if (s.mapping_coverage_status === "COMPLETE") {
+    return `行业+概念双侧已绑定 · 未映射T0 ${s.unmapped_t0_count == null ? "未知" : formatInt(s.unmapped_t0_count)}`;
+  }
+  if (s.mapping_coverage_status === "PARTIAL") {
+    const missText = missing.map((k) => KIND_LABELS[k] || k).join("、");
+    return `单侧绑定（缺${missText}） · 未匹配T0为映射未知 ${formatInt(s.mapping_unknown_t0_count)}（不判全量未映射）`;
+  }
+  return `行业/概念均未绑定 · 映射未知 ${s.mapping_unknown_t0_count == null ? "未知" : formatInt(s.mapping_unknown_t0_count)}`;
+}
+
+function formatSingleStockTag(row) {
+  if (row.single_stock_streak_only) return "单股连板";
+  if (row.single_stock_first_board_only) return "单股首板";
+  if (row.single_stock_streak_unknown) return "单股(连板未知)";
+  return null;
+}
+
 function formatCommonalityStatus(status) {
   if (status === "NOT_DEPLOYED") return "未部署（0132迁移待应用）";
   if (status === "NOT_COMPUTED") return "当日未计算或缺少R03目标日绑定";
@@ -103,7 +143,7 @@ export async function renderDailyCommonalityTopBar(
     body.className = "panel-body limit-up-stack";
     body.append(
       createEvidenceBlock({
-        summary: `全量有效组 ${formatInt(s.total_groups)} · 有涨停组 ${formatInt(s.active_groups)} · 新增聚集 ${formatInt(s.new_cluster_groups)} · 未映射T0 ${s.unmapped_t0_count == null ? "未知" : formatInt(s.unmapped_t0_count)}`,
+        summary: `全量有效组 ${formatInt(s.total_groups)} · 有涨停组 ${formatInt(s.active_groups)} · 新增聚集 ${formatInt(s.new_cluster_groups)} · ${formatMappingSummary(s)}`,
         open: false,
         rows: [
           [
@@ -112,6 +152,7 @@ export async function renderDailyCommonalityTopBar(
           ],
           ["分母完整组数", formatInt(s.denominator_complete_groups)],
           ["当日确证T0去重总数", formatInt(s.confirmed_t0_total)],
+          ["板块映射覆盖", formatMappingSummary(s)],
         ],
       }),
     );
@@ -129,16 +170,33 @@ export async function renderDailyCommonalityTopBar(
           key: "confirmed_total_count",
           label: "确认涨停",
           numeric: true,
-          render: (row) =>
-            row.confirmed_extra_count
-              ? `${formatInt(row.confirmed_total_count)}（名录外+${formatInt(row.confirmed_extra_count)}）`
-              : formatInt(row.confirmed_total_count),
+          render: (row) => {
+            if (row.confirmed_total_count == null) return "未知";
+            const totalText = formatInt(row.confirmed_total_count);
+            if (row.confirmed_extra_count) {
+              return `${totalText}（名录外+${formatInt(row.confirmed_extra_count)}）`;
+            }
+            return row.assessable_count == null
+              ? `≥${totalText}（下界）`
+              : totalText;
+          },
         },
         {
           key: "density",
           label: "当日密度 / 近5日合并",
-          render: (row) =>
-            `${row.density == null ? "分母未知" : formatPercent(row.density)} / ${row.rolling?.windows?.["5"]?.pooled_density == null ? "未知" : formatPercent(row.rolling.windows["5"].pooled_density)}`,
+          render: (row) => {
+            const dText =
+              row.density != null
+                ? formatPercent(row.density)
+                : row.observed_roster_density != null
+                  ? `${formatPercent(row.observed_roster_density)}（子集）`
+                  : "分母未知";
+            const w5Text =
+              row.rolling?.windows?.["5"]?.pooled_density == null
+                ? "未知"
+                : formatPercent(row.rolling.windows["5"].pooled_density);
+            return `${dText} / ${w5Text}`;
+          },
         },
         {
           key: "excess",
@@ -154,7 +212,8 @@ export async function renderDailyCommonalityTopBar(
           render: (row) => {
             const tags = [];
             if (row.new_cluster_signal) tags.push("新增聚集");
-            if (row.single_stock_streak_only) tags.push("单股连板");
+            const singleTag = formatSingleStockTag(row);
+            if (singleTag) tags.push(singleTag);
             if (row.confirmed_delta_vs_prev != null) {
               const d = row.confirmed_delta_vs_prev;
               tags.push(`较前日 ${d > 0 ? `+${d}` : d}`);
@@ -202,6 +261,7 @@ export function renderCommonalityWorkspace(
     offset: 0,
     selectedBoard: initialBoard,
     memberScope: "LIMIT_UP",
+    peerCategory: "",
     memberOffset: 0,
   };
   let localController = null;
@@ -344,8 +404,12 @@ export function renderCommonalityWorkspace(
               `${formatInt(s.total_groups)} / ${formatInt(s.active_groups)} / ${formatInt(s.new_cluster_groups)}`,
             ],
             [
-              "分母完整组 / 未映射板块T0 / 确证T0去重总数",
-              `${formatInt(s.denominator_complete_groups)} / ${s.unmapped_t0_count == null ? "未知" : formatInt(s.unmapped_t0_count)} / ${formatInt(s.confirmed_t0_total)}`,
+              "分母完整组 / 确证T0去重总数",
+              `${formatInt(s.denominator_complete_groups)} / ${formatInt(s.confirmed_t0_total)}`,
+            ],
+            [
+              "行业/概念映射覆盖（不将单侧缺失当全量未映射）",
+              formatMappingSummary(s),
             ],
             [
               "边界声明",
@@ -368,9 +432,22 @@ export function renderCommonalityWorkspace(
             label: "确认涨停（名录内/外）",
             numeric: true,
             render: (row) => {
+              if (row.confirmed_total_count == null) return "未知";
               const totalText = formatInt(row.confirmed_total_count);
-              if (!row.denominator_complete) return `${totalText}（分母待核）`;
-              return row.confirmed_extra_count
+              const hasExtraSplit =
+                row.confirmed_roster_count != null &&
+                row.confirmed_extra_count != null &&
+                row.confirmed_extra_count > 0;
+              if (!row.denominator_complete) {
+                if (hasExtraSplit) {
+                  return `${totalText}（${formatInt(row.confirmed_roster_count)}+${formatInt(row.confirmed_extra_count)}外·分母待核）`;
+                }
+                if (row.assessable_count == null) {
+                  return `≥${totalText}（无名录下界）`;
+                }
+                return `${totalText}（分母待核）`;
+              }
+              return hasExtraSplit
                 ? `${totalText}（${formatInt(row.confirmed_roster_count)}+${formatInt(row.confirmed_extra_count)}外）`
                 : totalText;
             },
@@ -430,7 +507,8 @@ export function renderCommonalityWorkspace(
             render: (row) => {
               const parts = [];
               if (row.new_cluster_signal) parts.push("新增聚集");
-              if (row.single_stock_streak_only) parts.push("单股连板");
+              const singleTag = formatSingleStockTag(row);
+              if (singleTag) parts.push(singleTag);
               if (row.snapshot_changed_vs_prev) parts.push("成员快照变动");
               if (row.sector_context?.native_maturity) {
                 parts.push(`Native:${row.sector_context.native_maturity}`);
@@ -533,6 +611,10 @@ export function renderCommonalityWorkspace(
             board_kind: board.board_kind,
             board_native_id: board.board_native_id,
             member_scope: state.memberScope,
+            peer_category:
+              state.memberScope === "NON_LIMIT_UP" && state.peerCategory
+                ? state.peerCategory
+                : undefined,
             offset: state.memberOffset,
             limit: COMMONALITY_PAGE_SIZE,
           },
@@ -546,8 +628,6 @@ export function renderCommonalityWorkspace(
 
       const evo = seriesRes.adjacent_evolution || {};
       const base20 = seriesRes.rolling?.baseline_prior_20 || {};
-      const win5 = seriesRes.rolling?.windows?.["5"] || {};
-      const win20 = seriesRes.rolling?.windows?.["20"] || {};
 
       const headerBar = document.createElement("div");
       headerBar.className = "panel-tools";
@@ -588,42 +668,66 @@ export function renderCommonalityWorkspace(
       openHistoryBtn.textContent = "查看该板块历史研究";
       openHistoryBtn.onclick = () => onOpenHistoryForBoard?.(board);
 
+      const peerCategorySelect = document.createElement("select");
+      peerCategorySelect.className = "select-sm";
+      peerCategorySelect.setAttribute("aria-label", "未涨停同类结构筛选");
+      for (const [val, label] of [
+        ["", "全部未涨停同类"],
+        ["PEER_WITH_STRUCTURE_SIGNAL", "仅看有正式结构信号"],
+        ["PEER_WITHOUT_STRUCTURE_SIGNAL", "仅看确证无结构信号"],
+        ["PEER_STRUCTURE_INPUT_UNKNOWN", "仅看结构输入未知"],
+      ]) {
+        peerCategorySelect.add(new Option(label, val));
+      }
+      peerCategorySelect.value = state.peerCategory;
+      peerCategorySelect.onchange = () => {
+        state.peerCategory = peerCategorySelect.value;
+        state.memberOffset = 0;
+        loadBoardDrilldown();
+      };
+
       headerBar.append(
         limitUpTabBtn,
         peerTabBtn,
+        ...(state.memberScope === "NON_LIMIT_UP" ? [peerCategorySelect] : []),
         openHistoryBtn,
         openSectorBtn,
       );
 
+      const looSummary = membersRes.loo_summary;
+      const looText = !looSummary
+        ? "未加载"
+        : looSummary.status === "NOT_COMPUTED"
+          ? "当日 R03_SECTOR_LOO 未完成"
+          : `支持本板块 ${formatInt(looSummary.supports_current_board_count)} / 他板块 ${formatInt(looSummary.supports_other_board_count)} / 未选中 ${formatInt(looSummary.not_selected_count)} / 未知 ${formatInt(looSummary.unknown_count)}（证券日级事实，非板块指标）`;
+
       const evoBlock = createEvidenceBlock({
-        summary: `${seriesRes.board_name || board.board_native_id} · 近30会话统计与相邻日原子演化`,
+        summary: `${seriesRes.board_name || board.board_native_id} · 近30会话统计、六窗口与相邻日原子演化`,
         open: true,
         rows: [
           [
             "近30会话事件次数 / 去重主体数",
-            `${formatInt(seriesRes.recent_events_count)} 次 / ${formatInt(seriesRes.recent_unique_symbol_count)} 只${seriesRes.recent_unresolved_identity_events ? `（另身份未证 ${formatInt(seriesRes.recent_unresolved_identity_events)} 次）` : ""}（不互换）`,
-          ],
-          [
-            "近5日 / 近20日合并密度（证券-日）",
-            `${win5.pooled_density == null ? "未知" : formatPercent(win5.pooled_density)} (${win5.coverage_label || "0/5"}) · ${win20.pooled_density == null ? "未知" : formatPercent(win20.pooled_density)} (${win20.coverage_label || "0/20"})`,
+            seriesRes.recent_events_count == null
+              ? "未计算（窗口内无有效会话，不补0）"
+              : `${formatInt(seriesRes.recent_events_count)} 次 / ${formatInt(seriesRes.recent_unique_symbol_count)} 只${seriesRes.recent_unresolved_identity_events ? `（另身份未证 ${formatInt(seriesRes.recent_unresolved_identity_events)} 次）` : ""}（有效会话 ${formatInt(seriesRes.valid_window_sessions)}/${formatInt(seriesRes.window_sessions)}，不互换）`,
           ],
           [
             "前20日基线（不含当日）",
-            `密度中位 ${base20.median_density == null ? "未知" : formatPercent(base20.median_density)} · 超额中位 ${formatNum(base20.median_excess, 2)} · 覆盖 ${base20.coverage_label || "0/20"}`,
+            `密度中位 ${base20.median_density == null ? "未知" : formatPercent(base20.median_density)} · 超额中位 ${formatNum(base20.median_excess, 2)} · 覆盖 ${base20.coverage_label || "0/20"}（密度定义样本 ${formatInt(base20.density_defined_sessions)} 日）`,
           ],
           [
             "相邻会话原子演化（延续 / 新增 / 离开 / 净变化）",
             evo.status === "UNKNOWN"
               ? `未知（${evo.reason || "前一官方会话缺失"}）`
               : evo.status === "COMPLETE"
-                ? `${formatInt(evo.continued_count)} / +${formatInt(evo.added_count)} / -${formatInt(evo.left_count)} / 净 ${evo.net_change > 0 ? `+${evo.net_change}` : evo.net_change}`
+                ? `${formatInt(evo.continued_count)} / +${formatInt(evo.added_count)} / -${formatInt(evo.left_count)} / 净 ${evo.net_change > 0 ? `+${evo.net_change}` : evo.net_change}${evo.new_cluster_signal ? " · 可证新增聚集" : ""}`
                 : `部分可证：观察差 ${formatInt(evo.observed_continued_count)}/+${formatInt(evo.observed_added_count)}/-${formatInt(evo.observed_left_count)} · 可证下界 ${formatInt(evo.proven_continued_count)}/+${formatInt(evo.proven_added_count)}/-${formatInt(evo.proven_left_count)}（未知不作确定性增减）`,
           ],
           ...(evo.status !== "UNKNOWN"
             ? [
                 [
-                  "新增拆解（既有成员 / 新进板块 / 前日未知未证 / 身份未证）",
-                  `${formatInt(evo.added_existing_member_symbols?.length)} / ${formatInt(evo.added_new_member_symbols?.length)} / ${formatInt(evo.added_unproven_prev_unknown_symbols?.length)} / ${formatInt(evo.added_identity_unresolved_symbols?.length)}`,
+                  "新增拆解（可比原成员 / 前日ST或停牌 / 新进板块 / 同码换段 / 前日未知 / 身份未证）",
+                  `${formatInt(evo.added_existing_member_symbols?.length)} / ${formatInt(evo.added_prev_ineligible_or_suspended_symbols?.length)} / ${formatInt(evo.added_new_member_symbols?.length)} / ${formatInt(evo.identity_changed_symbols?.length)} / ${formatInt(evo.added_unproven_prev_unknown_symbols?.length)} / ${formatInt(evo.added_identity_unresolved_symbols?.length)}（可比原成员合计 ${formatInt(evo.comparable_curr_count)}）`,
                 ],
                 [
                   "离开拆解（已证不涨停 / 移出板块 / 停牌或ST / 限价未知 / 身份未证 / 同码身份未知重叠）",
@@ -635,7 +739,70 @@ export function renderCommonalityWorkspace(
             "现役板块 Native / 宽度 / 行情覆盖 / Rotation",
             `${seriesRes.sector_context?.native_maturity || "未知"} / ${seriesRes.sector_context?.breadth_up_ratio == null ? "未知" : formatPercent(seriesRes.sector_context.breadth_up_ratio)} / ${seriesRes.sector_context?.quote_coverage == null ? "未知" : formatPercent(seriesRes.sector_context.quote_coverage)} / ${seriesRes.sector_context?.rotation_state || "未知"}`,
           ],
+          ["证券日级 R03_SECTOR_LOO 支持汇总", looText],
         ],
+      });
+
+      // M04-02 六窗口统计表（1/3/5/10/20/30 官方会话：事件次数、去重主体、覆盖、合并密度与密度定义样本）
+      const sixWindowRows = ["1", "3", "5", "10", "20", "30"]
+        .map((wk) => {
+          const w = seriesRes.rolling?.windows?.[wk];
+          return w ? { window_key: wk, ...w } : null;
+        })
+        .filter(Boolean);
+      const sixWindowsHost = document.createElement("div");
+      sixWindowsHost.className = "panel";
+      renderDataTable(sixWindowsHost, {
+        columns: [
+          {
+            key: "window_sessions",
+            label: "滚动窗口",
+            render: (w) => `近 ${formatInt(w.window_sessions)} 会话`,
+          },
+          {
+            key: "status",
+            label: "覆盖（有效分母 / 有效确证 / 密度定义）",
+            render: (w) =>
+              `${statusLabel(w.status)} · ${w.coverage_label || `0/${w.window_sessions}`}（确证 ${formatInt(w.valid_confirmed_sessions)} · 密度定义 ${formatInt(w.density_defined_sessions)}）`,
+          },
+          {
+            key: "window_events_count",
+            label: "事件次数 / 去重主体",
+            render: (w) => {
+              const evCnt =
+                w.window_events_count != null
+                  ? w.window_events_count
+                  : w.confirmed_events_sum;
+              if (evCnt == null) return "未计算（不补0）";
+              const uCnt =
+                w.unique_identity_count == null
+                  ? "未知"
+                  : formatInt(w.unique_identity_count);
+              const unres = w.unresolved_identity_events
+                ? `（身份未证 ${formatInt(w.unresolved_identity_events)}）`
+                : "";
+              return `${formatInt(evCnt)} 次 / ${uCnt} 主体${unres}`;
+            },
+          },
+          {
+            key: "pooled_density",
+            label: "合并密度 Σk/Σn",
+            numeric: true,
+            render: (w) =>
+              w.pooled_density == null ? "—" : formatPercent(w.pooled_density),
+          },
+          {
+            key: "median_daily_density",
+            label: "日度密度中位 / 超额中位",
+            render: (w) =>
+              `${w.median_daily_density == null ? "—" : formatPercent(w.median_daily_density)} / ${formatNum(w.median_daily_excess, 2)}`,
+          },
+        ],
+        rows: sixWindowRows,
+        total: sixWindowRows.length,
+        offset: 0,
+        limit: 6,
+        emptyState: { kind: "empty", title: "暂无六窗口统计" },
       });
 
       const seriesHost = document.createElement("div");
@@ -701,41 +868,67 @@ export function renderCommonalityWorkspace(
               ]
             : [];
         if (state.memberScope === "LIMIT_UP") {
+          const gp = ps.group_profile || {};
+          const fd = gp.frozen_t0_distributions || {};
+          const cd = gp.current_signal_distributions || {};
+          const ar = gp.activity_ratio || {};
+          const arText =
+            ar.t0_to_assessable_amount_ratio != null
+              ? `${formatPercent(ar.t0_to_assessable_amount_ratio)}（名录内T0 ${formatInt(ar.roster_t0_amount_sum)} / 可评估总体 ${formatInt(ar.assessable_amount_sum)}；配对成交非净流入）`
+              : `不可计算（${ar.reason || "输入不完整"} · 名录内T0已知 ${formatInt(ar.roster_t0_amount_known)}/未知 ${formatInt(ar.roster_t0_amount_unknown)} · 可评估已知 ${ar.assessable_amount_known == null ? "未知" : formatInt(ar.assessable_amount_known)}）`;
           return createEvidenceBlock({
-            summary: `全组涨停画像统计（共 ${formatInt(ps.group_total_count)} 只）与当前页统计分列${membersRes.status === "COMMONALITY_NOT_COMPUTED" ? " · 共性待刷新" : ""}`,
-            open: membersRes.status === "COMMONALITY_NOT_COMPUTED",
+            summary: `全组涨停共同属性画像（共 ${formatInt(ps.group_total_count)} 只，换页不变）与当前页统计分列${membersRes.status === "COMMONALITY_NOT_COMPUTED" ? " · 共性待刷新" : ""}`,
+            open: true,
             rows: [
               ...commWarnRows,
               [
-                "全组连板分布（精确首板 / 连板≥2 / 未知）",
-                `${formatInt(ps.group_exact_first_count)} / ${formatInt(ps.group_multi_streak_count)} / ${formatInt(ps.group_unknown_streak_count)}`,
+                "全组连板分布（精确首板 / 精确连板≥2 / 下界连板≥2 / 未知）",
+                `${formatInt(ps.group_exact_first_count)} / ${formatInt(ps.group_exact_multi_streak_count)} / ${formatInt(ps.group_lower_bound_multi_streak_count)} / ${formatInt(ps.group_unknown_streak_count)}`,
+              ],
+              ["全组一字板分布（冻结T0）", formatCatSummary(fd.one_word)],
+              [
+                "全组出生前收益（QFQ冻结：5 / 10 / 20 / 30日）",
+                `5日 ${formatDistSummary(fd.pre_ret5, formatPercent)} ｜ 10日 ${formatDistSummary(fd.pre_ret10, formatPercent)} ｜ 20日 ${formatDistSummary(fd.pre_ret20, formatPercent)} ｜ 30日 ${formatDistSummary(fd.pre_ret30, formatPercent)}`,
               ],
               [
-                "全组 RAW 成交额合计（非净流入）",
-                `${ps.group_raw_amount_sum == null ? "未知" : formatInt(ps.group_raw_amount_sum)}（已知 ${formatInt(ps.group_raw_amount_known)} · 未知 ${formatInt(ps.group_raw_amount_unknown)}）`,
+                "全组20日价格位置 / 量能活动基准（冻结T0）",
+                `位置 ${formatDistSummary(fd.pre_position20, formatPercent)} ｜ 20日额比 ${formatDistSummary(fd.t0_amount_ratio20, formatRatio)}`,
               ],
               [
-                "当前页连板分布（精确首板 / 连板≥2 / 未知）",
-                `${formatInt(ps.page_exact_first_count)} / ${formatInt(ps.page_multi_streak_count)} / ${formatInt(ps.page_unknown_streak_count)}`,
+                "全组 RAW 成交额 / 换手分布（非净流入）",
+                `合计 ${ps.group_raw_amount_sum == null ? "未知" : formatInt(ps.group_raw_amount_sum)}（已知 ${formatInt(ps.group_raw_amount_known)} / 未知 ${formatInt(ps.group_raw_amount_unknown)}） · 换手 ${formatDistSummary(fd.raw_turn, formatPercent)}`,
+              ],
+              ["同域成交活动占比（R2 §12.3）", arText],
+              [
+                "同日现役正式信号分布（D0 / D1 / D2）",
+                `D0: ${formatCatSummary(cd.d0_state)} ｜ D1: ${formatCatSummary(cd.d1_state)} ｜ D2: ${formatCatSummary(cd.d2_state)}`,
               ],
               [
-                "当前页 RAW 成交额合计",
-                `${ps.page_raw_amount_sum == null ? "未知" : formatInt(ps.page_raw_amount_sum)}（已知 ${formatInt(ps.page_raw_amount_known)} · 未知 ${formatInt(ps.page_raw_amount_unknown)}）`,
+                "同日现役 RPS / 趋势 / 风险 / Priority 分布",
+                `RPS20 ${formatDistSummary(cd.rps20, (v) => formatNum(v, 1))} ｜ 风险 ${formatCatSummary(cd.risk_level)} ｜ Priority ${formatCatSummary(cd.priority_status)}`,
+              ],
+              [
+                "当前页摘要（连板首/连/未知 · RAW成交额）",
+                `${formatInt(ps.page_exact_first_count)} / ${formatInt(ps.page_multi_streak_count)} / ${formatInt(ps.page_unknown_streak_count)} · ${ps.page_raw_amount_sum == null ? "未知" : formatInt(ps.page_raw_amount_sum)}（已知 ${formatInt(ps.page_raw_amount_known)} / 未知 ${formatInt(ps.page_raw_amount_unknown)}）`,
               ],
             ],
           });
         }
         return createEvidenceBlock({
-          summary: `专题内未涨停同类统计（全组已证可评估 ${formatInt(ps.group_non_limit_total)} 只）${membersRes.status === "COMMONALITY_NOT_COMPUTED" ? " · 共性待刷新" : ""}`,
-          open: membersRes.status === "COMMONALITY_NOT_COMPUTED",
+          summary: `专题内未涨停同类统计（全组已证可评估 ${formatInt(ps.group_non_limit_total)} 只 · 名录${membersRes.roster_enumerable ? "可枚举" : "不可枚举/独立子集"}）${membersRes.status === "COMMONALITY_NOT_COMPUTED" ? " · 共性待刷新" : ""}`,
+          open: true,
           rows: [
             ...commWarnRows,
+            [
+              "全组正式结构分类（有D0/D1/D2正向 / 三项全负 / 输入未知）",
+              `${formatInt(ps.group_with_signal)} / ${formatInt(ps.group_without_signal)} / ${formatInt(ps.group_structure_unknown)}`,
+            ],
             [
               "当前页结构分类（有信号 / 无信号 / 输入未知）",
               `${formatInt(ps.page_with_signal)} / ${formatInt(ps.page_without_signal)} / ${formatInt(ps.page_structure_unknown)}`,
             ],
             [
-              "范围说明",
+              "范围与关系边界",
               membersRes.scope_note || "仅限涨停专题内部观察，不写入正式选股。",
             ],
           ],
@@ -825,9 +1018,21 @@ export function renderCommonalityWorkspace(
             },
             {
               key: "peer_category",
-              label: "结构分类",
+              label: "正式结构三态（D0/D1/D2）",
+              render: (r) => {
+                const c = r.daily_context || {};
+                const base =
+                  PEER_CATEGORY_LABELS[r.peer_category] || r.peer_category;
+                return `${base}（D0:${c.d0_state || "未知"}/D1:${c.d1_state || "未知"}/D2:${c.d2_state || "未知"}）`;
+              },
+            },
+            {
+              key: "relation_origin",
+              label: "关联来源",
               render: (r) =>
-                PEER_CATEGORY_LABELS[r.peer_category] || r.peer_category,
+                r.relation_origin === "BOARD_MEMBER_AND_VERIFIED_INDUSTRY"
+                  ? `板块成员 + 已证产业(${(r.verified_industry_relations || []).map((x) => x.theme_name).join("、")})`
+                  : "仅TDX板块成员（未证产业）",
             },
             {
               key: "touched_limit_up",
@@ -836,15 +1041,27 @@ export function renderCommonalityWorkspace(
             },
             {
               key: "rps20",
-              label: "RPS20 / 趋势",
-              render: (r) =>
-                `${r.daily_context?.rps20 ?? "未知"} / ${r.daily_context?.trend || "未知"}`,
+              label: "RPS20 / 相邻日变化 / 趋势",
+              render: (r) => {
+                const c = r.daily_context || {};
+                return `${c.rps20 ?? "未知"} (${c.rps20_change_state || "未知"}) / ${c.trend || "未知"}`;
+              },
             },
             {
               key: "risk",
-              label: "风险 / D1 锚",
-              render: (r) =>
-                `${r.daily_context?.risk_level || "未知"} / ${(r.daily_context?.anchor_states || []).join("、") || "无"}`,
+              label: "风险 / Priority / LOO",
+              render: (r) => {
+                const c = r.daily_context || {};
+                const pri =
+                  c.priority_status === "RANKABLE" && c.priority_rank != null
+                    ? `#${c.priority_rank}`
+                    : c.priority_status || "未知";
+                const loo =
+                  c.loo?.supports_current_board === true
+                    ? "LOO支持本板"
+                    : c.loo?.status || "未知";
+                return `${c.risk_level || "未知"} / ${pri} / ${loo}`;
+              },
             },
           ],
           rows: membersRes.items || [],
@@ -866,6 +1083,7 @@ export function renderCommonalityWorkspace(
 
       drillHost.replaceChildren(
         evoBlock,
+        sixWindowsHost,
         headerBar,
         ...(membersSummaryBlock ? [membersSummaryBlock] : []),
         membersHost,

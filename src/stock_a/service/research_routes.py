@@ -458,6 +458,7 @@ def handle_limit_commonality_get(
             "sort",
             "only_active",
             "member_scope",
+            "peer_category",
             "window",
             "offset",
             "limit",
@@ -561,6 +562,22 @@ def handle_limit_commonality_get(
             "LIMIT_COMMONALITY_MEMBER_SCOPE_INVALID",
             "member_scope 仅支持 LIMIT_UP / NON_LIMIT_UP。",
         )
+    peer_category_raw = values.get("peer_category")
+    peer_category = (
+        str(peer_category_raw).strip().upper()
+        if peer_category_raw is not None and str(peer_category_raw).strip()
+        else None
+    )
+    if peer_category is not None and peer_category not in {
+        "PEER_WITH_STRUCTURE_SIGNAL",
+        "PEER_WITHOUT_STRUCTURE_SIGNAL",
+        "PEER_STRUCTURE_INPUT_UNKNOWN",
+    }:
+        raise err(
+            400,
+            "LIMIT_COMMONALITY_PEER_CATEGORY_INVALID",
+            "peer_category 仅支持 PEER_WITH_STRUCTURE_SIGNAL / PEER_WITHOUT_STRUCTURE_SIGNAL / PEER_STRUCTURE_INPUT_UNKNOWN。",
+        )
     return read_limit_commonality_members(
         config,
         session=target,
@@ -571,4 +588,6 @@ def handle_limit_commonality_get(
         offset=offset,
         limit=limit,
         research_date=research_date,
+        sessions=sessions,
+        peer_category=peer_category,
     )

@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from fractions import Fraction
 from typing import Any
 
@@ -702,9 +703,12 @@ def compute_adjacent_session_evolution(
         "added_symbols": [],
         "left_symbols": [],
         "added_existing_member_symbols": [],
+        "added_prev_ineligible_or_suspended_symbols": [],
         "added_new_member_symbols": [],
         "added_unproven_prev_unknown_symbols": [],
         "added_identity_unresolved_symbols": [],
+        "comparable_curr_count": None,
+        "comparable_added_count": None,
         "left_assessed_not_limit_up_symbols": [],
         "left_removed_from_board_symbols": [],
         "left_ineligible_or_suspended_symbols": [],
@@ -782,34 +786,43 @@ def compute_adjacent_session_evolution(
     )
 
     added_existing: list[str] = []
+    added_prev_ineligible: list[str] = []
     added_new_member: list[str] = []
     added_unproven_prev_unknown: list[str] = []
     added_identity_unresolved: list[str] = []
     for sym in added:
         if sym in identity_changed:
-            added_existing.append(sym)
+            # 同码确证换上市段：单列 identity_changed_symbols，不计入可比原成员市场新增
             continue
-        if sym in prev_unresolved_set:
+        if sym in prev_unresolved_set or sym in unresolved_set:
             added_identity_unresolved.append(sym)
             continue
         if prev_board_members is not None and sym not in prev_board_members:
             added_new_member.append(sym)
             continue
-        # 核对前日非涨停/资格证据：prev PARTIAL 且无明确前日非涨停/不适用证据时，不可证明为真实新增
-        prev_proven_absent = prev_status == "COMPLETE"
-        if prev_evidence_by_symbol is not None and sym in prev_evidence_by_symbol:
+        # 严格核对前日同身份可评估非涨停证据：
+        # 1. 若传入 prev_evidence_by_symbol，必须逐股核验前日分类：
+        #    仅 close_not_limit_up 属于可比原成员市场新增；
+        #    excluded_st / not_applicable / excluded_bj / outside_scope 属于前日无资格/停牌（资格变化，非市场新增）；
+        #    其余（含缺证/未知）归入 added_unproven_prev_unknown；
+        # 2. 仅未传 prev_evidence_by_symbol 且 prev_status == COMPLETE 的纯集合模式，才视为可比原成员新增。
+        if prev_evidence_by_symbol is not None:
+            if sym not in prev_evidence_by_symbol:
+                added_unproven_prev_unknown.append(sym)
+                continue
             p_cls = _classify(prev_evidence_by_symbol.get(sym))
-            if p_cls in {
-                "close_not_limit_up",
+            if p_cls == "close_not_limit_up":
+                added_existing.append(sym)
+            elif p_cls in {
                 "excluded_st",
                 "not_applicable",
                 "excluded_bj",
                 "outside_scope",
             }:
-                prev_proven_absent = True
-            elif p_cls != "close_limit_up" and prev_status != "COMPLETE":
-                prev_proven_absent = False
-        if prev_proven_absent:
+                added_prev_ineligible.append(sym)
+            else:
+                added_unproven_prev_unknown.append(sym)
+        elif prev_status == "COMPLETE":
             added_existing.append(sym)
         else:
             added_unproven_prev_unknown.append(sym)
@@ -841,7 +854,12 @@ def compute_adjacent_session_evolution(
         else:
             left_unknown.append(sym)
 
-    proven_added_count = len(added_existing) + len(added_new_member)
+    proven_added_count = (
+        len(added_existing)
+        + len(added_prev_ineligible)
+        + len(added_new_member)
+        + len(identity_changed)
+    )
     proven_left_count = (
         len(left_not_limit_up)
         + len(left_removed_board)
@@ -858,18 +876,13 @@ def compute_adjacent_session_evolution(
     )
     continued_uncertain = bool(identity_unresolved_overlap)
 
-    # 新增聚集事实提示：
+    # 唯一可解释新增聚集事实提示（groups / series / Auto 共用此唯一纯核合同）：
     # 1. 前日必须 COMPLETE 才能充分证明 prev < 2（PARTIAL 前日仅为下界，不可证不足 2）；
-    # 2. 排除新进板块成员、前日未知与身份未证样本后，合法已证可比成员中已确证 >= 2；
-    # 3. 快照变化时须具备真实成员集合比较（成员未变或原有成员已达 >=2 均可合法判定）。
+    # 2. 可比市场参与集合仅包含：两日同上市段同成员延续（continued）∪ 前日同上市段同成员且已证可评估非涨停（added_existing）；
+    # 3. 严格排除新进板块成员、前日 ST/停牌/无制度资格变化、同码换上市段、前日未知与身份未证样本；
+    # 4. 快照变化时须具备真实成员集合比较（成员未变或原有可比成员已达 >=2 均可合法判定）。
     can_compare_members = (not snapshot_changed) or members_comparable
-    excluded_for_new_cluster = (
-        set(added_new_member)
-        | set(added_unproven_prev_unknown)
-        | set(added_identity_unresolved)
-        | set(identity_unresolved_overlap)
-    )
-    comparable_curr_count = len(curr_set - excluded_for_new_cluster)
+    comparable_curr_count = len(continued) + len(added_existing)
     new_cluster_signal = bool(
         prev_status == "COMPLETE"
         and curr_status in {"COMPLETE", "PARTIAL"}
@@ -889,9 +902,12 @@ def compute_adjacent_session_evolution(
         )
         else "PARTIAL"
     )
-    exact_continued = None if continued_uncertain else len(continued)
-    exact_added = None if added_uncertain else proven_added_count
-    exact_left = None if left_uncertain else proven_left_count
+    any_side_partial = prev_status == "PARTIAL" or curr_status == "PARTIAL"
+    exact_continued = (
+        None if (continued_uncertain or any_side_partial) else len(continued)
+    )
+    exact_added = None if (added_uncertain or any_side_partial) else proven_added_count
+    exact_left = None if (left_uncertain or any_side_partial) else proven_left_count
     exact_net = (
         exact_added - exact_left
         if exact_added is not None and exact_left is not None
@@ -911,10 +927,13 @@ def compute_adjacent_session_evolution(
         "proven_continued_count": len(continued),
         "proven_added_count": proven_added_count,
         "proven_left_count": proven_left_count,
+        "comparable_curr_count": comparable_curr_count,
+        "comparable_added_count": len(added_existing),
         "continued_symbols": continued,
         "added_symbols": added,
         "left_symbols": left,
         "added_existing_member_symbols": added_existing,
+        "added_prev_ineligible_or_suspended_symbols": added_prev_ineligible,
         "added_new_member_symbols": added_new_member,
         "added_unproven_prev_unknown_symbols": added_unproven_prev_unknown,
         "added_identity_unresolved_symbols": added_identity_unresolved,
@@ -1101,6 +1120,76 @@ def fraction_to_float(value: Fraction | None, digits: int = 6) -> float | None:
     if value is None:
         return None
     return round(float(value), digits)
+
+
+def _linear_quantile(sorted_vals: Sequence[float], q: float) -> float:
+    """对已排序非空浮点数序列按线性插值计算分位数（纯确定性，无默认 0）。"""
+    n = len(sorted_vals)
+    if n == 1:
+        return sorted_vals[0]
+    pos = (n - 1) * q
+    lo = int(pos)
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac
+
+
+def summarize_numeric_distribution(
+    values: Sequence[float | int | Decimal | Fraction | None],
+    *,
+    digits: int = 6,
+) -> dict[str, Any]:
+    """按全组真实样本汇总数值分布（严格分列已知数/未知数与 min/p25/median/p75/max，缺值不填 0）。"""
+    total = len(values)
+    clean = sorted(float(v) for v in values if v is not None)
+    known = len(clean)
+    unknown = total - known
+    if known == 0:
+        return {
+            "total_count": total,
+            "known_count": 0,
+            "unknown_count": unknown,
+            "min": None,
+            "p25": None,
+            "median": None,
+            "p75": None,
+            "max": None,
+        }
+    return {
+        "total_count": total,
+        "known_count": known,
+        "unknown_count": unknown,
+        "min": round(clean[0], digits),
+        "p25": round(_linear_quantile(clean, 0.25), digits),
+        "median": round(_linear_quantile(clean, 0.5), digits),
+        "p75": round(_linear_quantile(clean, 0.75), digits),
+        "max": round(clean[-1], digits),
+    }
+
+
+def summarize_categorical_distribution(
+    values: Sequence[str | None],
+) -> dict[str, Any]:
+    """按全组真实样本汇总分类分布（空值/UNKNOWN 单列 unknown_count，不混作已证分类）。"""
+    total = len(values)
+    counter: Counter[str] = Counter()
+    unknown = 0
+    for v in values:
+        if v is None:
+            unknown += 1
+            continue
+        text = str(v).strip()
+        if not text or text.upper() == "UNKNOWN":
+            unknown += 1
+            continue
+        counter[text] += 1
+    known = total - unknown
+    return {
+        "total_count": total,
+        "known_count": known,
+        "unknown_count": unknown,
+        "counts": dict(sorted(counter.items())),
+    }
 
 
 def commonality_group_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:

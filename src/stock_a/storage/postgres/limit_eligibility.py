@@ -20,6 +20,7 @@ from stock_a.domain.formal_cohort_registration import classify_code_level_stock_
 from stock_a.research.limit_research import (
     LimitDayCoverage,
     LimitDayEvidence,
+    _classify,
     classify_limit_day,
 )
 
@@ -111,7 +112,9 @@ def _build_symbol_evidence_row(
         touched_up,
     )
     birth: LimitBirth | None = None
-    if listing_proven and status == "ASSESSABLE" and close_up == "TRUE":
+    # 严格复用全仓唯一 _classify 资格口径：仅目标板别、合法上市段、非ST、可评估且收盘涨停才构造正式 LimitBirth，
+    # 绝不将当日 ST / 未知 ST / 非目标板别涨停混入正式出生候选超集。
+    if _classify(evidence) == "close_limit_up":
         birth = LimitBirth(
             board,
             raw_capture_id,
@@ -360,6 +363,11 @@ def load_limit_day_classification_in_cursor(
         roster_reconciled=directory_reconciled,
         evidence_by_symbol=evidence_by_symbol,
     )
+    formal_birth_candidates = {
+        sym: birth_candidates[sym]
+        for sym in coverage.confirmed
+        if sym in birth_candidates
+    }
     return LimitDayClassificationBundle(
         session=session,
         directory_capture_id=directory_capture_id if roster is not None else None,
@@ -368,6 +376,6 @@ def load_limit_day_classification_in_cursor(
         directory_reconciled=directory_reconciled,
         evidence_by_symbol=evidence_by_symbol,
         coverage=coverage,
-        birth_candidates=birth_candidates,
+        birth_candidates=formal_birth_candidates,
         disproven=disproven,
     )
