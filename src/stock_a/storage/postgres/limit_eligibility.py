@@ -176,7 +176,10 @@ def load_limit_symbol_evidence_in_cursor(
             """,
             (session, directory_capture_id, cutoff, clean_symbols),
         )
-        directory = {str(sym): str(brd) for sym, brd in cursor.fetchall()}
+        directory = {
+            str(sym): (str(brd) if brd is not None else None)
+            for sym, brd in cursor.fetchall()
+        }
 
     cursor.execute(
         """

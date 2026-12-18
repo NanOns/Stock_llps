@@ -1267,7 +1267,8 @@ def read_limit_commonality_members(
                     "pre_position20": summarize_numeric_distribution(
                         [
                             r.get("pre_position20")
-                            if r.get("pre_position20_quality") == "OBSERVED"
+                            if r.get("pre_position20_quality")
+                            in {"NON_PIT", "OBSERVED"}
                             else None
                             for r in all_t0_rows
                         ]

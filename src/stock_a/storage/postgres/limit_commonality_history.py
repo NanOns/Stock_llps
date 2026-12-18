@@ -414,7 +414,6 @@ def read_limit_history_prior_signal_comparison_in_cursor(
     valid_both_mod_cnt = int(row[1] or 0) if row else 0
     conflict_cnt = int(row[2] or 0) if row else 0
     eval_days = int(row[3] or 0) if row else 0
-    both_mod_days = int(row[4] or 0) if row else 0
     if valid_day_cnt == 0:
         return {
             **empty_payload,

@@ -6971,11 +6971,26 @@ def _execute_shared_production_chain_impl(
             sessions=calendar_sessions,
             candidate_days=tuple(cand_days),
         )
+        handled_commonality_days: set[date] = set()
         for c_day in commonality_days:
             if c_day in limit_failed_birth_days:
+                if ("LIMIT_COMMONALITY", c_day) in limit_units:
+                    dep_err = DataJobError(
+                        "LIMIT_COMMONALITY_UPSTREAM_BIRTH_FAILED",
+                        f"涨停市场共性({c_day})因上游出生未闭合而跳过",
+                        status=409,
+                    )
+                    _mark_limit_stage_failed(
+                        "LIMIT_COMMONALITY",
+                        c_day,
+                        error=dep_err,
+                        message_prefix=f"涨停市场共性({c_day})未闭合",
+                    )
+                    handled_commonality_days.add(c_day)
                 continue
             try:
                 _begin_limit_stage_shared("LIMIT_COMMONALITY", c_day)
+                handled_commonality_days.add(c_day)
                 res = persist_limit_board_commonality_for_session(
                     config,
                     session=c_day,
@@ -7000,11 +7015,8 @@ def _execute_shared_production_chain_impl(
                         quality="COMPLETE",
                         no_change=(r_status == "NO_CHANGE"),
                     )
-                elif r_status == "SCHEMA_NOT_DEPLOYED":
-                    # 未部署 0132 时不记完成态，直接安全跳过
-                    continue
                 else:
-                    # 缺 R03 绑定、对账失配、读回失配或覆盖缺失：绝不冒充 0 行 NO_CHANGE 完成，显式标未闭合且不拖坏上游基础
+                    # 缺 R03 绑定、对账失配、读回失配、未部署或覆盖缺失：绝不冒充 0 行 NO_CHANGE 完成，显式标未闭合且不拖坏上游基础
                     reasons = ",".join(res.get("reconciliation_reasons") or ())
                     err_msg = f"涨停市场共性({c_day})未闭合：status={r_status}" + (
                         f", reasons={reasons}" if reasons else ""
@@ -7035,6 +7047,31 @@ def _execute_shared_production_chain_impl(
                         extract_error_code(error),
                         f"涨停专题市场共性({c_day})未闭合：{str(error)[:300]}",
                     )
+                )
+        # 收口已计划但无需重算（或未落入 refresh_days）的 LIMIT_COMMONALITY 单元，防止悬空 NOT_STARTED
+        for p_day in sorted(planned_limit_commonality_days - handled_commonality_days):
+            if ("LIMIT_COMMONALITY", p_day) not in limit_units:
+                continue
+            if p_day in limit_failed_birth_days:
+                dep_err = DataJobError(
+                    "LIMIT_COMMONALITY_UPSTREAM_BIRTH_FAILED",
+                    f"涨停市场共性({p_day})因上游出生未闭合而跳过",
+                    status=409,
+                )
+                _mark_limit_stage_failed(
+                    "LIMIT_COMMONALITY",
+                    p_day,
+                    error=dep_err,
+                    message_prefix=f"涨停市场共性({p_day})未闭合",
+                )
+            else:
+                _record_limit_stage_shared(
+                    "LIMIT_COMMONALITY",
+                    p_day,
+                    rows=0,
+                    expected_rows=0,
+                    quality="COMPLETE",
+                    no_change=True,
                 )
 
     def _run_unified_limit_finish() -> None:

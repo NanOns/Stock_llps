@@ -76,6 +76,46 @@ def _to_float_or_none(val: Any) -> float | None:
         return None
 
 
+def _parse_clock_dt(raw: Any, fallback: datetime | None) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=_CHINA_TIME)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return fallback
+        if text.endswith("Z"):
+            text = f"{text[:-1]}+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=_CHINA_TIME)
+    if isinstance(fallback, datetime):
+        return (
+            fallback
+            if fallback.tzinfo is not None
+            else fallback.replace(tzinfo=_CHINA_TIME)
+        )
+    return None
+
+
+def _visible_clock_float(
+    sdk_field: str,
+    raw_v: Any,
+    *,
+    issues: Mapping[str, Any],
+    clocks: Mapping[str, Any],
+    val_avail: datetime | None,
+    clock: datetime,
+) -> float | None:
+    if issues.get(sdk_field) == "PRIOR_RESPONSE_CONFLICT":
+        return None
+    fc = _parse_clock_dt(clocks.get(sdk_field), val_avail)
+    if fc is None or fc > clock:
+        return None
+    return _to_float_or_none(raw_v)
+
+
 def classify_relation_evidence_tier(
     *,
     confidence: str | None,
@@ -472,6 +512,11 @@ def read_cross_industry_themes_summary_in_cursor(
         v_neg = set(bucket["verified_neg_subjects"]) - disputed_subjs
         v_all = v_pos | v_neg
         cand_only = set(bucket["candidate_subjects"]) - v_all - disputed_subjs
+        verified_t0_clean = (
+            set(bucket["verified_t0_ids"]) - set(bucket["disputed_t0_ids"])
+            if v_all
+            else set()
+        )
 
         ci_eval = _evaluate_cross_industry_status(
             verified_positive_subjects=v_pos,
@@ -491,14 +536,14 @@ def read_cross_industry_themes_summary_in_cursor(
                 "coverage_status": bucket["coverage_status"],
                 "has_counterpoints": bucket["has_counterpoints"]
                 or bool(disputed_subjs),
-                "verified_t0_count": len(bucket["verified_t0_ids"]) if v_all else 0,
+                "verified_t0_count": len(verified_t0_clean),
                 "verified_symbol_count": len(v_all),
                 "verified_beneficiary_symbol_count": len(v_pos),
                 "verified_negative_symbol_count": len(v_neg),
                 "candidate_unverified_symbol_count": len(cand_only),
                 "disputed_symbol_count": len(disputed_subjs),
-                # 兼容字段：严格仅统计已核证样本，不把未核线索冒充已证数量
-                "matched_t0_count": len(bucket["verified_t0_ids"]) if v_all else 0,
+                # 兼容字段：严格仅统计已核证样本，不把未核线索或已争议样本冒充已证数量
+                "matched_t0_count": len(verified_t0_clean),
                 "matched_symbol_count": len(v_all),
                 "cross_industry_status": ci_eval["cross_industry_status"],
                 "is_cross_industry_confirmed": ci_eval["is_cross_industry_confirmed"],
@@ -621,27 +666,36 @@ def _load_bounded_financial_comparison_in_cursor(
             continue
         issues = field_issues if isinstance(field_issues, Mapping) else {}
         clocks = field_clocks if isinstance(field_clocks, Mapping) else {}
-
-        def _visible_val(sdk_field: str, raw_v: Any) -> float | None:
-            if issues.get(sdk_field) == "PRIOR_RESPONSE_CONFLICT":
-                return None
-            fc_raw = clocks.get(sdk_field)
-            fc = (
-                datetime.fromisoformat(fc_raw) if isinstance(fc_raw, str) else val_avail
-            )
-            if fc is None or fc > clock:
-                return None
-            return _to_float_or_none(raw_v)
-
         entry["latest_report_end"] = (
             rep_end.isoformat() if isinstance(rep_end, date) else None
         )
         entry["published_date"] = (
             pub_date.isoformat() if isinstance(pub_date, date) else None
         )
-        entry["roe_avg"] = _visible_val("roeAvg", roe_avg)
-        entry["np_margin"] = _visible_val("npMargin", np_margin)
-        entry["gp_margin"] = _visible_val("gpMargin", gp_margin)
+        entry["roe_avg"] = _visible_clock_float(
+            "roeAvg",
+            roe_avg,
+            issues=issues,
+            clocks=clocks,
+            val_avail=val_avail,
+            clock=clock,
+        )
+        entry["np_margin"] = _visible_clock_float(
+            "npMargin",
+            np_margin,
+            issues=issues,
+            clocks=clocks,
+            val_avail=val_avail,
+            clock=clock,
+        )
+        entry["gp_margin"] = _visible_clock_float(
+            "gpMargin",
+            gp_margin,
+            issues=issues,
+            clocks=clocks,
+            val_avail=val_avail,
+            clock=clock,
+        )
         entry["financial_status"] = "AVAILABLE" if quality else "PARTIAL"
         entry["quality_note"] = (
             f"报告期 {entry['latest_report_end']}（披露 {entry['published_date'] or '未知'}；质量 {quality}，仅展示原生指标不推断分产品订单）"
@@ -684,21 +738,30 @@ def _load_bounded_financial_comparison_in_cursor(
             continue
         issues = field_issues if isinstance(field_issues, Mapping) else {}
         clocks = field_clocks if isinstance(field_clocks, Mapping) else {}
-
-        def _vis_g(sdk_field: str, raw_v: Any) -> float | None:
-            if issues.get(sdk_field) == "PRIOR_RESPONSE_CONFLICT":
-                return None
-            fc_raw = clocks.get(sdk_field)
-            fc = (
-                datetime.fromisoformat(fc_raw) if isinstance(fc_raw, str) else val_avail
-            )
-            if fc is None or fc > clock:
-                return None
-            return _to_float_or_none(raw_v)
-
-        v_ni = _vis_g("YOYNI", yoy_ni)
-        v_pni = _vis_g("YOYPNI", yoy_pni)
-        v_np = _vis_g("YOYNetProfit", yoy_net_profit)
+        v_ni = _visible_clock_float(
+            "YOYNI",
+            yoy_ni,
+            issues=issues,
+            clocks=clocks,
+            val_avail=val_avail,
+            clock=clock,
+        )
+        v_pni = _visible_clock_float(
+            "YOYPNI",
+            yoy_pni,
+            issues=issues,
+            clocks=clocks,
+            val_avail=val_avail,
+            clock=clock,
+        )
+        v_np = _visible_clock_float(
+            "YOYNetProfit",
+            yoy_net_profit,
+            issues=issues,
+            clocks=clocks,
+            val_avail=val_avail,
+            clock=clock,
+        )
         if entry["latest_report_end"] is None and isinstance(rep_end, date):
             entry["latest_report_end"] = rep_end.isoformat()
         if entry["published_date"] is None and isinstance(pub_date, date):
@@ -1178,7 +1241,9 @@ def read_limit_commonality_theme_members(
                 SELECT e.limit_event_id, e.source_symbol, e.listing_start,
                        e.board_at_t0, e.raw_limit_price, e.t0_evidence_quality,
                        e.t0_streak_exact, e.t0_streak_lower_bound,
-                       e.birth_labels,
+                       e.birth_platform_breakout, e.birth_trend_acceleration,
+                       e.birth_d2_scenario, e.birth_d2_status,
+                       e.birth_board_resonance, e.birth_labels_recorded_at,
                        latest_a.review_status AS t0_review_status,
                        latest_a.attribution_grade AS t0_attribution_grade,
                        latest_a.research_date AS t0_assessment_date,
@@ -1214,7 +1279,12 @@ def read_limit_commonality_theme_members(
                 t0_qual,
                 s_exact,
                 s_lb,
-                b_labels,
+                b_platform_bo,
+                b_trend_acc,
+                b_d2_scen,
+                b_d2_stat,
+                b_board_res,
+                b_labels_at,
                 t0_rev_st,
                 t0_grade,
                 t0_rev_day,
@@ -1223,6 +1293,15 @@ def read_limit_commonality_theme_members(
             ) in cursor.fetchall():
                 if not isinstance(ls_val, date):
                     continue
+                birth_labels: list[str] = []
+                if b_platform_bo is True:
+                    birth_labels.append("PLATFORM_BREAKOUT")
+                if b_trend_acc is True:
+                    birth_labels.append("TREND_ACCELERATION")
+                if b_d2_stat == "SELECTED" and b_d2_scen:
+                    birth_labels.append(f"D2:{b_d2_scen}")
+                if b_board_res is True:
+                    birth_labels.append("BOARD_RESONANCE")
                 t0_by_subject[(str(sym), ls_val)] = {
                     "limit_event_id": int(ev_id),
                     "source_symbol": str(sym),
@@ -1232,7 +1311,10 @@ def read_limit_commonality_theme_members(
                     "t0_evidence_quality": t0_qual,
                     "t0_streak_exact": int(s_exact) if s_exact is not None else None,
                     "t0_streak_lower_bound": int(s_lb) if s_lb is not None else None,
-                    "birth_labels": list(b_labels or ()),
+                    "birth_labels": birth_labels,
+                    "birth_labels_recorded_at": b_labels_at.isoformat()
+                    if b_labels_at is not None
+                    else None,
                     # 独立 T0 处置状态：绝不拿主题证据自动赋值
                     "t0_review_status": str(t0_rev_st) if t0_rev_st else "NOT_ASSESSED",
                     "t0_attribution_grade": str(t0_grade) if t0_grade else "UNKNOWN",
@@ -1286,12 +1368,16 @@ def read_limit_commonality_theme_members(
         if all_rel_syms:
             cursor.execute(
                 """
-                SELECT DISTINCT ON (source_symbol) source_symbol, code_name
-                FROM stock.source_baostock_stock_basic
-                WHERE source_symbol = ANY(%s::text[])
-                ORDER BY source_symbol, capture_id DESC
+                SELECT DISTINCT ON (b.source_symbol) b.source_symbol, b.code_name
+                FROM stock.source_baostock_stock_basic b
+                JOIN stock.source_captures c
+                  ON c.capture_id = b.source_capture_id
+                WHERE b.source_symbol = ANY(%s::text[])
+                  AND c.provider = 'BAOSTOCK'
+                  AND c.range_end_session <= %s
+                ORDER BY b.source_symbol, b.source_capture_id DESC
                 """,
-                (all_rel_syms,),
+                (all_rel_syms, cutoff),
             )
             for sym, cname in cursor.fetchall():
                 stock_names[str(sym)] = str(cname or sym)
@@ -1400,13 +1486,17 @@ def read_limit_commonality_theme_members(
                         sym, rel_ls = subj
                         ev_obj = ev_map.get(sym)
                         cur_ls = ls_map.get(sym)
-                        # 同上市段且当日非已证停牌/退市/ST/北交所
+                        # 同上市段且当日非已证停牌/无涨跌幅限制/退市/ST/北交所/涨停
                         if (
                             ev_obj is not None
                             and cur_ls == rel_ls
-                            and getattr(ev_obj, "is_st", None) != "TRUE"
+                            and getattr(ev_obj, "listing_proven", False) is True
+                            and getattr(ev_obj, "security_type", None) == "STOCK"
+                            and getattr(ev_obj, "is_st", None) is not True
                             and getattr(ev_obj, "board", None)
                             in {"MAIN_BOARD", "GEM", "STAR_BOARD"}
+                            and getattr(ev_obj, "limit_status", None)
+                            not in {"NA_SUSPENDED", "NA_NO_PRICE_LIMIT"}
                             and getattr(ev_obj, "close_limit_up", None) != "TRUE"
                         ):
                             candidate_subjects.append(subj)

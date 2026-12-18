@@ -229,21 +229,15 @@ def read_limit_tracking(
     board_obs_exists_sql = """
         EXISTS (
             SELECT 1
-            FROM stock.module_session_completeness b_mc
+            FROM unnest(%s::date[], %s::bigint[]) AS bb(trade_date, snapshot_id)
             JOIN stock.tdx_sector_catalog b_tc
-              ON b_tc.board_kind = %s
+              ON b_tc.snapshot_id = bb.snapshot_id
+             AND b_tc.board_kind = %s
              AND b_tc.board_native_id = %s
-             AND b_tc.snapshot_id = CASE %s
-                 WHEN 'INDUSTRY' THEN b_mc.industry_snapshot_id
-                 ELSE b_mc.concept_snapshot_id
-             END
             JOIN stock.tdx_sector_members b_tm
               ON b_tm.catalog_id = b_tc.id
              AND b_tm.source_symbol = e.source_symbol
-            WHERE b_mc.module_code = 'R03_SECTOR_NATIVE'
-              AND b_mc.scope_key = 'DEFAULT'
-              AND b_mc.target_session = e.t0_session
-              AND b_mc.completeness_status = 'COMPLETE'
+            WHERE bb.trade_date = e.t0_session
         )
     """
     verified_theme_obs_exists_sql = f"""
@@ -363,6 +357,7 @@ def read_limit_tracking(
         }
         board_binding_unknown = False
         board_binding_partial = False
+        bound_snaps: dict[date, int] = {}
         if board_filter_active:
             snaps_map = resolve_r03_board_snapshots_batch_in_cursor(
                 cursor, sessions=window
@@ -525,8 +520,16 @@ def read_limit_tracking(
         obs_filter_clauses: list[str] = []
         obs_filter_params: list[Any] = []
         if board_filter_active:
+            bound_pairs = sorted(bound_snaps.items())
             obs_filter_clauses.append(board_obs_exists_sql)
-            obs_filter_params.extend([board_kind, board_native_id, board_kind])
+            obs_filter_params.extend(
+                [
+                    [d for d, _ in bound_pairs],
+                    [int(sid) for _, sid in bound_pairs],
+                    board_kind,
+                    board_native_id,
+                ]
+            )
         if theme_filter_active:
             if theme_scope == "VERIFIED_INDUSTRY":
                 obs_filter_clauses.append(verified_theme_obs_exists_sql)
